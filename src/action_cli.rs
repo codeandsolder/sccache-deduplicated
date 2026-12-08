@@ -271,6 +271,7 @@ fn prepare(
             destinations,
             retained: BTreeSet::new(),
             native_descriptors: None,
+            relocate_split_dwarf: false,
         },
         receipt,
     ))

@@ -3297,6 +3297,104 @@ fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow
     Ok(())
 }
 
+#[test]
+#[serial]
+fn test_system_native_absolute_dwo_relocation() -> anyhow::Result<()> {
+    run_warm_regressions(&[(
+        "absolute split DWARF delivery",
+        verify_native_absolute_dwo_relocation,
+    )])
+}
+
+fn verify_native_absolute_dwo_relocation(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    for compiler in ["gcc", "clang"] {
+        let compiler = which(compiler)?;
+        for version in ["-gdwarf-4", "-gdwarf-5"] {
+            // Keep the checkout coordinates representable by both compilers'
+            // prefix-map grammar; the compression option itself contains `=`.
+            for compression in ["none", "zlib"] {
+                let compression_option = format!("-gz={compression}");
+                zero_stats();
+                for root in ["first", "second"] {
+                    let cwd = case
+                        .root
+                        .path()
+                        .join(compiler.file_name().unwrap())
+                        .join(version)
+                        .join(compression)
+                        .join(root);
+                    fs::create_dir_all(&cwd)?;
+                    fs::write(
+                        cwd.join("unit.c"),
+                        "struct payload { int value; }; int main(void) { struct payload item = {42}; return item.value != 42; }\n",
+                    )?;
+                    let output = cwd.join("unit.o");
+                    let dwo = output.with_extension("dwo");
+                    sccache_command()
+                        .arg(&compiler)
+                        .current_dir(&cwd)
+                        .args([
+                            "-g",
+                            "-O0",
+                            "-gsplit-dwarf",
+                            version,
+                            compression_option.as_str(),
+                            "-c",
+                            "unit.c",
+                            "-o",
+                        ])
+                        .arg(&output)
+                        .assert()
+                        .success();
+                    let executable = cwd.join("unit");
+                    Command::new(&compiler)
+                        .arg(&output)
+                        .arg("-o")
+                        .arg(&executable)
+                        .assert()
+                        .success();
+                    Command::new(&executable).assert().success();
+                    let debug = Command::new("readelf")
+                        .current_dir(case.root.path())
+                        .args(["--debug-dump=info"])
+                        .arg(&executable)
+                        .output()?;
+                    assert!(debug.status.success());
+                    assert!(
+                        String::from_utf8_lossy(&debug.stdout).contains(dwo.to_str().unwrap()),
+                        "missing relocated companion for {compiler:?} {version} {compression} {root}: {}\n{}",
+                        String::from_utf8_lossy(&debug.stdout),
+                        String::from_utf8_lossy(&debug.stderr)
+                    );
+                    // Readelf can misdecode GCC DWARF5 split-unit indexed
+                    // strings even for an unmodified compiler output. Check
+                    // the actual debugger's type resolution instead.
+                    let debugger = Command::new("gdb")
+                        .current_dir(case.root.path())
+                        .args(["-nx", "-batch"])
+                        .arg(&executable)
+                        .args(["-ex", "ptype struct payload"])
+                        .output()?;
+                    assert!(
+                        debugger.status.success()
+                            && String::from_utf8_lossy(&debugger.stdout).contains("struct payload")
+                            && String::from_utf8_lossy(&debugger.stdout).contains("int value;"),
+                        "missing split debug type for {compiler:?} {version} {compression} {root}: {}\n{}",
+                        String::from_utf8_lossy(&debugger.stdout),
+                        String::from_utf8_lossy(&debugger.stderr)
+                    );
+                }
+                get_stats(|info| {
+                    assert_eq!(1, info.stats.cache_hits.all());
+                    assert_eq!(1, info.stats.cache_misses.all());
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_clang_pch_content_validation(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     let cwd = case.root.path();

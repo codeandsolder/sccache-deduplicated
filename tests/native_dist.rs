@@ -1459,6 +1459,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
+        relocate_split_dwarf: false,
     };
     let delivered = root.join("delivered.o");
     let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
@@ -1772,6 +1773,7 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
+        relocate_split_dwarf: false,
     };
     let delivered = root.join("delivered.o");
     let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
@@ -11804,6 +11806,7 @@ const fn exact_reuse_fixture_policy() -> NativeBuildPolicy {
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
+        relocate_split_dwarf: false,
     }
 }
 
