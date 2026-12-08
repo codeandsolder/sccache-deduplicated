@@ -59,7 +59,7 @@ pub struct CommandInput {
 
 // The portable declaration, observed linker invocation and Linux process
 // constructor accept the same native byte domain, not UTF-8 strings.
-pub(crate) fn validate_arguments<'a>(arguments: impl IntoIterator<Item = &'a [u8]>) -> Result<()> {
+pub fn validate_arguments<'a>(arguments: impl IntoIterator<Item = &'a [u8]>) -> Result<()> {
     ensure!(
         arguments.into_iter().all(|arg| !arg.contains(&0)),
         "argument contains NUL"
@@ -67,7 +67,7 @@ pub(crate) fn validate_arguments<'a>(arguments: impl IntoIterator<Item = &'a [u8
     Ok(())
 }
 
-pub(crate) fn validate_environment_entry(name: &[u8], value: &[u8]) -> Result<()> {
+pub fn validate_environment_entry(name: &[u8], value: &[u8]) -> Result<()> {
     ensure!(
         !name.is_empty() && !name.contains(&0) && !name.contains(&b'='),
         "invalid environment name"
@@ -76,7 +76,7 @@ pub(crate) fn validate_environment_entry(name: &[u8], value: &[u8]) -> Result<()
     Ok(())
 }
 
-pub(crate) fn validate_umask(umask: u32) -> Result<()> {
+pub fn validate_umask(umask: u32) -> Result<()> {
     ensure!(umask <= 0o777, "invalid command umask");
     Ok(())
 }
