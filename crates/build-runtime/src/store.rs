@@ -2806,7 +2806,7 @@ pub struct UploadReservation {
 // A fresh observation owns any newly resident duplicates until the entire
 // staging group is admitted. On refusal those pins are released, while the
 // original reservation remains unchanged and may be retried.
-pub(crate) struct ContentAdmission<'a> {
+pub struct ContentAdmission<'a> {
     existing: &'a mut UploadReservation,
     duplicates: UploadReservation,
     allocated: u64,
