@@ -186,6 +186,7 @@ async fn three_node_mesh_preserves_surviving_paths_during_interface_loss() -> Re
     let secondary = Endpoint::start_at(&b, "127.0.0.2:0").await?;
     let a_mesh = a.mesh()?;
     let b_mesh = b.mesh()?;
+    let c_mesh = c.mesh()?;
     let _a_echo = a_mesh.register(7, |_, body| async move { Ok(body) })?;
     let _b_echo = b_mesh.register(7, |_, body| async move { Ok(body) })?;
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -210,6 +211,7 @@ async fn three_node_mesh_preserves_surviving_paths_during_interface_loss() -> Re
         .mesh_link()
         .await?;
     assert_eq!(a_mesh.links_to(b.id()?, Role::Node).len(), 2);
+    assert_eq!(c_mesh.links().len(), 2);
     let pending = tokio::spawn({
         let failed = Arc::clone(&failed);
         async move { failed.call(8, vec![]).await }
@@ -237,6 +239,7 @@ async fn three_node_mesh_preserves_surviving_paths_during_interface_loss() -> Re
     assert_ne!(reconnected.info().connection, failed.info().connection);
     assert_eq!(reconnected.call(7, vec![4]).await?, [4]);
     assert_eq!(a_mesh.links_to(b.id()?, Role::Node).len(), 2);
+    assert_eq!(c_mesh.links().len(), 2);
     Ok(())
 }
 
