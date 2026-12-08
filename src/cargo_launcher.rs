@@ -393,10 +393,6 @@ fn cargo_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Res
     #[cfg(not(any(feature = "dist-client", test)))]
     let _ = scratch;
     command.args(args);
-    // Incremental rustc output is not a distributed cache artifact.
-    if env::var_os("CARGO_INCREMENTAL").is_none() {
-        command.env("CARGO_INCREMENTAL", "0");
-    }
     Ok(command)
 }
 

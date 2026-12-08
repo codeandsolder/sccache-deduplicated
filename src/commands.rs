@@ -1057,20 +1057,6 @@ impl<'a> CompileSession<'a> {
             crate::util::debug_display(&invocation.cwd)
         );
 
-        for incremental_var in ["CARGO_BUILD_INCREMENTAL", "CARGO_INCREMENTAL"] {
-            if invocation
-                .env_vars
-                .iter()
-                .any(|(name, value)| name == incremental_var && value == "1")
-            {
-                writeln!(
-                    stderr,
-                    "sccache: incremental compilation is prohibited: Unset {incremental_var} to continue."
-                )?;
-                return Ok(1);
-            }
-        }
-
         let conn = if self.existing_only || self.config.client_side_mode {
             connect_to_server(&get_addr())
                 .context("build session requires an existing managed daemon")?

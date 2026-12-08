@@ -40,6 +40,7 @@ fn scalar(value: &Value) -> Result<String> {
 pub struct ProfileResolver {
     name: String,
     release: bool,
+    incremental_override: Option<bool>,
     base: Options,
     build_override: Options,
     wildcard: Options,
@@ -84,8 +85,11 @@ impl ProfileScope {
         let mut options = Options::new();
         for (key, value) in definition {
             match key.as_str() {
-                // Incremental compilation is replaced by the native cache.
-                "inherits" | "incremental" => {}
+                "inherits" => {}
+                "incremental" => {
+                    let enabled = value.as_bool().context("incremental must be a boolean")?;
+                    options.insert(key.clone(), enabled.to_string());
+                }
                 "package" | "build-override" => {
                     ensure!(
                         matches!(self, Self::Root),
@@ -167,6 +171,7 @@ fn environment_definition(
         "strip",
         "rpath",
         "split-debuginfo",
+        "incremental",
         "inherits",
     ] {
         let variable = format!("{prefix}_{}", key.replace('-', "_").to_ascii_uppercase());
@@ -175,7 +180,7 @@ fn environment_definition(
                 .to_str()
                 .with_context(|| format!("{variable} is not UTF-8"))?;
             let value = match key {
-                "debug-assertions" | "overflow-checks" | "rpath" => Value::Boolean(
+                "debug-assertions" | "overflow-checks" | "rpath" | "incremental" => Value::Boolean(
                     value
                         .parse()
                         .with_context(|| format!("invalid {variable}"))?,
@@ -289,9 +294,11 @@ impl ProfileResolver {
                 }
             }
         }
+        let incremental_override = incremental_override(settings)?;
         Ok(Self {
             name: name.into(),
             release,
+            incremental_override,
             base,
             build_override,
             wildcard,
@@ -345,6 +352,17 @@ impl ProfileResolver {
                 options.extend(definition.clone());
             }
         }
+        let incremental = self.incremental_override.unwrap_or_else(|| {
+            options.get("incremental").map_or_else(
+                || !self.release && source.is_none(),
+                |value| value == "true",
+            )
+        });
+        if incremental {
+            options.insert("incremental".into(), "true".into());
+        } else {
+            options.remove("incremental");
+        }
         Ok(Profile {
             name: self.name.clone(),
             options,
@@ -353,7 +371,39 @@ impl ProfileResolver {
     }
 }
 
+fn incremental_override(settings: &Settings) -> Result<Option<bool>> {
+    for name in ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"] {
+        if let Some(value) = settings.invocation_variable(name) {
+            let value = value
+                .to_str()
+                .context("incremental override is not UTF-8")?;
+            return match value {
+                "1" | "true" => Ok(Some(true)),
+                "0" | "false" => Ok(Some(false)),
+                _ => bail!("invalid {name}: {value}"),
+            };
+        }
+    }
+    settings
+        .document
+        .get("build")
+        .and_then(Value::as_table)
+        .and_then(|build| build.get("incremental"))
+        .map(|value| {
+            value
+                .as_bool()
+                .context("build.incremental must be a boolean")
+        })
+        .transpose()
+}
+
 impl Profile {
+    pub(crate) fn incremental(&self) -> bool {
+        self.options
+            .get("incremental")
+            .is_some_and(|value| value == "true")
+    }
+
     /// The build-script PROFILE describes the root profile, not the output
     /// directory or the spelling of a custom profile.
     pub(crate) const fn script_profile(&self) -> &'static str {
@@ -383,7 +433,7 @@ impl Profile {
                 ),
                 // LTO depends on the consuming action graph, not just the
                 // profile of this package.
-                "lto" => continue,
+                "lto" | "incremental" => continue,
                 "strip" if value == "false" => continue,
                 "strip" if value == "true" => ("strip", "symbols"),
                 "panic" if test => continue,
@@ -425,6 +475,56 @@ mod tests {
             format!("[package]\nname = \"foo\"\nversion = \"{version}\"\nedition = \"2024\"\n"),
         )?;
         Manifest::load(&root, None)
+    }
+
+    #[test]
+    fn incremental_policy_defaults_to_mutable_development_packages() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let package = package(temp.path(), "1.2.3")?;
+        let empty = Settings::default();
+        for name in ["dev", "test", "release", "bench"] {
+            let resolver = ProfileResolver::new(&Table::new(), &empty, name)?;
+            assert_eq!(
+                resolver
+                    .resolve(&package, None, false, false)?
+                    .incremental(),
+                matches!(name, "dev" | "test")
+            );
+            assert!(
+                !resolver
+                    .resolve(
+                        &package,
+                        Some("registry+https://github.com/rust-lang/crates.io-index"),
+                        false,
+                        true
+                    )?
+                    .incremental()
+            );
+        }
+        let document = toml::from_str("[profile.dev]\nincremental = false")?;
+        assert!(
+            !ProfileResolver::new(&document, &empty, "dev")?
+                .resolve(&package, None, false, false)?
+                .incremental()
+        );
+        let document = toml::from_str("[profile.dev]\nincremental = true")?;
+        assert!(
+            ProfileResolver::new(&document, &empty, "dev")?
+                .resolve(
+                    &package,
+                    Some("registry+https://github.com/rust-lang/crates.io-index"),
+                    false,
+                    true
+                )?
+                .incremental()
+        );
+        let document = toml::from_str("[profile.release]\nincremental = true")?;
+        assert!(
+            ProfileResolver::new(&document, &empty, "release")?
+                .resolve(&package, None, false, false)?
+                .incremental()
+        );
+        Ok(())
     }
 
     #[test]

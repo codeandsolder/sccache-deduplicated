@@ -18,6 +18,13 @@ use super::{
 };
 use crate::{BlobRef, ContentId, TreeId, TreeManifest, TreeRecipe};
 
+#[derive(Clone, Copy)]
+enum TreeEviction {
+    Any,
+    #[cfg(target_os = "linux")]
+    SupersededIncremental,
+}
+
 #[derive(Default)]
 pub(super) struct TreeFlights(Mutex<BTreeMap<TreeId, Weak<TreeFlight>>>);
 
@@ -524,7 +531,7 @@ impl NativeStore {
         self.compose_leased_recipe(recipe, &leases)
     }
 
-    pub(super) fn compose_leased_recipe(
+    pub(crate) fn compose_leased_recipe(
         &self,
         recipe: &TreeRecipe,
         inputs: &BTreeMap<TreeId, Arc<TreeLease>>,
@@ -636,12 +643,31 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for inconsistent metadata or storage failure.
     pub fn evict_tree(&self, id: TreeId) -> Result<Eviction> {
+        self.evict_tree_impl(id, TreeEviction::Any)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn evict_retired_incremental(&self, id: TreeId) -> Result<Eviction> {
+        self.evict_tree_impl(id, TreeEviction::SupersededIncremental)
+    }
+
+    fn evict_tree_impl(&self, id: TreeId, mode: TreeEviction) -> Result<Eviction> {
         #[cfg(target_os = "linux")]
         self.drop_idle_views(Some(id))?;
         let Some(mut claim) = self.inner.claim_eviction(Root::Tree(id))? else {
             return Ok(Eviction::Pinned);
         };
         let write = self.inner.db.begin_write()?;
+        match mode {
+            TreeEviction::Any => {}
+            #[cfg(target_os = "linux")]
+            TreeEviction::SupersededIncremental => {
+                if !super::incremental::still_retired(&write, id)? {
+                    write.commit()?;
+                    return Ok(Eviction::Missing);
+                }
+            }
+        }
         let bytes = {
             let mut trees = write.open_table(TREES)?;
             let Some(record) = trees.remove(&id.0)? else {
@@ -687,6 +713,8 @@ impl NativeStore {
                 .checked_add(Self::detach_blobs(&write, &id.0, contents)?)
                 .context("tree eviction size overflow")?
         };
+        #[cfg(target_os = "linux")]
+        super::incremental::forget_tree(&write, id)?;
         write
             .open_table(USAGE)?
             .remove(&UsageRoot::Tree(id).key())?;
@@ -827,7 +855,18 @@ pub struct TreePin {
 impl Drop for TreePin {
     fn drop(&mut self) {
         match self.inner.lock_pins() {
-            Ok(mut pins) => release_pin(&mut pins.trees, &self.id),
+            Ok(mut pins) => {
+                release_pin(&mut pins.trees, &self.id);
+                #[cfg(target_os = "linux")]
+                if !pins.trees.contains_key(&self.id)
+                    && self
+                        .inner
+                        .incremental_retirement_pending
+                        .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    self.inner.space_wakeup.notify_one();
+                }
+            }
             Err(error) => log::error!("could not release native store tree lease: {error:#}"),
         }
     }
