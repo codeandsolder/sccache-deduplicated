@@ -49,14 +49,10 @@ impl TransferSlots {
     }
 
     async fn acquire(&self, check: &LeaseCheck<'_>) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        let mut acquire = std::pin::pin!(Arc::clone(&self.permits).acquire_owned());
-        loop {
-            check()?;
-            tokio::select! {
-                permit = &mut acquire => return Ok(permit?),
-                () = tokio::time::sleep(Duration::from_millis(50)) => {}
-            }
-        }
+        check()?;
+        let permit = Arc::clone(&self.permits).acquire_owned().await?;
+        check()?;
+        Ok(permit)
     }
 }
 
@@ -439,12 +435,6 @@ impl NativeCacheClient {
             "invalid native original archive offer"
         );
         let retained = matches!(&offer.route, PackageRoute::Retained(_));
-        let cancelled = async {
-            loop {
-                check()?;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        };
         let length = ArchiveLength::Exact(metadata.source.size);
         let prepared = store
             .await_package(
@@ -452,7 +442,7 @@ impl NativeCacheClient {
                 length,
                 limits,
                 deadline,
-                cancelled,
+                std::future::pending(),
             )
             .await?;
         check()?;
@@ -598,6 +588,7 @@ impl NativeCacheClient {
         let result = super::wait_for_worker_phase(
             (deadline, &|| lease.check()),
             "input staging",
+            lease.interrupted(),
             Box::pin(staging),
         )
         .await;
@@ -672,6 +663,7 @@ impl NativeCacheClient {
             super::wait_for_worker_phase(
                 (deadline, lease_check),
                 "incremental predecessor discovery",
+            lease.interrupted(),
                 Box::pin(self.control_with_timeout_async::<_, Vec<crate::build_runtime::IncrementalPredecessor>>(
                     "incremental_observe", &ticket, budget.min(self.timeout),
                 )),
@@ -679,6 +671,7 @@ impl NativeCacheClient {
             super::wait_for_worker_phase(
                 (deadline, lease_check),
                 "incremental seed delivery",
+            lease.interrupted(),
                 Box::pin(self.prepare_incremental_seed(ticket, identity, store, delivery, (deadline, check))),
             ),
         );
@@ -739,15 +732,11 @@ impl NativeCacheClient {
         let (tree, hit) = if let Some(tree) = cached {
             (tree, true)
         } else {
-            let cancelled = async {
-                loop {
-                    check()?;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            };
-            Box::pin(store.acquire_tree_async(id, deadline, cancelled, || {
-                self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
-            }))
+            Box::pin(
+                store.acquire_tree_async(id, deadline, std::future::pending(), || {
+                    self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
+                }),
+            )
             .await?
         };
         // Cold acquisition may race assignment/admission on another
@@ -780,8 +769,9 @@ impl NativeCacheClient {
         mut prepared: PreparedExecution,
         measured: MeasuredExecution,
         transport: Option<&PackageTransportTracker>,
-        check: &LeaseCheck<'_>,
+        lease: &WorkerLease,
     ) -> Result<CapturedExecution> {
+        let check = &|| lease.check();
         let ExecutionContext { ticket, .. } = context;
         let MeasuredExecution { captured, duration } = measured;
         check()?;
@@ -797,6 +787,7 @@ impl NativeCacheClient {
         super::wait_for_worker_phase(
             (deadline, check),
             "result publication",
+            lease.interrupted(),
             Box::pin(async {
                 // Compilation has finished. Publication needs the result descriptors,
                 // not leases over the compiler's input closure.
@@ -876,14 +867,10 @@ async fn pin_worker_inputs(
     transport: &PackageTransportTracker,
     check: &LeaseCheck<'_>,
 ) -> Result<ResidentInputs> {
-    let mut acquire = std::pin::pin!(Arc::clone(&transport.resident_slots).acquire_owned());
-    let permit = loop {
-        check()?;
-        tokio::select! {
-            permit = &mut acquire => break permit?,
-            () = tokio::time::sleep(Duration::from_millis(50)) => {}
-        }
-    };
+    check()?;
+    let permit = Arc::clone(&transport.resident_slots)
+        .acquire_owned()
+        .await?;
     check()?;
     let store = store.clone();
     let trees = request.input_trees.clone();
@@ -1035,6 +1022,17 @@ impl WorkerLease {
             .as_ref()
             .context("native worker lease already finished")?
             .check()
+    }
+
+    async fn interrupted(&self) -> anyhow::Error {
+        let Some(renewals) = self.renewals.as_ref() else {
+            return anyhow::anyhow!("native worker lease already finished");
+        };
+        tokio::select! {
+            biased;
+            () = self.cancelled.cancelled() => anyhow::anyhow!("native worker assignment cancelled"),
+            error = renewals.interrupted() => error,
+        }
     }
 
     fn start_early_publication(
@@ -1209,9 +1207,7 @@ impl CompletedWorker {
             Ok(captured) => {
                 lease
                     .client
-                    .publish_execution(context, prepared, captured, Some(transport), &|| {
-                        lease.check()
-                    })
+                    .publish_execution(context, prepared, captured, Some(transport), &lease)
                     .await
             }
             Err(error) => Err(error),

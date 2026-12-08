@@ -23,6 +23,7 @@ struct RenewalFailure {
 pub(super) struct Renewal {
     failure: Arc<Mutex<Option<RenewalFailure>>>,
     stop: CancellationToken,
+    ended: CancellationToken,
     task: Option<tokio::task::JoinHandle<Result<()>>>,
 }
 
@@ -101,7 +102,10 @@ impl Renewal {
         let stop = CancellationToken::new();
         let shared = Arc::clone(&failure);
         let cancelled = stop.clone();
+        let ended = CancellationToken::new();
+        let completion = ended.clone().drop_guard();
         let task = crate::http_client::io_runtime()?.spawn(async move {
+            let _completion = completion;
             tokio::select! {
                 biased;
                 result = renewal_loop(interval, timeout, renew) => {
@@ -120,6 +124,7 @@ impl Renewal {
         Ok(Self {
             failure,
             stop,
+            ended,
             task: Some(task),
         })
     }
@@ -139,10 +144,18 @@ impl Renewal {
         }
         drop(failure);
         ensure!(
-            self.stop.is_cancelled() || self.task.as_ref().is_none_or(|task| !task.is_finished()),
+            self.stop.is_cancelled() || !self.ended.is_cancelled(),
             "native renewal task terminated unexpectedly"
         );
         Ok(())
+    }
+
+    #[cfg(any(test, all(target_os = "linux", feature = "native-store")))]
+    pub(super) async fn interrupted(&self) -> anyhow::Error {
+        self.ended.cancelled().await;
+        self.check()
+            .err()
+            .unwrap_or_else(|| anyhow!("native renewal task terminated"))
     }
 
     pub(super) fn finish(self) -> Result<()> {
@@ -395,14 +408,10 @@ mod tests {
         let guard = Renewal::spawn(Duration::from_secs(15), Duration::from_secs(10), |_| {
             std::future::ready(Err(anyhow!("lost lease")))
         })?;
-        let start = std::time::Instant::now();
-        while guard.check().is_ok() {
-            ensure!(
-                start.elapsed() < Duration::from_secs(2),
-                "renewal rejection not observed"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let error = crate::http_client::io_runtime()?.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), guard.interrupted()).await
+        })?;
+        assert!(format!("{error:#}").contains("lost lease"));
         assert!(format!("{:#}", guard.finish().unwrap_err()).contains("lost lease"));
         Ok(())
     }

@@ -91,6 +91,7 @@ type LeaseCheck<'a> = dyn Fn() -> Result<()> + Sync + 'a;
 async fn wait_for_worker_phase<T>(
     (deadline, check): (Instant, &LeaseCheck<'_>),
     phase: &str,
+    interrupted: impl std::future::Future<Output = anyhow::Error> + Send,
     work: std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + '_>>,
 ) -> Result<T> {
     check()?;
@@ -98,15 +99,9 @@ async fn wait_for_worker_phase<T>(
         Instant::now() < deadline,
         "native {phase} deadline exceeded"
     );
-    let cancelled = async {
-        loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            check()?;
-        }
-    };
     tokio::select! {
         biased;
-        result = cancelled => result,
+        error = interrupted => Err(error),
         result = tokio::time::timeout_at(deadline.into(), work) => {
             result.with_context(|| format!("native {phase} deadline exceeded"))?
         }
@@ -776,12 +771,17 @@ impl NativeCacheClient {
             client: self.clone(),
             ticket,
         };
-        async {
-            let renewals = renewal::Renewal::start(self.clone(), ticket, delivery.renewal_interval)?;
-
-            let check = &|| { action_check()?; renewals.check() };
+        let renewals = renewal::Renewal::start(self.clone(), ticket, delivery.renewal_interval)?;
+        let work = async {
+            let check = &|| {
+                action_check()?;
+                renewals.check()
+            };
             check()?;
-            ensure!(read.manifest.id()? == id, "native tree download identity mismatch");
+            ensure!(
+                read.manifest.id()? == id,
+                "native tree download identity mismatch"
+            );
             let manifest = read.manifest;
             let reserved = {
                 let store = store.clone();
@@ -789,9 +789,16 @@ impl NativeCacheClient {
                 tokio::task::spawn_blocking(move || store.reserve_tree_upload(&manifest)).await??
             };
             let packages = match delivery.package_import {
-                Some(limits) if !reserved.missing().is_empty() => self.reconstruct_packages(
-                    ticket, reserved.missing(), store, (limits, delivery), (deadline, check)
-                ).await?,
+                Some(limits) if !reserved.missing().is_empty() => {
+                    self.reconstruct_packages(
+                        ticket,
+                        reserved.missing(),
+                        store,
+                        (limits, delivery),
+                        (deadline, check),
+                    )
+                    .await?
+                }
                 _ => Vec::new(),
             };
             let updated = {
@@ -801,17 +808,38 @@ impl NativeCacheClient {
             };
             drop(reserved);
             let raw_missing = updated.missing();
-            let acquired = self.acquire_missing_inputs(ticket, raw_missing, store, delivery, (deadline, check), on_tree).await?;
+            let acquired = self
+                .acquire_missing_inputs(
+                    ticket,
+                    raw_missing,
+                    store,
+                    delivery,
+                    (deadline, check),
+                    on_tree,
+                )
+                .await?;
             if log::log_enabled!(target: "native_cas_replay", log::Level::Trace) {
                 log::trace!(target: "native_cas_replay", "{}", serde_json::json!({
                     "kind": "tree_transfer", "tree": id, "raw_missing_blobs": raw_missing.len(),
                     "raw_missing_bytes": raw_missing.iter().map(|blob| u128::from(blob.size)).sum::<u128>(),
                 }));
             }
-            let tree = store.publish_tree_pinned_async(std::sync::Arc::unwrap_or_clone(manifest), Vec::new(), (acquired, packages, updated)).await?;
-            renewals.finish_async().await?;
+            let tree = store
+                .publish_tree_pinned_async(
+                    std::sync::Arc::unwrap_or_clone(manifest),
+                    Vec::new(),
+                    (acquired, packages, updated),
+                )
+                .await?;
             Ok(tree)
-        }.await
+        };
+        let tree = tokio::select! {
+            biased;
+            error = renewals.interrupted() => return Err(error),
+            result = Box::pin(work) => result?,
+        };
+        renewals.finish_async().await?;
+        Ok(tree)
     }
 
     /// Optional worker-to-worker seed delivery. Unlike required inputs,
@@ -836,9 +864,8 @@ impl NativeCacheClient {
             client: self.clone(),
             ticket,
         };
-        async {
-            let renewals =
-                renewal::Renewal::start(self.clone(), ticket, delivery.renewal_interval)?;
+        let renewals = renewal::Renewal::start(self.clone(), ticket, delivery.renewal_interval)?;
+        let work = async {
             let check = &|| {
                 action_check()?;
                 renewals.check()
@@ -904,13 +931,18 @@ impl NativeCacheClient {
                     reserved,
                 )
                 .await?;
-            // The verified local tree is independent of the remote lease now.
-            if let Err(error) = renewals.finish_async().await {
-                log::debug!("incremental source renewal ended after import: {error:#}");
-            }
             Ok(Some(tree))
+        };
+        let tree = tokio::select! {
+            biased;
+            error = renewals.interrupted() => return Err(error),
+            result = Box::pin(work) => result?,
+        };
+        // The verified local tree is independent of the remote lease now.
+        if let Err(error) = renewals.finish_async().await {
+            log::debug!("incremental source renewal ended after import: {error:#}");
         }
-        .await
+        Ok(tree)
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -1024,91 +1056,92 @@ impl NativeCacheClient {
         check()?;
         let manifest = crate::build_runtime::NativeStore::blob_retention_manifest(blob)?;
         let id = manifest.id()?;
-        let cancelled = async {
-            loop {
+        // The enclosing worker phase and tree lease own interruption.
+        let (lease, _) = Box::pin(store.acquire_tree_async(
+            id,
+            deadline,
+            std::future::pending(),
+            || async {
                 check()?;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        };
-        let (lease, _) = Box::pin(store.acquire_tree_async(id, deadline, cancelled, || async {
-            check()?;
-            let reservation = {
-                let store = store.clone();
-                let manifest = manifest.clone();
-                tokio::task::spawn_blocking(move || store.reserve_tree_upload(&manifest)).await??
-            };
-            if reservation.missing().is_empty() {
-                return store
-                    .publish_tree_pinned_async(manifest, Vec::new(), reservation)
-                    .await;
-            }
-            let rediscovered;
-            let plan = if local {
-                if let Some(staged) =
-                    Self::stage_local_projection(blob, store, delivery, check).await?
-                {
-                    return store
-                        .publish_tree_pinned_async(manifest, vec![staged], reservation)
-                        .await;
-                }
-                // The original owner lease may have closed between planning
-                // and staging. Rediscover ordinary exact sources before
-                // requesting any origin backfill.
-                rediscovered = self
-                    .source_plans_until("blob_sources", ticket, &[blob], Some(deadline))
-                    .await;
-                rediscovered.get(&blob.id)
-            } else {
-                plan
-            };
-            if let Some(staged) =
-                Box::pin(self.fetch_peer_input(blob, plan, store, transport, staging)).await?
-            {
-                return store
-                    .publish_tree_pinned_async(manifest, vec![staged], reservation)
-                    .await;
-            }
-            self.prefetch_inputs(ticket, vec![blob], staging).await?;
-            // Wait on publication of the exact digest in this worker's CAS.
-            // Re-discover peers periodically if the origin disappears or
-            // declines the locator; neither path uses a scheduler body relay.
-            loop {
-                check()?;
-                let wanted = BTreeMap::from([(blob.id, blob.size)]);
-                let wait = store.await_blobs(wanted, deadline, std::future::pending());
-                tokio::pin!(wait);
-                let pins = tokio::select! {
-                    pins = &mut wait => Some(pins?),
-                    () = tokio::time::sleep(Duration::from_secs(1)) => None,
+                let reservation = {
+                    let store = store.clone();
+                    let manifest = manifest.clone();
+                    tokio::task::spawn_blocking(move || store.reserve_tree_upload(&manifest))
+                        .await??
                 };
-                if let Some(pins) = pins {
+                if reservation.missing().is_empty() {
                     return store
-                        .publish_tree_pinned_async(manifest, Vec::new(), (pins, reservation))
+                        .publish_tree_pinned_async(manifest, Vec::new(), reservation)
                         .await;
                 }
-                check()?;
-                ensure!(
-                    Instant::now() < deadline,
-                    "native input staging deadline exceeded for {blob:?}"
-                );
-                let plans = self
-                    .source_plans_until("blob_sources", ticket, &[blob], Some(deadline))
-                    .await;
-                if let Some(staged) = Box::pin(self.fetch_peer_input(
-                    blob,
-                    plans.get(&blob.id),
-                    store,
-                    transport,
-                    staging,
-                ))
-                .await?
+                let rediscovered;
+                let plan = if local {
+                    if let Some(staged) =
+                        Self::stage_local_projection(blob, store, delivery, check).await?
+                    {
+                        return store
+                            .publish_tree_pinned_async(manifest, vec![staged], reservation)
+                            .await;
+                    }
+                    // The original owner lease may have closed between planning
+                    // and staging. Rediscover ordinary exact sources before
+                    // requesting any origin backfill.
+                    rediscovered = self
+                        .source_plans_until("blob_sources", ticket, &[blob], Some(deadline))
+                        .await;
+                    rediscovered.get(&blob.id)
+                } else {
+                    plan
+                };
+                if let Some(staged) =
+                    Box::pin(self.fetch_peer_input(blob, plan, store, transport, staging)).await?
                 {
                     return store
                         .publish_tree_pinned_async(manifest, vec![staged], reservation)
                         .await;
                 }
-            }
-        }))
+                self.prefetch_inputs(ticket, vec![blob], staging).await?;
+                // Wait on publication of the exact digest in this worker's CAS.
+                // Re-discover peers periodically if the origin disappears or
+                // declines the locator; neither path uses a scheduler body relay.
+                loop {
+                    check()?;
+                    let wanted = BTreeMap::from([(blob.id, blob.size)]);
+                    let wait = store.await_blobs(wanted, deadline, std::future::pending());
+                    tokio::pin!(wait);
+                    let pins = tokio::select! {
+                        pins = &mut wait => Some(pins?),
+                        () = tokio::time::sleep(Duration::from_secs(1)) => None,
+                    };
+                    if let Some(pins) = pins {
+                        return store
+                            .publish_tree_pinned_async(manifest, Vec::new(), (pins, reservation))
+                            .await;
+                    }
+                    check()?;
+                    ensure!(
+                        Instant::now() < deadline,
+                        "native input staging deadline exceeded for {blob:?}"
+                    );
+                    let plans = self
+                        .source_plans_until("blob_sources", ticket, &[blob], Some(deadline))
+                        .await;
+                    if let Some(staged) = Box::pin(self.fetch_peer_input(
+                        blob,
+                        plans.get(&blob.id),
+                        store,
+                        transport,
+                        staging,
+                    ))
+                    .await?
+                    {
+                        return store
+                            .publish_tree_pinned_async(manifest, vec![staged], reservation)
+                            .await;
+                    }
+                }
+            },
+        ))
         .await?;
         // The returned lease pins content even if the worker followed an
         // existing acquisition instead of producing it itself.
@@ -1639,22 +1672,24 @@ async fn staging_control_bounds_stalled_attempts_and_reports_recovery() -> Resul
 #[cfg(all(test, target_os = "linux", feature = "native-store"))]
 #[tokio::test]
 async fn worker_phase_interrupts_stalled_work_on_lease_cancellation() -> Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let cancelled = AtomicBool::new(false);
-    let check = || {
-        ensure!(!cancelled.load(Ordering::Acquire), "worker lease cancelled");
-        Ok(())
-    };
     for phase in ["input staging", "result publication"] {
-        cancelled.store(false, Ordering::Release);
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        let check = || {
+            ensure!(!cancelled.is_cancelled(), "worker lease cancelled");
+            Ok(())
+        };
         let work = wait_for_worker_phase::<()>(
             (Instant::now() + Duration::from_secs(30), &check),
             phase,
+            async {
+                cancelled.cancelled().await;
+                anyhow::anyhow!("worker lease cancelled")
+            },
             Box::pin(std::future::pending()),
         );
         let cancel = async {
             tokio::task::yield_now().await;
-            cancelled.store(true, Ordering::Release);
+            cancelled.cancel();
         };
         let (result, ()) =
             tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(work, cancel) })
@@ -1664,6 +1699,7 @@ async fn worker_phase_interrupts_stalled_work_on_lease_cancellation() -> Result<
     let result = wait_for_worker_phase::<()>(
         (Instant::now() + Duration::from_millis(20), &|| Ok(())),
         "result publication",
+        std::future::pending(),
         Box::pin(std::future::pending()),
     )
     .await;
