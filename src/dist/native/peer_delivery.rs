@@ -13,7 +13,7 @@ use super::{BlobSourceRequest, NativeCacheClient, codec};
 use crate::{
     build_runtime::{
         BlobEncoding, BlobRef, ContentId,
-        wire::{BlobSource, BlobSourcePlan, MAX_BLOB_SOURCES, MAX_SOURCE_BATCH, Ticket},
+        wire::{BlobSource, BlobSourcePlan, MAX_SOURCE_BATCH, Ticket},
     },
     dist::{
         cluster::AsyncResponseReader,
@@ -324,13 +324,10 @@ impl NativeCacheClient {
                 .await;
             match reply {
                 Ok(reply) => {
-                    for plan in reply {
-                        if batch.contains(&plan.blob)
-                            && plan.sources.len() <= MAX_BLOB_SOURCES
-                            && plan.sources.iter().all(|source| source.routes.valid())
-                        {
-                            plans.insert(plan.blob.id, plan);
-                        }
+                    if let Err(error) = BlobSourcePlan::validate_reply(batch, &reply) {
+                        debug!("invalid native peer source reply: {error:#}");
+                    } else {
+                        plans.extend(reply.into_iter().map(|plan| (plan.blob.id, plan)));
                     }
                 }
                 Err(error) => debug!("native peer source discovery unavailable: {error:#}"),
@@ -1220,14 +1217,8 @@ impl NativeCacheClient {
             }
             match reply {
                 Ok(plans) => {
-                    anyhow::ensure!(plans.len() == 1, "invalid owner source reply count");
+                    BlobSourcePlan::validate_reply(&[blob], &plans)?;
                     let plan = &plans[0];
-                    anyhow::ensure!(
-                        plan.blob == blob
-                            && plan.sources.len() <= MAX_BLOB_SOURCES
-                            && plan.sources.iter().all(|source| source.routes.valid()),
-                        "invalid worker-owned content source reply"
-                    );
                     #[cfg(all(feature = "dist-client", feature = "dist-server"))]
                     if destination.is_none()
                         && let Some((timing, file)) =

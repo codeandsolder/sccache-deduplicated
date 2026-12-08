@@ -9,7 +9,7 @@ use std::{
 use super::{NativeCacheClient, PackageTransportTracker};
 use crate::build_runtime::{
     BlobRef, ContentId, NativeStore, TreeLease, TreeManifest, UploadReservation,
-    wire::{BlobSourcePlan, MAX_BLOB_SOURCES, ReplicaPull, ReplicaReply},
+    wire::{BlobSourcePlan, ReplicaPull, ReplicaReply},
 };
 use anyhow::{Context, Result, ensure};
 
@@ -179,11 +179,7 @@ fn validate_offer(offer: &ReplicaPull, max_bytes: u64) -> Result<BTreeMap<Conten
     let mut closure = BTreeMap::new();
     let mut total = 0_u64;
     for plan in &offer.plans {
-        ensure!(
-            plan.sources.len() <= MAX_BLOB_SOURCES
-                && plan.sources.iter().all(|source| source.routes.valid()),
-            "invalid replica source routes"
-        );
+        plan.validate()?;
         ensure!(
             closure.insert(plan.blob.id, plan.blob.size).is_none(),
             "duplicate replica blob"

@@ -135,6 +135,36 @@ impl BlobRef {
     }
 }
 
+/// Validate an exact, duplicate-free request against a declared content closure.
+/// A request cannot widen authority or charge the same digest twice.
+/// Empty subsets are valid; operation-specific admission limits are separate.
+///
+/// # Errors
+/// A digest is undeclared, has a conflicting length, or is repeated.
+pub fn validate_blob_subset(
+    declared: &BTreeMap<ContentId, u64>,
+    requested: &[BlobRef],
+) -> Result<()> {
+    ensure!(
+        requested.len() <= declared.len(),
+        "content subset exceeds declaration"
+    );
+    let mut seen = BTreeSet::new();
+    for blob in requested {
+        ensure!(
+            declared.get(&blob.id) == Some(&blob.size),
+            "undeclared or incorrect content reference {:?}",
+            blob.id
+        );
+        ensure!(
+            seen.insert(blob.id),
+            "duplicate content reference {:?}",
+            blob.id
+        );
+    }
+    Ok(())
+}
+
 /// Distinguish invalid immutable bytes from interrupted streams and storage errors.
 #[derive(Debug)]
 pub enum BlobIntegrityError {
@@ -438,6 +468,34 @@ pub fn typed_digest(domain: &[u8], value: &impl Serialize) -> Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subset_authority_requires_exact_unique_content() -> Result<()> {
+        let a = BlobRef {
+            id: ContentId::of(b"a"),
+            size: 1,
+        };
+        let b = BlobRef {
+            id: ContentId::of(b"bb"),
+            size: 2,
+        };
+        let declared = BTreeMap::from([(a.id, a.size), (b.id, b.size)]);
+        validate_blob_subset(&declared, &[])?;
+        validate_blob_subset(&declared, &[b, a])?;
+        assert!(validate_blob_subset(&declared, &[a, a]).is_err());
+        assert!(validate_blob_subset(&declared, &[BlobRef { size: 2, ..a }]).is_err());
+        assert!(
+            validate_blob_subset(
+                &declared,
+                &[BlobRef {
+                    id: ContentId::of(b"c"),
+                    size: 1
+                }]
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn component_identity_is_order_independent_and_schema_sensitive() -> Result<()> {

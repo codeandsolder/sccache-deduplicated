@@ -774,13 +774,10 @@ impl NativeCacheClient {
         let renewals = renewal::Renewal::start_tree(self.clone(), offer.ticket, renewal_interval)?;
         let result = (|| {
             ensure!(offer.id == id, "native tree offer identity mismatch");
-            let mut seen = std::collections::BTreeSet::new();
+            crate::build_runtime::validate_blob_subset(&blobs, &offer.missing)
+                .context("invalid scheduler tree offer content")?;
             for &blob in &offer.missing {
                 renewals.check()?;
-                ensure!(
-                    blobs.get(&blob.id) == Some(&blob.size) && seen.insert(blob.id),
-                    "scheduler requested undeclared or duplicate input content"
-                );
                 upload(&offer, blob)?;
             }
             ensure!(
