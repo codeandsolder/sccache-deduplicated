@@ -15,13 +15,6 @@ use crate::{
 
 const CONTROL_BYTES: u64 = 16 * 1024 * 1024;
 
-fn joined(prefix: &TreePath, path: &[u8]) -> Result<TreePath> {
-    let mut bytes = prefix.as_bytes().to_vec();
-    bytes.push(b'/');
-    bytes.extend_from_slice(path);
-    TreePath::new(bytes)
-}
-
 fn control(package: &TreeLease, path: &TreePath) -> Result<Vec<u8>> {
     let manifest = package.manifest();
     let entry = manifest
@@ -62,7 +55,7 @@ fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 fn selections(package: &TreeLease, component: &TreePath) -> Result<BTreeMap<TreePath, bool>> {
-    let bytes = control(package, &joined(component, b"manifest.in")?)?;
+    let bytes = control(package, &component.join(b"manifest.in")?)?;
     let mut selections = BTreeMap::new();
     for line in lines(&bytes) {
         let (directory, path) = if let Some(path) = line.strip_prefix(b"file:") {
@@ -73,7 +66,7 @@ fn selections(package: &TreeLease, component: &TreePath) -> Result<BTreeMap<Tree
             anyhow::bail!("unsupported Rust installer manifest directive");
         };
         let path = TreePath::new(path.to_vec())?;
-        let full = joined(component, path.as_bytes())?;
+        let full = component.join(path.as_bytes())?;
         let entry = package
             .manifest()
             .entries
@@ -97,14 +90,8 @@ fn selections(package: &TreeLease, component: &TreePath) -> Result<BTreeMap<Tree
 fn selected(path: &TreePath, selections: &BTreeMap<TreePath, bool>) -> bool {
     selections.contains_key(path)
         || path
-            .as_bytes()
-            .iter()
-            .enumerate()
-            .filter(|(_, byte)| **byte == b'/')
-            .any(|(index, _)| {
-                TreePath::new(path.as_bytes()[..index].to_vec())
-                    .is_ok_and(|parent| selections.get(&parent) == Some(&true))
-            })
+            .ancestors()
+            .any(|parent| selections.get(parent) == Some(&true))
 }
 
 fn component_tree(
@@ -114,16 +101,7 @@ fn component_tree(
 ) -> Result<TreeManifest> {
     let selections = selections(package, component)?;
     let mut paths = BTreeMap::new();
-    let mut prefix = component.as_bytes().to_vec();
-    prefix.push(b'/');
-    let bounds = (
-        std::ops::Bound::Included(prefix.as_slice()),
-        std::ops::Bound::Unbounded,
-    );
-    for (path, _) in package.manifest().entries.range::<[u8], _>(bounds) {
-        let Some(local) = path.as_bytes().strip_prefix(prefix.as_slice()) else {
-            break;
-        };
+    for (path, _, local) in component.descendants(&package.manifest().entries) {
         let local = TreePath::new(local.to_vec())?;
         if selected(&local, &selections) {
             paths.insert(path, local);
@@ -136,13 +114,8 @@ fn component_tree(
     project_entries(package.manifest(), &paths, &mut manifest)?;
     let mut parents = BTreeSet::new();
     for (path, entry) in &mut manifest.entries {
-        for (index, _) in path
-            .as_bytes()
-            .iter()
-            .enumerate()
-            .filter(|(_, byte)| **byte == b'/')
-        {
-            parents.insert(TreePath::new(path.as_bytes()[..index].to_vec())?);
+        for parent in path.ancestors() {
+            parents.insert(TreePath::new(parent.to_vec())?);
         }
         match entry {
             TreeEntry::File { metadata, .. } => {
@@ -192,12 +165,12 @@ impl NativeStore {
             matches!(entry, TreeEntry::Directory(_)) && roots.next().is_none(),
             "Rust installer must have exactly one package directory"
         );
-        let version = control(package, &joined(root, b"rust-installer-version")?)?;
+        let version = control(package, &root.join(b"rust-installer-version")?)?;
         ensure!(
             version == b"3" || version == b"3\n",
             "unsupported Rust installer version"
         );
-        let bytes = control(package, &joined(root, b"components")?)?;
+        let bytes = control(package, &root.join(b"components")?)?;
         let mut manifests = BTreeMap::new();
         for name in lines(&bytes) {
             let name = std::str::from_utf8(name)?;
@@ -206,7 +179,7 @@ impl NativeStore {
                 !manifests.contains_key(name),
                 "duplicate installer component"
             );
-            let component = joined(root, name.as_bytes())?;
+            let component = root.join(name.as_bytes())?;
             let manifest = component_tree(package, &component, directories)?;
             manifests.insert(name.to_owned(), manifest);
         }
