@@ -124,7 +124,7 @@ mod tree;
 pub mod wire;
 pub use identity::{
     ActionFingerprint, ActionKey, ActionMode, Artifact, BlobIntegrityError, BlobRef, ContentId,
-    OutputKind, ResultId, ResultManifest,
+    OutputKind, ResultId, ResultManifest, validate_blob_subset,
 };
 pub use tree::{TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
 

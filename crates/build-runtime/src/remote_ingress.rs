@@ -1,6 +1,6 @@
 //! Scheduler metadata for direct worker tree ingestion. No CAS handle.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     future::Future,
     pin::Pin,
     sync::{
@@ -124,16 +124,8 @@ fn validate_offer(
         offer.ticket == ticket && offer.id == manifest.id(),
         "invalid worker tree offer identity"
     );
-    let blobs = manifest.blobs();
-    let mut seen = BTreeSet::new();
-    ensure!(
-        offer
-            .missing
-            .iter()
-            .all(|blob| blobs.get(&blob.id) == Some(&blob.size) && seen.insert(blob.id)),
-        "worker requested undeclared tree content"
-    );
-    Ok(())
+    crate::validate_blob_subset(manifest.blobs(), &offer.missing)
+        .context("invalid worker tree offer content")
 }
 
 impl Entry {

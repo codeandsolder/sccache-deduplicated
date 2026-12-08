@@ -1676,13 +1676,8 @@ impl NativeSessions {
         {
             let mut state = Self::lock(&session)?;
             let delivery = self.tree_reader(&mut state, reader)?;
-            let blobs = delivery.input.blobs();
-            let mut seen = BTreeSet::new();
-            ensure!(
-                missing.len() <= blobs.len() && missing.iter().all(|blob|
-                    blobs.get(&blob.id) == Some(&blob.size) && seen.insert(blob.id)),
-                "package request contains undeclared or duplicate content"
-            );
+            crate::validate_blob_subset(delivery.input.blobs(), missing)
+                .context("invalid package request content")?;
             drop(state);
         }
         let (catalog, mut owners) = self
@@ -2008,13 +2003,8 @@ impl NativeSessions {
             drop(state);
             result
         };
-        let mut blobs = BTreeSet::new();
-        for blob in &missing {
-            ensure!(
-                input.blobs().get(&blob.id) == Some(&blob.size) && blobs.insert(blob.id),
-                "undeclared or duplicate input prefetch"
-            );
-        }
+        crate::validate_blob_subset(input.blobs(), &missing)
+            .context("invalid input prefetch content")?;
         let session = self.get(action)?;
         let mut state = Self::lock(&session)?;
         let action = self.pending_worker(&mut state, reader)?;
