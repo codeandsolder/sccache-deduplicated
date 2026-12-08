@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::File,
+    hash::Hash,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
@@ -47,29 +48,75 @@ pub(super) struct DigestInput<'a> {
     pub version: &'a Stat,
 }
 
-#[derive(Default)]
-struct Entries {
-    by_path: HashMap<PathBuf, Slot>,
-    order: VecDeque<PathBuf>,
+// The installed-path single-flight slots and scoped descriptor observations
+// have different values and ownership, but the same bounded FIFO policy.
+struct BoundedEntries<K, V> {
+    values: HashMap<K, V>,
+    order: VecDeque<K>,
 }
 
-impl Entries {
-    fn slot(&mut self, path: &Path, capacity: NonZeroUsize) -> Result<Slot> {
-        if let Some(slot) = self.by_path.get(path) {
-            return Ok(Arc::clone(slot));
+impl<K, V> Default for BoundedEntries<K, V> {
+    fn default() -> Self {
+        Self {
+            values: HashMap::new(),
+            order: VecDeque::new(),
         }
-        if self.by_path.len() >= capacity.get() {
+    }
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedEntries<K, V> {
+    fn insert_new(&mut self, key: K, value: V, capacity: NonZeroUsize) -> Result<()> {
+        anyhow::ensure!(
+            !self.values.contains_key(&key),
+            "duplicate digest memo entry"
+        );
+        if self.values.len() >= capacity.get() {
             let oldest = self
                 .order
                 .pop_front()
-                .context("source digest index out of sync")?;
-            self.by_path.remove(&oldest);
+                .context("digest memo index out of sync")?;
+            self.values
+                .remove(&oldest)
+                .context("missing digest memo entry")?;
         }
-        let slot = Arc::new(Mutex::new(None));
-        self.order.push_back(path.to_owned());
-        self.by_path.insert(path.to_owned(), Arc::clone(&slot));
-        Ok(slot)
+        self.order.push_back(key.clone());
+        self.values.insert(key, value);
+        Ok(())
     }
+}
+
+#[derive(Default)]
+struct ReuseCounters {
+    hits: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl ReuseCounters {
+    fn record(&self, blob: BlobRef) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(blob.size, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+        )
+    }
+}
+
+fn open_installed(path: &Path) -> Result<(PathBuf, File, Stat)> {
+    let path = path.canonicalize()?;
+    let (file, version) = super::open_source(&path)?;
+    Ok((path, file, version))
+}
+
+fn verify_digest_size(version: &Stat, blob: BlobRef) -> Result<()> {
+    anyhow::ensure!(
+        blob.size == u64::try_from(version.st_size)?,
+        "descriptor digest size mismatch"
+    );
+    Ok(())
 }
 
 /// Cache file digests, not bytes, for quiescent, trusted installed tools.
@@ -78,11 +125,10 @@ impl Entries {
 /// identity reliably. Do not use this for mutable build-source files.
 pub struct SourceDigestCache {
     capacity: NonZeroUsize,
-    entries: Mutex<Entries>,
+    entries: Mutex<BoundedEntries<PathBuf, Slot>>,
     catalog_paths: Vec<PathBuf>,
     attested: OnceLock<BTreeMap<PathBuf, AttestedFile>>,
-    catalog_hits: AtomicU64,
-    catalog_bytes: AtomicU64,
+    catalog_reuse: ReuseCounters,
     descriptor_provider: Option<DescriptorDigestProvider>,
 }
 
@@ -91,11 +137,10 @@ impl SourceDigestCache {
     pub fn new(capacity: NonZeroUsize) -> Self {
         Self {
             capacity,
-            entries: Mutex::new(Entries::default()),
+            entries: Mutex::default(),
             catalog_paths: Vec::new(),
             attested: OnceLock::new(),
-            catalog_hits: AtomicU64::new(0),
-            catalog_bytes: AtomicU64::new(0),
+            catalog_reuse: ReuseCounters::default(),
             descriptor_provider: None,
         }
     }
@@ -160,8 +205,7 @@ impl SourceDigestCache {
         let blob =
             installation::lookup(self.attestations(), input.path, input.file, input.version)?;
         if let Some(blob) = blob {
-            self.catalog_hits.fetch_add(1, Ordering::Relaxed);
-            self.catalog_bytes.fetch_add(blob.size, Ordering::Relaxed);
+            self.catalog_reuse.record(blob);
         }
         Ok(blob)
     }
@@ -169,10 +213,7 @@ impl SourceDigestCache {
     /// Count file hashes and bytes avoided by verified installation metadata.
     #[must_use = "reports reused verified package file digests"]
     pub fn catalog_hits(&self) -> (u64, u64) {
-        (
-            self.catalog_hits.load(Ordering::Relaxed),
-            self.catalog_bytes.load(Ordering::Relaxed),
-        )
+        self.catalog_reuse.snapshot()
     }
 
     /// Hash an installed regular file through the same memo used by mapped
@@ -180,8 +221,7 @@ impl SourceDigestCache {
     /// # Errors
     /// Returns an error for invalid or unstable file contents.
     pub fn file_digest(&self, path: &Path) -> Result<BlobRef> {
-        let path = path.canonicalize()?;
-        let (file, version) = super::open_source(&path)?;
+        let (path, file, version) = open_installed(path)?;
         self.digest(&path, &file, &version)
     }
 
@@ -198,11 +238,7 @@ impl SourceDigestCache {
         for chunk in paths.chunks(MAX_DESCRIPTOR_DIGEST_BATCH) {
             let opened = chunk
                 .iter()
-                .map(|path| {
-                    let path = path.canonicalize()?;
-                    let (file, version) = super::open_source(&path)?;
-                    Ok((path, file, version))
-                })
+                .map(|path| open_installed(path))
                 .collect::<Result<Vec<_>>>()?;
             let inputs = opened
                 .iter()
@@ -310,11 +346,15 @@ impl SourceDigestCache {
         indices
             .into_iter()
             .map(|(index, mature)| {
-                Ok((
-                    index,
-                    entries.slot(inputs[index].path, self.capacity)?,
-                    mature,
-                ))
+                let path = inputs[index].path;
+                let slot = if let Some(slot) = entries.values.get(path) {
+                    Arc::clone(slot)
+                } else {
+                    let slot = Arc::new(Mutex::new(None));
+                    entries.insert_new(path.to_owned(), Arc::clone(&slot), self.capacity)?;
+                    slot
+                };
+                Ok((index, slot, mature))
             })
             .collect()
     }
@@ -405,10 +445,7 @@ impl SourceDigestCache {
                 let index = slots[position].0;
                 let input = &inputs[index];
                 unchanged(input.version, &fstat(input.file)?)?;
-                anyhow::ensure!(
-                    blob.size == u64::try_from(input.version.st_size)?,
-                    "descriptor digest size mismatch"
-                );
+                verify_digest_size(input.version, blob)?;
                 *guards[position] = Some((*input.version, blob));
                 output[index] = Some(blob);
             }
@@ -472,11 +509,7 @@ pub fn hash_descriptor(file: &File) -> Result<BlobRef> {
 
 type DescriptorKey = (ContentId, FileVersion);
 
-#[derive(Default)]
-struct DescriptorEntries {
-    values: HashMap<DescriptorKey, Option<BlobRef>>,
-    order: VecDeque<DescriptorKey>,
-}
+type DescriptorEntries = BoundedEntries<DescriptorKey, Option<BlobRef>>;
 
 /// A bounded memo shared by trusted credential-isolated executors.
 ///
@@ -621,10 +654,7 @@ impl DescriptorMemo {
     // Only called after validation of the version on the pinned inode or
     // its verified readable descriptor.
     fn remember_verified(&self, probe: &DescriptorProbe, blob: BlobRef) -> Result<()> {
-        anyhow::ensure!(
-            blob.size == u64::try_from(probe.version.st_size)?,
-            "descriptor digest size mismatch"
-        );
+        verify_digest_size(&probe.version, blob)?;
         if !probe.mature {
             return Ok(());
         }
@@ -639,17 +669,7 @@ impl DescriptorMemo {
             }
             return Ok(());
         }
-        if entries.values.len() >= self.capacity.get() {
-            let oldest = entries
-                .order
-                .pop_front()
-                .context("descriptor memo index out of sync")?;
-            entries.values.remove(&oldest);
-        }
-        entries.values.insert(probe.key, Some(blob));
-        entries.order.push_back(probe.key);
-        drop(entries);
-        Ok(())
+        entries.insert_new(probe.key, Some(blob), self.capacity)
     }
 }
 
@@ -665,10 +685,8 @@ impl Default for DescriptorMemo {
 #[derive(Default)]
 pub struct InvocationDigests {
     memo: DescriptorMemo,
-    hits: AtomicU64,
-    reused_bytes: AtomicU64,
-    catalog_hits: AtomicU64,
-    catalog_bytes: AtomicU64,
+    reuse: ReuseCounters,
+    catalog_reuse: ReuseCounters,
 }
 
 impl InvocationDigests {
@@ -699,30 +717,22 @@ impl InvocationDigests {
     /// the request (not by the independent installation digest catalog).
     #[must_use = "reports avoided source reads"]
     pub fn reuse(&self) -> (u64, u64) {
-        (
-            self.hits.load(Ordering::Relaxed),
-            self.reused_bytes.load(Ordering::Relaxed),
-        )
+        self.reuse.snapshot()
     }
 
     /// Installation attestations actually consulted during this invocation.
     /// A subsequent descriptor-memo hit is counted separately by `reuse()`.
     #[must_use = "reports invocation-local reuse of verified installation metadata"]
     pub fn catalog_reuse(&self) -> (u64, u64) {
-        (
-            self.catalog_hits.load(Ordering::Relaxed),
-            self.catalog_bytes.load(Ordering::Relaxed),
-        )
+        self.catalog_reuse.snapshot()
     }
 
     fn record_catalog_reuse(&self, blob: BlobRef) {
-        self.catalog_hits.fetch_add(1, Ordering::Relaxed);
-        self.catalog_bytes.fetch_add(blob.size, Ordering::Relaxed);
+        self.catalog_reuse.record(blob);
     }
 
     fn record_reuse(&self, blob: BlobRef) {
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        self.reused_bytes.fetch_add(blob.size, Ordering::Relaxed);
+        self.reuse.record(blob);
     }
 }
 
@@ -781,6 +791,13 @@ mod tests {
             let (second, _) = open_source(&path)?;
             assert_eq!(memo.probe(scope, &second)?.1, Some(expected));
             assert!(memo.probe(unrelated, &second)?.1.is_none());
+            let (probe, _) = memo.probe(scope, &second)?;
+            let wrong = BlobRef {
+                id: ContentId::of(b"not the actual contents"),
+                ..expected
+            };
+            assert!(memo.remember(&probe, &second, wrong).is_err());
+            assert!(memo.probe(scope, &second)?.1.is_none());
             let (other, _) = open_source(&other)?;
             let (probe, hit) = memo.probe(scope, &other)?;
             assert!(hit.is_none());
