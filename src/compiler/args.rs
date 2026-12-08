@@ -139,6 +139,27 @@ impl<T: ArgumentValue> Argument<T> {
         }
     }
 
+    /// Short options use the concatenated form where both forms are supported;
+    /// long options use separated operands. Fixed dispositions stay unchanged.
+    pub fn normalize_short_option(self) -> Self {
+        let disposition = match self.flag_str() {
+            Some(flag) if flag.len() == 2 => NormalizedDisposition::Concatenated,
+            _ => NormalizedDisposition::Separated,
+        };
+        self.normalize(disposition)
+    }
+
+    /// A separable option value may be interpreted as a response file by
+    /// drivers that support this syntax. Fixed concatenation is literal.
+    pub fn has_at_prefixed_separable_value(&self) -> bool {
+        matches!(
+            self,
+            Self::WithValue(_, value, ArgDisposition::Separated
+                | ArgDisposition::CanBeConcatenated(_) | ArgDisposition::CanBeSeparated(_))
+                if value.clone().into_arg_os_string().starts_with("@")
+        )
+    }
+
     /// Borrow the option name or the unchanged positional/unknown argument.
     /// This deliberately does not serialize a known option's value.
     pub fn flag_or_raw(&self) -> &OsStr {

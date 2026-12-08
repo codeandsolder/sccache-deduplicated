@@ -13,147 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{
-    compiler::{
-        ColorMode, CompilerArguments, Language,
-        args::{
-            ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, Argument, FromArg, IntoArg,
-            NormalizedDisposition, PathTransformerFn, SearchableArgInfo,
-        },
-        c::{
-            ArtifactDescriptor, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
-            ParsedArguments,
-        },
-    },
-    errors::Result,
-    mock_command::{CommandCreatorSync, RunCommand},
-    util::run_input_output,
-};
-use async_trait::async_trait;
-use futures::TryFutureExt;
-use log::Level::Trace;
-use std::{
-    collections::HashMap,
-    ffi::OsString,
-    path::{Path, PathBuf},
-    process,
-};
-
-#[derive(Clone, Debug)]
-pub struct TaskingVX;
-
-#[async_trait]
-impl CCompilerImpl for TaskingVX {
-    fn kind(&self) -> CCompilerKind {
-        CCompilerKind::TaskingVX
-    }
-
-    fn plusplus(&self) -> bool {
-        false
-    }
-
-    fn version(&self) -> Option<String> {
-        None
-    }
-
-    fn parse_arguments(
-        &self,
-        arguments: &[OsString],
-        cwd: &Path,
-        _env_vars: &[(OsString, OsString)],
-    ) -> CompilerArguments<ParsedArguments> {
-        parse_arguments(arguments, cwd, ARGS)
-    }
-
-    async fn preprocess<T>(&self, context: CPreprocessContext<'_, T>) -> Result<process::Output>
-    where
-        T: CommandCreatorSync,
-    {
-        let CPreprocessContext {
-            creator,
-            executable,
-            parsed_args,
-            cwd,
-            env_vars,
-            ..
-        } = context;
-        let mut preprocess = creator.clone().new_command_sync(executable);
-        preprocess
-            .arg("-E")
-            .arg(&parsed_args.input)
-            .args(&parsed_args.preprocessor_args)
-            .args(&parsed_args.common_args)
-            .env_clear()
-            .envs(env_vars.to_vec())
-            .current_dir(cwd);
-
-        if log_enabled!(Trace) {
-            trace!("preprocess: {preprocess:?}");
-        }
-
-        let preprocess = run_input_output(preprocess, None);
-
-        // Tasking can produce a dep file while preprocessing, BUT if this is
-        // enabled the preprocessor output is discarded. Run depfile generation
-        // first and preprocessing for hash generation afterwards.
-        //
-        // From: TASKING  VX-toolset for TriCore User Guide
-        // With --preprocess=+make the compiler
-        // will generate dependency lines that can be used in a Makefile. The
-        // preprocessor output is discarded. The default target name is the basename
-        // of the input file, with the extension .o. With the option --make-target
-        // you can specify a target name which overrules the default target name.
-
-        if let Some(ref depfile) = parsed_args.depfile {
-            let mut generate_depfile = creator.clone().new_command_sync(executable);
-            generate_depfile
-                .arg("-Em")
-                .arg("-o")
-                .arg(depfile)
-                .arg(&parsed_args.input)
-                .args(&parsed_args.preprocessor_args)
-                .args(&parsed_args.common_args)
-                .env_clear()
-                .envs(env_vars.to_vec())
-                .current_dir(cwd);
-
-            if log_enabled!(Trace) {
-                trace!("dep file generation: {generate_depfile:?}");
-            }
-            let generate_depfile = run_input_output(generate_depfile, None);
-            generate_depfile.and_then(|_| preprocess).await
-        } else {
-            preprocess.await
-        }
-    }
-
-    fn generate_native_command(
-        &self,
-        _context: CCompileContext<'_>,
-    ) -> Result<crate::compiler::NativeCommand> {
-        Err(crate::errors::anyhow!(
-            "compiler has no native worker planner"
-        ))
-    }
-}
-
-ArgData! { pub
-    DoCompilation,
-    NotCompilationFlag,
-    NotCompilation(OsString),
-    Output(PathBuf),
-    PassThrough(OsString),
-    PreprocessorArgument(OsString),
-    PreprocessorArgumentPath(PathBuf),
-    DepFile(PathBuf),
-    TooHardFlag,
-    TooHard(OsString),
-}
-
-use self::ArgData::{
+use crate::compiler::args::{ArgDisposition, ArgInfo, FromArg};
+use crate::compiler::embedded_c::ArgData;
+use crate::compiler::embedded_c::ArgData::{
     DepFile, DoCompilation, NotCompilation, NotCompilationFlag, Output, PassThrough,
     PreprocessorArgument, PreprocessorArgumentPath, TooHard, TooHardFlag,
 };
+use std::{ffi::OsString, path::PathBuf};
 
 pub static ARGS: &[ArgInfo<ArgData>] = &[
     take_arg!(
@@ -203,158 +69,19 @@ pub static ARGS: &[ArgInfo<ArgData>] = &[
     take_arg!("-o", PathBuf, Separated, Output),
 ];
 
-/// Parse `arguments`, determining whether it is supported.
-///
-/// If any of the entries in `arguments` result in a compilation that
-/// cannot be cached, return `CompilerArguments::CannotCache`.
-/// If the commandline described by `arguments` is not compilation,
-/// return `CompilerArguments::NotCompilation`.
-/// Otherwise, return `CompilerArguments::Ok(ParsedArguments)`, with
-/// the `ParsedArguments` struct containing information parsed from
-/// `arguments`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass argument parser keeps interdependent flag state and ordering visible; splitting would require a state bag threaded through helpers"
-)]
-fn parse_arguments<S>(
-    arguments: &[OsString],
-    _cwd: &Path,
-    arg_info: S,
-) -> CompilerArguments<ParsedArguments>
-where
-    S: SearchableArgInfo<ArgData>,
-{
-    let mut common_args = vec![];
-    let mut compilation = false;
-    let mut input_arg = None;
-    let mut multiple_input = false;
-    let mut output_arg = None;
-    let mut preprocessor_args = vec![];
-    let mut depfile = None;
-
-    for arg in ArgsIter::new(arguments.iter().cloned(), arg_info) {
-        let arg = try_or_cannot_cache!(arg, "argument parse");
-
-        match arg.get_data() {
-            Some(TooHardFlag | TooHard(_)) => {
-                let Some(flag) = arg.flag_str() else {
-                    cannot_cache!("unsupported compiler option");
-                };
-                cannot_cache!(flag)
-            }
-            Some(NotCompilationFlag | NotCompilation(_)) => {
-                return CompilerArguments::NotCompilation;
-            }
-            Some(DoCompilation) => compilation = true,
-            Some(Output(p)) => output_arg = Some(p.clone()),
-            Some(DepFile(d)) => depfile = Some(d.clone()),
-            Some(PreprocessorArgument(_) | PreprocessorArgumentPath(_) | PassThrough(_)) => {}
-            None => match arg {
-                Argument::Raw(ref val) => {
-                    if input_arg.is_some() {
-                        multiple_input = true;
-                    }
-                    input_arg = Some(val.clone());
-                }
-                Argument::UnknownFlag(_) => {}
-                _ => unreachable!(),
-            },
-        }
-        let args = match arg.get_data() {
-            Some(PassThrough(_)) => &mut common_args,
-            Some(DepFile(_) | DoCompilation | Output(_)) => continue,
-            Some(PreprocessorArgument(_) | PreprocessorArgumentPath(_)) => &mut preprocessor_args,
-            Some(TooHardFlag | TooHard(_) | NotCompilationFlag | NotCompilation(_)) => {
-                unreachable!()
-            }
-            None => match arg {
-                Argument::Raw(_) => continue,
-                Argument::UnknownFlag(_) => &mut common_args,
-                _ => unreachable!(),
-            },
-        };
-        // Normalize attributes such as "-I foo", "-D FOO=bar", as
-        // "-Ifoo", "-DFOO=bar", etc. and "-includefoo", "idirafterbar" as
-        // "-include foo", "-idirafter bar", etc.
-        let norm = match arg.flag_str() {
-            Some(s) if s.len() == 2 => NormalizedDisposition::Concatenated,
-            _ => NormalizedDisposition::Separated,
-        };
-        args.extend(arg.normalize(norm).iter_os_strings());
-    }
-
-    // We only support compilation.
-    if !compilation {
-        return CompilerArguments::NotCompilation;
-    }
-    // Can't cache compilations with multiple inputs.
-    if multiple_input {
-        cannot_cache!("multiple input files");
-    }
-    let Some(input) = input_arg else {
-        cannot_cache!("no input file")
-    };
-    let Some(language) = Language::from_file_name(Path::new(&input)) else {
-        cannot_cache!("unknown source language")
-    };
-
-    // --dep-file without any argument is valid too and uses the source file name
-    // with extension .d as depfile name
-    depfile = depfile.map(|d| {
-        if d.as_os_str().is_empty() {
-            Path::new(&input).with_extension("d")
-        } else {
-            d
-        }
-    });
-
-    let output = output_arg.unwrap_or_else(|| Path::new(&input).with_extension("o"));
-
-    let mut outputs = HashMap::with_capacity(1);
-    outputs.insert(
-        "obj",
-        ArtifactDescriptor {
-            path: output,
-            optional: false,
-        },
-    );
-
-    CompilerArguments::Ok(ParsedArguments {
-        input: input.into(),
-        double_dash_input: false,
-        language,
-        compilation_flag: "-c".into(),
-        depfile,
-        outputs,
-        dependency_args: vec![],
-        preprocessor_args,
-        common_args,
-        arch_args: vec![],
-        unhashed_args: vec![],
-        extra_dist_files: vec![],
-        extra_hash_files: vec![],
-        uses_external_assembler: false,
-        msvc_show_includes: false,
-        msvc_explicit_language: false,
-        profile_generate: false,
-        color_mode: ColorMode::Auto,
-    })
-}
-
 #[cfg(test)]
 mod test {
-    use super::{ARGS, Language, OsString, ParsedArguments, PathBuf, TaskingVX, parse_arguments};
-    use crate::compiler::c::{ArtifactDescriptor, CCompileContext, CCompilerImpl};
+    use super::{OsString, PathBuf};
+    use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, ParsedArguments};
+    use crate::compiler::embedded_c::EmbeddedC;
     use crate::compiler::*;
-    use crate::dist;
-    use crate::test::utils::*;
 
     fn parse_arguments_(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
         let args = arguments
             .into_iter()
             .map(OsString::from)
             .collect::<Vec<_>>();
-        parse_arguments(&args, ".".as_ref(), ARGS)
+        EmbeddedC::TaskingVx.parse_arguments(&args, ".".as_ref(), &[])
     }
 
     #[test_case::test_case(true; "explicit output")]
@@ -609,29 +336,6 @@ mod test {
         assert_eq!(
             CompilerArguments::CannotCache("-n", None),
             parse_arguments_(stringvec!["-n", "-c", "foo.c"])
-        );
-    }
-
-    #[test]
-    fn test_compile_simple() {
-        let f = TestFixture::new();
-        let parsed_args = ParsedArguments::test_compile("foo.c", "foo.o", Language::C);
-        let compiler = &f.bins[0];
-        let mut path_transformer = dist::PathTransformer::new();
-        let command = TaskingVX.generate_native_command(CCompileContext {
-            path_transformer: &mut path_transformer,
-            executable: compiler,
-            parsed_args: &parsed_args,
-            cwd: f.tempdir.path(),
-            env_vars: &[],
-            native_resolution: None,
-            native_source: false,
-        });
-        assert!(
-            command
-                .unwrap_err()
-                .to_string()
-                .contains("no native worker planner")
         );
     }
 }
