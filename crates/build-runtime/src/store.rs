@@ -220,26 +220,6 @@ struct ActionRecord {
     result: ResultId,
 }
 
-/// Distinguish invalid immutable bytes from interrupted streams and storage errors.
-#[derive(Debug)]
-pub enum BlobIntegrityError {
-    Length { expected: u64, actual: u64 },
-    Digest,
-}
-
-impl std::fmt::Display for BlobIntegrityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Length { expected, actual } => {
-                write!(f, "native blob length {actual} differs from {expected}")
-            }
-            Self::Digest => f.write_str("native blob digest mismatch"),
-        }
-    }
-}
-
-impl std::error::Error for BlobIntegrityError {}
-
 /// A verified immutable blob staged for publication.
 ///
 /// Dropping it before publication discards the temporary file. Closed, owner-private paths
@@ -358,6 +338,7 @@ impl PhysicalStager {
                     offset: &mut self.written,
                 },
                 bytes,
+                &mut io::sink(),
             );
         self.failed = result.is_err();
         result
@@ -385,7 +366,7 @@ impl PhysicalStager {
             .ingest
             .as_mut()
             .context("native staging codec finalized")?
-            .feed(&mut self.encoded, bytes);
+            .feed(&mut self.encoded, bytes, &mut io::sink());
         self.failed = result.is_err();
         result
     }
@@ -481,16 +462,8 @@ impl PhysicalStager {
         .await
     }
 
-    pub(crate) fn read_from(&mut self, mut reader: impl Read) -> Result<()> {
-        let mut buffer = vec![0_u8; 128 * 1024];
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => return Ok(()),
-                Ok(count) => self.feed(&buffer[..count])?,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+    pub(crate) fn read_from(&mut self, reader: impl Read) -> Result<()> {
+        blob_codec::read_blocks(reader, |bytes| self.feed(bytes))
     }
 
     /// Finish an immutable verified staging file.

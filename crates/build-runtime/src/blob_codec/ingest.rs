@@ -2,10 +2,9 @@
 //! state machine never waits for input and buffers at most one codec frame.
 
 use super::{
-    BlobEncoding, BlobRef, CHUNK, ChunkWidths, ContentId, FrameDecoder, Result, Write,
+    BlobDigest, BlobEncoding, BlobRef, CHUNK, ChunkWidths, FrameDecoder, Result, Write,
     transport_header, validate_transport_header, validate_transport_widths, write_encoded_chunk,
 };
-use crate::store::BlobIntegrityError;
 use anyhow::{Context, ensure};
 
 #[derive(Clone, Copy)]
@@ -23,8 +22,7 @@ pub struct BlobIngest {
     state: InputState,
     pending: Vec<u8>,
     decoder: FrameDecoder,
-    digest: blake3::Hasher,
-    decoded: u64,
+    digest: BlobDigest,
 }
 
 impl BlobIngest {
@@ -47,8 +45,7 @@ impl BlobIngest {
             },
             pending: Vec::new(),
             decoder: FrameDecoder::default(),
-            digest: blake3::Hasher::new(),
-            decoded: 0,
+            digest: BlobDigest::new(Some(expected.size)),
         })
     }
 
@@ -56,9 +53,14 @@ impl BlobIngest {
         !matches!(self.state, InputState::Raw) || self.target == BlobEncoding::ZstdChunks
     }
 
-    pub(crate) fn feed(&mut self, file: &mut impl Write, mut input: &[u8]) -> Result<()> {
+    pub(crate) fn feed(
+        &mut self,
+        file: &mut impl Write,
+        mut input: &[u8],
+        plaintext: &mut impl Write,
+    ) -> Result<()> {
         if matches!(self.state, InputState::Raw) {
-            return self.feed_raw(file, input);
+            return self.feed_raw(file, input, plaintext);
         }
         while !input.is_empty() {
             let need = match self.state {
@@ -68,30 +70,34 @@ impl BlobIngest {
                 InputState::Complete => anyhow::bail!("trailing native CAS content"),
                 InputState::Raw => unreachable!("raw ingestion handled separately"),
             };
-            let count = input.len().min(need - self.pending.len());
-            self.pending.extend_from_slice(&input[..count]);
-            input = &input[count..];
-            if self.pending.len() == need {
-                self.finish_part(file)?;
-                self.pending.clear();
+            if self.pending.is_empty() && input.len() >= need {
+                let (part, remaining) = input.split_at(need);
+                self.finish_part(part, file, plaintext)?;
+                input = remaining;
+            } else {
+                let count = input.len().min(need - self.pending.len());
+                self.pending.extend_from_slice(&input[..count]);
+                input = &input[count..];
+                if self.pending.len() == need {
+                    // Reuse the allocation only for parts split across reads.
+                    let mut part = std::mem::take(&mut self.pending);
+                    self.finish_part(&part, file, plaintext)?;
+                    part.clear();
+                    self.pending = part;
+                }
             }
         }
         Ok(())
     }
 
-    fn feed_raw(&mut self, file: &mut impl Write, mut bytes: &[u8]) -> Result<()> {
-        self.decoded = self
-            .decoded
-            .checked_add(u64::try_from(bytes.len())?)
-            .context("blob length overflow")?;
-        ensure!(
-            self.decoded <= self.expected.size,
-            BlobIntegrityError::Length {
-                expected: self.expected.size,
-                actual: self.decoded
-            }
-        );
-        self.digest.update(bytes);
+    fn feed_raw(
+        &mut self,
+        file: &mut impl Write,
+        mut bytes: &[u8],
+        plaintext: &mut impl Write,
+    ) -> Result<()> {
+        self.digest.update(bytes)?;
+        plaintext.write_all(bytes)?;
         if self.target == BlobEncoding::Raw {
             file.write_all(bytes)?;
             return Ok(());
@@ -120,13 +126,17 @@ impl BlobIngest {
         Ok(())
     }
 
-    fn finish_part(&mut self, file: &mut impl Write) -> Result<()> {
+    fn finish_part(
+        &mut self,
+        part: &[u8],
+        file: &mut impl Write,
+        plaintext: &mut impl Write,
+    ) -> Result<()> {
         self.state = match self.state {
             InputState::Header => {
-                let count =
-                    validate_transport_header(self.pending.as_slice().try_into()?, self.expected)?;
+                let count = validate_transport_header(part.try_into()?, self.expected)?;
                 if self.target == BlobEncoding::ZstdChunks {
-                    file.write_all(&self.pending)?;
+                    file.write_all(part)?;
                 }
                 if count == 0 {
                     InputState::Complete
@@ -138,27 +148,23 @@ impl BlobIngest {
                 let remaining = self
                     .expected
                     .size
-                    .checked_sub(self.decoded)
+                    .checked_sub(self.digest.size())
                     .context("CAS transfer chunk position overflow")?;
-                let widths =
-                    validate_transport_widths(self.pending.as_slice().try_into()?, remaining)?;
+                let widths = validate_transport_widths(part.try_into()?, remaining)?;
                 if self.target == BlobEncoding::ZstdChunks {
-                    file.write_all(&self.pending)?;
+                    file.write_all(part)?;
                 }
                 InputState::Frame(widths)
             }
             InputState::Frame(widths) => {
-                let bytes = self.decoder.decode(&self.pending, widths)?;
-                self.digest.update(bytes);
-                self.decoded = self
-                    .decoded
-                    .checked_add(u64::try_from(bytes.len())?)
-                    .context("decoded length overflow")?;
+                let bytes = self.decoder.decode(part, widths)?;
+                self.digest.update(bytes)?;
+                plaintext.write_all(bytes)?;
                 match self.target {
                     BlobEncoding::Raw => file.write_all(bytes)?,
-                    BlobEncoding::ZstdChunks => file.write_all(&self.pending)?,
+                    BlobEncoding::ZstdChunks => file.write_all(part)?,
                 }
-                if self.decoded == self.expected.size {
+                if self.digest.size() == self.expected.size {
                     InputState::Complete
                 } else {
                     InputState::Widths
@@ -169,24 +175,17 @@ impl BlobIngest {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self, file: &mut impl Write) -> Result<()> {
+    pub(crate) fn finish(self, file: &mut impl Write) -> Result<()> {
         ensure!(
             matches!(self.state, InputState::Raw | InputState::Complete),
             "truncated native CAS content"
         );
-        ensure!(
-            self.decoded == self.expected.size,
-            BlobIntegrityError::Length {
-                expected: self.expected.size,
-                actual: self.decoded
-            }
-        );
-        ensure!(
-            ContentId(*self.digest.finalize().as_bytes()) == self.expected.id,
-            BlobIntegrityError::Digest
-        );
-        if matches!(self.state, InputState::Raw) && self.target == BlobEncoding::ZstdChunks {
-            self.flush_raw_chunk(file)?;
+        self.expected.verify(self.digest.finish())?;
+        if matches!(self.state, InputState::Raw)
+            && self.target == BlobEncoding::ZstdChunks
+            && !self.pending.is_empty()
+        {
+            write_encoded_chunk(file, &self.pending)?;
         }
         Ok(())
     }
@@ -195,6 +194,8 @@ impl BlobIngest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ContentId;
+    use std::io::sink;
     use std::{
         fs::File,
         io::{Read, Seek, SeekFrom},
@@ -231,7 +232,7 @@ mod tests {
                     let mut width = 1;
                     while offset < wire.len() {
                         let end = (offset + width).min(wire.len());
-                        ingest.feed(&mut staged, &wire[offset..end])?;
+                        ingest.feed(&mut staged, &wire[offset..end], &mut sink())?;
                         offset = end;
                         width = (width * 3).min(97_531);
                     }
@@ -257,7 +258,7 @@ mod tests {
                 BlobEncoding::ZstdChunks,
                 BlobEncoding::Raw,
             )?;
-            ingest.feed(&mut target, &encoded[..end])?;
+            ingest.feed(&mut target, &encoded[..end], &mut sink())?;
             assert!(ingest.finish(&mut target).is_err());
         }
         for offset in [0, 16, 24, 28, 32, 36] {
@@ -271,7 +272,7 @@ mod tests {
                 BlobEncoding::Raw,
             )?;
             let result = ingest
-                .feed(&mut target, &corrupt)
+                .feed(&mut target, &corrupt, &mut sink())
                 .and_then(|()| ingest.finish(&mut target));
             assert!(result.is_err(), "corruption at offset {offset} accepted");
         }
@@ -282,8 +283,8 @@ mod tests {
             BlobEncoding::ZstdChunks,
             BlobEncoding::Raw,
         )?;
-        ingest.feed(&mut target, &encoded)?;
-        assert!(ingest.feed(&mut target, &[0]).is_err());
+        ingest.feed(&mut target, &encoded, &mut sink())?;
+        assert!(ingest.feed(&mut target, &[0], &mut sink()).is_err());
         let mut target = tempfile::tempfile()?;
         let wrong = BlobRef {
             id: ContentId::of(b"wrong"),
@@ -295,7 +296,7 @@ mod tests {
             BlobEncoding::ZstdChunks,
             BlobEncoding::Raw,
         )?;
-        ingest.feed(&mut target, &encoded)?;
+        ingest.feed(&mut target, &encoded, &mut sink())?;
         assert!(ingest.finish(&mut target).is_err());
         Ok(())
     }

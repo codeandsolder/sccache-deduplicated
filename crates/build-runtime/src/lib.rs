@@ -94,8 +94,8 @@ pub use spec::{
 mod tree;
 pub mod wire;
 pub use identity::{
-    ActionFingerprint, ActionKey, ActionMode, Artifact, BlobRef, ContentId, OutputKind, ResultId,
-    ResultManifest,
+    ActionFingerprint, ActionKey, ActionMode, Artifact, BlobIntegrityError, BlobRef, ContentId,
+    OutputKind, ResultId, ResultManifest,
 };
 pub use tree::{TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
 

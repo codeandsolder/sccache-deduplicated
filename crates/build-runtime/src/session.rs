@@ -651,7 +651,7 @@ impl NativeInputRejected {
     /// Distinguish invalid source bytes from retryable interrupted ingestion.
     #[must_use = "use the classified error to select retry or rejection"]
     pub fn classify(error: anyhow::Error) -> anyhow::Error {
-        use crate::store::BlobIntegrityError;
+        use crate::BlobIntegrityError;
         match error.downcast_ref::<BlobIntegrityError>() {
             Some(BlobIntegrityError::Digest) => error.context(Self),
             Some(BlobIntegrityError::Length { expected, actual }) if actual > expected => {
