@@ -122,6 +122,16 @@ pub(super) fn independent_output_arguments(
             }
             *disposition = ArgDisposition::Separated;
             selected = true;
+        } else if let Argument::WithValue("-Wl" | "-Xlinker", ArgData::PassThrough(value), _) = arg
+        {
+            // The linker can override the driver's output with a second
+            // selector. Retain the original command in this case; changing
+            // just the driver operand would not relocate the actual output.
+            if value.as_bytes().split(|byte| *byte == b',').any(|word| {
+                word.starts_with(b"-o") || word == b"--output" || word.starts_with(b"--output=")
+            }) {
+                return None;
+            }
         } else if arg.iter_os_strings().any(|token| token == "-o") {
             // Do not mistake a forwarded or positional operand for -o.
             return None;
