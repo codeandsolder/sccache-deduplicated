@@ -4,7 +4,7 @@ set -euo pipefail
 sudo apt-get update -qq
 packages=(gcc g++ clang lld strace bubblewrap ripgrep fuse3 xz-utils)
 if [[ ${1:-} != --routine ]]; then
-  packages+=(binutils-mingw-w64-x86-64 llvm)
+  packages+=(binutils-mingw-w64-x86-64 llvm gdb)
   # Exercise the exact stable compiler used by the Kbuild reproduction.
   rustup toolchain install "$(cat tests/fixtures/kbuild-rust-toolchain)" --profile minimal
 fi
