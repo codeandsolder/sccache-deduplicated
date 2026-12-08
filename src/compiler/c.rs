@@ -2931,8 +2931,8 @@ where
             extra_hashes.push(identity);
         }
 
-        let compute_key = |arguments: &[OsString]| {
-            HashKeyParams::new(compiler_digest, parsed_args.language, arguments, &key_input)
+        let compute_key = |arguments: &[OsString], input: &[u8]| {
+            HashKeyParams::new(compiler_digest, parsed_args.language, arguments, input)
                 .with_extra_hashes(&extra_hashes)
                 .with_env_vars(&env_vars)
                 .with_plusplus(self.compiler.plusplus())
@@ -2949,7 +2949,7 @@ where
                 .with_debug_compilation_dir(debug_compilation_dir.as_deref())
                 .compute()
         };
-        let key = compute_key(&common_and_arch_args);
+        let key = compute_key(&common_and_arch_args, &key_input);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let (key, empty_translation_unit) = if null_input
             && self.compiler.kind() == CCompilerKind::Clang
@@ -3008,10 +3008,11 @@ where
             .validate()
             .await;
             // Removed code-generation options can also define preprocessor
-            // macros. Prove that the candidate still has the same source
-            // stream and selected filesystem closure; never hash a surrogate
-            // while executing a different input.
-            let equivalent = if validation.is_some() {
+            // macros and consequently change the builtin line counters.
+            // Verify that both streams are tokenless and that the observed
+            // source closure is unchanged; key the candidate's actual stream
+            // (including its line markers), not the request's discarded ones.
+            let candidate_input = if validation.is_some() {
                 let executable = self.executable.clone();
                 let candidate = candidate.clone();
                 let directory = cwd.clone();
@@ -3027,20 +3028,23 @@ where
                     )
                 })
                 .await?;
-                observed.is_ok_and(|(output, paths)| {
-                    output.status.success()
-                        && output.stdout == preprocessor_output
+                observed.ok().and_then(|(output, paths)| {
+                    (output.status.success()
+                        && super::canonical_native::tokenless_translation_unit(&output.stdout)
                         && paths.files == replay.paths.files
                         && paths.opened_files == replay.paths.opened_files
                         && paths.directories == replay.paths.directories
                         && paths.executed_files == replay.paths.executed_files
-                        && paths.interpreter_files == replay.paths.interpreter_files
+                        && paths.interpreter_files == replay.paths.interpreter_files)
+                        .then_some(output.stdout)
                 })
             } else {
-                false
+                None
             };
-            if let Some(diagnostics) = validation.filter(|_| equivalent) {
-                let canonical_key = compute_key(&key_arguments);
+            if let (Some(diagnostics), Some(input)) = (validation, candidate_input) {
+                let canonical_input =
+                    PreprocessedAnalysis::new(&input, canonical_native.as_ref(), relative);
+                let canonical_key = compute_key(&key_arguments, &canonical_input.key_bytes);
                 let original_arguments =
                     std::mem::replace(&mut parsed_args.common_args, candidate.common_args);
                 (
