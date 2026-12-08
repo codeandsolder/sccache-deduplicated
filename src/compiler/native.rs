@@ -1013,6 +1013,7 @@ impl NativeCompilerClient {
                         let mut policy = self.policy.build_policy(mode);
                         policy.delivery_umask = crate::util::current_umask();
                         policy.relocate_split_dwarf = plan.relocate_split_dwarf;
+                        policy.gcov_delivery = plan.gcov_delivery;
                         self.connect_http()?.for_action(action).run_action_retained(
                             &plan.spec,
                             &plan.inputs,
@@ -1046,6 +1047,7 @@ impl NativeCompilerClient {
                         retained,
                         native_descriptors: self.native_descriptors.clone(),
                         relocate_split_dwarf: plan.relocate_split_dwarf,
+                        gcov_delivery: plan.gcov_delivery,
                     },
                 )
                 .await
@@ -1406,6 +1408,7 @@ struct CompilerPlan {
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
     codegen_provenance: bool,
     relocate_split_dwarf: bool,
+    gcov_delivery: Option<Arc<super::artifact_relocation::gcov::CoverageDelivery>>,
 }
 
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
@@ -2023,6 +2026,7 @@ impl CompilerPlan {
             coordinates,
             codegen_provenance: false,
             relocate_split_dwarf: false,
+            gcov_delivery: None,
         })
     }
 }
@@ -2676,6 +2680,15 @@ fn record_compiler_stage(
     })
 }
 
+fn requires_physical_replay(
+    result: &Result<(NativeBuildResult, crate::build_runtime::ActionKey)>,
+) -> bool {
+    match result {
+        Ok((result, _)) => !result.output.status.success(),
+        Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
+    }
+}
+
 pub(super) async fn compile(
     invocation: NativePreparation,
     preparation: super::preparation::Admission,
@@ -2688,6 +2701,7 @@ pub(super) async fn compile(
     let start = Instant::now();
     let physical_replay = compilation.native_physical_replay();
     let relocate_split_dwarf = compilation.native_relocatable_split_dwarf();
+    let gcov_delivery = compilation.native_gcov_delivery();
     let stdin = compilation.native_stdin();
     let scratch_directories = compilation.native_scratch_directories();
     let delivery = compilation.native_delivery_messages();
@@ -2709,7 +2723,8 @@ pub(super) async fn compile(
         &mut split,
         &client.aliases,
     )?;
-    let direct_link = packagers.is_direct_link();
+    let direct_link =
+        packagers.is_direct_link() || matches!(split, Some(RustLinkExecution::Whole(_)));
     let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
     let native = invocation.clone();
     let directory = cwd.clone();
@@ -2726,6 +2741,7 @@ pub(super) async fn compile(
                 (&native.client.toolchain_digests, Some(&native)),
             )?;
             plan.relocate_split_dwarf = relocate_split_dwarf;
+            plan.gcov_delivery = gcov_delivery;
             plan.configure_delivery(stdin.as_deref(), early_metadata && split.is_none())?;
             Ok::<_, anyhow::Error>((plan, split, stdout_artifact))
         }))
@@ -2736,7 +2752,6 @@ pub(super) async fn compile(
     let mut result = if let Some(RustLinkExecution::Split(link)) = split {
         execute_split_link(&invocation, plan, *link, mode, pool, &mut reports).await?
     } else {
-        let whole_link = matches!(split, Some(RustLinkExecution::Whole(_)));
         if let Some(RustLinkExecution::Whole(inputs)) = split {
             plan = prepare_whole_link(&invocation, plan, inputs, pool).await?;
         }
@@ -2745,10 +2760,7 @@ pub(super) async fn compile(
             .execute(plan, mode, BTreeSet::new(), pool)
             .await;
         if let Some(replay) = physical_replay
-            && match &result {
-                Ok((result, _)) => !result.output.status.success(),
-                Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
-            }
+            && requires_physical_replay(&result)
         {
             let key = if relocate_split_dwarf {
                 split_dwarf_replay_key(key, &cwd, replay.as_ref())
@@ -2771,7 +2783,7 @@ pub(super) async fn compile(
             &result,
             executed_key,
             mode,
-            direct_link || whole_link,
+            direct_link,
             stage_start,
         ));
         result

@@ -219,6 +219,50 @@ impl ExecutionProjection {
         matches
     }
 
+    pub(in crate::compiler) fn gcov_delivery(
+        &self,
+        cwd: &Path,
+    ) -> super::super::artifact_relocation::gcov::CoverageDelivery {
+        super::super::artifact_relocation::gcov::CoverageDelivery {
+            cwd: cwd.to_owned(),
+            maps: self
+                .maps
+                .iter()
+                .map(|map| {
+                    (
+                        map.physical.as_bytes().to_vec(),
+                        map.canonical.as_bytes().to_vec(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Keep every filename from which GCC derives profile function IDs and
+    /// line checksums unchanged. A genuine marker may be relative, or an
+    /// absolute path outside the projected build namespace. Never treat a
+    /// source coordinate as debug-only merely because prefix maps exist.
+    pub(in crate::compiler) fn gcov_source_names_match(&self, bytes: &[u8], cwd: &Path) -> bool {
+        let cwd_marker = bytes.split(|byte| *byte == b'\n').nth(1).and_then(|line| {
+            let (start, end) = super::linemarker_filename(line)?;
+            let name = &line[start..end];
+            (line.starts_with(b"# 1 \"")
+                && name.strip_suffix(b"//") == Some(cwd.as_os_str().as_encoded_bytes()))
+            .then_some(name)
+        });
+        let mut unchanged = true;
+        rewrite_linemarkers(bytes, |name| {
+            if !cwd_marker.is_some_and(|marker| std::ptr::eq(marker, name)) {
+                unchanged &= self.maps.iter().all(|map| {
+                    !name.starts_with(map.physical.as_bytes())
+                        && !name.starts_with(map.canonical.as_bytes())
+                });
+            }
+            None
+        });
+        unchanged
+    }
+
     fn source_inputs(
         &self,
         paths: &super::super::discovery::DiscoveryPaths,

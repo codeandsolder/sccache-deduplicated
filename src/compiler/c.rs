@@ -1174,6 +1174,8 @@ struct CCompilation<I: CCompilerImpl> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     relocate_split_dwarf: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    gcov_delivery: Option<Arc<super::artifact_relocation::gcov::CoverageDelivery>>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     source: CSourceInput,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     known_executables: Option<HashSet<PathBuf>>,
@@ -2553,6 +2555,12 @@ where
 
         // Hash the same remapped filename identity that the compiler uses for
         // debug information. Do not strip arbitrary source literals or flags.
+        let gcov_candidate = native_identity
+            && super::canonical_native::relocatable_gcov(
+                self.compiler.kind(),
+                self.compiler.version().as_deref(),
+                &parsed_args,
+            );
         let relocate_native_object = native_identity
             && matches!(
                 self.compiler.kind(),
@@ -2649,8 +2657,8 @@ where
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let projection = if relocate_native_object
-            && super::canonical_native::serialized_ir(&parsed_args)
+        let projection = if (gcov_candidate
+            || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args)))
             && self.stdin.is_none()
             && !super::canonical_native::observes_invocation(&parsed_args)
             && !super::canonical_native::assembly_observes_coordinates(
@@ -2676,6 +2684,12 @@ where
                     native_source: true,
                 })
                 .and_then(|mut command| {
+                    if gcov_candidate {
+                        anyhow::ensure!(
+                            projection.gcov_source_names_match(&preprocessor_output, &cwd),
+                            "projection changes a GCC profile source identity"
+                        );
+                    }
                     projection.command(&mut command)?;
                     anyhow::ensure!(
                         command.executable == self.executable.to_string_lossy(),
@@ -2743,6 +2757,15 @@ where
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let projected = projection.is_some();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let gcov_delivery = projection
+            .as_ref()
+            .filter(|_| gcov_candidate)
+            .map(|projection| Arc::new(projection.gcov_delivery(&cwd)));
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let relocate_gcov = gcov_delivery.is_some();
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let relocate_gcov = false;
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let projected = false;
 
@@ -2751,7 +2774,9 @@ where
         // We still realize the requested/default debug maps, and still use
         // deterministic backend options, but cannot alias these receipts.
         let exact_source_coordinates = native_identity
-            && ((super::canonical_native::serialized_compiler_paths(&parsed_args) && !projected)
+            && (((super::canonical_native::serialized_compiler_paths(&parsed_args)
+                || gcov_candidate)
+                && !projected)
                 || (canonical_native.is_some()
                     && super::canonical_native::assembly_observes_coordinates(
                         parsed_args.language,
@@ -2819,7 +2844,7 @@ where
         }
         let mapped_input = analysis.key_bytes;
         let key_input = if native_identity {
-            if !relocate_native_object && !relocate_split_dwarf {
+            if !relocate_native_object && !relocate_split_dwarf && !relocate_gcov {
                 // Some outputs reference a companion by name, or encode the
                 // runtime profiling destination. Preserve only that actual
                 // relationship, never arbitrary source/debug directories.
@@ -2886,6 +2911,9 @@ where
             parsed_args.common_args.push(seed);
         }
 
+        if relocate_gcov {
+            extra_hashes.push(ContentId::of(b"native-gcov-delivery-v1"));
+        }
         if relocate_split_dwarf {
             extra_hashes.push(ContentId::of(b"native-split-dwarf-delivery-v1"));
         } else if let Some(identity) = super::c_reproducibility::split_dwarf_identity(&parsed_args)
@@ -2946,6 +2974,8 @@ where
                 relocate_native_object,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 relocate_split_dwarf,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                gcov_delivery,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 source,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -3798,6 +3828,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         }
         let mut replay = self.clone();
         replay.relocate_split_dwarf = false;
+        replay.gcov_delivery = None;
         if let CSourceInput::Replay {
             projection,
             prefix_maps,
@@ -3823,6 +3854,13 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_relocatable_split_dwarf(&self) -> bool {
         self.relocate_split_dwarf
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_gcov_delivery(
+        &self,
+    ) -> Option<Arc<super::artifact_relocation::gcov::CoverageDelivery>> {
+        self.gcov_delivery.clone()
     }
 
     fn generate_native_command(

@@ -1460,6 +1460,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
         relocate_split_dwarf: false,
+        gcov_delivery: None,
     };
     let delivered = root.join("delivered.o");
     let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
@@ -1774,6 +1775,7 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
         relocate_split_dwarf: false,
+        gcov_delivery: None,
     };
     let delivered = root.join("delivered.o");
     let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
@@ -10154,7 +10156,7 @@ impl AssemblerExecution<'_> {
         // scheduler's learned service time rather than its worker-wide prior.
         let remote_refresh = NativeBuildPolicy {
             mode: ActionMode::Refresh,
-            ..*policy
+            ..policy.clone()
         };
         for _ in 0..4 {
             let result = client.run_action(second, inputs, destinations, &remote_refresh)?;
@@ -11807,6 +11809,7 @@ const fn exact_reuse_fixture_policy() -> NativeBuildPolicy {
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
         relocate_split_dwarf: false,
+        gcov_delivery: None,
     }
 }
 
