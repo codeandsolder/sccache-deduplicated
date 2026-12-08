@@ -8,7 +8,7 @@ use crate::client::{ServerConnection, connection_task};
 use crate::jobserver::Client;
 use crate::mock_command::ProcessCommandCreator;
 use crate::protocol::{CompileFinished, CompileIdentity, CompileResponse, Request};
-use crate::server::{SccacheService, WaitUntilZero, activity};
+use crate::server::{SccacheService, ServiceSettings, WaitUntilZero, activity};
 use crate::session::IpcSession;
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{self, Write};
@@ -227,7 +227,10 @@ async fn compile(
         tokio::runtime::Handle::current(),
         tx,
         info,
-        aliases,
+        ServiceSettings {
+            compiler_aliases: aliases,
+            ..ServiceSettings::default()
+        },
     );
 
     let (response, finished) = service.compile_direct(compile.clone()).await?;
