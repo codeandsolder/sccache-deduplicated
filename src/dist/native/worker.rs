@@ -85,7 +85,7 @@ impl PackageTransportTracker {
     }
 
     /// The same admission budget used by incoming tree body streams.
-    #[must_use]
+    #[must_use = "ingress must share the worker staging budget"]
     pub fn upload_slots(&self) -> Arc<tokio::sync::Semaphore> {
         Arc::clone(&self.slots.permits)
     }
