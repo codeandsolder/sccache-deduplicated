@@ -1750,6 +1750,49 @@ impl NativeStore {
             .stage_expected(expected, reader)
     }
 
+    pub(crate) fn prepare_content_admission<'a>(
+        &self,
+        existing: &'a mut UploadReservation,
+    ) -> Result<ContentAdmission<'a>> {
+        ensure!(
+            Arc::ptr_eq(&existing.inner, &self.inner),
+            "foreign upload reservation"
+        );
+        let candidates = existing
+            .missing
+            .iter()
+            .map(|blob| (blob.id, blob.size))
+            .collect();
+        let duplicates = self.reserve_blobs(&candidates)?;
+        let ids = || {
+            existing
+                .reserved
+                .iter()
+                .chain(&duplicates.reserved)
+                .copied()
+        };
+        let unsettled = self.inner.has_unsettled(ids())?;
+        // Both sets are disjoint: only previously missing members were
+        // reconsidered. Use one allocation-index snapshot for the closure.
+        let read = self.inner.db.begin_read()?;
+        let allocations = allocation::allocated(&read)?;
+        let allocated = ids().try_fold(0_u64, |sum, id| {
+            let bytes = allocations
+                .get(&id.0)?
+                .context("missing pinned allocation")?
+                .value();
+            sum.checked_add(bytes).context("pinned allocation overflow")
+        })?;
+        drop(allocations);
+        drop(read);
+        Ok(ContentAdmission {
+            existing,
+            duplicates,
+            allocated,
+            unsettled,
+        })
+    }
+
     /// Reserve already present content during missing-blob negotiation.
     /// Uploads can wait outside the mutation lock while eviction defers
     /// deletion of their reserved content.
@@ -1806,49 +1849,6 @@ impl NativeStore {
             reservation.missing.sort_unstable_by_key(|blob| blob.id);
         }
         Ok(reservation)
-    }
-
-    pub(crate) fn prepare_content_admission<'a>(
-        &self,
-        existing: &'a mut UploadReservation,
-    ) -> Result<ContentAdmission<'a>> {
-        ensure!(
-            Arc::ptr_eq(&existing.inner, &self.inner),
-            "foreign upload reservation"
-        );
-        let candidates = existing
-            .missing
-            .iter()
-            .map(|blob| (blob.id, blob.size))
-            .collect();
-        let duplicates = self.reserve_blobs(&candidates)?;
-        let ids = || {
-            existing
-                .reserved
-                .iter()
-                .chain(&duplicates.reserved)
-                .copied()
-        };
-        let unsettled = self.inner.has_unsettled(ids())?;
-        // Both sets are disjoint: only previously missing members were
-        // reconsidered. Use one allocation-index snapshot for the closure.
-        let read = self.inner.db.begin_read()?;
-        let allocations = allocation::allocated(&read)?;
-        let allocated = ids().try_fold(0_u64, |sum, id| {
-            let bytes = allocations
-                .get(&id.0)?
-                .context("missing pinned allocation")?
-                .value();
-            sum.checked_add(bytes).context("pinned allocation overflow")
-        })?;
-        drop(allocations);
-        drop(read);
-        Ok(ContentAdmission {
-            existing,
-            duplicates,
-            allocated,
-            unsettled,
-        })
     }
 
     fn reserve_indexed_blobs(
