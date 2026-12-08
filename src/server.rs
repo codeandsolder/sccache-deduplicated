@@ -336,20 +336,18 @@ where
 // All submission listeners use the same service policy. Transport-specific
 // binding and shared-executor authorization are handled separately.
 #[derive(Default)]
-struct SubmissionSettings {
+pub(crate) struct ServiceSettings {
     compiler_aliases: CompilerAliases,
     compile_limits: CompileLimits,
     connection_limits: ConnectionLimits,
-    idle_timeout: Duration,
 }
 
-impl SubmissionSettings {
-    fn from_config(config: &Config, idle_timeout: Duration) -> Self {
+impl ServiceSettings {
+    pub(crate) fn from_config(config: &Config) -> Self {
         Self {
             compiler_aliases: config.compiler_aliases.clone(),
             compile_limits: config.compile_limits,
             connection_limits: config.connection_limits,
-            idle_timeout,
         }
     }
 }
@@ -363,7 +361,7 @@ fn bind_server(
     config: &Config,
     idle_timeout: Duration,
 ) -> io::Result<(crate::net::SocketAddr, StartupRunner)> {
-    let settings = SubmissionSettings::from_config(config, idle_timeout);
+    let settings = ServiceSettings::from_config(config);
     #[cfg(target_os = "linux")]
     let shared = shared::for_listener(config, client, addr)?;
 
@@ -378,6 +376,7 @@ fn bind_server(
                 native_client,
                 session,
                 settings,
+                idle_timeout,
             );
             let bound_addr = server.try_local_addr()?.ok_or_else(|| {
                 io::Error::new(
@@ -409,6 +408,7 @@ fn bind_server(
                 native_client,
                 session,
                 settings,
+                idle_timeout,
             );
             #[cfg(target_os = "linux")]
             let server = {
@@ -448,6 +448,7 @@ fn bind_server(
                 native_client,
                 session,
                 settings,
+                idle_timeout,
             );
             let bound_addr = server
                 .try_local_addr()?
@@ -639,12 +640,12 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
             client,
             native_client,
             session,
-            SubmissionSettings {
+            ServiceSettings {
                 compiler_aliases,
                 compile_limits,
-                idle_timeout: get_idle_timeout(),
-                ..SubmissionSettings::default()
+                ..ServiceSettings::default()
             },
+            get_idle_timeout(),
         ))
     }
 }
@@ -656,12 +657,12 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         client: &Client,
         native_client: NativeClient,
         session: Arc<CompilationSession>,
-        settings: SubmissionSettings,
+        settings: ServiceSettings,
+        idle_timeout: Duration,
     ) -> Self {
         // The policy is installed before accepting any connections.
         let (tx, rx) = mpsc::channel(1);
         let (wait, info) = WaitUntilZero::new();
-        let timeout = settings.idle_timeout;
         let connection_capacity = settings.connection_limits.capacity(client.capacity());
         let service = SccacheService::new(native_client, session, client, pool, tx, info, settings);
 
@@ -669,7 +670,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
             listener,
             rx,
             service,
-            timeout,
+            timeout: idle_timeout,
             wait,
             connection_capacity,
             #[cfg(target_os = "linux")]
@@ -1133,14 +1134,14 @@ where
     C: CommandCreatorSync + Clone + Send + Sync + 'static,
 {
     #[must_use = "the constructed service owns the compilation session"]
-    fn new(
+    pub(crate) fn new(
         native_client: NativeClient,
         session: Arc<CompilationSession>,
         client: &Client,
         rt: tokio::runtime::Handle,
         tx: mpsc::Sender<ServerMessage>,
         info: ActiveInfo,
-        settings: SubmissionSettings,
+        settings: ServiceSettings,
     ) -> Self {
         Self {
             activities: Arc::default(),
@@ -1172,7 +1173,7 @@ where
             rt,
             tx,
             info,
-            SubmissionSettings::default(),
+            ServiceSettings::default(),
         )
     }
 
@@ -2811,16 +2812,14 @@ mod tests {
                 &client,
                 NativeClient::default(),
                 CompilationSession::for_test(),
-                SubmissionSettings::from_config(
-                    &Config {
-                        connection_limits: ConnectionLimits {
-                            idle_request_timeout_secs: std::num::NonZeroU64::MIN,
-                            ..ConnectionLimits::default()
-                        },
-                        ..Config::default()
+                ServiceSettings::from_config(&Config {
+                    connection_limits: ConnectionLimits {
+                        idle_request_timeout_secs: std::num::NonZeroU64::MIN,
+                        ..ConnectionLimits::default()
                     },
-                    Duration::ZERO,
-                ),
+                    ..Config::default()
+                }),
+                Duration::ZERO,
             );
             let service = server.service;
             let (mut client, socket) = tokio::io::duplex(4096);

@@ -840,7 +840,7 @@ where
                 runtime.handle().clone(),
                 tx,
                 info,
-                config.compiler_aliases.clone(),
+                server::ServiceSettings::from_config(config),
             );
             server::activity::phase(server::activity::Phase::DetectCompiler);
             let (compile_resp, finished) = service.compile_direct(compile).await?;
