@@ -327,6 +327,15 @@ impl NativeCacheClient {
         self
     }
 
+    fn is_own_worker(&self, peer: crate::build_runtime::PeerId) -> bool {
+        matches!(self.role, Role::Worker(_))
+            && self
+                .peer
+                .current()
+                .and_then(|credentials| credentials.id())
+                .is_ok_and(|id| id == peer)
+    }
+
     #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
     fn has_local_worker(&self, peer: crate::build_runtime::PeerId) -> bool {
         self.local_content
@@ -882,15 +891,9 @@ impl NativeCacheClient {
                     |blob| {
                         let plan = plans.get(&blob.id);
                         async move {
-                            self.fetch_peer_input(
-                                blob,
-                                plan,
-                                store,
-                                delivery.transport,
-                                (deadline, check),
-                            )
-                            .await?
-                            .context("incremental seed content unavailable")
+                            self.fetch_peer_input(blob, plan, store, delivery, (deadline, check))
+                                .await?
+                                .context("incremental seed content unavailable")
                         }
                     },
                 )
@@ -1021,7 +1024,6 @@ impl NativeCacheClient {
         staging: (Instant, &LeaseCheck<'_>),
     ) -> Result<std::sync::Arc<crate::build_runtime::TreeLease>> {
         let (deadline, check) = staging;
-        let transport = delivery.transport;
         check()?;
         let manifest = crate::build_runtime::NativeStore::blob_retention_manifest(blob)?;
         let id = manifest.id()?;
@@ -1063,7 +1065,7 @@ impl NativeCacheClient {
                 plan
             };
             if let Some(staged) =
-                Box::pin(self.fetch_peer_input(blob, plan, store, transport, staging)).await?
+                Box::pin(self.fetch_peer_input(blob, plan, store, delivery, staging)).await?
             {
                 return store
                     .publish_tree_pinned_async(manifest, vec![staged], reservation)
@@ -1099,7 +1101,7 @@ impl NativeCacheClient {
                     blob,
                     plans.get(&blob.id),
                     store,
-                    transport,
+                    delivery,
                     staging,
                 ))
                 .await?
@@ -1127,12 +1129,23 @@ impl NativeCacheClient {
         blob: BlobRef,
         plan: Option<&crate::build_runtime::wire::BlobSourcePlan>,
         store: &crate::build_runtime::NativeStore,
-        transport: &worker::PackageTransportTracker,
+        delivery: worker::WorkerDelivery<'_>,
         (deadline, check): (Instant, &LeaseCheck<'_>),
     ) -> Result<Option<crate::build_runtime::StagedBlob>> {
         let Some(plan) = plan.filter(|plan| !plan.sources.is_empty()) else {
             return Ok(None);
         };
+        // A retained projection may appear after initial local planning, and
+        // incremental seeds can also name this worker as their exact producer.
+        if plan
+            .sources
+            .iter()
+            .any(|source| self.is_own_worker(source.peer))
+            && let Some(staged) = Self::stage_local_projection(blob, store, delivery, check).await?
+        {
+            return Ok(Some(staged));
+        }
+        let transport = delivery.transport;
         let slot = transport.raw_slot(check).await?;
         let result = self
             .fetch_peer_staged(blob, plan, store, transport, deadline)

@@ -348,6 +348,9 @@ impl NativeCacheClient {
             .sources
             .iter()
             .filter(|source| {
+                if self.is_own_worker(source.peer) {
+                    return false;
+                }
                 #[cfg(all(feature = "dist-client", feature = "dist-server"))]
                 if self.has_local_worker(source.peer) {
                     return false;
@@ -463,6 +466,9 @@ impl NativeCacheClient {
 
     fn prime_sources(&self, plan: &BlobSourcePlan) {
         for source in &plan.sources {
+            if self.is_own_worker(source.peer) {
+                continue;
+            }
             #[cfg(all(feature = "dist-client", feature = "dist-server"))]
             if self
                 .local_content
