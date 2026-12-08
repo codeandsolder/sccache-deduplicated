@@ -118,9 +118,7 @@ impl OwnerCompilePermit {
                     OwnerAdmission::Compile(permit) => {
                         return permit.publish(producer, manifest).await;
                     }
-                    OwnerAdmission::InFlight(_) => {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
+                    OwnerAdmission::InFlight(observation) => observation.released().await,
                 }
             }
         })

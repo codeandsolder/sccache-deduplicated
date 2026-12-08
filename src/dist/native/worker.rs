@@ -807,6 +807,65 @@ impl NativeCacheClient {
         Ok((request.action_fingerprint()?, Some(lease)))
     }
 
+    async fn stage_link_resolution(
+        &self,
+        request: (Ticket, &crate::build_runtime::wire::LinkDemand),
+        store: &NativeStore,
+        delivery: WorkerDelivery<'_>,
+        (deadline, check): (Instant, &LeaseCheck<'_>),
+        (root, leases): (
+            &crate::build_runtime::ExecutionRoot,
+            &mut Vec<Arc<TreeLease>>,
+        ),
+    ) -> Result<crate::build_runtime::wire::LinkResolution> {
+        use crate::build_runtime::wire::LinkResolution;
+
+        // Register the (potentially large) linker declaration once.
+        // Retry only transport failures; then wait on its exact sequence.
+        super::retry_staging_control((deadline, check), self.timeout, |timeout| async move {
+            self.control_with_timeout_async::<_, Option<LinkResolution>>(
+                "link_request",
+                &request,
+                timeout,
+            )
+            .await
+            .map(|_| ())
+        })
+        .await?;
+        let (ticket, demand) = request;
+        let resolution = self.await_link(ticket, demand.sequence, deadline).await?;
+        resolution.validate(demand, root)?;
+        let existing = leases
+            .iter()
+            .map(|lease| lease.id())
+            .collect::<std::collections::BTreeSet<_>>();
+        let added = resolution
+            .root
+            .recipe
+            .layers
+            .iter()
+            .map(|layer| layer.tree)
+            .filter(|id| !existing.contains(id))
+            .collect::<std::collections::BTreeSet<_>>();
+        for id in added {
+            let cached = store.lookup_resident_tree(id)?;
+            let (lease, hit) = self
+                .acquire_worker_input(
+                    ticket,
+                    (id, cached),
+                    store,
+                    delivery,
+                    (deadline, check),
+                    &mut |_| {},
+                )
+                .await?;
+            trace_tree_access(id, &lease, hit)?;
+            leases.push(lease);
+        }
+        self.announce_worker_inputs(ticket, deadline, check).await?;
+        Ok(resolution)
+    }
+
     async fn publish_execution(
         &self,
         context: ExecutionContext<'_>,
@@ -1025,29 +1084,20 @@ fn compile(
                         sequence: u32::try_from(requests.len())?,
                         request: request.clone(),
                     };
-                    let resolution = crate::http_client::io_runtime()?.block_on(super::wait_for_worker_phase(
-                        (deadline, check),
-                        "late link resolution",
-                        lease.interrupted(),
-                        Box::pin(async {
-                        // Register the (potentially large) linker declaration once.
-                        // Retry only transport failures; then wait on its exact sequence.
-                        super::retry_staging_control((deadline, check), client.timeout, |timeout| async {
-                            client.control_with_timeout_async::<_, Option<crate::build_runtime::wire::LinkResolution>>("link_request", &(context.ticket, &demand), timeout).await.map(|_| ())
-                        }).await?;
-                        let resolution: crate::build_runtime::wire::LinkResolution = client.await_link(context.ticket, demand.sequence, deadline).await?;
-                        resolution.validate(&demand, &root)?;
-                        let existing = leases.iter().map(|lease| lease.id()).collect::<std::collections::BTreeSet<_>>();
-                        let added = resolution.root.recipe.layers.iter().map(|layer| layer.tree).filter(|id| !existing.contains(id)).collect::<std::collections::BTreeSet<_>>();
-                        for id in added {
-                            let cached = context.store.lookup_resident_tree(id)?;
-                            let (lease, hit) = client.acquire_worker_input(context.ticket, (id, cached), context.store, delivery, (deadline, check), &mut |_| {}).await?;
-                            trace_tree_access(id, &lease, hit)?;
-                            leases.push(lease);
-                        }
-                        client.announce_worker_inputs(context.ticket, deadline, check).await?;
-                        Ok::<_, anyhow::Error>(resolution)
-                    })))?;
+                    let resolution = crate::http_client::io_runtime()?.block_on(
+                        super::wait_for_worker_phase(
+                            (deadline, check),
+                            "late link resolution",
+                            lease.interrupted(),
+                            Box::pin(client.stage_link_resolution(
+                                (context.ticket, &demand),
+                                context.store,
+                                delivery,
+                                (deadline, check),
+                                (&root, &mut leases),
+                            )),
+                        ),
+                    )?;
                     root = resolution.root.clone();
                     requests.push(demand.request);
                     execution.run_extended(&resolution.command, &root, &leases, checkpoint)
