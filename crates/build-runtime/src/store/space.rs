@@ -455,6 +455,12 @@ impl NativeStore {
             }
         };
         self.reconcile_allocations(4096)?;
+        #[cfg(target_os = "linux")]
+        self.reclaim_retired_incremental(
+            self.inner
+                .space_policy
+                .map_or(256, |policy| policy.max_evictions_per_pass),
+        )?;
         let Some(policy) = self.inner.space_policy else {
             return Ok(None);
         };
@@ -659,6 +665,7 @@ impl NativeStore {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct EvictionScore {
     no_reclaim: bool,
+    non_advisory: bool,
     utility_per_byte: u128,
     potential: std::cmp::Reverse<u64>,
     last_used: u64,
@@ -706,6 +713,7 @@ impl EvictionScan<'_> {
         )?;
         Ok(EvictionScore {
             no_reclaim: potential == 0,
+            non_advisory: true,
             utility_per_byte: u128::from(reuse_utility(usage.as_ref(), total_bytes, self.observed))
                 .saturating_mul(1 << 20)
                 / u128::from(potential.max(1)),
@@ -754,6 +762,8 @@ impl EvictionScan<'_> {
         let trees = read.open_table(TREES)?;
         let tree_packages = read.open_multimap_table(TREE_PACKAGES)?;
         let packages = read.open_table(PACKAGES)?;
+        #[cfg(target_os = "linux")]
+        let incremental = read.open_multimap_table(super::incremental::TREE_FAMILIES)?;
         for entry in trees.iter()? {
             let (id, value) = entry?;
             let id = TreeId(*id.value());
@@ -778,6 +788,12 @@ impl EvictionScan<'_> {
                 }
             }
             let score = self.score(UsageRoot::Tree(id), &blobs, &disappearing)?;
+            #[cfg(target_os = "linux")]
+            let score = EvictionScore {
+                non_advisory: !tree_packages.get(&id.0)?.is_empty()
+                    || incremental.get(&id.0)?.is_empty(),
+                ..score
+            };
             self.consider(score, EvictionTarget::Tree(id));
         }
         Ok(())

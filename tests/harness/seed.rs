@@ -262,6 +262,7 @@ pub fn zero_core_node(
     let directory = storage.path().join("origin");
     storage.track_store(directory.clone(), None);
     let worker = server::Config {
+        timeouts: None,
         cas_codec: None,
         traces: None,
         cluster,

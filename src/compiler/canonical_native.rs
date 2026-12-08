@@ -138,7 +138,7 @@ impl NativeSourcePaths {
         if !cfg!(target_os = "linux")
             || !supports_file_prefix_map(kind, version)
             || !ordinary_source_coordinates(args)
-            || args.profile_generate
+            || (args.profile_generate && !relocatable_gcov(kind, version, args))
         {
             return None;
         }
@@ -721,6 +721,101 @@ pub(super) fn assembly_observes_coordinates(language: Language, bytes: &[u8]) ->
 /// destination. Preserve physical names for linked outputs, output-derived
 /// profiling and arbitrary compiler extensions. Recorded invocations use
 /// the same stable output destination as the actual worker command.
+/// GCC's gcov function IDs can depend on exact input names and on the
+/// auxiliary output operand. Relocate a relative output geometry without
+/// altering those spellings. Explicit profile routing and name overrides
+/// have separate producer/consumer contracts and retain their namespace.
+pub(super) fn relocatable_gcov(
+    kind: CCompilerKind,
+    version: Option<&str>,
+    args: &ParsedArguments,
+) -> bool {
+    if kind != CCompilerKind::Gcc
+        || !version.is_some_and(|version| {
+            version
+                .trim_start_matches(|c: char| !c.is_ascii_digit())
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|major| major.parse::<u32>().ok())
+                .is_some_and(|major| major >= 9)
+        })
+        || !args.profile_generate
+        || !ordinary_source_coordinates(args)
+        || serialized_compiler_paths(args)
+        || observes_invocation(args)
+        || args
+            .outputs
+            .keys()
+            .any(|name| !matches!(*name, "obj" | "gcno" | "d"))
+        || !args.outputs.get("obj").is_some_and(|object| {
+            !object.optional
+                && object.path.is_relative()
+                && object.path.components().all(|part| {
+                    matches!(
+                        part,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
+                && object.path.extension().is_some()
+        })
+    {
+        return false;
+    }
+    let options = args
+        .common_args
+        .iter()
+        .chain(&args.preprocessor_args)
+        .chain(&args.arch_args);
+    options.clone().any(|arg| {
+        matches!(
+            arg.as_encoded_bytes(),
+            b"--coverage" | b"-ftest-coverage" | b"-fprofile-arcs" | b"-fprofile-generate"
+        )
+    }) && !options.into_iter().any(|arg| {
+        let bytes = arg.as_encoded_bytes();
+        [
+            b"-fprofile-dir".as_slice(),
+            b"-fprofile-note",
+            b"-fprofile-prefix-map",
+            b"-fprofile-prefix-path",
+            b"-fprofile-generate=",
+            b"-fprofile-use",
+            b"-fauto-profile",
+            b"-fbranch-probabilities",
+            b"-dumpbase",
+            b"-dumpdir",
+            b"-ffile-prefix-map",
+            b"-fcanon-prefix-map",
+            b"-fdebug-compilation-dir",
+            b"-fcoverage-compilation-dir",
+            b"-save-temps",
+            b"-Xassembler",
+            b"-Wa,",
+            b"-frecord-gcc-switches",
+            b"-grecord-gcc-switches",
+            b"-gcodeview",
+        ]
+        .iter()
+        .any(|prefix| bytes.starts_with(prefix))
+    })
+}
+
+pub(super) fn relocatable_split_dwarf(args: &ParsedArguments) -> bool {
+    let (Some(object), Some(dwo)) = (args.outputs.get("obj"), args.outputs.get("dwo")) else {
+        return false;
+    };
+    if !object.path.is_absolute()
+        || dwo.path != object.path.with_extension("dwo")
+        || serialized_compiler_paths(args)
+        || observes_invocation(args)
+    {
+        return false;
+    }
+    let mut args = args.clone();
+    args.outputs.remove("dwo");
+    relocatable_object(&args)
+}
+
 pub(super) fn relocatable_object(args: &ParsedArguments) -> bool {
     args.outputs
         .get("obj")

@@ -76,6 +76,8 @@ struct TestWorker {
     leases: crate::OwnerLeases,
     ingress: Arc<crate::TreeIngress>,
     store: NativeStore,
+    other_workers: Mutex<BTreeMap<crate::PeerId, Arc<crate::TreeIngress>>>,
+    stalled_retirement: Mutex<Option<crate::PeerId>>,
 }
 
 impl crate::OwnerLeaseTransport for TestWorker {
@@ -96,10 +98,15 @@ impl crate::OwnerLeaseTransport for TestWorker {
 
 impl crate::TreeIngressTransport for TestWorker {
     fn workers(&self) -> Result<BTreeMap<crate::PeerId, sccache_peer_identity::RouteSet>> {
-        Ok(BTreeMap::from([(
-            self.peer,
-            sccache_peer_identity::RouteSet::new("127.0.0.1:12345".parse()?, []),
-        )]))
+        let routes = sccache_peer_identity::RouteSet::new("127.0.0.1:12345".parse()?, []);
+        let others = self
+            .other_workers
+            .lock()
+            .map_err(|_| anyhow!("test routes poisoned"))?;
+        let mut workers = BTreeMap::from([(self.peer, routes.clone())]);
+        workers.extend(others.keys().map(|&peer| (peer, routes.clone())));
+        drop(others);
+        Ok(workers)
     }
     fn package_catalog(
         &self,
@@ -118,8 +125,30 @@ impl crate::TreeIngressTransport for TestWorker {
         request: crate::wire::TreeIngressRequest,
     ) -> crate::TreeIngressFuture<'_> {
         Box::pin(async move {
-            ensure!(worker == self.peer, "unknown test worker");
-            self.ingress.handle(request).await
+            let stalled = *self
+                .stalled_retirement
+                .lock()
+                .map_err(|_| anyhow!("test routes poisoned"))?
+                == Some(worker);
+            if stalled
+                && matches!(
+                    &request,
+                    crate::wire::TreeIngressRequest::IncrementalRetire { .. }
+                )
+            {
+                std::future::pending::<()>().await;
+            }
+            let ingress = if worker == self.peer {
+                Arc::clone(&self.ingress)
+            } else {
+                self.other_workers
+                    .lock()
+                    .map_err(|_| anyhow!("test routes poisoned"))?
+                    .get(&worker)
+                    .cloned()
+                    .context("unknown test worker")?
+            };
+            ingress.handle(request).await
         })
     }
 }
@@ -130,6 +159,23 @@ struct TestService {
     transport: Arc<TestWorker>,
     ingress: Arc<crate::TreeIngress>,
     _directory: tempfile::TempDir,
+}
+
+impl TestService {
+    #[cfg(target_os = "linux")]
+    fn into_restart_transport(self) -> (Arc<TestWorker>, tempfile::TempDir) {
+        let Self {
+            sessions,
+            transport,
+            worker,
+            ingress,
+            _directory: worker_directory,
+        } = self;
+        drop(sessions);
+        drop(worker);
+        drop(ingress);
+        (transport, worker_directory)
+    }
 }
 
 impl std::ops::Deref for TestService {
@@ -249,9 +295,25 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
             .with_package_policy(Some(test_package_policy()?)),
         ingress: Arc::clone(&ingress),
         store: worker.clone(),
+        other_workers: Mutex::default(),
+        stalled_retirement: Mutex::default(),
     });
+    let sessions = test_sessions(&catalog_directory, &transport)?;
+    Ok(TestService {
+        sessions,
+        worker,
+        transport,
+        ingress,
+        _directory: directory,
+    })
+}
+
+fn test_sessions(
+    catalog_directory: &std::path::Path,
+    transport: &Arc<TestWorker>,
+) -> Result<Arc<NativeSessions>> {
     let results = OwnerResults::new(
-        crate::ResultCatalog::open(&catalog_directory, 11, 1024 * 1024)?,
+        crate::ResultCatalog::open(catalog_directory, 11, 1024 * 1024)?,
         transport.clone(),
         Duration::ZERO,
         2,
@@ -267,17 +329,11 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
             max_tree_bytes: 1024 * 1024,
             max_tree_blobs: 100,
             max_manifest_cache_bytes: 1024 * 1024,
-            peer_discovery_timeout: Duration::ZERO,
+            peer_discovery_timeout: Duration::from_secs(1),
         },
     )?);
     sessions.input_manifest(empty_root().id()?, Some(empty_root()))?;
-    Ok(TestService {
-        sessions,
-        worker,
-        transport,
-        ingress,
-        _directory: directory,
-    })
+    Ok(sessions)
 }
 
 fn ingress_service(store: NativeStore) -> Result<Arc<crate::TreeIngress>> {
@@ -393,6 +449,7 @@ fn request() -> Result<ActionRequest> {
     let root = empty_root();
     let id = root.id()?;
     Ok(ActionRequest {
+        incremental: None,
         early_outputs: BTreeSet::new(),
         result_fingerprint: None,
         fingerprint: ActionFingerprint {
@@ -1696,6 +1753,7 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
         Kind::Tree,
         receiver,
         Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
+            incremental: None,
             action: Ticket([0; 32]),
             origin: test_peer(3),
             id,
@@ -3417,6 +3475,403 @@ async fn admission_watch_survives_idle_expiry_and_observes_exact_producer() -> R
     assert_eq!(service.status(successor)?, NativeStatus::Compiling);
     service.close(successor, Publisher::Client)?;
     drop(service);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one leased seed must survive head replacement and verify the successor and incompatible identity"
+)]
+fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let sender = &service.worker;
+    let receiver = NativeStore::open(&directory.path().join("receiver"))?;
+    let identity = crate::IncrementalIdentity {
+        family: ContentId::of(b"logical crate"),
+        disambiguator: ContentId::of(b"compatible rustc"),
+    };
+    let root = directory.path().join("snapshot");
+    std::fs::create_dir(&root)?;
+    std::fs::write(root.join("query-cache"), b"verified seed")?;
+    let tree = sender.capture_tree(&root)?;
+    let id = tree.id();
+    let blob = BlobRef {
+        id: ContentId::of(b"verified seed"),
+        size: 13,
+    };
+    sender.remember_incremental(identity, sender.begin_incremental()?, tree)?;
+
+    let worker = Publisher::Worker {
+        peer: test_peer(2),
+        job: 42,
+    };
+    let mut request = request()?;
+    request.incremental = Some(identity);
+    let NativeAdmission::Compile { ticket } =
+        service.admit(None, request, worker, ActionMode::Reuse, BTreeMap::new())?
+    else {
+        bail!("expected native compilation")
+    };
+    assert!(run(service.open_incremental(ticket, worker)).is_err());
+    service.inputs_staged(ticket, worker)?;
+    assert!(run(service.open_incremental(ticket, Publisher::Client)).is_err());
+    let read = run(service.open_incremental(ticket, worker))?.context("missing remote seed")?;
+    assert_eq!(read.manifest.id()?, id);
+    assert_eq!(
+        service.authorize_blob_sources(read.ticket, worker, &[blob])?,
+        vec![Some(test_peer(1))]
+    );
+    assert!(
+        service
+            .authorize_blob_sources(read.ticket, Publisher::Client, &[blob])
+            .is_err()
+    );
+    assert!(
+        service
+            .authorize_blob_sources(read.ticket, worker, &[BlobRef { size: 14, ..blob }])
+            .is_err()
+    );
+    assert!(
+        service
+            .request_inputs(read.ticket, worker, vec![blob])
+            .is_err()
+    );
+    // Replacing a remote head cannot invalidate an active source lease.
+    std::fs::write(root.join("query-cache"), b"new seed")?;
+    let replacement = sender.capture_tree(&root)?;
+    let replacement_id = replacement.id();
+    sender.remember_incremental(identity, sender.begin_incremental()?, replacement)?;
+    assert!(sender.lookup_tree(id)?.is_none());
+    sender.collect_garbage(32)?;
+    // Owner leases pin the content closure, not the advisory index root.
+    let source = sender
+        .open_available_blob(blob)?
+        .context("leased seed missing")?;
+    let staged = receiver.stage_expected(blob, source)?;
+    let imported = receiver.publish_tree_pinned(&read.manifest, vec![staged])?;
+    receiver.remember_incremental(identity, receiver.begin_incremental()?, imported)?;
+    let replica = receiver
+        .incremental_announcement()?
+        .context("missing replica announcement")?;
+    assert_eq!(replica.successor.tree, id);
+    assert_eq!(replica.predecessors, Vec::new());
+
+    assert_eq!(
+        receiver
+            .incremental_seed(identity)?
+            .context("missing imported head")?
+            .id(),
+        id
+    );
+
+    service.close(read.ticket, worker)?;
+    // The next discovery sees the new remote head, not the superseded one.
+    let read = run(service.open_incremental(ticket, worker))?.context("missing successor")?;
+    assert_eq!(read.manifest.id()?, replacement_id);
+    service.close(read.ticket, worker)?;
+    service.fail(ticket, worker)?;
+    let mut incompatible = self::request()?;
+    incompatible.incremental = Some(crate::IncrementalIdentity {
+        disambiguator: ContentId::of(b"other rustc"),
+        ..identity
+    });
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        incompatible,
+        worker,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected native compilation")
+    };
+    service.inputs_staged(ticket, worker)?;
+    assert!(run(service.open_incremental(ticket, worker))?.is_none());
+    service.fail(ticket, worker)?;
+    drop(service);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn incremental_supersession_retires_only_observed_peer_incarnations() -> Result<()> {
+    use crate::{IncrementalHead, IncrementalIdentity, IncrementalSupersession};
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let producer = test_peer(2);
+    let concurrent = test_peer(3);
+    let receiver = NativeStore::open(&directory.path().join("receiver"))?;
+    let other = NativeStore::open(&directory.path().join("concurrent"))?;
+    service
+        .transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .extend([
+            (producer, ingress_service(receiver.clone())?),
+            (concurrent, ingress_service(other.clone())?),
+        ]);
+    let identity = IncrementalIdentity {
+        family: ContentId::of(b"logical crate"),
+        disambiguator: ContentId::of(b"rustc"),
+    };
+    let root = directory.path().join("session");
+    std::fs::create_dir(&root)?;
+    let retain = |store: &NativeStore, identity, bytes: &[u8]| -> Result<IncrementalHead> {
+        std::fs::write(root.join("query-cache"), bytes)?;
+        store.remember_incremental(
+            identity,
+            store.begin_incremental()?,
+            store.capture_tree(&root)?,
+        )?;
+        store
+            .incremental_head(identity.family)?
+            .context("missing published head")
+    };
+    let first = retain(
+        &service.worker,
+        IncrementalIdentity {
+            disambiguator: ContentId::of(b"older rustc"),
+            ..identity
+        },
+        b"old compiler",
+    )?;
+    let racing = retain(&other, identity, b"racing")?;
+    let worker = Publisher::Worker {
+        peer: producer,
+        job: 42,
+    };
+    let mut request = request()?;
+    request.incremental = Some(identity);
+    let NativeAdmission::Compile { ticket } =
+        service.admit(None, request, worker, ActionMode::Reuse, BTreeMap::new())?
+    else {
+        bail!("expected native compilation")
+    };
+    assert!(run(service.incremental_predecessors(ticket, Publisher::Client)).is_err());
+    let predecessors = run(service.incremental_predecessors(ticket, worker))?;
+    assert_eq!(predecessors.len(), 2);
+    assert!(
+        predecessors
+            .iter()
+            .any(|previous| previous.worker == test_peer(1) && previous.head == first)
+    );
+    assert!(
+        predecessors
+            .iter()
+            .any(|previous| previous.worker == concurrent && previous.head == racing)
+    );
+
+    let newer = retain(&other, identity, b"concurrent replacement")?;
+    let successor = retain(&receiver, identity, b"new compiler")?;
+    let notice = IncrementalSupersession {
+        identity,
+        successor,
+        predecessors,
+    };
+    assert!(run(service.supersede_incremental(Publisher::Client, notice.clone())).is_err());
+    let invalid = IncrementalSupersession {
+        successor: IncrementalHead {
+            generation: successor.generation + 1,
+            ..successor
+        },
+        ..notice.clone()
+    };
+    assert_eq!(run(service.supersede_incremental(worker, invalid))?, 0);
+    assert_eq!(
+        service.worker.incremental_head(identity.family)?,
+        Some(first)
+    );
+    assert_eq!(
+        run(service.supersede_incremental(worker, notice.clone()))?,
+        1
+    );
+    assert!(service.worker.incremental_head(identity.family)?.is_none());
+    assert_eq!(other.incremental_head(identity.family)?, Some(newer));
+    assert_eq!(receiver.incremental_head(identity.family)?, Some(successor));
+    assert_eq!(run(service.supersede_incremental(worker, notice))?, 0);
+    service.fail(ticket, worker)?;
+    drop(service);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the same durable outbox and worker stores span offline delivery and scheduler restart"
+)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "into_restart_transport consumes the fixture and drops its scheduler before reopening the database"
+)]
+fn incremental_retirement_survives_offline_workers_and_scheduler_restart() -> Result<()> {
+    use crate::IncrementalIdentity;
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let target = test_peer(2);
+    let producer = test_peer(3);
+    let predecessor_store = NativeStore::open(&directory.path().join("predecessor"))?;
+    let successor_store = NativeStore::open(&directory.path().join("successor"))?;
+    let predecessor_ingress = ingress_service(predecessor_store.clone())?;
+    let successor_ingress = ingress_service(successor_store.clone())?;
+    service
+        .transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .extend([
+            (target, Arc::clone(&predecessor_ingress)),
+            (producer, Arc::clone(&successor_ingress)),
+        ]);
+    let identity = IncrementalIdentity {
+        family: ContentId::of(b"logical crate"),
+        disambiguator: ContentId::of(b"rustc"),
+    };
+    let root = directory.path().join("session");
+    std::fs::create_dir(&root)?;
+    std::fs::write(root.join("query-cache"), b"previous")?;
+    let previous = predecessor_store
+        .publish_incremental(
+            identity,
+            predecessor_store.begin_incremental()?,
+            predecessor_store.capture_tree(&root)?,
+            Vec::new(),
+        )?
+        .context("missing predecessor announcement")?
+        .successor;
+    // The first worker reconnects before any successor exists. The scheduler
+    // must learn the head even when the announcement has no predecessors.
+    assert!(predecessor_store.has_incremental_announcements());
+    run(service.reconcile_incremental(target, true))?;
+    assert!(!predecessor_store.has_incremental_announcements());
+    service
+        .transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .remove(&target);
+    let producer_publisher = Publisher::Worker {
+        peer: producer,
+        job: 42,
+    };
+    let mut request = request()?;
+    request.incremental = Some(identity);
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request,
+        producer_publisher,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected native compilation")
+    };
+    let predecessors = run(service.incremental_predecessors(ticket, producer_publisher))?;
+    assert_eq!(
+        predecessors,
+        vec![crate::IncrementalPredecessor {
+            worker: target,
+            head: previous
+        }]
+    );
+    std::fs::write(root.join("query-cache"), b"replacement")?;
+    let successor = successor_store
+        .publish_incremental(
+            identity,
+            successor_store.begin_incremental()?,
+            successor_store.capture_tree(&root)?,
+            predecessors,
+        )?
+        .context("missing successor announcement")?
+        .successor;
+    // No push reaches the scheduler: the worker disconnects immediately
+    // after its durable CAS transaction. The heartbeat must pull its outbox.
+    let disconnected = service
+        .transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .remove(&producer)
+        .context("missing producer route")?;
+    run(service.reconcile_incremental(producer, true))?;
+    assert!(successor_store.has_incremental_announcements());
+    service
+        .transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .insert(producer, disconnected);
+    // The target returns but its retirement RPC stalls. Its inability to
+    // acknowledge cannot prevent the producer's durable announcement ACK.
+    service
+        .transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .insert(target, Arc::clone(&predecessor_ingress));
+    *service
+        .transport
+        .stalled_retirement
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))? = Some(target);
+    run(service.reconcile_incremental(producer, true))?;
+    *service
+        .transport
+        .stalled_retirement
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))? = None;
+    assert!(!successor_store.has_incremental_announcements());
+    assert_eq!(
+        predecessor_store.incremental_head(identity.family)?,
+        Some(previous)
+    );
+    service.fail(ticket, producer_publisher)?;
+    // Close the scheduler database and open it again with the same worker
+    // transport. The original notification and its source proof must persist.
+    let (transport, worker_directory) = service.into_restart_transport();
+    let restarted = test_sessions(&directory.path().join("catalog"), &transport)?;
+    {
+        let mut routes = transport
+            .other_workers
+            .lock()
+            .map_err(|_| anyhow!("test routes poisoned"))?;
+        routes.remove(&producer);
+        routes.insert(target, predecessor_ingress);
+    }
+    run(restarted.reconcile_incremental(target, false))?;
+    assert_eq!(
+        predecessor_store.incremental_head(identity.family)?,
+        Some(previous),
+        "must keep predecessor until a successor can be verified"
+    );
+    transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .insert(producer, successor_ingress);
+    run(restarted.reconcile_incremental(target, false))?;
+    assert!(
+        predecessor_store
+            .incremental_head(identity.family)?
+            .is_none()
+    );
+    assert_eq!(
+        successor_store.incremental_head(identity.family)?,
+        Some(successor)
+    );
+    // The retirement was discharged; reconnecting repeatedly is harmless.
+    run(restarted.reconcile_incremental(target, false))?;
+    assert_eq!(
+        successor_store.incremental_head(identity.family)?,
+        Some(successor)
+    );
+    drop(restarted);
+    drop(transport);
+    drop(worker_directory);
     Ok(())
 }
 

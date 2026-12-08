@@ -2562,6 +2562,192 @@ fn verify_gcc_coverage_reproducibility(fixture: &mut WarmDistFixture) -> anyhow:
     Ok(())
 }
 
+#[test]
+#[serial]
+fn test_system_native_gcov_relocation() -> anyhow::Result<()> {
+    run_warm_regressions(&[
+        ("GCC coverage relocation", |fixture| {
+            verify_gcov_relocation(fixture, &["--coverage", "-O0"])
+        }),
+        (
+            "GCC coverage absolute notes and split sections",
+            |fixture| {
+                verify_gcov_relocation(
+                    fixture,
+                    &[
+                        "--coverage",
+                        "-O2",
+                        "-fprofile-abs-path",
+                        "-fdata-sections",
+                        "-ffunction-sections",
+                    ],
+                )
+            },
+        ),
+        ("GCC coverage notes only", |fixture| {
+            verify_gcov_relocation(fixture, &["-ftest-coverage", "-O0"])
+        }),
+        ("GCC coverage arcs only", |fixture| {
+            verify_gcov_relocation(fixture, &["-fprofile-arcs", "-O0"])
+        }),
+        ("GCC default PGO generation", |fixture| {
+            verify_gcov_relocation(fixture, &["-fprofile-generate", "-O2"])
+        }),
+    ])
+}
+
+fn verify_gcov_relocation(fixture: &mut WarmDistFixture, flags: &[&str]) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which("gcc")?;
+    let root = case.root.path();
+    let notes = flags.contains(&"--coverage") || flags.contains(&"-ftest-coverage");
+    let pgo = flags.contains(&"-fprofile-generate");
+    let arcs = flags.contains(&"--coverage") || flags.contains(&"-fprofile-arcs") || pgo;
+    zero_stats();
+    for (index, name) in ["short", "a-much-longer-checkout", "a-much-longer-checkout"]
+        .iter()
+        .enumerate()
+    {
+        let cwd = root.join(name);
+        fs::create_dir_all(cwd.join("build"))?;
+        fs::write(
+            cwd.join("unit.c"),
+            "static __attribute__((noinline)) int f(int x) { return x + 1; }\nint main(int argc, char **argv) { (void)argv; return f(argc) != 2; }\n",
+        )?;
+        let arguments = [
+            "-g",
+            "-frandom-seed=42",
+            "-c",
+            "unit.c",
+            "-o",
+            "build/unit.o",
+        ];
+        // The reference compiler sees the same relative operands. Its
+        // physical note file is an independent witness for both filename
+        // restoration and the untouched profile IDs/checksums.
+        Command::new(&compiler)
+            .current_dir(&cwd)
+            .args(flags)
+            .args(arguments)
+            .assert()
+            .success();
+        let note = cwd.join("build/unit.gcno");
+        let reference = notes.then(|| fs::read(&note)).transpose()?;
+        fs::remove_file(cwd.join("build/unit.o"))?;
+        if notes {
+            fs::remove_file(&note)?;
+        }
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(&cwd)
+            .args(flags)
+            .args(arguments);
+        if index != 0 {
+            command
+                .env("SCCACHE_CONF", &case.config)
+                .env("SCCACHE_CLIENT_SIDE", "true");
+        }
+        if index == 2 {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        if let Some(reference) = reference {
+            assert_eq!(reference, fs::read(&note)?);
+        }
+        if index == 1 {
+            get_stats(|info| {
+                assert_eq!(1, info.stats.cache_misses.all());
+                assert_eq!(1, info.stats.cache_hits.all());
+                assert_eq!(0, info.stats.dist_errors);
+            });
+        }
+        verify_gcov_runtime(&compiler, root, &cwd, notes, arcs, pgo)?;
+    }
+    Ok(())
+}
+
+fn verify_gcov_runtime(
+    compiler: &Path,
+    root: &Path,
+    cwd: &Path,
+    notes: bool,
+    arcs: bool,
+    pgo: bool,
+) -> anyhow::Result<()> {
+    Command::new(compiler)
+        .current_dir(cwd)
+        .args([
+            if pgo {
+                "-fprofile-generate"
+            } else {
+                "--coverage"
+            },
+            "build/unit.o",
+            "-o",
+            "program",
+        ])
+        .assert()
+        .success();
+    let runtime = cwd.join("build/unit.gcda");
+    if runtime.exists() {
+        fs::remove_file(&runtime)?;
+    }
+    for _ in 0..2 {
+        Command::new(cwd.join("program"))
+            .current_dir(root)
+            .assert()
+            .success();
+    }
+    assert_eq!(runtime.exists(), arcs);
+    assert!(!root.join("build/unit.gcda").exists());
+    if notes && arcs {
+        Command::new(which("gcov")?)
+            .current_dir(cwd)
+            .args(["-o", "build/unit.o", "unit.c"])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains("Lines executed:100.00%"));
+        let listing = fs::read_to_string(cwd.join("unit.c.gcov"))?;
+        assert!(
+            listing
+                .lines()
+                .any(|line| line.trim_start().starts_with("2:") && line.contains("return x + 1")),
+            "{listing}"
+        );
+    }
+    if pgo {
+        // A stock compiler consuming the generated profile must accept the
+        // original IDs: no PGO mismatch or missing data after relocation.
+        Command::new(compiler)
+            .current_dir(cwd)
+            .args([
+                "-g",
+                "-O2",
+                "-frandom-seed=42",
+                "-fprofile-use",
+                "-Werror=coverage-mismatch",
+                "-Werror=missing-profile",
+                "-c",
+                "unit.c",
+                "-o",
+                "build/unit.o",
+            ])
+            .assert()
+            .success();
+        Command::new(compiler)
+            .current_dir(cwd)
+            .args(["build/unit.o", "-o", "optimized"])
+            .assert()
+            .success();
+        Command::new(cwd.join("optimized"))
+            .current_dir(root)
+            .assert()
+            .success();
+    }
+    Ok(())
+}
+
 fn verify_gcc_effective_tuning(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     if !cfg!(target_arch = "x86_64") {
         return Ok(());
@@ -3293,6 +3479,104 @@ fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow
             assert_eq!(1, info.stats.cache_hits.all());
             assert_eq!(4, info.stats.cache_misses.all());
         });
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_absolute_dwo_relocation() -> anyhow::Result<()> {
+    run_warm_regressions(&[(
+        "absolute split DWARF delivery",
+        verify_native_absolute_dwo_relocation,
+    )])
+}
+
+fn verify_native_absolute_dwo_relocation(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    for compiler in ["gcc", "clang"] {
+        let compiler = which(compiler)?;
+        for version in ["-gdwarf-4", "-gdwarf-5"] {
+            // Keep the checkout coordinates representable by both compilers'
+            // prefix-map grammar; the compression option itself contains `=`.
+            for compression in ["none", "zlib"] {
+                let compression_option = format!("-gz={compression}");
+                zero_stats();
+                for root in ["first", "second"] {
+                    let cwd = case
+                        .root
+                        .path()
+                        .join(compiler.file_name().unwrap())
+                        .join(version)
+                        .join(compression)
+                        .join(root);
+                    fs::create_dir_all(&cwd)?;
+                    fs::write(
+                        cwd.join("unit.c"),
+                        "struct payload { int value; }; int main(void) { struct payload item = {42}; return item.value != 42; }\n",
+                    )?;
+                    let output = cwd.join("unit.o");
+                    let dwo = output.with_extension("dwo");
+                    sccache_command()
+                        .arg(&compiler)
+                        .current_dir(&cwd)
+                        .args([
+                            "-g",
+                            "-O0",
+                            "-gsplit-dwarf",
+                            version,
+                            compression_option.as_str(),
+                            "-c",
+                            "unit.c",
+                            "-o",
+                        ])
+                        .arg(&output)
+                        .assert()
+                        .success();
+                    let executable = cwd.join("unit");
+                    Command::new(&compiler)
+                        .arg(&output)
+                        .arg("-o")
+                        .arg(&executable)
+                        .assert()
+                        .success();
+                    Command::new(&executable).assert().success();
+                    let debug = Command::new("readelf")
+                        .current_dir(case.root.path())
+                        .args(["--debug-dump=info"])
+                        .arg(&executable)
+                        .output()?;
+                    assert!(debug.status.success());
+                    assert!(
+                        String::from_utf8_lossy(&debug.stdout).contains(dwo.to_str().unwrap()),
+                        "missing relocated companion for {compiler:?} {version} {compression} {root}: {}\n{}",
+                        String::from_utf8_lossy(&debug.stdout),
+                        String::from_utf8_lossy(&debug.stderr)
+                    );
+                    // Readelf can misdecode GCC DWARF5 split-unit indexed
+                    // strings even for an unmodified compiler output. Check
+                    // the actual debugger's type resolution instead.
+                    let debugger = Command::new("gdb")
+                        .current_dir(case.root.path())
+                        .args(["-nx", "-batch"])
+                        .arg(&executable)
+                        .args(["-ex", "ptype struct payload"])
+                        .output()?;
+                    assert!(
+                        debugger.status.success()
+                            && String::from_utf8_lossy(&debugger.stdout).contains("struct payload")
+                            && String::from_utf8_lossy(&debugger.stdout).contains("int value;"),
+                        "missing split debug type for {compiler:?} {version} {compression} {root}: {}\n{}",
+                        String::from_utf8_lossy(&debugger.stdout),
+                        String::from_utf8_lossy(&debugger.stderr)
+                    );
+                }
+                get_stats(|info| {
+                    assert_eq!(1, info.stats.cache_hits.all());
+                    assert_eq!(1, info.stats.cache_misses.all());
+                });
+            }
+        }
     }
     Ok(())
 }

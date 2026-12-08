@@ -514,14 +514,14 @@ where
                     };
                 }
             };
-            super::native::compile(
+            Box::pin(super::native::compile(
                 invocation,
                 preparation,
                 cwd,
                 compilation,
                 (mode, &key),
                 &pool,
-            )
+            ))
             .await
         }
     }
@@ -564,6 +564,12 @@ pub trait Compilation: Send {
         None
     }
 
+    /// Select worker-owned Rust incremental compilation for this invocation.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_rust_incremental(&self) -> bool {
+        false
+    }
+
     /// Compiler-owned temporary directories, privately writable and not published.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_scratch_directories(&self) -> Vec<PathBuf> {
@@ -594,6 +600,16 @@ pub trait Compilation: Send {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_relocatable_output(&self) -> bool {
         false
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_relocatable_split_dwarf(&self) -> bool {
+        false
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_gcov_delivery(&self) -> Option<std::sync::Arc<super::CoverageDelivery>> {
+        None
     }
 
     /// Per-request delivery diagnostics. These are never stored in the shared

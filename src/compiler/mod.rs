@@ -260,3 +260,9 @@ fn compiler_specific_dependency_forwarding_queries() {
         cwd
     ));
 }
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub mod artifact_relocation;
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub use artifact_relocation::gcov::CoverageDelivery;

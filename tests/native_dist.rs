@@ -1460,6 +1460,8 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
+        relocate_split_dwarf: false,
+        gcov_delivery: None,
     };
     let delivered = root.join("delivered.o");
     let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
@@ -1773,6 +1775,8 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
+        relocate_split_dwarf: false,
+        gcov_delivery: None,
     };
     let delivered = root.join("delivered.o");
     let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
@@ -9713,6 +9717,7 @@ fn assembler_fixture_spec(
     source_tree: &sccache::build_runtime::PreparedTree,
 ) -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
+        rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::default(),
@@ -10070,7 +10075,7 @@ impl AssemblerExecution<'_> {
         // scheduler's learned service time rather than its worker-wide prior.
         let remote_refresh = NativeBuildPolicy {
             mode: ActionMode::Refresh,
-            ..*policy
+            ..policy.clone()
         };
         for _ in 0..4 {
             let result = client.run_action(second, inputs, destinations, &remote_refresh)?;
@@ -11722,6 +11727,8 @@ const fn exact_reuse_fixture_policy() -> NativeBuildPolicy {
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
+        relocate_split_dwarf: false,
+        gcov_delivery: None,
     }
 }
 

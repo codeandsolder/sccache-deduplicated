@@ -37,6 +37,7 @@ struct Sample {
     native_placement: NativePlacement,
     routes: RouteSet,
     worker_name: Option<String>,
+    incremental_pending: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -245,6 +246,7 @@ impl<S: ServerIncoming> Publisher<S> {
                 self.advertised.as_ref(),
             ),
             worker_name: self.worker_name.clone(),
+            incremental_pending: self.handler.tree_ingress().has_incremental_announcements(),
         };
         (Payload::Sample(Box::new(sample)), queue)
     }

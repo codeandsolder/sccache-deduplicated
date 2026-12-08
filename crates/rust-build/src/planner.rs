@@ -480,7 +480,13 @@ impl<'a> Planner<'a> {
         // fingerprint. The actual compiler cache hashes inputs and arguments.
         let key = serde_json::to_vec(&(
             &manifest.package.name,
-            manifest.package.version.to_string(),
+            // Local packages are identified by their source coordinate:
+            // a version bump must not change rustc's StableCrateId. Registry
+            // and Git versions can coexist in one graph and retain their
+            // version-qualified disambiguators.
+            self.graph.sources[package]
+                .as_ref()
+                .map(|_| manifest.package.version.to_string()),
             identity,
             (
                 &target_spec.name,
@@ -1642,10 +1648,7 @@ impl<'a> Planner<'a> {
         if !host && let Some(target) = &self.toolchain.explicit_target {
             args.extend(["--target".into(), target.clone()]);
         }
-        args.extend(profile.arguments(test).into_iter().map(OsString::from));
-        if !metadata {
-            args.extend(self.lto[index].arguments());
-        }
+        self.codegen_arguments(index, profile, test, metadata, &mut args);
         if let Some(linker) = self.settings.linker(platform)? {
             let mut arg = OsString::from("linker=");
             arg.push(linker);
@@ -1690,6 +1693,25 @@ impl<'a> Planner<'a> {
         Ok(PlanAction::Compile {
             command: self.command(exe, cwd, args, env)?,
         })
+    }
+
+    fn codegen_arguments(
+        &self,
+        index: usize,
+        profile: &Profile,
+        test: bool,
+        metadata: bool,
+        args: &mut Vec<OsString>,
+    ) {
+        args.extend(profile.arguments(test).into_iter().map(OsString::from));
+        if profile.incremental()
+            && (metadata || matches!(self.lto[index], LtoPolicy::Object | LtoPolicy::Off))
+        {
+            args.push(sccache_build::RUST_INCREMENTAL_ARGUMENT.into());
+        }
+        if !metadata {
+            args.extend(self.lto[index].arguments());
+        }
     }
 
     fn dependency_arguments(
@@ -2333,6 +2355,70 @@ mod tests {
             }
         }
         assert!(!root.join("intermediate/clippy-inputs").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_local_package_versions_and_worktrees_share_compiler_tag() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::create_dir_all(first.join("src"))?;
+        fs::write(
+            first.join("src/lib.rs"),
+            r#"pub fn version() -> &'static str { env!("CARGO_PKG_VERSION") }"#,
+        )?;
+        let write_manifest = |root: &Path, version: &str| {
+            fs::write(
+                root.join("Cargo.toml"),
+                format!("[package]\nname='fixture'\nversion='{version}'\nedition='2024'\n"),
+            )
+        };
+        write_manifest(&first, "1.0.0")?;
+        crate::test_support::git_at(&first, &["init", "--quiet"])?;
+        crate::test_support::commit_all(&first)?;
+        crate::test_support::git_at(
+            &first,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                second.to_str().context("worktree path")?,
+            ],
+        )?;
+        write_manifest(&second, "1.1.0")?;
+        let settings = Settings::default();
+        let toolchain = crate::CompilerIdentity::discover(temp.path(), None, None)?
+            .platforms(None, &settings)?;
+        let options = PlanOptions::default();
+        let tag = |root: &Path, version: &str| -> Result<String> {
+            let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
+            let graph = test_support::fixture_graph(root, &workspace, &toolchain)?;
+            let (planner, mut readiness) = Planner::select(
+                &graph,
+                &workspace,
+                &settings,
+                &toolchain,
+                &options,
+                root.join("intermediate"),
+                root.join("target"),
+            )?
+            .lower()?;
+            let compiler = readiness.take_ready().context("missing compiler action")?;
+            let prepared = planner.prepare(compiler)?;
+            let PlanAction::Compile { command } = prepared.action else {
+                bail!("expected compiler");
+            };
+            assert_eq!(
+                command
+                    .environment
+                    .get(b"CARGO_PKG_VERSION".as_slice())
+                    .map(Vec::as_slice),
+                Some(version.as_bytes()),
+            );
+            Ok(planner.compiler_tag(compiler)?.to_owned())
+        };
+        assert_eq!(tag(&first, "1.0.0")?, tag(&second, "1.1.0")?);
         Ok(())
     }
 

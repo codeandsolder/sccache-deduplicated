@@ -875,25 +875,6 @@ impl NativeCompilerClient {
         .await?
     }
 
-    async fn prepare_worker_arguments(
-        &self,
-        mut plan: CompilerPlan,
-        pool: &tokio::runtime::Handle,
-    ) -> Result<CompilerPlan> {
-        if !plan.rust_response_required() {
-            return Ok(plan);
-        }
-        let admission = self.acquire_preparation().await?;
-        let plan = admission
-            .scope(super::preparation::blocking(pool, move || {
-                plan.compact_rust_arguments()?;
-                Ok::<_, anyhow::Error>(plan)
-            }))
-            .await??;
-        drop(admission);
-        Ok(plan)
-    }
-
     async fn execute(
         self: Arc<Self>,
         plan: CompilerPlan,
@@ -902,13 +883,12 @@ impl NativeCompilerClient {
         pool: &tokio::runtime::Handle,
     ) -> Result<(NativeBuildResult, crate::build_runtime::ActionKey)> {
         let frontend = self.provenance_directory.as_ref().map(|_| {
-            if plan.rust_argument_offset.is_some() {
+            if plan.spec.rust_argument_offset.is_some() {
                 crate::compiler::rust::provenance_roles(&plan.spec)
             } else {
                 crate::build_runtime::provenance::FrontendEvidence::default()
             }
         });
-        let plan = self.prepare_worker_arguments(plan, pool).await?;
         let (fingerprint, key) = crate::server::activity::record_action_fingerprint(&plan.spec)?;
         debug!(
             "native action {key:?}: components={:?}; input trees={:?}",
@@ -937,6 +917,8 @@ impl NativeCompilerClient {
                         };
                         let mut policy = self.policy.build_policy(mode);
                         policy.delivery_umask = crate::util::current_umask();
+                        policy.relocate_split_dwarf = plan.relocate_split_dwarf;
+                        policy.gcov_delivery = plan.gcov_delivery;
                         self.connect_http()?.for_action(action).run_action_retained(
                             &plan.spec,
                             &plan.inputs,
@@ -968,6 +950,8 @@ impl NativeCompilerClient {
                         destinations: plan.destinations,
                         retained,
                         native_descriptors: self.native_descriptors.clone(),
+                        relocate_split_dwarf: plan.relocate_split_dwarf,
+                        gcov_delivery: plan.gcov_delivery,
                     },
                 )
                 .await
@@ -1292,8 +1276,9 @@ struct CompilerPlan {
     archive_projections:
         BTreeMap<TreePath, crate::build_runtime::provenance::ArchiveInputProjection>,
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
-    rust_argument_offset: Option<usize>,
     codegen_provenance: bool,
+    relocate_split_dwarf: bool,
+    gcov_delivery: Option<Arc<super::artifact_relocation::gcov::CoverageDelivery>>,
 }
 
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
@@ -1491,7 +1476,7 @@ impl CompilerPlan {
     // Keep early eligibility outside the semantic result key, and do not
     // change user-visible diagnostics or exact-output compiler actions.
     fn enable_early_metadata(&mut self) -> Result<()> {
-        if self.rust_argument_offset.is_none()
+        if self.spec.rust_argument_offset.is_none()
             || !self.spec.outputs.values().any(|output| {
                 output.required
                     && output.kind == OutputKind::File
@@ -1539,98 +1524,6 @@ impl CompilerPlan {
             self.enable_early_metadata()?;
         }
         Ok(())
-    }
-
-    fn rust_response_required(&self) -> bool {
-        self.rust_argument_offset.is_some_and(|offset| {
-            super::rust_response::needs_response_file(
-                self.spec.command.arguments[offset..]
-                    .iter()
-                    .map(Vec::as_slice),
-            )
-        })
-    }
-
-    fn compact_rust_arguments(&mut self) -> Result<()> {
-        use crate::build_runtime::{MappedTree, PreparedComposition, TreeMetadata};
-        use std::ffi::{OsStr, OsString};
-        use std::os::unix::ffi::OsStringExt;
-        let offset = self
-            .rust_argument_offset
-            .context("missing Rust command region")?;
-        let command = &mut self.spec.command;
-        let executable = if offset == 0 {
-            PathBuf::from(OsStr::from_bytes(command.executable.as_bytes()))
-        } else {
-            PathBuf::from(OsStr::from_bytes(
-                command
-                    .arguments
-                    .get(offset - 1)
-                    .context("missing wrapped compiler")?,
-            ))
-        };
-        let expanded = command
-            .arguments
-            .split_off(offset)
-            .into_iter()
-            .map(OsString::from_vec)
-            .collect::<Vec<_>>();
-        let mut root = PreparedComposition::new(self.spec.root.recipe.clone(), &self.inputs)?;
-        let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
-        let mut names = BTreeMap::<ContentId, TreePath>::new();
-        let lowered = super::rust_response::encode(&executable, &expanded, |bytes| {
-            let digest = ContentId::of(&bytes);
-            let name = if let Some(name) = names.get(&digest) {
-                name.clone()
-            } else {
-                // Pick an unused deterministic top-level file. Do not mount
-                // over caller inputs, writable regions, or any symlink.
-                let mut counter = 0_u64;
-                let path = loop {
-                    let name = format!("__sccache_rust_args_{}_{counter}.rsp", digest.to_hex());
-                    let path = TreePath::new(name.into_bytes())?;
-                    let absolute = BuildPath::new([b"/", path.as_bytes()].concat())?;
-                    let conflicts =
-                        self.spec.outputs.values().any(|output| {
-                            absolute.within(output.path.as_bytes())
-                                || output.path.within(absolute.as_bytes())
-                        }) || self.spec.scratch.iter().chain(self.spec.mounts.keys()).any(
-                            |region| {
-                                absolute.within(region.as_bytes())
-                                    || region.within(absolute.as_bytes())
-                            },
-                        );
-                    if root.entry(&path).is_none() && !conflicts {
-                        break path;
-                    }
-                    counter = counter
-                        .checked_add(1)
-                        .context("Rust argument file namespace exhausted")?;
-                };
-                mapping.add_bytes(path.clone(), bytes, TreeMetadata::compiler_file(0o644))?;
-                names.insert(digest, path.clone());
-                path
-            };
-            Ok(OsString::from_vec([b"@/", name.as_bytes()].concat()))
-        })?;
-        self.spec
-            .command
-            .arguments
-            .extend(lowered.into_iter().map(OsString::into_vec));
-        if !names.is_empty() {
-            let prepared = mapping.prepare()?;
-            root = root.append(
-                TreeLayer {
-                    tree: prepared.id(),
-                    source: None,
-                    destination: None,
-                },
-                &prepared,
-            )?;
-            self.spec.root = root.finish()?;
-            self.inputs.push(prepared);
-        }
-        self.spec.validate()
     }
 
     fn attach_stdin(&mut self, bytes: &[u8]) -> Result<()> {
@@ -1978,6 +1871,7 @@ impl CompilerPlan {
         let compiler_result =
             compiler_result.map(|identity| extend_compiler_identity(identity, additional_identity));
         let spec = ExecutionSpec {
+            rust_argument_offset,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
             working_inputs: BTreeSet::new(),
@@ -1998,8 +1892,9 @@ impl CompilerPlan {
             link_archives,
             archive_projections: BTreeMap::new(),
             coordinates,
-            rust_argument_offset,
             codegen_provenance: false,
+            relocate_split_dwarf: false,
+            gcov_delivery: None,
         })
     }
 }
@@ -2228,6 +2123,56 @@ impl NativeLink {
     }
 }
 
+fn prepare_relocatable_outputs(
+    remote: &mut crate::compiler::NativeCommand,
+    cwd: &Path,
+    expected: Vec<FileObjectSource>,
+    split_dwarf: bool,
+) -> Result<Vec<NativeOutput>> {
+    ensure!(
+        expected.len() == if split_dwarf { 2 } else { 1 },
+        "invalid relocatable output count"
+    );
+    ensure!(
+        expected
+            .iter()
+            .any(|output| output.key == "obj" && !output.optional),
+        "invalid relocatable object"
+    );
+    let mut positions = remote
+        .arguments
+        .iter()
+        .enumerate()
+        .filter(|(_, argument)| *argument == "-o");
+    let (position, _) = positions
+        .next()
+        .context("missing native object destination")?;
+    ensure!(
+        positions.next().is_none(),
+        "multiple native object destinations"
+    );
+    let destination = remote
+        .arguments
+        .get_mut(position + 1)
+        .context("missing -o operand")?;
+    // The toolchain already declares /out. The actual command and
+    // output contract share this path, independent of delivery.
+    *destination = "/out/object.o".into();
+    expected
+        .into_iter()
+        .map(|output| {
+            let path = match output.key.as_str() {
+                "obj" => b"/out/object.o".as_slice(),
+                "dwo" if split_dwarf => b"/out/object.dwo".as_slice(),
+                _ => anyhow::bail!("unexpected relocatable output"),
+            };
+            let mut output = NativeOutput::file(cwd, output);
+            output.remote = Some(BuildPath::new(path.to_vec())?);
+            Ok(output)
+        })
+        .collect::<Result<Vec<_>>>()
+}
+
 fn prepare_dispatch(
     compilation: Box<dyn Compilation>,
     remote: &mut crate::compiler::NativeCommand,
@@ -2255,35 +2200,15 @@ fn prepare_dispatch(
         let outputs = link.outputs();
         *split = Some(link);
         outputs
-    } else if compilation.native_relocatable_output() {
-        let [output] = <[_; 1]>::try_from(expected)
-            .map_err(|_| anyhow::anyhow!("relocatable object requires exactly one output"))?;
-        ensure!(
-            output.key == "obj" && !output.optional,
-            "invalid relocatable object"
-        );
-        let mut output = NativeOutput::file(cwd, output);
-        let mut positions = remote
-            .arguments
-            .iter()
-            .enumerate()
-            .filter(|(_, argument)| *argument == "-o");
-        let (position, _) = positions
-            .next()
-            .context("missing native object destination")?;
-        ensure!(
-            positions.next().is_none(),
-            "multiple native object destinations"
-        );
-        let destination = remote
-            .arguments
-            .get_mut(position + 1)
-            .context("missing -o operand")?;
-        // The toolchain already declares /out. The actual command and
-        // output contract share this path, independent of delivery.
-        *destination = "/out/object.o".into();
-        output.remote = Some(BuildPath::new(b"/out/object.o".to_vec())?);
-        vec![output]
+    } else if compilation.native_relocatable_output()
+        || compilation.native_relocatable_split_dwarf()
+    {
+        prepare_relocatable_outputs(
+            remote,
+            cwd,
+            expected,
+            compilation.native_relocatable_split_dwarf(),
+        )?
     } else {
         let mut files = Vec::new();
         for output in expected {
@@ -2319,6 +2244,11 @@ fn prepare_dispatch(
             required: true,
             kind: OutputKind::GeneratedFiles,
         });
+    }
+    if compilation.native_rust_incremental() {
+        remote
+            .arguments
+            .insert(0, crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.into());
     }
     let layout = transformer.fork_layout();
     let packagers = compilation.into_native_packaging(transformer)?;
@@ -2512,6 +2442,49 @@ async fn execute_split_link(
     }
 }
 
+fn split_dwarf_replay_key(key: ContentId, cwd: &Path, replay: &dyn Compilation) -> ContentId {
+    let mut digest = crate::util::CompilerKeyHasher::new();
+    digest.delimiter(b"split-dwarf-exact-replay-v1");
+    digest.delimiter(key.as_bytes());
+    digest.delimiter(cwd.as_os_str().as_encoded_bytes());
+    let mut outputs = replay.outputs().collect::<Vec<_>>();
+    outputs.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    for output in outputs {
+        digest.delimiter(output.key.as_bytes());
+        digest.delimiter(output.path.as_os_str().as_encoded_bytes());
+    }
+    digest.finish()
+}
+
+fn report_source_reuse(invocation: &NativePreparation) {
+    let (files, bytes) = invocation.observed.catalog_reuse();
+    debug!("native invocation verified installation memo: {files} files, {bytes} bytes");
+    let (files, bytes) = invocation.observed.reuse();
+    debug!("native invocation source memo avoided {files} reads ({bytes} logical bytes)");
+}
+
+fn record_compiler_stage(
+    result: &NativeBuildResult,
+    executed_key: crate::build_runtime::ActionKey,
+    mode: ActionMode,
+    direct_link: bool,
+    stage_start: Instant,
+) -> crate::protocol::NativeCompileReport {
+    use crate::protocol::{NativeCompileReport, NativeStage};
+    crate::server::activity::native_stage(NativeCompileReport {
+        key: executed_key,
+        mode,
+        source: result.source,
+        stage: if direct_link {
+            NativeStage::Link
+        } else {
+            NativeStage::Compile
+        },
+        successful: result.output.status.success(),
+        duration: stage_start.elapsed(),
+    })
+}
+
 pub(super) async fn compile(
     invocation: NativePreparation,
     preparation: super::preparation::Admission,
@@ -2520,16 +2493,16 @@ pub(super) async fn compile(
     identity: (ActionMode, &ContentId),
     pool: &tokio::runtime::Handle,
 ) -> Result<(CompileResult, process::Output)> {
-    use crate::protocol::{NativeCompileReport, NativeStage};
     let client = &invocation.client;
     let start = Instant::now();
     let physical_replay = compilation.native_physical_replay();
+    let relocate_split_dwarf = compilation.native_relocatable_split_dwarf();
+    let gcov_delivery = compilation.native_gcov_delivery();
     let stdin = compilation.native_stdin();
     let scratch_directories = compilation.native_scratch_directories();
     let delivery = compilation.native_delivery_messages();
     let internal_artifacts = !delivery.1.is_empty();
-    let (requested_mode, key) = identity;
-    let key = *key;
+    let (requested_mode, &key) = identity;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
     let mut remote = compilation.generate_native_command(&mut transformer)?;
@@ -2562,6 +2535,8 @@ pub(super) async fn compile(
                 (native.client.policy.platform, &key),
                 (&native.client.toolchain_digests, Some(&native)),
             )?;
+            plan.relocate_split_dwarf = relocate_split_dwarf;
+            plan.gcov_delivery = gcov_delivery;
             plan.configure_delivery(stdin.as_deref(), internal_artifacts && split.is_none())?;
             Ok::<_, anyhow::Error>((plan, split, stdout_artifact))
         }))
@@ -2573,12 +2548,20 @@ pub(super) async fn compile(
         execute_split_link(&invocation, plan, link, mode, pool, &mut reports).await?
     } else {
         let stage_start = Instant::now();
-        let (result, executed_key) = Arc::clone(client)
+        let result = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
-            .await?;
+            .await;
         if let Some(replay) = physical_replay
-            && !result.output.status.success()
+            && match &result {
+                Ok((result, _)) => !result.output.status.success(),
+                Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
+            }
         {
+            let key = if relocate_split_dwarf {
+                split_dwarf_replay_key(key, &cwd, replay.as_ref())
+            } else {
+                key
+            };
             let admission = client.acquire_preparation().await?;
             return Box::pin(compile(
                 invocation,
@@ -2590,24 +2573,17 @@ pub(super) async fn compile(
             ))
             .await;
         }
-        reports.push(crate::server::activity::native_stage(NativeCompileReport {
-            key: executed_key,
+        let (result, executed_key) = result?;
+        reports.push(record_compiler_stage(
+            &result,
+            executed_key,
             mode,
-            source: result.source,
-            stage: if direct_link {
-                NativeStage::Link
-            } else {
-                NativeStage::Compile
-            },
-            successful: result.output.status.success(),
-            duration: stage_start.elapsed(),
-        }));
+            direct_link,
+            stage_start,
+        ));
         result
     };
-    let (files, bytes) = invocation.observed.catalog_reuse();
-    debug!("native invocation verified installation memo: {files} files, {bytes} bytes");
-    let (files, bytes) = invocation.observed.reuse();
-    debug!("native invocation source memo avoided {files} reads ({bytes} logical bytes)");
+    report_source_reuse(&invocation);
     if let Some(artifact) = stdout_artifact {
         artifact.deliver(&mut result.output, pool).await?;
     }
@@ -2934,6 +2910,11 @@ mod tests {
                 .map(|output| NativeOutput::file(cwd, output))
                 .collect()
         };
+        if compilation.native_rust_incremental() {
+            remote
+                .arguments
+                .insert(0, crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.into());
+        }
         let layout = transformer.fork_layout();
         let platform = ContentId::of(b"test");
         let plan = CompilerPlan::prepare(
@@ -3030,11 +3011,12 @@ mod tests {
         // Exercise the capture action without the external linker closure.
         // No host linker is available to this execution.
         if let Some((basename, expected)) = link.inputs.relay()? {
+            let scratch = tempfile::tempdir()?;
             let (capture, capture_plan) = link_capture::LinkCapture::configure(
                 link_plan.clone(),
                 &basename,
                 expected,
-                cwd,
+                scratch.path(),
                 &cache,
             )?;
             let captured = execute_fixture_plan(&capture_plan, store, cwd)?;
@@ -3545,14 +3527,18 @@ mod tests {
         )
     }
 
-    #[test]
-    #[ignore = "requires nightly Rust, native archive tools and Linux Bubblewrap"]
-    fn native_rust_compiler_plans() -> Result<()> {
+    fn fixture_rustc() -> Result<PathBuf> {
         let sysroot = process::Command::new("rustc")
             .args(["--print", "sysroot"])
             .output()?;
         ensure!(sysroot.status.success(), "rustc sysroot lookup failed");
-        let rustc = PathBuf::from(String::from_utf8(sysroot.stdout)?.trim()).join("bin/rustc");
+        Ok(PathBuf::from(String::from_utf8(sysroot.stdout)?.trim()).join("bin/rustc"))
+    }
+
+    #[test]
+    #[ignore = "requires nightly Rust, native archive tools and Linux Bubblewrap"]
+    fn native_rust_compiler_plans() -> Result<()> {
+        let rustc = fixture_rustc()?;
         let fixture = CompilerPlanFixture::new()?;
         for (name, split_link) in [("completed rlib", false), ("split-linked bin", true)] {
             let start = std::time::Instant::now();
@@ -3563,6 +3549,218 @@ mod tests {
         verify_rust_compiler_plan_static_archive(&fixture, &rustc).context("static archive")?;
         eprintln!("compiler plan static archive: {:.2?}", start.elapsed());
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires nightly Rust and Linux Bubblewrap"]
+    fn native_rust_incremental_reuses_only_validated_work_products() -> Result<()> {
+        verify_native_incremental(false)
+    }
+
+    #[test]
+    #[ignore = "requires nightly Rust and Linux Bubblewrap"]
+    fn native_rust_incremental_split_link_preserves_generated_outputs() -> Result<()> {
+        verify_native_incremental(true)
+    }
+
+    fn incremental_fixture_arguments(split_link: bool) -> [OsString; 8] {
+        [
+            "--crate-name=input",
+            if split_link {
+                "--crate-type=bin"
+            } else {
+                "--crate-type=rlib"
+            },
+            "--edition=2024",
+            "--emit=link,dep-info",
+            "--out-dir=build",
+            "-Ccodegen-units=16",
+            "-Cincremental=caller-state",
+            "input.rs",
+        ]
+        .map(OsString::from)
+    }
+
+    fn verify_native_incremental(split_link: bool) -> Result<()> {
+        let rustc = fixture_rustc()?;
+        let fixture = CompilerPlanFixture::new()?;
+        let cwd = tempfile::tempdir_in(fixture.root.path())?;
+        let cwd = cwd.path().canonicalize()?;
+        std::fs::create_dir(cwd.join("build"))?;
+        let args = incremental_fixture_arguments(split_link);
+        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let plan = |value: u32| {
+            let main = if split_link {
+                "fn main() { println!(\"{}\", value()); }"
+            } else {
+                ""
+            };
+            incremental_fixture_plan(
+                &fixture,
+                &cwd,
+                &rustc,
+                &args,
+                &environment,
+                &format!(
+                    "pub fn value() -> u32 {{ {value} }} pub fn other() -> u32 {{ 17 }} {main}"
+                ),
+                split_link,
+            )
+        };
+        let (first, _) = plan(42)?;
+        let mut baseline = execute_fixture_plan(&first, &fixture.store, &cwd)?;
+        fixture
+            .rt
+            .block_on(baseline.retain_incremental(
+                &fixture.store,
+                Duration::from_secs(60),
+                Vec::new(),
+            ))?
+            .context("missing retained incremental successor")?;
+        let (second, warm_link) = plan(43)?;
+        assert_ne!(
+            first.spec.action_request()?.action_fingerprint()?,
+            second.spec.action_request()?.action_fingerprint()?
+        );
+        assert_eq!(
+            first.spec.rust_incremental_family()?,
+            second.spec.rust_incremental_family()?
+        );
+        assert!(first.spec.rust_incremental_family()?.is_some());
+        let warm = execute_fixture_plan(&second, &fixture.store, &cwd)?;
+        assert!(
+            warm.incremental_seed_used(),
+            "previous session was not restored"
+        );
+        let cold_store = NativeStore::open(&fixture.root.path().join("cold-reference-store"))?;
+        let cold = execute_fixture_plan(&second, &cold_store, &cwd)?;
+        assert!(!cold.incremental_seed_used());
+        if split_link {
+            let (cold_plan, cold_link) = plan(43)?;
+            verify_incremental_link(
+                &fixture,
+                &cwd,
+                (
+                    &second,
+                    &warm_link.context("missing warm link plan")?,
+                    &warm,
+                ),
+                (
+                    &cold_plan,
+                    &cold_link.context("missing cold link plan")?,
+                    &cold,
+                ),
+                &cold_store,
+            )?;
+        } else {
+            assert_eq!(
+                warm.successful_result(),
+                cold.successful_result(),
+                "seeded rustc changed the result"
+            );
+        }
+        assert_ne!(
+            warm.successful_result(),
+            baseline.successful_result(),
+            "changed source was not recompiled"
+        );
+        assert!(
+            !cwd.join("caller-state").exists(),
+            "caller session directory was written"
+        );
+        Ok(())
+    }
+
+    fn verify_incremental_link(
+        fixture: &CompilerPlanFixture,
+        cwd: &Path,
+        warm: (
+            &CompilerPlan,
+            &NativeLink,
+            &crate::build_runtime::CapturedExecution,
+        ),
+        cold: (
+            &CompilerPlan,
+            &NativeLink,
+            &crate::build_runtime::CapturedExecution,
+        ),
+        cold_store: &NativeStore,
+    ) -> Result<()> {
+        // The intermediate .rlink includes invocation-specific serialization
+        // and CGU filenames. Qualify the actual linked output and all CGU
+        // object bytes independently until the serialization is normalized.
+        let objects = |result: &crate::build_runtime::CapturedExecution| -> Result<_> {
+            let manifest = result
+                .successful_result()
+                .context("missing generated result")?;
+            let mut blobs = Vec::new();
+            for artifact in manifest.outputs.values() {
+                let Artifact::GeneratedTree(tree) = artifact else {
+                    anyhow::bail!("unexpected codegen result");
+                };
+                for (path, entry) in &tree.entries {
+                    if path.as_bytes().ends_with(b".rcgu.o") {
+                        let TreeEntry::File { blob, .. } = entry else {
+                            anyhow::bail!("expected codegen object file");
+                        };
+                        blobs.push((blob.id, blob.size));
+                    }
+                }
+            }
+            blobs.sort_unstable();
+            ensure!(!blobs.is_empty(), "missing CGU objects");
+            Ok(blobs)
+        };
+        assert_eq!(objects(warm.2)?, objects(cold.2)?);
+        assert_eq!(warm.2.diagnostics(), cold.2.diagnostics());
+        let warm_linked = verify_fixture_link(
+            warm.1,
+            warm.0,
+            &fixture.store,
+            warm.2,
+            cwd,
+            "input.rs",
+            false,
+        )?;
+        let cold_linked =
+            verify_fixture_link(cold.1, cold.0, cold_store, cold.2, cwd, "input.rs", false)?;
+        assert_eq!(
+            warm_linked
+                .iter()
+                .map(|(path, bytes)| (path, ContentId::of(bytes)))
+                .collect::<BTreeMap<_, _>>(),
+            cold_linked
+                .iter()
+                .map(|(path, bytes)| (path, ContentId::of(bytes)))
+                .collect::<BTreeMap<_, _>>(),
+            "seeded link changed final output"
+        );
+        let run = process::Command::new(cwd.join("build/input")).output()?;
+        assert!(run.status.success());
+        assert_eq!(run.stdout, b"43\n");
+        Ok(())
+    }
+
+    fn incremental_fixture_plan(
+        fixture: &CompilerPlanFixture,
+        cwd: &Path,
+        compiler: &Path,
+        args: &[OsString],
+        environment: &[(OsString, OsString)],
+        source: &str,
+        split_link: bool,
+    ) -> Result<(CompilerPlan, Option<NativeLink>)> {
+        std::fs::write(cwd.join("input.rs"), source)?;
+        let hashed = hash_test_invocation(
+            &fixture.rt,
+            &fixture.creator,
+            compiler,
+            cwd,
+            args,
+            environment,
+            &fixture.config,
+        )?;
+        plan_fixture_compilation(hashed, cwd, &fixture.config, split_link, &fixture.digests)
     }
 
     fn verify_rust_compiler_plan(

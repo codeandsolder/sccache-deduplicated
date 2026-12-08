@@ -586,11 +586,13 @@ impl NativeCacheClient {
             // Complete tree leases now own the closure.
             drop(pins);
             warm &= self.announce_worker_inputs(ticket, deadline, check).await?;
+            let warm_staging = warm.then(|| started.elapsed());
             Ok(PreparedExecution {
+                incremental_predecessors: Vec::new(),
                 request,
                 inputs,
                 grace: delivery.artifact_grace.clone(),
-                warm_staging: warm.then(|| started.elapsed()),
+                warm_staging,
             })
         };
         let result = super::wait_for_worker_phase(
@@ -599,6 +601,13 @@ impl NativeCacheClient {
             Box::pin(staging),
         )
         .await;
+        let result = match result {
+            Ok(prepared) => {
+                self.prepare_optional_incremental(prepared, store, delivery, deadline, &lease)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         match result {
             Ok(prepared) => Ok(PreparedWorker {
                 lease,
@@ -610,6 +619,111 @@ impl NativeCacheClient {
                 Err(error)
             }
         }
+    }
+
+    async fn prepare_optional_incremental(
+        &self,
+        mut prepared: PreparedExecution,
+        store: &NativeStore,
+        delivery: WorkerDelivery<'_>,
+        deadline: Instant,
+        lease: &WorkerLease,
+    ) -> Result<PreparedExecution> {
+        if let Some(identity) = prepared.request.incremental {
+            prepared.incremental_predecessors = self
+                .prepare_incremental(lease.ticket, identity, store, delivery, deadline, lease)
+                .await?;
+        }
+        Ok(prepared)
+    }
+
+    async fn prepare_incremental(
+        &self,
+        ticket: Ticket,
+        identity: crate::build_runtime::IncrementalIdentity,
+        store: &NativeStore,
+        delivery: WorkerDelivery<'_>,
+        staging_deadline: Instant,
+        lease: &WorkerLease,
+    ) -> Result<Vec<crate::build_runtime::IncrementalPredecessor>> {
+        // Advisory discovery and transfer share the cost-derived budget.
+        // Observe predecessor incarnations before compilation, including
+        // when a compatible local seed makes remote content unnecessary.
+        let now = Instant::now();
+        let budget = Duration::from_nanos(delivery.transport.snapshot().execution_estimate())
+            .min(staging_deadline.saturating_duration_since(now));
+        if budget.is_zero() {
+            lease.check()?;
+            return Ok(Vec::new());
+        }
+        let deadline = now
+            .checked_add(budget)
+            .context("incremental budget overflow")?;
+        let check = &|| {
+            lease.check()?;
+            ensure!(
+                Instant::now() < deadline,
+                "advisory incremental budget exhausted"
+            );
+            Ok(())
+        };
+        let lease_check = &|| lease.check();
+        let (observed, imported) = tokio::join!(
+            super::wait_for_worker_phase(
+                (deadline, lease_check),
+                "incremental predecessor discovery",
+                Box::pin(self.control_with_timeout_async::<_, Vec<crate::build_runtime::IncrementalPredecessor>>(
+                    "incremental_observe", &ticket, budget.min(self.timeout),
+                )),
+            ),
+            super::wait_for_worker_phase(
+                (deadline, lease_check),
+                "incremental seed delivery",
+                Box::pin(self.prepare_incremental_seed(ticket, identity, store, delivery, (deadline, check))),
+            ),
+        );
+        if let Err(error) = imported {
+            log::debug!("optional incremental delivery unavailable: {error:#}");
+        }
+        // A seed is advisory: exhausting its staging budget must never
+        // discard a successfully staged required input closure.
+        lease.check()?;
+        Ok(observed.unwrap_or_else(|error| {
+            log::debug!("incremental predecessor discovery unavailable: {error:#}");
+            Vec::new()
+        }))
+    }
+
+    async fn prepare_incremental_seed(
+        &self,
+        ticket: Ticket,
+        identity: crate::build_runtime::IncrementalIdentity,
+        store: &NativeStore,
+        delivery: WorkerDelivery<'_>,
+        staging: (Instant, &LeaseCheck<'_>),
+    ) -> Result<()> {
+        let generation = {
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || {
+                if store.incremental_seed(identity)?.is_some() {
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                Ok(Some(store.begin_incremental()?))
+            })
+            .await??
+        };
+        let Some(generation) = generation else {
+            return Ok(());
+        };
+        let Some(seed) = self
+            .fetch_incremental_seed(ticket, store, delivery, staging)
+            .await?
+        else {
+            return Ok(());
+        };
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || store.remember_incremental(identity, generation, seed))
+            .await?
     }
 
     async fn acquire_worker_input(
@@ -806,6 +920,7 @@ struct ExecutionContext<'a> {
 }
 
 struct PreparedExecution {
+    incremental_predecessors: Vec<crate::build_runtime::IncrementalPredecessor>,
     warm_staging: Option<Duration>,
     request: ActionRequest,
     inputs: Vec<Arc<TreeLease>>,
@@ -1080,9 +1195,10 @@ impl CompletedWorker {
     ) -> Result<CapturedExecution> {
         let PreparedWorker {
             lease,
-            prepared,
+            mut prepared,
             spec,
         } = self.worker;
+        let predecessors = std::mem::take(&mut prepared.incremental_predecessors);
         let context = ExecutionContext {
             ticket: lease.ticket,
             spec: &spec,
@@ -1101,8 +1217,53 @@ impl CompletedWorker {
             Err(error) => Err(error),
         };
         match result {
-            Ok(captured) => {
+            Ok(mut captured) => {
+                let client = lease.client.unscoped();
                 lease.finish().await;
+                match captured
+                    .retain_incremental(store, policy.timeout, predecessors)
+                    .await
+                {
+                    Ok(Some(notice)) => {
+                        match client
+                            .control_with_timeout_async::<_, usize>(
+                                "incremental_supersede",
+                                &notice,
+                                client.timeout.min(policy.timeout),
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                let store = store.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    store.ack_incremental_announcement(
+                                        notice.identity.family(),
+                                        notice.successor,
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(error)) => log::debug!(
+                                        "incremental announcement acknowledgement failed: {error:#}"
+                                    ),
+                                    Err(error) => log::debug!(
+                                        "incremental announcement acknowledgement task failed: {error:#}"
+                                    ),
+                                }
+                            }
+                            Err(error) => {
+                                log::debug!(
+                                    "incremental supersession deferred to heartbeat: {error:#}"
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        log::warn!("could not retain advisory incremental state: {error:#}");
+                    }
+                }
                 Ok(captured)
             }
             Err(error) => {

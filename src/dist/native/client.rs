@@ -32,6 +32,7 @@ use crate::build_runtime::{
 };
 
 /// Explicit client admission and delivery bounds.
+#[derive(Clone)]
 pub struct NativeBuildPolicy {
     pub mode: ActionMode,
     pub timeout: Duration,
@@ -39,6 +40,23 @@ pub struct NativeBuildPolicy {
     pub max_result_bytes: u64,
     /// Restrict delivery permissions without changing the execution identity.
     pub delivery_umask: Option<u32>,
+    /// Relocate verified split DWARF companion names before publication.
+    pub relocate_split_dwarf: bool,
+    /// Relocate GCC coverage coordinates for this caller.
+    pub gcov_delivery: Option<Arc<super::CoverageDelivery>>,
+}
+
+impl NativeBuildPolicy {
+    pub(super) fn artifact_delivery(&self) -> result_staging::ArtifactDelivery<'_> {
+        self.gcov_delivery.as_ref().map_or(
+            if self.relocate_split_dwarf {
+                result_staging::ArtifactDelivery::SplitDwarf
+            } else {
+                result_staging::ArtifactDelivery::Exact
+            },
+            |gcov| result_staging::ArtifactDelivery::Gcov(gcov),
+        )
+    }
 }
 
 // Exact test reuse is deliberately separate from ordinary compiler cache
@@ -76,7 +94,7 @@ impl<'a> ActionSelection<'a> {
         Ok(NativeBuildPolicy {
             mode: ActionMode::Refresh,
             timeout: remaining,
-            ..*self.build
+            ..self.build.clone()
         })
     }
 }
@@ -170,6 +188,27 @@ impl NativeProgress {
 }
 
 pub(super) type EarlyGroups = BTreeMap<String, Arc<super::result_session::NativeResultSession>>;
+
+#[derive(PartialEq, Eq)]
+enum ProducerWait {
+    Idle,
+    Waiting(Option<TraceContext>),
+}
+
+fn report_waiting_producer(
+    inputs: &mut impl InputProvider,
+    trace: Option<TraceContext>,
+    waiting: &mut ProducerWait,
+    producer: Option<TraceContext>,
+) -> Result<()> {
+    let producer =
+        producer.filter(|producer| trace.is_none_or(|own| own.trace_id != producer.trace_id));
+    if *waiting != ProducerWait::Waiting(producer) {
+        inputs.progress(NativeProgress::WaitForProducer(producer))?;
+        *waiting = ProducerWait::Waiting(producer);
+    }
+    Ok(())
+}
 
 pub(super) trait InputProvider {
     fn trace_context(&self) -> Option<TraceContext> {
@@ -783,7 +822,8 @@ impl NativeCacheClient {
         let policy = selection.build;
         let started = Instant::now();
         let destinations = verify_destinations(spec, destinations)?;
-        let destinations = super::intermediate::Destinations::new(spec, destinations)?;
+        let destinations =
+            super::intermediate::Destinations::new(spec, destinations, policy.artifact_delivery())?;
         let mut inputs = LocalInputs::new(spec, inputs)?;
         retained.extend(destinations.sessions());
         let groups = super::result_session::resolve_groups(retained, retention)?;
@@ -811,6 +851,7 @@ impl NativeCacheClient {
                         &inputs,
                         policy.max_result_bytes,
                         policy.delivery_umask,
+                        policy.artifact_delivery(),
                     )?;
                     if source == NativeBuildSource::Hit && selection.expected.is_none() {
                         let _interval = TraceInterval::new(IntervalKind::ResultComparison);
@@ -902,7 +943,7 @@ impl NativeCacheClient {
         let start = Instant::now();
         let mut declared = BTreeMap::new();
         let trace = inputs.trace_context();
-        let mut waiting = None;
+        let mut waiting = ProducerWait::Idle;
         let mut reservation = super::admission::Reservation::open(self, self.timeout)?;
 
         loop {
@@ -910,8 +951,8 @@ impl NativeCacheClient {
             let remaining = policy.timeout.saturating_sub(start.elapsed());
             ensure!(!remaining.is_zero(), "native admission timed out");
             let admission = reservation.admit(trace, spec, mode, &declared)?;
-            let resumed =
-                !matches!(admission, NativeAdmission::InFlight { .. }) && waiting.take().is_some();
+            let resumed = !matches!(admission, NativeAdmission::InFlight { .. })
+                && std::mem::replace(&mut waiting, ProducerWait::Idle) != ProducerWait::Idle;
             match admission {
                 NativeAdmission::Hit { ticket, manifest } => {
                     let pin = self.admission_pin(
@@ -948,7 +989,7 @@ impl NativeCacheClient {
                     generation,
                 } => {
                     self.check_action()?;
-                    report_producer_wait(inputs, trace, producer, &mut waiting)?;
+                    report_waiting_producer(inputs, trace, &mut waiting, producer)?;
                     // No speculative duplicate compilation.
                     reservation.wait_for_producer(
                         generation,
@@ -986,7 +1027,10 @@ impl NativeCacheClient {
                         reservation = super::admission::Reservation::open(self, self.timeout)?;
                         continue;
                     }
-                    let effective = NativeBuildPolicy { mode, ..*policy };
+                    let effective = NativeBuildPolicy {
+                        mode,
+                        ..policy.clone()
+                    };
                     return self.run_admitted(pin, spec, inputs, &effective, start);
                 }
             }
@@ -1410,24 +1454,6 @@ impl NativeCacheClient {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ProducerWait(Option<TraceContext>);
-
-fn report_producer_wait(
-    inputs: &mut impl InputProvider,
-    trace: Option<crate::latency_trace::TraceContext>,
-    producer: Option<crate::latency_trace::TraceContext>,
-    waiting: &mut Option<ProducerWait>,
-) -> Result<()> {
-    let producer =
-        producer.filter(|producer| trace.is_none_or(|own| own.trace_id != producer.trace_id));
-    if *waiting != Some(ProducerWait(producer)) {
-        inputs.progress(NativeProgress::WaitForProducer(producer))?;
-        *waiting = Some(ProducerWait(producer));
-    }
-    Ok(())
-}
-
 pub(super) fn validate_policy(policy: &NativeBuildPolicy) -> Result<()> {
     ensure!(
         !policy.timeout.is_zero()
@@ -1478,7 +1504,7 @@ mod result_staging;
 #[cfg(test)]
 use result_staging::fetch_result;
 pub(super) use result_staging::{
-    PreparedResult, RESULT_BATCH_WIDTH, prepare_result, valid_result_batch,
+    ArtifactDelivery, PreparedResult, RESULT_BATCH_WIDTH, prepare_result, valid_result_batch,
 };
 
 /// Delivery can restrict canonical artifact access but must never grant
@@ -1811,6 +1837,7 @@ mod result_tests {
         }
         let intermediate = intermediate.prepare()?;
         let spec = ExecutionSpec {
+            rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
@@ -2282,6 +2309,7 @@ mod result_tests {
                 &inputs,
                 4096,
                 None,
+                super::result_staging::ArtifactDelivery::Exact,
             )?;
             let expected = payloads
                 .iter()

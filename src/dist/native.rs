@@ -812,6 +812,105 @@ impl NativeCacheClient {
         }.await
     }
 
+    /// Optional worker-to-worker seed delivery. Unlike required inputs,
+    /// there is no client backfill: missing remote data simply means cold rustc.
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    async fn fetch_incremental_seed(
+        &self,
+        action: Ticket,
+        store: &crate::build_runtime::NativeStore,
+        delivery: worker::WorkerDelivery<'_>,
+        (deadline, action_check): (Instant, &LeaseCheck<'_>),
+    ) -> Result<Option<crate::build_runtime::TreeLease>> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(read): Option<TreeRead> = self
+            .control_with_timeout_async("incremental_open", &action, remaining.min(self.timeout))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let ticket = read.ticket;
+        let _guard = TreeReadGuard {
+            client: self.clone(),
+            ticket,
+        };
+        async {
+            let renewals =
+                renewal::Renewal::start(self.clone(), ticket, delivery.renewal_interval)?;
+            let check = &|| {
+                action_check()?;
+                renewals.check()
+            };
+            check()?;
+            let manifest = read.manifest;
+            let reserved = {
+                let store = store.clone();
+                let manifest = manifest.clone();
+                tokio::task::spawn_blocking(move || store.reserve_tree_upload(&manifest)).await??
+            };
+            // Even a perfectly reusable seed cannot save more than a cold
+            // compile. Compare missing bytes, not its logical full size.
+            let cost = delivery.transport.estimate();
+            let missing = reserved.missing();
+            let bytes: u128 = missing.iter().map(|blob| u128::from(blob.size)).sum();
+            let batches = (missing.len() as u128).div_ceil(u128::from(cost.raw_parallelism));
+            let nanos = bytes.saturating_mul(1_000_000_000)
+                / u128::from(cost.download_bytes_per_second)
+                + batches.saturating_mul(u128::from(cost.raw_request_nanoseconds));
+            if nanos
+                >= deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_nanos()
+            {
+                return Ok(None);
+            }
+            let mut staged = Vec::new();
+            for batch in reserved
+                .missing()
+                .chunks(crate::build_runtime::wire::MAX_SOURCE_BATCH)
+            {
+                check()?;
+                let plans = self
+                    .source_plans_until("blob_sources", ticket, batch, Some(deadline))
+                    .await;
+                let blobs = map_bounded(
+                    batch.iter().copied(),
+                    delivery.transport.parallelism(),
+                    |blob| {
+                        let plan = plans.get(&blob.id);
+                        async move {
+                            self.fetch_peer_input(
+                                blob,
+                                plan,
+                                store,
+                                delivery.transport,
+                                (deadline, check),
+                            )
+                            .await?
+                            .context("incremental seed content unavailable")
+                        }
+                    },
+                )
+                .await?;
+                staged.extend(blobs);
+            }
+            check()?;
+            let tree = store
+                .publish_tree_pinned_async(
+                    std::sync::Arc::unwrap_or_clone(manifest),
+                    staged,
+                    reserved,
+                )
+                .await?;
+            // The verified local tree is independent of the remote lease now.
+            if let Err(error) = renewals.finish_async().await {
+                log::debug!("incremental source renewal ended after import: {error:#}");
+            }
+            Ok(Some(tree))
+        }
+        .await
+    }
+
     #[cfg(all(target_os = "linux", feature = "native-store"))]
     async fn acquire_missing_inputs(
         &self,
@@ -1639,6 +1738,8 @@ pub use worker::{
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod client;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub use crate::compiler::CoverageDelivery;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use crate::protocol::NativeBuildSource;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]

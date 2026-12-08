@@ -1461,13 +1461,14 @@ mod server {
                 )
             };
             #[cfg(not(feature = "scheduler-dashboard"))]
-            drop((sessions, network));
+            drop(network);
             #[cfg(feature = "scheduler-dashboard")]
             if let Some(config) = dashboard {
                 let handler = Arc::clone(&handler);
                 let topology_enrollment = Arc::clone(&enrollment);
                 let topology_requester = Arc::clone(&requester);
                 let topology_network = Arc::clone(&network);
+                let dashboard_sessions = Arc::clone(&sessions);
                 let (sender, receiver) = std::sync::mpsc::sync_channel(1);
                 handler.install_dashboard_waker(sender)?;
                 sccache_dashboard::server::spawn(
@@ -1491,7 +1492,7 @@ mod server {
                         )?;
                         Ok(snapshot)
                     },
-                    move || Some(dashboard::snapshot(&sessions, &network)),
+                    move || Some(dashboard::snapshot(&dashboard_sessions, &network)),
                     receiver,
                 )?;
             }
@@ -1517,7 +1518,8 @@ mod server {
                 }
             })?;
             let _job_state_registration = register_job_state(tls.mesh(), &handler)?;
-            let _worker_reports = worker_report::register(tls.mesh(), &handler, &requester)?;
+            let _worker_reports =
+                worker_report::register(tls.mesh(), &handler, &requester, &sessions)?;
             let _revocations = revocations::register(tls.mesh(), Arc::clone(&enrollment))?;
             let advertised_native = native_endpoint.clone();
             let _mesh_membership = crate::dist::cluster::mesh::Membership::scheduler(

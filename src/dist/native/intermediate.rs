@@ -241,6 +241,7 @@ impl Destinations {
     pub(super) fn new(
         spec: &ExecutionSpec,
         destinations: BTreeMap<String, PathBuf>,
+        delivery: super::client::ArtifactDelivery<'_>,
     ) -> Result<Self> {
         let mut result = Self {
             eager: BTreeMap::new(),
@@ -248,7 +249,8 @@ impl Destinations {
             installed: Mutex::default(),
         };
         for (name, path) in destinations {
-            if spec.outputs[&name].kind == OutputKind::AppendFile {
+            if spec.outputs[&name].kind == OutputKind::AppendFile || delivery.requires_eager(&name)
+            {
                 result.eager.insert(name, path);
                 continue;
             }

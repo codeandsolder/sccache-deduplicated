@@ -30,17 +30,20 @@ struct Receiver<S> {
     handler: Weak<S>,
     requester: Arc<SchedulerRequester>,
     reports: Reports,
+    sessions: Weak<crate::build_runtime::NativeSessions>,
 }
 
 pub(in crate::dist::http::server) fn register<S: SchedulerIncoming>(
     mesh: &Arc<Mesh>,
     handler: &Arc<S>,
     requester: &Arc<SchedulerRequester>,
+    sessions: &Arc<crate::build_runtime::NativeSessions>,
 ) -> Result<ServiceRegistration> {
     let receiver = Arc::new(Receiver {
         handler: Arc::downgrade(handler),
         requester: Arc::clone(requester),
         reports: Mutex::default(),
+        sessions: Arc::downgrade(sessions),
     });
     mesh.register(REPORT, move |peer, body| {
         let receiver = Arc::clone(&receiver);
@@ -51,8 +54,23 @@ pub(in crate::dist::http::server) fn register<S: SchedulerIncoming>(
             );
             let update: Update = sccache_cluster_identity::mesh::decode(&body)?;
             drop(body);
-            let reply =
-                tokio::task::spawn_blocking(move || receiver.receive(peer.id, update)).await??;
+            let pending = match &update.payload {
+                Payload::Sample(sample) => Some(sample.incremental_pending),
+                Payload::Queue(_) => None,
+            };
+            let sessions = receiver.sessions.clone();
+            let id = peer.id;
+            let reply = tokio::task::spawn_blocking(move || receiver.receive(id, update)).await??;
+            if let Some(pending) = pending
+                && reply.result.is_some()
+                && let Some(sessions) = sessions.upgrade()
+            {
+                tokio::spawn(async move {
+                    if let Err(error) = sessions.reconcile_incremental(id, pending).await {
+                        log::debug!("incremental mesh report reconciliation failed: {error:#}");
+                    }
+                });
+            }
             sccache_cluster_identity::mesh::encode(&reply)
         }
     })
@@ -166,6 +184,7 @@ impl<S: SchedulerIncoming> Receiver<S> {
             native_placement,
             routes,
             worker_name,
+            incremental_pending: _,
         } = sample;
         let queue = native_placement.queue.clone();
         let active = queue
