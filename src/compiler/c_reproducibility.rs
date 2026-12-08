@@ -1044,51 +1044,6 @@ mod target {
 
     type DriverCommand = super::super::driver_plan::DriverCommand;
 
-    fn stage_output(arguments: &[OsString]) -> Option<usize> {
-        let mut outputs = arguments
-            .iter()
-            .enumerate()
-            .filter(|(_, argument)| *argument == "-o");
-        let (index, _) = outputs.next()?;
-        (outputs.next().is_none() && arguments.get(index + 1).is_some()).then_some(index + 1)
-    }
-
-    /// GCC prints a fresh temporary assembly filename for every driver query.
-    /// Normalize only the proven producer-to-consumer edge, not arbitrary paths.
-    fn gcc_empty_plan(mut stages: Vec<DriverCommand>) -> Option<Vec<DriverCommand>> {
-        let [frontend, assembler] = stages.as_mut_slice() else {
-            return None;
-        };
-        if !matches!(frontend.0.file_name()?.to_str()?, "cc1" | "cc1plus")
-            || !assembler
-                .0
-                .file_name()?
-                .to_str()
-                .is_some_and(|name| name == "as" || name.ends_with("-as"))
-        {
-            return None;
-        }
-        let frontend_output = stage_output(&frontend.1)?;
-        let assembler_output = stage_output(&assembler.1)?;
-        if assembler.1[assembler_output] != "/out/object.o" {
-            return None;
-        }
-        let scratch = &frontend.1[frontend_output];
-        let input = assembler.1.len().checked_sub(1)?;
-        if input == assembler_output
-            || &assembler.1[input] != scratch
-            || !Path::new(scratch).is_absolute()
-            || Path::new(scratch).extension().is_none_or(|ext| ext != "s")
-            || frontend.1.iter().filter(|arg| *arg == scratch).count() != 1
-            || assembler.1.iter().filter(|arg| *arg == scratch).count() != 1
-        {
-            return None;
-        }
-        frontend.1[frontend_output] = "/out/tokenless-assembly.s".into();
-        assembler.1[input] = frontend.1[frontend_output].clone();
-        Some(stages)
-    }
-
     pub(in crate::compiler) struct EmptyTranslationUnitQuery<'a, T> {
         pub kind: super::CCompilerKind,
         pub creator: &'a T,
@@ -1144,7 +1099,13 @@ mod target {
                 return None;
             };
             if self.kind == super::CCompilerKind::Gcc {
-                return gcc_empty_plan(stages);
+                if stages.len() != 2 {
+                    return None;
+                }
+                return super::super::driver_plan::gcc_codegen_stages(
+                    stages,
+                    std::ffi::OsStr::new("/out/object.o"),
+                );
             }
             if stages.len() != 1 {
                 return None;
