@@ -183,7 +183,7 @@ mod tests {
             anyhow::bail!("unavailable remote provider")
         });
         let mut retained = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
-        retained.add_reference(path, blob, metadata, provider.clone())?;
+        retained.add_reference(path, blob, metadata, provider)?;
         let retained = retained.prepare()?;
         assert_eq!(physical.id(), retained.id());
         let mut alternative = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
