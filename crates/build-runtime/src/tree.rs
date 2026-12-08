@@ -110,7 +110,10 @@ impl TreePath {
     ) -> impl Iterator<Item = (&'a K, &'a V, &'a [u8])> {
         let prefix = [self.as_bytes(), b"/"].concat();
         entries
-            .range::<[u8], _>(prefix.as_slice()..)
+            .range::<[u8], _>((
+                std::ops::Bound::Included(prefix.as_slice()),
+                std::ops::Bound::Unbounded,
+            ))
             .map_while(move |(path, entry)| {
                 path.borrow()
                     .strip_prefix(prefix.as_slice())
