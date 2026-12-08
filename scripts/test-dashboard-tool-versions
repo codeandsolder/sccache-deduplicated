@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+cat > "$scratch/valid.lock" <<'LOCK'
+version = 4
+
+[[package]]
+name = "stylance"
+version = "1.2.3"
+
+[[package]]
+name = "unrelated"
+version = "7.0.0"
+
+[[package]]
+name = "wasm-bindgen"
+version = "4.5.6"
+LOCK
+[[ $(scripts/dashboard-tool-versions "$scratch/valid.lock") == '4.5.6 1.2.3' ]]
+[[ $(scripts/dashboard-tool-versions Cargo.lock) =~ ^[0-9]+\.[0-9]+\.[0-9]+\ [0-9]+\.[0-9]+\.[0-9]+$ ]]
+reject() {
+    if scripts/dashboard-tool-versions "$1" >"$scratch/out" 2>&1; then
+        printf 'unexpectedly accepted %s\n' "$1" >&2
+        exit 1
+    fi
+}
+sed 's/name = "wasm-bindgen"/name = "other"/' "$scratch/valid.lock" > "$scratch/missing.lock"
+reject "$scratch/missing.lock"
+sed 's/version = "4.5.6"/version = "4.5.6-pre"/' "$scratch/valid.lock" > "$scratch/prerelease.lock"
+reject "$scratch/prerelease.lock"
+cp "$scratch/valid.lock" "$scratch/ambiguous.lock"
+printf '\n[[package]]\nname = "wasm-bindgen"\nversion = "4.5.7"\n' >> "$scratch/ambiguous.lock"
+reject "$scratch/ambiguous.lock"
+sed '/version = "1.2.3"/a version = "1.2.4"' "$scratch/valid.lock" > "$scratch/malformed.lock"
+reject "$scratch/malformed.lock"
+printf 'Dashboard tool version contracts passed\n'
