@@ -947,6 +947,7 @@ impl RemoteTreeOffers {
         let entries = self.current_entry(ticket, &entry)?;
         let renewal = entry.confirm_renewal(expires)?;
         drop(entries);
+        drop(entry);
         Ok(renewal)
     }
 
