@@ -10,7 +10,6 @@ use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -193,7 +192,7 @@ impl Snapshot {
                 worker.samples.len() <= MAX_CLASSES,
                 "too many action classes"
             );
-            let mut entries = BTreeMap::new();
+            let mut entries = super::bounded::History::default();
             for sample in worker.samples {
                 let age = Duration::from_millis(elapsed.saturating_add(sample.age_millis));
                 if age >= MAX_AGE
