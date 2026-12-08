@@ -47,6 +47,71 @@ fn environment_hashing_preserves_bytes_and_empty_values() -> Result<()> {
 }
 
 #[test]
+fn observed_and_executed_commands_agree_on_native_byte_inputs() -> Result<()> {
+    use crate::LinkRequest;
+    let valid = CommandSpec {
+        umask: 0o022,
+        executable: BuildPath::new(b"/bin/tool".to_vec())?,
+        cwd: BuildPath::new(b"/src".to_vec())?,
+        arguments: vec![Vec::new(), vec![0xff]],
+        environment: BTreeMap::from([(vec![0xfe], Vec::new()), (b"VALUE".to_vec(), vec![0xff])]),
+        stdin: None,
+    };
+    let observed = |spec: &CommandSpec| LinkRequest {
+        arguments: spec.arguments.clone(),
+        cwd: spec.cwd.clone(),
+        environment: spec.environment.clone(),
+        responses: BTreeMap::new(),
+        existing_paths: BTreeMap::new(),
+    };
+    let direct = |spec: &CommandSpec| {
+        SandboxInvocation::new(
+            OsString::from_vec(spec.executable.as_bytes().to_vec()),
+            spec.arguments
+                .iter()
+                .cloned()
+                .map(OsString::from_vec)
+                .collect(),
+            Path::new(OsStr::from_bytes(spec.cwd.as_bytes())),
+            spec.environment.iter().map(|(key, value)| {
+                (
+                    OsString::from_vec(key.clone()),
+                    OsString::from_vec(value.clone()),
+                )
+            }),
+            spec.umask,
+        )
+    };
+    observed(&valid).validate()?;
+    assert_eq!(SandboxInvocation::from_spec(&valid)?, direct(&valid)?);
+    assert_eq!(
+        SandboxInvocation::from_spec(&valid)?.input_components()?,
+        valid.input_components()?
+    );
+    let mut invalid = Vec::new();
+    let mut arg = valid.clone();
+    arg.arguments.push(vec![b'x', 0]);
+    invalid.push(arg);
+    for (name, value) in [
+        (vec![], vec![]),
+        (vec![0], vec![]),
+        (b"A=B".to_vec(), vec![]),
+        (b"A".to_vec(), vec![0]),
+    ] {
+        let mut spec = valid.clone();
+        spec.environment.insert(name, value);
+        invalid.push(spec);
+    }
+    for spec in invalid {
+        assert!(spec.validate().is_err());
+        assert!(observed(&spec).validate().is_err());
+        assert!(SandboxInvocation::from_spec(&spec).is_err());
+        assert!(direct(&spec).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn layout_is_independent_of_host_paths_and_mounts_are_explicit() -> Result<()> {
     let first = tempfile::tempdir()?;
     let second = tempfile::tempdir()?;

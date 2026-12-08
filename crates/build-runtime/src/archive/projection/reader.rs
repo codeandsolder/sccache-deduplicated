@@ -118,17 +118,7 @@ impl<R: Read + Seek> Read for ProjectionReader<R> {
 
 impl<R: Read + Seek> Seek for ProjectionReader<R> {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        let position = match from {
-            SeekFrom::Start(offset) => i128::from(offset),
-            SeekFrom::End(offset) => i128::from(self.layout.length) + i128::from(offset),
-            SeekFrom::Current(offset) => i128::from(self.position) + i128::from(offset),
-        };
-        self.position = u64::try_from(position).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid archive projection offset",
-            )
-        })?;
+        self.position = crate::physical_io::seek_target(self.position, self.layout.length, from)?;
         Ok(self.position)
     }
 }

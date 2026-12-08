@@ -130,6 +130,8 @@ pub use tree::{TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTime
 
 #[cfg(feature = "store")]
 mod blob_codec;
+#[cfg(feature = "archive")]
+mod physical_io;
 #[cfg(feature = "store")]
 pub use blob_codec::{
     BlobEncoding, BlobReader, BlobWireEncoder, encode as encode_native_blob,

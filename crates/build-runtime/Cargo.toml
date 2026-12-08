@@ -27,6 +27,7 @@ sccache-atomic-file = { path = "../atomic-file", optional = true }
 compio-buf = { version = "0.8.3", optional = true }
 compio-driver = { version = "0.12.5", default-features = false, features = ["io-uring", "polling"], optional = true }
 compio-runtime = { version = "0.12.6", optional = true }
+futures = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["sync", "rt", "time", "macros"], optional = true }
 flate2 = { version = "1", optional = true, default-features = false, features = ["zlib-rs"] }
 log = { version = "0.4", optional = true }
@@ -55,7 +56,7 @@ rustix = { version = "1", features = ["termios"] }
 [features]
 default = ["store"]
 archive = ["dep:object"]
-async-io = ["store", "dep:compio-buf", "dep:compio-driver", "dep:compio-runtime", "dep:gpu-coprocessing"]
+async-io = ["store", "dep:compio-buf", "dep:compio-driver", "dep:compio-runtime", "dep:futures", "dep:gpu-coprocessing"]
 gpu-cas = ["async-io", "dep:gpu-coprocessing-nvcomp", "gpu-coprocessing/cuda"]
 mapping = ["dep:sccache-atomic-file", "dep:tempfile", "dep:log", "dep:libc"]
 normalized-discovery = ["dep:nix", "dep:libc", "dep:tempfile", "dep:object"]
