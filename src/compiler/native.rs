@@ -927,28 +927,18 @@ impl NativeCompilerClient {
         .await?
     }
 
-    async fn execute(
-        self: Arc<Self>,
-        plan: CompilerPlan,
-        mode: ActionMode,
-        retained: BTreeSet<crate::build_runtime::wire::Ticket>,
-        pool: &tokio::runtime::Handle,
-    ) -> Result<(NativeBuildResult, crate::build_runtime::ActionKey)> {
-        let frontend = self.provenance_directory.as_ref().map(|_| {
-            if plan.spec.rust_argument_offset.is_some() {
-                crate::compiler::rust::provenance_roles(&plan.spec)
-            } else {
-                crate::build_runtime::provenance::FrontendEvidence::default()
-            }
-        });
-        let resolved = Arc::new(std::sync::Mutex::new(None));
-        let link_resolver = plan.live_link_inputs.as_ref().map(|inputs| {
+    fn link_resolver(
+        self: &Arc<Self>,
+        plan: &CompilerPlan,
+        resolved: &Arc<std::sync::Mutex<Option<CompilerPlan>>>,
+    ) -> Option<crate::dist::native::OriginLinkResolver> {
+        plan.live_link_inputs.as_ref().map(|inputs| {
             let inputs = Arc::clone(inputs);
             let initial = plan.clone();
             let mut current = initial.clone();
-            let mut native = NativePreparation::new(Arc::clone(&self));
+            let mut native = NativePreparation::new(Arc::clone(self));
             native.live_link = true;
-            let resolved = Arc::clone(&resolved);
+            let resolved = Arc::clone(resolved);
             Box::new(move |demand: &crate::build_runtime::wire::LinkDemand| {
                 if demand.sequence == 0 {
                     current = initial.clone();
@@ -980,7 +970,25 @@ impl NativeCompilerClient {
                     current.inputs[count..].to_vec(),
                 ))
             }) as crate::dist::native::OriginLinkResolver
+        })
+    }
+
+    async fn execute(
+        self: Arc<Self>,
+        plan: CompilerPlan,
+        mode: ActionMode,
+        retained: BTreeSet<crate::build_runtime::wire::Ticket>,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<(NativeBuildResult, crate::build_runtime::ActionKey)> {
+        let frontend = self.provenance_directory.as_ref().map(|_| {
+            if plan.spec.rust_argument_offset.is_some() {
+                crate::compiler::rust::provenance_roles(&plan.spec)
+            } else {
+                crate::build_runtime::provenance::FrontendEvidence::default()
+            }
         });
+        let resolved = Arc::new(std::sync::Mutex::new(None));
+        let link_resolver = self.link_resolver(&plan, &resolved);
         let (fingerprint, key) = crate::server::activity::record_action_fingerprint(&plan.spec)?;
         debug!(
             "native action {key:?}: components={:?}; input trees={:?}",
@@ -1014,8 +1022,7 @@ impl NativeCompilerClient {
                                 // SAFETY: geteuid only queries process credentials.
                                 unsafe { libc::geteuid() },
                             ),
-                            retained,
-                            link_resolver,
+                            (retained, link_resolver),
                         )
                     }),
                 );
@@ -2541,6 +2548,40 @@ async fn execute_split_link(
     }
 }
 
+async fn prepare_whole_link(
+    invocation: &NativePreparation,
+    mut plan: CompilerPlan,
+    inputs: Arc<link_inputs::LinkInputs>,
+    pool: &tokio::runtime::Handle,
+) -> Result<CompilerPlan> {
+    inputs.configure_link_alias(&mut plan.spec.command);
+    let native = invocation.clone();
+    let admission = invocation.client.acquire_preparation().await?;
+    plan = admission
+        .scope(super::preparation::blocking(pool, move || {
+            if let Some((basename, expected)) = inputs.relay()? {
+                link_capture::configure_live(
+                    &mut plan,
+                    &basename,
+                    expected,
+                    &native.client.toolchain_digests,
+                )?;
+                plan.live_link_inputs = Some(inputs);
+            } else {
+                plan.complete_link_inputs(
+                    &inputs,
+                    Vec::new(),
+                    &native.client.toolchain_digests,
+                    Some(&native),
+                )?;
+            }
+            Ok::<_, anyhow::Error>(plan)
+        }))
+        .await??;
+    drop(admission);
+    Ok(plan)
+}
+
 pub(super) async fn compile(
     invocation: NativePreparation,
     preparation: super::preparation::Admission,
@@ -2598,42 +2639,13 @@ pub(super) async fn compile(
     drop(preparation);
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
     let mut reports = Vec::new();
-    let (split, whole) = match split {
-        Some(RustLinkExecution::Split(link)) => (Some(link), None),
-        Some(RustLinkExecution::Whole(inputs)) => (None, Some(inputs)),
-        None => (None, None),
-    };
-    let whole_link = whole.is_some();
-    if let Some(inputs) = whole {
-        inputs.configure_link_alias(&mut plan.spec.command);
-        let native = invocation.clone();
-        let admission = client.acquire_preparation().await?;
-        plan = admission
-            .scope(super::preparation::blocking(pool, move || {
-                if let Some((basename, expected)) = inputs.relay()? {
-                    link_capture::configure_live(
-                        &mut plan,
-                        &basename,
-                        expected,
-                        &native.client.toolchain_digests,
-                    )?;
-                    plan.live_link_inputs = Some(inputs);
-                } else {
-                    plan.complete_link_inputs(
-                        &inputs,
-                        Vec::new(),
-                        &native.client.toolchain_digests,
-                        Some(&native),
-                    )?;
-                }
-                Ok::<_, anyhow::Error>(plan)
-            }))
-            .await??;
-        drop(admission);
-    }
-    let mut result = if let Some(link) = split {
+    let mut result = if let Some(RustLinkExecution::Split(link)) = split {
         execute_split_link(&invocation, plan, *link, mode, pool, &mut reports).await?
     } else {
+        let whole_link = matches!(split, Some(RustLinkExecution::Whole(_)));
+        if let Some(RustLinkExecution::Whole(inputs)) = split {
+            plan = prepare_whole_link(&invocation, plan, inputs, pool).await?;
+        }
         let stage_start = Instant::now();
         let (result, executed_key) = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)

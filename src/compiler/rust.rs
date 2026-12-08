@@ -176,6 +176,13 @@ enum IncrementalMode {
     WorkerPrivate,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RustLinkMode {
+    None,
+    Split,
+    Whole,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedArguments {
     incremental: IncrementalMode,
@@ -213,8 +220,7 @@ pub struct ParsedArguments {
     emit: HashSet<String>,
     /// Metadata-only invocations produce this file regardless of crate type.
     metadata_only_output: Option<String>,
-    split_link: bool,
-    full_link: bool,
+    link_mode: RustLinkMode,
     split_link_metadata: Option<String>,
     /// The value of any `--color` option passed on the commandline.
     color_mode: ColorMode,
@@ -949,7 +955,7 @@ impl ParsedArguments {
             source,
             self.crate_types.rlib,
             self.crate_types.staticlib,
-            self.crate_types.cdylib || self.split_link || self.full_link,
+            self.crate_types.cdylib || self.link_mode != RustLinkMode::None,
         )
     }
 
@@ -3289,8 +3295,13 @@ fn parse_arguments(
         gcno: gcno.map(std::convert::Into::into),
         emit,
         metadata_only_output,
-        split_link,
-        full_link,
+        link_mode: if split_link {
+            RustLinkMode::Split
+        } else if full_link {
+            RustLinkMode::Whole
+        } else {
+            RustLinkMode::None
+        },
         split_link_metadata,
         color_mode,
         has_json,
@@ -3857,7 +3868,7 @@ where
         let native_discovery = native_backend && eligibility.is_ready();
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let external_linkers =
-            if native_discovery && (self.parsed_args.split_link || self.parsed_args.full_link) {
+            if native_discovery && self.parsed_args.link_mode != RustLinkMode::None {
                 let unstable = native_unstable_permission(&self.version, &env_vars)
                     .allows(Some(&self.parsed_args.crate_name));
                 let query_env = compiler_query_environment(&env_vars, unstable);
@@ -3871,8 +3882,9 @@ where
                 )
                 .await?;
                 self.parsed_args.crate_types = types.archives();
-                self.parsed_args.split_link &= types.requires_split_link();
-                self.parsed_args.full_link &= types.requires_split_link();
+                if !types.requires_split_link() {
+                    self.parsed_args.link_mode = RustLinkMode::None;
+                }
                 types.external_linkers()
             } else {
                 0
@@ -4070,8 +4082,7 @@ where
             || (self.parsed_args.crate_types.rlib
                 && !self.parsed_args.crate_types.staticlib
                 && !self.parsed_args.crate_types.cdylib
-                && !self.parsed_args.split_link
-                && !self.parsed_args.full_link);
+                && self.parsed_args.link_mode == RustLinkMode::None);
         // Arbitrary codegen backends can inspect explicit operands after
         // the dependency probe. Keep the opaque extension contract for them.
         let custom_backend = effective_arguments.iter().any(|arg| {
@@ -4148,7 +4159,7 @@ where
                     observed,
                     &self.parsed_args.crate_name,
                     is_clippy_driver(&self.executable),
-                    self.parsed_args.full_link,
+                    self.parsed_args.link_mode == RustLinkMode::Whole,
                 );
                 super::rust_target::normalize_search_environment(
                     &mut execution,
@@ -4549,7 +4560,7 @@ where
             &archive_inputs,
             pool,
             archive_target,
-            native_discovery && !self.parsed_args.split_link,
+            native_discovery && self.parsed_args.link_mode != RustLinkMode::Split,
             &source_files,
         )
         .await?;
@@ -4870,7 +4881,10 @@ where
             && super::rust_key_arguments::parallel_frontend_qualified(&self.version);
         let hash_os_string_arguments = effective_arguments
             .iter()
-            .filter(|argument| !self.parsed_args.split_link || !native_link_only_argument(argument))
+            .filter(|argument| {
+                self.parsed_args.link_mode != RustLinkMode::Split
+                    || !native_link_only_argument(argument)
+            })
             .filter(|argument| !normalize_jobs || !execution_parallelism_argument(argument))
             .map(|argument| {
                 let mut argument = argument.clone();
@@ -4896,9 +4910,7 @@ where
             &abs_externs,
             &extern_hashes,
         )?;
-        let split_link_coordinates = self
-            .parsed_args
-            .split_link
+        let split_link_coordinates = (self.parsed_args.link_mode == RustLinkMode::Split)
             .then(|| {
                 split_link_coordinate_identity(
                     (&source_files, &source_hashes),
@@ -5011,7 +5023,7 @@ where
         // 7. The digest of the content of the target json file specified via `--target` (if any).
         m.audit_field("sccache.key.sources");
         let coverage = native_discovery && native_coverage_enabled(&effective_arguments);
-        if opaque || coverage || self.parsed_args.split_link {
+        if opaque || coverage || self.parsed_args.link_mode == RustLinkMode::Split {
             // These result contracts already bind execution coordinates.
             hash_rust_input_group(
                 &mut m,
@@ -5079,7 +5091,8 @@ where
             .iter()
             .zip(&staticlib_hashes)
             .filter_map(|(request, digest)| {
-                (!self.parsed_args.split_link || request.usage != ArchiveUse::Link)
+                (self.parsed_args.link_mode != RustLinkMode::Split
+                    || request.usage != ArchiveUse::Link)
                     .then_some(digest)
             })
             .collect::<Vec<_>>();
@@ -5107,7 +5120,7 @@ where
                 &env_dep_names,
                 &self.parsed_args.crate_name,
                 is_clippy_driver(&self.executable),
-                self.parsed_args.full_link,
+                self.parsed_args.link_mode == RustLinkMode::Whole,
             )
         });
         // Empty sets add no identity. rustc reports unset and empty distinctly;
@@ -5141,7 +5154,8 @@ where
             // The pinned rustc/LLVM compiler does not consume an epoch
             // for ordinary Rust codegen. Keep it when opaque macros or
             // unsplit native linking can actually consume it.
-            let epoch_needed = opaque || (!metadata_inputs_only && !self.parsed_args.split_link);
+            let epoch_needed = opaque
+                || (!metadata_inputs_only && self.parsed_args.link_mode != RustLinkMode::Split);
             if opaque {
                 // Older opaque compiler results could have observed physical
                 // source mtimes or permissions. Do not reuse those results
@@ -5351,8 +5365,8 @@ where
         let key = digest;
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let native_link = (self.parsed_args.split_link || self.parsed_args.full_link).then(|| {
-            if self.parsed_args.full_link {
+        let native_link = (self.parsed_args.link_mode != RustLinkMode::None).then(|| {
+            if self.parsed_args.link_mode == RustLinkMode::Whole {
                 return super::rust_link::NativeLinkLayout::new(
                     None,
                     env_vars.clone(),
@@ -7232,7 +7246,7 @@ mod test {
                 panic!("Kbuild invocation rejected");
             };
             assert!(parsed.exact_outputs);
-            assert_eq!(parsed.split_link, split_link);
+            assert_eq!(parsed.link_mode == RustLinkMode::Split, split_link);
             assert!(parsed.dep_info.is_none());
             assert!(parsed.emit.contains("dep-info"));
             if !split_link {
@@ -7389,7 +7403,7 @@ mod test {
         }
         match parse_arguments(&args, Path::new("."), NativeLinkPolicy::Split) {
             CompilerArguments::Ok(parsed) => {
-                assert_eq!(parsed.split_link, expected);
+                assert_eq!(parsed.link_mode == RustLinkMode::Split, expected);
                 if expected {
                     assert_eq!(
                         parsed.split_link_metadata.as_deref(),
@@ -9390,8 +9404,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 dep_info: Some("foo-abc.d".into()),
                 emit,
                 metadata_only_output: None,
-                split_link: false,
-                full_link: false,
+                link_mode: RustLinkMode::None,
                 split_link_metadata: None,
                 color_mode: ColorMode::Auto,
                 has_json: false,
@@ -9571,8 +9584,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 dep_info: None,
                 emit,
                 metadata_only_output: None,
-                split_link: false,
-                full_link: false,
+                link_mode: RustLinkMode::None,
                 split_link_metadata: None,
                 color_mode: ColorMode::Auto,
                 has_json: false,

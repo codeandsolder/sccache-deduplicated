@@ -169,7 +169,7 @@ impl NativeProgress {
     }
 }
 
-pub(crate) type OriginLinkResolver = Box<
+pub type OriginLinkResolver = Box<
     dyn FnMut(
             &crate::build_runtime::wire::LinkDemand,
         ) -> Result<(
@@ -739,8 +739,7 @@ impl NativeCacheClient {
             destinations,
             ActionSelection::ordinary(policy),
             None,
-            BTreeSet::new(),
-            None,
+            (BTreeSet::new(), None),
         )
     }
 
@@ -765,8 +764,7 @@ impl NativeCacheClient {
                 expected: Some(expected),
             },
             None,
-            BTreeSet::new(),
-            None,
+            (BTreeSet::new(), None),
         )
     }
 
@@ -777,8 +775,7 @@ impl NativeCacheClient {
         destinations: &BTreeMap<String, PathBuf>,
         policy: &NativeBuildPolicy,
         retention: (&super::result_session::Registry, u32),
-        retained: BTreeSet<Ticket>,
-        resolver: Option<OriginLinkResolver>,
+        delivery: (BTreeSet<Ticket>, Option<OriginLinkResolver>),
     ) -> Result<NativeBuildResult> {
         self.run_action_inner(
             spec,
@@ -786,8 +783,7 @@ impl NativeCacheClient {
             destinations,
             ActionSelection::ordinary(policy),
             Some(retention),
-            retained,
-            resolver,
+            delivery,
         )
     }
 
@@ -798,8 +794,7 @@ impl NativeCacheClient {
         destinations: &BTreeMap<String, PathBuf>,
         selection: ActionSelection<'_>,
         retention: Option<(&super::result_session::Registry, u32)>,
-        retained: BTreeSet<Ticket>,
-        resolver: Option<OriginLinkResolver>,
+        delivery: (BTreeSet<Ticket>, Option<OriginLinkResolver>),
     ) -> Result<NativeBuildResult> {
         let client = if self.action.is_some() {
             self.clone()
@@ -807,15 +802,7 @@ impl NativeCacheClient {
             self.clone()
                 .for_action(super::action::ActionControl::new(selection.build.timeout)?)
         };
-        client.run_action_scoped(
-            spec,
-            inputs,
-            destinations,
-            selection,
-            retention,
-            retained,
-            resolver,
-        )
+        client.run_action_scoped(spec, inputs, destinations, selection, retention, delivery)
     }
 
     fn run_action_scoped(
@@ -825,8 +812,7 @@ impl NativeCacheClient {
         destinations: &BTreeMap<String, PathBuf>,
         selection: ActionSelection<'_>,
         retention: Option<(&super::result_session::Registry, u32)>,
-        mut retained: BTreeSet<Ticket>,
-        resolver: Option<OriginLinkResolver>,
+        (mut retained, resolver): (BTreeSet<Ticket>, Option<OriginLinkResolver>),
     ) -> Result<NativeBuildResult> {
         self.check_action()?;
         let policy = selection.build;
@@ -938,6 +924,70 @@ impl NativeCacheClient {
         self.acquire_action_checked(spec, inputs, ActionSelection::ordinary(policy), selected)
     }
 
+    fn replay_link_discovery(
+        &self,
+        (reservation, ticket, trace, resumed): (
+            &mut super::admission::Reservation<'_>,
+            Ticket,
+            Option<TraceContext>,
+            bool,
+        ),
+        spec: &mut ExecutionSpec,
+        manifest: &ResultManifest,
+        inputs: &mut impl InputProvider,
+        renewal_interval: Duration,
+    ) -> Result<()> {
+        let config = spec
+            .late_link
+            .as_ref()
+            .context("missing link continuation")?;
+        use crate::build_runtime::wire::{LinkDemand, LinkDiscovery};
+        let blob = LinkDiscovery::reference(manifest)?;
+        ensure!(
+            blob.size <= self.metadata_limit,
+            "link discovery exceeds metadata limit"
+        );
+        let pin = self.admission_pin(
+            reservation,
+            ticket,
+            trace,
+            &BTreeSet::from([crate::build_runtime::wire::LINK_DISCOVERY_OUTPUT.to_owned()]),
+            resumed,
+            inputs,
+        )?;
+        let mut delivery = Delivery {
+            pin,
+            publication: None,
+            plans: None,
+        };
+        let mut file = tempfile::tempfile()?;
+        delivery.with_download(
+            renewal_interval,
+            &BTreeMap::from([(blob.id, blob.size)]),
+            |download| download(&mut [(blob, file.try_clone()?)]),
+        )?;
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let discovery = LinkDiscovery::decode(&bytes, config.max_requests)?;
+        drop(delivery);
+        for (sequence, request) in discovery.requests.into_iter().enumerate() {
+            let demand = LinkDemand {
+                sequence: u32::try_from(sequence)?,
+                request,
+            };
+            let resolution = inputs.resolve_link(&demand)?;
+            resolution.validate(&demand, &spec.root)?;
+            spec.root = resolution.root;
+        }
+        spec.late_link = None;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one admission state machine owns the reservation and its retry transitions"
+    )]
     fn acquire_action_checked(
         &self,
         spec: &ExecutionSpec,
@@ -970,49 +1020,14 @@ impl NativeCacheClient {
                 !matches!(admission, NativeAdmission::InFlight { .. }) && waiting.take().is_some();
             match admission {
                 NativeAdmission::Hit { ticket, manifest } => {
-                    if let Some(config) = &spec.late_link {
-                        use crate::build_runtime::wire::{LinkDemand, LinkDiscovery};
-                        let blob = LinkDiscovery::reference(&manifest)?;
-                        ensure!(
-                            blob.size <= self.metadata_limit,
-                            "link discovery exceeds metadata limit"
-                        );
-                        let pin = self.admission_pin(
-                            &mut reservation,
-                            ticket,
-                            trace,
-                            &BTreeSet::from([
-                                crate::build_runtime::wire::LINK_DISCOVERY_OUTPUT.to_owned()
-                            ]),
-                            resumed,
+                    if spec.late_link.is_some() {
+                        self.replay_link_discovery(
+                            (&mut reservation, ticket, trace, resumed),
+                            &mut spec,
+                            &manifest,
                             inputs,
-                        )?;
-                        let mut delivery = Delivery {
-                            pin,
-                            publication: None,
-                            plans: None,
-                        };
-                        let mut file = tempfile::tempfile()?;
-                        delivery.with_download(
                             policy.renewal_interval,
-                            &BTreeMap::from([(blob.id, blob.size)]),
-                            |download| download(&mut [(blob, file.try_clone()?)]),
                         )?;
-                        file.rewind()?;
-                        let mut bytes = Vec::new();
-                        file.read_to_end(&mut bytes)?;
-                        let discovery = LinkDiscovery::decode(&bytes, config.max_requests)?;
-                        drop(delivery);
-                        for (sequence, request) in discovery.requests.into_iter().enumerate() {
-                            let demand = LinkDemand {
-                                sequence: u32::try_from(sequence)?,
-                                request,
-                            };
-                            let resolution = inputs.resolve_link(&demand)?;
-                            resolution.validate(&demand, &spec.root)?;
-                            spec.root = resolution.root;
-                        }
-                        spec.late_link = None;
                         input_trees = spec.input_trees();
                         declared.clear();
                         reservation = super::admission::Reservation::open(self, self.timeout)?;

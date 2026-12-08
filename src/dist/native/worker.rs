@@ -776,6 +776,50 @@ impl NativeCacheClient {
         .await
     }
 
+    async fn publish_link_discovery(
+        &self,
+        store: &NativeStore,
+        ticket: Ticket,
+        initial: &ActionRequest,
+        link: Option<&(ActionRequest, crate::build_runtime::wire::LinkDiscovery)>,
+        deadline: Instant,
+        check: &LeaseCheck<'_>,
+    ) -> Result<(
+        crate::build_runtime::ActionFingerprint,
+        Option<crate::build_runtime::ResultLease>,
+    )> {
+        let Some((request, discovery)) = link else {
+            return Ok((initial.action_fingerprint()?, None));
+        };
+        let store = store.clone();
+        let discovery = discovery.clone();
+        let discovery_key = initial.action_fingerprint()?;
+        let (lease, receipt) = tokio::task::spawn_blocking(move || {
+            let bytes = discovery.encode()?;
+            let manifest = discovery.manifest()?;
+            let staged = store.stage(bytes.as_slice())?;
+            let lease = store.publish_pinned(
+                &discovery_key,
+                &manifest,
+                vec![staged],
+                crate::build_runtime::ActionMode::Refresh,
+            )?;
+            Ok::<_, anyhow::Error>((lease, manifest))
+        })
+        .await??;
+        super::retry_publication(deadline, || async {
+            check()?;
+            self.control_with_timeout_async::<_, ()>(
+                "link_begin",
+                &(ticket, &receipt),
+                self.timeout,
+            )
+            .await
+        })
+        .await?;
+        Ok((request.action_fingerprint()?, Some(lease)))
+    }
+
     async fn publish_execution(
         &self,
         context: ExecutionContext<'_>,
@@ -809,39 +853,16 @@ impl NativeCacheClient {
                 prepared.inputs.clear();
                 prepared.request.validate_result(&manifest)?;
                 let mut captured = captured;
-                let mut discovery_lease = None;
-                let fingerprint = if let Some((request, discovery)) = &link {
-                    let store = context.store.clone();
-                    let discovery = discovery.clone();
-                    let discovery_key = prepared.request.action_fingerprint()?;
-                    let (lease, receipt) = tokio::task::spawn_blocking(move || {
-                        let bytes = discovery.encode()?;
-                        let manifest = discovery.manifest()?;
-                        let staged = store.stage(bytes.as_slice())?;
-                        let lease = store.publish_pinned(
-                            &discovery_key,
-                            &manifest,
-                            vec![staged],
-                            crate::build_runtime::ActionMode::Refresh,
-                        )?;
-                        Ok::<_, anyhow::Error>((lease, manifest))
-                    })
-                    .await??;
-                    discovery_lease = Some(lease);
-                    super::retry_publication(deadline, || async {
-                        check()?;
-                        self.control_with_timeout_async::<_, ()>(
-                            "link_begin",
-                            &(ticket, &receipt),
-                            self.timeout,
-                        )
-                        .await
-                    })
+                let (fingerprint, discovery_lease) = self
+                    .publish_link_discovery(
+                        context.store,
+                        ticket,
+                        &prepared.request,
+                        link.as_ref(),
+                        deadline,
+                        check,
+                    )
                     .await?;
-                    request.action_fingerprint()?
-                } else {
-                    prepared.request.action_fingerprint()?
-                };
                 let retained = prepared
                     .grace
                     .publish(
@@ -1079,9 +1100,9 @@ fn compile(
         transport.observe_execution(duration);
     }
     Ok(MeasuredExecution {
+        link,
         captured,
         duration,
-        link,
     })
 }
 
