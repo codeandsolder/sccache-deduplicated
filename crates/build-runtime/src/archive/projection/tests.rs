@@ -302,7 +302,7 @@ fn seekable_projection_reads_across_every_segment_boundary() -> Result<()> {
     recipe.materialize(recipe.original(), &mut Cursor::new(&source), &mut expected)?;
     let mut reader = recipe.reader(recipe.original(), Cursor::new(&source))?;
     let mut boundary = 0u64;
-    for segment in recipe.layout.segments.iter() {
+    for segment in &recipe.layout.segments {
         boundary += u64::try_from(segment.len()?)?;
         let start = boundary.saturating_sub(3);
         let end = (boundary + 3).min(recipe.projected().size);
