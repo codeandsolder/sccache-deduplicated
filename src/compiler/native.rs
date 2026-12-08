@@ -2284,12 +2284,15 @@ fn prepare_relocatable_outputs(
         expected.len() == if split_dwarf { 2 } else { 1 },
         "invalid relocatable output count"
     );
-    ensure!(
-        expected
-            .iter()
-            .any(|output| output.key == "obj" && !output.optional),
-        "invalid relocatable object"
-    );
+    let primary = expected
+        .iter()
+        .find(|output| !output.optional && matches!(output.key.as_str(), "obj" | "link-0"))
+        .context("invalid relocatable primary output")?;
+    let primary_path = match primary.key.as_str() {
+        "obj" => "/out/object.o",
+        "link-0" if !split_dwarf => "/out/link",
+        _ => anyhow::bail!("invalid relocatable output contract"),
+    };
     let mut positions = remote
         .arguments
         .iter()
@@ -2308,12 +2311,12 @@ fn prepare_relocatable_outputs(
         .context("missing -o operand")?;
     // The toolchain already declares /out. The actual command and
     // output contract share this path, independent of delivery.
-    *destination = "/out/object.o".into();
+    *destination = primary_path.into();
     expected
         .into_iter()
         .map(|output| {
             let path = match output.key.as_str() {
-                "obj" => b"/out/object.o".as_slice(),
+                "obj" | "link-0" => primary_path.as_bytes(),
                 "dwo" if split_dwarf => b"/out/object.dwo".as_slice(),
                 _ => anyhow::bail!("unexpected relocatable output"),
             };

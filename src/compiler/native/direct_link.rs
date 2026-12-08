@@ -85,6 +85,7 @@ struct LinkCompilation {
     fresh: bool,
     links: bool,
     relative_root: Option<PathBuf>,
+    independent_output: bool,
     stdin: Option<Arc<[u8]>>,
 }
 
@@ -162,6 +163,7 @@ impl LinkCompilation {
                 outputs,
                 links,
                 relative_root,
+                independent_output_arguments,
                 environment,
                 ..
             },
@@ -183,6 +185,8 @@ impl LinkCompilation {
                 optional: !file.required,
             })
             .collect();
+        let independent_output = independent_output_arguments.is_some();
+        let arguments = independent_output_arguments.unwrap_or(arguments);
         Ok(Self {
             executable,
             arguments,
@@ -196,6 +200,7 @@ impl LinkCompilation {
             fresh: outputs.fresh,
             links,
             relative_root,
+            independent_output,
             stdin,
         })
     }
@@ -268,6 +273,10 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
 }
 
 impl Compilation for LinkCompilation {
+    fn native_relocatable_output(&self) -> bool {
+        self.independent_output
+    }
+
     fn native_requires_refresh(&self) -> bool {
         self.fresh
     }

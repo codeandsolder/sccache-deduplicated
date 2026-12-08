@@ -594,8 +594,8 @@ pub trait Compilation: Send {
         false
     }
 
-    /// The native compiler produces an independent object at a fixed
-    /// sandbox path; the caller's filename is only a delivery destination.
+    /// The native compiler produces an independent primary artifact at a
+    /// fixed sandbox path; the caller's filename is only a delivery destination.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_relocatable_output(&self) -> bool {
         false
