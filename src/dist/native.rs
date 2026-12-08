@@ -758,8 +758,7 @@ impl NativeCacheClient {
         renewal_interval: Duration,
         mut upload: impl FnMut(&RoutedTreeOffer, BlobRef) -> Result<()>,
     ) -> Result<Ticket> {
-        let id = manifest.id()?;
-        let blobs = manifest.blobs()?;
+        let (id, blobs) = manifest.identity_and_blobs()?;
         let offer = self.offer_tree(manifest)?;
         debug!(
             "native tree {id:?}: upload {}/{} blobs, {}/{} logical bytes",

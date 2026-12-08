@@ -41,8 +41,7 @@ impl<'a> PreparedTree<'a> {
         manifest: Cow<'a, TreeManifest>,
         staged: Vec<StagedBlob>,
     ) -> Result<Self> {
-        let id = manifest.id()?;
-        let blobs = manifest.blobs()?;
+        let (id, blobs) = manifest.identity_and_blobs()?;
         let staged = store.prepare_staging(&blobs, staged)?;
         Ok(Self {
             id,
@@ -214,7 +213,6 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for an invalid manifest or storage failure.
     pub fn reserve_tree_upload(&self, manifest: &TreeManifest) -> Result<UploadReservation> {
-        manifest.validate()?;
         self.reserve_blobs(&manifest.blobs()?)
     }
 
@@ -474,8 +472,8 @@ impl NativeStore {
                 return Ok(Eviction::Missing);
             };
             let manifest: TreeManifest = encoding().deserialize(record.value())?;
-            ensure!(manifest.id()? == id, "invalid indexed tree");
-            let contents = manifest.blobs()?;
+            let (actual, contents) = manifest.identity_and_blobs()?;
+            ensure!(actual == id, "invalid indexed tree");
             let archive_bytes = Self::evict_tree_packages(&write, id, &contents)?;
             archive_bytes
                 .checked_add(Self::detach_blobs(&write, &id.0, contents)?)
