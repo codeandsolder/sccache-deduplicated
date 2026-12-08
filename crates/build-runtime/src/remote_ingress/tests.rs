@@ -184,3 +184,56 @@ async fn slow_action_publication_obtains_fresh_worker_proof() -> Result<()> {
     drop(input);
     Ok(())
 }
+
+#[tokio::test]
+async fn definitive_worker_expiry_revokes_manifest_and_fences_delayed_proof() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (offers, transport) = fixture(root.path(), Duration::from_secs(5))?;
+    let sender = PeerId::from_digest([3; 32]);
+    let offer = offers
+        .offer(sender, VerifiedOwnerManifest::new(empty_tree())?)
+        .await?;
+    offers.commit(offer.ticket, sender).await?;
+    assert!(offers.manifest(offer.id)?.is_some());
+    *transport
+        .pause
+        .lock()
+        .map_err(|_| anyhow!("test pause poisoned"))? = Some(Operation::Renew);
+    let remote = Arc::clone(&offers);
+    let delayed = tokio::spawn(async move { remote.renew(offer.ticket, sender).await });
+    tokio::time::timeout(Duration::from_secs(2), transport.replied.notified()).await?;
+    transport.ingress.release(offer.ticket)?;
+    let rejection = offers
+        .renew(offer.ticket, sender)
+        .await
+        .err()
+        .context("worker expiry accepted")?;
+    assert_eq!(
+        rejection.downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Expired)
+    );
+    assert!(offers.manifest(offer.id)?.is_none());
+    transport.release.notify_one();
+    assert!(delayed.await?.is_err());
+    assert_eq!(offers.reap()?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn definitive_worker_expiry_revokes_action_scoped_offer() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (offers, transport) = fixture(root.path(), Duration::from_secs(5))?;
+    let sender = PeerId::from_digest([3; 32]);
+    let input = offers
+        .offer_input(transport.worker, sender, empty_tree())
+        .await?;
+    let ticket = input.initial().ticket;
+    input.commit(ticket).await?;
+    assert!(input.live());
+    transport.ingress.release(ticket)?;
+    assert!(input.renew(ticket).await.is_err());
+    assert!(!input.live());
+    assert!(input.refresh().await.is_err());
+    drop(input);
+    Ok(())
+}
