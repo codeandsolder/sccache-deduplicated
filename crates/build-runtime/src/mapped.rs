@@ -596,7 +596,7 @@ struct PreparedFile {
 }
 
 impl PreparedFile {
-    fn path(path: PathBuf, root: Option<Arc<File>>, stat: Stat, mature: bool) -> Self {
+    const fn path(path: PathBuf, root: Option<Arc<File>>, stat: Stat, mature: bool) -> Self {
         Self {
             locator: FileLocator::Path { path, root },
             stat,
@@ -775,7 +775,7 @@ impl ContentSources {
                 source.local = Some(PreparedSource::File(Arc::new(PreparedFiles {
                     primary: file,
                     alternatives: Vec::new(),
-                })))
+                })));
             }
             Some(PreparedSource::File(files)) => {
                 if !files.primary.same_location(&file) {
