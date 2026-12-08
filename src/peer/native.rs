@@ -131,16 +131,6 @@ impl NativeWorker {
                 .transpose()?,
         )
         .with_replica_retention(config.replication.max_replica_bytes.is_some());
-        let parallelism = usize::try_from(config.package_transfer.raw_parallelism)?;
-        let tree_ingress = Arc::new(TreeIngress::new(
-            store.clone(),
-            TreeIngressLimits {
-                idle_timeout: Duration::from_secs(config.request_timeout_secs),
-                metadata_bytes: usize::try_from(config.max_metadata_bytes)?,
-                concurrent_uploads: parallelism,
-                uploads_per_tree: parallelism,
-            },
-        )?);
         let platform_contract = config
             .execution
             .as_ref()
@@ -158,6 +148,17 @@ impl NativeWorker {
         );
         placement.analytics = Some(store.analytics_sampler()?);
         let package_transfer = PackageTransportTracker::new(timing)?;
+        let parallelism = package_transfer.parallelism().get();
+        let tree_ingress = Arc::new(TreeIngress::with_upload_slots(
+            store.clone(),
+            TreeIngressLimits {
+                idle_timeout: Duration::from_secs(config.request_timeout_secs),
+                metadata_bytes: usize::try_from(config.max_metadata_bytes)?,
+                concurrent_uploads: parallelism,
+                uploads_per_tree: parallelism,
+            },
+            package_transfer.upload_slots(),
+        )?);
         let client = NativeCacheClient::new(
             &config.cache_url.to_url(),
             peer,
