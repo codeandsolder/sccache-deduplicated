@@ -997,10 +997,11 @@ impl ToolchainRoots {
     }
 
     fn resolve_alias<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
-        self.aliases.find(path, []).map_or_else(
-            || std::borrow::Cow::Borrowed(path),
-            |(_, real, suffix)| std::borrow::Cow::Owned(real.join(suffix)),
-        )
+        self.aliases
+            .find(path, [])
+            .map_or(std::borrow::Cow::Borrowed(path), |(_, real, suffix)| {
+                std::borrow::Cow::Owned(real.join(suffix))
+            })
     }
 
     fn map<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
