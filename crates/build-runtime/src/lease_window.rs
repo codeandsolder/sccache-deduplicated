@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
-pub(crate) struct LeaseWindow {
+pub struct LeaseWindow {
     pub(crate) expires: Instant,
     pub(crate) renew_at: Instant,
 }
