@@ -13,6 +13,10 @@ struct Endpoint {
 
 impl Endpoint {
     async fn start(credentials: &TlsCredentials) -> Result<Self> {
+        Self::start_at(credentials, "127.0.0.1:0").await
+    }
+
+    async fn start_at(credentials: &TlsCredentials, address: &str) -> Result<Self> {
         let tls = Arc::new(ClusterListener::new(credentials)?);
         let permitted = Arc::new(AtomicBool::new(true));
         let authorize = Arc::clone(&permitted);
@@ -20,7 +24,7 @@ impl Endpoint {
             move |_| authorize.load(Ordering::Acquire),
             axum::Router::new(),
         )?;
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener = TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
         let listener = tokio::spawn(async move {
             let mut tasks = JoinSet::new();
@@ -166,6 +170,73 @@ async fn crossed_connections_converge_to_one_bidirectional_link() -> Result<()> 
     let (a_reply, b_reply) = tokio::try_join!(from_a.call(7, vec![3]), from_b.call(7, vec![4]))?;
     assert_eq!(a_reply, [3]);
     assert_eq!(b_reply, [4]);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn three_node_mesh_preserves_surviving_paths_during_interface_loss() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Node)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Node)?;
+    let c = credentials(&ca, identity(&directory, "c")?, Role::Node)?;
+    let a_endpoint = Endpoint::start(&a).await?;
+    let primary = Endpoint::start(&b).await?;
+    let secondary = Endpoint::start_at(&b, "127.0.0.2:0").await?;
+    let a_mesh = a.mesh()?;
+    let b_mesh = b.mesh()?;
+    let _a_echo = a_mesh.register(7, |_, body| async move { Ok(body) })?;
+    let _b_echo = b_mesh.register(7, |_, body| async move { Ok(body) })?;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&entered);
+    let _wait = b_mesh.register(8, move |_, _| {
+        let signal = Arc::clone(&signal);
+        async move {
+            signal.notify_one();
+            std::future::pending().await
+        }
+    })?;
+    let failed = ClusterHttpClient::new(&a, b.id()?, Role::Node, primary.address)?
+        .mesh_link()
+        .await?;
+    let surviving = ClusterHttpClient::new(&a, b.id()?, Role::Node, secondary.address)?
+        .mesh_link()
+        .await?;
+    let from_c = ClusterHttpClient::new(&c, a.id()?, Role::Node, a_endpoint.address)?
+        .mesh_link()
+        .await?;
+    let c_to_b = ClusterHttpClient::new(&c, b.id()?, Role::Node, secondary.address)?
+        .mesh_link()
+        .await?;
+    assert_eq!(a_mesh.links_to(b.id()?, Role::Node).len(), 2);
+    let pending = tokio::spawn({
+        let failed = Arc::clone(&failed);
+        async move { failed.call(8, vec![]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified()).await?;
+    drop(primary);
+    tokio::time::timeout(Duration::from_secs(5), failed.disconnected()).await?;
+    assert!(pending.await?.is_err());
+    let paths = a_mesh.links_to(b.id()?, Role::Node);
+    assert_eq!(paths.len(), 1);
+    assert!(Arc::ptr_eq(&paths[0], &surviving));
+    let (a_reply, c_reply, other_reply) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            surviving.call(7, vec![1]),
+            from_c.call(7, vec![2]),
+            c_to_b.call(7, vec![3])
+        )
+    })
+    .await??;
+    assert_eq!((a_reply, c_reply, other_reply), (vec![1], vec![2], vec![3]));
+    let replacement = Endpoint::start(&b).await?;
+    let reconnected = ClusterHttpClient::new(&a, b.id()?, Role::Node, replacement.address)?
+        .mesh_link()
+        .await?;
+    assert_ne!(reconnected.info().connection, failed.info().connection);
+    assert_eq!(reconnected.call(7, vec![4]).await?, [4]);
+    assert_eq!(a_mesh.links_to(b.id()?, Role::Node).len(), 2);
     Ok(())
 }
 

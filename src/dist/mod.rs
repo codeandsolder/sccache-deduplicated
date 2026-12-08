@@ -1121,10 +1121,12 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
     /// Scheduler state is unavailable.
     fn incarnation_state(&self) -> ExtResult<SchedulerIncarnation, Error>;
     /// Observe the next change, with no recurring RPC while the state is stable.
-    fn watch_incarnation(
+    /// # Errors
+    /// Scheduler state is unavailable.
+    async fn watch_incarnation(
         &self,
         known: SchedulerIncarnation,
-    ) -> impl std::future::Future<Output = ExtResult<SchedulerIncarnation, Error>> + Send;
+    ) -> ExtResult<SchedulerIncarnation, Error>;
     /// Opaque identifier of this scheduler process, not its persistent identity.
     fn incarnation(&self) -> u64;
 
