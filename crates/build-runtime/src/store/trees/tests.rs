@@ -768,186 +768,129 @@ async fn independently_published_blobs_wake_waiters_and_keep_content_pinned() ->
     Ok(())
 }
 
-#[test]
-fn concurrent_tree_acquisition_shares_one_transfer_and_keeps_consumer_pins() -> Result<()> {
-    use std::sync::{
-        Barrier,
-        atomic::{AtomicUsize, Ordering},
-    };
-    let dir = tempfile::tempdir()?;
-    let store = NativeStore::open(dir.path())?;
-    let data = b"shared compiler input";
-    let blob = BlobRef {
-        id: ContentId::of(data),
-        size: u64::try_from(data.len())?,
-    };
-    let tree = sample_tree(blob)?;
-    let id = tree.id()?;
-    let barrier = Barrier::new(8);
-    let transfers = AtomicUsize::new(0);
-    let leases = std::thread::scope(|scope| -> Result<Vec<_>> {
-        let jobs = (0..8)
-            .map(|_| {
-                scope.spawn(|| {
-                    barrier.wait();
-                    store.acquire_tree(
-                        id,
-                        || Ok(()),
-                        || {
-                            transfers.fetch_add(1, Ordering::Relaxed);
-                            store.publish_tree_pinned(
-                                &tree,
-                                vec![store.stage_expected(blob, &data[..])?],
-                            )
-                        },
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
-        jobs.into_iter().map(|job| job.join().unwrap()).collect()
-    })?;
-    assert_eq!(transfers.load(Ordering::Relaxed), 1);
-    assert_eq!(leases.iter().filter(|(_, reused)| !reused).count(), 1);
-    assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
-    drop(leases);
-    assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
-    Ok(())
-}
-
-#[test]
-fn failed_tree_acquisition_can_be_retried_without_losing_the_waiting_consumer() -> Result<()> {
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-    let dir = tempfile::tempdir()?;
-    let store = NativeStore::open(dir.path())?;
-    let data = b"retry";
-    let blob = BlobRef {
-        id: ContentId::of(data),
-        size: 5,
-    };
-    let tree = sample_tree(blob)?;
-    let id = tree.id()?;
-    let (started, running) = mpsc::channel();
-    let (release, released) = mpsc::channel();
-    let lease = std::thread::scope(|scope| -> Result<_> {
-        let store_ref = &store;
-        let leader = scope.spawn(move || {
-            store_ref.acquire_tree(
-                id,
-                || Ok(()),
-                || {
-                    started.send(())?;
-                    released.recv_timeout(Duration::from_secs(5))?;
-                    anyhow::bail!("producer cancelled")
-                },
-            )
-        });
-        running.recv_timeout(Duration::from_secs(5))?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let tree_ref = &tree;
-        let follower = scope.spawn(move || {
-            store_ref.acquire_tree(
-                id,
-                || {
-                    anyhow::ensure!(Instant::now() < deadline, "consumer deadline exceeded");
-                    Ok(())
-                },
-                || {
-                    store_ref.publish_tree_pinned(
-                        tree_ref,
-                        vec![store_ref.stage_expected(blob, &data[..])?],
-                    )
-                },
-            )
-        });
-        release.send(())?;
-        assert!(leader.join().unwrap().is_err());
-        follower.join().unwrap()
-    })?;
-    assert!(!lease.1);
-    assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
-    drop(lease);
-    assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
-    Ok(())
-}
-
-#[tokio::test]
-async fn asynchronous_tree_waiters_share_the_synchronous_owner_and_honor_deadlines() -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_tree_acquisition_shares_transfer_and_resident_lease() -> Result<()> {
+    use std::sync::Arc;
     use std::{
-        sync::mpsc,
+        sync::atomic::{AtomicUsize, Ordering},
         time::{Duration, Instant},
     };
     let directory = tempfile::tempdir()?;
     let store = NativeStore::open(directory.path())?;
-    let bytes = b"shared mixed execution tree";
+    let data = b"shared compiler input";
+    let blob = BlobRef {
+        id: ContentId::of(data),
+        size: data.len() as u64,
+    };
+    let tree = sample_tree(blob)?;
+    let id = tree.id()?;
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let transfers = Arc::new(AtomicUsize::new(0));
+    let jobs = (0..8)
+        .map(|_| {
+            let store = store.clone();
+            let tree = tree.clone();
+            let barrier = Arc::clone(&barrier);
+            let transfers = Arc::clone(&transfers);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                store
+                    .acquire_tree(
+                        id,
+                        Instant::now() + Duration::from_secs(5),
+                        std::future::pending(),
+                        || async {
+                            transfers.fetch_add(1, Ordering::Relaxed);
+                            let staged = store.stage_expected(blob, &data[..])?;
+                            store
+                                .publish_tree_pinned_async(tree, vec![staged], ())
+                                .await
+                        },
+                    )
+                    .await
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut leases = Vec::new();
+    for job in jobs {
+        leases.push(job.await??);
+    }
+    assert_eq!(transfers.load(Ordering::Relaxed), 1);
+    assert_eq!(leases.iter().filter(|(_, reused)| !reused).count(), 1);
+    let resident = store
+        .lookup_shared_tree(id)?
+        .context("missing resident lease")?;
+    assert!(
+        leases
+            .iter()
+            .all(|(lease, _)| Arc::ptr_eq(lease, &resident))
+    );
+    drop(leases);
+    assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
+    drop(resident);
+    assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+    assert!(store.lookup_shared_tree(id)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_tree_acquisition_releases_waiters_and_rejects_foreign_leases() -> Result<()> {
+    use std::{
+        future::pending,
+        time::{Duration, Instant},
+    };
+    let directory = tempfile::tempdir()?;
+    let store = NativeStore::open(&directory.path().join("local"))?;
+    let other = NativeStore::open(&directory.path().join("foreign"))?;
+    let bytes = b"retry";
     let blob = BlobRef {
         id: ContentId::of(bytes),
         size: bytes.len() as u64,
     };
     let tree = sample_tree(blob)?;
     let id = tree.id()?;
-    let (started, waiting) = tokio::sync::oneshot::channel();
-    let (resume, paused) = mpsc::channel();
+    let foreign =
+        other.publish_tree_pinned(&tree, vec![other.stage_expected(blob, &bytes[..])?])?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert!(
+        store
+            .acquire_tree(id, deadline, pending(), || async { Ok(foreign) })
+            .await
+            .is_err()
+    );
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
     let leader_store = store.clone();
-    let leader = tokio::task::spawn_blocking(move || {
-        leader_store.acquire_tree(
-            id,
-            || Ok(()),
-            || {
+    let leader = tokio::spawn(async move {
+        leader_store
+            .acquire_tree(id, deadline, pending(), || async {
                 started
                     .send(())
-                    .map_err(|()| anyhow::anyhow!("waiter dropped"))?;
-                paused.recv_timeout(Duration::from_secs(5))?;
-                leader_store.publish_tree_pinned(
-                    &tree,
-                    vec![leader_store.stage_expected(blob, &bytes[..])?],
-                )
-            },
-        )
+                    .map_err(|()| anyhow::anyhow!("leader observer dropped"))?;
+                released.await?;
+                anyhow::bail!("producer failed")
+            })
+            .await
     });
-    waiting.await?;
-    let timeout = store
-        .acquire_tree_async(
-            id,
-            Instant::now() + Duration::from_millis(20),
-            std::future::pending(),
-            || async { anyhow::bail!("waiter must not duplicate an active acquisition") },
-        )
-        .await
-        .err()
-        .context("active flight must outlast the waiter's deadline")?;
-    assert!(timeout.to_string().contains("deadline exceeded"));
-    let cancelled = store
-        .acquire_tree_async(
-            id,
-            Instant::now() + Duration::from_secs(5),
-            async { anyhow::bail!("lease expired") },
-            || async { anyhow::bail!("cancelled waiter must not acquire") },
-        )
-        .await
-        .err()
-        .context("cancelled flight waiter succeeded")?;
-    assert_eq!(cancelled.to_string(), "lease expired");
+    running.await?;
     let follower_store = store.clone();
     let follower = tokio::spawn(async move {
         follower_store
-            .acquire_tree_async(
-                id,
-                Instant::now() + Duration::from_secs(5),
-                std::future::pending(),
-                || async { anyhow::bail!("synchronous owner must publish the only tree") },
-            )
+            .acquire_tree(id, deadline, pending(), || async {
+                let staged = follower_store.stage_expected(blob, &bytes[..])?;
+                follower_store
+                    .publish_tree_pinned_async(tree, vec![staged], ())
+                    .await
+            })
             .await
     });
-    resume.send(())?;
-    let (owner, reused) = leader.await??;
+    release
+        .send(())
+        .map_err(|()| anyhow::anyhow!("leader already ended"))?;
+    assert!(leader.await?.is_err());
+    let (lease, reused) = follower.await??;
     assert!(!reused);
-    let (follower, reused) = follower.await??;
-    assert!(reused);
-    assert_eq!(owner.id(), follower.id());
-    assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
-    drop((owner, follower));
-    assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+    assert_eq!(lease.id(), id);
     Ok(())
 }
 
@@ -971,7 +914,7 @@ async fn tree_producer_deadline_and_cancellation_allow_another_acquisition() -> 
         let leader_store = store.clone();
         let leader = tokio::spawn(async move {
             leader_store
-                .acquire_tree_async(
+                .acquire_tree(
                     id,
                     Instant::now()
                         + if cancel {
@@ -996,7 +939,7 @@ async fn tree_producer_deadline_and_cancellation_allow_another_acquisition() -> 
         let follower_store = store.clone();
         let follower = tokio::spawn(async move {
             follower_store
-                .acquire_tree_async(
+                .acquire_tree(
                     id,
                     Instant::now() + Duration::from_secs(5),
                     pending(),

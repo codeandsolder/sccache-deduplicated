@@ -136,7 +136,7 @@ impl ReplicaReceiver {
         let id = manifest.id()?;
         let (lease, _) = self
             .store
-            .acquire_tree_async(id, deadline, std::future::pending(), || async {
+            .acquire_tree(id, deadline, std::future::pending(), || async {
                 let reservation = reserve(&self.store, &manifest).await?;
                 let staged = if reservation.missing().is_empty() {
                     Vec::new()
