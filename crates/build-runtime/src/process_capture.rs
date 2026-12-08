@@ -34,7 +34,7 @@ impl QueryControl<'_> {
     }
 }
 
-pub(super) enum CaptureState {
+pub enum CaptureState {
     Running,
     Complete,
     #[cfg(all(
@@ -45,7 +45,7 @@ pub(super) enum CaptureState {
     Failed,
 }
 
-pub(super) fn drain_output(
+pub fn drain_output(
     stdout: ChildStdout,
     stderr: ChildStderr,
     completion: &impl AsFd,
@@ -151,7 +151,7 @@ fn read_output_chunk(
 // A sandbox has its own PID namespace and die-with-parent contract. Kill
 // the exact unreaped launcher and reap it on every unsuccessful return.
 #[cfg(feature = "mapping")]
-pub(super) struct RunningChild(pub(super) std::process::Child);
+pub struct RunningChild(pub std::process::Child);
 
 #[cfg(feature = "mapping")]
 impl Drop for RunningChild {
@@ -164,7 +164,7 @@ impl Drop for RunningChild {
 }
 
 #[cfg(feature = "mapping")]
-pub(super) fn capture_command(
+pub fn capture_command(
     mut command: std::process::Command,
     control: &QueryControl<'_>,
 ) -> Result<std::process::Output> {
