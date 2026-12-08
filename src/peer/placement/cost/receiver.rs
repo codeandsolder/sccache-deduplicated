@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 pub(super) const SCALE: u64 = 1_000_000;
 pub(super) const LIMIT: usize = 4096;
 
-pub(super) type Key = (ServerId, ContentId);
+pub(super) type Key = (ServerId, ServerId, ContentId);
 
 #[derive(Clone, Copy)]
 pub(super) struct Sample {
@@ -44,7 +44,7 @@ impl DeliveryHistory {
         if full == 0 || remote > selected || selected > full || full > 1 << 40 {
             return false;
         }
-        let key = (receipt.requester, receipt.profile);
+        let key = (receipt.requester, receipt.worker, receipt.profile);
         let measured = Sample {
             selected: fraction(selected, full),
             remote: fraction(remote, full),
@@ -102,10 +102,11 @@ impl CostBook {
     pub(crate) fn delivery_fraction(
         &self,
         requester: ServerId,
+        producer: ServerId,
         profile: ContentId,
         now: Instant,
     ) -> u64 {
-        self.receivers.predict((requester, profile), now)
+        self.receivers.predict((requester, producer, profile), now)
     }
 }
 
@@ -137,15 +138,18 @@ mod tests {
                 staging_nanoseconds: 0,
             },
         };
-        assert_eq!(book.delivery_fraction(requester, final_only, now), SCALE);
+        assert_eq!(
+            book.delivery_fraction(requester, other, final_only, now),
+            SCALE
+        );
         book.observe_delivery(receipt, now);
-        let first = book.delivery_fraction(requester, final_only, now);
+        let first = book.delivery_fraction(requester, other, final_only, now);
         let measured = SCALE / 5;
         assert!((measured + 1..SCALE).contains(&first));
         let mut previous = first;
         for _ in 0..32 {
             book.observe_delivery(receipt, now);
-            let estimate = book.delivery_fraction(requester, final_only, now);
+            let estimate = book.delivery_fraction(requester, other, final_only, now);
             assert!((measured..=previous).contains(&estimate));
             previous = estimate;
         }
@@ -175,6 +179,7 @@ mod tests {
             assert_eq!(
                 book.delivery_fraction(
                     requester,
+                    other,
                     final_only,
                     (now + sccache_timing::timeouts().scheduler_delivery_sample_lifetime())
                         .checked_sub(Duration::from_secs(1))
@@ -183,16 +188,20 @@ mod tests {
                 previous
             );
         }
-        assert_eq!(book.delivery_fraction(requester, all, now), SCALE);
-        assert_eq!(book.delivery_fraction(other, final_only, now), SCALE);
+        assert_eq!(book.delivery_fraction(requester, other, all, now), SCALE);
+        assert_eq!(
+            book.delivery_fraction(requester, requester, final_only, now),
+            SCALE
+        );
+        assert_eq!(book.delivery_fraction(other, other, final_only, now), SCALE);
         let expired = now + sccache_timing::timeouts().scheduler_delivery_sample_lifetime();
         assert_eq!(
-            book.delivery_fraction(requester, final_only, expired),
+            book.delivery_fraction(requester, other, final_only, expired),
             SCALE
         );
         book.observe_delivery(receipt, expired);
         assert_eq!(
-            book.delivery_fraction(requester, final_only, expired),
+            book.delivery_fraction(requester, other, final_only, expired),
             first
         );
     }

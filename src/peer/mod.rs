@@ -1537,7 +1537,7 @@ fn native_capacity_failure(
 
 struct ForecastCosts {
     learned: BTreeMap<ServerId, placement::ActionCost>,
-    remote_fraction: u64,
+    delivery_fractions: BTreeMap<ServerId, u64>,
     estimated_result_bytes: Option<u64>,
 }
 
@@ -1664,7 +1664,7 @@ impl Scheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let learned = servers
+        let learned: BTreeMap<_, _> = servers
             .iter()
             .filter(|(_, details)| {
                 details.capabilities.native_platform == Some(platform)
@@ -1682,22 +1682,28 @@ impl Scheduler {
                 )
             })
             .collect();
-        let remote_fraction = assignment.recompute.map_or_else(
-            || {
-                assignment
-                    .receiver
-                    .as_ref()
-                    .zip(assignment.delivery_profile)
-                    .map_or(1_000_000, |((requester, _), profile)| {
-                        book.delivery_fraction(*requester, profile, now)
-                    })
-            },
-            |constraint| constraint.remote_fraction,
-        );
+        let delivery_fractions = learned
+            .keys()
+            .map(|&producer| {
+                let fraction = assignment.recompute.map_or_else(
+                    || {
+                        assignment
+                            .receiver
+                            .as_ref()
+                            .zip(assignment.delivery_profile)
+                            .map_or(1_000_000, |((requester, _), profile)| {
+                                book.delivery_fraction(*requester, producer, profile, now)
+                            })
+                    },
+                    |constraint| constraint.remote_fraction,
+                );
+                (producer, fraction)
+            })
+            .collect();
         let estimated_result_bytes = book.result_reservation(platform, class, now);
         ForecastCosts {
             learned,
-            remote_fraction,
+            delivery_fractions,
             estimated_result_bytes,
         }
     }
@@ -1760,7 +1766,7 @@ impl Scheduler {
             Some(inputs),
             assignment.receiver.as_ref(),
         )
-        .with_remote_fraction(costs.remote_fraction);
+        .with_delivery_fractions(costs.delivery_fractions);
         let now = Instant::now();
         let candidates = collect_candidates(&snapshot, assignment, &transfer_plan, &costs.learned);
         let estimated_result_bytes = costs.estimated_result_bytes;
