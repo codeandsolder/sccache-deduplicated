@@ -7937,60 +7937,65 @@ fn native_empty_translation_unit_reuses_result() -> Result<()> {
         }
         let after_rejection = fixture.service.stats()?;
         assert_eq!(after_rejection.cache_hits.all(), after.cache_hits.all());
-        // The same proof applies to regular tokenless source, not only
-        // /dev/null. A forced include that emits code must remain distinct.
-        fs::write(cwd.join("empty.c"), b"/* no tokens */\n")?;
-        let mut empty_key = None;
-        for (flag, name) in [
-            ("-fstack-protector-strong", "empty-first.o"),
-            ("-fno-stack-protector", "empty-second.o"),
-        ] {
-            let result = fixture.run(cc, &["-Werror", flag, "-c", "empty.c", "-o", name], None)?;
-            let (action, origin) = action_report(&result)?;
-            if let Some(first) = &empty_key {
-                assert_eq!(&action, first);
-                assert_eq!(origin, "hit");
-            } else {
-                assert_eq!(origin, "worker");
-                empty_key = Some(action);
-            }
-        }
-        assert_eq!(
-            fs::read(cwd.join("empty-first.o"))?,
-            fs::read(cwd.join("empty-second.o"))?,
-        );
-        fs::write(
-            cwd.join("forced.h"),
-            b"int probe(int i) { volatile char buffer[64]; buffer[0] = i; return buffer[0]; }\n",
-        )?;
-        for (flag, name) in [
-            ("-fstack-protector-strong", "code-first.o"),
-            ("-fno-stack-protector", "code-second.o"),
-        ] {
-            let result = fixture.run(
-                cc,
-                &[
-                    "-Werror",
-                    flag,
-                    "-include",
-                    "forced.h",
-                    "-c",
-                    "-x",
-                    "c",
-                    "/dev/null",
-                    "-o",
-                    name,
-                ],
-                None,
-            )?;
-            assert_eq!(action_report(&result)?.1, "worker");
-        }
-        assert_ne!(
-            fs::read(cwd.join("code-first.o"))?,
-            fs::read(cwd.join("code-second.o"))?,
-        );
-        Ok(())
+        verify_tokenless_source_boundary(fixture, cc)
     })
+}
+
+fn verify_tokenless_source_boundary(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    // The same proof applies to regular tokenless source, not only
+    // /dev/null. A forced include that emits code must remain distinct.
+    fs::write(cwd.join("empty.c"), b"/* no tokens */\n")?;
+    let mut empty_key = None;
+    for (flag, name) in [
+        ("-fstack-protector-strong", "empty-first.o"),
+        ("-fno-stack-protector", "empty-second.o"),
+    ] {
+        let result = fixture.run(cc, &["-Werror", flag, "-c", "empty.c", "-o", name], None)?;
+        let (action, origin) = action_report(&result)?;
+        if let Some(first) = &empty_key {
+            assert_eq!(&action, first);
+            assert_eq!(origin, "hit");
+        } else {
+            assert_eq!(origin, "worker");
+            empty_key = Some(action);
+        }
+    }
+    assert_eq!(
+        fs::read(cwd.join("empty-first.o"))?,
+        fs::read(cwd.join("empty-second.o"))?,
+    );
+    fs::write(
+        cwd.join("forced.h"),
+        b"int probe(int i) { volatile char buffer[64]; buffer[0] = i; return buffer[0]; }\n",
+    )?;
+    for (flag, name) in [
+        ("-fstack-protector-strong", "code-first.o"),
+        ("-fno-stack-protector", "code-second.o"),
+    ] {
+        let result = fixture.run(
+            cc,
+            &[
+                "-Werror",
+                flag,
+                "-include",
+                "forced.h",
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                name,
+            ],
+            None,
+        )?;
+        assert_eq!(action_report(&result)?.1, "worker");
+    }
+    assert_ne!(
+        fs::read(cwd.join("code-first.o"))?,
+        fs::read(cwd.join("code-second.o"))?,
+    );
+    Ok(())
 }
 
 #[test]
