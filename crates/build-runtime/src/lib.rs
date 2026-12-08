@@ -199,7 +199,7 @@ mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use tree_fs::{MaterializationStats, MaterializedTree, TreeStaging, materialize_tree};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(unix, feature = "store")))]
 mod file_version;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod mapped;

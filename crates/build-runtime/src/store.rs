@@ -565,17 +565,9 @@ impl StagedBlob {
     }
 
     fn validate_metadata(&self, actual: &fs::Metadata) -> Result<()> {
-        let expected = &self.metadata;
+        use crate::file_version::FileVersion;
         ensure!(
-            actual.is_file()
-                && actual.dev() == expected.dev()
-                && actual.ino() == expected.ino()
-                && actual.len() == expected.len()
-                && actual.mode() == expected.mode()
-                && actual.mtime() == expected.mtime()
-                && actual.mtime_nsec() == expected.mtime_nsec()
-                && actual.ctime() == expected.ctime()
-                && actual.ctime_nsec() == expected.ctime_nsec(),
+            actual.is_file() && FileVersion::from(actual) == FileVersion::from(&self.metadata),
             "native staged content changed before publication"
         );
         Ok(())
