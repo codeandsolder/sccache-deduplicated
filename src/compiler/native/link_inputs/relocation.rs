@@ -11,12 +11,13 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     os::unix::ffi::{OsStrExt, OsStringExt},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use super::{closure::LinkClosure, driver::DriverPlan};
 use crate::compiler::{
     args::{ArgsIter, Argument},
+    canonical_paths::lexical_path,
     clang,
     gcc::{self, ArgData},
     native::link_capture::CapturedInvocation,
@@ -101,49 +102,89 @@ pub(super) fn relative_driver_arguments(
     Ok(parsed.iter().flat_map(Argument::iter_os_strings).collect())
 }
 
-/// Verify the actual linker command as well as its resolved inputs. GCC's
-/// private LTO resolution filename is allocated randomly by the dry run;
-/// ordinary ELF eligibility later proves that this plugin is inactive.
+/// A single, explicitly named ELF output has no caller-side filename
+/// dependency once the ordinary link has a verified relative namespace.
+/// Keep the typed operand in separated form for output projection; a
+/// forwarded linker operand with the same spelling is not a driver output.
+pub(super) fn independent_output_arguments(
+    capture: &CapturedInvocation,
+    output: &Path,
+) -> Option<Vec<OsString>> {
+    use crate::compiler::args::ArgDisposition;
+    let mut parsed = ArgsIter::new(capture.arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
+        .with_double_dashes()
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let mut selected = false;
+    for arg in &mut parsed {
+        if let Argument::WithValue("-o", ArgData::Output(path), disposition) = arg {
+            if selected || capture.cwd.join(&*path) != output {
+                return None;
+            }
+            *disposition = ArgDisposition::Separated;
+            selected = true;
+        } else if let Argument::WithValue("-Wl" | "-Xlinker", ArgData::PassThrough(value), _) = arg
+        {
+            // The linker can override the driver's output with a second
+            // selector. Retain the original command in this case; changing
+            // just the driver operand would not relocate the actual output.
+            if value.as_bytes().split(|byte| *byte == b',').any(|word| {
+                word.starts_with(b"-o") || word == b"--output" || word.starts_with(b"--output=")
+            }) {
+                return None;
+            }
+        } else if arg.iter_os_strings().any(|token| token == "-o") {
+            // Do not mistake a forwarded or positional operand for -o.
+            return None;
+        }
+    }
+    selected.then(|| parsed.iter().flat_map(Argument::iter_os_strings).collect())
+}
+
+/// GCC's private LTO resolution filename is allocated randomly by the dry
+/// run. Ordinary ELF eligibility proves that this plugin is inactive.
+fn normalized_driver_arguments(args: Vec<OsString>) -> Vec<OsString> {
+    args.into_iter()
+        .map(|arg| {
+            if arg.as_bytes().starts_with(b"-plugin-opt=-fresolution=") {
+                "-plugin-opt=-fresolution=<scratch>".into()
+            } else {
+                arg
+            }
+        })
+        .collect()
+}
+
+fn same_driver_selection(
+    original: &DriverPlan,
+    candidate: &DriverPlan,
+    original_arguments: Vec<OsString>,
+) -> bool {
+    original.linker == candidate.linker
+        && original.tools == candidate.tools
+        && normalized_driver_arguments(original_arguments)
+            == normalized_driver_arguments(candidate.arguments.clone())
+}
+
+/// Verify the actual linker command as well as its resolved inputs.
 pub(super) fn equivalent_driver_arguments(
     original: &DriverPlan,
     candidate: &DriverPlan,
     cwd: &Path,
 ) -> anyhow::Result<bool> {
     let original_args = super::closure::relative_arguments(original.arguments.clone(), cwd)?;
-    let normalize = |args: Vec<OsString>| {
-        args.into_iter()
-            .map(|arg| {
-                if arg.as_bytes().starts_with(b"-plugin-opt=-fresolution=") {
-                    "-plugin-opt=-fresolution=<scratch>".into()
-                } else {
-                    arg
-                }
-            })
-            .collect::<Vec<_>>()
-    };
-    Ok(original.linker == candidate.linker
-        && original.tools == candidate.tools
-        && normalize(original_args) == normalize(candidate.arguments.clone()))
+    Ok(same_driver_selection(original, candidate, original_args))
 }
 
-/// Resolve lexical parents for choosing an anchor, not for opening files.
-/// The package builder still records the actual symlink topology.
-fn lexical(path: &Path) -> PathBuf {
-    let mut result = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                result.pop();
-            }
-            other => result.push(other),
-        }
-    }
-    result
+pub(super) fn equivalent_search_selection(original: &DriverPlan, candidate: &DriverPlan) -> bool {
+    same_driver_selection(original, candidate, original.arguments.clone())
+        && original.discovery.opened_files == candidate.discovery.opened_files
+        && original.discovery.executed_files == candidate.discovery.executed_files
+        && original.discovery.interpreter_files == candidate.discovery.interpreter_files
 }
 
 fn contains_path(path: &Path, root: &Path) -> bool {
-    lexical(path).starts_with(root)
+    lexical_path(path).starts_with(root)
         || path
             .canonicalize()
             .is_ok_and(|resolved| resolved.starts_with(root))
@@ -152,7 +193,7 @@ fn contains_path(path: &Path, root: &Path) -> bool {
 fn anchor(cwd: &Path, relatives: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     let mut root = cwd.to_owned();
     for path in relatives {
-        let path = lexical(&path);
+        let path = lexical_path(&path);
         while !path.starts_with(&root) {
             if !root.pop() {
                 return None;
@@ -327,7 +368,7 @@ fn safe_output_parent(path: &Path) -> bool {
     path.parent().is_some_and(|parent| {
         parent
             .canonicalize()
-            .is_ok_and(|physical| physical == lexical(parent))
+            .is_ok_and(|physical| physical == lexical_path(parent))
     })
 }
 

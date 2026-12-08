@@ -102,32 +102,10 @@ pub unsafe fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     let options = cmdline::parse_options(args).unwrap_or_else(|error| error.exit());
     init_logging(options.get_one::<String>("log-filter").map(String::as_str));
 
-    let command = match cmdline::parse_command(&options) {
-        Ok(cmd) => cmd,
-        Err(e) => match e.downcast::<clap::error::Error>() {
-            Ok(clap_err) => clap_err.exit(),
-            Err(some_other_err) => {
-                println!("sccache peer: {some_other_err}");
-                for source_err in some_other_err.chain().skip(1) {
-                    println!("sccache peer: caused by: {source_err}");
-                }
-                std::process::exit(1);
-            }
-        },
-    };
-
+    let command =
+        sccache::frontend::parse_or_exit("sccache peer", cmdline::parse_command(&options));
     // SAFETY: only synchronous startup parsing has occurred.
-    std::process::exit(match unsafe { run(command) } {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("sccache peer: error: {e}");
-
-            for e in e.chain().skip(1) {
-                eprintln!("sccache peer: caused by: {e}");
-            }
-            2
-        }
-    });
+    sccache::frontend::exit_command("sccache peer", unsafe { run(command) })
 }
 
 #[cfg(target_os = "linux")]
@@ -176,23 +154,6 @@ fn check_jwt_server_token(
         .ok()
 }
 
-/// Install metadata as one atomic file. Readers always see either the
-/// complete old or complete new document, never a partial catalog.
-fn write_installation_metadata(
-    path: &Path,
-    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
-) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    write(temp.as_file_mut())?;
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    Ok(())
-}
-
 fn package_client(client_config: &Path) -> Result<sccache::dist::native::NativeCacheClient> {
     use sccache::{
         config::{DistAuth, FileConfig, try_read_config_file},
@@ -223,7 +184,7 @@ fn package_client(client_config: &Path) -> Result<sccache::dist::native::NativeC
     )?;
     NativeCacheClient::new(
         &native.endpoint.to_url(),
-        peer,
+        dist::cluster::PeerTransport::new(peer),
         Duration::from_secs(native.request_timeout_secs),
         native.max_metadata_bytes,
     )
@@ -253,7 +214,9 @@ fn provision_rust_package(
         )
     };
     if let Some(path) = manifest_output {
-        write_installation_metadata(path, |file| manifest.write(file))?;
+        sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
+            manifest.write(file.as_file_mut())
+        })?;
     }
     println!(
         "{}",
@@ -572,7 +535,9 @@ fn import_rust_package(
     let before = store.stats()?;
     let manifest = store.publish_rust_installer(&package, policy.directory)?;
     if let Some(path) = manifest_output {
-        write_installation_metadata(&path, |file| manifest.write(file))?;
+        sccache_atomic_file::replace(&path, sccache_atomic_file::Durability::File, |file| {
+            manifest.write(file.as_file_mut())
+        })?;
     }
     let after = store.stats()?;
     anyhow::ensure!(
@@ -597,7 +562,9 @@ fn attest_installation(
     use sccache::build_runtime::{InstallationCatalog, InstallationManifest, InstallationRecipe};
     if !local_paths.is_empty() {
         let (catalog, report) = local_installation(root, local_paths, Some(output))?;
-        write_installation_metadata(output, |file| catalog.write(file))?;
+        sccache_atomic_file::replace(output, sccache_atomic_file::Durability::File, |file| {
+            catalog.write(file.as_file_mut())
+        })?;
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(0);
     }
@@ -610,7 +577,9 @@ fn attest_installation(
             .collect::<Result<Vec<_>>>()?
     };
     let (catalog, report) = InstallationCatalog::attest(root, &manifests, Some(output))?;
-    write_installation_metadata(output, |file| catalog.write(file))?;
+    sccache_atomic_file::replace(output, sccache_atomic_file::Durability::File, |file| {
+        catalog.write(file.as_file_mut())
+    })?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)
 }
@@ -946,7 +915,8 @@ fn worker_server(config: server_config::Config) -> Result<dist::http::Server<Nat
         sccache_cluster_identity::Role::Worker,
         move || worker_bootstrap_token(server_id, &scheduler_auth),
     )?;
-    let worker = NativeWorker::new(native_worker, Arc::clone(&peer))?;
+    let transport = dist::cluster::PeerTransport::new(peer);
+    let worker = NativeWorker::new(native_worker, transport.clone())?;
     let queue = Arc::new(dist::execution_queue::ExecutionQueue::new(
         std::num::NonZeroUsize::new(sccache::util::num_cpus())
             .unwrap_or(std::num::NonZeroUsize::MIN),
@@ -957,7 +927,7 @@ fn worker_server(config: server_config::Config) -> Result<dist::http::Server<Nat
         public_addr,
         bind_address,
         advertised_routes.as_deref(),
-        peer,
+        transport,
         Some(worker_name),
         server,
     )
@@ -980,11 +950,8 @@ fn peer_log_builder(filter: Option<&str>) -> env_logger::Builder {
 
 fn init_logging(explicit_filter: Option<&str>) {
     let inherited_filter = env::var(sccache::LOGGING_ENV).ok();
-    let mut builder = peer_log_builder(explicit_filter.or(inherited_filter.as_deref()));
-    if env::var("SCCACHE_LOG_MILLIS").is_ok() {
-        builder.format_timestamp_millis();
-    }
-    if let Err(error) = builder.try_init() {
+    let builder = peer_log_builder(explicit_filter.or(inherited_filter.as_deref()));
+    if let Err(error) = sccache::frontend::initialize_logging(builder) {
         eprintln!("sccache peer: failed to initialize logging: {error}");
         std::process::exit(2);
     }

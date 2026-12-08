@@ -939,7 +939,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     };
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(30),
         1024 * 1024,
     )?;
@@ -948,12 +948,12 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     let worker_id = fleet.worker_id;
     let worker = NativeCacheClient::new(
         &fleet.cache_url,
-        sccache::dist::cluster::open_peer(
+        sccache::dist::cluster::PeerTransport::new(sccache::dist::cluster::open_peer(
             fleet.worker_cluster.clone(),
             &fleet.scheduler_url,
             sccache_cluster_identity::Role::Worker,
             move || Ok(format!("{worker_id} {WORKER_TOKEN}")),
-        )?,
+        )?),
         Duration::from_secs(5),
         1024 * 1024,
     )?
@@ -1083,7 +1083,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
     )?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(30),
         1024 * 1024,
     )?;
@@ -1160,7 +1160,7 @@ fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<(
     verify_system_sync(&config)?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(60),
         1024 * 1024,
     )?;
@@ -1378,7 +1378,7 @@ fn native_final_binary_smoke() -> Result<()> {
     let fleet = Fleet::start(root, BTreeMap::new())?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
         1024 * 1024,
     )?;
@@ -1416,7 +1416,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     let cache_url = fleet.cache_url.clone();
     let client = NativeCacheClient::new(
         &cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
         1024 * 1024,
     )?;
@@ -1528,7 +1528,7 @@ fn scheduler_only_restart_replays_active_managed_build_and_retains_committed_res
     let worker_pid = fleet.worker.as_ref().context("missing worker")?.child.id();
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
         1024 * 1024,
     )?;
@@ -1813,7 +1813,7 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
         };
         let client = NativeCacheClient::new(
             &fleet.cache_url,
-            std::sync::Arc::clone(&fleet.peer),
+            sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
             Duration::from_secs(10),
             1024 * 1024,
         )?;
@@ -7828,6 +7828,80 @@ fn verify_linker_path_spelling(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_elf_output_destination_reuses_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/gcc");
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("main.c"), b"int main(void) { return 0; }\n")?;
+        fixture.run(cc, &["-c", "main.c", "-o", "main.o"], None)?;
+        let first = fixture.run(cc, &["main.o", "-o", "first-program"], None)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let artifact = fs::read(cwd.join("first-program"))?;
+        let before = fixture.service.stats()?;
+        let second = fixture.run(cc, &["main.o", "-osecond-program"], None)?;
+        assert_eq!(action_report(&second)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("second-program"))?, artifact);
+        assert!(Command::new(cwd.join("second-program")).status()?.success());
+        let after = fixture.service.stats()?;
+        assert_eq!(before.dist_compiles, after.dist_compiles);
+        assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        // A real linker input change must still execute the worker.
+        fs::write(cwd.join("main.c"), b"int main(void) { return 7; }\n")?;
+        fixture.run(cc, &["-c", "main.c", "-o", "main.o"], None)?;
+        let changed = fixture.run(cc, &["main.o", "-o", "second-program"], None)?;
+        assert_eq!(action_report(&changed)?.1, "worker");
+        assert_eq!(
+            Command::new(cwd.join("second-program")).status()?.code(),
+            Some(7)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_elf_unused_search_directories_reuse_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/gcc");
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("main.c"), b"int main(void) { return 13; }\n")?;
+        fixture.run(cc, &["-c", "main.c", "-o", "main.o"], None)?;
+        let roots = [cwd.join("first-checkout"), cwd.join("second-checkout")];
+        for root in &roots {
+            fs::create_dir_all(root.join("unused-tools"))?;
+            fs::copy(cwd.join("main.o"), root.join("main.o"))?;
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let link = |root: &Path, output: &str| {
+            let search = std::env::join_paths(
+                std::iter::once(root.join("unused-tools")).chain(std::env::split_paths(&path)),
+            )?;
+            fixture.run_configured(cc, &["main.o", "-o", output], None, |command| {
+                command.current_dir(root).env("PATH", search);
+            })
+        };
+        let first = link(&roots[0], "first-program")?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let before = fixture.service.stats()?;
+        let second = link(&roots[1], "second-program")?;
+        assert_eq!(action_report(&second)?, (key, "hit".into()));
+        let binary = roots[1].join("second-program");
+        assert_eq!(
+            fs::read(roots[0].join("first-program"))?,
+            fs::read(&binary)?
+        );
+        assert_eq!(Command::new(binary).status()?.code(), Some(13));
+        let after = fixture.service.stats()?;
+        assert_eq!(before.dist_compiles, after.dist_compiles);
+        assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        Ok(())
+    })
+}
+
 fn verify_linker_literal_runtime_path(
     fixture: &DirectCompilerFixture<'_>,
     cc: &Path,
@@ -11024,7 +11098,7 @@ fn native_action_result_contracts() -> Result<()> {
     )?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
         1024 * 1024,
     )?;

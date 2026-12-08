@@ -15,6 +15,31 @@
 ))]
 pub mod discovery;
 
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "mapping",
+        all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+mod process_capture;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "mapping",
+        all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+pub use process_capture::QueryControl;
+
 /// Which information a native compiler discovery query needs.
 #[cfg(all(target_os = "linux", feature = "normalized-discovery"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +65,9 @@ pub enum DiscoveryMode {
 pub mod executable;
 
 pub mod analytics;
+pub use analytics::{
+    AdmissionStats, ManifestStatus, ResultCatalogStats, SessionStatus, TicketStatus,
+};
 #[cfg(feature = "archive")]
 pub mod archive;
 mod graph;
@@ -49,7 +77,9 @@ pub use plan::{
     ArtifactPublication, PLAN_JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode,
     ScriptCompletion, ScriptOutputs,
 };
+mod blob_digest;
 mod identity;
+pub use blob_digest::copy_verified;
 mod incremental;
 pub use incremental::{
     IncrementalHead, IncrementalIdentity, IncrementalPredecessor, IncrementalSupersession,
@@ -91,8 +121,8 @@ pub use spec::{
 mod tree;
 pub mod wire;
 pub use identity::{
-    ActionFingerprint, ActionKey, ActionMode, Artifact, BlobRef, ContentId, OutputKind, ResultId,
-    ResultManifest,
+    ActionFingerprint, ActionKey, ActionMode, Artifact, BlobIntegrityError, BlobRef, ContentId,
+    OutputKind, ResultId, ResultManifest,
 };
 pub use tree::{TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
 
@@ -156,10 +186,10 @@ pub use tree_ingress::{TreeIngress, TreeIngressClaim, TreeIngressLimits};
 mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{
-    AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, AdmissionStats, DeliveryReceipt,
-    MaintenanceLeases, ManifestStatus, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy,
-    NativeSessions, NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation,
-    SchedulePreparation, ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
+    AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, DeliveryReceipt, MaintenanceLeases,
+    NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
+    NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation, SchedulePreparation,
+    ScheduleReservation, SessionLimits,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;
@@ -168,8 +198,8 @@ pub use store::{
     CacheAnalyticsSampler, CacheStats, ComponentAudit, Eviction, EvictionObservation,
     EvictionTarget, GarbageCollected, NativeIndexAudit, NativeStore, PackageArchiveLease,
     PackageDecoder, PackageImport, PackageImportLimits, PackagePolicy, PackagePreparation,
-    PackageSlot, PhysicalStager, Published, ResultCatalog, ResultCatalogStats, ResultLease,
-    ResultReceipt, SchemaInventory, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
+    PackageSlot, PhysicalStager, Published, ResultCatalog, ResultLease, ResultReceipt,
+    SchemaInventory, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
     StageSpaceTooLarge, StagedBlob, TreeLease, UploadReservation, VerifiedPackage,
     decode_package_process,
 };
@@ -196,7 +226,7 @@ mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use tree_fs::{MaterializationStats, MaterializedTree, TreeStaging, materialize_tree};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(unix, feature = "store")))]
 mod file_version;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod mapped;

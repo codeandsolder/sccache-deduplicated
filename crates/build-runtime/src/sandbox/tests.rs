@@ -5,6 +5,14 @@ use std::{
 
 use super::*;
 
+fn control() -> QueryControl<'static> {
+    QueryControl {
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+        output_limit: 1 << 20,
+        cancelled: &|| false,
+    }
+}
+
 fn invocation(env: Vec<(OsString, OsString)>) -> Result<SandboxInvocation> {
     SandboxInvocation::new(
         "/usr/bin/env".into(),
@@ -193,7 +201,6 @@ fn executes_isolated_process_with_readonly_inputs_and_private_outputs() -> Resul
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn discovery_executes_without_procfs_and_denies_nested_namespaces() -> Result<()> {
-    use std::io::Seek;
     let (_root, _output, plan) = isolated_fixture()?;
     let discovery = SandboxInvocation::new(
         "/bin/sh".into(),
@@ -202,19 +209,26 @@ fn discovery_executes_without_procfs_and_denies_nested_namespaces() -> Result<()
         Vec::new(),
         0o077,
     )?;
-    let mut status = tempfile::tempfile()?;
-    let result = plan
-        .discovery_command(Path::new("/usr/bin/bwrap"), &discovery, status.try_clone()?)?
-        .output()?;
-    ensure!(
-        result.status.success(),
-        "discovery sandbox failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    status.rewind()?;
-    verify_status(status, result.status)?;
+    let result = plan.discovery_output(Path::new("/usr/bin/bwrap"), &discovery, &control())?;
     assert_eq!(result.stdout, b"original");
     assert!(String::from_utf8_lossy(&result.stderr).contains("Operation not permitted"));
+    Ok(())
+}
+
+#[test]
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn discovery_rejects_successful_launcher_without_child_status() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let plan = SandboxPlan::new(root.path(), MountAccess::ReadOnly)?;
+    let invocation = invocation(Vec::new())?;
+    let error = plan
+        .discovery_output(Path::new("/bin/true"), &invocation, &control())
+        .err()
+        .context("missing child status accepted")?;
+    assert!(format!("{error:#}").contains("missing Bubblewrap start record"));
     Ok(())
 }
 

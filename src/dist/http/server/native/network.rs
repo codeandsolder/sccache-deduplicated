@@ -2,7 +2,6 @@
 
 use std::{
     fs::File,
-    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -33,11 +32,8 @@ fn restore(path: &Path, listener: SocketAddr, meter: &NetworkMeter) -> Result<()
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    anyhow::ensure!(
-        file.metadata()?.len() <= CHECKPOINT_LIMIT,
-        "native network checkpoint exceeds limit"
-    );
-    let saved: SavedNetwork = serde_json::from_reader(file.take(CHECKPOINT_LIMIT))?;
+    let bytes = sccache_bounded_io::read_file(file, CHECKPOINT_LIMIT)?;
+    let saved: SavedNetwork = serde_json::from_slice(&bytes)?;
     if saved.listener == listener {
         meter.restore(saved.model);
     }
@@ -48,16 +44,14 @@ fn save(path: &Path, listener: SocketAddr, meter: &NetworkMeter) -> Result<()> {
     let Some(model) = meter.checkpoint() else {
         return Ok(());
     };
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut file, &SavedNetwork { listener, model })?;
-    anyhow::ensure!(
-        file.as_file().metadata()?.len() <= CHECKPOINT_LIMIT,
-        "native network checkpoint exceeds limit"
-    );
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
+    sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
+        serde_json::to_writer(&mut *file, &SavedNetwork { listener, model })?;
+        anyhow::ensure!(
+            file.as_file().metadata()?.len() <= CHECKPOINT_LIMIT,
+            "native network checkpoint exceeds limit"
+        );
+        Ok(())
+    })
 }
 
 pub(super) fn start(meter: &Arc<NetworkMeter>, path: PathBuf, listener: SocketAddr) -> Result<()> {

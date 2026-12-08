@@ -176,11 +176,9 @@ impl Request {
             .ok_or(BoundedReadError::AlreadyExtracted)?;
         tokio::time::timeout_at(
             self.body_deadline,
-            crate::http_client::collect_bounded_body(
-                stream.map_err(BoundedReadError::Io),
-                limit,
-                || BoundedReadError::TooLarge,
-            ),
+            sccache_bounded_io::collect(stream.map_err(BoundedReadError::Io), limit, || {
+                BoundedReadError::TooLarge
+            }),
         )
         .await
         .map_err(|_| {

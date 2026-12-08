@@ -123,14 +123,10 @@ impl TreeLease {
             anyhow::bail!("overlay anchor must be a directory");
         };
         fs::create_dir(destination)?;
-        let prefix = [anchor.as_bytes(), b"/"].concat();
         let mut links = Vec::new();
         let mut dirs = Vec::new();
-        for (path, entry) in &self.manifest.entries {
+        for (_, entry, remainder) in anchor.descendants(&self.manifest.entries) {
             check()?;
-            let Some(remainder) = path.as_bytes().strip_prefix(prefix.as_slice()) else {
-                continue;
-            };
             let physical = destination.join(OsStr::from_bytes(remainder));
             match entry {
                 TreeEntry::Directory(_) => {
@@ -147,8 +143,7 @@ impl TreeLease {
                 }
                 TreeEntry::Hardlink(target) => {
                     let referent = target
-                        .as_bytes()
-                        .strip_prefix(prefix.as_slice())
+                        .relative_to(anchor)
                         .context("overlay hardlink target crosses subtree boundary")?;
                     links.push((destination.join(OsStr::from_bytes(referent)), physical));
                 }

@@ -25,6 +25,7 @@ pub use transport::CONTROL_RESPONSE_LIMIT;
 
 #[cfg(feature = "dist-server")]
 mod common {
+    use bincode::Options as _;
     use http::header;
     use serde::{Deserialize, Serialize};
     #[cfg(all(test, feature = "dist-server"))]
@@ -40,8 +41,9 @@ mod common {
     }
     impl RequestBuilderExt for wreq::RequestBuilder {
         fn bincode<T: serde::Serialize + ?Sized>(self, bincode: &T) -> Result<Self> {
-            let bytes =
-                bincode::serialize(bincode).context("Failed to serialize body to bincode")?;
+            let bytes = sccache_binary_codec::encoding()
+                .serialize(bincode)
+                .context("Failed to serialize body to bincode")?;
             Ok(self.bytes(bytes))
         }
         fn bytes(self, bytes: Vec<u8>) -> Self {
@@ -605,7 +607,9 @@ mod server {
     where
         T: serde::Serialize,
     {
-        let data = bincode::serialize(content).context("Failed to serialize response body");
+        let data = sccache_binary_codec::encoding()
+            .serialize(content)
+            .context("Failed to serialize response body");
         let data = try_or_500_log!("bincode body serialization", data);
 
         binary(data)
@@ -2216,7 +2220,7 @@ mod server {
         public_addr: SocketAddr,
         bind_address: Option<SocketAddr>,
         advertised_routes: Option<sccache_peer_identity::RouteSet>,
-        peer: Arc<PeerCredentials>,
+        transport: crate::dist::cluster::PeerTransport,
         jwt_key: Vec<u8>,
         nonce: ServerNonce,
         worker_name: Option<String>,
@@ -2232,7 +2236,7 @@ mod server {
             public_addr: SocketAddr,
             bind_address: Option<SocketAddr>,
             advertised_routes: Option<&[SocketAddr]>,
-            peer: Arc<PeerCredentials>,
+            transport: crate::dist::cluster::PeerTransport,
             worker_name: Option<String>,
             handler: S,
         ) -> Result<Self> {
@@ -2247,7 +2251,7 @@ mod server {
                 public_addr,
                 bind_address,
                 advertised_routes: crate::config::explicit_routes(public_addr, advertised_routes)?,
-                peer,
+                transport,
                 jwt_key,
                 nonce: server_nonce,
                 worker_name,
@@ -2277,12 +2281,13 @@ mod server {
                 public_addr,
                 bind_address,
                 advertised_routes,
-                peer,
+                transport,
                 jwt_key,
                 nonce: server_nonce,
                 worker_name,
                 handler,
             } = self;
+            let (peer, routes) = transport.into_parts();
             let socket = match socket {
                 Some(socket) => socket,
                 None => cluster_http::bind_data_socket(public_addr, bind_address)?,
@@ -2297,7 +2302,7 @@ mod server {
             let tls = Arc::new(ClusterListener::new(&credentials)?);
             let scheduler_id = peer.scheduler_id();
             let requester = Arc::new(ServerRequester {
-                routes: ClusterRoutes::for_peer(Arc::clone(&peer)),
+                routes,
                 peer: Arc::clone(&peer),
             });
             let heartbeat_requester = Arc::clone(&requester);
@@ -2523,7 +2528,7 @@ mod server {
     }
 
     struct ServerRequester {
-        routes: ClusterRoutes,
+        routes: Arc<ClusterRoutes>,
         peer: Arc<PeerCredentials>,
     }
 

@@ -1,7 +1,7 @@
 //! Store immutable successful baselines using the existing native CAS result
 //! publication and eviction machinery. No independent baseline cache.
 
-use std::{collections::BTreeMap, io::Read, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -162,11 +162,8 @@ fn parts(manifest: &ResultManifest) -> Result<(BlobRef, &crate::TreeManifest)> {
 
 fn read_metadata(lease: &ResultLease, blob: BlobRef, limit: u64) -> Result<Vec<u8>> {
     ensure!(blob.size <= limit, "baseline metadata exceeds limit");
-    let mut bytes = Vec::new();
-    lease
-        .open_blob(blob.id)?
-        .take(blob.size.checked_add(1).context("invalid metadata size")?)
-        .read_to_end(&mut bytes)?;
+    let bytes = sccache_bounded_io::read(lease.open_blob(blob.id)?, blob.size)
+        .context("read baseline metadata")?;
     ensure!(
         u64::try_from(bytes.len())? == blob.size && ContentId::of(&bytes) == blob.id,
         "baseline metadata content mismatch"

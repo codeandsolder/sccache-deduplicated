@@ -8,12 +8,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::build_runtime::{
     ActionMode, BlobEncoding, BlobRef, ContentId, ExecutionSpec, ResultManifest, TreeId,
-    TreeManifest,
+    TreeManifest, copy_verified,
     wire::{
         InputDemand, InputPoll, NativeAdmission, NativeStatus, RoutedTreeOffer, ScheduleReply,
         Ticket, TreeRead,
@@ -350,19 +349,18 @@ impl NativeCacheClient {
     /// Returns an error for invalid endpoint configuration or HTTP setup.
     pub fn new(
         base: &url::Url,
-        peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
+        transport: crate::dist::cluster::PeerTransport,
         timeout: Duration,
         metadata_limit: u64,
     ) -> Result<Self> {
+        let (peer, routes) = transport.into_parts();
         let address = sccache_cluster_identity::endpoint(base)?;
         ensure!(
             metadata_limit > 0 && metadata_limit < u64::MAX && !timeout.is_zero(),
             "invalid native client bounds"
         );
         Ok(Self {
-            routes: std::sync::Arc::new(crate::dist::cluster::ClusterRoutes::for_peer(
-                std::sync::Arc::clone(&peer),
-            )),
+            routes,
             #[cfg(all(target_os = "linux", feature = "native-store"))]
             identity: peer.current()?.id()?,
             peer,
@@ -543,7 +541,7 @@ impl NativeCacheClient {
         }
         let response = request.send().await?.error_for_status()?;
         let bytes = crate::http_client::read_bounded_bytes_async(response, 9).await?;
-        Ok(bincode::deserialize(&bytes)?)
+        Ok(sccache_binary_codec::decode(&bytes, 9)?)
     }
 
     /// Query scheduler status using the same pinned cluster identity as builds.
@@ -1090,7 +1088,7 @@ impl NativeCacheClient {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        let (lease, _) = Box::pin(store.acquire_tree_async(id, deadline, cancelled, || async {
+        let (lease, _) = Box::pin(store.acquire_tree(id, deadline, cancelled, || async {
             check()?;
             let reservation = {
                 let store = store.clone();
@@ -1772,54 +1770,16 @@ async fn late_resident_input_survives_eviction_without_staging_a_duplicate() -> 
     Ok(())
 }
 
-fn copy_verified(reader: impl Read, blob: BlobRef, mut destination: impl Write) -> Result<()> {
-    let limit = blob
-        .size
-        .checked_add(1)
-        .context("native download size overflow")?;
-    let mut reader = reader.take(limit);
-    let mut hash = blake3::Hasher::new();
-    let mut buffer = vec![0_u8; 64 * 1024];
-    let mut received = 0_u64;
-    loop {
-        let count = match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        };
-        received = received
-            .checked_add(u64::try_from(count)?)
-            .context("native download length overflow")?;
-        ensure!(
-            received <= blob.size,
-            "native download exceeds declared length"
-        );
-        hash.update(&buffer[..count]);
-        destination.write_all(&buffer[..count])?;
-    }
-    ensure!(
-        received == blob.size && ContentId(*hash.finalize().as_bytes()) == blob.id,
-        "native download digest or length mismatch"
-    );
-    Ok(())
-}
-
 pub(super) async fn decode_response_async<T: DeserializeOwned>(
     response: wreq::Response,
     limit: u64,
 ) -> Result<T> {
     let bytes =
         crate::http_client::read_bounded_bytes_async(response, usize::try_from(limit)?).await?;
-    Ok(codec().with_limit(bytes.len() as u64).deserialize(&bytes)?)
+    Ok(sccache_binary_codec::decode(&bytes, limit)?)
 }
 
-pub(super) fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_little_endian()
-        .reject_trailing_bytes()
-}
+pub(super) use sccache_binary_codec::encoding as codec;
 
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 mod grace;

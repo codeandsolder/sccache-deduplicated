@@ -305,7 +305,7 @@ fn LiveJobs(data: super::DashboardSource, navigation: TraceNavigation) -> impl I
                     let row=Memo::new(move |_| job_rows.with(|rows| rows.get(&key).cloned()));
                     view!{<tr><td>{id}</td>
                         <td>{move || row.with(|job| job.as_ref().map(|job| job.worker.clone()))}</td>
-                        <td>{move || row.with(|job| job.as_ref().map(|job| job.native_phase.clone().unwrap_or_else(|| job.state.clone())))}</td>
+                        <td>{move || row.with(|job| job.as_ref().map(|job| job.native_phase.map_or_else(|| job.state.clone(), |phase| format!("{phase:?}"))))}</td>
                         <td>{move || row.with(|job| job.as_ref().and_then(|job| job.native_phase_observed_ns).map_or_else(|| "—".into(), ms))}</td>
                         <td>{move || row.with(|job| job.as_ref().and_then(|job| job.trace_id.clone())).map(|id| view!{<a href="#trace-detail" on:click=move |ev| {ev.prevent_default(); navigation.open(id.clone());}>"Inspect"</a>})}</td>
                     </tr>}

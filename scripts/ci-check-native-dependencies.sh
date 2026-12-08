@@ -6,16 +6,7 @@ set -euo pipefail
 # fields that cargo metadata reports, without resolving or fetching dependencies.
 # Use the full graph verifier for both representations so policies cannot drift.
 check_lockfile() {
-  jq -Rs '
-    def field($name):
-      [split("\n")[] | select(startswith($name + " = "))
-        | ltrimstr($name + " = ") | fromjson]
-      | if length > 1 then error("duplicate lockfile field: " + $name) else .[0] end;
-    {packages: (split("\n[[package]]\n")[1:] | map(
-      {name: field("name"), version: field("version"), source: field("source")}
-      | if (.name | type) != "string" or (.version | type) != "string"
-        then error("invalid Cargo.lock package record") else . end))}
-  ' "$1" | jq -e -f contrib/codeandsolder/verify-native-dependency-identities.jq
+  jq -Rs -f scripts/cargo-lock-packages.jq "$1" | jq -e -f contrib/codeandsolder/verify-native-dependency-identities.jq
 }
 if [[ ${1:-} == --lockfile-only ]]; then
   check_lockfile "${2:-Cargo.lock}"

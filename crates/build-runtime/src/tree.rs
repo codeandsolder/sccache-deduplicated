@@ -94,6 +94,48 @@ impl TreePath {
         Ok(())
     }
 
+    /// Relative spelling strictly beneath an ancestor; the ancestor itself
+    /// and adjacent names with a common byte prefix are not descendants.
+    pub(crate) fn relative_to<'a>(&'a self, ancestor: &Self) -> Option<&'a [u8]> {
+        self.as_bytes()
+            .strip_prefix(ancestor.as_bytes())?
+            .strip_prefix(b"/")
+    }
+
+    /// The matching contiguous range in a byte-ordered tree map. Return the
+    /// original key, value and path relative to the selected directory.
+    #[cfg(any(test, target_os = "linux", all(unix, feature = "store")))]
+    pub(crate) fn descendants<'a, K: Ord + std::borrow::Borrow<[u8]>, V>(
+        &self,
+        entries: &'a BTreeMap<K, V>,
+    ) -> impl Iterator<Item = (&'a K, &'a V, &'a [u8])> {
+        let prefix = [self.as_bytes(), b"/"].concat();
+        entries
+            .range::<[u8], _>((
+                std::ops::Bound::Included(prefix.as_slice()),
+                std::ops::Bound::Unbounded,
+            ))
+            .map_while(move |(path, entry)| {
+                path.borrow()
+                    .strip_prefix(prefix.as_slice())
+                    .map(|relative| (path, entry, relative))
+            })
+    }
+
+    /// Compose two relative paths without changing their byte spelling.
+    pub(crate) fn join(&self, relative: &[u8]) -> Result<Self> {
+        Self::new([self.as_bytes(), b"/", relative].concat())
+    }
+
+    /// Split into the parent (empty bytes for the root) and basename.
+    #[cfg(all(target_os = "linux", feature = "store"))]
+    pub(crate) fn parent_and_name(&self) -> (&[u8], &[u8]) {
+        let bytes = self.as_bytes();
+        self.ancestors().next().map_or((&b""[..], bytes), |parent| {
+            (parent, &bytes[parent.len() + 1..])
+        })
+    }
+
     /// Directory prefixes from the immediate parent to the top-level
     /// directory. A validated path's prefixes are valid paths as well.
     pub(crate) fn ancestors(&self) -> impl Iterator<Item = &[u8]> {
@@ -337,6 +379,46 @@ mod tests {
             assert_eq!(encoded, bincode::serialize(&valid.to_vec())?);
             assert_eq!(bincode::deserialize::<TreePath>(&encoded)?, path);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn subtree_boundaries_preserve_exact_path_bytes() -> Result<()> {
+        let anchor = TreePath::new(b"a".to_vec())?;
+        let child = TreePath::new(b"a/\xff/nested".to_vec())?;
+        let sibling = TreePath::new(b"a-b/nested".to_vec())?;
+        let neighbor = TreePath::new(b"ab/nested".to_vec())?;
+        assert_eq!(child.relative_to(&anchor), Some(b"\xff/nested".as_slice()));
+        assert_eq!(anchor.relative_to(&anchor), None);
+        assert_eq!(sibling.relative_to(&anchor), None);
+        assert_eq!(neighbor.relative_to(&anchor), None);
+        assert_eq!(anchor.join(b"\xff/nested")?, child);
+        assert!(anchor.join(b"../escape").is_err());
+        assert_eq!(
+            child.ancestors().collect::<Vec<_>>(),
+            vec![b"a/\xff".as_slice(), b"a"]
+        );
+        let entries = BTreeMap::from([
+            (anchor.clone(), 1),
+            (sibling, 2),
+            (neighbor, 3),
+            (child.clone(), 4),
+        ]);
+        assert_eq!(
+            anchor.descendants(&entries).collect::<Vec<_>>(),
+            vec![(&child, &4, b"\xff/nested".as_slice())],
+        );
+        let borrowed: BTreeMap<&[u8], _> = entries
+            .iter()
+            .map(|(path, value)| (path.as_bytes(), *value))
+            .collect();
+        assert_eq!(
+            anchor
+                .descendants(&borrowed)
+                .map(|(_, value, path)| (*value, path))
+                .collect::<Vec<_>>(),
+            vec![(4, b"\xff/nested".as_slice())],
+        );
         Ok(())
     }
 

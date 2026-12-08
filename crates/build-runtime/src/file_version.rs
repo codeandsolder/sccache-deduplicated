@@ -1,52 +1,86 @@
-//! Shared Linux inode identity and metadata reuse race window.
+//! Shared inode identity and metadata reuse race window.
+#[cfg(target_os = "linux")]
 use rustix::fs::Stat;
 use serde::{Deserialize, Serialize};
-#[cfg(any(feature = "mapping", feature = "normalized-discovery"))]
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "mapping", feature = "normalized-discovery")
+))]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Linux stat layouts differ by architecture. Normalize all fields without
 // narrowing, including the metadata needed to detect replacement and mutation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct FileVersion([i128; 10]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FileVersion {
+    device: i128,
+    inode: i128,
+    mode: i128,
+    links: i128,
+    size: i128,
+    mtime_seconds: i128,
+    mtime_nanoseconds: i128,
+    ctime_seconds: i128,
+    ctime_nanoseconds: i128,
+    uid: i128,
+}
 
+// libc and rustix can use distinct native layouts and integer types. Both
+// expose the same stat fields; one mapping prevents their semantics drifting.
+#[cfg(target_os = "linux")]
+macro_rules! stat_version {
+    ($stat:expr) => {
+        FileVersion {
+            device: $stat.st_dev.into(),
+            inode: $stat.st_ino.into(),
+            mode: $stat.st_mode.into(),
+            links: $stat.st_nlink.into(),
+            size: $stat.st_size.into(),
+            mtime_seconds: $stat.st_mtime.into(),
+            mtime_nanoseconds: $stat.st_mtime_nsec.into(),
+            ctime_seconds: $stat.st_ctime.into(),
+            ctime_nanoseconds: $stat.st_ctime_nsec.into(),
+            uid: $stat.st_uid.into(),
+        }
+    };
+}
+
+#[cfg(target_os = "linux")]
 impl From<&Stat> for FileVersion {
     fn from(stat: &Stat) -> Self {
-        Self([
-            stat.st_dev.into(),
-            stat.st_ino.into(),
-            stat.st_mode.into(),
-            stat.st_nlink.into(),
-            stat.st_size.into(),
-            stat.st_mtime.into(),
-            stat.st_mtime_nsec.into(),
-            stat.st_ctime.into(),
-            stat.st_ctime_nsec.into(),
-            stat.st_uid.into(),
-        ])
+        stat_version!(stat)
+    }
+}
+
+#[cfg(feature = "store")]
+impl From<&std::fs::Metadata> for FileVersion {
+    fn from(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            device: metadata.dev().into(),
+            inode: metadata.ino().into(),
+            mode: metadata.mode().into(),
+            links: metadata.nlink().into(),
+            size: metadata.size().into(),
+            mtime_seconds: metadata.mtime().into(),
+            mtime_nanoseconds: metadata.mtime_nsec().into(),
+            ctime_seconds: metadata.ctime().into(),
+            ctime_nanoseconds: metadata.ctime_nsec().into(),
+            uid: metadata.uid().into(),
+        }
     }
 }
 
 // These are the kernel's native stat buffers captured at a ptrace
 // syscall-exit stop, not metadata re-read from a potentially replaced path.
 #[cfg(all(
+    target_os = "linux",
     feature = "normalized-discovery",
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl FileVersion {
     pub(crate) fn from_native(stat: &libc::stat) -> Self {
-        Self([
-            stat.st_dev.into(),
-            stat.st_ino.into(),
-            stat.st_mode.into(),
-            stat.st_nlink.into(),
-            stat.st_size.into(),
-            stat.st_mtime.into(),
-            stat.st_mtime_nsec.into(),
-            stat.st_ctime.into(),
-            stat.st_ctime_nsec.into(),
-            stat.st_uid.into(),
-        ])
+        stat_version!(stat)
     }
 
     pub(crate) fn from_statx(stat: &libc::statx) -> Option<Self> {
@@ -58,19 +92,17 @@ impl FileVersion {
             | libc::STATX_SIZE
             | libc::STATX_MTIME
             | libc::STATX_CTIME;
-        (stat.stx_mask & needed == needed).then(|| {
-            Self([
-                libc::makedev(stat.stx_dev_major, stat.stx_dev_minor).into(),
-                stat.stx_ino.into(),
-                stat.stx_mode.into(),
-                stat.stx_nlink.into(),
-                stat.stx_size.into(),
-                stat.stx_mtime.tv_sec.into(),
-                stat.stx_mtime.tv_nsec.into(),
-                stat.stx_ctime.tv_sec.into(),
-                stat.stx_ctime.tv_nsec.into(),
-                stat.stx_uid.into(),
-            ])
+        (stat.stx_mask & needed == needed).then(|| Self {
+            device: libc::makedev(stat.stx_dev_major, stat.stx_dev_minor).into(),
+            inode: stat.stx_ino.into(),
+            mode: stat.stx_mode.into(),
+            links: stat.stx_nlink.into(),
+            size: stat.stx_size.into(),
+            mtime_seconds: stat.stx_mtime.tv_sec.into(),
+            mtime_nanoseconds: stat.stx_mtime.tv_nsec.into(),
+            ctime_seconds: stat.stx_ctime.tv_sec.into(),
+            ctime_nanoseconds: stat.stx_ctime.tv_nsec.into(),
+            uid: stat.stx_uid.into(),
         })
     }
 }
@@ -84,7 +116,10 @@ impl FileVersion {
 /// reusing it when time passes: it might already be stale from an intervening
 /// same-tick write. The window covers coarse second- and two-second-resolution
 /// filesystems and Linux wall-clock rounding.
-#[cfg(any(feature = "mapping", feature = "normalized-discovery"))]
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "mapping", feature = "normalized-discovery")
+))]
 pub fn version_is_mature(stat: &Stat) -> bool {
     const RACY_WINDOW: Duration = Duration::from_secs(3);
     let Some(cutoff) = SystemTime::now()
@@ -106,4 +141,30 @@ pub fn version_is_mature(stat: &Stat) -> bool {
                 .and_then(|base| base.checked_add(i128::from(nanos)))
                 .is_some_and(|stamp| stamp < cutoff)
     })
+}
+
+#[cfg(all(test, target_os = "linux", feature = "store"))]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use std::{fs, io::Write as _};
+
+    #[test]
+    fn inode_versions_agree_across_metadata_interfaces_and_detect_mutation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("source");
+        let mut file = fs::File::create(&path)?;
+        file.write_all(b"source bytes")?;
+        let before = FileVersion::from(&file.metadata()?);
+        assert_eq!(before, FileVersion::from(&rustix::fs::fstat(&file)?));
+        fs::hard_link(&path, directory.path().join("alias"))?;
+        let linked = FileVersion::from(&file.metadata()?);
+        assert_ne!(before, linked);
+        assert_eq!(linked, FileVersion::from(&rustix::fs::fstat(&file)?));
+        file.write_all(b"more bytes")?;
+        let modified = FileVersion::from(&file.metadata()?);
+        assert_ne!(linked, modified);
+        assert_eq!(modified, FileVersion::from(&rustix::fs::fstat(&file)?));
+        Ok(())
+    }
 }

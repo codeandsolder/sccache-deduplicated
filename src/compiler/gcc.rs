@@ -15,7 +15,7 @@
 use crate::build_runtime::ContentId;
 use crate::compiler::args::{
     ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, Argument, FromArg, IntoArg,
-    NormalizedDisposition, PathTransformerFn, SearchableArgInfo,
+    PathTransformerFn, SearchableArgInfo,
 };
 use crate::compiler::c::{
     ArtifactDescriptor, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
@@ -630,28 +630,8 @@ where
     }
     for arg in args_iter {
         let arg = try_or_cannot_cache!(arg, "argument parse");
-        // Check if the value part of this argument begins with '@'. If so, we either
-        // failed to expand it, or it was a concatenated argument - either way, bail.
-        // We refuse to cache concatenated arguments (like "-include@foo") because they're a
-        // mess. See https://github.com/mozilla/sccache/issues/150#issuecomment-318586953
-        match arg {
-            Argument::WithValue(
-                _,
-                ref v,
-                ArgDisposition::Separated
-                | ArgDisposition::CanBeConcatenated(_)
-                | ArgDisposition::CanBeSeparated(_),
-            ) => {
-                if v.clone().into_arg_os_string().starts_with("@") {
-                    cannot_cache!("@");
-                }
-            }
-            // Empirically, concatenated arguments appear not to interpret '@' as
-            // an include directive, so just continue.
-            Argument::WithValue(_, _, ArgDisposition::Concatenated(_))
-            | Argument::Raw(_)
-            | Argument::UnknownFlag(_)
-            | Argument::Flag(_, _) => {}
+        if arg.has_at_prefixed_separable_value() {
+            cannot_cache!("@");
         }
 
         match arg.get_data() {
@@ -859,17 +839,9 @@ where
             },
         };
 
-        // Normalize attributes such as "-I foo", "-D FOO=bar", as
-        // "-Ifoo", "-DFOO=bar", etc. and "-includefoo", "idirafterbar" as
-        // "-include foo", "-idirafter bar", etc.
-        let norm = match arg.flag_str() {
-            Some(s) if s.len() == 2 => NormalizedDisposition::Concatenated,
-            _ => NormalizedDisposition::Separated,
-        };
-
         match arg.get_data() {
             Some(DiagnosticsColor(_) | DiagnosticsColorFlag) => {}
-            _ => args.extend(arg.normalize(norm).iter_os_strings()),
+            _ => args.extend(arg.normalize_short_option().iter_os_strings()),
         }
     }
 
@@ -927,14 +899,7 @@ where
         };
         follows_plugin_arg = arg.flag_str() == Some("-plugin-arg");
 
-        // Normalize attributes such as "-I foo", "-D FOO=bar", as
-        // "-Ifoo", "-DFOO=bar", etc. and "-includefoo", "idirafterbar" as
-        // "-include foo", "-idirafter bar", etc.
-        let norm = match arg.flag_str() {
-            Some(s) if s.len() == 2 => NormalizedDisposition::Concatenated,
-            _ => NormalizedDisposition::Separated,
-        };
-        for arg in arg.normalize(norm).iter_os_strings() {
+        for arg in arg.normalize_short_option().iter_os_strings() {
             args.push("-Xclang".into());
             args.push(arg);
         }

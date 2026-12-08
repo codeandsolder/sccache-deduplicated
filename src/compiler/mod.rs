@@ -50,6 +50,7 @@ mod cudafe;
 mod diab;
 #[cfg(target_os = "linux")]
 pub mod dynamic_dependencies;
+mod embedded_c;
 mod gcc;
 mod input_evidence;
 mod msvc;
@@ -84,6 +85,7 @@ mod rust_key_cfg;
 #[cfg(target_os = "linux")]
 pub mod rust_link;
 mod rust_native_library;
+mod rust_query;
 mod rust_response;
 mod rust_target;
 mod tasking_vx;

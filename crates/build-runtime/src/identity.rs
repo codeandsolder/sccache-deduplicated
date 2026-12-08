@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
+use sccache_binary_codec::encoding;
 use serde::{Deserialize, Serialize};
 
 /// BLAKE3 digest of the exact uncompressed bytes of a file or input component.
@@ -106,6 +107,53 @@ pub struct BlobRef {
     pub id: ContentId,
     pub size: u64,
 }
+
+impl BlobRef {
+    /// Verify that the observed bytes have exactly the declared length and identity.
+    ///
+    /// # Errors
+    /// The observed content differs from this reference.
+    pub fn verify(self, actual: Self) -> Result<()> {
+        self.verify_size(actual.size)?;
+        ensure!(self.id == actual.id, BlobIntegrityError::Digest);
+        Ok(())
+    }
+
+    /// Check the exact logical length independently of the digest.
+    ///
+    /// # Errors
+    /// The observed logical length differs from this reference.
+    pub fn verify_size(self, actual: u64) -> Result<()> {
+        ensure!(
+            self.size == actual,
+            BlobIntegrityError::Length {
+                expected: self.size,
+                actual
+            }
+        );
+        Ok(())
+    }
+}
+
+/// Distinguish invalid immutable bytes from interrupted streams and storage errors.
+#[derive(Debug)]
+pub enum BlobIntegrityError {
+    Length { expected: u64, actual: u64 },
+    Digest,
+}
+
+impl std::fmt::Display for BlobIntegrityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Length { expected, actual } => {
+                write!(f, "native blob length {actual} differs from {expected}")
+            }
+            Self::Digest => f.write_str("native blob digest mismatch"),
+        }
+    }
+}
+
+impl std::error::Error for BlobIntegrityError {}
 
 /// The kind of filesystem object promised by an output declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,13 +433,6 @@ pub fn typed_digest(domain: &[u8], value: &impl Serialize) -> Result<[u8; 32]> {
         .serialize_into(&mut hasher, value)
         .context("encoding native build identity")?;
     Ok(*hasher.finalize().as_bytes())
-}
-
-pub fn encoding() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_little_endian()
-        .reject_trailing_bytes()
 }
 
 #[cfg(test)]

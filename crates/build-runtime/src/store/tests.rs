@@ -555,6 +555,63 @@ async fn mixed_result_and_tree_publications_share_one_durable_transaction() -> R
 }
 
 #[tokio::test]
+async fn resident_roots_reject_modified_staging_in_every_publication_path() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let first = store.stage(b"resident".as_slice())?;
+    let reference = first.reference();
+    let manifest = result(reference);
+    let fingerprint = action("resident");
+    let tree = NativeStore::blob_retention_manifest(reference)?;
+    store.publish(&fingerprint, &manifest, vec![first], ActionMode::Reuse)?;
+    store.publish_tree(&tree, Vec::new())?;
+
+    let changed = || -> Result<StagedBlob> {
+        let stage = store.stage(b"resident".as_slice())?;
+        fs::set_permissions(&stage.path, fs::Permissions::from_mode(0o600))?;
+        fs::write(&stage.path, b"modified")?;
+        Ok(stage)
+    };
+    assert!(store.publish_tree(&tree, vec![changed()?]).is_err());
+    assert!(
+        store
+            .publish(&fingerprint, &manifest, vec![changed()?], ActionMode::Reuse)
+            .is_err()
+    );
+    let (bad_tree, bad_result, valid) = tokio::join!(
+        store.publish_tree_pinned_async(tree.clone(), vec![changed()?], ()),
+        store.publish_pinned_async(
+            fingerprint.clone(),
+            manifest.clone(),
+            vec![changed()?],
+            ActionMode::Reuse,
+            ()
+        ),
+        store.publish_pinned_async(
+            action("alias"),
+            manifest.clone(),
+            Vec::new(),
+            ActionMode::Reuse,
+            ()
+        ),
+    );
+    assert!(bad_tree.is_err());
+    assert!(bad_result.is_err());
+    let valid = valid?;
+    let mut bytes = Vec::new();
+    valid.open_blob(reference.id)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"resident");
+    assert_eq!(
+        store
+            .lookup_tree(tree.id()?)?
+            .context("resident tree missing")?
+            .manifest(),
+        &tree
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn result_batch_resurrects_alias_retired_by_earlier_refresh() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;

@@ -339,14 +339,15 @@ impl SharedExecutor {
         peer: &Peer,
         digest_broker: UnixStream,
     ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        use bincode::Options as _;
+
         let scope = digests::scope(peer)?;
         let memo = Arc::clone(&self.digest_memo);
         let probes = Arc::clone(&self.probe_store);
         let attestations = Arc::clone(&self.attestations);
-        let probe_scope = crate::build_runtime::ContentId::of(&bincode::serialize(&(
-            scope,
-            peer.credentials.umask,
-        ))?);
+        let probe_scope = crate::build_runtime::ContentId::of(
+            &sccache_binary_codec::encoding().serialize(&(scope, peer.credentials.umask))?,
+        );
         Ok(tokio::task::spawn_blocking(move || {
             digests::serve(
                 digest_broker,

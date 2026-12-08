@@ -253,19 +253,15 @@ impl InstallationCatalog {
             files: BTreeMap::new(),
         };
         let mut report = InstallationReport::default();
-        for (&id, source) in prepared.content.sources.iter() {
-            let PreparedSource::File {
-                primary,
-                alternatives,
-            } = source
-            else {
+        for (&id, source) in prepared.content.0.iter() {
+            let Some(PreparedSource::File(files)) = &source.local else {
                 continue;
             };
-            for captured in std::iter::once(primary).chain(alternatives) {
-                if !captured.mature || captured.root.is_some() {
+            for captured in std::iter::once(&files.primary).chain(&files.alternatives) {
+                let Some(path) = captured.installation_path() else {
                     continue;
-                }
-                let resolved = captured.path.canonicalize()?;
+                };
+                let resolved = path.canonicalize()?;
                 let (file, stat) = open_source(&resolved)?;
                 crate::source::unchanged(&captured.stat, &stat)?;
                 crate::source::unchanged(&stat, &fstat(&file)?)?;

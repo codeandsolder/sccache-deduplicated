@@ -108,7 +108,7 @@ fn receive<T: DeserializeOwned>(stream: &mut impl Read, limit: u64) -> Result<T>
         u64::try_from(bytes.len())? == length,
         "truncated native namespace message"
     );
-    Ok(codec().with_limit(limit).deserialize(&bytes)?)
+    Ok(sccache_binary_codec::decode(&bytes, limit)?)
 }
 
 impl NativeNamespacePolicy {
@@ -549,7 +549,6 @@ fn run_inner(
         retained,
         limit,
     )?;
-    let mut advertised = BTreeMap::<TreeId, BTreeMap<ContentId, u64>>::new();
     let mut buffer = vec![0; stream.chunk_bytes()];
     let event_limit = policy.event_limit()?;
     let mut next = None;
@@ -563,15 +562,7 @@ fn run_inner(
         stream.action().check()?;
         let event = match next.take() {
             Some(event) => event,
-            None => receive_result_event(
-                stream,
-                inputs,
-                &mut advertised,
-                &mut buffer,
-                limit,
-                event_limit,
-                &early,
-            )?,
+            None => receive_result_event(stream, inputs, &mut buffer, limit, event_limit, &early)?,
         };
         match event {
             Event::Ready { source, manifest } => {
@@ -591,7 +582,6 @@ fn run_inner(
                     match receive_result_event(
                         stream,
                         inputs,
-                        &mut advertised,
                         &mut buffer,
                         limit,
                         event_limit,
@@ -749,7 +739,6 @@ struct EarlyInstall<'a> {
 fn receive_result_event(
     stream: &mut pipe::CallerStream<'_>,
     inputs: &mut LocalInputs<'_>,
-    advertised: &mut BTreeMap<TreeId, BTreeMap<ContentId, u64>>,
     buffer: &mut [u8],
     limit: u64,
     event_limit: u64,
@@ -776,23 +765,9 @@ fn receive_result_event(
             }
             Event::NeedTree(id) => {
                 let manifest = inputs.tree(id)?.manifest();
-                advertised.insert(id, manifest.blobs()?);
                 send(stream, manifest, limit)?;
             }
             Event::NeedBlob { tree, blob } => {
-                // A manifest may already be known by the scheduler. The
-                // caller must authorize against its prepared input even if
-                // this connection never received NeedTree for that tree.
-                let blobs = match advertised.entry(tree) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(inputs.tree(tree)?.manifest().blobs()?)
-                    }
-                };
-                ensure!(
-                    blobs.get(&blob.id) == Some(&blob.size),
-                    "undeclared native input blob"
-                );
                 let Some(source) = inputs.open_source(tree, blob)? else {
                     send(stream, &InputSource::Unavailable, limit)?;
                     continue;

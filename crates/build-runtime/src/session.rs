@@ -259,7 +259,6 @@ struct TreeDelivery {
     incremental: Option<RemoteTree>,
     action: Ticket,
     origin: crate::PeerId,
-    id: TreeId,
     input: Arc<InputManifest>,
     packages: BTreeMap<ContentId, RemoteTree>,
     package_offers: BTreeMap<ContentId, (u64, BTreeSet<crate::PeerId>)>,
@@ -651,7 +650,7 @@ impl NativeInputRejected {
     /// Distinguish invalid source bytes from retryable interrupted ingestion.
     #[must_use = "use the classified error to select retry or rejection"]
     pub fn classify(error: anyhow::Error) -> anyhow::Error {
-        use crate::store::BlobIntegrityError;
+        use crate::BlobIntegrityError;
         match error.downcast_ref::<BlobIntegrityError>() {
             Some(BlobIntegrityError::Digest) => error.context(Self),
             Some(BlobIntegrityError::Length { expected, actual }) if actual > expected => {
@@ -846,6 +845,64 @@ impl NativeSessions {
         self.touch(session)
     }
 
+    fn authorize_worker(&self, session: &mut Session, publisher: Publisher) -> Result<()> {
+        ensure!(
+            matches!(publisher, Publisher::Worker { .. }),
+            NativeLeaseRejected::Unauthorized
+        );
+        self.authorize(session, publisher)
+    }
+
+    fn pending_worker<'a>(
+        &self,
+        session: &'a mut Session,
+        publisher: Publisher,
+    ) -> Result<&'a mut PendingAction> {
+        self.authorize_worker(session, publisher)?;
+        match &mut session.phase {
+            Phase::Pending(action) => Ok(action),
+            _ => bail!("native worker action no longer pending"),
+        }
+    }
+
+    fn tree_reader<'a>(
+        &self,
+        session: &'a mut Session,
+        reader: Publisher,
+    ) -> Result<&'a mut TreeDelivery> {
+        self.authorize_reader(session, reader)?;
+        match &mut session.phase {
+            Phase::Ready(Ready::Tree(delivery)) => Ok(delivery),
+            _ => bail!("native tree delivery no longer active"),
+        }
+    }
+
+    fn register_tree_delivery(
+        &self,
+        action: Ticket,
+        reader: Publisher,
+        origin: crate::PeerId,
+        input: Arc<InputManifest>,
+        incremental: Option<RemoteTree>,
+    ) -> Result<TreeRead> {
+        let manifest = input.shared_manifest();
+        let ticket = self.register(
+            Kind::Tree,
+            reader,
+            Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
+                incremental,
+                action,
+                origin,
+                input,
+                packages: BTreeMap::new(),
+                package_offers: BTreeMap::new(),
+            }))),
+            None,
+            None,
+        )?;
+        Ok(TreeRead { ticket, manifest })
+    }
+
     fn authorize_reader(&self, session: &mut Session, reader: Publisher) -> Result<()> {
         let expected = match session.kind {
             Kind::Action => Publisher::Client,
@@ -973,7 +1030,7 @@ impl NativeSessions {
         let blobs = input.blobs();
         self.limits.check_blobs(Kind::Tree, blobs)?;
         let serialized =
-            usize::try_from(bincode::DefaultOptions::new().serialized_size(manifest)?)?;
+            usize::try_from(sccache_binary_codec::encoding().serialized_size(manifest)?)?;
         let bytes = serialized
             .saturating_add(size_of::<InputManifest>())
             .saturating_add(size_of::<TreeManifest>())
@@ -1259,17 +1316,9 @@ impl NativeSessions {
         publisher: Publisher,
         request: &ActionRequest,
     ) -> Result<()> {
-        ensure!(
-            matches!(publisher, Publisher::Worker { .. }),
-            "native action execution requires a scheduler-assigned worker"
-        );
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
-        self.authorize(&mut state, publisher)?;
-        let Phase::Pending(pending) = &state.phase else {
-            bail!("native action no longer pending");
-        };
-        let action = &**pending;
+        let action = self.pending_worker(&mut state, publisher)?;
         ensure!(
             &action.request == request,
             "execution declaration differs from admission"
@@ -1424,18 +1473,10 @@ impl NativeSessions {
         reader: Publisher,
         action_ticket: Ticket,
     ) -> Result<TreeRead> {
-        ensure!(
-            matches!(reader, Publisher::Worker { .. }),
-            "native action input delivery requires a scheduler-assigned worker"
-        );
         self.reap()?;
         let action = self.get(action_ticket)?;
         let mut state = Self::lock(&action)?;
-        self.authorize(&mut state, reader)?;
-        let Phase::Pending(pending) = &state.phase else {
-            bail!("native executor action no longer pending");
-        };
-        let action = &**pending;
+        let action = self.pending_worker(&mut state, reader)?;
         ensure!(
             !action.inputs_staged && action.request.input_trees.contains(&id),
             "tree is not an available input of this action"
@@ -1451,24 +1492,8 @@ impl NativeSessions {
             .as_ref()
             .context("missing delegated action allocation")?
             .requester;
-        let manifest = input.shared_manifest();
         drop(state);
-        let ticket = self.register(
-            Kind::Tree,
-            reader,
-            Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
-                incremental: None,
-                action: action_ticket,
-                origin,
-                id,
-                input,
-                packages: BTreeMap::new(),
-                package_offers: BTreeMap::new(),
-            }))),
-            None,
-            None,
-        )?;
-        Ok(TreeRead { ticket, manifest })
+        self.register_tree_delivery(action_ticket, reader, origin, input, None)
     }
 
     /// Observe peer head incarnations before a delegated compilation starts.
@@ -1485,10 +1510,7 @@ impl NativeSessions {
         let action = self.get(ticket)?;
         let identity = {
             let mut state = Self::lock(&action)?;
-            self.authorize(&mut state, reader)?;
-            let Phase::Pending(pending) = &state.phase else {
-                bail!("native executor action no longer pending");
-            };
+            let pending = self.pending_worker(&mut state, reader)?;
             let identity = pending.request.incremental;
             drop(state);
             identity
@@ -1556,10 +1578,7 @@ impl NativeSessions {
         let action = self.get(action_ticket)?;
         let identity = {
             let mut state = Self::lock(&action)?;
-            self.authorize(&mut state, reader)?;
-            let Phase::Pending(pending) = &state.phase else {
-                bail!("native executor action no longer pending");
-            };
+            let pending = self.pending_worker(&mut state, reader)?;
             ensure!(
                 pending.inputs_staged,
                 "incremental discovery before required input staging"
@@ -1583,36 +1602,16 @@ impl NativeSessions {
             return Ok(None);
         };
         let input = self.remember_input_manifest(seed.verified_manifest())?;
-        let id = seed.id();
-        let manifest = input.shared_manifest();
         // Recheck the assignment after the asynchronous owner acquisition.
         let mut state = Self::lock(&action)?;
-        self.authorize(&mut state, reader)?;
-        let Phase::Pending(pending) = &state.phase else {
-            bail!("native executor action no longer pending");
-        };
+        let pending = self.pending_worker(&mut state, reader)?;
         ensure!(
             pending.inputs_staged,
             "incremental discovery before required input staging"
         );
         drop(state);
-        let origin = seed.worker();
-        let ticket = self.register(
-            Kind::Tree,
-            reader,
-            Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
-                incremental: Some(seed),
-                action: action_ticket,
-                origin,
-                id,
-                input,
-                packages: BTreeMap::new(),
-                package_offers: BTreeMap::new(),
-            }))),
-            None,
-            None,
-        )?;
-        Ok(Some(TreeRead { ticket, manifest }))
+        self.register_tree_delivery(action_ticket, reader, seed.worker(), input, Some(seed))
+            .map(Some)
     }
 
     async fn collect_package_catalog(
@@ -1676,10 +1675,7 @@ impl NativeSessions {
         let session = self.get(ticket)?;
         {
             let mut state = Self::lock(&session)?;
-            self.authorize_reader(&mut state, reader)?;
-            let Phase::Ready(Ready::Tree(delivery)) = &state.phase else {
-                bail!("package delivery requires a tree ticket")
-            };
+            let delivery = self.tree_reader(&mut state, reader)?;
             let blobs = delivery.input.blobs();
             let mut seen = BTreeSet::new();
             ensure!(
@@ -1712,10 +1708,7 @@ impl NativeSessions {
             })
             .collect();
         let mut state = Self::lock(&session)?;
-        self.authorize_reader(&mut state, reader)?;
-        let Phase::Ready(Ready::Tree(delivery)) = &mut state.phase else {
-            bail!("package delivery no longer active")
-        };
+        let delivery = self.tree_reader(&mut state, reader)?;
         delivery.package_offers = offers;
         drop(state);
         Ok(PackageDiscovery {
@@ -1742,10 +1735,7 @@ impl NativeSessions {
         let session = self.get(ticket)?;
         {
             let mut state = Self::lock(&session)?;
-            self.authorize_reader(&mut state, reader)?;
-            let Phase::Ready(Ready::Tree(delivery)) = &state.phase else {
-                bail!("package delivery requires a tree ticket")
-            };
+            let delivery = self.tree_reader(&mut state, reader)?;
             validate_archive_selections(delivery, selected)?;
             drop(state);
         }
@@ -1764,10 +1754,7 @@ impl NativeSessions {
             }
         }
         let mut state = Self::lock(&session)?;
-        self.authorize_reader(&mut state, reader)?;
-        let Phase::Ready(Ready::Tree(delivery)) = &mut state.phase else {
-            bail!("package delivery no longer active")
-        };
+        let delivery = self.tree_reader(&mut state, reader)?;
         validate_archive_selections(delivery, selected)?;
         let mut confirmed = Vec::new();
         let mut replaced = Vec::new();
@@ -2008,15 +1995,16 @@ impl NativeSessions {
         let session = self.get(ticket)?;
         let (action, tree, input) = {
             let mut state = Self::lock(&session)?;
-            self.authorize_reader(&mut state, reader)?;
-            let Phase::Ready(Ready::Tree(delivery)) = &state.phase else {
-                bail!("input prefetch requires a tree delivery");
-            };
+            let delivery = self.tree_reader(&mut state, reader)?;
             ensure!(
                 delivery.incremental.is_none(),
                 "advisory snapshot has no client backfill"
             );
-            let result = (delivery.action, delivery.id, Arc::clone(&delivery.input));
+            let result = (
+                delivery.action,
+                delivery.input.id(),
+                Arc::clone(&delivery.input),
+            );
             drop(state);
             result
         };
@@ -2029,11 +2017,7 @@ impl NativeSessions {
         }
         let session = self.get(action)?;
         let mut state = Self::lock(&session)?;
-        self.authorize(&mut state, reader)?;
-        let Phase::Pending(pending) = &mut state.phase else {
-            bail!("native action no longer pending");
-        };
-        let action = &mut **pending;
+        let action = self.pending_worker(&mut state, reader)?;
         ensure!(
             !action.inputs_staged,
             "native input staging already finished"
@@ -2086,10 +2070,7 @@ impl NativeSessions {
         let session = self.get(ticket)?;
         let (action, id) = {
             let mut state = Self::lock(&session)?;
-            self.authorize_reader(&mut state, reader)?;
-            let Phase::Ready(Ready::Tree(delivery)) = &state.phase else {
-                bail!("input receipt requires a tree delivery");
-            };
+            let delivery = self.tree_reader(&mut state, reader)?;
             ensure!(
                 delivery.input.blobs().get(&blob.id) == Some(&blob.size),
                 "undeclared received input"
@@ -2120,17 +2101,9 @@ impl NativeSessions {
     /// # Errors
     /// Returns an error for an invalid or unauthorized action ticket.
     pub fn inputs_staged(&self, ticket: Ticket, publisher: Publisher) -> Result<()> {
-        ensure!(
-            matches!(publisher, Publisher::Worker { .. }),
-            "native action execution requires a scheduler-assigned worker"
-        );
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
-        self.authorize(&mut state, publisher)?;
-        let Phase::Pending(pending) = &mut state.phase else {
-            bail!("native action no longer pending");
-        };
-        let action = &mut **pending;
+        let action = self.pending_worker(&mut state, publisher)?;
         if !action.inputs_staged {
             // A flight can remain live through another action even when
             // this action no longer needs it. Release only our own claim.
@@ -2564,7 +2537,7 @@ mod early;
 mod live;
 mod retention;
 mod telemetry;
-pub use telemetry::{AdmissionReason, AdmissionStats, ManifestStatus, SessionStatus, TicketStatus};
+pub use telemetry::AdmissionReason;
 
 #[cfg(test)]
 mod tests;

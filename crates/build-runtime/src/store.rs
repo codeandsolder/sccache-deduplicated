@@ -1,3 +1,4 @@
+use sccache_binary_codec::encoding;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -17,15 +18,15 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use bincode::Options;
 use redb::{
-    Database, MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
-    ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction,
+    Database, MultimapTableDefinition, ReadTransaction, ReadableDatabase, ReadableMultimapTable,
+    ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempPath};
 
 use super::{
     ActionFingerprint, ActionKey, ActionMode, BlobEncoding, BlobReader, BlobRef, ContentId,
-    ResultId, ResultManifest, blob_codec, identity::encoding,
+    ResultId, ResultManifest, blob_codec,
 };
 
 mod allocation;
@@ -220,26 +221,6 @@ struct ActionRecord {
     result: ResultId,
 }
 
-/// Distinguish invalid immutable bytes from interrupted streams and storage errors.
-#[derive(Debug)]
-pub enum BlobIntegrityError {
-    Length { expected: u64, actual: u64 },
-    Digest,
-}
-
-impl std::fmt::Display for BlobIntegrityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Length { expected, actual } => {
-                write!(f, "native blob length {actual} differs from {expected}")
-            }
-            Self::Digest => f.write_str("native blob digest mismatch"),
-        }
-    }
-}
-
-impl std::error::Error for BlobIntegrityError {}
-
 /// A verified immutable blob staged for publication.
 ///
 /// Dropping it before publication discards the temporary file. Closed, owner-private paths
@@ -315,7 +296,7 @@ pub struct PhysicalStager {
     synced: bool,
     reservation: space::StagingReservation,
     shared_reservation: bool,
-    ingest: Option<blob_codec::BlobIngest>,
+    ingest: Option<Box<blob_codec::BlobIngest>>,
     encoded: Vec<u8>,
     expected: BlobRef,
     failed: bool,
@@ -358,6 +339,7 @@ impl PhysicalStager {
                     offset: &mut self.written,
                 },
                 bytes,
+                &mut io::sink(),
             );
         self.failed = result.is_err();
         result
@@ -367,7 +349,7 @@ impl PhysicalStager {
     #[must_use = "determines whether processing requires the codec executor"]
     pub fn requires_codec_pool(&self) -> bool {
         self.ingest
-            .as_ref()
+            .as_deref()
             .is_some_and(blob_codec::BlobIngest::requires_codec_pool)
     }
 
@@ -385,7 +367,7 @@ impl PhysicalStager {
             .ingest
             .as_mut()
             .context("native staging codec finalized")?
-            .feed(&mut self.encoded, bytes);
+            .feed(&mut self.encoded, bytes, &mut io::sink());
         self.failed = result.is_err();
         result
     }
@@ -481,16 +463,8 @@ impl PhysicalStager {
         .await
     }
 
-    pub(crate) fn read_from(&mut self, mut reader: impl Read) -> Result<()> {
-        let mut buffer = vec![0_u8; 128 * 1024];
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => return Ok(()),
-                Ok(count) => self.feed(&buffer[..count])?,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+    pub(crate) fn read_from(&mut self, reader: impl Read) -> Result<()> {
+        crate::blob_digest::read_blocks(reader, |bytes| self.feed(bytes))
     }
 
     /// Finish an immutable verified staging file.
@@ -592,17 +566,9 @@ impl StagedBlob {
     }
 
     fn validate_metadata(&self, actual: &fs::Metadata) -> Result<()> {
-        let expected = &self.metadata;
+        use crate::file_version::FileVersion;
         ensure!(
-            actual.is_file()
-                && actual.dev() == expected.dev()
-                && actual.ino() == expected.ino()
-                && actual.len() == expected.len()
-                && actual.mode() == expected.mode()
-                && actual.mtime() == expected.mtime()
-                && actual.mtime_nsec() == expected.mtime_nsec()
-                && actual.ctime() == expected.ctime()
-                && actual.ctime_nsec() == expected.ctime_nsec(),
+            actual.is_file() && FileVersion::from(actual) == FileVersion::from(&self.metadata),
             "native staged content changed before publication"
         );
         Ok(())
@@ -752,6 +718,7 @@ fn release_pin<K: Ord + std::fmt::Debug>(pins: &mut BTreeMap<K, usize>, key: &K)
 }
 
 mod commit_queue;
+mod memo;
 mod publications;
 mod results;
 
@@ -792,7 +759,7 @@ struct Inner {
     pins: Mutex<Pins>,
     package_imports: Mutex<BTreeSet<crate::PackageIdentity>>,
     package_changes: tokio::sync::watch::Sender<()>,
-    tree_flights: trees::TreeFlights,
+    tree_slots: trees::TreeSlots,
     publication_queue: commit_queue::PublicationQueue,
     publications: publications::PublicationWaits,
     space_policy: Option<SpacePolicy>,
@@ -1308,29 +1275,6 @@ impl NativeStore {
         self.inner.space_policy
     }
 
-    /// Reuse a verified, pinned input lease across worker admission and
-    /// execution. A cold identity is verified by the ordinary store lookup.
-    /// No idle lease is owned by this memo; resident immutable views and
-    /// active jobs provide its lifetime.
-    /// # Errors
-    /// Returns an error for invalid content or failed store access.
-    #[cfg(target_os = "linux")]
-    pub fn lookup_resident_tree(&self, id: crate::TreeId) -> Result<Option<Arc<trees::TreeLease>>> {
-        self.resident.lookup_tree(self, id)
-    }
-
-    /// Register a newly acquired indexed input with the worker's resident
-    /// runtime, sharing an existing verified lease if another job owns one.
-    /// # Errors
-    /// Returns an error for an unrelated store or non-indexed lease.
-    #[cfg(target_os = "linux")]
-    pub fn remember_resident_tree(
-        &self,
-        lease: Arc<trees::TreeLease>,
-    ) -> Result<Arc<trees::TreeLease>> {
-        self.resident.remember_tree(self, lease)
-    }
-
     #[cfg(target_os = "linux")]
     pub(crate) fn resident_recipe(
         &self,
@@ -1609,7 +1553,7 @@ impl NativeStore {
             pins: Mutex::new(pins),
             package_imports: Mutex::new(BTreeSet::new()),
             package_changes: tokio::sync::watch::Sender::new(()),
-            tree_flights: trees::TreeFlights::default(),
+            tree_slots: trees::TreeSlots::default(),
             publication_queue: commit_queue::PublicationQueue::default(),
             publications: publications::PublicationWaits::default(),
             space_policy,
@@ -1789,7 +1733,7 @@ impl NativeStore {
             synced: false,
             reservation,
             shared_reservation: true,
-            ingest: Some(ingest),
+            ingest: Some(Box::new(ingest)),
             encoded: Vec::new(),
             expected,
             failed: false,
@@ -2182,15 +2126,48 @@ impl NativeStore {
                 || staged.iter().all(|blob| blob.reservation.is_admitted()),
             "staged content has no resident admission"
         );
-        let staged: BTreeMap<_, _> = staged
+        // Validate every supplied descriptor even if the root is already resident.
+        // A malformed request must not poison an unrelated queued publication.
+        for blob in &staged {
+            let reference = blob.reference();
+            ensure!(
+                blobs.get(&reference.id) == Some(&reference.size),
+                "unreferenced staged content or content length mismatch"
+            );
+            blob.validate_metadata(&fs::symlink_metadata(&blob.path)?)?;
+        }
+        let staged = staged
             .into_iter()
             .map(|blob| (blob.reference.id, blob))
             .collect();
-        ensure!(
-            staged.keys().all(|id| blobs.contains_key(id)),
-            "unreferenced staged content"
-        );
         Ok(staged)
+    }
+
+    fn preflight_blobs(
+        &self,
+        read: &ReadTransaction,
+        blobs: &BTreeMap<ContentId, u64>,
+        staged: &BTreeMap<ContentId, StagedBlob>,
+        existing_root: bool,
+    ) -> Result<bool> {
+        let live = read.open_table(BLOBS)?;
+        let pending = read.open_table(PENDING_DELETIONS)?;
+        let layouts = read.open_table(BLOB_LAYOUTS)?;
+        let index = BlobIndex {
+            live: &live,
+            pending: &pending,
+            layouts: &layouts,
+        };
+        let mut complete = true;
+        for (&id, &size) in blobs {
+            complete &= index.inspect(
+                &self.inner,
+                BlobRef { id, size },
+                existing_root,
+                staged.get(&id),
+            )? == Attachment::Live;
+        }
+        Ok(complete)
     }
 
     fn attach_blobs(
@@ -3044,7 +3021,7 @@ mod history;
 #[cfg(target_os = "linux")]
 mod incremental;
 pub use history::Retirement;
-pub use history::{ResultCatalog, ResultCatalogStats, ResultReceipt};
+pub use history::{ResultCatalog, ResultReceipt};
 mod space;
 use crate::SpacePolicy;
 pub use space::StagingReservation;

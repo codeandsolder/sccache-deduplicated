@@ -107,8 +107,7 @@ impl Content {
             return Ok(false);
         };
         let mut reader = RetainedReader::started(connection, length);
-        let package: RetainedPackage = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
+        let package: RetainedPackage = sccache_binary_codec::encoding()
             .with_limit(length)
             .deserialize_from(&mut reader)?;
         ensure!(reader.unread() == 0, "trailing package tree metadata");
@@ -196,7 +195,7 @@ impl RetainedReader {
         }
     }
 
-    fn unread(&self) -> u64 {
+    const fn unread(&self) -> u64 {
         self.remaining + (self.chunk.get_ref().len() as u64 - self.chunk.position())
     }
 

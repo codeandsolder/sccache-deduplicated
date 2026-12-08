@@ -16,8 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    BLOB_PACKAGES, Inner, NativeStore, PACKAGE_ORIGINS, PACKAGES, StageBudget, StagedBlob,
-    TreeLease, encoding,
+    Inner, NativeStore, PACKAGE_ORIGINS, PACKAGES, StageBudget, StagedBlob, TreeLease, encoding,
 };
 use crate::{
     ArchiveLength, BlobRef, ContentId, NativeServiceBusy, PackageArchive, PackageIdentity,
@@ -135,6 +134,10 @@ pub(super) struct PackageRecord {
 }
 
 impl PackageRecord {
+    pub(super) const fn has_delivery(&self, origins: &BTreeSet<PackageOrigin>) -> bool {
+        self.archive.is_some() || !origins.is_empty()
+    }
+
     pub const fn metadata(&self) -> crate::PackageTransportMetadata {
         crate::PackageTransportMetadata {
             source: self.source,
@@ -438,15 +441,7 @@ impl NativeStore {
         );
         let read = self.inner.db.begin_read()?;
         let origins = read.open_table(PACKAGE_ORIGINS)?;
-        let locations: BTreeSet<PackageOrigin> = origins
-            .get(&package.key.0)?
-            .map(|entry| encoding().deserialize(entry.value()))
-            .transpose()?
-            .unwrap_or_default();
-        for origin in &locations {
-            origin.validate()?;
-        }
-        Ok(locations)
+        index::load_origins(&origins, package.key)
     }
 
     /// Verify the compressed package against its upstream SHA-256 and length,
@@ -518,37 +513,7 @@ impl NativeStore {
     }
 }
 
-/// Attach provenance in the same transaction as the verified package tree.
-pub(super) fn record_origin(
-    write: &redb::WriteTransaction,
-    key: ContentId,
-    record: &PackageRecord,
-    blobs: &BTreeMap<ContentId, u64>,
-    origin: PackageOrigin,
-) -> Result<()> {
-    use crate::package::MAX_ORIGINS_PER_PACKAGE;
-    origin.validate()?;
-    let mut origins = write.open_table(PACKAGE_ORIGINS)?;
-    let mut locations: BTreeSet<PackageOrigin> = origins
-        .get(&key.0)?
-        .map(|entry| encoding().deserialize(entry.value()))
-        .transpose()?
-        .unwrap_or_default();
-    let needs_reverse_index = record.archive.is_none() && locations.is_empty();
-    if locations.insert(origin) {
-        if locations.len() > MAX_ORIGINS_PER_PACKAGE {
-            drop(locations.pop_last());
-        }
-        origins.insert(&key.0, encoding().serialize(&locations)?.as_slice())?;
-        if needs_reverse_index {
-            let mut reverse = write.open_multimap_table(BLOB_PACKAGES)?;
-            for id in blobs.keys() {
-                reverse.insert(&id.0, &key.0)?;
-            }
-        }
-    }
-    Ok(())
-}
+mod index;
 
 #[derive(Default)]
 struct PackageProvenance {
@@ -665,9 +630,8 @@ struct ArchiveStager {
     budget: StageBudget,
     identity: PackageIdentity,
     length: ArchiveLength,
-    size: u64,
     sha: Sha256,
-    blake: blake3::Hasher,
+    digest: crate::blob_digest::BlobDigest,
     synced: bool,
 }
 
@@ -685,50 +649,34 @@ impl ArchiveStager {
             budget,
             identity,
             length,
-            size: 0,
             sha: Sha256::new(),
-            blake: blake3::Hasher::new(),
+            digest: crate::blob_digest::BlobDigest::new(Some(length.maximum())),
             synced: false,
         })
     }
 
     fn record(&mut self, bytes: &[u8]) -> Result<u64> {
-        let offset = self.size;
-        let size = offset
-            .checked_add(u64::try_from(bytes.len())?)
-            .context("package size overflow")?;
-        ensure!(
-            size <= self.length.maximum(),
-            "incorrect original package length or archive size limit exceeded"
-        );
+        let offset = self.digest.size();
+        self.digest
+            .update(bytes)
+            .context("incorrect original package length or archive size limit exceeded")?;
         self.sha.update(bytes);
-        self.blake.update(bytes);
-        self.size = size;
         Ok(offset)
     }
 
-    fn read_from(&mut self, mut input: impl Read) -> Result<()> {
-        let mut buffer = vec![0; 256 * 1024];
-        loop {
-            let remaining = self.length.maximum() - self.size;
-            let count = usize::try_from(remaining.saturating_add(1).min(buffer.len() as u64))?;
-            match input.read(&mut buffer[..count]) {
-                Ok(0) => break,
-                Ok(count) => {
-                    let bytes = &buffer[..count];
-                    let offset = self.record(bytes)?;
-                    self.file.write_all_at(bytes, offset)?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
+    fn read_from(&mut self, input: impl Read) -> Result<()> {
+        // Read at most one byte beyond the declared bound to detect excess.
+        let remaining = self.length.maximum() - self.digest.size();
+        crate::blob_digest::read_blocks(input.take(remaining.saturating_add(1)), |bytes| {
+            let offset = self.record(bytes)?;
+            self.file.write_all_at(bytes, offset)?;
+            Ok(())
+        })
     }
 
     fn verify(&self) -> Result<()> {
         ensure!(
-            self.length.accepts(self.size),
+            self.length.accepts(self.digest.size()),
             "incorrect original package length or archive size limit exceeded"
         );
         let digest: [u8; 32] = self.sha.clone().finalize().into();
@@ -749,14 +697,12 @@ impl ArchiveStager {
         let metadata = self.file.metadata()?;
         let allocation = self.store.inner.allocation_policy.stage(&metadata)?;
         let reservation = self.budget.finish_verified(allocation.bytes())?;
+        let reference = self.digest.finish();
         let mut staged = StagedBlob {
             path: self.path,
             metadata,
             allocation,
-            reference: BlobRef {
-                id: ContentId(*self.blake.finalize().as_bytes()),
-                size: self.size,
-            },
+            reference,
             encoding: crate::BlobEncoding::Raw,
             owner: Arc::clone(&self.store.inner),
             reservation,
@@ -765,7 +711,7 @@ impl ArchiveStager {
         Ok((
             PackageSource {
                 identity: self.identity,
-                size: self.size,
+                size: reference.size,
             },
             staged,
         ))

@@ -197,10 +197,6 @@ impl Inputs {
         {
             plan.file(&path, None)?;
         }
-        let scratch = tempfile::tempdir()?;
-        let root = scratch.path().join("root");
-        std::fs::create_dir(&root)?;
-        let plan = plan.discovery_sandbox(&root)?;
         let invocation = SandboxInvocation::new(
             paths.to_canonical(cargo).into_os_string(),
             metadata_arguments(),
@@ -208,18 +204,10 @@ impl Inputs {
             paths.env_to_canonical_preserving(environment, observed),
             0o022,
         )?;
-        let output = plan
-            .discovery_command(
-                Path::new("/usr/bin/bwrap"),
-                &invocation,
-                tempfile::tempfile()?,
-            )?
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "canonical Cargo metadata query failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let output = super::super::preparation::with_discovery_control(|control| {
+            plan.projected_discovery(&invocation, control)
+        })
+        .context("canonical Cargo metadata query failed")?;
         let actual: Value = serde_json::from_slice(&output.stdout)?;
         let mut expected = relocate_metadata(original.clone(), Some(paths))?;
         reconcile_output_directories(

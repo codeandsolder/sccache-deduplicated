@@ -878,7 +878,7 @@ impl NativeCompilerClient {
         )?;
         let client = NativeCacheClient::new(
             &config.endpoint.to_url(),
-            peer,
+            crate::dist::cluster::PeerTransport::new(peer),
             Duration::from_secs(config.request_timeout_secs),
             config.max_metadata_bytes,
         )?
@@ -944,7 +944,7 @@ impl NativeCompilerClient {
                     current = initial.clone();
                     native.observed = Arc::default();
                 }
-                let capture = link_capture::CapturedInvocation::from_live(&demand.request);
+                let capture = link_capture::CapturedInvocation::from_request(&demand.request)?;
                 let generated = current.generated_paths(&capture)?;
                 let prepared = inputs.prepare_captured(
                     &capture,
@@ -2284,12 +2284,15 @@ fn prepare_relocatable_outputs(
         expected.len() == if split_dwarf { 2 } else { 1 },
         "invalid relocatable output count"
     );
-    ensure!(
-        expected
-            .iter()
-            .any(|output| output.key == "obj" && !output.optional),
-        "invalid relocatable object"
-    );
+    let primary = expected
+        .iter()
+        .find(|output| !output.optional && matches!(output.key.as_str(), "obj" | "link-0"))
+        .context("invalid relocatable primary output")?;
+    let primary_path = match primary.key.as_str() {
+        "obj" => "/out/object.o",
+        "link-0" if !split_dwarf => "/out/link",
+        _ => anyhow::bail!("invalid relocatable output contract"),
+    };
     let mut positions = remote
         .arguments
         .iter()
@@ -2308,12 +2311,12 @@ fn prepare_relocatable_outputs(
         .context("missing -o operand")?;
     // The toolchain already declares /out. The actual command and
     // output contract share this path, independent of delivery.
-    *destination = "/out/object.o".into();
+    *destination = primary_path.into();
     expected
         .into_iter()
         .map(|output| {
             let path = match output.key.as_str() {
-                "obj" => b"/out/object.o".as_slice(),
+                "obj" | "link-0" => primary_path.as_bytes(),
                 "dwo" if split_dwarf => b"/out/object.dwo".as_slice(),
                 _ => anyhow::bail!("unexpected relocatable output"),
             };
@@ -2494,7 +2497,7 @@ async fn prepare_link_action(
             let _scratch = scratch;
             completed.complete_link_inputs(
                 &inputs,
-                capture.read()?,
+                capture.read(preparation.client.policy.max_metadata_bytes)?,
                 &preparation.client.toolchain_digests,
                 Some(&preparation),
             )?;
@@ -3232,7 +3235,12 @@ mod tests {
             )?;
             let captured = execute_fixture_plan(&capture_plan, store, cwd)?;
             publish_fixture_trees(&capture_plan, &captured)?;
-            link_plan.complete_link_inputs(&link.inputs, capture.read()?, &cache, None)?;
+            link_plan.complete_link_inputs(
+                &link.inputs,
+                capture.read(64 * 1024 * 1024)?,
+                &cache,
+                None,
+            )?;
         } else {
             link_plan.complete_link_inputs(&link.inputs, Vec::new(), &cache, None)?;
         }

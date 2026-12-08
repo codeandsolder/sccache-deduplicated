@@ -15,7 +15,9 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use futures::{StreamExt as _, stream::FuturesUnordered};
+mod input_sources;
 mod staged_file;
+use input_sources::InputSources;
 use staged_file::{StageDirectories, StagedFile};
 
 #[cfg(test)]
@@ -246,11 +248,11 @@ pub(super) trait InputProvider {
     fn open_blob(&mut self, tree: TreeId, blob: BlobRef) -> Result<Option<InputBlob>>;
 }
 
-pub(super) struct LocalInputs<'a>(
-    BTreeMap<TreeId, PreparedTree>,
-    Option<EarlyLocal<'a>>,
-    Option<OriginLinkResolver>,
-);
+pub(super) struct LocalInputs<'a> {
+    sources: InputSources,
+    early: Option<EarlyLocal<'a>>,
+    link_resolver: Option<OriginLinkResolver>,
+}
 
 struct EarlyLocal<'a> {
     requested: &'a BTreeSet<String>,
@@ -264,19 +266,15 @@ struct EarlyLocal<'a> {
 impl<'a> LocalInputs<'a> {
     pub(super) fn new(spec: &ExecutionSpec, inputs: &[PreparedTree]) -> Result<Self> {
         spec.validate()?;
-        let inputs = inputs
-            .iter()
-            .map(|tree| (tree.id(), tree.clone()))
-            .collect::<BTreeMap<_, _>>();
-        ensure!(
-            inputs.keys().copied().collect::<BTreeSet<_>>() == spec.input_trees(),
-            "prepared native inputs differ from the action declaration"
-        );
-        Ok(Self(inputs, None, None))
+        Ok(Self {
+            sources: InputSources::new(inputs, &spec.input_trees())?,
+            early: None,
+            link_resolver: None,
+        })
     }
 
     pub(super) fn with_link_resolver(mut self, resolver: Option<OriginLinkResolver>) -> Self {
-        self.2 = resolver;
+        self.link_resolver = resolver;
         self
     }
 
@@ -291,7 +289,7 @@ impl<'a> LocalInputs<'a> {
         let groups =
             super::result_session::early_groups(destinations.early_sessions(spec), groups)?;
         if !groups.is_empty() {
-            self.1 = Some(EarlyLocal {
+            self.early = Some(EarlyLocal {
                 requested: &spec.early_outputs,
                 destinations,
                 groups,
@@ -303,26 +301,16 @@ impl<'a> LocalInputs<'a> {
         Ok(())
     }
 
-    fn matching_sources(&self, id: ContentId) -> impl Iterator<Item = OpenedBlob> + '_ {
-        self.0
-            .values()
-            .filter_map(move |tree| tree.open_local_source(id).ok())
+    fn matching_sources(&self, blob: BlobRef) -> impl Iterator<Item = OpenedBlob> + '_ {
+        self.sources.local(blob)
     }
 
     pub(super) fn tree(&self, id: TreeId) -> Result<&PreparedTree> {
-        self.0
-            .get(&id)
-            .context("scheduler requested undeclared input tree")
+        self.sources.tree(id)
     }
 
     pub(super) fn open_source(&self, tree: TreeId, blob: BlobRef) -> Result<Option<OpenedBlob>> {
-        match self.tree(tree)?.open_blob_source(blob.id) {
-            Ok(reader) => Ok(Some(reader)),
-            Err(error) => {
-                debug!("native origin cannot supply {blob:?}: {error:#}");
-                Ok(None)
-            }
-        }
+        self.sources.open(tree, blob)
     }
 }
 
@@ -331,22 +319,24 @@ impl InputProvider for LocalInputs<'_> {
         &mut self,
         demand: &crate::build_runtime::wire::LinkDemand,
     ) -> Result<crate::build_runtime::wire::LinkResolution> {
-        let (resolution, trees) =
-            self.2.as_mut().context("missing origin linker resolver")?(demand)?;
+        let (resolution, trees) = self
+            .link_resolver
+            .as_mut()
+            .context("missing origin linker resolver")?(demand)?;
         for tree in trees {
-            self.0.insert(tree.id(), tree);
+            self.sources.insert(tree)?;
         }
         Ok(resolution)
     }
 
     fn early_groups(&self) -> EarlyGroups {
-        self.1
+        self.early
             .as_ref()
             .map_or_else(BTreeMap::new, |early| early.groups.clone())
     }
 
     fn early_artifact(&mut self, receipt: EarlyArtifactReceipt) -> Result<()> {
-        let early = self.1.as_ref().context("unexpected early output")?;
+        let early = self.early.as_ref().context("unexpected early output")?;
         ensure!(
             receipt.blob.size <= early.max_result_bytes,
             "early output exceeds result size limit"
