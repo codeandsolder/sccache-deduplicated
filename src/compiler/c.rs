@@ -1172,6 +1172,8 @@ struct CCompilation<I: CCompilerImpl> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     relocate_native_object: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    relocate_split_dwarf: bool,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     source: CSourceInput,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     known_executables: Option<HashSet<PathBuf>>,
@@ -2557,6 +2559,12 @@ where
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
             && relocatable_object(&parsed_args);
+        let relocate_split_dwarf = native_identity
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
+            && super::canonical_native::relocatable_split_dwarf(&parsed_args);
         // A GNU assembly file containing only line markers and section
         // switches has no instructions or data to describe in DWARF.
         // Normalize both the semantic input AND the worker's actual input,
@@ -2811,7 +2819,7 @@ where
         }
         let mapped_input = analysis.key_bytes;
         let key_input = if native_identity {
-            if !relocate_native_object {
+            if !relocate_native_object && !relocate_split_dwarf {
                 // Some outputs reference a companion by name, or encode the
                 // runtime profiling destination. Preserve only that actual
                 // relationship, never arbitrary source/debug directories.
@@ -2878,7 +2886,10 @@ where
             parsed_args.common_args.push(seed);
         }
 
-        if let Some(identity) = super::c_reproducibility::split_dwarf_identity(&parsed_args) {
+        if relocate_split_dwarf {
+            extra_hashes.push(ContentId::of(b"native-split-dwarf-delivery-v1"));
+        } else if let Some(identity) = super::c_reproducibility::split_dwarf_identity(&parsed_args)
+        {
             extra_hashes.push(identity);
         }
 
@@ -2933,6 +2944,8 @@ where
                 native_resolution,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 relocate_native_object,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                relocate_split_dwarf,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 source,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -3780,8 +3793,11 @@ const INCLUDE_DIRECTIVE: &[u8] = b".include";
 impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_physical_replay(&self) -> Option<Box<dyn Compilation>> {
-        self.source.projection()?;
+        if self.source.projection().is_none() && !self.relocate_split_dwarf {
+            return None;
+        }
         let mut replay = self.clone();
+        replay.relocate_split_dwarf = false;
         if let CSourceInput::Replay {
             projection,
             prefix_maps,
@@ -3802,6 +3818,11 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_relocatable_output(&self) -> bool {
         self.relocate_native_object
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_relocatable_split_dwarf(&self) -> bool {
+        self.relocate_split_dwarf
     }
 
     fn generate_native_command(

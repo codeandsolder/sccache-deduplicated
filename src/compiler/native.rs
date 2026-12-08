@@ -951,6 +951,7 @@ impl NativeCompilerClient {
                         };
                         let mut policy = self.policy.build_policy(mode);
                         policy.delivery_umask = crate::util::current_umask();
+                        policy.relocate_split_dwarf = plan.relocate_split_dwarf;
                         self.connect_http()?.for_action(action).run_action_retained(
                             &plan.spec,
                             &plan.inputs,
@@ -982,6 +983,7 @@ impl NativeCompilerClient {
                         destinations: plan.destinations,
                         retained,
                         native_descriptors: self.native_descriptors.clone(),
+                        relocate_split_dwarf: plan.relocate_split_dwarf,
                     },
                 )
                 .await
@@ -1307,6 +1309,7 @@ struct CompilerPlan {
         BTreeMap<TreePath, crate::build_runtime::provenance::ArchiveInputProjection>,
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
     codegen_provenance: bool,
+    relocate_split_dwarf: bool,
 }
 
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
@@ -1921,6 +1924,7 @@ impl CompilerPlan {
             archive_projections: BTreeMap::new(),
             coordinates,
             codegen_provenance: false,
+            relocate_split_dwarf: false,
         })
     }
 }
@@ -2149,6 +2153,56 @@ impl NativeLink {
     }
 }
 
+fn prepare_relocatable_outputs(
+    remote: &mut crate::compiler::NativeCommand,
+    cwd: &Path,
+    expected: Vec<FileObjectSource>,
+    split_dwarf: bool,
+) -> Result<Vec<NativeOutput>> {
+    ensure!(
+        expected.len() == if split_dwarf { 2 } else { 1 },
+        "invalid relocatable output count"
+    );
+    ensure!(
+        expected
+            .iter()
+            .any(|output| output.key == "obj" && !output.optional),
+        "invalid relocatable object"
+    );
+    let mut positions = remote
+        .arguments
+        .iter()
+        .enumerate()
+        .filter(|(_, argument)| *argument == "-o");
+    let (position, _) = positions
+        .next()
+        .context("missing native object destination")?;
+    ensure!(
+        positions.next().is_none(),
+        "multiple native object destinations"
+    );
+    let destination = remote
+        .arguments
+        .get_mut(position + 1)
+        .context("missing -o operand")?;
+    // The toolchain already declares /out. The actual command and
+    // output contract share this path, independent of delivery.
+    *destination = "/out/object.o".into();
+    expected
+        .into_iter()
+        .map(|output| {
+            let path = match output.key.as_str() {
+                "obj" => b"/out/object.o".as_slice(),
+                "dwo" if split_dwarf => b"/out/object.dwo".as_slice(),
+                _ => anyhow::bail!("unexpected relocatable output"),
+            };
+            let mut output = NativeOutput::file(cwd, output);
+            output.remote = Some(BuildPath::new(path.to_vec())?);
+            Ok(output)
+        })
+        .collect::<Result<Vec<_>>>()
+}
+
 fn prepare_dispatch(
     compilation: Box<dyn Compilation>,
     remote: &mut crate::compiler::NativeCommand,
@@ -2176,35 +2230,15 @@ fn prepare_dispatch(
         let outputs = link.outputs();
         *split = Some(link);
         outputs
-    } else if compilation.native_relocatable_output() {
-        let [output] = <[_; 1]>::try_from(expected)
-            .map_err(|_| anyhow::anyhow!("relocatable object requires exactly one output"))?;
-        ensure!(
-            output.key == "obj" && !output.optional,
-            "invalid relocatable object"
-        );
-        let mut output = NativeOutput::file(cwd, output);
-        let mut positions = remote
-            .arguments
-            .iter()
-            .enumerate()
-            .filter(|(_, argument)| *argument == "-o");
-        let (position, _) = positions
-            .next()
-            .context("missing native object destination")?;
-        ensure!(
-            positions.next().is_none(),
-            "multiple native object destinations"
-        );
-        let destination = remote
-            .arguments
-            .get_mut(position + 1)
-            .context("missing -o operand")?;
-        // The toolchain already declares /out. The actual command and
-        // output contract share this path, independent of delivery.
-        *destination = "/out/object.o".into();
-        output.remote = Some(BuildPath::new(b"/out/object.o".to_vec())?);
-        vec![output]
+    } else if compilation.native_relocatable_output()
+        || compilation.native_relocatable_split_dwarf()
+    {
+        prepare_relocatable_outputs(
+            remote,
+            cwd,
+            expected,
+            compilation.native_relocatable_split_dwarf(),
+        )?
     } else {
         let mut files = Vec::new();
         for output in expected {
@@ -2438,6 +2472,49 @@ async fn execute_split_link(
     }
 }
 
+fn split_dwarf_replay_key(key: ContentId, cwd: &Path, replay: &dyn Compilation) -> ContentId {
+    let mut digest = crate::util::CompilerKeyHasher::new();
+    digest.delimiter(b"split-dwarf-exact-replay-v1");
+    digest.delimiter(key.as_bytes());
+    digest.delimiter(cwd.as_os_str().as_encoded_bytes());
+    let mut outputs = replay.outputs().collect::<Vec<_>>();
+    outputs.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    for output in outputs {
+        digest.delimiter(output.key.as_bytes());
+        digest.delimiter(output.path.as_os_str().as_encoded_bytes());
+    }
+    digest.finish()
+}
+
+fn report_source_reuse(invocation: &NativePreparation) {
+    let (files, bytes) = invocation.observed.catalog_reuse();
+    debug!("native invocation verified installation memo: {files} files, {bytes} bytes");
+    let (files, bytes) = invocation.observed.reuse();
+    debug!("native invocation source memo avoided {files} reads ({bytes} logical bytes)");
+}
+
+fn record_compiler_stage(
+    result: &NativeBuildResult,
+    executed_key: crate::build_runtime::ActionKey,
+    mode: ActionMode,
+    direct_link: bool,
+    stage_start: Instant,
+) -> crate::protocol::NativeCompileReport {
+    use crate::protocol::{NativeCompileReport, NativeStage};
+    crate::server::activity::native_stage(NativeCompileReport {
+        key: executed_key,
+        mode,
+        source: result.source,
+        stage: if direct_link {
+            NativeStage::Link
+        } else {
+            NativeStage::Compile
+        },
+        successful: result.output.status.success(),
+        duration: stage_start.elapsed(),
+    })
+}
+
 pub(super) async fn compile(
     invocation: NativePreparation,
     preparation: super::preparation::Admission,
@@ -2446,10 +2523,10 @@ pub(super) async fn compile(
     identity: (ActionMode, &ContentId),
     pool: &tokio::runtime::Handle,
 ) -> Result<(CompileResult, process::Output)> {
-    use crate::protocol::{NativeCompileReport, NativeStage};
     let client = &invocation.client;
     let start = Instant::now();
     let physical_replay = compilation.native_physical_replay();
+    let relocate_split_dwarf = compilation.native_relocatable_split_dwarf();
     let stdin = compilation.native_stdin();
     let scratch_directories = compilation.native_scratch_directories();
     let delivery = compilation.native_delivery_messages();
@@ -2488,6 +2565,7 @@ pub(super) async fn compile(
                 (native.client.policy.platform, &key),
                 (&native.client.toolchain_digests, Some(&native)),
             )?;
+            plan.relocate_split_dwarf = relocate_split_dwarf;
             plan.configure_delivery(stdin.as_deref(), internal_artifacts && split.is_none())?;
             Ok::<_, anyhow::Error>((plan, split, stdout_artifact))
         }))
@@ -2499,12 +2577,20 @@ pub(super) async fn compile(
         execute_split_link(&invocation, plan, link, mode, pool, &mut reports).await?
     } else {
         let stage_start = Instant::now();
-        let (result, executed_key) = Arc::clone(client)
+        let result = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
-            .await?;
+            .await;
         if let Some(replay) = physical_replay
-            && !result.output.status.success()
+            && match &result {
+                Ok((result, _)) => !result.output.status.success(),
+                Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
+            }
         {
+            let key = if relocate_split_dwarf {
+                split_dwarf_replay_key(key, &cwd, replay.as_ref())
+            } else {
+                key
+            };
             let admission = client.acquire_preparation().await?;
             return Box::pin(compile(
                 invocation,
@@ -2516,24 +2602,17 @@ pub(super) async fn compile(
             ))
             .await;
         }
-        reports.push(crate::server::activity::native_stage(NativeCompileReport {
-            key: executed_key,
+        let (result, executed_key) = result?;
+        reports.push(record_compiler_stage(
+            &result,
+            executed_key,
             mode,
-            source: result.source,
-            stage: if direct_link {
-                NativeStage::Link
-            } else {
-                NativeStage::Compile
-            },
-            successful: result.output.status.success(),
-            duration: stage_start.elapsed(),
-        }));
+            direct_link,
+            stage_start,
+        ));
         result
     };
-    let (files, bytes) = invocation.observed.catalog_reuse();
-    debug!("native invocation verified installation memo: {files} files, {bytes} bytes");
-    let (files, bytes) = invocation.observed.reuse();
-    debug!("native invocation source memo avoided {files} reads ({bytes} logical bytes)");
+    report_source_reuse(&invocation);
     if let Some(artifact) = stdout_artifact {
         artifact.deliver(&mut result.output, pool).await?;
     }

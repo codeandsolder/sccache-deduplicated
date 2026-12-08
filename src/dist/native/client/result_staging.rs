@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
@@ -108,6 +108,7 @@ struct ResultPlan<'a> {
     directories: StageDirectories,
     outputs: Vec<(PendingOutput<'a>, PathBuf)>,
     pending: Vec<PendingBlob>,
+    split_dwarf: Option<(PathBuf, PathBuf)>,
 }
 
 impl<'a> ResultPlan<'a> {
@@ -121,6 +122,7 @@ impl<'a> ResultPlan<'a> {
             directories: StageDirectories::default(),
             outputs: Vec::new(),
             pending: Vec::new(),
+            split_dwarf: None,
         };
         for (index, blob) in [manifest.stdout, manifest.stderr].into_iter().enumerate() {
             if let Some(blob) = blob {
@@ -197,7 +199,35 @@ impl<'a> ResultPlan<'a> {
         self.outputs.push((output, path.to_owned()));
     }
 
+    fn relocate_split_dwarf(&self, object: &Path, companion: &Path) -> Result<()> {
+        for (path, is_companion) in [(object, false), (companion, true)] {
+            let (output, _) = self
+                .outputs
+                .iter()
+                .find(|(_, destination)| destination == path)
+                .context("missing split DWARF output")?;
+            let mut file = output.file()?;
+            let mut bytes = Vec::new();
+            file.rewind()?;
+            file.read_to_end(&mut bytes)?;
+            let relocated = crate::compiler::artifact_relocation::split_dwarf(
+                &bytes,
+                is_companion,
+                b"/out/object.dwo",
+                companion.as_os_str().as_encoded_bytes(),
+            )?;
+            file.rewind()?;
+            file.write_all(&relocated)?;
+            file.set_len(u64::try_from(relocated.len())?)?;
+        }
+        Ok(())
+    }
+
     fn finish(self) -> Result<StagedResult> {
+        if let Some((object, companion)) = &self.split_dwarf {
+            self.relocate_split_dwarf(object, companion)
+                .context(crate::compiler::artifact_relocation::RelocationFailure)?;
+        }
         let diagnostic = |file: Option<fs::File>| -> Result<Vec<u8>> {
             let mut bytes = Vec::new();
             if let Some(mut file) = file {
@@ -403,11 +433,19 @@ pub(in crate::dist::native) fn prepare_result<'a>(
     inputs: &LocalInputs<'_>,
     max_result_bytes: u64,
     delivery_umask: Option<u32>,
+    relocate_split_dwarf: bool,
 ) -> Result<(PreparedResult<'a>, BTreeMap<ContentId, u64>)> {
     let _interval = TraceInterval::new(IntervalKind::ResultLocalStage);
     let selected = destinations.keys().cloned().collect();
     let declared = validate_manifest(spec, manifest, max_result_bytes, Some(&selected))?;
     let mut plan = ResultPlan::new(manifest, destinations, delivery_umask)?;
+    if relocate_split_dwarf {
+        let object = destinations
+            .get("obj")
+            .context("missing object destination")?;
+        let companion = destinations.get("dwo").context("missing DWO destination")?;
+        plan.split_dwarf = Some((object.clone(), companion.clone()));
+    }
     let mut missing = Vec::new();
     for group in group_content(std::mem::take(&mut plan.pending)) {
         if let Some(content) = MissingContent::prepare(group, inputs, &plan)? {
@@ -434,6 +472,7 @@ pub(in crate::dist::native) fn fetch_result(
         inputs,
         max_result_bytes,
         delivery_umask,
+        false,
     )?;
     prepared.download(download)
 }
@@ -491,6 +530,7 @@ mod tests {
             directories: StageDirectories::default(),
             outputs: Vec::new(),
             pending: Vec::new(),
+            split_dwarf: None,
         };
         copy_aliases(&mut file, &[FileTarget::New(alias.clone())], &plan)?;
         assert_eq!(fs::read(&alias)?, b"verified output");

@@ -721,6 +721,22 @@ pub(super) fn assembly_observes_coordinates(language: Language, bytes: &[u8]) ->
 /// destination. Preserve physical names for linked outputs, output-derived
 /// profiling and arbitrary compiler extensions. Recorded invocations use
 /// the same stable output destination as the actual worker command.
+pub(super) fn relocatable_split_dwarf(args: &ParsedArguments) -> bool {
+    let (Some(object), Some(dwo)) = (args.outputs.get("obj"), args.outputs.get("dwo")) else {
+        return false;
+    };
+    if !object.path.is_absolute()
+        || dwo.path != object.path.with_extension("dwo")
+        || serialized_compiler_paths(args)
+        || observes_invocation(args)
+    {
+        return false;
+    }
+    let mut args = args.clone();
+    args.outputs.remove("dwo");
+    relocatable_object(&args)
+}
+
 pub(super) fn relocatable_object(args: &ParsedArguments) -> bool {
     args.outputs
         .get("obj")

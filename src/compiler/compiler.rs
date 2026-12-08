@@ -514,14 +514,14 @@ where
                     };
                 }
             };
-            super::native::compile(
+            Box::pin(super::native::compile(
                 invocation,
                 preparation,
                 cwd,
                 compilation,
                 (mode, &key),
                 &pool,
-            )
+            ))
             .await
         }
     }
@@ -599,6 +599,11 @@ pub trait Compilation: Send {
     /// sandbox path; the caller's filename is only a delivery destination.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_relocatable_output(&self) -> bool {
+        false
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_relocatable_split_dwarf(&self) -> bool {
         false
     }
 
