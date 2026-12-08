@@ -5,6 +5,7 @@ use super::{
     NativeLeaseRejected, NativeSessions, Phase, Publisher, Ready, RemoteResult, Result, Ticket,
     anyhow, bail, ensure,
 };
+use bincode::Options as _;
 use std::collections::BTreeSet;
 
 use crate::{
@@ -40,6 +41,22 @@ impl RetentionState {
             }
         }
         Some(group)
+    }
+}
+
+// A discovered package already owns an independent worker lease. An action
+// or early tree lease belongs to its producer and must be acquired anew.
+enum RetentionCandidate<'a, M: crate::OwnerManifest> {
+    Borrowed(&'a crate::RemoteLease<M>),
+    Discovered(crate::RemoteLease<M>),
+}
+
+impl<M: crate::OwnerManifest> RetentionCandidate<'_, M> {
+    const fn lease(&self) -> &crate::RemoteLease<M> {
+        match self {
+            Self::Borrowed(lease) => lease,
+            Self::Discovered(lease) => lease,
+        }
     }
 }
 
@@ -148,7 +165,8 @@ impl Group {
         blobs: &BTreeMap<ContentId, u64>,
         max_metadata: u64,
     ) -> Result<u64> {
-        let bytes = bincode::serialized_size(manifest)?
+        let bytes = sccache_binary_codec::encoding()
+            .serialized_size(manifest)?
             .checked_add(u64::try_from(blobs.len())?.saturating_mul(128))
             .and_then(|bytes| bytes.checked_add(256))
             .context("native retention metadata size overflow")?;
@@ -169,6 +187,30 @@ impl Group {
             );
         }
         Ok(next)
+    }
+
+    fn prepare_add<M: crate::OwnerManifest + serde::Serialize>(
+        &self,
+        verified: &VerifiedOwnerManifest<M>,
+        limit: u64,
+        already_retained: &impl Fn(&Self, &VerifiedOwnerManifest<M>) -> Result<bool>,
+    ) -> Result<Option<u64>> {
+        if already_retained(self, verified)? {
+            return Ok(None);
+        }
+        self.admission_charge(verified.manifest(), verified.blobs(), limit)
+            .map(Some)
+    }
+
+    fn has_package(&self, verified: &VerifiedOwnerManifest<RetainedPackage>) -> Result<bool> {
+        let Some(previous) = self.packages.get(&verified.id()) else {
+            return Ok(false);
+        };
+        ensure!(
+            previous.manifest().receipt == verified.manifest().receipt,
+            "package identity changed"
+        );
+        Ok(true)
     }
 
     fn register<M: crate::OwnerManifest>(
@@ -249,6 +291,25 @@ impl Group {
 mod projection;
 
 impl NativeSessions {
+    // All operations on a live retention group share the authorization,
+    // expiration and renewal contract. The registry lock never spans an await.
+    fn with_retention_group<T>(
+        &self,
+        ticket: Ticket,
+        owner: PeerId,
+        operation: impl FnOnce(&mut Group) -> Result<T>,
+    ) -> Result<T> {
+        let mut groups = self.retained.lock()?;
+        let group = groups
+            .groups
+            .get_mut(&ticket)
+            .ok_or(NativeLeaseRejected::Expired)?;
+        group.touch(owner, self.deadline())?;
+        let result = operation(group);
+        drop(groups);
+        result
+    }
+
     /// Start a bounded, peer-owned retention group independent of compile
     /// admission slots. One group can pin thousands of successful actions.
     /// # Errors
@@ -320,9 +381,9 @@ impl NativeSessions {
         );
         self.retain_verified_lease(
             group,
-            &lease,
+            RetentionCandidate::Borrowed(&lease),
             owner,
-            |group, id| group.results.contains_key(&id),
+            |group, verified| Ok(group.results.contains_key(&verified.id())),
             Group::insert,
         )
         .await
@@ -337,75 +398,59 @@ impl NativeSessions {
     ) -> Result<()> {
         self.retain_verified_lease(
             group,
-            lease,
+            RetentionCandidate::Borrowed(lease),
             owner,
-            |group, id| group.trees.contains_key(&id),
+            |group, verified| Ok(group.trees.contains_key(&verified.id())),
             Group::insert_tree,
         )
         .await
     }
 
-    // Shared acquisition for verified immutable action outputs and early trees.
-    // The original lease remains live throughout the remote owner acquisition.
+    // All immutable objects use the same serialized admission and commit.
+    // Discovery and producer leases remain live until the new group owns them.
     async fn retain_verified_lease<M: crate::OwnerManifest + serde::Serialize>(
         &self,
-        group: Ticket,
-        lease: &crate::RemoteLease<M>,
+        ticket: Ticket,
+        candidate: RetentionCandidate<'_, M>,
         owner: PeerId,
-        contains: impl Fn(&Group, M::Id) -> bool,
+        already_retained: impl Fn(&Group, &VerifiedOwnerManifest<M>) -> Result<bool>,
         insert: impl FnOnce(&mut Group, Arc<crate::RemoteLease<M>>, u64),
     ) -> Result<()> {
-        let gate = {
-            let mut groups = self.retained.lock()?;
-            let group = groups
-                .groups
-                .get_mut(&group)
-                .context("unknown native retention group")?;
-            group.touch(owner, self.deadline())?;
-            let gate = Arc::clone(&group.add_gate);
-            drop(groups);
-            gate
-        };
+        let worker = candidate.lease().worker();
+        let verified = candidate.lease().verified_manifest();
+        let limit = u64::try_from(self.limits.max_manifest_cache_bytes)?;
+        let gate =
+            self.with_retention_group(ticket, owner, |group| Ok(Arc::clone(&group.add_gate)))?;
         let _add = gate.lock().await;
-        let (worker_group, next_bytes) = {
-            let mut groups = self.retained.lock()?;
-            let group = groups
-                .groups
-                .get_mut(&group)
-                .context("unknown native retention group")?;
-            group.touch(owner, self.deadline())?;
-            if contains(group, lease.id()) {
-                return Ok(());
-            }
-            let charge = group.admission_charge(
-                lease.manifest(),
-                lease.blobs(),
-                u64::try_from(self.limits.max_manifest_cache_bytes)?,
-            )?;
-            let result = (group.workers.get(&lease.worker()).cloned(), charge);
-            drop(groups);
-            result
+        let prepared = self.with_retention_group(ticket, owner, |group| {
+            Ok(group
+                .prepare_add(&verified, limit, &already_retained)?
+                .map(|charge| (group.workers.get(&worker).cloned(), charge)))
+        })?;
+        let Some((worker_group, next_bytes)) = prepared else {
+            return Ok(());
         };
         let acquired = if let Some(worker_group) = worker_group {
-            worker_group.acquire(lease.verified_manifest()).await?
-        } else {
-            // Each build owns independent remote groups.
-            self.results
-                .owners()
-                .acquire_on(lease.worker(), lease.verified_manifest())
+            worker_group
+                .acquire(verified)
                 .await?
-        }
-        .context("retained content unavailable on its worker")?;
+                .context("retained content unavailable on its worker")?
+        } else {
+            match candidate {
+                RetentionCandidate::Borrowed(_) => self
+                    .results
+                    .owners()
+                    .acquire_on(worker, verified)
+                    .await?
+                    .context("retained content unavailable on its worker")?,
+                RetentionCandidate::Discovered(lease) => lease,
+            }
+        };
         ensure!(acquired.valid(), NativeLeaseRejected::Expired);
-        let mut groups = self.retained.lock()?;
-        let group = groups
-            .groups
-            .get_mut(&group)
-            .context("unknown or expired native retention group")?;
-        group.touch(owner, self.deadline())?;
-        insert(group, Arc::new(acquired), next_bytes);
-        drop(groups);
-        Ok(())
+        self.with_retention_group(ticket, owner, |group| {
+            insert(group, Arc::new(acquired), next_bytes);
+            Ok(())
+        })
     }
 
     /// Retain the exact verified original package on a physical worker.
@@ -419,34 +464,15 @@ impl NativeSessions {
         owner: PeerId,
     ) -> Result<bool> {
         let verified = VerifiedOwnerManifest::new(package)?;
-        let id = verified.id();
-        let package = verified.manifest();
-        let blobs = verified.blobs();
-        let gate = {
-            let mut groups = self.retained.lock()?;
-            let group = groups
-                .groups
-                .get_mut(&group)
-                .context("unknown native retention group")?;
-            group.touch(owner, self.deadline())?;
-            if let Some(previous) = group.packages.get(&id) {
-                ensure!(
-                    previous.manifest().receipt == package.receipt,
-                    "package identity changed"
-                );
-                return Ok(true);
-            }
-            group.admission_charge(
-                package,
-                blobs,
-                u64::try_from(self.limits.max_manifest_cache_bytes)?,
-            )?;
-            let gate = Arc::clone(&group.add_gate);
-            drop(groups);
-            gate
-        };
-        // Cold package lookups and worker discovery for unrelated packages
-        // must not hold the build-wide publication gate.
+        let limit = u64::try_from(self.limits.max_manifest_cache_bytes)?;
+        let charge = self.with_retention_group(group, owner, |group| {
+            group.prepare_add(&verified, limit, &Group::has_package)
+        })?;
+        if charge.is_none() {
+            return Ok(true);
+        }
+        // Cold package discovery does not hold the build-wide publication
+        // gate. Admission is checked again inside the shared commit path.
         let Some(provisional) = self
             .results
             .owners()
@@ -456,49 +482,14 @@ impl NativeSessions {
         else {
             return Ok(false);
         };
-        let _add = gate.lock().await;
-        let (existing, next_bytes) = {
-            let mut groups = self.retained.lock()?;
-            let group = groups
-                .groups
-                .get_mut(&group)
-                .context("unknown native retention group")?;
-            group.touch(owner, self.deadline())?;
-            if let Some(previous) = group.packages.get(&id) {
-                ensure!(
-                    previous.manifest().receipt == package.receipt,
-                    "package identity changed"
-                );
-                return Ok(true);
-            }
-            let charge = group.admission_charge(
-                package,
-                blobs,
-                u64::try_from(self.limits.max_manifest_cache_bytes)?,
-            )?;
-            let result = (group.workers.get(&provisional.worker()).cloned(), charge);
-            drop(groups);
-            result
-        };
-        let acquired = if let Some(existing) = existing {
-            // The discovery lease pins the verified package index until the
-            // build's shared worker group has acquired it.
-            existing
-                .acquire(verified)
-                .await?
-                .context("resident package lost during retention")?
-        } else {
-            provisional
-        };
-        ensure!(acquired.valid(), NativeLeaseRejected::Expired);
-        let mut groups = self.retained.lock()?;
-        let group = groups
-            .groups
-            .get_mut(&group)
-            .context("unknown or expired native retention group")?;
-        group.touch(owner, self.deadline())?;
-        group.insert_package(Arc::new(acquired), next_bytes);
-        drop(groups);
+        self.retain_verified_lease(
+            group,
+            RetentionCandidate::Discovered(provisional),
+            owner,
+            Group::has_package,
+            Group::insert_package,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -510,12 +501,7 @@ impl NativeSessions {
         group: Ticket,
         owner: crate::PeerId,
     ) -> Result<crate::wire::LeaseRenewal> {
-        self.retained
-            .lock()?
-            .groups
-            .get_mut(&group)
-            .ok_or(NativeLeaseRejected::Expired)?
-            .touch(owner, self.deadline())?;
+        self.with_retention_group(group, owner, |_| Ok(()))?;
         Ok(crate::wire::LeaseRenewal {
             valid_for: self.limits.idle_timeout,
         })
@@ -534,15 +520,9 @@ impl NativeSessions {
             !blobs.is_empty() && blobs.len() <= crate::wire::MAX_SOURCE_BATCH,
             "invalid retained source batch"
         );
-        let mut groups = self.retained.lock()?;
-        let group = groups
-            .groups
-            .get_mut(&group)
-            .context("unknown or expired native retention group")?;
-        group.touch(owner, self.deadline())?;
-        let sources = blobs.iter().map(|&blob| group.source(blob)).collect();
-        drop(groups);
-        sources
+        self.with_retention_group(group, owner, |group| {
+            blobs.iter().map(|&blob| group.source(blob)).collect()
+        })
     }
 
     /// Close a group, releasing all its content pins outside the registry lock.

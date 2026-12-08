@@ -1,3 +1,4 @@
+use sccache_binary_codec::encoding;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -17,15 +18,15 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use bincode::Options;
 use redb::{
-    Database, MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
-    ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction,
+    Database, MultimapTableDefinition, ReadTransaction, ReadableDatabase, ReadableMultimapTable,
+    ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempPath};
 
 use super::{
     ActionFingerprint, ActionKey, ActionMode, BlobEncoding, BlobReader, BlobRef, ContentId,
-    ResultId, ResultManifest, blob_codec, identity::encoding,
+    ResultId, ResultManifest, blob_codec,
 };
 
 mod allocation;
@@ -220,26 +221,6 @@ struct ActionRecord {
     result: ResultId,
 }
 
-/// Distinguish invalid immutable bytes from interrupted streams and storage errors.
-#[derive(Debug)]
-pub enum BlobIntegrityError {
-    Length { expected: u64, actual: u64 },
-    Digest,
-}
-
-impl std::fmt::Display for BlobIntegrityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Length { expected, actual } => {
-                write!(f, "native blob length {actual} differs from {expected}")
-            }
-            Self::Digest => f.write_str("native blob digest mismatch"),
-        }
-    }
-}
-
-impl std::error::Error for BlobIntegrityError {}
-
 /// A verified immutable blob staged for publication.
 ///
 /// Dropping it before publication discards the temporary file. Closed, owner-private paths
@@ -315,7 +296,7 @@ pub struct PhysicalStager {
     synced: bool,
     reservation: space::StagingReservation,
     shared_reservation: bool,
-    ingest: Option<blob_codec::BlobIngest>,
+    ingest: Option<Box<blob_codec::BlobIngest>>,
     encoded: Vec<u8>,
     expected: BlobRef,
     failed: bool,
@@ -358,6 +339,7 @@ impl PhysicalStager {
                     offset: &mut self.written,
                 },
                 bytes,
+                &mut io::sink(),
             );
         self.failed = result.is_err();
         result
@@ -367,7 +349,7 @@ impl PhysicalStager {
     #[must_use = "determines whether processing requires the codec executor"]
     pub fn requires_codec_pool(&self) -> bool {
         self.ingest
-            .as_ref()
+            .as_deref()
             .is_some_and(blob_codec::BlobIngest::requires_codec_pool)
     }
 
@@ -385,7 +367,7 @@ impl PhysicalStager {
             .ingest
             .as_mut()
             .context("native staging codec finalized")?
-            .feed(&mut self.encoded, bytes);
+            .feed(&mut self.encoded, bytes, &mut io::sink());
         self.failed = result.is_err();
         result
     }
@@ -481,16 +463,8 @@ impl PhysicalStager {
         .await
     }
 
-    pub(crate) fn read_from(&mut self, mut reader: impl Read) -> Result<()> {
-        let mut buffer = vec![0_u8; 128 * 1024];
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => return Ok(()),
-                Ok(count) => self.feed(&buffer[..count])?,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+    pub(crate) fn read_from(&mut self, reader: impl Read) -> Result<()> {
+        crate::blob_digest::read_blocks(reader, |bytes| self.feed(bytes))
     }
 
     /// Finish an immutable verified staging file.
@@ -592,17 +566,9 @@ impl StagedBlob {
     }
 
     fn validate_metadata(&self, actual: &fs::Metadata) -> Result<()> {
-        let expected = &self.metadata;
+        use crate::file_version::FileVersion;
         ensure!(
-            actual.is_file()
-                && actual.dev() == expected.dev()
-                && actual.ino() == expected.ino()
-                && actual.len() == expected.len()
-                && actual.mode() == expected.mode()
-                && actual.mtime() == expected.mtime()
-                && actual.mtime_nsec() == expected.mtime_nsec()
-                && actual.ctime() == expected.ctime()
-                && actual.ctime_nsec() == expected.ctime_nsec(),
+            actual.is_file() && FileVersion::from(actual) == FileVersion::from(&self.metadata),
             "native staged content changed before publication"
         );
         Ok(())
@@ -752,6 +718,7 @@ fn release_pin<K: Ord + std::fmt::Debug>(pins: &mut BTreeMap<K, usize>, key: &K)
 }
 
 mod commit_queue;
+mod memo;
 mod publications;
 mod results;
 
@@ -792,7 +759,7 @@ struct Inner {
     pins: Mutex<Pins>,
     package_imports: Mutex<BTreeSet<crate::PackageIdentity>>,
     package_changes: tokio::sync::watch::Sender<()>,
-    tree_flights: trees::TreeFlights,
+    tree_slots: trees::TreeSlots,
     publication_queue: commit_queue::PublicationQueue,
     publications: publications::PublicationWaits,
     space_policy: Option<SpacePolicy>,
@@ -1308,29 +1275,6 @@ impl NativeStore {
         self.inner.space_policy
     }
 
-    /// Reuse a verified, pinned input lease across worker admission and
-    /// execution. A cold identity is verified by the ordinary store lookup.
-    /// No idle lease is owned by this memo; resident immutable views and
-    /// active jobs provide its lifetime.
-    /// # Errors
-    /// Returns an error for invalid content or failed store access.
-    #[cfg(target_os = "linux")]
-    pub fn lookup_resident_tree(&self, id: crate::TreeId) -> Result<Option<Arc<trees::TreeLease>>> {
-        self.resident.lookup_tree(self, id)
-    }
-
-    /// Register a newly acquired indexed input with the worker's resident
-    /// runtime, sharing an existing verified lease if another job owns one.
-    /// # Errors
-    /// Returns an error for an unrelated store or non-indexed lease.
-    #[cfg(target_os = "linux")]
-    pub fn remember_resident_tree(
-        &self,
-        lease: Arc<trees::TreeLease>,
-    ) -> Result<Arc<trees::TreeLease>> {
-        self.resident.remember_tree(self, lease)
-    }
-
     #[cfg(target_os = "linux")]
     pub(crate) fn resident_recipe(
         &self,
@@ -1609,7 +1553,7 @@ impl NativeStore {
             pins: Mutex::new(pins),
             package_imports: Mutex::new(BTreeSet::new()),
             package_changes: tokio::sync::watch::Sender::new(()),
-            tree_flights: trees::TreeFlights::default(),
+            tree_slots: trees::TreeSlots::default(),
             publication_queue: commit_queue::PublicationQueue::default(),
             publications: publications::PublicationWaits::default(),
             space_policy,
@@ -1789,7 +1733,7 @@ impl NativeStore {
             synced: false,
             reservation,
             shared_reservation: true,
-            ingest: Some(ingest),
+            ingest: Some(Box::new(ingest)),
             encoded: Vec::new(),
             expected,
             failed: false,
@@ -1804,6 +1748,49 @@ impl NativeStore {
     pub fn stage_expected(&self, expected: BlobRef, reader: impl Read) -> Result<StagedBlob> {
         self.reserve_staging(self.staging_forecast(expected.size, BlobEncoding::ZstdChunks)?)?
             .stage_expected(expected, reader)
+    }
+
+    pub(crate) fn prepare_content_admission<'a>(
+        &self,
+        existing: &'a mut UploadReservation,
+    ) -> Result<ContentAdmission<'a>> {
+        ensure!(
+            Arc::ptr_eq(&existing.inner, &self.inner),
+            "foreign upload reservation"
+        );
+        let candidates = existing
+            .missing
+            .iter()
+            .map(|blob| (blob.id, blob.size))
+            .collect();
+        let duplicates = self.reserve_blobs(&candidates)?;
+        let ids = || {
+            existing
+                .reserved
+                .iter()
+                .chain(&duplicates.reserved)
+                .copied()
+        };
+        let unsettled = self.inner.has_unsettled(ids())?;
+        // Both sets are disjoint: only previously missing members were
+        // reconsidered. Use one allocation-index snapshot for the closure.
+        let read = self.inner.db.begin_read()?;
+        let allocations = allocation::allocated(&read)?;
+        let allocated = ids().try_fold(0_u64, |sum, id| {
+            let bytes = allocations
+                .get(&id.0)?
+                .context("missing pinned allocation")?
+                .value();
+            sum.checked_add(bytes).context("pinned allocation overflow")
+        })?;
+        drop(allocations);
+        drop(read);
+        Ok(ContentAdmission {
+            existing,
+            duplicates,
+            allocated,
+            unsettled,
+        })
     }
 
     /// Reserve already present content during missing-blob negotiation.
@@ -1862,6 +1849,39 @@ impl NativeStore {
             reservation.missing.sort_unstable_by_key(|blob| blob.id);
         }
         Ok(reservation)
+    }
+
+    /// Recheck only the missing members of a live upload reservation.
+    /// Previously acquired immutable content remains pinned throughout.
+    ///
+    /// # Errors
+    /// Foreign reservation, inconsistent lengths or storage failure.
+    pub async fn refresh_upload(
+        &self,
+        mut reservation: UploadReservation,
+    ) -> Result<UploadReservation> {
+        ensure!(
+            Arc::ptr_eq(&self.inner, &reservation.inner),
+            "reservation store mismatch"
+        );
+        if reservation.missing.is_empty() {
+            return Ok(reservation);
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let candidates = reservation
+                .missing
+                .iter()
+                .map(|blob| (blob.id, blob.size))
+                .collect();
+            let mut newly_resident = store.reserve_blobs(&candidates)?;
+            // The candidates were disjoint from the existing pins. Transfer
+            // their ownership without repinning, sorting or scanning that set.
+            reservation.reserved.append(&mut newly_resident.reserved);
+            reservation.missing = std::mem::take(&mut newly_resident.missing);
+            Ok(reservation)
+        })
+        .await?
     }
 
     fn reserve_indexed_blobs(
@@ -2110,7 +2130,6 @@ impl NativeStore {
         let result = self.admit_capture_members(
             existing,
             staged,
-            &candidates,
             !staged.iter().any(|blob| blob.allocation.provisional()),
         );
         if !allocation::is_pressure(&result) || !self.inner.allocation_policy.deferred() {
@@ -2119,7 +2138,7 @@ impl NativeStore {
         if !self.settle_staging_pressure(staged.iter_mut())? {
             return Err(crate::NativeServiceBusy.into());
         }
-        self.admit_capture_members(existing, staged, &candidates, true)
+        self.admit_capture_members(existing, staged, true)
     }
 
     #[cfg(target_os = "linux")]
@@ -2127,16 +2146,10 @@ impl NativeStore {
         &self,
         existing: &mut UploadReservation,
         staged: &[StagedBlob],
-        candidates: &BTreeMap<ContentId, u64>,
         record_pressure: bool,
     ) -> Result<()> {
-        let duplicates = self.reserve_blobs(candidates)?;
-        let missing: BTreeSet<_> = duplicates.missing().iter().map(|blob| blob.id).collect();
-        let unsettled = existing.unsettled_allocations()? || duplicates.unsettled_allocations()?;
-        let already_present = existing
-            .allocated_bytes()?
-            .checked_add(duplicates.allocated_bytes()?)
-            .context("pinned allocation overflow")?;
+        let pending = self.prepare_content_admission(existing)?;
+        let missing: BTreeSet<_> = pending.missing().iter().map(|blob| blob.id).collect();
         let charges = staged
             .iter()
             .map(|blob| {
@@ -2150,20 +2163,11 @@ impl NativeStore {
             .collect::<Vec<_>>();
         let admission = space::StagingReservation::admit_group(
             self,
-            already_present,
+            pending.allocated(),
             &charges,
             record_pressure,
         );
-        if record_pressure
-            && unsettled
-            && admission
-                .as_ref()
-                .is_err_and(anyhow::Error::is::<crate::StageSpaceTooLarge>)
-        {
-            return Err(crate::NativeServiceBusy.into());
-        }
-        admission?;
-        existing.merge_pins(duplicates)
+        pending.finish(admission, record_pressure)
     }
 
     fn prepare_staging(
@@ -2182,15 +2186,48 @@ impl NativeStore {
                 || staged.iter().all(|blob| blob.reservation.is_admitted()),
             "staged content has no resident admission"
         );
-        let staged: BTreeMap<_, _> = staged
+        // Validate every supplied descriptor even if the root is already resident.
+        // A malformed request must not poison an unrelated queued publication.
+        for blob in &staged {
+            let reference = blob.reference();
+            ensure!(
+                blobs.get(&reference.id) == Some(&reference.size),
+                "unreferenced staged content or content length mismatch"
+            );
+            blob.validate_metadata(&fs::symlink_metadata(&blob.path)?)?;
+        }
+        let staged = staged
             .into_iter()
             .map(|blob| (blob.reference.id, blob))
             .collect();
-        ensure!(
-            staged.keys().all(|id| blobs.contains_key(id)),
-            "unreferenced staged content"
-        );
         Ok(staged)
+    }
+
+    fn preflight_blobs(
+        &self,
+        read: &ReadTransaction,
+        blobs: &BTreeMap<ContentId, u64>,
+        staged: &BTreeMap<ContentId, StagedBlob>,
+        existing_root: bool,
+    ) -> Result<bool> {
+        let live = read.open_table(BLOBS)?;
+        let pending = read.open_table(PENDING_DELETIONS)?;
+        let layouts = read.open_table(BLOB_LAYOUTS)?;
+        let index = BlobIndex {
+            live: &live,
+            pending: &pending,
+            layouts: &layouts,
+        };
+        let mut complete = true;
+        for (&id, &size) in blobs {
+            complete &= index.inspect(
+                &self.inner,
+                BlobRef { id, size },
+                existing_root,
+                staged.get(&id),
+            )? == Attachment::Live;
+        }
+        Ok(complete)
     }
 
     fn attach_blobs(
@@ -2799,29 +2836,41 @@ pub struct UploadReservation {
     missing: Vec<BlobRef>,
 }
 
-impl UploadReservation {
-    // Preserve all resident pins across disjoint or replayed prefetch batches,
-    // with at most one pin per content ID in this delivery.
-    pub(crate) fn merge_pins(&mut self, mut other: Self) -> Result<()> {
-        ensure!(
-            Arc::ptr_eq(&self.inner, &other.inner),
-            "reservation store mismatch"
-        );
-        let mut pins = self.inner.lock_pins()?;
-        self.reserved.append(&mut other.reserved);
-        self.reserved.sort_unstable();
-        self.reserved.dedup_by(|a, b| {
-            if a == b {
-                release_pin(&mut pins.blobs, a);
-                true
-            } else {
-                false
-            }
-        });
-        self.missing.clear();
-        Ok(())
+// A fresh observation owns any newly resident duplicates until the entire
+// staging group is admitted. On refusal those pins are released, while the
+// original reservation remains unchanged and may be retried.
+pub struct ContentAdmission<'a> {
+    existing: &'a mut UploadReservation,
+    duplicates: UploadReservation,
+    allocated: u64,
+    unsettled: bool,
+}
+
+impl ContentAdmission<'_> {
+    pub(crate) const fn allocated(&self) -> u64 {
+        self.allocated
+    }
+    pub(crate) fn missing(&self) -> &[BlobRef] {
+        self.duplicates.missing()
     }
 
+    pub(crate) fn finish(mut self, admission: Result<()>, record_pressure: bool) -> Result<()> {
+        if record_pressure
+            && self.unsettled
+            && admission
+                .as_ref()
+                .is_err_and(anyhow::Error::is::<StageSpaceTooLarge>)
+        {
+            return Err(crate::NativeServiceBusy.into());
+        }
+        admission?;
+        self.existing.reserved.append(&mut self.duplicates.reserved);
+        self.existing.missing.clear();
+        Ok(())
+    }
+}
+
+impl UploadReservation {
     // A group already holds these immutable blobs. Release redundant pins
     // without sorting or traversing its entire accumulated closure.
     pub(crate) fn discard_covered_pins(
@@ -2857,22 +2906,6 @@ impl UploadReservation {
     #[cfg(test)]
     pub(crate) const fn owner_pin_capacity(&self) -> (usize, usize) {
         (self.reserved.len(), self.reserved.capacity())
-    }
-
-    pub(crate) fn unsettled_allocations(&self) -> Result<bool> {
-        self.inner.has_unsettled(self.reserved.iter().copied())
-    }
-
-    pub(crate) fn allocated_bytes(&self) -> Result<u64> {
-        let read = self.inner.db.begin_read()?;
-        let allocations = allocation::allocated(&read)?;
-        self.reserved.iter().try_fold(0_u64, |sum, id| {
-            let bytes = allocations
-                .get(&id.0)?
-                .context("missing pinned allocation")?
-                .value();
-            sum.checked_add(bytes).context("pinned allocation overflow")
-        })
     }
 
     #[must_use = "missing blobs must be uploaded before publication"]
@@ -3044,7 +3077,7 @@ mod history;
 #[cfg(target_os = "linux")]
 mod incremental;
 pub use history::Retirement;
-pub use history::{ResultCatalog, ResultCatalogStats, ResultReceipt};
+pub use history::{ResultCatalog, ResultReceipt};
 mod space;
 use crate::SpacePolicy;
 pub use space::StagingReservation;
@@ -3064,7 +3097,7 @@ pub use packages::{PackageImport, PackagePreparation};
 mod trees;
 #[cfg(target_os = "linux")]
 pub use trees::MountedTree;
-pub use trees::{TreeLease, TreePin};
+pub use trees::{BlobAcquisition, TreeLease, TreePin};
 
 #[cfg(test)]
 mod tests;

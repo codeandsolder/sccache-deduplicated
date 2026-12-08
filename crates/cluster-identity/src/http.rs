@@ -55,10 +55,7 @@ const RENEW: &str = "/api/v1/cluster/renew";
 const PROBE: &str = "/api/v1/cluster/probe";
 
 fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(CONTROL_LIMIT as u64)
-        .reject_trailing_bytes()
+    sccache_binary_codec::encoding().with_limit(CONTROL_LIMIT as u64)
 }
 
 /// Peer metadata derived exclusively from the verified TLS connection.
@@ -542,8 +539,7 @@ async fn decode(
     .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "enrollment body timed out"))?
     .map_err(|_| (StatusCode::BAD_REQUEST, "invalid enrollment body"))?
     .to_bytes();
-    codec()
-        .deserialize(&bytes)
+    sccache_binary_codec::decode(&bytes, CONTROL_LIMIT as u64)
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid enrollment body"))
 }
 

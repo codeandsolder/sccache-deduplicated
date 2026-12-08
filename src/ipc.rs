@@ -6,11 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
-fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .reject_trailing_bytes()
-}
+use sccache_binary_codec::encoding as codec;
 
 pub fn allocate_body(header: [u8; 4]) -> Result<Vec<u8>> {
     let len = usize::try_from(u32::from_be_bytes(header))?;
@@ -29,7 +25,7 @@ pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
         body.len() <= MAX_FRAME_BYTES,
         "IPC frame exceeds {MAX_FRAME_BYTES} bytes"
     );
-    Ok(codec().deserialize(body)?)
+    Ok(sccache_binary_codec::decode(body, MAX_FRAME_BYTES as u64)?)
 }
 
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {

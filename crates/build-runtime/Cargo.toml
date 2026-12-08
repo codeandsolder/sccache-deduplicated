@@ -9,11 +9,13 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+sccache-binary-codec = { path = "../binary-codec" }
+sccache-bounded-io = { path = "../bounded-io" }
 object = { version = "0.41", default-features = false, features = ["read", "std"], optional = true }
 sccache-peer-identity = { path = "../peer-identity" }
 sccache-timing = { path = "../timing" }
 anyhow = "1"
-bincode = "1"
+bincode.workspace = true
 blake3 = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 zstd = { version = "0.14", optional = true }
@@ -21,9 +23,11 @@ gpu-coprocessing = { git = "https://github.com/codeandsolder/gpu-coprocessing-rs
 gpu-coprocessing-nvcomp = { git = "https://github.com/codeandsolder/gpu-coprocessing-rs", rev = "ddeb70850d01119f080f0ca1dfea5d0d774d2a4e", optional = true }
 
 [target.'cfg(unix)'.dependencies]
+sccache-atomic-file = { path = "../atomic-file", optional = true }
 compio-buf = { version = "0.8.3", optional = true }
 compio-driver = { version = "0.12.5", default-features = false, features = ["io-uring", "polling"], optional = true }
 compio-runtime = { version = "0.12.6", optional = true }
+futures = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["sync", "rt", "time", "macros"], optional = true }
 flate2 = { version = "1", optional = true, default-features = false, features = ["zlib-rs"] }
 log = { version = "0.4", optional = true }
@@ -52,9 +56,9 @@ rustix = { version = "1", features = ["termios"] }
 [features]
 default = ["store"]
 archive = ["dep:object"]
-async-io = ["store", "dep:compio-buf", "dep:compio-driver", "dep:compio-runtime", "dep:gpu-coprocessing"]
+async-io = ["store", "dep:compio-buf", "dep:compio-driver", "dep:compio-runtime", "dep:futures", "dep:gpu-coprocessing"]
 gpu-cas = ["async-io", "dep:gpu-coprocessing-nvcomp", "gpu-coprocessing/cuda"]
-mapping = ["dep:tempfile", "dep:log", "dep:libc"]
+mapping = ["dep:sccache-atomic-file", "dep:tempfile", "dep:log", "dep:libc"]
 normalized-discovery = ["dep:nix", "dep:libc", "dep:tempfile", "dep:object"]
 store = ["archive", "mapping", "dep:tokio", "dep:rand", "dep:redb", "dep:flate2", "dep:lzma-rust2", "dep:sha2", "dep:tar", "dep:zstd", "dep:fuser", "dep:libc"]
 

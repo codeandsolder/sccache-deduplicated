@@ -2,7 +2,10 @@
 //! metadata; the authenticated origin sends bytes directly to this worker.
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -10,7 +13,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
-    BlobEncoding, BlobRef, NativeLeaseRejected, NativeServiceBusy, NativeStore,
+    BlobEncoding, BlobRef, ContentId, NativeLeaseRejected, NativeServiceBusy, NativeStore,
     NativeUploadAlreadyStaged, PeerId, PhysicalStager, StagedBlob, TreeId, TreeLease, TreeManifest,
     transfer::Transfer,
     wire::{LeaseRenewal, Ticket, TreeIngressReply, TreeIngressRequest, TreeOffer},
@@ -30,7 +33,7 @@ impl TreeIngressLimits {
             !self.idle_timeout.is_zero()
                 && Instant::now().checked_add(self.idle_timeout).is_some()
                 && self.metadata_bytes > 0
-                && self.concurrent_uploads > 0
+                && (1..=Semaphore::MAX_PERMITS).contains(&self.concurrent_uploads)
                 && self.uploads_per_tree > 0,
             "invalid worker tree ingress bounds"
         );
@@ -123,6 +126,7 @@ pub struct TreeIngress {
     limits: TreeIngressLimits,
     registry: Mutex<Registry>,
     uploads: Arc<Semaphore>,
+    active_uploads: Arc<AtomicUsize>,
 }
 
 impl TreeIngress {
@@ -130,18 +134,48 @@ impl TreeIngress {
     /// Invalid resource limits.
     pub fn new(store: NativeStore, limits: TreeIngressLimits) -> Result<Self> {
         limits.validate()?;
+        Self::with_upload_slots(
+            store,
+            limits,
+            Arc::new(Semaphore::new(limits.concurrent_uploads)),
+        )
+    }
+
+    /// Share the worker's raw staging admission with peer input acquisition.
+    /// The caller owns the semaphore capacity and supplies the same configured
+    /// concurrency as the ingress limits.
+    /// # Errors
+    /// Invalid resource limits.
+    pub fn with_upload_slots(
+        store: NativeStore,
+        limits: TreeIngressLimits,
+        uploads: Arc<Semaphore>,
+    ) -> Result<Self> {
+        limits.validate()?;
         Ok(Self {
             store,
             limits,
             registry: Mutex::default(),
-            uploads: Arc::new(Semaphore::new(limits.concurrent_uploads)),
+            uploads,
+            active_uploads: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    fn upload_slot(&self) -> Result<UploadAdmission> {
+        let permit = Arc::clone(&self.uploads)
+            .try_acquire_owned()
+            .map_err(|_| NativeServiceBusy)?;
+        self.active_uploads.fetch_add(1, Ordering::Relaxed);
+        Ok(UploadAdmission {
+            _permit: permit,
+            active: Arc::clone(&self.active_uploads),
         })
     }
 
     /// Body transfers currently holding worker ingestion capacity.
     #[must_use = "the count describes current ingress pressure"]
     pub fn active_uploads(&self) -> usize {
-        self.limits.concurrent_uploads - self.uploads.available_permits()
+        self.active_uploads.load(Ordering::Relaxed)
     }
 
     fn registry(&self) -> Result<MutexGuard<'_, Registry>> {
@@ -248,7 +282,7 @@ impl TreeIngress {
         };
         // Pin or reserve physical storage without holding either registry or
         // session locks. A cancelled preparation cannot resurrect the ticket.
-        let prepared = self.prepare(manifest, id);
+        let prepared = self.prepare(manifest, id, &blobs);
         let mut state = Self::session(&session)?;
         if let Err(error) = state.touch(self.limits) {
             drop(state);
@@ -273,11 +307,16 @@ impl TreeIngress {
         }
     }
 
-    fn prepare(&self, manifest: TreeManifest, id: TreeId) -> Result<Phase> {
+    fn prepare(
+        &self,
+        manifest: TreeManifest,
+        id: TreeId,
+        blobs: &BTreeMap<ContentId, u64>,
+    ) -> Result<Phase> {
         if let Some(lease) = self.store.lookup_tree(id)? {
             return Ok(Phase::Ready(lease));
         }
-        let transfer = Transfer::new(&self.store, self.store.reserve_tree_upload(&manifest)?)?;
+        let transfer = Transfer::new(&self.store, self.store.reserve_blobs(blobs)?)?;
         Ok(Phase::Pending(Box::new(Pending { manifest, transfer })))
     }
 
@@ -293,9 +332,7 @@ impl TreeIngress {
         encoding: BlobEncoding,
     ) -> Result<(TreeIngressClaim, PhysicalStager)> {
         let mut claim = TreeIngressClaim {
-            _slot: Arc::clone(&self.uploads)
-                .try_acquire_owned()
-                .map_err(|_| NativeServiceBusy)?,
+            _slot: self.upload_slot()?,
             session: self.get(ticket)?,
             blob,
             limits: self.limits,
@@ -572,6 +609,17 @@ impl TreeIngress {
     }
 }
 
+struct UploadAdmission {
+    _permit: OwnedSemaphorePermit,
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for UploadAdmission {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// The body claim is independent of the codec and file I/O. Dropping it
 /// after a failed or cancelled stream immediately releases transfer capacity.
 pub struct TreeIngressClaim {
@@ -580,7 +628,7 @@ pub struct TreeIngressClaim {
     limits: TreeIngressLimits,
     store: NativeStore,
     active: bool,
-    _slot: OwnedSemaphorePermit,
+    _slot: UploadAdmission,
 }
 
 impl TreeIngressClaim {
@@ -666,6 +714,33 @@ mod tests {
         let (claim, mut stage) = service.prepare_upload(ticket, sender, blob, BlobEncoding::Raw)?;
         stage.read_from(bytes)?;
         claim.finish(stage.finish()?)
+    }
+
+    #[test]
+    fn ingress_competes_with_worker_staging_without_counting_it_as_uploads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let slots = Arc::new(Semaphore::new(2));
+        let service = TreeIngress::with_upload_slots(
+            NativeStore::open(dir.path())?,
+            limits(),
+            Arc::clone(&slots),
+        )?;
+        let owner = PeerId::from_digest([1; 32]);
+        let ticket = Ticket(rand::random());
+        let offer = service.offer(ticket, owner, manifest(&[("a", b"alpha")])?)?;
+        let staging = slots.try_acquire_many(2)?;
+        assert_eq!(service.active_uploads(), 0);
+        let rejected = service.prepare_upload(ticket, owner, offer.missing[0], BlobEncoding::Raw);
+        assert!(matches!(rejected, Err(error) if error.is::<NativeServiceBusy>()));
+        drop(staging);
+        let (claim, stage) =
+            service.prepare_upload(ticket, owner, offer.missing[0], BlobEncoding::Raw)?;
+        assert_eq!(service.active_uploads(), 1);
+        assert!(slots.try_acquire_many(2).is_err());
+        drop((claim, stage));
+        assert_eq!(service.active_uploads(), 0);
+        let _staging = slots.try_acquire_many(2)?;
+        Ok(())
     }
 
     #[tokio::test]

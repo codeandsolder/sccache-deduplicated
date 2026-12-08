@@ -1,19 +1,19 @@
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs::File,
     io::{Read, Seek},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
-    time::{Duration, Instant},
+    sync::{Arc, MutexGuard},
 };
 
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
-use redb::{ReadTransaction, ReadableDatabase, ReadableTable};
+use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 
-use super::packages::{PackagePublication, PackageRecord, record_origin};
+use super::packages::PackagePublication;
 use super::{
-    BLOB_PACKAGES, Eviction, Inner, LeasedReader, NativeStore, PACKAGE_ORIGINS, PACKAGES, Pins,
-    Publication, StagedBlob, TREE_PACKAGES, TREES, USAGE, UploadReservation, encoding, release_pin,
+    Eviction, Inner, LeasedReader, NativeStore, Pins, Publication, StagedBlob, TREES, USAGE,
+    UploadReservation, encoding, release_pin,
     space::{Root, UsageRoot},
 };
 use crate::{BlobRef, ContentId, TreeId, TreeManifest, TreeRecipe};
@@ -25,36 +25,75 @@ enum TreeEviction {
     SupersededIncremental,
 }
 
-#[derive(Default)]
-pub(super) struct TreeFlights(Mutex<BTreeMap<TreeId, Weak<TreeFlight>>>);
+mod acquisition;
+pub use acquisition::BlobAcquisition;
+pub(super) use acquisition::TreeSlots;
 
-#[derive(Default)]
-struct TreeFlight {
-    state: Mutex<FlightState>,
-    wake: Condvar,
-    async_wake: tokio::sync::Notify,
+pub(super) struct PreparedTree<'a> {
+    id: TreeId,
+    manifest: Cow<'a, TreeManifest>,
+    blobs: BTreeMap<ContentId, u64>,
+    staged: BTreeMap<ContentId, StagedBlob>,
 }
 
-#[derive(Default)]
-enum FlightState {
-    #[default]
-    Idle,
-    Fetching,
-    Ready(Arc<TreeLease>),
-}
-
-struct FlightOwner(Arc<TreeFlight>);
-
-impl Drop for FlightOwner {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(*state, FlightState::Fetching) {
-            *state = FlightState::Idle;
-        }
-        drop(state);
-        self.0.wake.notify_all();
-        self.0.async_wake.notify_waiters();
+impl<'a> PreparedTree<'a> {
+    pub(super) fn new(
+        store: &NativeStore,
+        manifest: Cow<'a, TreeManifest>,
+        staged: Vec<StagedBlob>,
+    ) -> Result<Self> {
+        let (id, blobs) = manifest.identity_and_blobs()?;
+        let staged = store.prepare_staging(&blobs, staged)?;
+        Ok(Self {
+            id,
+            manifest,
+            blobs,
+            staged,
+        })
     }
+
+    // Reject malformed/incomplete requests before mutating the shared
+    // transaction. A valid request must independently supply missing bytes;
+    // another queued request is not its implicit source of content.
+    pub(super) fn preflight(&self, store: &NativeStore, read: &ReadTransaction) -> Result<bool> {
+        let trees = read.open_table(TREES)?;
+        let exists = tree_exists(&trees, self.id, &self.manifest)?;
+        let complete = store.preflight_blobs(read, &self.blobs, &self.staged, exists)?;
+        Ok(exists && complete)
+    }
+
+    pub(super) fn attach(
+        &mut self,
+        store: &NativeStore,
+        write: &WriteTransaction,
+        publication: &mut Publication,
+    ) -> Result<()> {
+        store.attach_tree(
+            write,
+            self.id,
+            &self.manifest,
+            &self.blobs,
+            std::mem::take(&mut self.staged),
+            publication,
+        )
+    }
+
+    pub(super) fn lease(self, store: &NativeStore) -> Result<TreeLease> {
+        store.lease_prepared_tree(self.id, self.manifest.into_owned(), self.blobs)
+    }
+}
+
+fn tree_exists(
+    trees: &impl ReadableTable<&'static [u8; 32], &'static [u8]>,
+    id: TreeId,
+    manifest: &TreeManifest,
+) -> Result<bool> {
+    let Some(stored) = trees.get(&id.0)? else {
+        return Ok(false);
+    };
+    let stored: TreeManifest = encoding().deserialize(stored.value())?;
+    ensure!(stored == *manifest, "conflicting native tree");
+    Ok(true)
 }
 
 impl NativeStore {
@@ -170,156 +209,11 @@ impl NativeStore {
         self.record_indexed_usage(UsageRoot::Tree(root))
     }
 
-    /// Resolve a tree with one in-flight acquisition per immutable identity.
-    /// Waiting consumers share the published lease; failed producers release
-    /// ownership so another authorized consumer can retry.
-    /// # Errors
-    /// Returns an error for cancellation, invalid acquisition or storage failure.
-    pub fn acquire_tree(
-        &self,
-        id: TreeId,
-        check: impl Fn() -> Result<()>,
-        fetch: impl FnOnce() -> Result<TreeLease>,
-    ) -> Result<(Arc<TreeLease>, bool)> {
-        check()?;
-        if let Some(tree) = self.lookup_tree(id)? {
-            return Ok((Arc::new(tree), true));
-        }
-        let flight = self.tree_flight(id);
-        loop {
-            check()?;
-            let mut state = flight.state.lock().unwrap_or_else(PoisonError::into_inner);
-            match &*state {
-                FlightState::Ready(lease) => return Ok((Arc::clone(lease), true)),
-                FlightState::Idle => {
-                    *state = FlightState::Fetching;
-                    drop(state);
-                    let _owner = FlightOwner(Arc::clone(&flight));
-                    let (lease, reused) = match self.lookup_tree(id)? {
-                        Some(lease) => (lease, true),
-                        None => (fetch()?, false),
-                    };
-                    let lease = self.complete_flight(id, &flight, lease)?;
-                    return Ok((lease, reused));
-                }
-                FlightState::Fetching => {
-                    drop(
-                        flight
-                            .wake
-                            .wait_timeout(state, Duration::from_millis(100))
-                            .unwrap_or_else(PoisonError::into_inner),
-                    );
-                }
-            }
-        }
-    }
-
-    fn tree_flight(&self, id: TreeId) -> Arc<TreeFlight> {
-        let mut flights = self
-            .inner
-            .tree_flights
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        flights.retain(|_, flight| flight.strong_count() > 0);
-        flights.get(&id).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let flight = Arc::new(TreeFlight::default());
-            flights.insert(id, Arc::downgrade(&flight));
-            flight
-        })
-    }
-
-    fn complete_flight(
-        &self,
-        id: TreeId,
-        flight: &TreeFlight,
-        lease: TreeLease,
-    ) -> Result<Arc<TreeLease>> {
-        ensure!(
-            lease.id() == id && Arc::ptr_eq(&lease.inner, &self.inner),
-            "tree acquisition returned unrelated content"
-        );
-        let lease = Arc::new(lease);
-        *flight.state.lock().unwrap_or_else(PoisonError::into_inner) =
-            FlightState::Ready(Arc::clone(&lease));
-        Ok(lease)
-    }
-
-    async fn lookup_tree_async(&self, id: TreeId) -> Result<Option<TreeLease>> {
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || store.lookup_tree(id)).await?
-    }
-
-    /// Share a tree flight with synchronous or asynchronous producers.
-    /// A follower waits for notification, deadline or cancellation, without
-    /// occupying a condition-variable thread. A producer owns the flight
-    /// until its fetch future completes or is dropped.
-    ///
-    /// # Errors
-    /// Returns an error for cancellation, timeout, invalid content or failed acquisition.
-    pub async fn acquire_tree_async<Fut, Cancel>(
-        &self,
-        id: TreeId,
-        deadline: Instant,
-        cancelled: Cancel,
-        fetch: impl FnOnce() -> Fut + Send,
-    ) -> Result<(Arc<TreeLease>, bool)>
-    where
-        Fut: std::future::Future<Output = Result<TreeLease>> + Send,
-        Cancel: std::future::Future<Output = Result<()>> + Send,
-    {
-        ensure!(
-            Instant::now() < deadline,
-            "native tree acquisition deadline exceeded"
-        );
-        let acquire = async {
-            if let Some(tree) = self.lookup_tree_async(id).await? {
-                return Ok((Arc::new(tree), true));
-            }
-            let flight = self.tree_flight(id);
-            loop {
-                let mut notified = std::pin::pin!(flight.async_wake.notified());
-                notified.as_mut().enable();
-                let owner = {
-                    let mut state = flight.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    match &*state {
-                        FlightState::Ready(lease) => return Ok((Arc::clone(lease), true)),
-                        FlightState::Idle => {
-                            *state = FlightState::Fetching;
-                            drop(state);
-                            Some(FlightOwner(Arc::clone(&flight)))
-                        }
-                        FlightState::Fetching => None,
-                    }
-                };
-                if let Some(_owner) = owner {
-                    let (lease, reused) = match self.lookup_tree_async(id).await? {
-                        Some(lease) => (lease, true),
-                        None => (fetch().await?, false),
-                    };
-                    return Ok((self.complete_flight(id, &flight, lease)?, reused));
-                }
-                notified.await;
-            }
-        };
-        tokio::select! {
-            biased;
-            result = cancelled => {
-                result?;
-                anyhow::bail!("native tree acquisition cancelled");
-            }
-            result = tokio::time::timeout_at(deadline.into(), acquire) => {
-                result.context("native tree acquisition deadline exceeded")?
-            }
-        }
-    }
-
     /// Reserve any already available files before negotiating a tree upload.
     ///
     /// # Errors
     /// Returns an error for an invalid manifest or storage failure.
     pub fn reserve_tree_upload(&self, manifest: &TreeManifest) -> Result<UploadReservation> {
-        manifest.validate()?;
         self.reserve_blobs(&manifest.blobs()?)
     }
 
@@ -363,95 +257,25 @@ impl NativeStore {
         staged: Vec<StagedBlob>,
         package: Option<PackagePublication>,
     ) -> Result<TreeId> {
-        let id = manifest.id()?;
-        let blobs = manifest.blobs()?;
-        let staged = self.prepare_staging(&blobs, staged)?;
-        if package.is_none() {
-            let read = self.inner.db.begin_read()?;
-            let trees = read.open_table(TREES)?;
-            if let Some(stored) = trees.get(&id.0)? {
-                let stored: TreeManifest = encoding().deserialize(stored.value())?;
-                ensure!(stored == *manifest, "conflicting native tree");
-                if self.blobs_present(&blobs)? {
-                    self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
-                    return Ok(id);
-                }
-            }
+        let mut prepared = PreparedTree::new(self, Cow::Borrowed(manifest), staged)?;
+        let id = prepared.id;
+        let complete = prepared.preflight(self, &self.inner.db.begin_read()?)?;
+        if package.is_none() && complete {
+            self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
+            return Ok(id);
         }
         let write = self.inner.db.begin_write()?;
         let mut publication = Publication::default();
-        self.attach_tree(&write, id, manifest, &blobs, staged, &mut publication)?;
-        {
-            if let Some(PackagePublication {
-                key: package,
-                source,
-                original,
-                origin,
-            }) = package
-            {
-                let mut packages = write.open_table(PACKAGES)?;
-                let previous = packages
-                    .get(&package.0)?
-                    .map(|entry| encoding().deserialize::<PackageRecord>(entry.value()))
-                    .transpose()?;
-                let expanded_bytes =
-                    manifest.entries.values().try_fold(0_u64, |total, entry| {
-                        let bytes = match entry {
-                            crate::TreeEntry::File { blob, .. } => blob.size,
-                            _ => 0,
-                        };
-                        total
-                            .checked_add(bytes)
-                            .context("original package expanded size overflow")
-                    })?;
-                let mut record = PackageRecord {
-                    source,
-                    tree: id,
-                    archive: original.as_ref().map(StagedBlob::reference),
-                    expanded_bytes,
-                    entry_count: u64::try_from(manifest.entries.len())?,
-                };
-                if let Some(previous) = previous {
-                    ensure!(
-                        previous.source == source
-                            && previous.tree == id
-                            && previous.expanded_bytes == record.expanded_bytes
-                            && previous.entry_count == record.entry_count,
-                        "conflicting upstream package tree"
-                    );
-                    if let Some(archive) = previous.archive {
-                        ensure!(
-                            record.archive.is_none_or(|new| new == archive),
-                            "conflicting upstream package archive"
-                        );
-                        record.archive = Some(archive);
-                        self.inner.check_blob(archive.id, archive.size)?;
-                    } else if let Some(original) = original {
-                        self.attach_package_archive(
-                            &write,
-                            package,
-                            original,
-                            &blobs,
-                            &mut publication,
-                        )?;
-                    }
-                } else if let Some(original) = original {
-                    self.attach_package_archive(
-                        &write,
-                        package,
-                        original,
-                        &blobs,
-                        &mut publication,
-                    )?;
-                }
-                if let Some(origin) = origin {
-                    record_origin(&write, package, &record, &blobs, origin)?;
-                }
-                packages.insert(&package.0, encoding().serialize(&record)?.as_slice())?;
-                write
-                    .open_multimap_table(TREE_PACKAGES)?
-                    .insert(&id.0, &package.0)?;
-            }
+        prepared.attach(self, &write, &mut publication)?;
+        if let Some(package) = package {
+            self.attach_package(
+                &write,
+                package,
+                id,
+                manifest,
+                &prepared.blobs,
+                &mut publication,
+            )?;
         }
         publication.commit(&self.inner, write)?;
         self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
@@ -468,35 +292,10 @@ impl NativeStore {
         publication: &mut Publication,
     ) -> Result<()> {
         let mut trees = write.open_table(TREES)?;
-        let exists = if let Some(stored) = trees.get(&id.0)? {
-            let stored: TreeManifest = encoding().deserialize(stored.value())?;
-            ensure!(stored == *manifest, "conflicting native tree");
-            true
-        } else {
-            false
-        };
+        let exists = tree_exists(&trees, id, manifest)?;
         self.attach_blobs(write, &id.0, blobs, staged, exists, publication)?;
         if !exists {
             trees.insert(&id.0, encoding().serialize(manifest)?.as_slice())?;
-        }
-        Ok(())
-    }
-
-    fn attach_package_archive(
-        &self,
-        write: &redb::WriteTransaction,
-        package: ContentId,
-        original: StagedBlob,
-        contents: &BTreeMap<ContentId, u64>,
-        publication: &mut Publication,
-    ) -> Result<()> {
-        let BlobRef { id, size } = original.reference();
-        let blobs = BTreeMap::from([(id, size)]);
-        let staged = self.prepare_staging(&blobs, vec![original])?;
-        self.attach_blobs(write, &package.0, &blobs, staged, false, publication)?;
-        let mut reverse = write.open_multimap_table(BLOB_PACKAGES)?;
-        for id in contents.keys() {
-            reverse.insert(&id.0, &package.0)?;
         }
         Ok(())
     }
@@ -674,41 +473,9 @@ impl NativeStore {
                 return Ok(Eviction::Missing);
             };
             let manifest: TreeManifest = encoding().deserialize(record.value())?;
-            ensure!(manifest.id()? == id, "invalid indexed tree");
-            let mut packages = write.open_table(PACKAGES)?;
-            let mut reverse = write.open_multimap_table(TREE_PACKAGES)?;
-            let contents = manifest.blobs()?;
-            let mut archive_bytes = 0_u64;
-            for key in reverse.remove_all(&id.0)? {
-                let package = *key?.value();
-                let previous = packages
-                    .remove(&package)?
-                    .context("missing reverse package reference")?;
-                let record: PackageRecord = encoding().deserialize(previous.value())?;
-                ensure!(record.tree == id, "inconsistent package index");
-                let has_origin = write
-                    .open_table(PACKAGE_ORIGINS)?
-                    .remove(&package)?
-                    .is_some();
-                if record.archive.is_some() || has_origin {
-                    let mut by_blob = write.open_multimap_table(BLOB_PACKAGES)?;
-                    for id in contents.keys() {
-                        ensure!(
-                            by_blob.remove(&id.0, &package)?,
-                            "missing original package content reference"
-                        );
-                    }
-                }
-                if let Some(blob) = record.archive {
-                    archive_bytes = archive_bytes
-                        .checked_add(Self::detach_blobs(
-                            &write,
-                            &package,
-                            BTreeMap::from([(blob.id, blob.size)]),
-                        )?)
-                        .context("archive eviction size overflow")?;
-                }
-            }
+            let (actual, contents) = manifest.identity_and_blobs()?;
+            ensure!(actual == id, "invalid indexed tree");
+            let archive_bytes = Self::evict_tree_packages(&write, id, &contents)?;
             archive_bytes
                 .checked_add(Self::detach_blobs(&write, &id.0, contents)?)
                 .context("tree eviction size overflow")?

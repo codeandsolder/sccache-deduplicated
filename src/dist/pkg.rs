@@ -973,48 +973,41 @@ impl InputTreePaths {
 /// Toolchain root relocation is independent of observed filesystem topology.
 #[cfg(target_os = "linux")]
 struct ToolchainRoots {
-    mappings: Vec<(PathBuf, PathBuf)>,
+    mappings: super::roots::RootTable<PathBuf>,
     // Declared installation aliases are resolved before walking physical paths;
     // these aliases themselves are not sandbox entries.
-    aliases: Vec<(PathBuf, PathBuf)>,
+    aliases: super::roots::RootTable<PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
 impl ToolchainRoots {
     const fn new() -> Self {
         Self {
-            mappings: Vec::new(),
-            aliases: Vec::new(),
+            mappings: super::roots::RootTable::new(),
+            aliases: super::roots::RootTable::new(),
         }
     }
 
     fn add(&mut self, local: PathBuf, logical: PathBuf) {
         let real = local.canonicalize().unwrap_or_else(|_| local.clone());
         if real != local {
-            self.aliases.push((local, real.clone()));
-            self.aliases
-                .sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+            self.aliases.insert(local, real.clone());
         }
-        self.mappings.push((real, logical));
-        self.mappings
-            .sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+        self.mappings.insert(real, logical);
     }
 
     fn resolve_alias<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
-        for (alias, real) in &self.aliases {
-            if let Ok(suffix) = path.strip_prefix(alias) {
-                return std::borrow::Cow::Owned(real.join(suffix));
-            }
-        }
-        std::borrow::Cow::Borrowed(path)
+        self.aliases
+            .find(path, [])
+            .map_or(std::borrow::Cow::Borrowed(path), |(_, real, suffix)| {
+                std::borrow::Cow::Owned(real.join(suffix))
+            })
     }
 
     fn map<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
         let path = self.resolve_alias(path);
-        for (local, logical) in &self.mappings {
-            if let Ok(suffix) = path.strip_prefix(local) {
-                return std::borrow::Cow::Owned(logical.join(suffix));
-            }
+        if let Some((_, logical, suffix)) = self.mappings.find(&path, []) {
+            return std::borrow::Cow::Owned(logical.join(suffix));
         }
         path
     }
@@ -1024,7 +1017,7 @@ impl ToolchainRoots {
     }
 
     fn validate_aliases(&self) -> Result<()> {
-        for (alias, expected) in &self.aliases {
+        for (alias, expected) in self.aliases.iter() {
             anyhow::ensure!(
                 alias.canonicalize()? == *expected,
                 "toolchain root alias changed after discovery: {}",

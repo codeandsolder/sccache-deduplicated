@@ -187,36 +187,22 @@ impl NativeSessions {
             !originals.is_empty() && originals.len() <= MAX_SOURCE_BATCH,
             "invalid retained archive batch"
         );
-        let (mut batch, gate) = {
-            let mut groups = self.retained.lock()?;
-            let group = groups
-                .groups
-                .get_mut(&ticket)
-                .context("unknown native retention group")?;
-            group.touch(owner, self.deadline())?;
-            let prepared = (
+        let (mut batch, gate) = self.with_retention_group(ticket, owner, |group| {
+            Ok((
                 ProjectionBatch::prepare(group, originals)?,
                 Arc::clone(&group.add_gate),
-            );
-            drop(groups);
-            prepared
-        };
+            ))
+        })?;
         let derived = batch.derive().await?;
         // Serialize only metadata commitment with result/package additions;
         // the potentially costly owner derivations do not hold this gate.
         let _add = gate.lock().await;
-        let mut groups = self.retained.lock()?;
-        let group = groups
-            .groups
-            .get_mut(&ticket)
-            .context("unknown or expired native retention group")?;
-        group.touch(owner, self.deadline())?;
-        let outcomes = batch.commit(
-            group,
-            derived,
-            u64::try_from(self.limits.max_manifest_cache_bytes)?,
-        )?;
-        drop(groups);
-        Ok(outcomes)
+        self.with_retention_group(ticket, owner, |group| {
+            batch.commit(
+                group,
+                derived,
+                u64::try_from(self.limits.max_manifest_cache_bytes)?,
+            )
+        })
     }
 }

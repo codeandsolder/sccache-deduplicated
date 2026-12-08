@@ -13,106 +13,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::compiler::args::{
-    ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, Argument, FromArg, IntoArg,
-    NormalizedDisposition, PathTransformerFn, SearchableArgInfo,
-};
-use crate::compiler::c::{
-    ArtifactDescriptor, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
-    ParsedArguments,
-};
-use crate::compiler::response_files::ResponseFileExpansion;
-use crate::compiler::{ColorMode, CompilerArguments, Language};
-use crate::errors::Result;
-use crate::mock_command::{CommandCreatorSync, RunCommand};
-use crate::util::{OsStrExt, run_input_output};
-use async_trait::async_trait;
-use log::Level::Trace;
-use std::collections::HashMap;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process;
-
-#[derive(Clone, Debug)]
-pub struct Diab {
-    pub version: Option<String>,
-}
-
-#[async_trait]
-impl CCompilerImpl for Diab {
-    fn kind(&self) -> CCompilerKind {
-        CCompilerKind::Diab
-    }
-    fn plusplus(&self) -> bool {
-        false
-    }
-    fn version(&self) -> Option<String> {
-        self.version.clone()
-    }
-    fn parse_arguments(
-        &self,
-        arguments: &[OsString],
-        cwd: &Path,
-        _env_vars: &[(OsString, OsString)],
-    ) -> CompilerArguments<ParsedArguments> {
-        parse_arguments(arguments, cwd, ARGS)
-    }
-
-    async fn preprocess<T>(&self, context: CPreprocessContext<'_, T>) -> Result<process::Output>
-    where
-        T: CommandCreatorSync,
-    {
-        let CPreprocessContext {
-            creator,
-            executable,
-            parsed_args,
-            cwd,
-            env_vars,
-            ..
-        } = context;
-        let mut cmd = creator.clone().new_command_sync(executable);
-        cmd.arg("-E")
-            .arg(&parsed_args.input)
-            .args(&parsed_args.dependency_args)
-            .args(&parsed_args.preprocessor_args)
-            .args(&parsed_args.common_args)
-            .env_clear()
-            .envs(env_vars.to_vec())
-            .current_dir(cwd);
-
-        if log_enabled!(Trace) {
-            trace!("preprocess: {cmd:?}");
-        }
-        run_input_output(cmd, None).await
-    }
-
-    fn generate_native_command(
-        &self,
-        _context: CCompileContext<'_>,
-    ) -> Result<crate::compiler::NativeCommand> {
-        Err(crate::errors::anyhow!(
-            "compiler has no native worker planner"
-        ))
-    }
-}
-
-ArgData! { pub
-    DoCompilation,
-    Output(PathBuf),
-    PassThrough(OsString),
-    PreprocessorArgument(OsString),
-    PreprocessorArgumentPath(PathBuf),
-    DepArgumentFlag,
-    DepArgument(OsString),
-    DepArgumentPath(PathBuf),
-    TooHardFlag,
-    TooHard(OsString),
-}
-
-use self::ArgData::{
+use crate::compiler::args::{ArgDisposition, ArgInfo, FromArg};
+use crate::compiler::embedded_c::ArgData;
+use crate::compiler::embedded_c::ArgData::{
     DepArgument, DepArgumentFlag, DepArgumentPath, DoCompilation, Output, PassThrough,
     PreprocessorArgument, PreprocessorArgumentPath, TooHard, TooHardFlag,
 };
+use crate::compiler::response_files::ResponseFileExpansion;
+use crate::util::OsStrExt;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 pub static ARGS: &[ArgInfo<ArgData>] = &[
     flag!("-", TooHardFlag),
@@ -154,173 +64,6 @@ pub static ARGS: &[ArgInfo<ArgData>] = &[
     take_arg!("-o", PathBuf, Separated, Output),
     take_arg!("-t", OsString, Separated, PassThrough),
 ];
-
-/// Parse `arguments`, determining whether it is supported.
-///
-/// If any of the entries in `arguments` result in a compilation that
-/// cannot be cached, return `CompilerArguments::CannotCache`.
-/// If the commandline described by `arguments` is not compilation,
-/// return `CompilerArguments::NotCompilation`.
-/// Otherwise, return `CompilerArguments::Ok(ParsedArguments)`, with
-/// the `ParsedArguments` struct containing information parsed from
-/// `arguments`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass argument parser keeps interdependent flag state and ordering visible; splitting would require a state bag threaded through helpers"
-)]
-pub fn parse_arguments<S>(
-    arguments: &[OsString],
-    cwd: &Path,
-    arg_info: S,
-) -> CompilerArguments<ParsedArguments>
-where
-    S: SearchableArgInfo<ArgData>,
-{
-    let mut common_args = vec![];
-    let mut compilation = false;
-    let mut compilation_flag = OsString::new();
-    let mut input_arg = None;
-    let mut multiple_input = false;
-    let mut output_arg = None;
-    let mut preprocessor_args = vec![];
-    let mut dependency_args = vec![];
-
-    // Custom iterator to expand `@` arguments which stand for reading a file
-    // and interpreting it as a list of more arguments.
-    let it = ExpandAtArgs::new(cwd, arguments);
-
-    for arg in ArgsIter::new(it, arg_info) {
-        let arg = try_or_cannot_cache!(arg, "argument parse");
-        // Check if the value part of this argument begins with '@'. If so, we either
-        // failed to expand it, or it was a concatenated argument - either way, bail.
-        // We refuse to cache concatenated arguments (like "-include@foo") because they're a
-        // mess. See https://github.com/mozilla/sccache/issues/150#issuecomment-318586953
-        match arg {
-            Argument::WithValue(
-                _,
-                ref v,
-                ArgDisposition::Separated
-                | ArgDisposition::CanBeConcatenated(_)
-                | ArgDisposition::CanBeSeparated(_),
-            ) => {
-                if v.clone().into_arg_os_string().starts_with("@") {
-                    cannot_cache!("@");
-                }
-            }
-            // Empirically, concatenated arguments appear not to interpret '@' as
-            // an include directive, so just continue.
-            Argument::WithValue(_, _, ArgDisposition::Concatenated(_))
-            | Argument::Raw(_)
-            | Argument::UnknownFlag(_)
-            | Argument::Flag(_, _) => {}
-        }
-
-        match arg.get_data() {
-            Some(TooHardFlag | TooHard(_)) => {
-                let Some(flag) = arg.flag_str() else {
-                    cannot_cache!("unsupported compiler option");
-                };
-                cannot_cache!(flag)
-            }
-
-            Some(
-                DepArgument(_)
-                | DepArgumentFlag
-                | DepArgumentPath(_)
-                | PreprocessorArgument(_)
-                | PreprocessorArgumentPath(_)
-                | PassThrough(_),
-            ) => {}
-
-            Some(DoCompilation) => {
-                compilation = true;
-                let Some(flag) = arg.flag_str() else {
-                    cannot_cache!("compilation flag missing");
-                };
-                compilation_flag = OsString::from(flag);
-            }
-            Some(Output(p)) => output_arg = Some(p.clone()),
-            None => match arg {
-                Argument::Raw(ref val) => {
-                    if input_arg.is_some() {
-                        multiple_input = true;
-                    }
-                    input_arg = Some(val.clone());
-                }
-                Argument::UnknownFlag(_) => {}
-                _ => unreachable!(),
-            },
-        }
-        let args = match arg.get_data() {
-            Some(PassThrough(_)) => &mut common_args,
-            Some(DepArgument(_) | DepArgumentFlag | DepArgumentPath(_)) => &mut dependency_args,
-            Some(PreprocessorArgument(_) | PreprocessorArgumentPath(_)) => &mut preprocessor_args,
-            Some(DoCompilation | Output(_)) => continue,
-            Some(TooHardFlag | TooHard(_)) => unreachable!(),
-            None => match arg {
-                Argument::Raw(_) => continue,
-                Argument::UnknownFlag(_) => &mut common_args,
-                _ => unreachable!(),
-            },
-        };
-        // Normalize attributes such as "-I foo", "-D FOO=bar", as
-        // "-Ifoo", "-DFOO=bar", etc. and "-includefoo", "idirafterbar" as
-        // "-include foo", "-idirafter bar", etc.
-        let norm = match arg.flag_str() {
-            Some(s) if s.len() == 2 => NormalizedDisposition::Concatenated,
-            _ => NormalizedDisposition::Separated,
-        };
-        args.extend(arg.normalize(norm).iter_os_strings());
-    }
-
-    // We only support compilation.
-    if !compilation {
-        return CompilerArguments::NotCompilation;
-    }
-    // Can't cache compilations with multiple inputs.
-    if multiple_input {
-        cannot_cache!("multiple input files");
-    }
-    let Some(input) = input_arg else {
-        cannot_cache!("no input file")
-    };
-    let Some(language) = Language::from_file_name(Path::new(&input)) else {
-        cannot_cache!("unknown source language")
-    };
-
-    let output = output_arg.unwrap_or_else(|| Path::new(&input).with_extension("o"));
-
-    let mut outputs = HashMap::new();
-    outputs.insert(
-        "obj",
-        ArtifactDescriptor {
-            path: output,
-            optional: false,
-        },
-    );
-
-    CompilerArguments::Ok(ParsedArguments {
-        input: input.into(),
-        double_dash_input: false,
-        language,
-        compilation_flag,
-        depfile: None,
-        outputs,
-        dependency_args,
-        preprocessor_args,
-        common_args,
-        arch_args: vec![],
-        unhashed_args: vec![],
-        extra_dist_files: vec![],
-        extra_hash_files: vec![],
-        uses_external_assembler: false,
-        msvc_show_includes: false,
-        msvc_explicit_language: false,
-        profile_generate: false,
-        // FIXME: Implement me.
-        color_mode: ColorMode::Auto,
-    })
-}
 
 pub struct ExpandAtArgs<'a> {
     cwd: &'a Path,
@@ -391,11 +134,10 @@ impl Iterator for ExpandAtArgs<'_> {
 
 #[cfg(test)]
 mod test {
-    use super::{ARGS, Diab, Language, OsString, ParsedArguments, parse_arguments};
-    use crate::compiler::c::{ArtifactDescriptor, CCompileContext, CCompilerImpl};
+    use super::OsString;
+    use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, ParsedArguments};
+    use crate::compiler::embedded_c::EmbeddedC;
     use crate::compiler::*;
-    use crate::dist;
-    use crate::test::utils::*;
     use fs::File;
     use fs_err as fs;
     use std::io::Write;
@@ -405,7 +147,7 @@ mod test {
             .into_iter()
             .map(OsString::from)
             .collect::<Vec<_>>();
-        parse_arguments(&args, ".".as_ref(), ARGS)
+        EmbeddedC::Diab { version: None }.parse_arguments(&args, ".".as_ref(), &[])
     }
 
     #[test_case::test_case(true; "explicit output")]
@@ -622,7 +364,7 @@ mod test {
             args
         );
         assert_eq!(
-            parse_arguments(&args, temp.path(), ARGS),
+            EmbeddedC::Diab { version: None }.parse_arguments(&args, temp.path(), &[]),
             CompilerArguments::CannotCache("-@", None)
         );
 
@@ -734,28 +476,5 @@ mod test {
         assert_eq!(preprocessor_args, [] as [std::ffi::OsString; 0]);
         assert_eq!(common_args, [] as [std::ffi::OsString; 0]);
         assert!(!msvc_show_includes);
-    }
-
-    #[test]
-    fn test_compile_simple() {
-        let f = TestFixture::new();
-        let parsed_args = ParsedArguments::test_compile("foo.c", "foo.o", Language::C);
-        let compiler = &f.bins[0];
-        let mut path_transformer = dist::PathTransformer::new();
-        let command = Diab { version: None }.generate_native_command(CCompileContext {
-            path_transformer: &mut path_transformer,
-            executable: compiler,
-            parsed_args: &parsed_args,
-            cwd: f.tempdir.path(),
-            env_vars: &[],
-            native_resolution: None,
-            native_source: false,
-        });
-        assert!(
-            command
-                .unwrap_err()
-                .to_string()
-                .contains("no native worker planner")
-        );
     }
 }

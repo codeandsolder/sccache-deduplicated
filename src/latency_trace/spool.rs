@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -55,18 +55,11 @@ impl Drop for SpoolOwner {
     }
 }
 
-fn sync_directory(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        File::open(path)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        // Windows does not support opening a directory through File::open.
-        // The payload itself is flushed before publication on all platforms.
-        let _ = path;
-        Ok(())
-    }
+fn record_digest(count: [u8; 8], body: &[u8]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&count);
+    hash.update(body);
+    hash.finalize()
 }
 
 fn sequence(name: &str) -> Option<u64> {
@@ -175,20 +168,17 @@ impl Spool {
             .prefix(TEMP_PREFIX)
             .tempfile_in(&self.directory)?;
         let count = count.to_le_bytes();
-        let mut hash = blake3::Hasher::new();
-        hash.update(&count);
-        hash.update(body);
         file.write_all(&count)?;
-        file.write_all(hash.finalize().as_bytes())?;
+        file.write_all(record_digest(count, body).as_bytes())?;
         file.write_all(body)?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(self.path(seq))?;
+        let path = self.path(seq);
+        sccache_atomic_file::create_new_from(&path, sccache_atomic_file::Durability::File, file)?;
         self.records.insert(seq, length);
         self.bytes += length;
         self.next = next;
         // The published record remains in the queue even if the filesystem
         // rejects the directory sync; do not miscount it as discarded.
-        if let Err(error) = sync_directory(&self.directory) {
+        if let Err(error) = sccache_atomic_file::sync_parent(&path) {
             log::warn!("trace spool directory sync failed; record retained: {error}");
         }
         Ok(true)
@@ -211,24 +201,28 @@ impl Spool {
         if length <= HEADER as u64 || length > (HEADER + MAX_BODY) as u64 {
             return Ok(None);
         }
-        let mut bytes = Vec::new();
-        File::open(self.path(seq))?
-            .take(length + 1)
-            .read_to_end(&mut bytes)?;
+        let mut bytes = match sccache_bounded_io::read_file(File::open(self.path(seq))?, length) {
+            Ok(bytes) => bytes,
+            Err(sccache_bounded_io::ReadError::LimitExceeded(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         if u64::try_from(bytes.len())? != length {
             return Ok(None);
         }
-        let count = u64::from_le_bytes(bytes[..8].try_into()?);
-        let mut hash = blake3::Hasher::new();
-        hash.update(&bytes[..8]);
-        hash.update(&bytes[HEADER..]);
-        if count == 0 || hash.finalize().as_bytes() != &bytes[8..HEADER] {
+        let encoded_count = bytes[..8].try_into()?;
+        let count = u64::from_le_bytes(encoded_count);
+        if count == 0
+            || record_digest(encoded_count, &bytes[HEADER..]).as_bytes() != &bytes[8..HEADER]
+        {
             return Ok(None);
         }
+        // Keep the existing allocation for the payload rather than copying
+        // every complete OTLP record into a second heap allocation.
+        bytes.drain(..HEADER);
         Ok(Some(Record {
             sequence: seq,
             count,
-            body: bytes.split_off(HEADER),
+            body: bytes,
         }))
     }
 
@@ -237,10 +231,11 @@ impl Spool {
             .records
             .get(&sequence)
             .context("unknown trace spool record")?;
-        fs::remove_file(self.path(sequence))?;
+        let path = self.path(sequence);
+        fs::remove_file(&path)?;
         self.records.remove(&sequence);
         self.bytes -= length;
-        sync_directory(&self.directory)?;
+        sccache_atomic_file::sync_parent(&path)?;
         Ok(())
     }
 }

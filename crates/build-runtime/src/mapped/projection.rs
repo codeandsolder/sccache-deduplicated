@@ -41,19 +41,21 @@ impl PreparedTree {
     /// archive parsing or reading failed.
     #[cfg(feature = "archive")]
     pub fn project_local_archive(&self, original: BlobRef) -> Result<Option<ReferenceReplacement>> {
-        use super::{PreparedSource, hash_open_source, open_prepared_file};
+        use super::{PreparedSource, hash_open_source};
         use crate::archive::ArchiveProjection;
         use std::{io::Cursor, sync::Arc};
 
-        let Some(source) = self.content.sources.get(&original.id) else {
+        let Some(source) = self
+            .content
+            .0
+            .get(&original.id)
+            .and_then(|source| source.local.as_ref())
+        else {
             return Ok(None);
         };
         match source {
-            PreparedSource::File {
-                primary,
-                alternatives,
-            } => {
-                let mut file = open_prepared_file(primary, alternatives)?;
+            PreparedSource::File(files) => {
+                let mut file = files.open()?;
                 let version = rustix::fs::fstat(&file)?;
                 // Projection omits bytes, so verify the entire original, not
                 // merely the ranges that are subsequently delivered.
@@ -63,13 +65,11 @@ impl PreparedTree {
                 );
                 let projection = ArchiveProjection::derive_verified(original, &mut file)?;
                 crate::source::unchanged(&version, &rustix::fs::fstat(&file)?)?;
-                let primary = primary.clone();
-                let alternatives = alternatives.clone();
-                Ok(projection.map(|projection| {
-                    local_replacement(projection, move || {
-                        open_prepared_file(&primary, &alternatives)
-                    })
-                }))
+                let files = Arc::clone(files);
+                Ok(
+                    projection
+                        .map(|projection| local_replacement(projection, move || files.open())),
+                )
             }
             PreparedSource::Bytes(bytes) => {
                 let projection = ArchiveProjection::derive(original, bytes)?;

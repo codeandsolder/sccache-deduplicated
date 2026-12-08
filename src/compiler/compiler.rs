@@ -22,7 +22,7 @@ use crate::compiler::c::{CCompiler, CCompilerKind};
 use crate::compiler::cicc::Cicc;
 use crate::compiler::clang::Clang;
 use crate::compiler::cudafe::CudaFE;
-use crate::compiler::diab::Diab;
+use crate::compiler::embedded_c::EmbeddedC;
 use crate::compiler::gcc::Gcc;
 use crate::compiler::msvc;
 use crate::compiler::msvc::Msvc;
@@ -31,7 +31,6 @@ use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
 use crate::compiler::ptxas::Ptxas;
 use crate::compiler::rust::{Rust, RustupProxy, discover_rust_sysroot, is_clippy_driver};
-use crate::compiler::tasking_vx::TaskingVX;
 use crate::dist;
 #[cfg(test)]
 use crate::mock_command::exit_status;
@@ -551,10 +550,11 @@ pub trait Compilation: Send {
         path_transformer: &mut dist::PathTransformer,
     ) -> Result<crate::compiler::NativeCommand>;
 
-    /// Replan a projected source action in the caller's original namespace
-    /// when its diagnostics cannot be delivered from the canonical action.
+    /// Replan a canonical action with the original execution contract when
+    /// its result cannot be delivered. A semantic replay can supply the
+    /// original key; coordinate-only replays retain the normal key policy.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_physical_replay(&self) -> Option<Box<dyn Compilation>> {
+    fn native_exact_replay(&self) -> Option<(Box<dyn Compilation>, Option<ContentId>)> {
         None
     }
 
@@ -595,8 +595,8 @@ pub trait Compilation: Send {
         false
     }
 
-    /// The native compiler produces an independent object at a fixed
-    /// sandbox path; the caller's filename is only a delivery destination.
+    /// The native compiler produces an independent primary artifact at a
+    /// fixed sandbox path; the caller's filename is only a delivery destination.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_relocatable_output(&self) -> bool {
         false
@@ -870,8 +870,13 @@ impl CompilerDiscovery {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         if let Some(memo) = &self.native_probes {
-            let invocation =
-                super::probe_memo::Invocation::new(executable, cwd, environment, arguments, source);
+            let invocation = super::probe_memo::Invocation::new(
+                executable,
+                cwd,
+                environment,
+                arguments,
+                source.map(super::probe_memo::ProbeInput::SourceFile),
+            );
             return memo.run(invocation, pool).await.map(Some);
         }
         let _ = (executable, cwd, environment, arguments, source, pool);
@@ -1574,7 +1579,7 @@ compiler_version=__VERSION__
             "diab" => {
                 debug!("Found diab");
                 return CCompiler::new(
-                    Diab {
+                    EmbeddedC::Diab {
                         version: version.clone(),
                     },
                     executable,
@@ -1671,7 +1676,7 @@ compiler_version=__VERSION__
             }
             "tasking_vx" => {
                 debug!("Found Tasking VX");
-                return CCompiler::new(TaskingVX, executable, &pool, discovery)
+                return CCompiler::new(EmbeddedC::TaskingVx, executable, &pool, discovery)
                     .await
                     .map(|c| Box::new(c) as Box<dyn Compiler<T>>);
             }

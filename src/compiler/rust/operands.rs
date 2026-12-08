@@ -170,16 +170,9 @@ pub(super) fn prepare(
                     return None;
                 }
                 let mapped = canonical.to_canonical(&physical);
-                let mut normalized = PathBuf::new();
-                for component in canonical.canonical_cwd(cwd).join(path).components() {
-                    match component {
-                        Component::ParentDir => {
-                            normalized.pop();
-                        }
-                        Component::CurDir => {}
-                        other => normalized.push(other),
-                    }
-                }
+                let normalized = super::super::canonical_paths::lexical_path(
+                    &canonical.canonical_cwd(cwd).join(path),
+                );
                 return (normalized == mapped).then(|| path.to_owned());
             }
             canonical.root_is_known(&physical).then_some(physical)
@@ -230,7 +223,7 @@ mod tests {
         );
         let mut profile = Argument::WithValue(
             "-C",
-            ArgData::CodeGen(super::super::ArgCodegen {
+            ArgData::CodeGen(super::super::ArgOption {
                 opt: "profile_use".into(),
                 value: Some("/work/profile".into()),
             }),

@@ -14,6 +14,7 @@
 
 use super::native_archive::{ArchiveIdentity, ArchiveUse, hash_all_archives};
 use super::rust_native_library::{ArchiveRequest, Library, NativeLibraries};
+use super::rust_query::RustQuery;
 use crate::build_runtime::ContentId;
 use crate::compiler::FileObjectSource;
 use crate::compiler::args::{
@@ -574,10 +575,6 @@ struct ParsedDepFile {
 struct LinkOutputNames {
     omit_dep_info_target: bool,
 }
-type CpuCacheKey = (PathBuf, String, String);
-type CpuProfileCache = std::sync::Mutex<HashMap<CpuCacheKey, String>>;
-type CpuCfgFeatureCache = std::sync::Mutex<HashMap<CpuCacheKey, BTreeSet<String>>>;
-
 /// Parse dependency info from `file`, returning source paths, env-deps and raw text.
 fn parse_dep_file(
     file: &Path,
@@ -987,7 +984,7 @@ impl ParsedArguments {
                 .iter()
                 .filter(|argument| match argument.get_data() {
                     Some(Target(_) | Sysroot(_)) => true,
-                    Some(Unstable(ArgUnstable { opt, .. })) => option_is(opt, "unstable-options"),
+                    Some(Unstable(ArgOption { opt, .. })) => option_is(opt, "unstable-options"),
                     _ => false,
                 })
                 .flat_map(|argument| argument.iter_os_strings()),
@@ -1463,7 +1460,7 @@ fn native_coverage_enabled(arguments: &[Argument<ArgData>]) -> bool {
         .iter()
         .rev()
         .find_map(|arg| match arg.get_data() {
-            Some(CodeGen(ArgCodegen { opt, value })) if option_is(opt, "instrument-coverage") => {
+            Some(CodeGen(ArgOption { opt, value })) if option_is(opt, "instrument-coverage") => {
                 Some(super::rust_key_arguments::coverage_enabled(
                     value.as_deref(),
                 ))
@@ -1503,7 +1500,7 @@ impl RustPathRemapping {
             }
         }
         if let Some(prefix) = arguments.iter().rev().find_map(|arg| match arg.get_data() {
-            Some(Unstable(ArgUnstable { opt, value })) if option_is(opt, "remap-cwd-prefix") => {
+            Some(Unstable(ArgOption { opt, value })) if option_is(opt, "remap-cwd-prefix") => {
                 value.as_deref()
             }
             _ => None,
@@ -1648,28 +1645,44 @@ fn hash_rust_input_group<'a>(
     }
 }
 
-static CPU_PROFILE_CACHE: LazyLock<CpuProfileCache> =
-    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
-static CPU_CFG_FEATURE_CACHE: LazyLock<CpuCfgFeatureCache> =
-    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
-fn native_target_requested(arguments: &[Argument<ArgData>]) -> bool {
-    arguments.iter().rev().find_map(|arg| match arg.get_data() {
-        Some(CodeGen(ArgCodegen { opt, value })) if option_is(opt, "target-cpu") => {
-            Some(value.as_deref() == Some("native"))
-        }
-        _ => None,
-    }) == Some(true)
+#[derive(Clone, Copy)]
+enum NativeCpuField {
+    Target,
+    Tune,
 }
 
-fn native_tune_requested(arguments: &[Argument<ArgData>]) -> bool {
-    arguments.iter().rev().find_map(|arg| match arg.get_data() {
-        Some(Unstable(ArgUnstable { opt, value })) if option_is(opt, "tune-cpu") => {
-            Some(value.as_deref() == Some("native"))
+impl NativeCpuField {
+    fn option(self, data: &ArgData) -> Option<&ArgOption> {
+        match (self, data) {
+            (Self::Target, CodeGen(option)) if option_is(&option.opt, "target-cpu") => Some(option),
+            (Self::Tune, Unstable(option)) if option_is(&option.opt, "tune-cpu") => Some(option),
+            _ => None,
         }
-        _ => None,
-    }) == Some(true)
+    }
+
+    fn requested(self, arguments: &[Argument<ArgData>]) -> bool {
+        arguments
+            .iter()
+            .rev()
+            .find_map(|arg| self.option(arg.get_data()?))
+            .is_some_and(|option| option.value.as_deref() == Some("native"))
+    }
+
+    fn rewrite(self, arguments: &mut [Argument<ArgData>], cpu: &str) -> Option<usize> {
+        let mut last = None;
+        for (index, arg) in arguments.iter_mut().enumerate() {
+            if let Argument::WithValue(_, data, _) = arg
+                && self
+                    .option(data)
+                    .is_some_and(|option| option.value.as_deref() == Some("native"))
+                && let CodeGen(option) | Unstable(option) = data
+            {
+                option.value = Some(cpu.to_owned());
+                last = Some(index);
+            }
+        }
+        last
+    }
 }
 
 /// rustc extracts the first matching macOS fat-archive slice. Built-in
@@ -1755,19 +1768,10 @@ fn rewrite_native_target_cpu(
     let first_user_target_feature = arguments.iter().position(|arg| {
         matches!(
             arg.get_data(),
-            Some(CodeGen(ArgCodegen { opt, .. })) if option_is(opt, "target-feature")
+            Some(CodeGen(ArgOption { opt, .. })) if option_is(opt, "target-feature")
         )
     });
-    let mut last_rewritten_cpu = None;
-    for (index, arg) in arguments.iter_mut().enumerate() {
-        if let Argument::WithValue(_, CodeGen(ArgCodegen { opt, value }), _) = arg
-            && option_is(opt, "target-cpu")
-            && value.as_deref() == Some("native")
-        {
-            *value = Some(baseline_cpu.to_owned());
-            last_rewritten_cpu = Some(index);
-        }
-    }
+    let last_rewritten_cpu = NativeCpuField::Target.rewrite(arguments, baseline_cpu);
 
     if !feature_delta.is_empty() {
         // rustc accumulates target-feature options in command-line order, while
@@ -1780,7 +1784,7 @@ fn rewrite_native_target_cpu(
             insert_at,
             Argument::WithValue(
                 "-C",
-                CodeGen(ArgCodegen {
+                CodeGen(ArgOption {
                     opt: "target-feature".to_owned(),
                     value: Some(feature_delta.to_owned()),
                 }),
@@ -1790,16 +1794,6 @@ fn rewrite_native_target_cpu(
     }
 }
 
-fn rewrite_native_tune_cpu(arguments: &mut [Argument<ArgData>], cpu: &str) {
-    for arg in arguments {
-        if let Argument::WithValue(_, Unstable(ArgUnstable { opt, value }), _) = arg
-            && option_is(opt, "tune-cpu")
-            && value.as_deref() == Some("native")
-        {
-            *value = Some(cpu.to_owned());
-        }
-    }
-}
 fn remove_dep_info_emit(arguments: &mut Vec<Argument<ArgData>>) {
     arguments.retain_mut(|argument| {
         if let Argument::WithValue(_, Emit(value), _) = argument {
@@ -1837,7 +1831,7 @@ fn normalize_native_delivery_arguments(arguments: &mut Vec<Argument<ArgData>>) -
             *value = flags.join(",");
             !value.is_empty()
         }
-        Argument::WithValue(_, Unstable(ArgUnstable { opt, .. }), _) => {
+        Argument::WithValue(_, Unstable(ArgOption { opt, .. }), _) => {
             !option_is(opt, "dep-info-omit-d-target")
         }
         _ => true,
@@ -1861,7 +1855,7 @@ fn execution_parallelism_argument(argument: &Argument<ArgData>) -> bool {
                 .and_then(|value| value.parse::<usize>().ok())
                 .is_some()
         }
-        Some(Unstable(ArgUnstable { opt, value })) if option_is(opt, "threads") => value
+        Some(Unstable(ArgOption { opt, value })) if option_is(opt, "threads") => value
             .as_deref()
             .and_then(|value| value.parse::<usize>().ok())
             .is_some(),
@@ -1874,7 +1868,7 @@ fn omit_dep_info_target(arguments: &[Argument<ArgData>]) -> bool {
         .iter()
         .rev()
         .find_map(|argument| match argument.get_data() {
-            Some(Unstable(ArgUnstable { opt, value }))
+            Some(Unstable(ArgOption { opt, value }))
                 if option_is(opt, "dep-info-omit-d-target") =>
             {
                 Some(!matches!(
@@ -1978,58 +1972,6 @@ fn parse_native_profile(llvm_ir: &str) -> Result<String> {
     Ok(format!("{cpu}|{features}"))
 }
 
-async fn cached_cpu_profile<T>(
-    creator: T,
-    executable: &Path,
-    rustc_verbose_version: &str,
-    env_vars: &[(OsString, OsString)],
-    cpu: Option<&str>,
-) -> Result<String>
-where
-    T: CommandCreatorSync,
-{
-    let cpu_key = cpu.unwrap_or("<default>").to_owned();
-    let key = (
-        executable.to_owned(),
-        rustc_verbose_version.to_owned(),
-        cpu_key,
-    );
-    let cached_profile = {
-        let cache = CPU_PROFILE_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.get(&key).cloned()
-    };
-    if let Some(profile) = cached_profile {
-        return Ok(profile);
-    }
-
-    let profile = probe_cpu_profile(creator, executable, env_vars, cpu).await?;
-    let mut cache = CPU_PROFILE_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok(cache.entry(key).or_insert_with(|| profile.clone()).clone())
-}
-
-async fn cached_native_profile<T>(
-    creator: T,
-    executable: &Path,
-    rustc_verbose_version: &str,
-    env_vars: &[(OsString, OsString)],
-) -> Result<String>
-where
-    T: CommandCreatorSync,
-{
-    cached_cpu_profile(
-        creator,
-        executable,
-        rustc_verbose_version,
-        env_vars,
-        Some("native"),
-    )
-    .await
-}
-
 fn parse_cfg_target_features(cfg: &str) -> BTreeSet<String> {
     cfg.lines()
         .filter_map(|line| {
@@ -2038,47 +1980,6 @@ fn parse_cfg_target_features(cfg: &str) -> BTreeSet<String> {
                 .map(str::to_owned)
         })
         .collect()
-}
-
-async fn cached_cpu_cfg_features<T>(
-    mut creator: T,
-    executable: &Path,
-    rustc_verbose_version: &str,
-    env_vars: &[(OsString, OsString)],
-    cpu: Option<&str>,
-) -> Result<BTreeSet<String>>
-where
-    T: CommandCreatorSync,
-{
-    let key = (
-        executable.to_owned(),
-        rustc_verbose_version.to_owned(),
-        cpu.unwrap_or("<default>").to_owned(),
-    );
-    let cached_features = {
-        let cache = CPU_CFG_FEATURE_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.get(&key).cloned()
-    };
-    if let Some(features) = cached_features {
-        return Ok(features);
-    }
-
-    let mut cmd = creator.new_command_sync(executable);
-    cmd.args(&["--print", "cfg"]);
-    if let Some(cpu) = cpu {
-        cmd.args(&["-C"]).arg(format!("target-cpu={cpu}"));
-    }
-    cmd.env_clear().envs(env_vars.to_vec());
-    let output = run_input_output(cmd, None).await?;
-    let cfg = String::from_utf8(output.stdout).context("rustc --print cfg was not UTF-8")?;
-    let features = parse_cfg_target_features(&cfg);
-
-    let mut cache = CPU_CFG_FEATURE_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok(cache.entry(key).or_insert_with(|| features.clone()).clone())
 }
 
 fn explicit_native_feature_delta(
@@ -2102,40 +2003,67 @@ fn native_profile_parts(profile: &str) -> Option<(&str, &str)> {
     (!cpu.is_empty()).then_some((cpu, features))
 }
 
-async fn probe_cpu_profile<T>(
-    mut creator: T,
-    executable: &Path,
-    env_vars: &[(OsString, OsString)],
-    cpu: Option<&str>,
-) -> Result<String>
-where
-    T: CommandCreatorSync,
-{
-    let temp_dir = tempfile::Builder::new()
-        .prefix("sccache-native")
-        .tempdir()
-        .context("Failed to create native-profile temp dir")?;
-    let mut cmd = creator.new_command_sync(executable);
-    cmd.args(&[
-        "-",
-        "--crate-name",
-        "sccache_native_probe",
-        "--crate-type",
-        "lib",
-        "--emit=llvm-ir=-",
-    ]);
-    if let Some(cpu) = cpu {
-        cmd.args(&["-C"]).arg(format!("target-cpu={cpu}"));
-    }
-    cmd.env_clear()
-        .envs(env_vars.to_vec())
-        .current_dir(temp_dir.path());
+#[derive(Clone, Copy)]
+enum CpuQueryKind {
+    Profile,
+    Features,
+}
 
-    let source =
-        b"pub fn sccache_native_probe(x:u64)->u64{x.wrapping_mul(17).rotate_left(9)}\n".to_vec();
-    let output = run_input_output(cmd, Some(source)).await?;
-    let llvm_ir = String::from_utf8(output.stdout).context("native probe LLVM IR was not UTF-8")?;
-    parse_native_profile(&llvm_ir)
+impl RustQuery<'_> {
+    async fn profile<T: CommandCreatorSync>(
+        &self,
+        creator: T,
+        cpu: Option<&str>,
+    ) -> Result<String> {
+        parse_native_profile(&self.query(creator, cpu, CpuQueryKind::Profile).await?)
+    }
+
+    async fn features<T: CommandCreatorSync>(
+        &self,
+        creator: T,
+        cpu: Option<&str>,
+    ) -> Result<BTreeSet<String>> {
+        Ok(parse_cfg_target_features(
+            &self.query(creator, cpu, CpuQueryKind::Features).await?,
+        ))
+    }
+
+    async fn query<T: CommandCreatorSync>(
+        &self,
+        creator: T,
+        cpu: Option<&str>,
+        kind: CpuQueryKind,
+    ) -> Result<String> {
+        let (arguments, source): (&[&str], Option<&[u8]>) = match kind {
+            CpuQueryKind::Profile => (
+                &[
+                    "-",
+                    "--crate-name",
+                    "sccache_native_probe",
+                    "--crate-type",
+                    "lib",
+                    "--emit=llvm-ir=-",
+                ],
+                Some(
+                    b"pub fn sccache_native_probe(x:u64)->u64{x.wrapping_mul(17).rotate_left(9)}\n",
+                ),
+            ),
+            CpuQueryKind::Features => (&["--print", "cfg"], None),
+        };
+        let mut arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        if let Some(cpu) = cpu {
+            arguments.extend(["-C".into(), format!("target-cpu={cpu}").into()]);
+        }
+        let output = self
+            .run(
+                creator,
+                arguments,
+                source.map(<[u8]>::to_vec),
+                cpu == Some("native"),
+            )
+            .await?;
+        String::from_utf8(output.stdout).context("Rust CPU probe output was not UTF-8")
+    }
 }
 
 pub(super) async fn discover_rust_sysroot<T: CommandCreatorSync>(
@@ -2646,17 +2574,17 @@ impl IntoArg for ArgLinkPath {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct ArgCodegen {
+struct ArgOption {
     opt: String,
     value: Option<String>,
 }
-impl FromArg for ArgCodegen {
+impl FromArg for ArgOption {
     fn process(arg: OsString) -> ArgParseResult<Self> {
         let (opt, value) = split_os_string_arg(arg, "=")?;
         Ok(Self { opt, value })
     }
 }
-impl IntoArg for ArgCodegen {
+impl IntoArg for ArgOption {
     fn into_arg_os_string(self) -> OsString {
         let Self { opt, value } = self;
         if let Some(value) = value {
@@ -2669,36 +2597,6 @@ impl IntoArg for ArgCodegen {
         self.into_arg_os_string()
             .into_string()
             .map_err(super::args::ArgToStringError::InvalidUnicode)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct ArgUnstable {
-    opt: String,
-    value: Option<String>,
-}
-impl FromArg for ArgUnstable {
-    fn process(arg: OsString) -> ArgParseResult<Self> {
-        let (opt, value) = split_os_string_arg(arg, "=")?;
-        Ok(Self { opt, value })
-    }
-}
-impl IntoArg for ArgUnstable {
-    fn into_arg_os_string(self) -> OsString {
-        let Self { opt, value } = self;
-        if let Some(value) = value {
-            make_os_string!(opt, "=", value)
-        } else {
-            make_os_string!(opt)
-        }
-    }
-    fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        let Self { opt, value } = self;
-        Ok(if let Some(value) = value {
-            format!("{opt}={}", value.into_arg_string(transformer)?)
-        } else {
-            opt
-        })
     }
 }
 
@@ -2782,10 +2680,10 @@ ArgData! {
     CrateName(String),
     CrateType(ArgCrateTypes),
     OutDir(PathBuf),
-    CodeGen(ArgCodegen),
+    CodeGen(ArgOption),
     PassThrough(OsString),
     Target(ArgTarget),
-    Unstable(ArgUnstable),
+    Unstable(ArgOption),
 }
 
 use self::ArgData::{
@@ -2806,7 +2704,7 @@ static ARGS: &[ArgInfo<ArgData>] = &[
     take_arg!("--cap-lints", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--cfg", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--check-cfg", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--codegen", ArgCodegen, CanBeSeparated(b'='), CodeGen),
+    take_arg!("--codegen", ArgOption, CanBeSeparated(b'='), CodeGen),
     take_arg!("--color", String, CanBeSeparated(b'='), Color),
     take_arg!("--crate-name", String, CanBeSeparated(b'='), CrateName),
     take_arg!(
@@ -2877,14 +2775,14 @@ static ARGS: &[ArgInfo<ArgData>] = &[
     flag!("--version", NotCompilationFlag),
     take_arg!("--warn", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-A", OsString, CanBeSeparated, PassThrough),
-    take_arg!("-C", ArgCodegen, CanBeSeparated, CodeGen),
+    take_arg!("-C", ArgOption, CanBeSeparated, CodeGen),
     take_arg!("-D", OsString, CanBeSeparated, PassThrough),
     take_arg!("-F", OsString, CanBeSeparated, PassThrough),
     take_arg!("-L", ArgLinkPath, CanBeSeparated, LinkPath),
     flag!("-V", NotCompilationFlag),
     flag!("-Vv", NotCompilationFlag),
     take_arg!("-W", OsString, CanBeSeparated, PassThrough),
-    take_arg!("-Z", ArgUnstable, CanBeSeparated, Unstable),
+    take_arg!("-Z", ArgOption, CanBeSeparated, Unstable),
     flag!("-h", NotCompilationFlag),
     take_arg!("-j", OsString, CanBeSeparated, PassThrough),
     take_arg!("-l", ArgLinkLibrary, CanBeSeparated, LinkLibrary),
@@ -3028,7 +2926,7 @@ fn parse_arguments(
                 path: Some(path), ..
             })) => externs.push(path.clone()),
             Some(Extern(ArgExtern { path: None, .. })) => {}
-            Some(CodeGen(ArgCodegen { opt, value })) => {
+            Some(CodeGen(ArgOption { opt, value })) => {
                 match (opt.replace('_', "-").as_str(), value) {
                     ("extra-filename", Some(value)) => extra_filename = Some(value.to_owned()),
                     ("extra-filename", None) => cannot_cache!("extra-filename"),
@@ -3048,7 +2946,7 @@ fn parse_arguments(
                     (_, _) => (),
                 }
             }
-            Some(Unstable(ArgUnstable { opt, value })) => match value.as_deref() {
+            Some(Unstable(ArgOption { opt, value })) => match value.as_deref() {
                 value if option_is(opt, "packed-bundled-libs") => {
                     native_libraries.packed = !matches!(value, Some("n" | "no" | "off" | "false"));
                 }
@@ -3312,7 +3210,7 @@ fn parse_arguments(
 fn native_link_only_argument(argument: &Argument<ArgData>) -> bool {
     matches!(
         argument.get_data(),
-        Some(CodeGen(ArgCodegen { opt, .. }))
+        Some(CodeGen(ArgOption { opt, .. }))
             if matches!(opt.as_str(), "link-arg" | "link-args" | "link_arg" | "link_args")
     )
 }
@@ -3342,7 +3240,7 @@ pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDisco
             Some(Target(target)) => discovery.target = Some(target.clone().into_arg_os_string()),
             Some(Sysroot(path)) => discovery.sysroot = Some(path.clone()),
             Some(CrateName(name)) => discovery.crate_name = Some(name.clone()),
-            Some(CodeGen(ArgCodegen {
+            Some(CodeGen(ArgOption {
                 opt,
                 value: Some(value),
             })) => match opt.as_str() {
@@ -3652,8 +3550,8 @@ where
                 }
             }
         }
-        let native_target = native_target_requested(&effective_arguments);
-        let native_tune = native_tune_requested(&effective_arguments);
+        let native_target = NativeCpuField::Target.requested(&effective_arguments);
+        let native_tune = NativeCpuField::Tune.requested(&effective_arguments);
         let native_requested = native_target || native_tune;
         // An explicit sysroot is a caller-selected namespace, not the
         // installed compiler's implicit sysroot. Preserve its physical spelling.
@@ -3669,15 +3567,17 @@ where
         crate::server::activity::compiler_details(&self.version, &self.host, &target);
         let named_target = if explicit_target.is_none() && target != self.host {
             let unstable_options = effective_arguments.iter().any(|arg| {
-                matches!(arg.get_data(), Some(Unstable(ArgUnstable { opt, .. })) if opt == "unstable-options")
+                matches!(arg.get_data(), Some(Unstable(ArgOption { opt, .. })) if opt == "unstable-options")
             });
             super::rust_target::TargetQuery {
                 creator,
-                executable: &self.executable,
+                query: RustQuery {
+                    executable: &self.executable,
+                    cwd: &cwd,
+                    environment: &env_vars,
+                    pool,
+                },
                 target: &target,
-                compiler_digests: &compiler_shlibs_digests,
-                cwd: &cwd,
-                environment: &env_vars,
                 sysroot: explicit_sysroot.as_deref(),
                 crate_name: &self.parsed_args.crate_name,
                 unstable_options,
@@ -3706,7 +3606,7 @@ where
                     .iter()
                     .rev()
                     .find_map(|argument| match argument.get_data() {
-                        Some(CodeGen(ArgCodegen { opt, value })) if opt == "dlltool" => {
+                        Some(CodeGen(ArgOption { opt, value })) if opt == "dlltool" => {
                             value.as_deref()
                         }
                         _ => None,
@@ -3735,17 +3635,19 @@ where
             }
         };
 
+        let cpu_queries = RustQuery {
+            executable: &self.executable,
+            cwd: &cwd,
+            environment: &env_vars,
+            pool,
+        };
         let resolved_native_profile = if native_requested {
             let profile = if let Some(profile) = self.native_profile.as_ref() {
                 profile.clone()
             } else {
-                match cached_native_profile(
-                    (*creator).clone(),
-                    &self.executable,
-                    &self.version,
-                    &env_vars,
-                )
-                .await
+                match cpu_queries
+                    .profile((*creator).clone(), Some("native"))
+                    .await
                 {
                     Ok(profile) => profile,
                     Err(error) => {
@@ -3776,34 +3678,17 @@ where
                 && let Some((cpu, _llvm_features)) = native_profile_parts(profile)
             {
                 if native_target {
-                    let native_features = cached_cpu_cfg_features(
-                        (*creator).clone(),
-                        &self.executable,
-                        &self.version,
-                        &env_vars,
-                        Some("native"),
-                    )
-                    .await;
-                    let baseline_profile = cached_cpu_profile(
-                        (*creator).clone(),
-                        &self.executable,
-                        &self.version,
-                        &env_vars,
-                        None,
-                    )
-                    .await;
+                    let native_features = cpu_queries
+                        .features((*creator).clone(), Some("native"))
+                        .await;
+                    let baseline_profile = cpu_queries.profile((*creator).clone(), None).await;
                     match (native_features, baseline_profile) {
                         (Ok(native_features), Ok(baseline_profile)) => {
                             if let Some((baseline_cpu, _)) = native_profile_parts(&baseline_profile)
                             {
-                                match cached_cpu_cfg_features(
-                                    (*creator).clone(),
-                                    &self.executable,
-                                    &self.version,
-                                    &env_vars,
-                                    Some(baseline_cpu),
-                                )
-                                .await
+                                match cpu_queries
+                                    .features((*creator).clone(), Some(baseline_cpu))
+                                    .await
                                 {
                                     Ok(baseline_features) => {
                                         // Do not send the resolved CPU model itself: a VM or
@@ -3851,7 +3736,7 @@ where
                     // `tune-cpu` changes scheduling choices rather than the ISA.
                     // The native profile already gives us rustc/LLVM's local CPU
                     // name, so use that exact explicit tuning model remotely.
-                    rewrite_native_tune_cpu(&mut effective_arguments, cpu);
+                    let _ = NativeCpuField::Tune.rewrite(&mut effective_arguments, cpu);
                 }
             } else {
                 eligibility.reject("rustc native CPU profile has no explicit CPU name");
@@ -4086,7 +3971,7 @@ where
         // Arbitrary codegen backends can inspect explicit operands after
         // the dependency probe. Keep the opaque extension contract for them.
         let custom_backend = effective_arguments.iter().any(|arg| {
-            matches!(arg.get_data(), Some(Unstable(ArgUnstable { opt, .. })) if option_is(opt, "codegen-backend"))
+            matches!(arg.get_data(), Some(Unstable(ArgOption { opt, .. })) if option_is(opt, "codegen-backend"))
         });
         let known_opaque = has_dynamic_extern || custom_backend;
         let needs_native_libraries = self.parsed_args.emit.contains("link")
@@ -5006,8 +4891,8 @@ where
         m.audit_field("sccache.key.arguments");
         hash_rust_argument_pairs(&mut m, key_arguments.len(), key_arguments.iter());
         m.audit_field("sccache.key.native_cpu");
-        if native_target_requested(&effective_arguments)
-            || native_tune_requested(&effective_arguments)
+        if NativeCpuField::Target.requested(&effective_arguments)
+            || NativeCpuField::Tune.requested(&effective_arguments)
         {
             // Only a command that still asks LLVM to select its native CPU
             // needs host identity. Explicit lowering is already in argv.
@@ -5411,10 +5296,10 @@ where
             for argument in &self.parsed_args.arguments {
                 let value = match argument.get_data() {
                     Some(
-                        CodeGen(ArgCodegen {
+                        CodeGen(ArgOption {
                             value: Some(value), ..
                         })
-                        | Unstable(ArgUnstable {
+                        | Unstable(ArgOption {
                             value: Some(value), ..
                         }),
                     ) => Some(PathBuf::from(value)),
@@ -7029,6 +6914,29 @@ mod test {
     }
 
     #[test]
+    fn native_cpu_queries_do_not_reuse_unverified_process_global_observations() -> Result<()> {
+        let fixture = TestFixture::new();
+        let creator = new_creator();
+        let runtime = single_threaded_runtime();
+        let query = RustQuery {
+            executable: Path::new("rustc"),
+            cwd: fixture.tempdir.path(),
+            environment: &[],
+            pool: runtime.handle(),
+        };
+        for cpu in ["znver2", "znver5"] {
+            let ir = format!(r#"attributes #0 = {{ "target-cpu"="{cpu}" }}"#);
+            next_command(
+                &creator,
+                Ok(MockChild::new(exit_status(0), ir.as_str(), "")),
+            );
+            let result = runtime.block_on(query.profile(creator.clone(), Some("native")))?;
+            assert_eq!(result, format!("{cpu}|"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_parse_native_profile() {
         let ir =
             r#"attributes #0 = { "target-cpu"="znver2" "target-features"="+sse2,+avx2,-avx512f" }"#;
@@ -7061,15 +6969,15 @@ mod test {
     fn test_rewrite_native_target_cpu() {
         let mut args = vec![Argument::WithValue(
             "-C",
-            CodeGen(ArgCodegen {
+            CodeGen(ArgOption {
                 opt: "target-cpu".into(),
                 value: Some("native".into()),
             }),
             ArgDisposition::Separated,
         )];
-        assert!(native_target_requested(&args));
+        assert!(NativeCpuField::Target.requested(&args));
         rewrite_native_target_cpu(&mut args, "x86-64", "+avx2,+sse2");
-        assert!(!native_target_requested(&args));
+        assert!(!NativeCpuField::Target.requested(&args));
         assert_eq!(
             args[0].iter_os_strings().collect::<Vec<_>>(),
             vec![OsString::from("-C"), OsString::from("target-cpu=x86-64")]
@@ -7088,7 +6996,7 @@ mod test {
         let target_feature = |value: &str| {
             Argument::WithValue(
                 "-C",
-                CodeGen(ArgCodegen {
+                CodeGen(ArgOption {
                     opt: "target-feature".into(),
                     value: Some(value.into()),
                 }),
@@ -7098,7 +7006,7 @@ mod test {
         let target_cpu_native = || {
             Argument::WithValue(
                 "-C",
-                CodeGen(ArgCodegen {
+                CodeGen(ArgOption {
                     opt: "target-cpu".into(),
                     value: Some("native".into()),
                 }),
@@ -7114,9 +7022,7 @@ mod test {
             let features = args
                 .iter()
                 .filter_map(|arg| match arg.get_data() {
-                    Some(CodeGen(ArgCodegen { opt, value }))
-                        if option_is(opt, "target-feature") =>
-                    {
+                    Some(CodeGen(ArgOption { opt, value })) if option_is(opt, "target-feature") => {
                         value.clone()
                     }
                     _ => None,
@@ -7130,14 +7036,14 @@ mod test {
     fn test_native_tune_requested() {
         let args = vec![Argument::WithValue(
             "-Z",
-            Unstable(ArgUnstable {
+            Unstable(ArgOption {
                 opt: "tune-cpu".into(),
                 value: Some("native".into()),
             }),
             ArgDisposition::Separated,
         )];
-        assert!(native_tune_requested(&args));
-        assert!(!native_target_requested(&args));
+        assert!(NativeCpuField::Tune.requested(&args));
+        assert!(!NativeCpuField::Target.requested(&args));
     }
 
     #[test]
@@ -7145,34 +7051,28 @@ mod test {
         let codegen = |value: &str| {
             Argument::WithValue(
                 "-C",
-                CodeGen(ArgCodegen {
+                CodeGen(ArgOption {
                     opt: "target-cpu".into(),
                     value: Some(value.into()),
                 }),
                 ArgDisposition::Separated,
             )
         };
-        assert!(!native_target_requested(&[
-            codegen("native"),
-            codegen("znver2")
-        ]));
-        assert!(native_target_requested(&[
-            codegen("znver2"),
-            codegen("native")
-        ]));
+        assert!(!NativeCpuField::Target.requested(&[codegen("native"), codegen("znver2")]));
+        assert!(NativeCpuField::Target.requested(&[codegen("znver2"), codegen("native")]));
 
         let tune = |value: &str| {
             Argument::WithValue(
                 "-Z",
-                Unstable(ArgUnstable {
+                Unstable(ArgOption {
                     opt: "tune-cpu".into(),
                     value: Some(value.into()),
                 }),
                 ArgDisposition::Separated,
             )
         };
-        assert!(!native_tune_requested(&[tune("native"), tune("znver2")]));
-        assert!(native_tune_requested(&[tune("znver2"), tune("native")]));
+        assert!(!NativeCpuField::Tune.requested(&[tune("native"), tune("znver2")]));
+        assert!(NativeCpuField::Tune.requested(&[tune("znver2"), tune("native")]));
     }
 
     #[test]
@@ -7926,7 +7826,7 @@ LLVM version: 15.0.2
             assert_eq!(incremental.incremental, IncrementalMode::WorkerPrivate);
             assert!(incremental.arguments.iter().all(|arg| !matches!(
                 arg.get_data(),
-                Some(CodeGen(ArgCodegen { opt, .. })) if opt == "incremental"
+                Some(CodeGen(ArgOption { opt, .. })) if opt == "incremental"
             )));
         } else {
             assert!(matches!(parsed, CompilerArguments::CannotCache(..)));
@@ -7949,16 +7849,16 @@ LLVM version: 15.0.2
             "-Ztune_cpu=native"
         );
         let mut args = parsed.arguments;
-        assert!(native_target_requested(&args));
-        assert!(native_tune_requested(&args));
+        assert!(NativeCpuField::Target.requested(&args));
+        assert!(NativeCpuField::Tune.requested(&args));
         rewrite_native_target_cpu(&mut args, "x86-64", "+avx2");
-        rewrite_native_tune_cpu(&mut args, "znver2");
-        assert!(!native_target_requested(&args));
-        assert!(!native_tune_requested(&args));
+        let _ = NativeCpuField::Tune.rewrite(&mut args, "znver2");
+        assert!(!NativeCpuField::Target.requested(&args));
+        assert!(!NativeCpuField::Tune.requested(&args));
         let features = args
             .iter()
             .filter_map(|arg| match arg.get_data() {
-                Some(CodeGen(ArgCodegen { opt, value })) if option_is(opt, "target-feature") => {
+                Some(CodeGen(ArgOption { opt, value })) if option_is(opt, "target-feature") => {
                     value.as_deref()
                 }
                 _ => None,
@@ -12252,7 +12152,7 @@ version='2.0.0'
         );
         args.push(Argument::WithValue(
             "-C",
-            CodeGen(ArgCodegen {
+            CodeGen(ArgOption {
                 opt: "instrument_coverage".into(),
                 value: Some("off".into()),
             }),
@@ -12327,7 +12227,7 @@ version='2.0.0'
         let mut args = parsed.arguments;
         args.push(Argument::WithValue(
             "-Z",
-            Unstable(ArgUnstable {
+            Unstable(ArgOption {
                 opt: "remap_cwd_prefix".into(),
                 value: Some("/explicit".into()),
             }),

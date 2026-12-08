@@ -893,14 +893,7 @@ pub fn parse_arguments(
                     ) => &mut preprocessor_args,
                     Some(DepArgumentPath(_) | DepTarget(_) | NeedDepTarget) => &mut dependency_args,
                 };
-                // Normalize attributes such as "-I foo", "-D FOO=bar", as
-                // "-Ifoo", "-DFOO=bar", etc. and "-includefoo", "idirafterbar" as
-                // "-include foo", "-idirafter bar", etc.
-                let norm = match arg.flag_str() {
-                    Some(s) if s.len() == 2 => NormalizedDisposition::Concatenated,
-                    _ => NormalizedDisposition::Separated,
-                };
-                for arg in arg.normalize(norm).iter_os_strings() {
+                for arg in arg.normalize_short_option().iter_os_strings() {
                     append_fn(arg, args);
                 }
             }

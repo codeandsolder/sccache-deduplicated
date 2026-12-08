@@ -10,7 +10,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Read,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -64,18 +63,6 @@ fn sha256(bytes: &[u8]) -> String {
         let _ = write!(result, "{byte:02x}");
     }
     result
-}
-
-fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        u64::try_from(bytes.len())? <= limit,
-        "dashboard asset budget exceeded"
-    );
-    Ok(bytes)
 }
 
 fn archive_name(path: &Path) -> Result<String> {
@@ -154,7 +141,9 @@ impl Assets {
         let mut files = BTreeMap::new();
         let mut remaining = MAX_BYTES;
         for (name, path) in paths {
-            let bytes = read_limited(fs::File::open(path)?, asset_limit(&name, remaining))?;
+            let bytes =
+                sccache_bounded_io::read_file(fs::File::open(path)?, asset_limit(&name, remaining))
+                    .context("read dashboard asset")?;
             account_asset(&name, &bytes, &mut remaining)?;
             files.insert(name, Bytes::from(bytes));
         }
@@ -183,7 +172,8 @@ impl Assets {
             let declared = entry.size();
             let limit = asset_limit(&name, remaining);
             ensure!(declared <= limit, "dashboard asset budget exceeded");
-            let bytes = read_limited(entry, limit)?;
+            let bytes =
+                sccache_bounded_io::read(entry, limit).context("read dashboard archive asset")?;
             ensure!(
                 u64::try_from(bytes.len())? == declared,
                 "truncated dashboard asset"

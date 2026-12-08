@@ -276,7 +276,7 @@ cat > "$root/bin/sha256sum" <<'MOCK'
 #!/bin/bash
 set -eu
 root="$(dirname "$(dirname "$0")")"
-if [[ -e "$root/topology-mode" && "$1" == /proc/*/exe ]]; then
+if [[ -e "$root/topology-mode" && "${*: -1}" == /proc/*/exe ]]; then
     exec /usr/bin/sha256sum "$root/live"
 fi
 exec /usr/bin/sha256sum "$@"

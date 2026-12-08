@@ -57,6 +57,30 @@ pub struct CommandInput {
     pub blob: BlobRef,
 }
 
+// The portable declaration, observed linker invocation and Linux process
+// constructor accept the same native byte domain, not UTF-8 strings.
+pub fn validate_arguments<'a>(arguments: impl IntoIterator<Item = &'a [u8]>) -> Result<()> {
+    ensure!(
+        arguments.into_iter().all(|arg| !arg.contains(&0)),
+        "argument contains NUL"
+    );
+    Ok(())
+}
+
+pub fn validate_environment_entry(name: &[u8], value: &[u8]) -> Result<()> {
+    ensure!(
+        !name.is_empty() && !name.contains(&0) && !name.contains(&b'='),
+        "invalid environment name"
+    );
+    ensure!(!value.contains(&0), "environment value contains NUL");
+    Ok(())
+}
+
+pub fn validate_umask(umask: u32) -> Result<()> {
+    ensure!(umask <= 0o777, "invalid command umask");
+    Ok(())
+}
+
 /// Exact process inputs. Environment values are included in the action
 /// fingerprint but not persisted in the scheduler's action index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,20 +99,13 @@ impl CommandSpec {
     /// # Errors
     /// Returns an error if paths, arguments or environment are invalid.
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.umask <= 0o777, "invalid command umask");
+        validate_umask(self.umask)?;
         self.executable.validate()?;
         self.cwd.validate()?;
         ensure!(self.executable.0 != b"/", "root is not an executable");
-        ensure!(
-            self.arguments.iter().all(|argument| !argument.contains(&0)),
-            "argument contains NUL"
-        );
+        validate_arguments(self.arguments.iter().map(Vec::as_slice))?;
         for (name, value) in &self.environment {
-            ensure!(
-                !name.is_empty() && !name.contains(&0) && !name.contains(&b'='),
-                "invalid environment name"
-            );
-            ensure!(!value.contains(&0), "environment value contains NUL");
+            validate_environment_entry(name, value)?;
         }
         Ok(())
     }

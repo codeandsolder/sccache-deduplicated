@@ -111,6 +111,17 @@ capabilities_satisfy_requirements() {
     done
 }
 
+# Checksum extraction is independent of the displayed filename (which
+# coreutils may escape), and preserves the hashing command's failure status.
+sha256_file() {
+    local output digest
+    output=$(sha256sum -- "$1") || return
+    digest=${output%% *}
+    digest=${digest: -64}
+    [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+    printf '%s\n' "$digest"
+}
+
 managed_processes_match() {
     local expected_hash="$1"
     local service pid running_hash
@@ -118,7 +129,7 @@ managed_processes_match() {
         systemctl is-active --quiet "$service" || continue
         pid="$(systemctl show -p MainPID --value "$service" 2>/dev/null || echo 0)"
         [[ "$pid" =~ ^[1-9][0-9]*$ && -r "/proc/$pid/exe" ]] || return 1
-        running_hash="$(sha256sum "/proc/$pid/exe" 2>/dev/null | awk '{print $1}')"
+        running_hash="$(sha256_file "/proc/$pid/exe" 2>/dev/null)" || return 1
         [[ "$running_hash" == "$expected_hash" ]] || return 1
     done
 }
@@ -569,9 +580,19 @@ interrupt_service() {
 # only the coordinator's activation/recovery command removes the marker.
 protocol_fence=/etc/sccache/update-state/protocol-stopped
 protocol_units() {
-    printf '%s\n' "$SCHEDULER_PROXY_SOCKET" sccache-dist-worker-watchdog.timer \
+    local unit
+    local -A seen=()
+    for unit in "$SCHEDULER_PROXY_SOCKET" sccache-dist-worker-watchdog.timer \
         "$SCHEDULER_PROXY_SERVICE" sccache-dist-worker-watchdog.service \
-        "${CLIENT_SERVICES[@]}" "$DIST_SERVICE" "$SCHEDULER_SERVICE" | awk '!seen[$0]++'
+        "${CLIENT_SERVICES[@]}" "$DIST_SERVICE" "$SCHEDULER_SERVICE"; do
+        # Keep the first occurrence and the dependency/stop order.
+        if [[ -z "$unit" ]]; then
+            printf '\n'
+        elif [[ ! -v 'seen[$unit]' ]]; then
+            seen[$unit]=1
+            printf '%s\n' "$unit"
+        fi
+    done
 }
 protocol_fence_content() {
     printf '# sccache fleet protocol %s\n[Unit]\nConditionPathExists=!%s\n' "$transaction" "$protocol_fence"
@@ -652,7 +673,7 @@ recover_node_topology() {
     expected=$(jq -er .candidate "$plan") || return
     source=$(jq -er .target "$plan") || return
     [[ $(state_read source_sha) == "$source" && $(state_read binary_sha256) == "$expected" &&
-       $(sha256sum "$LIVE" | cut -d ' ' -f1) == "$expected" ]] || return 1
+       $(sha256_file "$LIVE") == "$expected" ]] || return 1
     mapfile -t active < <(jq -er '.active[]' "$plan")
     if [[ "$decision" == commit ]]; then
         [[ "$phase" == activated || "$phase" == committed ]] || return 1
@@ -810,7 +831,7 @@ recover_participant() {
     fi
 
     if [[ -n "$expected" ]]; then
-        [[ $(sha256sum "$LIVE" | cut -d' ' -f1) == "$expected" ]] || return 1
+        [[ $(sha256_file "$LIVE") == "$expected" ]] || return 1
     fi
     if [[ -n "$protocol_transition" ]]; then protocol_allow_start || return 1; fi
     for unit in "${active[@]}"; do
@@ -902,7 +923,7 @@ IFS='|' read -r tag published_at <<< "$release_selection"
 if [[ "$MODE" == apply && -z "$fleet_role" && -r "$state_file" && -x "$LIVE" ]]; then
     managed_tag="$(state_read release_tag)"
     managed_hash="$(state_read binary_sha256)"
-    live_hash="$(sha256sum "$LIVE" | awk '{print $1}')"
+    live_hash="$(sha256_file "$LIVE")"
     managed_kind="$(state_read build | sed -n 's/^build_kind=//p')"
     desired_kind=portable
     native_identity_matches=1
@@ -955,7 +976,7 @@ if [[ -n "$selected_tag" && ( -e "$release_dir/offline-approval.json" || -L "$re
     # fabricated GitHub response. The operator validates ancestry before
     # staging it and explicitly authorizes this exact predecessor.
     approved_predecessor=$(state_read source_sha)
-    approved_manifest=$(sha256sum "$release_dir/SHA256SUMS" | awk '{print $1}')
+    approved_manifest=$(sha256_file "$release_dir/SHA256SUMS")
     published_at=$(jq -er --arg source "${tag#sccache-ci-}" --arg previous "$approved_predecessor" --arg manifest "$approved_manifest" '
         select(.schema == 1 and .source_sha == $source and .previous_source_sha == $previous and .manifest_sha256 == $manifest)
         | .approved_at | select(type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
@@ -963,7 +984,8 @@ if [[ -n "$selected_tag" && ( -e "$release_dir/offline-approval.json" || -L "$re
         echo 'sccache-release-update: offline approval does not match the candidate and installed predecessor' >&2
         exit 1
     }
-    [[ $(state_read binary_sha256) == "$(sha256sum "$LIVE" | awk '{print $1}')" ]] || {
+    installed_digest=$(sha256_file "$LIVE") || exit 1
+    [[ $(state_read binary_sha256) == "$installed_digest" ]] || {
         echo 'sccache-release-update: installed binary differs from predecessor receipt' >&2
         exit 1
     }
@@ -1122,9 +1144,9 @@ if [[ -z "$offline_approval" && -n "$current_sha" && "$current_sha" != "$source_
     }
 fi
 
-candidate_sha="$(sha256sum "$release_dir/sccache" | awk '{print $1}')"
+candidate_sha="$(sha256_file "$release_dir/sccache")"
 live_sha=""
-[[ -x "$LIVE" ]] && live_sha="$(sha256sum "$LIVE" | awk '{print $1}')"
+[[ -x "$LIVE" ]] && live_sha="$(sha256_file "$LIVE")"
 
 echo "release=$tag source_sha=$source_sha published_at=$published_at"
 echo "candidate_sha256=$candidate_sha live_sha256=${live_sha:-missing}"

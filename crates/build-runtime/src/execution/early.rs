@@ -2,8 +2,8 @@
 //! event selects a declared output; its pathname is never opened directly.
 use super::{Capture, OutputLocation};
 use crate::{
-    Artifact, BlobRef, BuildPath, Checkpoint, ContentId, ExecutionSpec, NativeStore, OutputKind,
-    TreeLease, checkpoint::CheckedReader,
+    Artifact, BuildPath, Checkpoint, ExecutionSpec, NativeStore, OutputKind, TreeLease,
+    checkpoint::CheckedReader,
 };
 use anyhow::{Context, Result, ensure};
 use rustix::{
@@ -255,7 +255,7 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
             let Artifact::File { blob, mode } = retained.artifact else {
                 anyhow::bail!("early artifact is not a file");
             };
-            let mut file = self.locations[&name]
+            let file = self.locations[&name]
                 .open(OutputKind::File, true)?
                 .context("missing final early output")?;
             let before = fstat(&file)?;
@@ -271,28 +271,9 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
                 blob.size <= capture.remaining,
                 "native result byte limit exceeded"
             );
-            let mut hasher = blake3::Hasher::new();
-            let mut reader = CheckedReader::new(&mut file, check);
-            let mut buffer = vec![0; 256 * 1024];
-            let mut size = 0u64;
-            loop {
-                let read = reader.read(&mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                size += u64::try_from(read)?;
-                ensure!(size <= blob.size, "early artifact grew before completion");
-                hasher.update(&buffer[..read]);
-            }
-            crate::source::unchanged(&before, &fstat(&file)?)?;
-            let final_blob = BlobRef {
-                id: ContentId(*hasher.finalize().as_bytes()),
-                size,
-            };
-            ensure!(
-                final_blob == blob,
-                "early artifact bytes changed before producer completion"
-            );
+            let final_blob = crate::source::hash_file(&file, &before, check)?;
+            blob.verify(final_blob)
+                .context("early artifact bytes changed before producer completion")?;
             // Content ingested by this capture uses the canonical encoding.
             ensure!(
                 retained.lease.physical_encoding(blob.id)? == NativeStore::physical_encoding(),
@@ -408,7 +389,7 @@ impl MetadataEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CommandSpec, ExecutionRoot, OutputSpec, TreeMetadata, TreeRecipe};
+    use crate::{CommandSpec, ContentId, ExecutionRoot, OutputSpec, TreeMetadata, TreeRecipe};
     use std::{
         io::Write,
         process::{Command, Stdio},

@@ -30,6 +30,12 @@ impl PeerId {
     pub const fn from_digest(digest: [u8; 32]) -> Self {
         Self(digest)
     }
+
+    /// Raw address-independent enrolled key identity.
+    #[must_use = "the bytes identify the enrolled peer"]
+    pub const fn digest(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 impl fmt::Display for PeerId {

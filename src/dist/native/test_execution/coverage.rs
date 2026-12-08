@@ -250,17 +250,12 @@ impl AggregateProfiles {
         output: &Path,
     ) -> Result<()> {
         baseline.validate_profiles(self.subject.context("empty aggregate")?, &self.results)?;
-        let parent = output
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
         let merged = tools.merge(self.levels.iter().flatten().map(NamedTempFile::path))?;
-        let mut destination = NamedTempFile::new_in(parent)?;
-        std::io::copy(&mut File::open(merged.path())?, destination.as_file_mut())?;
-        destination
-            .persist(output)
-            .context("publish aggregate LLVM profile")?;
-        Ok(())
+        sccache_atomic_file::replace(output, sccache_atomic_file::Durability::Atomic, |file| {
+            std::io::copy(&mut File::open(merged.path())?, file.as_file_mut())?;
+            Ok(())
+        })
+        .context("publish aggregate LLVM profile")
     }
 }
 
