@@ -2689,6 +2689,10 @@ fn requires_physical_replay(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep native dispatch, physical replay, and delivery in one orchestration scope"
+)]
 pub(super) async fn compile(
     invocation: NativePreparation,
     preparation: super::preparation::Admission,
