@@ -136,6 +136,7 @@ impl BlobRef {
 }
 
 /// Validate an exact, duplicate-free request against a declared content closure.
+///
 /// A request cannot widen authority or charge the same digest twice.
 /// Empty subsets are valid; operation-specific admission limits are separate.
 ///
