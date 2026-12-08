@@ -184,6 +184,19 @@ impl CompilerInputs {
         Ok(plan)
     }
 
+    /// Run a metadata-only query against precisely this input placement.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn projected_discovery(
+        self,
+        invocation: &crate::build_runtime::sandbox::SandboxInvocation,
+    ) -> Result<std::process::Output> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().join("root");
+        fs::create_dir(&root)?;
+        self.discovery_sandbox(&root)?
+            .discovery_output(Path::new("/usr/bin/bwrap"), invocation)
+    }
+
     #[cfg(target_os = "linux")]
     pub fn into_native_mapping(self) -> Result<crate::build_runtime::MappedTree> {
         Ok(self.into_native_input_plan()?.mapping)
