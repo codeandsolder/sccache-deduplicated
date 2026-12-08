@@ -4,10 +4,11 @@ use super::{
     display_count, rate, timestamp,
 };
 use crate::{
-    AdmissionCounts, Job, MetricSeries, NativeService, NativeTelemetry, Sample, Totals, Worker,
+    AdmissionStats, Job, MetricSeries, NativeTelemetry, Sample, SessionStatus, Totals, Worker,
     styles,
 };
 use leptos::prelude::*;
+use sccache_build::wire::NativeJobPhase;
 
 #[component]
 pub(super) fn NativeStatus(data: DashboardSource, tab: RwSignal<Tab>) -> impl IntoView {
@@ -141,9 +142,9 @@ fn Overview(totals: Memo<Option<Totals>>, history: Memo<Vec<Sample>>) -> impl In
 fn admission_window(
     history: &[Sample],
     now: u64,
-    current: AdmissionCounts,
+    current: AdmissionStats,
     seconds: u64,
-) -> Option<(u64, AdmissionCounts)> {
+) -> Option<(u64, AdmissionStats)> {
     let start = now.checked_sub(seconds)?;
     let baseline = history
         .iter()
@@ -157,12 +158,12 @@ fn admission_window(
     Some((elapsed, current.since(baseline.admission?)?))
 }
 
-fn hit_rate_value(counts: AdmissionCounts) -> Option<f64> {
+fn hit_rate_value(counts: AdmissionStats) -> Option<f64> {
     let total = display_count(counts.hits) + display_count(counts.misses);
     (total > 0.0).then(|| 100.0 * display_count(counts.hits) / total)
 }
 
-fn hit_rate(counts: AdmissionCounts) -> String {
+fn hit_rate(counts: AdmissionStats) -> String {
     hit_rate_value(counts).map_or_else(|| "—".into(), |rate| format!("{rate:.1}%"))
 }
 
@@ -280,7 +281,7 @@ mod admission_tests {
     use super::*;
     #[test]
     fn rolling_window_requires_coverage_and_monotonic_counters() {
-        let counts = AdmissionCounts {
+        let counts = AdmissionStats {
             hits: 9,
             misses: 1,
             ..Default::default()
@@ -288,7 +289,7 @@ mod admission_tests {
         let history = [Sample {
             unix_secs: 99,
             totals: Some(Totals::default()),
-            admission: Some(AdmissionCounts {
+            admission: Some(AdmissionStats {
                 hits: 4,
                 ..Default::default()
             }),
@@ -300,8 +301,8 @@ mod admission_tests {
         assert_eq!(hit_rate(delta), "83.3%");
         assert!(admission_window(&history, 400, counts, 900).is_none());
         assert!(admission_window(&history, 420, counts, 300).is_none());
-        assert!(admission_window(&history, 400, AdmissionCounts::default(), 300).is_none());
-        assert_eq!(hit_rate(AdmissionCounts::default()), "—");
+        assert!(admission_window(&history, 400, AdmissionStats::default(), 300).is_none());
+        assert_eq!(hit_rate(AdmissionStats::default()), "—");
     }
 
     #[test]
@@ -309,7 +310,7 @@ mod admission_tests {
         let sample = |unix_secs, hits, misses| Sample {
             unix_secs,
             totals: Some(Totals::default()),
-            admission: Some(AdmissionCounts {
+            admission: Some(AdmissionStats {
                 hits,
                 misses,
                 ..Default::default()
@@ -486,7 +487,7 @@ fn WorkerCells(worker: Memo<Option<Worker>>, sampled_at: Memo<Option<u64>>) -> i
         native
             .phases
             .iter()
-            .map(|(phase, count)| format!("{}: {count}", phase_label(phase)))
+            .map(|(phase, count)| format!("{}: {count}", phase_label(*phase)))
             .collect::<Vec<_>>()
             .join(" · ")
     });
@@ -523,17 +524,16 @@ fn WorkerCells(worker: Memo<Option<Worker>>, sampled_at: Memo<Option<u64>>) -> i
     }.into_any()
 }
 
-fn phase_label(phase: &str) -> &str {
+const fn phase_label(phase: NativeJobPhase) -> &'static str {
     match phase {
-        "Assigned" => "Assigned",
-        "Queued" => "Queued",
-        "Staging" => "Staging inputs",
-        "Ready" => "Ready to compile",
-        "Executing" => "Compiling",
-        "AwaitingPublication" => "Waiting to publish",
-        "Publishing" => "Publishing outputs",
-        "Terminal" => "Finished",
-        other => other,
+        NativeJobPhase::Assigned => "Assigned",
+        NativeJobPhase::Queued => "Queued",
+        NativeJobPhase::Staging => "Staging inputs",
+        NativeJobPhase::Ready => "Ready to compile",
+        NativeJobPhase::Executing => "Compiling",
+        NativeJobPhase::AwaitingPublication => "Waiting to publish",
+        NativeJobPhase::Publishing => "Publishing outputs",
+        NativeJobPhase::Terminal => "Finished",
     }
 }
 
@@ -605,24 +605,19 @@ fn known_order(a: Option<u64>, b: Option<u64>, descending: bool) -> std::cmp::Or
     }
 }
 
-fn phase_rank(job: &Job) -> u8 {
-    match job.native_phase.as_deref().unwrap_or(&job.state) {
-        "Assigning" | "Assigned" | "Pending" => 0,
-        "Queued" => 1,
-        "Staging" => 2,
-        "Ready" => 3,
-        "Executing" | "Started" => 4,
-        "AwaitingPublication" => 5,
-        "Publishing" => 6,
-        "Terminal" | "Complete" => 7,
-        _ => u8::MAX,
-    }
+fn phase_rank(job: &Job) -> (bool, Option<NativeJobPhase>) {
+    let phase = job.native_phase.or(match job.state.as_str() {
+        "Assigning" | "pending" => Some(NativeJobPhase::Assigned),
+        "ready" => Some(NativeJobPhase::Ready),
+        "started" => Some(NativeJobPhase::Executing),
+        "complete" => Some(NativeJobPhase::Terminal),
+        _ => None,
+    });
+    (phase.is_none(), phase)
 }
 
 fn job_phase(job: &Job) -> &str {
-    job.native_phase
-        .as_deref()
-        .map_or(job.state.as_str(), phase_label)
+    job.native_phase.map_or(job.state.as_str(), phase_label)
 }
 
 fn job_matches(job: &Job, terms: &[&str]) -> bool {
@@ -637,7 +632,8 @@ fn job_matches(job: &Job, terms: &[&str]) -> bool {
         job.state.as_str(),
         job_phase(job),
     ];
-    if let Some(phase) = job.native_phase.as_deref() {
+    let raw_phase = job.native_phase.map(|phase| format!("{phase:?}"));
+    if let Some(phase) = raw_phase.as_deref() {
         fields.push(phase);
     }
     if let Some(description) = &job.description {
@@ -760,7 +756,7 @@ fn JobTable(
 }
 
 fn input_coverage(job: &Job) -> Option<f64> {
-    if job.native_phase.as_deref() == Some("Terminal") {
+    if job.native_phase == Some(NativeJobPhase::Terminal) {
         return None;
     }
     let total = job.description.as_ref()?.input_bytes;
@@ -800,7 +796,7 @@ fn JobCells(job: Memo<Option<Job>>, sampled_at: Memo<Option<u64>>) -> impl IntoV
         </td>
         <td>{row_text(job, |job| job.worker.clone())}<small title=worker_id>{worker_id}</small></td>
         <td>{row_text(job, |job| job.state.clone())}</td>
-        <td>{row_text(job, |job| job.native_phase.as_deref().map_or_else(|| "—".into(), |phase| phase_label(phase).into()))}
+        <td>{row_text(job, |job| job.native_phase.map_or_else(|| "—".into(), |phase| phase_label(phase).into()))}
             <small>{row_text(job, |job| job.native_phase_observed_ns.map_or_else(String::new, |ns| format!("{} at observation",age(std::time::Duration::from_nanos(ns).as_secs_f64()))))}</small>
         </td>
         <td>{row_text(job, move |job| job.assigned_at_ms.map_or_else(|| "—".into(), |then| age_since(sampled_at.get(),then)))}</td>
@@ -817,13 +813,13 @@ fn JobCells(job: Memo<Option<Job>>, sampled_at: Memo<Option<u64>>) -> impl IntoV
 #[cfg(test)]
 mod job_tests {
     use super::*;
-    fn job(id: &str, name: &str, phase: &str, remaining: u64) -> Job {
+    fn job(id: &str, name: &str, phase: NativeJobPhase, remaining: u64) -> Job {
         Job {
             trace_id: None,
             id: id.into(),
             worker: "acer".into(),
             worker_id: "worker-id".into(),
-            state: "Started".into(),
+            state: "started".into(),
             description: Some(crate::JobDescription {
                 executable: "rustc".into(),
                 subject: Some(name.into()),
@@ -832,7 +828,7 @@ mod job_tests {
                 input_bytes: 100,
                 input_blobs: 5,
             }),
-            native_phase: Some(phase.into()),
+            native_phase: Some(phase),
             native_phase_observed_ns: None,
             assigned_at_ms: Some(0),
             state_since_ms: None,
@@ -842,11 +838,38 @@ mod job_tests {
         }
     }
     #[test]
+    fn phase_sort_orders_native_progress_and_scheduler_only_jobs() {
+        let mut pending = job("pending", "serde", NativeJobPhase::Assigned, 0);
+        pending.native_phase = None;
+        pending.state = "pending".into();
+        let mut unknown = pending.clone();
+        unknown.id = "unknown".into();
+        unknown.state = "Missing scheduler state".into();
+        let mut ready = pending.clone();
+        ready.id = "ready".into();
+        ready.state = "ready".into();
+        let jobs = [
+            job("publish", "serde", NativeJobPhase::Publishing, 0),
+            unknown,
+            ready,
+            job("execute", "serde", NativeJobPhase::Executing, 0),
+            pending,
+            job("staging", "serde", NativeJobPhase::Staging, 10),
+        ];
+        assert_eq!(
+            matching_jobs(&jobs, "", "", JobSort::Phase),
+            [
+                "pending", "staging", "ready", "execute", "publish", "unknown"
+            ]
+        );
+    }
+
+    #[test]
     fn search_combines_fields_and_sort_preserves_unknowns() {
         let jobs = [
-            job("1", "serde", "Staging", 10),
-            job("2", "syn", "Executing", 0),
-            job("3", "serde", "Staging", 40),
+            job("1", "serde", NativeJobPhase::Staging, 10),
+            job("2", "syn", NativeJobPhase::Executing, 0),
+            job("3", "serde", NativeJobPhase::Staging, 40),
         ];
         assert_eq!(
             matching_jobs(
@@ -868,9 +891,15 @@ mod job_tests {
         assert!(
             input_coverage(&jobs[0]).is_some_and(|coverage| (coverage - 90.0).abs() < f64::EPSILON)
         );
-        assert_eq!(input_coverage(&job("4", "serde", "Staging", 101)), None);
-        assert_eq!(input_coverage(&job("4", "serde", "Terminal", 0)), None);
-        let mut unknown = job("4", "serde", "Staging", 0);
+        assert_eq!(
+            input_coverage(&job("4", "serde", NativeJobPhase::Staging, 101)),
+            None
+        );
+        assert_eq!(
+            input_coverage(&job("4", "serde", NativeJobPhase::Terminal, 0)),
+            None
+        );
+        let mut unknown = job("4", "serde", NativeJobPhase::Staging, 0);
         unknown.assigned_at_ms = None;
         unknown.remaining_input_bytes = None;
         assert_eq!(
@@ -885,7 +914,7 @@ mod job_tests {
 }
 
 #[component]
-fn ServiceStatus(service: NativeService) -> impl IntoView {
+fn ServiceStatus(service: SessionStatus) -> impl IntoView {
     view! {
         <div class=styles::stats>
             <Stat label="Registered tickets / combined limit" value=format!("{} / {}",service.tickets.map_or_else(||"—".into(),|tickets|tickets.registered.to_string()),service.max_sessions.saturating_mul(2))/>

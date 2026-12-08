@@ -8,7 +8,7 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 
 use super::{Kind, NativeSessions, Phase};
-use crate::CompileReason;
+use crate::{AdmissionStats, CompileReason, ManifestStatus, SessionStatus, TicketStatus};
 
 /// The actual scheduler decision, independent of the client request outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,18 +31,6 @@ impl AdmissionReason {
             Self::MissingInputs => "missing_inputs",
         }
     }
-}
-
-/// Counts completed admission decisions, not compiler completions.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AdmissionStats {
-    pub hits: u64,
-    pub misses: u64,
-    pub refreshes: u64,
-    pub in_flight: u64,
-    pub missing_inputs: u64,
-    pub busy: u64,
-    pub errors: u64,
 }
 
 #[derive(Default)]
@@ -91,38 +79,6 @@ impl NativeSessions {
     pub fn admission_stats(&self) -> AdmissionStats {
         self.admission_counters.snapshot()
     }
-}
-
-/// Registered ticket population. Busy tickets remain counted and their phase
-/// is explicitly unknown, rather than being attributed to a guessed phase.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TicketStatus {
-    pub registered: usize,
-    pub action: usize,
-    pub tree: usize,
-    pub admitting: usize,
-    pub pending: usize,
-    pub publishing: usize,
-    pub ready: usize,
-    pub failed: usize,
-    pub expired: usize,
-    pub busy: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ManifestStatus {
-    pub entries: usize,
-    pub bytes: usize,
-}
-
-/// Best-effort observations of the scheduler's existing service resources.
-/// An unavailable sub-observation means its lock was contended at sample time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionStatus {
-    pub max_sessions: usize,
-    pub manifest_budget_bytes: usize,
-    pub tickets: Option<TicketStatus>,
-    pub manifests: Option<ManifestStatus>,
 }
 
 pub(super) fn observe<T>(mutex: &Mutex<T>) -> Result<Option<MutexGuard<'_, T>>> {

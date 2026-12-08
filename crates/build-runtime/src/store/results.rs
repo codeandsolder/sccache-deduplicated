@@ -7,13 +7,11 @@ use bincode::Options;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use super::{
-    ACTIONS, ActionRecord, Attachment, BLOB_LAYOUTS, BLOBS, BlobIndex, NativeStore,
-    PENDING_DELETIONS, Publication, Published, RESULT_ACTIONS, RESULTS, ResultLease,
-    ResultSnapshot, StagedBlob, duplicate_results, encoding, history, space::UsageRoot,
+    ACTIONS, ActionRecord, BLOB_LAYOUTS, NativeStore, Publication, Published, RESULT_ACTIONS,
+    RESULTS, ResultLease, ResultSnapshot, StagedBlob, duplicate_results, encoding, history,
+    space::UsageRoot,
 };
-use crate::{
-    ActionFingerprint, ActionKey, ActionMode, BlobRef, ContentId, ResultId, ResultManifest,
-};
+use crate::{ActionFingerprint, ActionKey, ActionMode, ContentId, ResultId, ResultManifest};
 
 pub(super) struct PreparedResult<'a> {
     fingerprint: Cow<'a, ActionFingerprint>,
@@ -44,15 +42,6 @@ impl<'a> PreparedResult<'a> {
         let output_identity = duplicate_results::OutputIdentity::new(&manifest)?;
         let blobs = manifest.blobs()?;
         let staged = store.prepare_staging(&blobs, staged)?;
-        // Validate all staged descriptors before entering a shared transaction;
-        // one malformed request must not abort unrelated result publications.
-        for (&id, blob) in &staged {
-            ensure!(
-                blobs.get(&id) == Some(&blob.reference().size),
-                "staged result length mismatch"
-            );
-            blob.validate_metadata(&std::fs::symlink_metadata(&blob.path)?)?;
-        }
         Ok(Self {
             fingerprint,
             manifest,
@@ -103,23 +92,7 @@ impl<'a> PreparedResult<'a> {
         } else {
             false
         };
-        let live = read.open_table(BLOBS)?;
-        let pending = read.open_table(PENDING_DELETIONS)?;
-        let layouts = read.open_table(BLOB_LAYOUTS)?;
-        let index = BlobIndex {
-            live: &live,
-            pending: &pending,
-            layouts: &layouts,
-        };
-        let mut complete = true;
-        for (&id, &size) in &self.blobs {
-            complete &= index.inspect(
-                &store.inner,
-                BlobRef { id, size },
-                existing_result,
-                self.staged.get(&id),
-            )? == Attachment::Live;
-        }
+        let complete = store.preflight_blobs(read, &self.blobs, &self.staged, existing_result)?;
         let unchanged = complete
             && existing_result
             && previous

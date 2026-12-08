@@ -481,7 +481,7 @@ mod tests {
             Err(anyhow::anyhow!("scheduler failed")),
             true,
             Some(NativeTelemetry {
-                admission: Some(crate::AdmissionCounts {
+                admission: Some(crate::AdmissionStats {
                     hits: 17,
                     ..Default::default()
                 }),
