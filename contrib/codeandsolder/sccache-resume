@@ -3,52 +3,44 @@
 # persistent generation changes even if the updater rolls back its binary.
 set -euo pipefail
 
-read_generation() {
-    local state=$1 value
-    IFS= read -r value <"$state" || return 78
-    [[ "$value" =~ ^(ready|updating)\ [a-zA-Z0-9._-]+$ ]] || return 78
-    printf '%s\n' "$value"
+# Both recovery markers have the same token format. Their pending states
+# differ because local maintenance is authoritative while a scheduler
+# transport outage is not an authenticated incarnation change.
+# Return through a caller variable so the watcher does not spawn a subshell
+# for each observation.
+read_state() {
+    local state=$1 pending=$2 _state_line
+    IFS= read -r _state_line <"$state" || return 78
+    [[ "$_state_line" =~ ^(ready|$pending)\ [a-zA-Z0-9._-]+$ ]] || return 78
+    printf -v "$3" '%s' "$_state_line"
 }
 
-wait_generation() {
-    local state=$1 value announced=0
+wait_ready_state() {
+    local state=$1 pending=$2 value announced=0 message
+    case "$pending" in
+        updating) message='sccache: update in progress; waiting to resume' ;;
+        unavailable)
+            [[ -n "$state" ]] || return 0
+            message='sccache: waiting for authenticated scheduler recovery'
+            ;;
+        *) return 64 ;;
+    esac
     while true; do
-        value=$(read_generation "$state") || {
+        if read_state "$state" "$pending" value 2>/dev/null; then
+            if [[ "$value" == ready\ * ]]; then
+                if [[ "$pending" == unavailable ]]; then
+                    printf '%s\n' "${value#ready }"
+                else
+                    printf '%s\n' "$value"
+                fi
+                return 0
+            fi
+        elif [[ "$pending" == updating ]]; then
             printf 'sccache: invalid or missing update generation: %s\n' "$state" >&2
             return 78
-        }
-        if [[ "$value" == ready\ * ]]; then
-            printf '%s\n' "$value"
-            return 0
         fi
         if (( !announced )); then
-            echo 'sccache: update in progress; waiting to resume' >&2
-            announced=1
-        fi
-        sleep .05
-    done
-}
-
-# The submission daemon publishes only authenticated scheduler observations.
-# A transport outage is not an epoch change. Keep the token of the last
-# confirmed process until a new incarnation is authenticated.
-read_scheduler() {
-    local state=$1 value
-    IFS= read -r value <"$state" || return 78
-    [[ "$value" =~ ^(ready|unavailable)\ [a-zA-Z0-9._-]+$ ]] || return 78
-    printf '%s\n' "$value"
-}
-
-wait_scheduler() {
-    local state=$1 value announced=0
-    [[ -n "$state" ]] || return 0
-    while true; do
-        if value=$(read_scheduler "$state" 2>/dev/null) && [[ "$value" == ready\ * ]]; then
-            printf '%s\n' "${value#ready }"
-            return 0
-        fi
-        if (( !announced )); then
-            echo 'sccache: waiting for authenticated scheduler recovery' >&2
+            echo "$message" >&2
             announced=1
         fi
         sleep .05
@@ -57,10 +49,10 @@ wait_scheduler() {
 
 attempt_changed() {
     local state=$1 generation=$2 scheduler_state=$3 scheduler_generation=$4 current
-    if ! IFS= read -r current <"$state" || [[ "$current" != "$generation" ]]; then return 0; fi
+    if ! read_state "$state" updating current || [[ "$current" != "$generation" ]]; then return 0; fi
     if [[ -n "$scheduler_state" ]] &&
-       IFS= read -r current <"$scheduler_state" 2>/dev/null &&
-       [[ "$current" =~ ^(ready|unavailable)\ [a-zA-Z0-9._-]+$ && "${current#* }" != "$scheduler_generation" ]]; then
+       read_state "$scheduler_state" unavailable current 2>/dev/null &&
+       [[ "${current#* }" != "$scheduler_generation" ]]; then
         return 0
     fi
     return 1
@@ -120,8 +112,8 @@ resume_main() {
     [[ ${1:-} == -- && $# -ge 2 ]] || return 64
     shift
     while true; do
-        generation=$(wait_generation "$state") || return
-        scheduler_generation=$(wait_scheduler "$scheduler_state") || return
+        generation=$(wait_ready_state "$state" updating) || return
+        scheduler_generation=$(wait_ready_state "$scheduler_state" unavailable) || return
         # The local updater may have closed admission while the scheduler
         # was reconnecting. Never begin an attempt against mismatched state.
         if attempt_changed "$state" "$generation" "$scheduler_state" "$scheduler_generation"; then continue; fi
@@ -136,7 +128,7 @@ resume_main() {
         # Successful materialization is already committed. Never replay a
         # completed direct compiler invocation just because recovery began.
         if [[ "$mode" == retry ]] && (( rc == 0 )); then return 0; fi
-        current=$(read_generation "$state") || return
+        read_state "$state" updating current || return
         if [[ "$current" == "$generation" ]]; then
             if (( rc == 0 )); then
                 if ! attempt_changed "$state" "$generation" "$scheduler_state" "$scheduler_generation"; then return 0; fi
@@ -144,8 +136,8 @@ resume_main() {
                 # A failed RPC synchronously confirms epoch loss in the daemon.
                 # If that confirmation lost transport, wait for the watch to
                 # authenticate a scheduler before deciding whether to replay.
-                scheduler_current=$(wait_scheduler "$scheduler_state") || return
-                current=$(read_generation "$state") || return
+                scheduler_current=$(wait_ready_state "$scheduler_state" unavailable) || return
+                read_state "$state" updating current || return
                 if [[ "$current" == "$generation" && "$scheduler_current" == "$scheduler_generation" ]]; then return "$rc"; fi
             fi
         fi
@@ -155,7 +147,7 @@ resume_main() {
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 case "${1:-}" in
-    wait) [[ $# == 2 ]] || exit 64; wait_generation "$2" ;;
+    wait) [[ $# == 2 ]] || exit 64; wait_ready_state "$2" updating ;;
     retry|interrupt) resume_main "$@" ;;
     *) echo 'Usage: sccache-resume wait STATE | retry|interrupt STATE [--scheduler-state FILE] -- COMMAND [ARG...]' >&2; exit 64 ;;
 esac
