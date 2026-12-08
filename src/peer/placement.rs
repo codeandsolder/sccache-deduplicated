@@ -74,6 +74,7 @@ pub struct NativeTransferPlan<'a> {
     worker_interfaces: BTreeMap<Peer, InterfaceReport>,
     receiver: Option<&'a (ServerId, ClientDeliveryRates)>,
     remote_fraction: u64,
+    delivery_fractions: BTreeMap<ServerId, u64>,
 }
 
 const fn directional_rate(
@@ -619,6 +620,7 @@ impl<'a> NativeTransferPlan<'a> {
                 send_baseline: BTreeMap::new(),
                 direct_inputs: direct_input_forecasts(servers, requested),
                 remote_fraction: 1_000_000,
+                delivery_fractions: BTreeMap::new(),
             };
         }
         let path_rates = path_rates(servers, &worker_interfaces, &network.interfaces);
@@ -682,11 +684,17 @@ impl<'a> NativeTransferPlan<'a> {
             worker_interfaces,
             receiver,
             remote_fraction: 1_000_000,
+            delivery_fractions: BTreeMap::new(),
         }
     }
 
     pub(super) const fn with_remote_fraction(mut self, fraction: u64) -> Self {
         self.remote_fraction = fraction;
+        self
+    }
+
+    pub(super) fn with_delivery_fractions(mut self, fractions: BTreeMap<ServerId, u64>) -> Self {
+        self.delivery_fractions = fractions;
         self
     }
 
@@ -696,8 +704,15 @@ impl<'a> NativeTransferPlan<'a> {
         let Some((_, rates)) = self.receiver else {
             return 0.0;
         };
-        let full =
-            (u128::from(cost.result_bytes) * u128::from(self.remote_fraction)).div_ceil(1_000_000);
+        let fraction = match worker.principal() {
+            Peer::Worker(producer) => self
+                .delivery_fractions
+                .get(&producer)
+                .copied()
+                .unwrap_or(self.remote_fraction),
+            _ => self.remote_fraction,
+        };
+        let full = (u128::from(cost.result_bytes) * u128::from(fraction)).div_ceil(1_000_000);
         let direct_rate = match worker.principal() {
             Peer::Worker(source) => rates
                 .peers
@@ -1175,7 +1190,12 @@ mod tests {
         let receiver = (requester, rates);
         let plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, Some(&receiver));
         assert_eq!(plan.client_completion(worker(1), cost), 2.0);
-        let plan = plan.with_remote_fraction(250_000);
+        let plan = plan.with_delivery_fractions(BTreeMap::from([(server, 250_000)]));
+        assert_eq!(plan.client_completion(worker(1), cost), 0.5);
+        assert_eq!(plan.client_completion(worker(2), cost), 6.25);
+        let plan = plan
+            .with_delivery_fractions(BTreeMap::new())
+            .with_remote_fraction(250_000);
         assert_eq!(plan.client_completion(worker(1), cost), 0.5);
         assert_eq!(
             plan.with_remote_fraction(0)

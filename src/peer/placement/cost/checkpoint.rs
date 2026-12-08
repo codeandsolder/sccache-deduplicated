@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 const LIMIT: u64 = 16 << 20;
 const INTERVAL: Duration = Duration::from_secs(60);
 
@@ -375,8 +375,8 @@ mod tests {
             expected.result_reservation(scope.platform, class, at)
         );
         assert_eq!(
-            actual.delivery_fraction(scope.peer, profile, at),
-            expected.delivery_fraction(scope.peer, profile, at)
+            actual.delivery_fraction(scope.peer, scope.peer, profile, at),
+            expected.delivery_fraction(scope.peer, scope.peer, profile, at)
         );
     }
 
@@ -431,7 +431,7 @@ mod tests {
         let baseline = ActionCost::baseline(&placement);
         let predicted = book.predict(scope, class, &placement, now);
         let reserved = book.result_reservation(scope.platform, class, now);
-        let delivery = book.delivery_fraction(scope.peer, profile, now);
+        let delivery = book.delivery_fraction(scope.peer, scope.peer, profile, now);
         assert_ne!(predicted, baseline);
         assert!(reserved.is_some_and(|bytes| bytes >= 752));
         assert!(delivery < super::super::receiver::SCALE);
@@ -465,7 +465,7 @@ mod tests {
             predicted
         );
         assert_eq!(
-            restored.delivery_fraction(scope.peer, profile, after_delivery),
+            restored.delivery_fraction(scope.peer, scope.peer, profile, after_delivery),
             super::super::receiver::SCALE
         );
         let expired_wall = wall + u64::try_from(MAX_AGE.as_millis())?;
