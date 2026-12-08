@@ -13,6 +13,7 @@ use axum::{
         sse::{KeepAlive, Sse},
     },
 };
+use futures::TryStreamExt as _;
 use futures::{StreamExt, stream};
 use serde::Deserialize;
 use tokio::sync::{Semaphore, watch};
@@ -326,7 +327,6 @@ async fn get_json<T: serde::de::DeserializeOwned>(source: &Source, url: url::Url
         .send()
         .await?
         .error_for_status()?;
-    use futures::TryStreamExt as _;
     let bytes = sccache_bounded_io::collect(
         response.bytes_stream().map_err(anyhow::Error::from),
         MAX_RESPONSE_BYTES,

@@ -5,6 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use anyhow::{Result, ensure};
 use bincode::Options;
 use btls::x509::X509;
+use futures::TryStreamExt as _;
 use http::{
     Uri,
     uri::{Authority, PathAndQuery, Scheme},
@@ -230,7 +231,6 @@ impl EnrollmentClient {
             .send()
             .await?
             .error_for_status()?;
-        use futures::TryStreamExt as _;
         let bytes = sccache_bounded_io::collect(
             reply.bytes_stream().map_err(anyhow::Error::from),
             CONTROL_LIMIT,
