@@ -295,7 +295,7 @@ pub struct PhysicalStager {
     synced: bool,
     reservation: space::StagingReservation,
     shared_reservation: bool,
-    ingest: Option<blob_codec::BlobIngest>,
+    ingest: Option<Box<blob_codec::BlobIngest>>,
     encoded: Vec<u8>,
     expected: BlobRef,
     failed: bool,
@@ -348,7 +348,7 @@ impl PhysicalStager {
     #[must_use = "determines whether processing requires the codec executor"]
     pub fn requires_codec_pool(&self) -> bool {
         self.ingest
-            .as_ref()
+            .as_deref()
             .is_some_and(blob_codec::BlobIngest::requires_codec_pool)
     }
 
@@ -1762,7 +1762,7 @@ impl NativeStore {
             synced: false,
             reservation,
             shared_reservation: true,
-            ingest: Some(ingest),
+            ingest: Some(Box::new(ingest)),
             encoded: Vec::new(),
             expected,
             failed: false,
