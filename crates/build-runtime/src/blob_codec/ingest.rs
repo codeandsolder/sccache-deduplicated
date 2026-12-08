@@ -2,9 +2,10 @@
 //! state machine never waits for input and buffers at most one codec frame.
 
 use super::{
-    BlobDigest, BlobEncoding, BlobRef, CHUNK, ChunkWidths, FrameDecoder, Result, Write,
-    transport_header, validate_transport_header, validate_transport_widths, write_encoded_chunk,
+    BlobEncoding, BlobRef, CHUNK, ChunkWidths, FrameDecoder, Result, Write, transport_header,
+    validate_transport_header, validate_transport_widths, write_encoded_chunk,
 };
+use crate::blob_digest::BlobDigest;
 use anyhow::{Context, ensure};
 
 #[derive(Clone, Copy)]

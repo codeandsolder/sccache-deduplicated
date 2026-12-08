@@ -1,3 +1,4 @@
+use sccache_binary_codec::encoding;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -25,7 +26,7 @@ use tempfile::{NamedTempFile, TempPath};
 
 use super::{
     ActionFingerprint, ActionKey, ActionMode, BlobEncoding, BlobReader, BlobRef, ContentId,
-    ResultId, ResultManifest, blob_codec, identity::encoding,
+    ResultId, ResultManifest, blob_codec,
 };
 
 mod allocation;
@@ -463,7 +464,7 @@ impl PhysicalStager {
     }
 
     pub(crate) fn read_from(&mut self, reader: impl Read) -> Result<()> {
-        blob_codec::read_blocks(reader, |bytes| self.feed(bytes))
+        crate::blob_digest::read_blocks(reader, |bytes| self.feed(bytes))
     }
 
     /// Finish an immutable verified staging file.
@@ -717,6 +718,7 @@ fn release_pin<K: Ord + std::fmt::Debug>(pins: &mut BTreeMap<K, usize>, key: &K)
 }
 
 mod commit_queue;
+mod memo;
 mod publications;
 mod results;
 
@@ -757,7 +759,7 @@ struct Inner {
     pins: Mutex<Pins>,
     package_imports: Mutex<BTreeSet<crate::PackageIdentity>>,
     package_changes: tokio::sync::watch::Sender<()>,
-    tree_flights: trees::TreeFlights,
+    tree_slots: trees::TreeSlots,
     publication_queue: commit_queue::PublicationQueue,
     publications: publications::PublicationWaits,
     space_policy: Option<SpacePolicy>,
@@ -1273,29 +1275,6 @@ impl NativeStore {
         self.inner.space_policy
     }
 
-    /// Reuse a verified, pinned input lease across worker admission and
-    /// execution. A cold identity is verified by the ordinary store lookup.
-    /// No idle lease is owned by this memo; resident immutable views and
-    /// active jobs provide its lifetime.
-    /// # Errors
-    /// Returns an error for invalid content or failed store access.
-    #[cfg(target_os = "linux")]
-    pub fn lookup_resident_tree(&self, id: crate::TreeId) -> Result<Option<Arc<trees::TreeLease>>> {
-        self.resident.lookup_tree(self, id)
-    }
-
-    /// Register a newly acquired indexed input with the worker's resident
-    /// runtime, sharing an existing verified lease if another job owns one.
-    /// # Errors
-    /// Returns an error for an unrelated store or non-indexed lease.
-    #[cfg(target_os = "linux")]
-    pub fn remember_resident_tree(
-        &self,
-        lease: Arc<trees::TreeLease>,
-    ) -> Result<Arc<trees::TreeLease>> {
-        self.resident.remember_tree(self, lease)
-    }
-
     #[cfg(target_os = "linux")]
     pub(crate) fn resident_recipe(
         &self,
@@ -1574,7 +1553,7 @@ impl NativeStore {
             pins: Mutex::new(pins),
             package_imports: Mutex::new(BTreeSet::new()),
             package_changes: tokio::sync::watch::Sender::new(()),
-            tree_flights: trees::TreeFlights::default(),
+            tree_slots: trees::TreeSlots::default(),
             publication_queue: commit_queue::PublicationQueue::default(),
             publications: publications::PublicationWaits::default(),
             space_policy,

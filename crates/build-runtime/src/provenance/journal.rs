@@ -2,20 +2,20 @@
 //! once, independent of how often the compiler reuses it. The action record
 //! is the final publication marker; readers verify all referenced objects.
 
+use sccache_binary_codec::encoding;
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{BufWriter, Read, Write},
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use serde::{Serialize, de::DeserializeOwned};
-use tempfile::NamedTempFile;
 
 use super::{ActionProvenance, FrontendEvidence, Origin, ProvenanceGraph};
-use crate::{ContentId, ExecutionSpec, PreparedTree, ResultManifest, identity::encoding};
+use crate::{ContentId, ExecutionSpec, PreparedTree, ResultManifest};
 
 /// A caller-owned directory dedicated to one build observation session.
 ///
@@ -128,30 +128,30 @@ impl ProvenanceJournal {
         if object_exists(&path, self.limit)? {
             return Ok(());
         }
-        let parent = path.parent().context("provenance object has no parent")?;
-        let mut temporary = NamedTempFile::new_in(parent)?;
-        {
-            let mut writer = BufWriter::new(temporary.as_file_mut());
-            encoding()
-                .with_limit(self.limit)
-                .serialize_into(&mut writer, value)?;
-            writer.flush()?;
-        }
-        ensure!(
-            temporary.as_file().metadata()?.len() <= self.limit,
-            "provenance object exceeds metadata limit"
-        );
-        match temporary.persist_noclobber(&path) {
-            Ok(_) => Ok(()),
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+        let created = sccache_atomic_file::create_if_absent(
+            &path,
+            sccache_atomic_file::Durability::Atomic,
+            |temporary| {
+                let mut writer = BufWriter::new(temporary.as_file_mut());
+                encoding()
+                    .with_limit(self.limit)
+                    .serialize_into(&mut writer, value)?;
+                writer.flush()?;
+                drop(writer);
                 ensure!(
-                    object_exists(&path, self.limit)?,
-                    "provenance object disappeared"
+                    temporary.as_file().metadata()?.len() <= self.limit,
+                    "provenance object exceeds metadata limit"
                 );
                 Ok(())
-            }
-            Err(error) => Err(error.into()),
+            },
+        )?;
+        if !created {
+            ensure!(
+                object_exists(&path, self.limit)?,
+                "provenance object disappeared"
+            );
         }
+        Ok(())
     }
 
     fn read<T: DeserializeOwned>(&self, kind: &str, id: ContentId) -> Result<T> {
@@ -160,15 +160,9 @@ impl ProvenanceJournal {
             object_exists(&path, self.limit)?,
             "missing provenance object"
         );
-        let mut bytes = Vec::new();
-        File::open(&path)?
-            .take(self.limit + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            u64::try_from(bytes.len())? <= self.limit,
-            "provenance object exceeds metadata limit"
-        );
-        Ok(encoding().with_limit(self.limit).deserialize(&bytes)?)
+        let bytes = sccache_bounded_io::read_file(File::open(&path)?, self.limit)
+            .context("read provenance object")?;
+        Ok(sccache_binary_codec::decode(&bytes, self.limit)?)
     }
 }
 

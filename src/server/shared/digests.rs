@@ -133,21 +133,24 @@ fn open_trusted_catalog(path: &Path) -> Result<(CatalogVersion, File)> {
 }
 
 pub(super) fn scope(peer: &peer::Peer) -> Result<ContentId> {
+    use bincode::Options as _;
     let mount = peer.mount.metadata()?;
     let root = peer.root.metadata()?;
     let pid = peer.pid_namespace.metadata()?;
     let credentials = &peer.credentials;
-    Ok(ContentId::of(&bincode::serialize(&(
-        credentials.uid,
-        credentials.gid,
-        &credentials.groups,
-        mount.dev(),
-        mount.ino(),
-        root.dev(),
-        root.ino(),
-        pid.dev(),
-        pid.ino(),
-    ))?))
+    Ok(ContentId::of(&sccache_binary_codec::encoding().serialize(
+        &(
+            credentials.uid,
+            credentials.gid,
+            &credentials.groups,
+            mount.dev(),
+            mount.ino(),
+            root.dev(),
+            root.ino(),
+            pid.dev(),
+            pid.ino(),
+        ),
+    )?))
 }
 
 fn send_descriptors(stream: &UnixStream, files: &[&File]) -> Result<()> {

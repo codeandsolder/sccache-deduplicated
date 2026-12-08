@@ -52,11 +52,14 @@ fn invocation(command: &CommandSpec) -> CompileInvocation<'_> {
 fn publish(source: &Path, destination: &Path) -> Result<()> {
     // Use a sibling temporary file and atomic rename, so consumers never
     // observe partially installed final artifacts.
-    let parent = destination.parent().context("publication has no parent")?;
-    let temporary = tempfile::NamedTempFile::new_in(parent)?;
-    fs::copy(source, temporary.path())?;
-    temporary.persist(destination)?;
-    Ok(())
+    sccache_atomic_file::replace(
+        destination,
+        sccache_atomic_file::Durability::Atomic,
+        |file| {
+            fs::copy(source, file.path())?;
+            Ok(())
+        },
+    )
 }
 
 /// Cargo's compiler templates use structured rustc diagnostics. Render the

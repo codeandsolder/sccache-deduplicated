@@ -629,6 +629,16 @@ impl LinkInputs {
         let driver = driver::DriverPlan::discover_direct(self, capture, stdin)?;
         let preserve_search = self.preserve_direct_search(&driver, capture)?;
         let relocate = stdin.is_none() && !preserve_search;
+        let normalized_capture;
+        let (driver, capture) = if relocate
+            && let Some((candidate, effective_capture)) =
+                self.canonical_direct_search(&driver, capture)
+        {
+            normalized_capture = effective_capture;
+            (candidate, &normalized_capture)
+        } else {
+            (driver, capture)
+        };
         if relocate
             && driver.native_elf_linker
             && driver.compilation.tools.is_empty()
@@ -657,6 +667,63 @@ impl LinkInputs {
             ProjectionRequest::default(),
         )?;
         Ok((plan, capture.arguments.clone()))
+    }
+
+    /// Reconstruct the executable search path from the actual selected
+    /// driver and linker tools. Do not retain unrelated build-system bins.
+    /// The candidate must select the same tools, linker arguments, files and
+    /// library graph; this is also the PATH used by the worker.
+    fn canonical_direct_search(
+        &self,
+        driver: &driver::DriverPlan,
+        capture: &super::link_capture::CapturedInvocation,
+    ) -> Option<(driver::DriverPlan, super::link_capture::CapturedInvocation)> {
+        if !driver.native_elf_linker
+            || driver.opaque_driver
+            || !driver.compilation.tools.is_empty()
+            || !driver.compilation.inputs.is_empty()
+            || !driver.compilation.generated.is_empty()
+            || !driver.compilation.auxiliary.files.is_empty()
+            || capture
+                .arguments
+                .iter()
+                .any(|arg| arg == "-v" || arg == "--verbose")
+        {
+            return None;
+        }
+        let directories = driver
+            .tools
+            .iter()
+            .map(|tool| tool.parent().filter(|path| path.is_absolute()))
+            .collect::<Option<BTreeSet<_>>>()?;
+        let path = std::env::join_paths(directories).ok()?;
+        if capture.environment.get(OsStr::new("PATH")) == Some(&path) {
+            return None;
+        }
+        let closure = self
+            .discover_link_closure(driver, capture, driver.search.clone(), &|_| false)
+            .ok()?;
+        if closure.information_exit
+            || closure.paths.opaque
+            || !self.ordinary_link_inputs(&closure)
+            || !self.relocatable_plugin_selection(driver, &closure, capture)
+        {
+            return None;
+        }
+        let mut candidate = capture.clone();
+        candidate.environment.insert("PATH".into(), path);
+        let selected = driver::DriverPlan::discover_direct(self, &candidate, None).ok()?;
+        if self.preserve_direct_search(&selected, &candidate).ok()?
+            || !relocation::equivalent_search_selection(driver, &selected)
+        {
+            return None;
+        }
+        let actual = self
+            .discover_link_closure(&selected, &candidate, selected.search.clone(), &|_| false)
+            .ok()?;
+        closure
+            .same_selection(&actual)
+            .then_some((selected, candidate))
     }
 
     fn preserve_direct_search(

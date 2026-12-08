@@ -958,12 +958,10 @@ impl CredentialCache {
         } else {
             toml::to_string(&config)?
         };
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(serialized.as_bytes())?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist(&self.path)
-            .context("replace credential cache")?;
+        sccache_atomic_file::replace(&self.path, sccache_atomic_file::Durability::File, |file| {
+            Ok(file.write_all(serialized.as_bytes())?)
+        })
+        .context("replace credential cache")?;
         // A reader sees either complete version. The lock remains on its
         // separate inode across replacement, preventing lost writer updates.
         lock.unlock().context("unlock credential cache")?;

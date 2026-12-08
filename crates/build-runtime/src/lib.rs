@@ -15,6 +15,31 @@
 ))]
 pub mod discovery;
 
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "mapping",
+        all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+mod process_capture;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "mapping",
+        all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+pub use process_capture::QueryControl;
+
 /// Which information a native compiler discovery query needs.
 #[cfg(all(target_os = "linux", feature = "normalized-discovery"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +77,9 @@ pub use plan::{
     ArtifactPublication, PLAN_JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode,
     ScriptCompletion, ScriptOutputs,
 };
+mod blob_digest;
 mod identity;
+pub use blob_digest::copy_verified;
 mod incremental;
 pub use incremental::{
     IncrementalHead, IncrementalIdentity, IncrementalPredecessor, IncrementalSupersession,

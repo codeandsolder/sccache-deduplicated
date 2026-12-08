@@ -560,9 +560,10 @@ impl NativeCacheClient {
         let response = self
             .send_package_file((worker.0, &worker.1), &path, source, archive)
             .await?;
-        Ok(codec()
-            .with_limit(self.metadata_limit)
-            .deserialize(&response)?)
+        Ok(sccache_binary_codec::decode(
+            &response,
+            self.metadata_limit,
+        )?)
     }
 }
 

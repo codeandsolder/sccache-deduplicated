@@ -335,10 +335,6 @@ impl ExecutionProjection {
             }
             inputs.file(path, None)?;
         }
-        let scratch = tempfile::tempdir()?;
-        let root = scratch.path().join("root");
-        std::fs::create_dir(&root)?;
-        let plan = inputs.discovery_sandbox(&root)?;
         let mut arguments = Vec::new();
         for argument in ArgsIter::new(
             command.arguments.iter().map(OsString::from),
@@ -363,18 +359,10 @@ impl ExecutionProjection {
                 .map(|(name, value)| (name.into(), value.into())),
             0o022,
         )?;
-        let output = plan
-            .discovery_command(
-                Path::new("/usr/bin/bwrap"),
-                &invocation,
-                tempfile::tempfile()?,
-            )?
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "projected preprocessing failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let output = super::super::preparation::with_discovery_control(|control| {
+            inputs.projected_discovery(&invocation, control)
+        })
+        .context("projected preprocessing failed")?;
         ensure!(
             output.stdout == expected,
             "projected preprocessing changed compiler-observed source"

@@ -3947,7 +3947,10 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     fn native_exact_replay(&self) -> Option<(Box<dyn Compilation>, Option<ContentId>)> {
         if let Some(original) = &self.empty_translation_unit {
             let mut replay = self.clone();
-            replay.parsed_args.common_args = original.original_arguments.clone();
+            replay
+                .parsed_args
+                .common_args
+                .clone_from(&original.original_arguments);
             replay.empty_translation_unit = None;
             return Some((Box::new(replay), Some(original.original_key)));
         }

@@ -1,10 +1,7 @@
 //! Project verified Rust installer v3 packages into component installation
 //! trees. Select declared payload only; never execute installation scripts.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::Read,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 
@@ -36,11 +33,8 @@ fn control(package: &TreeLease, path: &TreePath) -> Result<Vec<u8>> {
         blob.size <= CONTROL_BYTES,
         "installer control file exceeds size limit"
     );
-    let mut bytes = Vec::new();
-    package
-        .open_blob(blob.id)?
-        .take(CONTROL_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes = sccache_bounded_io::read(package.open_blob(blob.id)?, blob.size)
+        .context("read installer control file")?;
     ensure!(
         u64::try_from(bytes.len())? == blob.size,
         "installer control file length mismatch"

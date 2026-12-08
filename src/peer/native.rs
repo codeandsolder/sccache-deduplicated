@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -399,6 +399,8 @@ impl NativeWorker {
     }
 }
 
+const TIMING_CHECKPOINT_LIMIT: u64 = 64 * 1024;
+
 #[derive(Serialize, Deserialize)]
 struct SavedTiming {
     scope: ContentId,
@@ -490,7 +492,10 @@ impl PlacementCache {
             ..Default::default()
         };
         match std::fs::File::open(&path) {
-            Ok(file) => match serde_json::from_reader::<_, SavedTiming>(file) {
+            Ok(file) => match sccache_bounded_io::read_file(file, TIMING_CHECKPOINT_LIMIT)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| Ok(serde_json::from_slice::<SavedTiming>(&bytes)?))
+            {
                 Ok(saved)
                     if saved.scope == scope
                         && unix_seconds()
@@ -563,19 +568,21 @@ impl PlacementCache {
     }
 
     fn save(&self, timing: WorkerTiming) -> Result<()> {
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(
-            &mut temporary,
-            &SavedTiming {
-                scope: self.scope,
-                observed_at: unix_seconds(),
-                timing,
-            },
-        )?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(&self.path)?;
-        Ok(())
+        sccache_atomic_file::replace(&self.path, sccache_atomic_file::Durability::File, |file| {
+            serde_json::to_writer(
+                &mut *file,
+                &SavedTiming {
+                    scope: self.scope,
+                    observed_at: unix_seconds(),
+                    timing,
+                },
+            )?;
+            ensure!(
+                file.as_file().metadata()?.len() <= TIMING_CHECKPOINT_LIMIT,
+                "worker timing checkpoint exceeds limit"
+            );
+            Ok(())
+        })
     }
 }
 

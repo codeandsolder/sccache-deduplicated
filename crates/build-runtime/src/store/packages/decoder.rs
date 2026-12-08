@@ -1,5 +1,6 @@
 //! Stream archive members once, with a bounded isolated decoder for service use.
 
+use sccache_binary_codec::encoding;
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -11,7 +12,7 @@ use std::{
 };
 
 use super::PackagePolicy;
-use crate::{PackageCompression, identity::encoding};
+use crate::PackageCompression;
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use serde::{Deserialize, Serialize};
@@ -194,7 +195,7 @@ fn read_frame(reader: &mut impl Read) -> Result<Option<ArchiveEntry>> {
     );
     let mut frame = vec![0; usize::try_from(size)?];
     reader.read_exact(&mut frame)?;
-    Ok(encoding().with_limit(FRAME_LIMIT).deserialize(&frame)?)
+    Ok(sccache_binary_codec::decode(&frame, FRAME_LIMIT)?)
 }
 
 fn read_frames(

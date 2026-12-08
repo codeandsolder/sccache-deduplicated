@@ -2769,13 +2769,13 @@ pub(super) async fn compile(
         if let Some((replay, original_key)) = physical_replay
             && requires_physical_replay(&result)
         {
-            let key = if let Some(original_key) = original_key {
-                original_key
-            } else if relocate_split_dwarf {
-                split_dwarf_replay_key(key, &cwd, replay.as_ref())
-            } else {
-                key
-            };
+            let key = original_key.unwrap_or_else(|| {
+                if relocate_split_dwarf {
+                    split_dwarf_replay_key(key, &cwd, replay.as_ref())
+                } else {
+                    key
+                }
+            });
             let admission = client.acquire_preparation().await?;
             return Box::pin(compile(
                 invocation,

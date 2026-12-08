@@ -12,7 +12,6 @@ use anyhow::{Context, Result, anyhow, ensure};
 
 use super::{
     NativeStore, UploadReservation,
-    space::UsageRoot,
     trees::{MountedTree, ReadOnlyView, TreeLease, plan_overlays},
 };
 use crate::{BlobRef, ContentId, ExecutionRoot, TreeId};
@@ -52,7 +51,7 @@ impl NativeStore {
     ) -> Result<ResidentInputs> {
         let mut leases = BTreeMap::new();
         for id in trees {
-            if let Some(tree) = self.lookup_resident_tree(id)? {
+            if let Some(tree) = self.lookup_shared_tree(id)? {
                 for (id, &size) in tree.blobs() {
                     if let Some(expected) = uncovered.remove(id) {
                         ensure!(size == expected, "inconsistent admitted content length");
@@ -70,56 +69,7 @@ impl NativeStore {
 }
 
 const MAX_CACHED_TREE_MOUNTS: usize = 16;
-const MEMO_SWEEP_THRESHOLD: usize = 64;
-
-type MemoSlot<V> = Arc<Mutex<Weak<V>>>;
-
-/// Per-identity coordination without serializing unrelated builds. The map
-/// retains neither content nor filesystem views after their final owner drops.
-struct WeakMemo<K, V> {
-    slots: Mutex<MemoIndex<K, V>>,
-}
-
-struct MemoIndex<K, V> {
-    slots: BTreeMap<K, MemoSlot<V>>,
-    sweep_at: usize,
-}
-
-impl<K, V> Default for WeakMemo<K, V> {
-    fn default() -> Self {
-        Self {
-            slots: Mutex::new(MemoIndex {
-                slots: BTreeMap::new(),
-                sweep_at: MEMO_SWEEP_THRESHOLD,
-            }),
-        }
-    }
-}
-
-impl<K: Ord + Copy, V> WeakMemo<K, V> {
-    fn slot(&self, key: K) -> Result<MemoSlot<V>> {
-        let mut slots = self
-            .slots
-            .lock()
-            .map_err(|_| anyhow!("resident memo lock poisoned"))?;
-        if let Some(slot) = slots.slots.get(&key) {
-            return Ok(Arc::clone(slot));
-        }
-        if slots.slots.len() >= slots.sweep_at {
-            // Never remove a slot that another caller owns, even if its
-            // producer has not yet finished constructing the value.
-            slots.slots.retain(|_, slot| {
-                Arc::strong_count(slot) > 1
-                    || slot
-                        .try_lock()
-                        .map_or(true, |value| value.strong_count() > 0)
-            });
-            // Avoid repeatedly scanning a large set of live in-flight jobs.
-            slots.sweep_at = MEMO_SWEEP_THRESHOLD.max(slots.slots.len().saturating_mul(2));
-        }
-        Ok(Arc::clone(slots.slots.entry(key).or_default()))
-    }
-}
+type WeakMemo<K, V> = super::memo::Slots<K, Mutex<Weak<V>>>;
 
 #[derive(Default)]
 struct ViewCache {
@@ -170,57 +120,12 @@ impl ViewCache {
 
 #[derive(Default)]
 pub(super) struct ResidentRuntime {
-    trees: WeakMemo<TreeId, TreeLease>,
     recipes: WeakMemo<ContentId, TreeLease>,
     views: WeakMemo<TreeId, ReadOnlyView>,
     retained: Mutex<ViewCache>,
 }
 
 impl ResidentRuntime {
-    pub(super) fn lookup_tree(
-        &self,
-        store: &NativeStore,
-        id: TreeId,
-    ) -> Result<Option<Arc<TreeLease>>> {
-        let slot = self.trees.slot(id)?;
-        let mut memo = slot
-            .lock()
-            .map_err(|_| anyhow!("resident tree lock poisoned"))?;
-        if let Some(lease) = memo.upgrade() {
-            drop(memo);
-            store.inner.lock_pins()?.touch(UsageRoot::Tree(id));
-            return Ok(Some(lease));
-        }
-        let lease = store.lookup_tree(id)?.map(Arc::new);
-        if let Some(lease) = &lease {
-            *memo = Arc::downgrade(lease);
-        }
-        drop(memo);
-        Ok(lease)
-    }
-
-    pub(super) fn remember_tree(
-        &self,
-        store: &NativeStore,
-        lease: Arc<TreeLease>,
-    ) -> Result<Arc<TreeLease>> {
-        ensure!(
-            lease.belongs_to(store) && lease.is_indexed(),
-            "resident input must be an indexed lease from this store"
-        );
-        let slot = self.trees.slot(lease.id())?;
-        let mut memo = slot
-            .lock()
-            .map_err(|_| anyhow!("resident tree lock poisoned"))?;
-        if let Some(existing) = memo.upgrade() {
-            drop(memo);
-            return Ok(existing);
-        }
-        *memo = Arc::downgrade(&lease);
-        drop(memo);
-        Ok(lease)
-    }
-
     pub(super) fn recipe(
         &self,
         store: &NativeStore,
@@ -240,7 +145,7 @@ impl ResidentRuntime {
                 "resident recipe input mismatch"
             );
         }
-        let slot = self.recipes.slot(root.recipe.fingerprint()?)?;
+        let slot = self.recipes.weak_slot(root.recipe.fingerprint()?)?;
         let mut memo = crate::checkpoint::lock(&slot, check)?;
         if let Some(lease) = memo.upgrade() {
             drop(memo);
@@ -275,7 +180,7 @@ impl ResidentRuntime {
         check: &mut crate::Checkpoint<'_>,
     ) -> Result<MountedTree> {
         let key = lease.id();
-        let slot = self.views.slot(key)?;
+        let slot = self.views.weak_slot(key)?;
         let mut memo = crate::checkpoint::lock(&slot, check)?;
         if let Some(view) = memo.upgrade() {
             drop(memo);
@@ -362,52 +267,7 @@ impl ResidentRuntime {
 mod tests {
     use super::*;
     use crate::{Eviction, TreeMetadata, TreeRecipe, TreeTimestamp};
-    use std::{fs, sync::Barrier, time::Duration};
-
-    #[test]
-    fn unrelated_identities_do_not_share_a_preparation_lock() -> Result<()> {
-        let memo = WeakMemo::<u64, u64>::default();
-        let first = memo.slot(1)?;
-        let held = first.lock().expect("lock first identity");
-        std::thread::scope(|scope| {
-            let (send, receive) = std::sync::mpsc::channel();
-            let memo = &memo;
-            scope.spawn(move || {
-                let second = memo.slot(2).expect("second identity");
-                let _guard = second.lock().expect("lock second identity");
-                send.send(()).expect("receiver");
-            });
-            let result = receive.recv_timeout(Duration::from_secs(5));
-            drop(held);
-            result
-        })?;
-        Ok(())
-    }
-
-    #[test]
-    fn memo_sweep_preserves_active_flights_and_discards_dead_slots() -> Result<()> {
-        let memo = WeakMemo::<usize, usize>::default();
-        let held = memo.slot(0)?;
-        let value = Arc::new(1);
-        *memo.slot(1)?.lock().expect("value slot") = Arc::downgrade(&value);
-        for id in 2..MEMO_SWEEP_THRESHOLD * 4 {
-            drop(memo.slot(id)?);
-        }
-        let active = held.lock().expect("active flight");
-        assert!(memo.slot(0)?.try_lock().is_err(), "duplicate active flight");
-        drop(active);
-        assert_eq!(
-            *memo
-                .slot(1)?
-                .lock()
-                .expect("value slot")
-                .upgrade()
-                .context("live value")?,
-            *value,
-        );
-        assert!(memo.slots.lock().expect("memo index").slots.len() <= MEMO_SWEEP_THRESHOLD);
-        Ok(())
-    }
+    use std::{fs, sync::Barrier};
 
     #[test]
     fn resident_tree_leases_are_shared_but_do_not_prevent_eviction() -> Result<()> {
@@ -418,18 +278,18 @@ mod tests {
         let store = NativeStore::open(&directory.path().join("store"))?;
         let original = store.capture_tree(&source)?;
         let id = original.id();
-        let first = store.remember_resident_tree(Arc::new(original))?;
-        let second = store.lookup_resident_tree(id)?.context("resident tree")?;
+        let first = store.lookup_shared_tree(id)?.context("resident tree")?;
+        drop(original);
+        let second = store.lookup_shared_tree(id)?.context("resident tree")?;
         assert_eq!(first.id(), second.id());
         assert_eq!(first.manifest(), second.manifest());
-        let other = NativeStore::open(&directory.path().join("other"))?;
-        assert!(other.remember_resident_tree(Arc::clone(&first)).is_err());
+        assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
         drop(first);
         assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
         drop(second);
         assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
-        assert!(store.lookup_resident_tree(id)?.is_none());
+        assert!(store.lookup_shared_tree(id)?.is_none());
         Ok(())
     }
 
@@ -474,7 +334,11 @@ mod tests {
         fs::create_dir(&source)?;
         fs::write(source.join("compiler"), b"toolchain")?;
         let store = NativeStore::open(&directory.path().join("store"))?;
-        let input = store.remember_resident_tree(Arc::new(store.capture_tree(&source)?))?;
+        let captured = store.capture_tree(&source)?;
+        let input = store
+            .lookup_shared_tree(captured.id())?
+            .context("resident input")?;
+        drop(captured);
         let id = input.id();
         let recipe = TreeRecipe::union(
             TreeMetadata {
