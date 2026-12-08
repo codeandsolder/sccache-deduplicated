@@ -2270,6 +2270,56 @@ impl NativeLink {
     }
 }
 
+fn prepare_relocatable_outputs(
+    remote: &mut crate::compiler::NativeCommand,
+    cwd: &Path,
+    expected: Vec<FileObjectSource>,
+    split_dwarf: bool,
+) -> Result<Vec<NativeOutput>> {
+    ensure!(
+        expected.len() == if split_dwarf { 2 } else { 1 },
+        "invalid relocatable output count"
+    );
+    ensure!(
+        expected
+            .iter()
+            .any(|output| output.key == "obj" && !output.optional),
+        "invalid relocatable object"
+    );
+    let mut positions = remote
+        .arguments
+        .iter()
+        .enumerate()
+        .filter(|(_, argument)| *argument == "-o");
+    let (position, _) = positions
+        .next()
+        .context("missing native object destination")?;
+    ensure!(
+        positions.next().is_none(),
+        "multiple native object destinations"
+    );
+    let destination = remote
+        .arguments
+        .get_mut(position + 1)
+        .context("missing -o operand")?;
+    // The toolchain already declares /out. The actual command and
+    // output contract share this path, independent of delivery.
+    *destination = "/out/object.o".into();
+    expected
+        .into_iter()
+        .map(|output| {
+            let path = match output.key.as_str() {
+                "obj" => b"/out/object.o".as_slice(),
+                "dwo" if split_dwarf => b"/out/object.dwo".as_slice(),
+                _ => anyhow::bail!("unexpected relocatable output"),
+            };
+            let mut output = NativeOutput::file(cwd, output);
+            output.remote = Some(BuildPath::new(path.to_vec())?);
+            Ok(output)
+        })
+        .collect::<Result<Vec<_>>>()
+}
+
 fn prepare_dispatch(
     compilation: Box<dyn Compilation>,
     remote: &mut crate::compiler::NativeCommand,
@@ -2300,49 +2350,12 @@ fn prepare_dispatch(
     } else if compilation.native_relocatable_output()
         || compilation.native_relocatable_split_dwarf()
     {
-        let split_dwarf = compilation.native_relocatable_split_dwarf();
-        ensure!(
-            expected.len() == if split_dwarf { 2 } else { 1 },
-            "invalid relocatable output count"
-        );
-        ensure!(
-            expected
-                .iter()
-                .any(|output| output.key == "obj" && !output.optional),
-            "invalid relocatable object"
-        );
-        let mut positions = remote
-            .arguments
-            .iter()
-            .enumerate()
-            .filter(|(_, argument)| *argument == "-o");
-        let (position, _) = positions
-            .next()
-            .context("missing native object destination")?;
-        ensure!(
-            positions.next().is_none(),
-            "multiple native object destinations"
-        );
-        let destination = remote
-            .arguments
-            .get_mut(position + 1)
-            .context("missing -o operand")?;
-        // The toolchain already declares /out. The actual command and
-        // output contract share this path, independent of delivery.
-        *destination = "/out/object.o".into();
-        expected
-            .into_iter()
-            .map(|output| {
-                let path = match output.key.as_str() {
-                    "obj" => b"/out/object.o".as_slice(),
-                    "dwo" if split_dwarf => b"/out/object.dwo".as_slice(),
-                    _ => anyhow::bail!("unexpected relocatable output"),
-                };
-                let mut output = NativeOutput::file(cwd, output);
-                output.remote = Some(BuildPath::new(path.to_vec())?);
-                Ok(output)
-            })
-            .collect::<Result<Vec<_>>>()?
+        prepare_relocatable_outputs(
+            remote,
+            cwd,
+            expected,
+            compilation.native_relocatable_split_dwarf(),
+        )?
     } else {
         let mut files = Vec::new();
         for output in expected {

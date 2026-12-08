@@ -3497,7 +3497,10 @@ fn verify_native_absolute_dwo_relocation(fixture: &mut WarmDistFixture) -> anyho
     for compiler in ["gcc", "clang"] {
         let compiler = which(compiler)?;
         for version in ["-gdwarf-4", "-gdwarf-5"] {
-            for compression in ["-gz=none", "-gz=zlib"] {
+            // Keep the checkout coordinates representable by both compilers'
+            // prefix-map grammar; the compression option itself contains `=`.
+            for compression in ["none", "zlib"] {
+                let compression_option = format!("-gz={compression}");
                 zero_stats();
                 for root in ["first", "second"] {
                     let cwd = case
@@ -3522,7 +3525,7 @@ fn verify_native_absolute_dwo_relocation(fixture: &mut WarmDistFixture) -> anyho
                             "-O0",
                             "-gsplit-dwarf",
                             version,
-                            compression,
+                            compression_option.as_str(),
                             "-c",
                             "unit.c",
                             "-o",
@@ -3545,11 +3548,28 @@ fn verify_native_absolute_dwo_relocation(fixture: &mut WarmDistFixture) -> anyho
                         .output()?;
                     assert!(debug.status.success());
                     assert!(
-                        String::from_utf8_lossy(&debug.stdout).contains("payload"),
-                        "missing split debug type: {}",
+                        String::from_utf8_lossy(&debug.stdout).contains(dwo.to_str().unwrap()),
+                        "missing relocated companion for {compiler:?} {version} {compression} {root}: {}\n{}",
+                        String::from_utf8_lossy(&debug.stdout),
                         String::from_utf8_lossy(&debug.stderr)
                     );
-                    assert!(String::from_utf8_lossy(&debug.stdout).contains(dwo.to_str().unwrap()));
+                    // Readelf can misdecode GCC DWARF5 split-unit indexed
+                    // strings even for an unmodified compiler output. Check
+                    // the actual debugger's type resolution instead.
+                    let debugger = Command::new("gdb")
+                        .current_dir(case.root.path())
+                        .args(["-nx", "-batch"])
+                        .arg(&executable)
+                        .args(["-ex", "ptype struct payload"])
+                        .output()?;
+                    assert!(
+                        debugger.status.success()
+                            && String::from_utf8_lossy(&debugger.stdout).contains("struct payload")
+                            && String::from_utf8_lossy(&debugger.stdout).contains("int value;"),
+                        "missing split debug type for {compiler:?} {version} {compression} {root}: {}\n{}",
+                        String::from_utf8_lossy(&debugger.stdout),
+                        String::from_utf8_lossy(&debugger.stderr)
+                    );
                 }
                 get_stats(|info| {
                     assert_eq!(1, info.stats.cache_hits.all());
