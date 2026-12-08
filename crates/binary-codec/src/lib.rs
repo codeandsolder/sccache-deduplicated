@@ -4,6 +4,7 @@
 use bincode::Options as _;
 
 /// Fixed-width little-endian encoding, rejecting trailing bytes.
+#[must_use = "use the canonical encoding to serialize or decode metadata"]
 pub fn encoding() -> impl bincode::Options {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
