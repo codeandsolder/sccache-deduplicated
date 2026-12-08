@@ -2,8 +2,8 @@
 //! state machine never waits for input and buffers at most one codec frame.
 
 use super::{
-    BlobEncoding, BlobRef, CHUNK, ChunkWidths, FrameDecoder, Result, Write, transport_header,
-    validate_transport_header, validate_transport_widths, write_encoded_chunk,
+    BlobEncoding, BlobRef, CHUNK, ChunkWidths, FrameDecoder, Result, Write, parse_widths,
+    transport_header, validate_transport_header, write_encoded_chunk,
 };
 use crate::blob_digest::BlobDigest;
 use anyhow::{Context, ensure};
@@ -151,7 +151,7 @@ impl BlobIngest {
                     .size
                     .checked_sub(self.digest.size())
                     .context("CAS transfer chunk position overflow")?;
-                let widths = validate_transport_widths(part.try_into()?, remaining)?;
+                let widths = parse_widths(part.try_into()?, remaining)?;
                 if self.target == BlobEncoding::ZstdChunks {
                     file.write_all(part)?;
                 }
