@@ -256,6 +256,16 @@ fn package_relay(
     Ok(relay)
 }
 
+fn insert_relay_argument(arguments: &mut Vec<Vec<u8>>, relay: &Path) {
+    let mut linker = b"-Clinker=".to_vec();
+    linker.extend_from_slice(relay.as_os_str().as_bytes());
+    let index = arguments
+        .iter()
+        .position(|arg| arg == b"--")
+        .unwrap_or(arguments.len());
+    arguments.insert(index, linker);
+}
+
 pub(super) fn configure_live(
     plan: &mut CompilerPlan,
     basename: &OsStr,
@@ -270,13 +280,7 @@ pub(super) fn configure_live(
     let control = BuildPath::new(CAPTURE_OUTPUT.as_bytes().to_vec())?;
     plan.spec.scratch.insert(control.clone());
     let mut relay_arguments = plan.spec.command.arguments.clone();
-    let mut linker = b"-Clinker=".to_vec();
-    linker.extend_from_slice(relay.as_os_str().as_bytes());
-    let index = relay_arguments
-        .iter()
-        .position(|arg| arg == b"--")
-        .unwrap_or(relay_arguments.len());
-    relay_arguments.insert(index, linker);
+    insert_relay_argument(&mut relay_arguments, &relay);
     plan.spec.late_link = Some(crate::build_runtime::wire::LinkContinuation {
         control,
         relay_arguments,
@@ -301,13 +305,7 @@ impl LinkCapture {
         let relay = package_relay(&mut plan, basename, cache, false)?;
         let compiler = plan.spec.command.executable.as_bytes().to_vec();
         let mut compiler_arguments = std::mem::take(&mut plan.spec.command.arguments);
-        let mut linker = b"-Clinker=".to_vec();
-        linker.extend_from_slice(relay.as_os_str().as_bytes());
-        let index = compiler_arguments
-            .iter()
-            .position(|arg| arg == b"--")
-            .unwrap_or(compiler_arguments.len());
-        compiler_arguments.insert(index, linker);
+        insert_relay_argument(&mut compiler_arguments, &relay);
         let mut arguments = vec![
             b"-c".to_vec(),
             WRAPPER.as_bytes().to_vec(),

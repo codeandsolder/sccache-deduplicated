@@ -79,6 +79,7 @@ fn vendor_lld_preserves_link_backend_contract() {
 }
 
 pub(super) struct DriverPlan {
+    pub executable: PathBuf,
     pub arguments: Vec<OsString>,
     pub links: bool,
     pub linker: Option<PathBuf>,
@@ -523,7 +524,7 @@ impl DriverProbeOperands {
 fn resolve_driver(
     input: &LinkInputs,
     flavor: &str,
-    linker_name: &OsStr,
+    executable: &Path,
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
     expanded: Vec<OsString>,
@@ -534,15 +535,15 @@ fn resolve_driver(
     let mut discovery = DiscoveryPaths::default();
     let mut gcc_lto = None;
     let (linker, arguments) = if flavor.ends_with("-cc") {
-        let driver = locate(linker_name, cwd, environment, input)?;
-        tools.insert(driver.clone());
+        let driver = executable;
+        tools.insert(driver.to_owned());
         let mut operands = DriverProbeOperands::default();
         let arguments = operands.prepare(input, &expanded, mode)?;
         let private = tempfile::Builder::new()
             .prefix("sccache-driver-plan-")
             .tempdir()?;
         let output;
-        (output, discovery) = query_driver(&driver, &arguments, cwd, environment, private.path())?;
+        (output, discovery) = query_driver(driver, &arguments, cwd, environment, private.path())?;
         operands.verify(&mut discovery)?;
         let (link, stages) = dry_commands(&output.stderr)?;
         if let DriverMode::Direct { stdin } = mode {
@@ -556,7 +557,7 @@ fn resolve_driver(
                 })
                 .collect::<Result<Vec<_>>>()?;
             compilation = CompileGraph::discover(
-                &driver,
+                driver,
                 &stages,
                 &arguments,
                 cwd,
@@ -607,8 +608,7 @@ fn resolve_driver(
             .collect::<Result<Vec<_>>>()?;
         (linker, arguments)
     } else {
-        let linker = locate(linker_name, cwd, environment, input)?;
-        (linker, expanded)
+        (executable.to_owned(), expanded)
     };
     tools.insert(linker.clone());
 
@@ -649,7 +649,7 @@ fn coff_library_path(capture: &CapturedInvocation) -> Vec<PathBuf> {
         })
 }
 
-fn native_arch(arch: &str) -> bool {
+pub(super) fn native_arch(arch: &str) -> bool {
     arch == std::env::consts::ARCH
         || (matches!(arch, "x86" | "i386" | "i486" | "i586" | "i686")
             && std::env::consts::ARCH == "x86_64")
@@ -661,8 +661,12 @@ impl DriverPlan {
         capture: &CapturedInvocation,
         generated: &BTreeSet<PathBuf>,
     ) -> Result<Self> {
-        let (options, spec) = input.target_spec()?;
-        let (linker_name, flavor) = super::selected_linker(&options, &spec)?;
+        let target = input
+            .rust_target
+            .as_ref()
+            .context("missing prepared Rust linker target")?;
+        let linker_name = target.name.as_os_str();
+        let flavor = target.flavor.as_str();
         let environment = environment(input, capture)?;
         let cwd = input.physical(&capture.cwd)?;
         let coff = coff_linker(flavor, Path::new(linker_name), &capture.arguments);
@@ -674,11 +678,7 @@ impl DriverPlan {
             (linker_name, flavor),
             (cwd, environment),
             (expanded, response_files),
-            spec.get("os").and_then(serde_json::Value::as_str) == Some("linux")
-                && spec
-                    .get("arch")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(native_arch),
+            target.native,
             DriverMode::CapturedLink {
                 generated,
                 logical_cwd: &capture.cwd,
@@ -729,6 +729,7 @@ impl DriverPlan {
     ) -> Result<Self> {
         let opaque_driver =
             super::super::super::c_driver_environment::opaque_driver_extension(&expanded);
+        let executable = locate(linker_name, &cwd, &environment, input)?;
         let ResolvedDriver {
             linker,
             arguments,
@@ -739,7 +740,7 @@ impl DriverPlan {
         } = resolve_driver(
             input,
             flavor,
-            linker_name,
+            &executable,
             &cwd,
             &environment,
             expanded,
@@ -747,6 +748,7 @@ impl DriverPlan {
         )?;
         let Some(linker) = linker else {
             return Ok(Self {
+                executable,
                 arguments,
                 links: false,
                 linker: None,
@@ -796,6 +798,7 @@ impl DriverPlan {
             }
         };
         Ok(Self {
+            executable,
             arguments,
             links: true,
             linker: Some(linker),
@@ -891,8 +894,6 @@ mod tests {
             cwd.clone(),
             environment.clone().into_iter().collect(),
             &transformer,
-            Vec::new(),
-            1,
         );
         let object = cwd.join("worker-only/symbols.o");
         let relative = PathBuf::from("worker-only/unit.rcgu.o");
@@ -906,7 +907,7 @@ mod tests {
         let plan = resolve_driver(
             &input,
             "gnu-cc",
-            clang.as_os_str(),
+            &clang,
             &cwd,
             &environment,
             args.clone(),
@@ -928,7 +929,7 @@ mod tests {
             resolve_driver(
                 &input,
                 "gnu-cc",
-                clang.as_os_str(),
+                &clang,
                 &cwd,
                 &environment,
                 args,
