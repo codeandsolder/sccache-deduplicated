@@ -134,7 +134,7 @@ pub(super) struct PackageRecord {
 }
 
 impl PackageRecord {
-    pub(super) fn has_delivery(&self, origins: &BTreeSet<PackageOrigin>) -> bool {
+    pub(super) const fn has_delivery(&self, origins: &BTreeSet<PackageOrigin>) -> bool {
         self.archive.is_some() || !origins.is_empty()
     }
 
