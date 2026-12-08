@@ -204,7 +204,7 @@ mod tests {
         let mut sink = DigestWriter::new(&mut output, expected.size);
         assert!(sink.write_all(b"verified bytes!").is_err());
         assert!(sink.finish().is_err());
-        assert!(output.is_empty());
+        assert_eq!(output, [] as [u8; 0]);
         Ok(())
     }
 }

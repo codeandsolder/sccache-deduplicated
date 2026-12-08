@@ -2,7 +2,7 @@
 //! event selects a declared output; its pathname is never opened directly.
 use super::{Capture, OutputLocation};
 use crate::{
-    Artifact, BlobRef, BuildPath, Checkpoint, ExecutionSpec, NativeStore, OutputKind, TreeLease,
+    Artifact, BuildPath, Checkpoint, ExecutionSpec, NativeStore, OutputKind, TreeLease,
     checkpoint::CheckedReader,
 };
 use anyhow::{Context, Result, ensure};
