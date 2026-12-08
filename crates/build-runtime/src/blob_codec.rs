@@ -370,14 +370,14 @@ impl Seek for BlobReader {
 }
 
 // Logical content accounting is independent of the physical representation.
-pub(crate) struct BlobDigest {
+pub struct BlobDigest {
     hash: blake3::Hasher,
     size: u64,
     bound: Option<u64>,
 }
 
 impl BlobDigest {
-    pub(crate) fn new(bound: Option<u64>) -> Self {
+    pub fn new(bound: Option<u64>) -> Self {
         Self {
             hash: blake3::Hasher::new(),
             size: 0,
@@ -385,7 +385,7 @@ impl BlobDigest {
         }
     }
 
-    pub(crate) fn update(&mut self, bytes: &[u8]) -> Result<()> {
+    pub fn update(&mut self, bytes: &[u8]) -> Result<()> {
         let size = self
             .size
             .checked_add(u64::try_from(bytes.len())?)
@@ -404,21 +404,21 @@ impl BlobDigest {
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> BlobRef {
+    pub fn finish(self) -> BlobRef {
         BlobRef {
             id: ContentId(*self.hash.finalize().as_bytes()),
             size: self.size,
         }
     }
 
-    pub(crate) const fn size(&self) -> u64 {
+    pub const fn size(&self) -> u64 {
         self.size
     }
 }
 
 /// Read a stream with bounded memory, retrying interrupted reads.
 /// A callback owns the interpretation of each completed read.
-pub(super) fn read_blocks(
+pub fn read_blocks(
     mut reader: impl Read,
     mut consume: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {

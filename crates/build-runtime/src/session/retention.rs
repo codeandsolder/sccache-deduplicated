@@ -51,7 +51,7 @@ enum RetentionCandidate<'a, M: crate::OwnerManifest> {
 }
 
 impl<M: crate::OwnerManifest> RetentionCandidate<'_, M> {
-    fn lease(&self) -> &crate::RemoteLease<M> {
+    const fn lease(&self) -> &crate::RemoteLease<M> {
         match self {
             Self::Borrowed(lease) => lease,
             Self::Discovered(lease) => lease,
