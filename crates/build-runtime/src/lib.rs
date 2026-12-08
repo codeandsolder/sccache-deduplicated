@@ -93,8 +93,10 @@ pub use network::{
     NetworkMeter, NetworkPath, NetworkSnapshot, Peer, PeerCapacity, SharedCapacity, TransferDemand,
     TransferMeter, transfer_seconds,
 };
+mod owner_ranking;
 mod package;
 mod placement_class;
+pub use owner_ranking::ranked_worker_routes;
 pub mod provenance;
 pub use installation::{InstallationManifest, InstallationRecipe, InstalledComponent};
 pub use package::{

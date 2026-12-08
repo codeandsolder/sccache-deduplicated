@@ -87,6 +87,8 @@ pub trait OwnerManifest: sealed::Sealed + Clone + Send + Sync + 'static {
     /// Malformed manifest or inconsistent content references.
     fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)>;
     fn object(manifest: Arc<Self>, id: Self::Id) -> OwnerObject;
+    /// Content-affinity key used only for discovery order.
+    fn placement_key(id: Self::Id) -> [u8; 32];
 }
 
 impl OwnerManifest for ResultManifest {
@@ -99,6 +101,10 @@ impl OwnerManifest for ResultManifest {
     fn object(manifest: Arc<Self>, id: Self::Id) -> OwnerObject {
         OwnerObject::Result { id, manifest }
     }
+
+    fn placement_key(id: Self::Id) -> [u8; 32] {
+        id.0
+    }
 }
 
 impl OwnerManifest for TreeManifest {
@@ -110,6 +116,10 @@ impl OwnerManifest for TreeManifest {
 
     fn object(manifest: Arc<Self>, id: Self::Id) -> OwnerObject {
         OwnerObject::Tree { id, manifest }
+    }
+
+    fn placement_key(id: Self::Id) -> [u8; 32] {
+        id.0
     }
 }
 
@@ -124,6 +134,10 @@ impl OwnerManifest for RetainedPackage {
 
     fn object(manifest: Arc<Self>, _id: Self::Id) -> OwnerObject {
         OwnerObject::Package(manifest)
+    }
+
+    fn placement_key(id: Self::Id) -> [u8; 32] {
+        id.sha256
     }
 }
 
@@ -620,6 +634,14 @@ impl OwnerDirectory {
         let preferred = preferred
             .and_then(|worker| candidates.iter().position(|&peer| peer == worker))
             .map(|index| candidates.remove(index));
+        // The last known owner remains the hedge leader. Other probes
+        // spread across the fleet according to the same content-affinity
+        // policy used for provisioning.
+        crate::owner_ranking::rank_workers(
+            &mut candidates,
+            &M::placement_key(manifest.id()),
+            |peer| *peer,
+        );
         let mut candidates = VecDeque::from(candidates);
         let mut active = tokio::task::JoinSet::new();
         if let Some(worker) = preferred {
