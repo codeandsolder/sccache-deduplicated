@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, RwLock, RwLockReadGuard},
 };
@@ -25,10 +25,7 @@ struct Record {
 type Records = BTreeMap<PeerId, Record>;
 
 fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(REGISTRY_LIMIT)
-        .reject_trailing_bytes()
+    sccache_binary_codec::encoding().with_limit(REGISTRY_LIMIT)
 }
 
 fn publish(path: &Path, records: &RwLock<Records>, updated: Records) -> Result<()> {
@@ -91,17 +88,9 @@ impl Registry {
             .context("enrollment registry already in use")?;
         let records = match fs::File::open(path) {
             Ok(file) => {
-                ensure!(
-                    file.metadata()?.len() <= REGISTRY_LIMIT,
-                    "enrollment registry too large"
-                );
-                let mut bytes = Vec::new();
-                file.take(REGISTRY_LIMIT + 1).read_to_end(&mut bytes)?;
-                ensure!(
-                    bytes.len() as u64 <= REGISTRY_LIMIT,
-                    "enrollment registry too large"
-                );
-                RwLock::new(codec().deserialize(&bytes)?)
+                let bytes = sccache_bounded_io::read_file(file, REGISTRY_LIMIT)
+                    .context("read enrollment registry")?;
+                RwLock::new(sccache_binary_codec::decode(&bytes, REGISTRY_LIMIT)?)
             }
             Err(error) if initialize && error.kind() == std::io::ErrorKind::NotFound => {
                 let records = RwLock::new(Records::new());

@@ -1,6 +1,7 @@
 //! Portable successful shadow baselines, with complete original inventory
 //! admission and content-addressed shared dependency maps.
 
+use sccache_binary_codec::encoding;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     sync::Arc,
@@ -16,7 +17,7 @@ use super::{
 };
 use crate::{
     ContentId, ResultId, TreePath,
-    identity::{encoding, typed_digest},
+    identity::typed_digest,
     test_runtime::{TestAttempt, TestBaseline, TestCase, TestId, TestInventory},
 };
 
@@ -119,7 +120,7 @@ impl BaselineArchive {
             u64::try_from(bytes.len())? <= limit,
             "baseline metadata exceeds limit"
         );
-        let archive: Self = encoding().with_limit(limit).deserialize(bytes)?;
+        let archive: Self = sccache_binary_codec::decode(bytes, limit)?;
         ensure!(archive.version == 1, "unsupported baseline archive version");
         Ok(archive)
     }

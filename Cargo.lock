@@ -3104,6 +3104,8 @@ dependencies = [
  "regex",
  "rustix",
  "sccache-atomic-file",
+ "sccache-binary-codec",
+ "sccache-bounded-io",
  "sccache-build",
  "sccache-cluster-identity",
  "sccache-dashboard",
@@ -3149,6 +3151,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sccache-binary-codec"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "serde",
+]
+
+[[package]]
+name = "sccache-bounded-io"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+]
+
+[[package]]
 name = "sccache-build"
 version = "0.1.0"
 dependencies = [
@@ -3171,6 +3189,8 @@ dependencies = [
  "redb",
  "rustix",
  "sccache-atomic-file",
+ "sccache-binary-codec",
+ "sccache-bounded-io",
  "sccache-peer-identity",
  "sccache-timing",
  "serde",
@@ -3197,6 +3217,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "sccache-atomic-file",
+ "sccache-binary-codec",
+ "sccache-bounded-io",
  "sccache-peer-identity",
  "sccache-timing",
  "serde",
@@ -3223,6 +3245,7 @@ dependencies = [
  "leptos_meta",
  "log",
  "object",
+ "sccache-bounded-io",
  "sccache-build",
  "sccache-timing",
  "send_wrapper",
@@ -3260,6 +3283,8 @@ dependencies = [
  "glob",
  "jiff 1.1.0",
  "sccache-atomic-file",
+ "sccache-binary-codec",
+ "sccache-bounded-io",
  "sccache-build",
  "semver",
  "serde",

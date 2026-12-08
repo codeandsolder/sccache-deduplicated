@@ -108,7 +108,7 @@ fn receive<T: DeserializeOwned>(stream: &mut impl Read, limit: u64) -> Result<T>
         u64::try_from(bytes.len())? == length,
         "truncated native namespace message"
     );
-    Ok(codec().with_limit(limit).deserialize(&bytes)?)
+    Ok(sccache_binary_codec::decode(&bytes, limit)?)
 }
 
 impl NativeNamespacePolicy {

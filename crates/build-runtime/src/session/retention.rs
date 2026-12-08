@@ -5,6 +5,7 @@ use super::{
     NativeLeaseRejected, NativeSessions, Phase, Publisher, Ready, RemoteResult, Result, Ticket,
     anyhow, bail, ensure,
 };
+use bincode::Options as _;
 use std::collections::BTreeSet;
 
 use crate::{
@@ -164,7 +165,8 @@ impl Group {
         blobs: &BTreeMap<ContentId, u64>,
         max_metadata: u64,
     ) -> Result<u64> {
-        let bytes = bincode::serialized_size(manifest)?
+        let bytes = sccache_binary_codec::encoding()
+            .serialized_size(manifest)?
             .checked_add(u64::try_from(blobs.len())?.saturating_mul(128))
             .and_then(|bytes| bytes.checked_add(256))
             .context("native retention metadata size overflow")?;

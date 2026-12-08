@@ -167,14 +167,8 @@ fn run_cli(args: &[OsString]) -> Result<i32> {
         !destination.exists(),
         "Nextest report already exists; use a fresh path"
     );
-    let mut bytes = Vec::new();
-    File::open(listing)?
-        .take(u64::try_from(budget)? + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= budget,
-        "Nextest listing exceeds metadata budget"
-    );
+    let bytes = sccache_bounded_io::read_file(File::open(listing)?, u64::try_from(budget)?)
+        .context("read Nextest listing")?;
     let mut command = Command::new("cargo");
     command
         .args([

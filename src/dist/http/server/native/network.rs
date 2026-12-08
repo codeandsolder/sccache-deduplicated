@@ -2,7 +2,6 @@
 
 use std::{
     fs::File,
-    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -33,11 +32,8 @@ fn restore(path: &Path, listener: SocketAddr, meter: &NetworkMeter) -> Result<()
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    anyhow::ensure!(
-        file.metadata()?.len() <= CHECKPOINT_LIMIT,
-        "native network checkpoint exceeds limit"
-    );
-    let saved: SavedNetwork = serde_json::from_reader(file.take(CHECKPOINT_LIMIT))?;
+    let bytes = sccache_bounded_io::read_file(file, CHECKPOINT_LIMIT)?;
+    let saved: SavedNetwork = serde_json::from_slice(&bytes)?;
     if saved.listener == listener {
         meter.restore(saved.model);
     }

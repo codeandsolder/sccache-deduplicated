@@ -109,8 +109,7 @@ impl Content {
         let mut file = tempfile::tempfile()?;
         read_stream(&mut connection, length, &mut file)?;
         file.rewind()?;
-        let package: RetainedPackage = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
+        let package: RetainedPackage = sccache_binary_codec::encoding()
             .with_limit(length)
             .deserialize_from(&mut file)?;
         ensure!(

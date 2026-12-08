@@ -5,7 +5,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Read,
     num::NonZeroUsize,
     path::Path,
 };
@@ -110,15 +109,8 @@ struct Inventory {
 }
 
 fn read_metadata(path: &Path) -> Result<String> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .with_context(|| format!("read Rustup metadata {}", path.display()))?
-        .take(MAX_METADATA_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        u64::try_from(bytes.len())? <= MAX_METADATA_BYTES,
-        "Rustup metadata exceeds limit"
-    );
+    let bytes = sccache_bounded_io::read_file(fs::File::open(path)?, MAX_METADATA_BYTES)
+        .with_context(|| format!("read Rustup metadata {}", path.display()))?;
     Ok(String::from_utf8(bytes)?)
 }
 

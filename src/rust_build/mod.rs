@@ -293,13 +293,8 @@ fn download(address: &str) -> Result<Vec<u8>> {
             }
             Err(error) => return Err(error.into()),
         };
-        let mut bytes = Vec::new();
-        file.take(INDEX_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= INDEX_LIMIT,
-            "registry index entry exceeds {INDEX_LIMIT} bytes"
-        );
-        return Ok(bytes);
+        return sccache_bounded_io::read_file(file, INDEX_LIMIT as u64)
+            .context("read registry index entry");
     }
     crate::http_client::io_runtime()?.block_on(async {
         let response = crate::http_client::new_http_client_builder()
