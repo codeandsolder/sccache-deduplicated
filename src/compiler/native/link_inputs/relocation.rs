@@ -101,6 +101,35 @@ pub(super) fn relative_driver_arguments(
     Ok(parsed.iter().flat_map(Argument::iter_os_strings).collect())
 }
 
+/// A single, explicitly named ELF output has no caller-side filename
+/// dependency once the ordinary link has a verified relative namespace.
+/// Keep the typed operand in separated form for output projection; a
+/// forwarded linker operand with the same spelling is not a driver output.
+pub(super) fn independent_output_arguments(
+    capture: &CapturedInvocation,
+    output: &Path,
+) -> Option<Vec<OsString>> {
+    use crate::compiler::args::ArgDisposition;
+    let mut parsed = ArgsIter::new(capture.arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
+        .with_double_dashes()
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let mut selected = false;
+    for arg in &mut parsed {
+        if let Argument::WithValue("-o", ArgData::Output(path), disposition) = arg {
+            if selected || capture.cwd.join(&*path) != output {
+                return None;
+            }
+            *disposition = ArgDisposition::Separated;
+            selected = true;
+        } else if arg.iter_os_strings().any(|token| token == "-o") {
+            // Do not mistake a forwarded or positional operand for -o.
+            return None;
+        }
+    }
+    selected.then(|| parsed.iter().flat_map(Argument::iter_os_strings).collect())
+}
+
 /// Verify the actual linker command as well as its resolved inputs. GCC's
 /// private LTO resolution filename is allocated randomly by the dry run;
 /// ordinary ELF eligibility later proves that this plugin is inactive.

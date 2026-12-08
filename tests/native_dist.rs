@@ -7828,6 +7828,39 @@ fn verify_linker_path_spelling(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_elf_output_destination_reuses_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/gcc");
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("main.c"), b"int main(void) { return 0; }\n")?;
+        fixture.run(cc, &["-c", "main.c", "-o", "main.o"], None)?;
+        let first = fixture.run(cc, &["main.o", "-o", "first-program"], None)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let artifact = fs::read(cwd.join("first-program"))?;
+        let before = fixture.service.stats()?;
+        let second = fixture.run(cc, &["main.o", "-osecond-program"], None)?;
+        assert_eq!(action_report(&second)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("second-program"))?, artifact);
+        assert!(Command::new(cwd.join("second-program")).status()?.success());
+        let after = fixture.service.stats()?;
+        assert_eq!(before.dist_compiles, after.dist_compiles);
+        assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        // A real linker input change must still execute the worker.
+        fs::write(cwd.join("main.c"), b"int main(void) { return 7; }\n")?;
+        fixture.run(cc, &["-c", "main.c", "-o", "main.o"], None)?;
+        let changed = fixture.run(cc, &["main.o", "-o", "second-program"], None)?;
+        assert_eq!(action_report(&changed)?.1, "worker");
+        assert_eq!(
+            Command::new(cwd.join("second-program")).status()?.code(),
+            Some(7)
+        );
+        Ok(())
+    })
+}
+
 fn verify_linker_literal_runtime_path(
     fixture: &DirectCompilerFixture<'_>,
     cc: &Path,

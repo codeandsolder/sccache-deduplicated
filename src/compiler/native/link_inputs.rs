@@ -209,6 +209,7 @@ pub(super) struct DirectDriverPlan {
     pub outputs: auxiliary::AuxiliaryOutputs,
     pub links: bool,
     pub relative_root: Option<PathBuf>,
+    pub independent_output_arguments: Option<Vec<OsString>>,
     metadata_projection: bool,
     archive_projection: Option<BTreeSet<TreePath>>,
     pub environment: BTreeMap<OsString, OsString>,
@@ -1124,6 +1125,27 @@ impl LinkInputs {
                 self.relative_link_root(&driver, &closure, capture, &environment, &ordinary_inputs)
             })
             .flatten();
+        // A pure ordinary ELF link does not encode the output filename.
+        // Compound codegen (including LTO) and auxiliary reports may do so.
+        // Keep their exact destination until those contracts are projected.
+        let independent_output_arguments = if relative_root.is_some()
+            && driver.links
+            && !closure.information_exit
+            && closure.outputs.len() == 1
+            && driver.compilation.tools.is_empty()
+            && driver.compilation.generated.is_empty()
+            && driver.compilation.inputs.is_empty()
+            && driver.compilation.outputs.is_empty()
+            && driver.compilation.auxiliary.files.is_empty()
+            && ordinary_inputs()
+        {
+            closure
+                .outputs
+                .first()
+                .and_then(|output| relocation::independent_output_arguments(capture, output))
+        } else {
+            None
+        };
         // Use the physical-path-aware package builder for both tools and
         // data; system library aliases such as /lib -> /usr/lib must retain
         // the same symlink topology as the compiler toolchain.
@@ -1185,6 +1207,7 @@ impl LinkInputs {
             ),
             links: driver.links,
             relative_root,
+            independent_output_arguments,
             metadata_projection,
             archive_projection,
             environment,
