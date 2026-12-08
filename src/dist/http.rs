@@ -2308,8 +2308,20 @@ mod server {
             let local_content = {
                 let worker = Arc::downgrade(&handler);
                 let authorizer = Arc::clone(&job_authorizer);
+                let run_authorizer = Arc::clone(&authorizer);
                 let revocations = Arc::clone(&revocations);
                 let worker_identity = Arc::clone(&peer);
+                let admit = Arc::new(move |client| {
+                    if worker_identity.current()?.renewal_due(Duration::ZERO)
+                        || !revocations.permits(client)
+                    {
+                        return Ok(None);
+                    }
+                    Ok::<_, anyhow::Error>(worker.upgrade())
+                });
+                let ingress = Arc::clone(&admit);
+                let package = Arc::clone(&admit);
+                let run = Arc::clone(&admit);
                 crate::dist::native::LocalContent::new(
                     credentials.id()?,
                     move |blob, recipient, token| {
@@ -2317,18 +2329,27 @@ mod server {
                         let BlobRecipient::Client(client) = recipient else {
                             return Ok(None);
                         };
-                        if worker_identity.current()?.renewal_due(Duration::ZERO)
-                            || !revocations.permits(client)
-                            || authorizer
-                                .verify_blob_token(blob, recipient, token)
-                                .is_err()
+                        if authorizer
+                            .verify_blob_token(blob, recipient, token)
+                            .is_err()
                         {
                             return Ok(None);
                         }
-                        worker
-                            .upgrade()
-                            .map_or(Ok(None), |worker| worker.handle_native_blob(blob))
+                        admit(client)?.map_or(Ok(None), |worker| worker.handle_native_blob(blob))
                     },
+                    Some(Box::new(move |client| {
+                        Ok(ingress(client)?.map(|worker| worker.tree_ingress()))
+                    })),
+                    Some(Box::new(move |client| {
+                        Ok(package(client)?.and_then(|worker| worker.package_service()))
+                    })),
+                    Some(Box::new(move |client, allocation, operation| {
+                        let worker = run(client)?
+                            .ok_or(crate::build_runtime::NativeLeaseRejected::Unauthorized)?;
+                        let job = JobId(allocation.job);
+                        run_authorizer.verify_token(job, &allocation.auth)?;
+                        worker.handle_run_native_job(job, operation)
+                    })),
                 )
             };
             let (registered, registration) = tokio::sync::watch::channel(false);

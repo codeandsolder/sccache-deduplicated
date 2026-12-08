@@ -121,11 +121,17 @@ impl NativeCacheClient {
         RequestDeadline::at(deadline).remaining()?;
         // Observation is a small control RPC. Start advisory probes without
         // delaying the first poll or spending the terminal ACK's budget.
-        self.routes.prime(
-            allocation.peer,
-            sccache_cluster_identity::Role::Worker,
-            &allocation.routes,
-        );
+        #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+        let local = self.has_local_worker(allocation.peer);
+        #[cfg(not(all(target_os = "linux", feature = "dist-client", feature = "dist-server")))]
+        let local = false;
+        if !local {
+            self.routes.prime(
+                allocation.peer,
+                sccache_cluster_identity::Role::Worker,
+                &allocation.routes,
+            );
+        }
         observe_until_terminal(
             deadline,
             |operation, budget| self.worker_rpc(allocation, operation, limit, budget),
@@ -160,6 +166,21 @@ impl NativeCacheClient {
         limit: u64,
         budget: Duration,
     ) -> Result<NativeRunResult> {
+        #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+        if let Some((local, sender)) = self.local_worker(allocation.peer)? {
+            let local = local.clone();
+            let allocation = allocation.clone();
+            return tokio::task::spawn_blocking(move || {
+                let result = local.run(sender, &allocation, operation)?;
+                // Preserve the maximum response budget without allocating a wire buffer.
+                ensure!(
+                    codec().serialized_size(&result)? <= limit,
+                    "native worker response exceeds limit"
+                );
+                Ok(result)
+            })
+            .await?;
+        }
         let role = sccache_cluster_identity::Role::Worker;
         let deadline = RequestDeadline::new(budget)?;
         let body = bytes::Bytes::from(codec().serialize(&operation)?);

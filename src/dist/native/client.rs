@@ -1561,6 +1561,9 @@ impl NativeCacheClient {
                         .downcast_ref::<wreq::Error>()
                         .and_then(wreq::Error::status);
                     if retryable_transport_error(&error)
+                        || error.is::<crate::build_runtime::NativeServiceBusy>()
+                        || error.is::<crate::build_runtime::StageSpaceExhausted>()
+                        || super::lease_revoked(&error)
                         || matches!(
                             status,
                             Some(http::StatusCode::CONFLICT | http::StatusCode::GONE)
@@ -1570,7 +1573,9 @@ impl NativeCacheClient {
                         self.action_sleep(Duration::from_millis(50))?;
                         return Ok(());
                     }
-                    if status != Some(http::StatusCode::UNPROCESSABLE_ENTITY) {
+                    if status != Some(http::StatusCode::UNPROCESSABLE_ENTITY)
+                        && !error.is::<crate::build_runtime::NativeInputRejected>()
+                    {
                         return Err(error);
                     }
                     debug!("native input upload rejected: {error:#}");

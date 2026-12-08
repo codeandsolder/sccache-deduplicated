@@ -122,9 +122,10 @@ where
     Fut: std::future::Future<Output = Result<T>> + Send,
 {
     retry_native(timeout, attempt, |error| {
-        error
-            .downcast_ref::<wreq::Error>()
-            .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
+        error.is::<crate::build_runtime::NativeServiceBusy>()
+            || error
+                .downcast_ref::<wreq::Error>()
+                .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
     })
     .await
 }
@@ -272,6 +273,8 @@ enum Role {
 pub struct NativeCacheClient {
     routes: std::sync::Arc<crate::dist::cluster::ClusterRoutes>,
     peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    identity: crate::build_runtime::PeerId,
     address: std::net::SocketAddr,
     candidates: std::sync::Arc<std::sync::Mutex<transport::RouteDiscoveryState>>,
     role: Role,
@@ -305,6 +308,8 @@ impl NativeCacheClient {
             routes: std::sync::Arc::new(crate::dist::cluster::ClusterRoutes::for_peer(
                 std::sync::Arc::clone(&peer),
             )),
+            #[cfg(all(target_os = "linux", feature = "native-store"))]
+            identity: peer.current()?.id()?,
             peer,
             address,
             candidates: std::sync::Arc::default(),
@@ -324,6 +329,39 @@ impl NativeCacheClient {
     pub(crate) fn with_local_content(mut self, content: Option<LocalContent>) -> Self {
         self.local_content = content;
         self
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    fn is_own_worker(&self, peer: crate::build_runtime::PeerId) -> bool {
+        self.identity == peer
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    fn has_local_worker(&self, peer: crate::build_runtime::PeerId) -> bool {
+        self.local_content
+            .as_ref()
+            .is_some_and(|local| local.owns_peer(peer))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    fn local_worker(
+        &self,
+        peer: crate::build_runtime::PeerId,
+    ) -> Result<Option<(&LocalContent, crate::build_runtime::PeerId)>> {
+        let Some(local) = self
+            .local_content
+            .as_ref()
+            .filter(|local| local.owns_peer(peer))
+        else {
+            return Ok(None);
+        };
+        self.check_action()?;
+        let credentials = self.peer.current()?;
+        ensure!(
+            matches!(self.role, Role::Client) && !credentials.renewal_due(Duration::ZERO),
+            crate::build_runtime::NativeLeaseRejected::Unauthorized
+        );
+        Ok(Some((local, credentials.id()?)))
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
@@ -853,15 +891,9 @@ impl NativeCacheClient {
                     |blob| {
                         let plan = plans.get(&blob.id);
                         async move {
-                            self.fetch_peer_input(
-                                blob,
-                                plan,
-                                store,
-                                delivery.transport,
-                                (deadline, check),
-                            )
-                            .await?
-                            .context("incremental seed content unavailable")
+                            self.fetch_peer_input(blob, plan, store, delivery, (deadline, check))
+                                .await?
+                                .context("incremental seed content unavailable")
                         }
                     },
                 )
@@ -955,6 +987,11 @@ impl NativeCacheClient {
             // Cancellation must not release the transfer budget while the
             // blocking decoder is still consuming the retained original.
             let _permit = permit;
+            if let Some((file, encoding)) = store.open_available_physical(blob)? {
+                return store
+                    .stage_expected_physical(blob, encoding, file)
+                    .map(Some);
+            }
             owners
                 .open_projected(blob)?
                 .map(|reader| store.stage_expected(blob, reader))
@@ -992,7 +1029,6 @@ impl NativeCacheClient {
         staging: (Instant, &LeaseCheck<'_>),
     ) -> Result<std::sync::Arc<crate::build_runtime::TreeLease>> {
         let (deadline, check) = staging;
-        let transport = delivery.transport;
         check()?;
         let manifest = crate::build_runtime::NativeStore::blob_retention_manifest(blob)?;
         let id = manifest.id()?;
@@ -1034,7 +1070,7 @@ impl NativeCacheClient {
                 plan
             };
             if let Some(staged) =
-                Box::pin(self.fetch_peer_input(blob, plan, store, transport, staging)).await?
+                Box::pin(self.fetch_peer_input(blob, plan, store, delivery, staging)).await?
             {
                 return store
                     .publish_tree_pinned_async(manifest, vec![staged], reservation)
@@ -1070,7 +1106,7 @@ impl NativeCacheClient {
                     blob,
                     plans.get(&blob.id),
                     store,
-                    transport,
+                    delivery,
                     staging,
                 ))
                 .await?
@@ -1098,12 +1134,23 @@ impl NativeCacheClient {
         blob: BlobRef,
         plan: Option<&crate::build_runtime::wire::BlobSourcePlan>,
         store: &crate::build_runtime::NativeStore,
-        transport: &worker::PackageTransportTracker,
+        delivery: worker::WorkerDelivery<'_>,
         (deadline, check): (Instant, &LeaseCheck<'_>),
     ) -> Result<Option<crate::build_runtime::StagedBlob>> {
         let Some(plan) = plan.filter(|plan| !plan.sources.is_empty()) else {
             return Ok(None);
         };
+        // A retained projection may appear after initial local planning, and
+        // incremental seeds can also name this worker as their exact producer.
+        if plan
+            .sources
+            .iter()
+            .any(|source| self.is_own_worker(source.peer))
+            && let Some(staged) = Self::stage_local_projection(blob, store, delivery, check).await?
+        {
+            return Ok(Some(staged));
+        }
+        let transport = delivery.transport;
         let slot = transport.raw_slot(check).await?;
         let result = self
             .fetch_peer_staged(blob, plan, store, transport, deadline)
