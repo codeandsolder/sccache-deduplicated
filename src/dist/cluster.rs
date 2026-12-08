@@ -131,9 +131,10 @@ impl TransportPath {
 
 const ROUTE_POOL_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
 
-/// One authenticated outbound transport context for a member. Every service
-/// using this identity shares its credential generation, path pool and
-/// observations. Different role identities must never share TLS sessions.
+/// One authenticated outbound transport context for a member.
+///
+/// Every service using this identity shares its credential generation, path
+/// pool and observations. Different identities never share TLS sessions.
 #[derive(Clone)]
 pub struct PeerTransport {
     peer: Arc<PeerCredentials>,

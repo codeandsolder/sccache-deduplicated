@@ -3481,9 +3481,10 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
         )?;
         let recipient = replica.current()?.id()?;
         let producer = endpoint.worker.current()?.id()?;
+        let transport = crate::dist::cluster::PeerTransport::new(replica);
         let client = NativeCacheClient::new(
             &endpoint.url,
-            crate::dist::cluster::PeerTransport::new(replica),
+            transport,
             Duration::from_secs(10),
             1024 * 1024,
         )?;
