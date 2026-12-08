@@ -223,7 +223,7 @@ mod tests {
         );
         let mut profile = Argument::WithValue(
             "-C",
-            ArgData::CodeGen(super::super::ArgCodegen {
+            ArgData::CodeGen(super::super::ArgOption {
                 opt: "profile_use".into(),
                 value: Some("/work/profile".into()),
             }),
