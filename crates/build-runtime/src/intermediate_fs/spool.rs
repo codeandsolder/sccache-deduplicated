@@ -1,7 +1,7 @@
 //! Bounded build-local verified content spools. The cache owns one reference
 //! per admitted blob; each data handle and in-flight retrieval pins that slot.
 //! Eviction is permitted only when the cache is its sole owner.
-use super::{BlobRef, ContentId, File, Path, PathBuf, Result, VerifiedSpool, Write, lock, rfs};
+use super::{BlobRef, ContentId, File, Path, PathBuf, Result, Write, lock, rfs};
 use anyhow::{Context, ensure};
 use std::{
     collections::BTreeMap,
@@ -262,9 +262,9 @@ impl Cache {
         if slot.file.get().is_none() {
             let result = (|| {
                 let mut file = tempfile::tempfile_in(&self.scratch)?;
-                let mut verifier = VerifiedSpool::new(&mut file, blob);
+                let mut verifier = crate::blob_digest::DigestWriter::new(&mut file, blob.size);
                 fetch(&mut verifier)?;
-                verifier.finish()?;
+                blob.verify(verifier.finish()?)?;
                 self.complete(&slot, file)
             })();
             if let Err(error) = result {

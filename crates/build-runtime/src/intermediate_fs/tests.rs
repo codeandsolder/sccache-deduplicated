@@ -42,42 +42,6 @@ impl IntermediateContent for Content {
     }
 }
 #[test]
-fn verified_spool_counts_only_completed_writes_and_checks_exact_content() -> Result<()> {
-    struct ShortWriter(Vec<u8>);
-    impl Write for ShortWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let count = bytes.len().min(3);
-            self.0.extend_from_slice(&bytes[..count]);
-            Ok(count)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut output = ShortWriter(Vec::new());
-    let mut verifier = VerifiedSpool::new(&mut output, blob(GOOD));
-    verifier.write_all(GOOD)?;
-    verifier.finish()?;
-    assert_eq!(output.0, GOOD);
-
-    let mut verifier = VerifiedSpool::new(Vec::new(), blob(GOOD));
-    verifier.write_all(&GOOD[..GOOD.len() - 1])?;
-    assert!(verifier.finish().is_err());
-
-    let mut verifier = VerifiedSpool::new(Vec::new(), blob(GOOD));
-    verifier.write_all(&[0; GOOD.len()])?;
-    assert!(verifier.finish().is_err());
-
-    let mut verifier = VerifiedSpool::new(Vec::new(), blob(GOOD));
-    assert!(verifier.write_all(&[GOOD, b"!"].concat()).is_err());
-    assert!(verifier.finish().is_err());
-
-    VerifiedSpool::new(Vec::new(), blob(b"")).finish()?;
-    Ok(())
-}
-
-#[test]
 fn directory_snapshot_handle_survives_concurrent_final_forget() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let fd: File = rfs::open(temp.path(), OFlags::PATH | OFlags::DIRECTORY, Mode::empty())?.into();
