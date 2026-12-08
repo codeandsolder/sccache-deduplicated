@@ -1763,7 +1763,7 @@ impl CompilerPlan {
                 },
             )?;
             project_metadata &= prepared.metadata_projection;
-            archives.observe(&prepared);
+            archives.observe(&prepared.trees, prepared.archive_projection.as_ref());
             for tree in &prepared.trees {
                 required.extend(tree.manifest().entries.keys().cloned());
             }

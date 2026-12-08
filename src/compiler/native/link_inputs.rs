@@ -604,7 +604,7 @@ impl LinkInputs {
     }
 
     fn resolve_alias(
-        &self,
+        &mut self,
         name: &OsStr,
         aliases: &crate::config::CompilerAliases,
     ) -> Result<Option<OsString>> {
