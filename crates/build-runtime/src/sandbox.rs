@@ -8,13 +8,11 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File},
+    io::{Read, Seek},
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::{Component, Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus, Output},
 };
-
-#[cfg(any(test, feature = "store"))]
-use std::{io::Read, process::ExitStatus};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -235,13 +233,42 @@ impl SandboxPlan {
     ///
     /// # Errors
     /// Returns an error if the Bubblewrap launcher is not an absolute path.
-    pub fn discovery_command(
+    fn discovery_command(
         &self,
         bubblewrap: &Path,
         invocation: &SandboxInvocation,
         status: File,
     ) -> Result<Command> {
         self.command_with_proc(bubblewrap, invocation, status, false)
+    }
+
+    /// Execute a discovery query and verify the actual child exit record.
+    /// A launcher failure is not a successful compiler observation.
+    ///
+    /// # Errors
+    /// Returns an error for sandbox setup, execution or status verification failure.
+    pub fn discovery_output(
+        &self,
+        bubblewrap: &Path,
+        invocation: &SandboxInvocation,
+    ) -> Result<Output> {
+        let mut status = tempfile::tempfile()?;
+        let output = self
+            .discovery_command(bubblewrap, invocation, status.try_clone()?)?
+            .output()?;
+        status.rewind()?;
+        verify_status(status, output.status).with_context(|| {
+            format!(
+                "invalid discovery sandbox status: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })?;
+        ensure!(
+            output.status.success(),
+            "discovery sandbox child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output)
     }
 
     fn command_with_proc(
@@ -342,7 +369,6 @@ impl SandboxPlan {
 /// Bubblewrap's exit status alone is not a compiler exit status. Its
 /// bootstrap failures and failed execve return ordinary nonzero codes
 /// without emitting the terminal JSON record. Require both records.
-#[cfg(any(test, feature = "store"))]
 pub(crate) fn verify_status(reader: impl Read, status: ExitStatus) -> Result<()> {
     const LIMIT: u64 = 64 * 1024;
     let mut bytes = Vec::new();
