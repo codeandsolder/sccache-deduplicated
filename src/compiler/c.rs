@@ -2951,7 +2951,8 @@ where
         };
         let key = compute_key(&common_and_arch_args, &key_input);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let (key, empty_translation_unit) = if null_input
+        let (key, empty_translation_unit) = if native_source
+            && self.stdin.is_none()
             && self.compiler.kind() == CCompilerKind::Clang
             && matches!(parsed_args.language, Language::C | Language::Cxx)
             && parsed_args.compilation_flag == "-c"
