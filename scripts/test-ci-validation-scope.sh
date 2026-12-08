@@ -26,6 +26,7 @@ assert_scope "$windows" src/compiler/rust_response.rs src/compiler/msvc.rs
 assert_scope "$windows" src/compiler/c.rs src/dist/mod.rs crates/build-runtime/src/spec.rs
 assert_scope "$lock" Cargo.lock
 assert_scope "$lock" crates/build-runtime/Cargo.toml
+assert_scope $'dependency=true\nhost=true\nruntime=false\nwindows=false' scripts/cargo-lock-packages.jq scripts/dashboard-tool-versions
 assert_scope "$host" contrib/codeandsolder/fleet/update scripts/ci-linux-test-suite.sh
 assert_scope "$runtime" contrib/codeandsolder/runtime/Dockerfile.base
 assert_scope "$all" .github/workflows/ci.yml

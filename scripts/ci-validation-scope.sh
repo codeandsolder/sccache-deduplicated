@@ -10,7 +10,7 @@ windows=false
 
 while IFS= read -r -d '' path; do
     case "$path" in
-        Cargo.toml|Cargo.lock|*/Cargo.toml|*/Cargo.lock|.cargo/*|scripts/ci-check-native-dependencies.sh|scripts/test-native-dependency-identities|contrib/codeandsolder/verify-native-dependency-identities.jq)
+        Cargo.toml|Cargo.lock|*/Cargo.toml|*/Cargo.lock|.cargo/*|scripts/ci-check-native-dependencies.sh|scripts/test-native-dependency-identities|scripts/cargo-lock-packages.jq|scripts/dashboard-tool-versions|scripts/test-dashboard-tool-versions|contrib/codeandsolder/verify-native-dependency-identities.jq)
             dependency=true ;;
     esac
     case "$path" in
