@@ -4,7 +4,9 @@ mod run;
 use super::cargo_command;
 #[cfg(test)]
 use crate::runtime_requirements::DECLARATION;
-use crate::runtime_requirements::{Requirements, active_packages, repository_root};
+use crate::runtime_requirements::{
+    Requirements, RuntimeConfiguration, active_packages, repository_root,
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -61,12 +63,46 @@ fn json<T: serde::de::DeserializeOwned>(args: Vec<OsString>) -> Result<T> {
 struct Discovery {
     graph: Vec<OsString>,
     metadata: Vec<OsString>,
+    config: Vec<OsString>,
     features: Vec<OsString>,
+}
+
+// Ask the selected Cargo itself to merge configuration files and CLI
+// overrides. Both queries use the same invocation directory and options.
+fn queries(
+    prefix: Vec<OsString>,
+    common: &[OsString],
+    manifest: Vec<OsString>,
+) -> (Vec<OsString>, Vec<OsString>) {
+    let mut metadata = prefix.clone();
+    metadata.extend(["metadata".into(), "--format-version=1".into()]);
+    metadata.extend(manifest);
+    metadata.extend_from_slice(common);
+    let mut config = prefix;
+    config.extend([
+        "config".into(),
+        "get".into(),
+        "--format=json-value".into(),
+        "-Zunstable-options".into(),
+    ]);
+    config.extend_from_slice(common);
+    (metadata, config)
+}
+
+#[derive(Deserialize)]
+struct CargoConfiguration {
+    #[serde(rename = "sccache-runtime")]
+    runtime: Option<RuntimeConfiguration>,
+}
+
+fn configuration(args: Vec<OsString>) -> Result<Option<RuntimeConfiguration>> {
+    Ok(json::<CargoConfiguration>(args)?.runtime)
 }
 
 fn discovery_args(args: &[OsString]) -> Option<Discovery> {
     let mut prefix = Vec::new();
-    let mut metadata = Vec::new();
+    let mut common = Vec::new();
+    let mut manifest = Vec::new();
     let mut features = Vec::new();
     let mut command = None;
     let mut index = 0;
@@ -103,8 +139,10 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
             let operand = args.get(index + 1)?;
             if value == "-C" {
                 prefix.extend([arg.clone(), operand.clone()]);
+            } else if value == "--manifest-path" {
+                manifest.extend([arg.clone(), operand.clone()]);
             } else {
-                metadata.extend([arg.clone(), operand.clone()]);
+                common.extend([arg.clone(), operand.clone()]);
             }
             index += 2;
             continue;
@@ -114,12 +152,16 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
             index += 1;
             continue;
         }
+        if value.starts_with("--manifest-path=") {
+            manifest.push(arg.clone());
+            index += 1;
+            continue;
+        }
         if value.starts_with("-Z")
-            || value.starts_with("--manifest-path=")
             || value.starts_with("--config=")
             || matches!(value, "--locked" | "--offline" | "--frozen")
         {
-            metadata.push(arg.clone());
+            common.push(arg.clone());
             index += 1;
             continue;
         }
@@ -151,19 +193,24 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
         .cloned()
         .collect();
     graph.extend(["-Zunstable-options".into(), "--unit-graph".into()]);
-    prefix.extend(["metadata".into(), "--format-version=1".into()]);
-    prefix.extend(metadata);
+    let (metadata, config) = queries(prefix, &common, manifest);
     Some(Discovery {
         graph,
-        metadata: prefix,
+        metadata,
+        config,
         features,
     })
 }
 
-fn collect(graph: &Graph, metadata: &Metadata) -> Result<BTreeSet<String>> {
+fn collect(
+    graph: &Graph,
+    metadata: &Metadata,
+    config: Option<&RuntimeConfiguration>,
+) -> Result<BTreeSet<String>> {
     ensure!(graph.version == 1, "unsupported Cargo unit graph version");
     let packages: BTreeMap<_, _> = metadata.packages.iter().map(|p| (&p.id, p)).collect();
     let mut requirements = Requirements::default();
+    requirements.add_configuration(config)?;
     let active = active_packages(graph.units.iter().map(|unit| {
         (
             &unit.pkg_id,
@@ -349,7 +396,7 @@ pub(super) fn run(args: &[OsString]) -> Result<i32> {
         }
         let host = host_platform(args)?;
         let metadata = inventory(&graph, discovery.metadata, &discovery.features, &host)?;
-        let declarations = collect(&graph, &metadata)?;
+        let declarations = collect(&graph, &metadata, configuration(discovery.config)?.as_ref())?;
         let mut output = io::stdout().lock();
         for declaration in declarations {
             writeln!(output, "{declaration}")?;
@@ -395,6 +442,7 @@ mod tests {
             &Metadata {
                 packages: vec![package("active"), package("inactive")],
             },
+            None,
         )?;
         assert_eq!(
             declarations,
@@ -440,7 +488,17 @@ mod tests {
         ensure!(status.success(), "initialize dependency repository");
         fs::write(root.join("native").join(DECLARATION), "libfontconfig-dev\n")?;
         fs::write(root.join("unused").join(DECLARATION), "libunused-dev\n")?;
+        fs::create_dir(root.join("app/.cargo"))?;
+        fs::write(
+            root.join("app/.cargo/config.toml"),
+            "[sccache-runtime]\npackages = ['qemu-user']\n",
+        )?;
         let args = vec![
+            "-Zunstable-options".into(),
+            "-C".into(),
+            root.join("app").into_os_string(),
+            "--config".into(),
+            "sccache-runtime.packages=['ripgrep','ripgrep']".into(),
             "check".into(),
             "--offline".into(),
             "--manifest-path".into(),
@@ -455,8 +513,11 @@ mod tests {
             &host_platform(&args)?,
         )?;
         assert_eq!(
-            collect(&graph, &metadata)?,
-            BTreeSet::from(["libfontconfig-dev".to_owned()])
+            collect(&graph, &metadata, configuration(discovery.config)?.as_ref())?,
+            ["libfontconfig-dev", "qemu-user", "ripgrep"]
+                .map(str::to_owned)
+                .into_iter()
+                .collect::<BTreeSet<_>>()
         );
         Ok(())
     }

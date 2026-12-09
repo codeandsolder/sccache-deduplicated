@@ -1,7 +1,7 @@
 //! Resolve the executable selected by Cargo run before asking Cargo for a build graph.
 //! Unlike `cargo run --unit-graph`, `cargo build --unit-graph` does not attempt
 //! to launch a binary after emitting the graph.
-use super::{Discovery, json};
+use super::{Discovery, json, queries};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde::Deserialize;
@@ -229,21 +229,22 @@ impl Workspace {
 }
 
 impl RunArgs {
-    fn metadata(&self, toolchain: Option<&OsString>) -> Vec<OsString> {
-        let mut args = Vec::new();
-        args.extend(toolchain.cloned());
+    fn queries(&self, toolchain: Option<&OsString>) -> (Vec<OsString>, Vec<OsString>) {
+        let mut prefix = Vec::new();
+        prefix.extend(toolchain.cloned());
         for directory in &self.directory {
-            args.extend(["-C".into(), directory.clone()]);
+            prefix.extend(["-C".into(), directory.clone()]);
         }
-        args.extend(["metadata".into(), "--format-version=1".into()]);
+        let mut manifest = Vec::new();
         if let Some(path) = &self.manifest_path {
-            args.extend(["--manifest-path".into(), path.as_os_str().to_owned()]);
+            manifest.extend(["--manifest-path".into(), path.as_os_str().to_owned()]);
         }
+        let mut common = Vec::new();
         for config in &self.config {
-            args.extend(["--config".into(), config.clone()]);
+            common.extend(["--config".into(), config.clone()]);
         }
         for flag in &self.unstable {
-            args.extend(["-Z".into(), flag.clone()]);
+            common.extend(["-Z".into(), flag.clone()]);
         }
         for (enabled, flag) in [
             (self.lock.locked, "--locked"),
@@ -251,10 +252,10 @@ impl RunArgs {
             (self.lock.frozen, "--frozen"),
         ] {
             if enabled {
-                args.push(flag.into());
+                common.push(flag.into());
             }
         }
-        args
+        queries(prefix, &common, manifest)
     }
 
     fn features(&self) -> Vec<OsString> {
@@ -357,7 +358,7 @@ pub(super) fn plan(args: &[OsString], command: usize) -> Result<Option<Discovery
             .any(|s| s.contains(['*', '?', '[', ']'])),
         "cargo run does not support glob target selection"
     );
-    let metadata = parsed.metadata(toolchain);
+    let (metadata, config) = parsed.queries(toolchain);
     let mut workspace_request = metadata.clone();
     workspace_request.push("--no-deps".into());
     let workspace: Workspace = json(workspace_request)?;
@@ -376,6 +377,7 @@ pub(super) fn plan(args: &[OsString], command: usize) -> Result<Option<Discovery
     Ok(Some(Discovery {
         graph,
         metadata,
+        config,
         features: parsed.features(),
     }))
 }
@@ -383,7 +385,9 @@ pub(super) fn plan(args: &[OsString], command: usize) -> Result<Option<Discovery
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cargo_launcher::runtime_profile::{Graph, collect, host_platform, inventory};
+    use crate::cargo_launcher::runtime_profile::{
+        Graph, collect, configuration, host_platform, inventory,
+    };
     use std::{fs, path::Path};
 
     fn write(root: &Path, path: &str, body: &str) -> Result<()> {
@@ -513,7 +517,7 @@ crate-type = ["lib"]
             &host_platform(&args)?,
         )?;
         assert_eq!(
-            collect(&graph, &metadata)?,
+            collect(&graph, &metadata, configuration(discovery.config)?.as_ref())?,
             packages.iter().map(|p| (*p).to_owned()).collect()
         );
         Ok(())
@@ -530,13 +534,24 @@ crate-type = ["lib"]
             &[
                 "--features",
                 "extra",
+                "--config",
+                "sccache-runtime.packages=['qemu-user']",
                 "--",
                 "--help",
+                "--config",
+                "sccache-runtime.packages=['not-a-package']",
                 "--manifest-path",
                 "not-a-manifest",
             ],
-            &["--features", "extra", "--bin", "second"],
-            &["liboptional-dev"],
+            &[
+                "--features",
+                "extra",
+                "--bin",
+                "second",
+                "--config",
+                "sccache-runtime.packages=['qemu-user']",
+            ],
+            &["liboptional-dev", "qemu-user"],
         )?;
         compare(
             root,
