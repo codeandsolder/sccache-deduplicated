@@ -2998,7 +2998,7 @@ mod tests {
             compiler_cgroup: None,
         };
         let result = if plan.spec.runtime_dependencies.observes() {
-            execute_observed_fixture(plan, store, &policy)?
+            execute_observed_fixture(plan, store, &policy)?.0
         } else {
             let leases = plan
                 .inputs
@@ -3039,7 +3039,11 @@ mod tests {
         plan: &CompilerPlan,
         store: &NativeStore,
         policy: &ExecutionPolicy,
-    ) -> Result<crate::build_runtime::CapturedExecution> {
+    ) -> Result<(
+        crate::build_runtime::CapturedExecution,
+        CompilerPlan,
+        Vec<crate::build_runtime::runtime_receipt::RuntimeReceipt>,
+    )> {
         use crate::build_runtime::{
             ObservationAttempt, execute_observed,
             wire::{DependencyDecision, RuntimeDependencies},
@@ -3048,6 +3052,7 @@ mod tests {
             anyhow::bail!("fixture requires runtime observation");
         };
         let mut current = plan.clone();
+        let mut receipts = Vec::new();
         for _ in 0..max_attempts {
             let leases = current
                 .inputs
@@ -3066,15 +3071,19 @@ mod tests {
                     metadata_limit: 64 * 1024 * 1024,
                     linker: None,
                     approve: &mut |_, receipt, _| {
-                        Ok(matches!(
-                            runtime_dependencies::resolve(&mut next, None, &receipt)?,
-                            DependencyDecision::Verified(_)
-                        ))
+                        let decision = runtime_dependencies::resolve(&mut next, None, &receipt)?;
+                        receipts.push(receipt);
+                        if let DependencyDecision::Verified(evidence) = decision {
+                            next.spec.resolve_dependencies(Some(evidence))?;
+                            Ok(true)
+                        } else {
+                            Ok(false)
+                        }
                     },
                 },
             )?;
             if let Some(result) = result {
-                return Ok(result);
+                return Ok((result, next, receipts));
             }
             current = next;
         }
@@ -3886,6 +3895,89 @@ mod tests {
             false,
             |_| Ok(()),
         )
+    }
+
+    #[test]
+    #[ignore = "requires GCC, ldd and Linux Bubblewrap"]
+    fn native_substituted_assembler_observation_replays_and_invalidates() -> Result<()> {
+        use crate::build_runtime::wire::DependencyDecision;
+        let fixture = CompilerPlanFixture::new()?;
+        let temp = tempfile::tempdir_in(fixture.root.path())?;
+        let cwd = temp.path().canonicalize()?;
+        let source = r#"
+void payload(void) {
+    asm volatile (".pushsection .rodata\n.incbin \"blob%c0.bin\"\n.popsection" : : "i"(7));
+}
+"#;
+        std::fs::write(cwd.join("input.c"), source)?;
+        std::fs::write(cwd.join("blob7.bin"), b"original-asm-payload")?;
+        let args = ["-c", "input.c", "-o", "input.o"].map(OsString::from);
+        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let prepare = || -> Result<CompilerPlan> {
+            let hash = hash_test_invocation(
+                &fixture.rt,
+                &fixture.creator,
+                Path::new("/usr/bin/gcc"),
+                &cwd,
+                &args,
+                &environment,
+                &fixture.config,
+            )?;
+            Ok(plan_fixture_compilation(hash, &cwd, &fixture.config, false, &fixture.digests)?.0)
+        };
+        let initial = prepare()?;
+        assert!(initial.spec.runtime_dependencies.observes());
+        let policy = ExecutionPolicy {
+            platform: initial.spec.platform,
+            bubblewrap: "/usr/bin/bwrap".into(),
+            scratch: fixture.root.path().to_owned(),
+            timeout: Duration::from_secs(60),
+            max_result_bytes: 64 * 1024 * 1024,
+            compiler_cgroup: None,
+        };
+        let (captured, verified, receipts) =
+            execute_observed_fixture(&initial, &fixture.store, &policy)?;
+        assert!(
+            receipts.len() >= 2,
+            "substituted file should require a runtime extension"
+        );
+        let output = captured
+            .successful_result()
+            .context("assembler fixture failed")?;
+        let mut object = Vec::new();
+        let Artifact::File { blob, .. } =
+            output.outputs.values().next().context("missing output")?
+        else {
+            anyhow::bail!("expected object file");
+        };
+        captured.open_blob(blob.id)?.read_to_end(&mut object)?;
+        assert!(
+            object
+                .windows(b"original-asm-payload".len())
+                .any(|bytes| bytes == b"original-asm-payload")
+        );
+        let replay = |mut current: CompilerPlan| -> Result<CompilerPlan> {
+            for receipt in &receipts {
+                if let DependencyDecision::Verified(evidence) =
+                    runtime_dependencies::resolve(&mut current, None, receipt)?
+                {
+                    current.spec.resolve_dependencies(Some(evidence))?;
+                }
+            }
+            Ok(current)
+        };
+        let key = verified.spec.action_request()?.action_fingerprint()?;
+        let warm = replay(prepare()?)?;
+        assert_eq!(key, warm.spec.action_request()?.action_fingerprint()?);
+        std::fs::write(cwd.join("blob7.bin"), b"modified-asm-payload")?;
+        let changed = prepare()?;
+        assert_eq!(
+            initial.spec.action_request()?.action_fingerprint()?,
+            changed.spec.action_request()?.action_fingerprint()?
+        );
+        let changed = replay(changed)?;
+        assert_ne!(key, changed.spec.action_request()?.action_fingerprint()?);
+        Ok(())
     }
 
     fn fixture_rustc() -> Result<PathBuf> {
