@@ -1205,130 +1205,14 @@ where
 
         let (reqs_tx, mut reqs_rx) = tokio::sync::mpsc::channel(1);
 
-        let me = Arc::new(self);
-
         // Both halves own the framed socket. Observe the response task as
         // well as the reader: an errored or panicked writer must close the
         // connection even when the peer is still waiting for its response.
         // Conversely, a disconnected reader drops the abort-on-drop writer
         // and all of its pending compiler futures.
         let mut handler = util::spawn(async move {
-            let mut next = match role
-                .receive_request(
-                    &mut reqs_rx,
-                    me.connection_limits,
-                    &me.connection_shutdown,
-                    false,
-                )
-                .await?
-            {
-                Some(Message::WithoutBody(Request::ObserveCompile(identity)))
-                    if matches!(role, ConnectionRole::Ordinary) =>
-                {
-                    let _active = me.request_activity.begin();
-                    return me.serve_observer(identity, &mut reqs_rx, &mut sink).await;
-                }
-                first => first,
-            };
-            // Keep the daemon-wide idle clock stopped for as long as the
-            // connection owns a live build lease, including between RPCs.
-            let mut retained_activity = None;
-            let mut transfers = TransferSession::new(chunk_bytes, &me.native_client, &role);
-            while let Some(mut req) = next {
-                let active = me.request_activity.begin();
-                let Message::WithoutBody(request) = &mut req else {
-                    bail!("unexpected body in request");
-                };
-                anyhow::ensure!(
-                    role.permits(request),
-                    "request forbidden on shared daemon connection"
-                );
-                if let Request::DeclaredAction(action) = request {
-                    #[cfg(all(target_os = "linux", feature = "dist-client"))]
-                    {
-                        if let ConnectionRole::SharedPublic { executor, peer } = &role {
-                            action.identity.client_pid = peer.pid();
-                            let registration = me
-                                .activities
-                                .register(&action.identity, activity::CompileOwner::Daemon);
-                            let Message::WithoutBody(Request::DeclaredAction(action)) = req else {
-                                unreachable!()
-                            };
-                            let prepared =
-                                PreparedCompile::Ready(Box::new(Arc::clone(executor).response(
-                                    me.as_ref().clone(),
-                                    Arc::clone(peer),
-                                    shared::Operation::DeclaredAction(action),
-                                )));
-                            me.serve_compile(
-                                &registration.activity,
-                                async { Ok(prepared) },
-                                &mut sink,
-                                &mut reqs_rx,
-                                chunk_bytes,
-                            )
-                            .await?;
-                        } else {
-                            anyhow::ensure!(
-                                matches!(role, ConnectionRole::Ordinary),
-                                "invalid declared action connection"
-                            );
-                            send_ipc_frame(
-                                &mut sink,
-                                Frame::Message {
-                                    message: Response::DeclaredActionClient,
-                                },
-                            )
-                            .await?;
-                        }
-                    }
-                    #[cfg(not(all(target_os = "linux", feature = "dist-client")))]
-                    {
-                        let _ = action;
-                        bail!("declared commands require Linux native action support");
-                    }
-                } else if let Request::Compile(compile) = request {
-                    role.authenticate_compile(compile);
-                    let registration = me.activities.begin(compile);
-                    let Message::WithoutBody(Request::Compile(compile)) = req else {
-                        unreachable!()
-                    };
-                    let work = me.prepare_connection_compile(&role, compile);
-                    me.serve_compile(
-                        &registration.activity,
-                        work,
-                        &mut sink,
-                        &mut reqs_rx,
-                        chunk_bytes,
-                    )
-                    .await?;
-                } else {
-                    let budget = me.compile_limits.budget(Phase::IdentifyToolchain);
-                    let Message::WithoutBody(message) =
-                        Self::monitor_control(&mut sink, me.dispatch(req, &mut transfers), budget)
-                            .await?
-                    else {
-                        bail!("unexpected compiler body outside a compile request");
-                    };
-                    send_ipc_frame(&mut sink, Frame::Message { message }).await?;
-                }
-                if transfers.owns_intermediate() && retained_activity.is_none() {
-                    retained_activity = Some(active);
-                } else {
-                    drop(active);
-                }
-                next = role
-                    .receive_request(
-                        &mut reqs_rx,
-                        me.connection_limits,
-                        &me.connection_shutdown,
-                        retained_activity.is_some(),
-                    )
-                    .await?;
-            }
-
-            drop(transfers);
-            Ok::<_, Error>(())
+            self.serve_connection(&role, &mut reqs_rx, &mut sink, chunk_bytes)
+                .await
         });
 
         let reader = async {
@@ -1344,6 +1228,144 @@ where
             biased;
             result = &mut handler => result.context("response handler task failed")?,
             result = reader => result,
+        }
+    }
+
+    async fn serve_connection<S>(
+        &self,
+        role: &ConnectionRole,
+        requests: &mut tokio::sync::mpsc::Receiver<SccacheRequest>,
+        sink: &mut S,
+        chunk_bytes: usize,
+    ) -> Result<()>
+    where
+        S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
+    {
+        let mut next = match role
+            .receive_request(
+                requests,
+                self.connection_limits,
+                &self.connection_shutdown,
+                false,
+            )
+            .await?
+        {
+            Some(Message::WithoutBody(Request::ObserveCompile(identity)))
+                if matches!(role, ConnectionRole::Ordinary) =>
+            {
+                let _active = self.request_activity.begin();
+                return self.serve_observer(identity, requests, sink).await;
+            }
+            first => first,
+        };
+        // Keep the daemon-wide idle clock stopped for as long as the
+        // connection owns a live build lease, including between RPCs.
+        let mut retained_activity = None;
+        let mut transfers = TransferSession::new(chunk_bytes, &self.native_client, role);
+        while let Some(mut req) = next {
+            let active = self.request_activity.begin();
+            let Message::WithoutBody(request) = &mut req else {
+                bail!("unexpected body in request");
+            };
+            anyhow::ensure!(
+                role.permits(request),
+                "request forbidden on shared daemon connection"
+            );
+            if matches!(request, Request::DeclaredAction(_)) {
+                #[cfg(all(target_os = "linux", feature = "dist-client"))]
+                {
+                    let Message::WithoutBody(Request::DeclaredAction(action)) = req else {
+                        unreachable!()
+                    };
+                    self.serve_declared_action(role, action, sink, requests, chunk_bytes)
+                        .await?;
+                }
+                #[cfg(not(all(target_os = "linux", feature = "dist-client")))]
+                bail!("declared commands require Linux native action support");
+            } else if let Request::Compile(compile) = request {
+                role.authenticate_compile(compile);
+                let registration = self.activities.begin(compile);
+                let Message::WithoutBody(Request::Compile(compile)) = req else {
+                    unreachable!()
+                };
+                let work = self.prepare_connection_compile(role, compile);
+                self.serve_compile(&registration.activity, work, sink, requests, chunk_bytes)
+                    .await?;
+            } else {
+                let budget = self.compile_limits.budget(Phase::IdentifyToolchain);
+                let Message::WithoutBody(message) =
+                    Self::monitor_control(sink, self.dispatch(req, &mut transfers), budget).await?
+                else {
+                    bail!("unexpected compiler body outside a compile request");
+                };
+                send_ipc_frame(sink, Frame::Message { message }).await?;
+            }
+            if transfers.owns_intermediate() && retained_activity.is_none() {
+                retained_activity = Some(active);
+            } else {
+                drop(active);
+            }
+            next = role
+                .receive_request(
+                    requests,
+                    self.connection_limits,
+                    &self.connection_shutdown,
+                    retained_activity.is_some(),
+                )
+                .await?;
+        }
+
+        drop(transfers);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    async fn serve_declared_action<S>(
+        &self,
+        role: &ConnectionRole,
+        mut action: crate::protocol::DeclaredAction,
+        sink: &mut S,
+        requests: &mut tokio::sync::mpsc::Receiver<SccacheRequest>,
+        chunk_bytes: usize,
+    ) -> Result<()>
+    where
+        S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
+    {
+        anyhow::ensure!(
+            action.manifest.is_absolute(),
+            "declared command manifest must be absolute"
+        );
+        match role {
+            ConnectionRole::SharedPublic { executor, peer } => {
+                drop(self.tx.clone().start_send(ServerMessage::Request));
+                action.identity.client_pid = peer.pid();
+                let registration = self
+                    .activities
+                    .register(&action.identity, activity::CompileOwner::Daemon);
+                let prepared = PreparedCompile::Ready(Box::new(Arc::clone(executor).response(
+                    self.clone(),
+                    Arc::clone(peer),
+                    shared::Operation::DeclaredAction(action),
+                )));
+                self.serve_compile(
+                    &registration.activity,
+                    async { Ok(prepared) },
+                    sink,
+                    requests,
+                    chunk_bytes,
+                )
+                .await
+            }
+            ConnectionRole::Ordinary => {
+                send_ipc_frame(
+                    sink,
+                    Frame::Message {
+                        message: Response::DeclaredActionClient,
+                    },
+                )
+                .await
+            }
+            ConnectionRole::PrivateExecutor { .. } => bail!("invalid declared action connection"),
         }
     }
 

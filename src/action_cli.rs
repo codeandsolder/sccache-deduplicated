@@ -283,7 +283,7 @@ fn prepare(
 
 /// Prepare and deliver a command in the caller's filesystem, using only the
 /// authenticated private broker on shared deployments.
-pub(crate) async fn execute(
+pub async fn execute(
     path: PathBuf,
     session: &IpcSession,
     preparation: Option<crate::jobserver::remote::RemoteClient>,

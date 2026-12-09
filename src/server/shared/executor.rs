@@ -185,7 +185,7 @@ fn explicit_rejection_is_a_terminal_result() {
     );
 }
 
-async fn compile(
+async fn execute_job(
     job: Job,
     broker: UnixStream,
     permit: UnixStream,
@@ -193,19 +193,27 @@ async fn compile(
     #[cfg(feature = "dist-client")] preparation: UnixStream,
     #[cfg(feature = "dist-client")] native_descriptors: UnixDatagram,
 ) -> Result<CompileFinished> {
-    let Job {
-        timeouts: _,
-        activity_id: _,
-        operation,
-        aliases,
-    } = job;
-    let mut compile = match operation {
-        Operation::Compile(compile) => compile,
+    let session = IpcSession::connect(ServerConnection::new(Box::new(broker))?).await?;
+    match job.operation {
+        Operation::Compile(compile_request) => {
+            compile(
+                compile_request,
+                job.aliases,
+                session,
+                permit,
+                #[cfg(feature = "dist-client")]
+                memos,
+                #[cfg(feature = "dist-client")]
+                preparation,
+                #[cfg(feature = "dist-client")]
+                native_descriptors,
+            )
+            .await
+        }
         Operation::DeclaredAction(action) => {
             #[cfg(feature = "dist-client")]
             {
-                let session = IpcSession::connect(ServerConnection::new(Box::new(broker))?).await?;
-                return crate::action_cli::execute(
+                crate::action_cli::execute(
                     action.manifest,
                     &session,
                     Some(crate::jobserver::remote::RemoteClient::new(preparation)?),
@@ -214,7 +222,7 @@ async fn compile(
                     )),
                     &tokio::runtime::Handle::current(),
                 )
-                .await;
+                .await
             }
             #[cfg(not(feature = "dist-client"))]
             {
@@ -222,11 +230,21 @@ async fn compile(
                 bail!("declared commands require native action support");
             }
         }
-    };
+    }
+}
+
+async fn compile(
+    mut compile: crate::protocol::Compile,
+    aliases: crate::config::CompilerAliases,
+    session: IpcSession,
+    permit: UnixStream,
+    #[cfg(feature = "dist-client")] memos: super::digests::MemoTransport,
+    #[cfg(feature = "dist-client")] preparation: UnixStream,
+    #[cfg(feature = "dist-client")] native_descriptors: UnixDatagram,
+) -> Result<CompileFinished> {
     // Use the attested real executable for both cacheable work and the
     // daemon-owned compiler query; a strict launcher must not resubmit the job.
     compile.exe = aliases.resolve(compile.exe.into())?.into_os_string();
-    let session = IpcSession::connect(ServerConnection::new(Box::new(broker))?).await?;
     let conn = session.conn();
     #[cfg(feature = "dist-client")]
     let native_client = session.native_client(
@@ -398,7 +416,7 @@ async fn report_compile(
     ));
     let work = activity::scope(
         &activity,
-        compile(
+        execute_job(
             job,
             broker,
             permit,
