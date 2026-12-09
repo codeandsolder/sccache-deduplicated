@@ -772,7 +772,7 @@ fn script_inputs(bytes: &[u8]) -> Result<Vec<ScriptInput>> {
     Ok(result)
 }
 
-/// BFD checks OUTPUT_FORMAT in a searched linker script before processing
+/// BFD checks `OUTPUT_FORMAT` in a searched linker script before processing
 /// its INPUT/GROUP directives. The optional big/little alternatives are
 /// selected by the same -EB/-EL switches as the real linker.
 pub(super) fn script_output_formats(script: &[u8], endian: OutputEndian) -> Result<Vec<OsString>> {
@@ -1240,10 +1240,8 @@ impl Resolver<'_> {
         }
         for directory in self.search.clone() {
             let candidate = directory.join(path);
-            if self.exists(&candidate)? {
-                if !self.skip_incompatible(&candidate, mode)? {
-                    return Ok(candidate);
-                }
+            if self.exists(&candidate)? && !self.skip_incompatible(&candidate, mode)? {
+                return Ok(candidate);
             }
         }
         bail!("linker input {} not found for target", path.display())
