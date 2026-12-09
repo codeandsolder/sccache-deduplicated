@@ -1572,7 +1572,10 @@ mod tests {
     ) -> Result<()> {
         let read_only = tempfile::NamedTempFile::new()?;
         let read_only = std::sync::Arc::new(std::fs::File::open(read_only.path())?);
-        let original = read_only.set_len(0).unwrap_err();
+        let original = read_only
+            .set_len(0)
+            .err()
+            .context("read-only fixture accepted truncation")?;
         with_alternate.sources.push(BlobSource {
             peer: crate::build_runtime::PeerId::from_digest([9; 32]),
             routes: sccache_peer_identity::RouteSet::new(address, []),
