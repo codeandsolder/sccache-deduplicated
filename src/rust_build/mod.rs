@@ -777,7 +777,7 @@ fn runtime_request(
         native_request(
             graph,
             selected_plan.active_units(),
-            &settings.environment,
+            settings,
             workspace_root,
         )
     };
