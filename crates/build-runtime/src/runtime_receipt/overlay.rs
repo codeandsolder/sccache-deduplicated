@@ -1,0 +1,360 @@
+//! Runtime overlay topology. Changes affect provenance as well as existence:
+//! renaming a caller directory does not turn its undiscovered children into
+//! scratch, whereas creating a new directory does.
+use super::{
+    ObservedPath,
+    namespace::{
+        ManifestNamespace, ManifestObject, NamespaceEntry, NamespaceLookup, ResolutionPolicy,
+        resolve_path,
+    },
+};
+use crate::{BuildPath, TreeEntry};
+use anyhow::{Context, Result, ensure};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathKind {
+    Directory,
+    File,
+    Symlink(Vec<u8>),
+}
+
+impl PathKind {
+    fn from_manifest(object: ManifestObject<'_>) -> Result<Self> {
+        match object {
+            ManifestObject::Directory(_) | ManifestObject::Entry(TreeEntry::Directory(_)) => {
+                Ok(Self::Directory)
+            }
+            ManifestObject::Entry(TreeEntry::File { .. }) => Ok(Self::File),
+            ManifestObject::Entry(TreeEntry::Symlink { target, .. }) => {
+                Ok(Self::Symlink(target.clone()))
+            }
+            ManifestObject::Entry(TreeEntry::Hardlink(_)) => {
+                anyhow::bail!("unresolved manifest hardlink")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Inode {
+    Immutable(BuildPath),
+    Generated(usize),
+}
+
+/// A current name's original caller coordinate (if any) and actual type.
+/// Hardlinked names retain a shared inode identity even after a rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeNode {
+    pub origin: Option<BuildPath>,
+    pub kind: PathKind,
+    inode: Inode,
+}
+
+impl NamespaceEntry for RuntimeNode {
+    fn is_directory(&self) -> bool {
+        matches!(self.kind, PathKind::Directory)
+    }
+
+    fn symlink_target(&self) -> Option<&[u8]> {
+        match &self.kind {
+            PathKind::Symlink(target) => Some(target),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PathState {
+    Present(RuntimeNode),
+    /// The missing name would have been inherited from this original
+    /// immutable coordinate if it had been admitted before execution.
+    CallerAbsent(BuildPath),
+    /// The name is absent because the execution itself created or removed
+    /// its containing namespace. The caller cannot supply this name.
+    PrivateAbsent,
+}
+
+enum Change {
+    Create {
+        path: BuildPath,
+        node: RuntimeNode,
+    },
+    Remove(BuildPath),
+    Rename {
+        source: BuildPath,
+        destination: BuildPath,
+        exchange: bool,
+    },
+}
+
+/// Ordered, lazy namespace replay. Directory moves rebase lookups, not
+/// inventories; a compiler moving a large directory does not walk its tree.
+pub struct RuntimeOverlay<'a> {
+    baseline: &'a ManifestNamespace<'a>,
+    changes: Vec<Change>,
+}
+
+impl<'a> RuntimeOverlay<'a> {
+    #[must_use = "overlay must be used for runtime path resolution"]
+    pub const fn new(baseline: &'a ManifestNamespace<'a>) -> Self {
+        Self {
+            baseline,
+            changes: Vec::new(),
+        }
+    }
+
+    /// Inspect a canonical name after all preceding runtime mutations.
+    /// # Errors
+    /// Invalid baseline topology or a malformed rebased path.
+    pub fn entry(&self, path: &BuildPath) -> Result<PathState> {
+        let mut path = path.clone();
+        for change in self.changes.iter().rev() {
+            match change {
+                Change::Create {
+                    path: created,
+                    node,
+                } if path.within(created.as_bytes()) => {
+                    return Ok(if path == *created {
+                        PathState::Present(node.clone())
+                    } else {
+                        PathState::PrivateAbsent
+                    });
+                }
+                Change::Remove(removed) if path.within(removed.as_bytes()) => {
+                    return Ok(PathState::PrivateAbsent);
+                }
+                Change::Rename {
+                    source,
+                    destination,
+                    exchange,
+                } => {
+                    if path.within(destination.as_bytes()) {
+                        path = rebase(&path, destination, source)?;
+                    } else if path.within(source.as_bytes()) {
+                        if *exchange {
+                            path = rebase(&path, source, destination)?;
+                        } else {
+                            return Ok(PathState::PrivateAbsent);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        match self.baseline.object_identity_at(&path)? {
+            Some((object, inode)) => Ok(PathState::Present(RuntimeNode {
+                origin: Some(path),
+                kind: PathKind::from_manifest(object)?,
+                inode: Inode::Immutable(inode),
+            })),
+            None => Ok(PathState::CallerAbsent(path)),
+        }
+    }
+
+    /// Resolve an observed path through the current overlay, with the same
+    /// component traversal as the immutable baseline.
+    /// # Errors
+    /// Invalid topology or lookup semantics.
+    pub fn resolve(
+        &self,
+        path: &ObservedPath,
+        policy: ResolutionPolicy<'_>,
+    ) -> Result<NamespaceLookup<RuntimeNode>> {
+        resolve_path(path, policy, |path| {
+            Ok(match self.entry(path)? {
+                PathState::Present(node) => Some(node),
+                PathState::CallerAbsent(_) | PathState::PrivateAbsent => None,
+            })
+        })
+    }
+
+    /// Install a new execution-created inode at its actual canonical name.
+    pub fn create(&mut self, path: BuildPath, kind: PathKind) {
+        let node = RuntimeNode {
+            origin: None,
+            kind,
+            inode: Inode::Generated(self.changes.len()),
+        };
+        self.changes.push(Change::Create { path, node });
+    }
+
+    /// A successful unlink or rmdir makes this name private absence.
+    pub fn remove(&mut self, path: BuildPath) {
+        self.changes.push(Change::Remove(path));
+    }
+
+    /// A successful hardlink retains the source inode's type and identity.
+    /// # Errors
+    /// The source name cannot be resolved.
+    pub fn link(&mut self, source: &BuildPath, destination: BuildPath) -> Result<()> {
+        let PathState::Present(node) = self.entry(source)? else {
+            anyhow::bail!("successful runtime hardlink has no source inode");
+        };
+        self.changes.push(Change::Create {
+            path: destination,
+            node,
+        });
+        Ok(())
+    }
+
+    /// Move or exchange names (including entire subtrees). A successful
+    /// rename between two names of the same inode is a kernel no-op.
+    /// # Errors
+    /// Missing source, or invalid exchange or directory topology.
+    pub fn rename(
+        &mut self,
+        source: BuildPath,
+        destination: BuildPath,
+        exchange: bool,
+    ) -> Result<()> {
+        let PathState::Present(source_node) = self.entry(&source)? else {
+            anyhow::bail!("successful runtime rename has no source inode");
+        };
+        let target = self.entry(&destination)?;
+        if let PathState::Present(target) = &target
+            && source_node.inode == target.inode
+        {
+            return Ok(());
+        }
+        ensure!(
+            !exchange || matches!(target, PathState::Present(_)),
+            "successful runtime exchange has no destination inode"
+        );
+        ensure!(
+            !source.within(destination.as_bytes()) && !destination.within(source.as_bytes()),
+            "overlapping runtime rename"
+        );
+        self.changes.push(Change::Rename {
+            source,
+            destination,
+            exchange,
+        });
+        Ok(())
+    }
+}
+
+fn rebase(path: &BuildPath, from: &BuildPath, to: &BuildPath) -> Result<BuildPath> {
+    let suffix = path
+        .as_bytes()
+        .strip_prefix(from.as_bytes())
+        .context("invalid rename source")?;
+    BuildPath::new([to.as_bytes(), suffix].concat())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BlobRef, ContentId, TreeManifest, TreeMetadata, TreePath};
+
+    fn path(bytes: &[u8]) -> Result<BuildPath> {
+        BuildPath::new(bytes.to_vec())
+    }
+
+    fn fixture() -> Result<TreeManifest> {
+        let directory = TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY);
+        let file = TreeEntry::File {
+            blob: BlobRef {
+                id: ContentId::of(b"payload"),
+                size: 7,
+            },
+            metadata: TreeMetadata::compiler_file(0o644),
+        };
+        let manifest = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: [
+                (b"caller".as_slice(), directory.clone()),
+                (b"caller/file", file.clone()),
+                (
+                    b"caller/linked",
+                    TreeEntry::Hardlink(TreePath::new(b"caller/file".to_vec())?),
+                ),
+                (b"other", directory),
+                (b"other/other-file", file),
+            ]
+            .into_iter()
+            .map(|(name, entry)| Ok((TreePath::new(name.to_vec())?, entry)))
+            .collect::<Result<_>>()?,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    #[test]
+    fn moved_caller_directory_keeps_unseen_children_in_its_original_namespace() -> Result<()> {
+        let manifest = fixture()?;
+        let baseline = ManifestNamespace::new(&manifest, Default::default())?;
+        let mut overlay = RuntimeOverlay::new(&baseline);
+        overlay.rename(path(b"/caller")?, path(b"/moved")?, false)?;
+        assert_eq!(
+            overlay.entry(&path(b"/caller/never-staged")?)?,
+            PathState::PrivateAbsent
+        );
+        assert_eq!(
+            overlay.entry(&path(b"/moved/never-staged")?)?,
+            PathState::CallerAbsent(path(b"/caller/never-staged")?)
+        );
+        overlay.rename(path(b"/moved")?, path(b"/other")?, true)?;
+        assert_eq!(
+            overlay.entry(&path(b"/other/never-staged")?)?,
+            PathState::CallerAbsent(path(b"/caller/never-staged")?)
+        );
+        assert_eq!(
+            overlay.entry(&path(b"/moved/never-staged")?)?,
+            PathState::CallerAbsent(path(b"/other/never-staged")?)
+        );
+        overlay.remove(path(b"/other/file")?);
+        assert_eq!(
+            overlay.entry(&path(b"/other/file")?)?,
+            PathState::PrivateAbsent
+        );
+        overlay.create(path(b"/caller")?, PathKind::Directory);
+        assert_eq!(
+            overlay.entry(&path(b"/caller/never-staged")?)?,
+            PathState::PrivateAbsent
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn generated_links_and_renames_keep_topology_and_hardlink_identity() -> Result<()> {
+        let manifest = fixture()?;
+        let baseline = ManifestNamespace::new(&manifest, Default::default())?;
+        let mut overlay = RuntimeOverlay::new(&baseline);
+        overlay.rename(path(b"/caller/file")?, path(b"/caller/linked")?, false)?;
+        assert!(matches!(
+            overlay.entry(&path(b"/caller/file")?)?,
+            PathState::Present(_)
+        ));
+        overlay.create(path(b"/scratch")?, PathKind::Directory);
+        overlay.create(
+            path(b"/scratch/link")?,
+            PathKind::Symlink(b"../caller".to_vec()),
+        );
+        let operand = ObservedPath::new(b"/scratch/link/never-staged".to_vec())?;
+        let result = overlay.resolve(&operand, ResolutionPolicy::ordinary(true))?;
+        let NamespaceLookup::Failed { path: missing, .. } = result else {
+            anyhow::bail!("expected missing child through generated symlink");
+        };
+        assert_eq!(
+            overlay.entry(&missing)?,
+            PathState::CallerAbsent(path(b"/caller/never-staged")?)
+        );
+        overlay.create(path(b"/scratch/file")?, PathKind::File);
+        overlay.link(&path(b"/scratch/file")?, path(b"/scratch/alias")?)?;
+        overlay.rename(path(b"/scratch/file")?, path(b"/scratch/alias")?, false)?;
+        assert!(matches!(
+            overlay.entry(&path(b"/scratch/file")?)?,
+            PathState::Present(_)
+        ));
+        overlay.remove(path(b"/scratch/file")?);
+        assert!(matches!(
+            overlay.entry(&path(b"/scratch/alias")?)?,
+            PathState::Present(RuntimeNode {
+                origin: None,
+                kind: PathKind::File,
+                ..
+            })
+        ));
+        Ok(())
+    }
+}

@@ -9,7 +9,7 @@ use super::{
     Tracees, descriptor_path, filter, read_bytes, trace,
 };
 use crate::{
-    Checkpoint,
+    BuildPath, Checkpoint,
     runtime_receipt::{
         DirectoryEntry, LookupKind, LookupOutcome, MutationKind, ObservedPath, RuntimeObservation,
         RuntimeReceipt,
@@ -51,6 +51,7 @@ pub(super) fn additional_syscalls() -> Vec<libc::c_long> {
         libc::SYS_ftruncate,
         libc::SYS_fchmod,
         libc::SYS_fchmodat,
+        libc::SYS_fchmodat2,
         libc::SYS_fchown,
         libc::SYS_fchownat,
         libc::SYS_utimensat,
@@ -61,6 +62,7 @@ pub(super) fn additional_syscalls() -> Vec<libc::c_long> {
         libc::SYS_io_uring_register,
         libc::SYS_open_by_handle_at,
         libc::SYS_name_to_handle_at,
+        libc::SYS_mknodat,
         libc::SYS_mount,
         libc::SYS_move_mount,
         libc::SYS_open_tree,
@@ -72,6 +74,7 @@ pub(super) fn additional_syscalls() -> Vec<libc::c_long> {
     #[cfg(target_arch = "x86_64")]
     calls.extend([
         libc::SYS_getdents,
+        libc::SYS_mknod,
         libc::SYS_mkdir,
         libc::SYS_rmdir,
         libc::SYS_unlink,
@@ -104,6 +107,9 @@ enum CallKind {
         kind: MutationKind,
         target: Result<Option<PathBuf>>,
     },
+    Symlink {
+        target: Result<Vec<u8>>,
+    },
     Unsupported(u64),
 }
 
@@ -121,20 +127,31 @@ fn directory_descriptor(pid: Pid, fd: i32) -> Result<PathBuf> {
 
 /// openat2 with `IN_ROOT` reinterprets even an absolute name under dirfd.
 /// Preserve the original scalar resolve flags, not the userspace pointer.
-fn openat2_path(pid: Pid, path: PathArgument, resolve: u64) -> Result<Option<PathBuf>> {
-    if resolve & libc::RESOLVE_IN_ROOT == 0 {
-        return path.resolve(pid);
+fn openat2_path(
+    pid: Pid,
+    path: PathArgument,
+    resolve: u64,
+) -> Result<(Option<PathBuf>, Option<BuildPath>)> {
+    if resolve & (libc::RESOLVE_IN_ROOT | libc::RESOLVE_BENEATH) == 0 {
+        return Ok((path.resolve(pid)?, None));
     }
     let PathArgument::Name { dir, address } = path else {
         anyhow::bail!("openat2 requires a pathname");
     };
     let name = super::read_path(pid, address)?;
     let base = directory_descriptor(pid, dir)?;
-    Ok(Some(if name.is_absolute() {
-        base.join(name.strip_prefix("/")?)
+    let boundary = BuildPath::new(base.as_os_str().as_bytes().to_vec())?;
+    let path = if resolve & libc::RESOLVE_IN_ROOT != 0 && name.is_absolute() {
+        let bytes = name.as_os_str().as_bytes();
+        let start = bytes
+            .iter()
+            .position(|byte| *byte != b'/')
+            .unwrap_or(bytes.len());
+        base.join(std::ffi::OsStr::from_bytes(&bytes[start..]))
     } else {
         base.join(name)
-    }))
+    };
+    Ok((Some(path), Some(boundary)))
 }
 
 fn lookup_kind(
@@ -143,11 +160,13 @@ fn lookup_kind(
     args: &SyscallArguments,
     resolve: u64,
     flags: Option<u64>,
+    boundary: Option<BuildPath>,
 ) -> LookupKind {
     match operation {
         Operation::Open { .. } | Operation::OpenAt2 { .. } => LookupKind::Open {
             flags: flags.unwrap_or_default(),
             resolve,
+            boundary,
         },
         Operation::Readlink { capacity, .. } => LookupKind::Readlink { capacity },
         Operation::Access { mode, flags, .. } => LookupKind::Access { mode, flags },
@@ -200,6 +219,16 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
     let lookup = |path, kind| (path, CallKind::Lookup(kind));
     let single = |path, kind| mutation(pid, kind, path, None);
     let pair = |path, target, kind| mutation(pid, kind, path, Some(target));
+    let symlink = |path| {
+        (
+            path,
+            CallKind::Symlink {
+                target: super::read_path(pid, args.address(0))
+                    .map(|target| target.as_os_str().as_bytes().to_vec()),
+            },
+        )
+    };
+    let metadata = |path, follow_final| single(path, M::Metadata { follow_final });
     #[cfg(target_arch = "x86_64")]
     match number {
         libc::SYS_getdents => {
@@ -215,12 +244,11 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
         libc::SYS_rmdir | libc::SYS_unlink => return single(args.named(0), M::Remove),
         libc::SYS_rename => return pair(args.named(0), args.named(1), M::Rename { flags: 0 }),
         libc::SYS_link => return pair(args.named(0), args.named(1), M::Hardlink { flags: 0 }),
-        libc::SYS_symlink => return single(args.named(1), M::Symlink),
-        libc::SYS_chmod
-        | libc::SYS_chown
-        | libc::SYS_lchown
-        | libc::SYS_utime
-        | libc::SYS_utimes => return single(args.named(0), M::Metadata),
+        libc::SYS_symlink => return symlink(args.named(1)),
+        libc::SYS_chmod | libc::SYS_chown | libc::SYS_utime | libc::SYS_utimes => {
+            return metadata(args.named(0), true);
+        }
+        libc::SYS_lchown => return metadata(args.named(0), false),
         _ => {}
     }
     match number {
@@ -244,13 +272,19 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
             args.at(2, 3),
             M::Hardlink { flags: args.0[4] },
         ),
-        libc::SYS_symlinkat => single(args.at(1, 2), M::Symlink),
+        libc::SYS_symlinkat => symlink(args.at(1, 2)),
         libc::SYS_truncate => single(args.named(0), M::Truncate),
         libc::SYS_ftruncate => single(args.fd(0), M::Truncate),
-        libc::SYS_fchmod | libc::SYS_fchown => single(args.fd(0), M::Metadata),
-        libc::SYS_fchmodat | libc::SYS_fchownat | libc::SYS_utimensat => {
-            single(args.at(0, 1), M::Metadata)
-        }
+        libc::SYS_fchmod | libc::SYS_fchown => metadata(args.fd(0), true),
+        libc::SYS_fchmodat => metadata(args.at(0, 1), true),
+        libc::SYS_fchmodat2 | libc::SYS_utimensat => metadata(
+            args.at(0, 1),
+            args.0[3] & libc::AT_SYMLINK_NOFOLLOW as u64 == 0,
+        ),
+        libc::SYS_fchownat => metadata(
+            args.at(0, 1),
+            args.0[4] & libc::AT_SYMLINK_NOFOLLOW as u64 == 0,
+        ),
         _ => (
             PathArgument::Descriptor(-1),
             CallKind::Unsupported(number.cast_unsigned()),
@@ -281,14 +315,22 @@ pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
                         .and_then(|address| read_bytes::<8>(pid, address).map(u64::from_ne_bytes)),
                     _ => Ok(0),
                 };
+                let (path, boundary) = match resolve
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+                    .and_then(|resolve| openat2_path(pid, operation.path(), *resolve))
+                {
+                    Ok((path, boundary)) => (Ok(path), boundary),
+                    Err(error) => (Err(error), None),
+                };
                 let kind = lookup_kind(
                     operation,
                     number,
                     &args,
-                    resolve.as_ref().copied().unwrap_or_default(),
+                    resolve.unwrap_or_default(),
                     flags.as_ref().ok().copied().flatten(),
+                    boundary,
                 );
-                let path = resolve.and_then(|resolve| openat2_path(pid, operation.path(), resolve));
                 (operation, path, flags, CallKind::Lookup(kind))
             },
         );
@@ -523,6 +565,19 @@ impl Receipt {
                     path,
                     target,
                     kind,
+                    outcome,
+                })
+            }
+            CallKind::Symlink { target } => {
+                let target = match target {
+                    Ok(target) => target,
+                    Err(_) if failed && result == -i64::from(libc::EFAULT) => return Ok(()),
+                    Err(error) => return Err(error),
+                };
+                self.record(RuntimeObservation::Mutation {
+                    path,
+                    target: None,
+                    kind: MutationKind::Symlink { target },
                     outcome,
                 })
             }

@@ -8,6 +8,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 pub mod namespace;
+pub mod overlay;
 
 crate::tree::validated_path!(
     /// Absolute observed Linux path in byte spelling. Unlike a tree path,
@@ -27,13 +28,28 @@ impl ObservedPath {
 
 /// Lookup semantics required to distinguish e.g. stat from lstat, and
 /// failed executable search from failed regular-file search.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LookupKind {
-    Open { flags: u64, resolve: u64 },
-    Metadata { flags: u64, mask: u64 },
-    Access { mode: u64, flags: u64 },
-    Readlink { capacity: u64 },
-    Execute { flags: u64 },
+    Open {
+        flags: u64,
+        resolve: u64,
+        /// Canonical dirfd used by openat2's IN_ROOT/BENEATH lookup.
+        boundary: Option<crate::BuildPath>,
+    },
+    Metadata {
+        flags: u64,
+        mask: u64,
+    },
+    Access {
+        mode: u64,
+        flags: u64,
+    },
+    Readlink {
+        capacity: u64,
+    },
+    Execute {
+        flags: u64,
+    },
     Enumerate,
     ChangeDirectory,
     Filesystem,
@@ -58,15 +74,15 @@ pub struct DirectoryEntry {
     pub kind: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MutationKind {
     CreateDirectory,
     Remove,
     Rename { flags: u64 },
     Hardlink { flags: u64 },
-    Symlink,
+    Symlink { target: Vec<u8> },
     Truncate,
-    Metadata,
+    Metadata { follow_final: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +177,14 @@ impl RuntimeReceipt {
                     ..
                 } => {
                     outcome.validate()?;
+                    if let MutationKind::Symlink { target } = kind {
+                        ensure!(
+                            !target.contains(&0)
+                                && (!matches!(outcome, LookupOutcome::Success { .. })
+                                    || !target.is_empty()),
+                            "invalid generated symlink target"
+                        );
+                    }
                     ensure!(
                         target.is_some()
                             == matches!(

@@ -1025,12 +1025,12 @@ impl NativeCacheClient {
             }
             match resolution.decision {
                 DependencyDecision::Verified(value) if sequence + 1 == count => {
-                    evidence = Some(value)
+                    evidence = Some(value);
                 }
                 DependencyDecision::Verified(_) => return Ok(false),
                 DependencyDecision::Retry if sequence + 1 == count => return Ok(false),
                 DependencyDecision::Retry => attempt_root = resolution.root.id,
-                _ => {}
+                DependencyDecision::Link(_) => {}
             }
             spec.root = resolution.root;
         }

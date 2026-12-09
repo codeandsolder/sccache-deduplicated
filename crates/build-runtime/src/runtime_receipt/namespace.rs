@@ -5,6 +5,7 @@
 //! all change the kernel's lookup outcome.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     ops::Bound::{Excluded, Included, Unbounded},
 };
@@ -48,18 +49,63 @@ pub enum LookupFailure {
     NotDirectory,
     SymlinkLoop,
     NameTooLong,
+    BoundaryEscape,
+}
+
+/// The topology needed for kernel pathname traversal. Implementations may
+/// borrow immutable entries or own the nodes of a changing namespace.
+pub trait NamespaceEntry {
+    fn is_directory(&self) -> bool;
+    fn symlink_target(&self) -> Option<&[u8]>;
+}
+
+impl NamespaceEntry for ManifestObject<'_> {
+    fn is_directory(&self) -> bool {
+        (*self).is_directory()
+    }
+
+    fn symlink_target(&self) -> Option<&[u8]> {
+        self.symlink()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum ManifestLookup<'a> {
+pub enum NamespaceLookup<T> {
     Present {
         path: BuildPath,
-        object: ManifestObject<'a>,
+        object: T,
     },
     Failed {
         path: BuildPath,
         reason: LookupFailure,
     },
+}
+
+pub type ManifestLookup<'a> = NamespaceLookup<ManifestObject<'a>>;
+
+/// A directory descriptor used as a temporary root or traversal boundary.
+#[derive(Clone, Copy)]
+pub enum Boundary<'a> {
+    Rooted(&'a BuildPath),
+    Beneath(&'a BuildPath),
+}
+
+#[derive(Clone, Copy)]
+pub struct ResolutionPolicy<'a> {
+    pub follow_final: bool,
+    pub boundary: Option<Boundary<'a>>,
+    pub no_symlinks: bool,
+}
+
+impl ResolutionPolicy<'_> {
+    #[must_use = "lookup semantics are part of the observed operation"]
+    pub const fn ordinary(follow_final: bool) -> Self {
+        Self {
+            follow_final,
+            boundary: None,
+            no_symlinks: false,
+        }
+    }
 }
 
 /// A composed root and non-overlapping explicit mounts.
@@ -111,16 +157,25 @@ impl<'a> ManifestNamespace<'a> {
             })
     }
 
-    fn object_at(&self, path: &BuildPath) -> Result<Option<ManifestObject<'a>>> {
+    pub(super) fn object_at(&self, path: &BuildPath) -> Result<Option<ManifestObject<'a>>> {
+        Ok(self.object_identity_at(path)?.map(|(object, _)| object))
+    }
+
+    pub(super) fn object_identity_at(
+        &self,
+        path: &BuildPath,
+    ) -> Result<Option<(ManifestObject<'a>, BuildPath)>> {
         let (tree, offset) = self.location(path);
         let suffix = &path.as_bytes()[offset..];
         if suffix.is_empty() || suffix == b"/" {
-            return Ok(Some(ManifestObject::Directory(tree.root)));
+            return Ok(Some((ManifestObject::Directory(tree.root), path.clone())));
         }
         let Some(entry) = tree.entries.get(&suffix[1..]) else {
             return Ok(None);
         };
-        let entry = if let TreeEntry::Hardlink(target) = entry {
+        let (entry, identity) = if let TreeEntry::Hardlink(target) = entry {
+            let identity =
+                BuildPath::new([&path.as_bytes()[..offset], b"/", target.as_bytes()].concat())?;
             let target = tree
                 .entries
                 .get(target)
@@ -129,11 +184,11 @@ impl<'a> ManifestNamespace<'a> {
                 matches!(target, TreeEntry::File { .. } | TreeEntry::Symlink { .. }),
                 "invalid hardlink target"
             );
-            target
+            (target, identity)
         } else {
-            entry
+            (entry, path.clone())
         };
-        Ok(Some(ManifestObject::Entry(entry)))
+        Ok(Some((ManifestObject::Entry(entry), identity)))
     }
 
     /// Resolve a byte-spelled operand with Linux component traversal.
@@ -144,73 +199,9 @@ impl<'a> ManifestNamespace<'a> {
     ///
     /// # Errors
     /// An admitted manifest violates its tree contract.
-    pub fn resolve(
-        &self,
-        path: &'a ObservedPath,
-        follow_final: bool,
-    ) -> Result<ManifestLookup<'a>> {
-        let mut pending = VecDeque::from_iter(path.as_bytes()[1..].split(|byte| *byte == b'/'));
-        let mut current = BuildPath::new(b"/".to_vec())?;
-        let mut object = ManifestObject::Directory(self.root.root);
-        let mut followed = 0;
-        while let Some(component) = pending.pop_front() {
-            if !object.is_directory() {
-                return Ok(ManifestLookup::Failed {
-                    path: current,
-                    reason: LookupFailure::NotDirectory,
-                });
-            }
-            if component.is_empty() || component == b"." {
-                continue;
-            }
-            if component == b".." {
-                current = parent(&current)?;
-                object = self
-                    .object_at(&current)?
-                    .context("missing manifest parent")?;
-                continue;
-            }
-            current = child(&current, component)?;
-            if component.len() > 255 {
-                return Ok(ManifestLookup::Failed {
-                    path: current,
-                    reason: LookupFailure::NameTooLong,
-                });
-            }
-            let Some(found) = self.object_at(&current)? else {
-                return Ok(ManifestLookup::Failed {
-                    path: current,
-                    reason: LookupFailure::Absent,
-                });
-            };
-            if let Some(target) = found.symlink()
-                && (follow_final || !pending.is_empty())
-            {
-                followed += 1;
-                if followed > 40 {
-                    return Ok(ManifestLookup::Failed {
-                        path: current,
-                        reason: LookupFailure::SymlinkLoop,
-                    });
-                }
-                current = if target.starts_with(b"/") {
-                    BuildPath::new(b"/".to_vec())?
-                } else {
-                    parent(&current)?
-                };
-                object = self
-                    .object_at(&current)?
-                    .context("missing symlink parent")?;
-                for component in target.split(|byte| *byte == b'/').rev() {
-                    pending.push_front(component);
-                }
-            } else {
-                object = found;
-            }
-        }
-        Ok(ManifestLookup::Present {
-            path: current,
-            object,
+    pub fn resolve(&self, path: &ObservedPath, follow_final: bool) -> Result<ManifestLookup<'a>> {
+        resolve_path(path, ResolutionPolicy::ordinary(follow_final), |path| {
+            self.object_at(path)
         })
     }
 
@@ -268,7 +259,113 @@ impl<'a> ManifestNamespace<'a> {
     }
 }
 
-fn parent(path: &BuildPath) -> Result<BuildPath> {
+/// Resolve an observed operand against a lazily supplied topology. The
+/// callback receives only the canonical path of the next component, so
+/// callers may discover new entries without lexical symlink normalization.
+///
+/// # Errors
+/// A topology callback failed or a declared traversal root is unavailable.
+pub fn resolve_path<T: NamespaceEntry>(
+    path: &ObservedPath,
+    policy: ResolutionPolicy<'_>,
+    mut object_at: impl FnMut(&BuildPath) -> Result<Option<T>>,
+) -> Result<NamespaceLookup<T>> {
+    let root = BuildPath::new(b"/".to_vec())?;
+    let boundary = match policy.boundary {
+        Some(Boundary::Rooted(path) | Boundary::Beneath(path)) => path,
+        None => &root,
+    };
+    let Some(relative) = path.as_bytes().strip_prefix(boundary.as_bytes()) else {
+        return Ok(NamespaceLookup::Failed {
+            path: boundary.clone(),
+            reason: LookupFailure::BoundaryEscape,
+        });
+    };
+    if boundary.as_bytes() != b"/" && !relative.is_empty() && !relative.starts_with(b"/") {
+        return Ok(NamespaceLookup::Failed {
+            path: boundary.clone(),
+            reason: LookupFailure::BoundaryEscape,
+        });
+    }
+    let relative = relative.strip_prefix(b"/").unwrap_or(relative);
+    let mut pending = VecDeque::from_iter(relative.split(|byte| *byte == b'/').map(Cow::Borrowed));
+    let mut current = boundary.clone();
+    let mut object = object_at(&current)?.context("missing namespace traversal root")?;
+    let mut followed = 0;
+    while let Some(component) = pending.pop_front() {
+        if !object.is_directory() {
+            return Ok(NamespaceLookup::Failed {
+                path: current,
+                reason: LookupFailure::NotDirectory,
+            });
+        }
+        match component.as_ref() {
+            b"" | b"." => continue,
+            b".." => {
+                if current == *boundary {
+                    if matches!(policy.boundary, Some(Boundary::Beneath(_))) {
+                        return Ok(NamespaceLookup::Failed {
+                            path: current,
+                            reason: LookupFailure::BoundaryEscape,
+                        });
+                    }
+                    continue;
+                }
+                current = parent(&current)?;
+                object = object_at(&current)?.context("missing namespace parent")?;
+                continue;
+            }
+            _ => {}
+        }
+        current = child(&current, &component)?;
+        if component.len() > 255 {
+            return Ok(NamespaceLookup::Failed {
+                path: current,
+                reason: LookupFailure::NameTooLong,
+            });
+        }
+        let Some(found) = object_at(&current)? else {
+            return Ok(NamespaceLookup::Failed {
+                path: current,
+                reason: LookupFailure::Absent,
+            });
+        };
+        if let Some(target) = found.symlink_target()
+            && (policy.follow_final || !pending.is_empty())
+        {
+            followed += 1;
+            if followed > 40 || policy.no_symlinks {
+                return Ok(NamespaceLookup::Failed {
+                    path: current,
+                    reason: LookupFailure::SymlinkLoop,
+                });
+            }
+            current = if target.starts_with(b"/") {
+                if matches!(policy.boundary, Some(Boundary::Beneath(_))) {
+                    return Ok(NamespaceLookup::Failed {
+                        path: current,
+                        reason: LookupFailure::BoundaryEscape,
+                    });
+                }
+                boundary.clone()
+            } else {
+                parent(&current)?
+            };
+            object = object_at(&current)?.context("missing symlink parent")?;
+            for component in target.split(|byte| *byte == b'/').rev() {
+                pending.push_front(Cow::Owned(component.to_vec()));
+            }
+        } else {
+            object = found;
+        }
+    }
+    Ok(NamespaceLookup::Present {
+        path: current,
+        object,
+    })
+}
+
+pub(super) fn parent(path: &BuildPath) -> Result<BuildPath> {
     let bytes = path.as_bytes();
     let end = bytes
         .iter()
@@ -278,7 +375,7 @@ fn parent(path: &BuildPath) -> Result<BuildPath> {
     BuildPath::new(bytes[..end].to_vec())
 }
 
-fn child(path: &BuildPath, component: &[u8]) -> Result<BuildPath> {
+pub(super) fn child(path: &BuildPath, component: &[u8]) -> Result<BuildPath> {
     let mut bytes = path.as_bytes().to_vec();
     if bytes != b"/" {
         bytes.push(b'/');
@@ -324,6 +421,75 @@ mod tests {
             target: target.to_vec(),
             modified: TreeTimestamp::COMPILER,
         }
+    }
+
+    #[test]
+    fn descriptor_boundary_rebases_absolute_links_and_limits_parent_steps() -> Result<()> {
+        let root = tree(&[
+            (b"outside", file()),
+            (b"base", directory()),
+            (b"base/inside", file()),
+            (b"base/link", link(b"/inside")),
+            (b"base/escape", link(b"../outside")),
+        ])?;
+        let ns = ManifestNamespace::new(&root, Default::default())?;
+        let base = BuildPath::new(b"/base".to_vec())?;
+        let lookup = |operand: &[u8], policy| -> Result<_> {
+            resolve_path(&ObservedPath::new(operand.to_vec())?, policy, |path| {
+                ns.object_at(path)
+            })
+        };
+        let rooted = ResolutionPolicy {
+            boundary: Some(Boundary::Rooted(&base)),
+            ..ResolutionPolicy::ordinary(true)
+        };
+        for operand in [b"/base/../inside".as_slice(), b"/base/link"] {
+            assert!(
+                matches!(lookup(operand, rooted)?, NamespaceLookup::Present {path, ..} if path.as_bytes() == b"/base/inside")
+            );
+        }
+        let beneath = ResolutionPolicy {
+            boundary: Some(Boundary::Beneath(&base)),
+            ..rooted
+        };
+        for operand in [
+            b"/base/../outside".as_slice(),
+            b"/base/link",
+            b"/base/escape",
+        ] {
+            assert!(matches!(
+                lookup(operand, beneath)?,
+                NamespaceLookup::Failed {
+                    reason: LookupFailure::BoundaryEscape,
+                    ..
+                }
+            ));
+        }
+        let no_links = ResolutionPolicy {
+            no_symlinks: true,
+            ..rooted
+        };
+        assert!(matches!(
+            lookup(b"/base/link", no_links)?,
+            NamespaceLookup::Failed {
+                reason: LookupFailure::SymlinkLoop,
+                ..
+            }
+        ));
+        assert!(matches!(
+            lookup(
+                b"/base/link",
+                ResolutionPolicy {
+                    follow_final: false,
+                    ..no_links
+                }
+            )?,
+            NamespaceLookup::Present {
+                object: ManifestObject::Entry(TreeEntry::Symlink { .. }),
+                ..
+            }
+        ));
+        Ok(())
     }
 
     #[test]
