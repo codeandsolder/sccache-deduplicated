@@ -349,7 +349,9 @@ fn observes_worker_namespace_lookup_outcomes_and_directory_entries() -> Result<(
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let control = control();
-    let (exit, receipt) = observe_command(command, 8 << 20, &mut || control.check())?;
+    let session = crate::discovery::runtime::ObservationSession::new(8 << 20)?;
+    let exit = observe_command(command, &session, &mut || control.check())?;
+    let receipt = session.finish()?;
     status.rewind()?;
     verify_status(status, exit)?;
     assert!(exit.success());

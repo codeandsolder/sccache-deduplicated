@@ -947,6 +947,20 @@ impl PreparedBuild {
     }
 }
 
+fn drain_link_requests(
+    relay: &mut link_relay::LinkRelay,
+    progress: &mut Checkpoint<'_>,
+    resolve: &mut dyn FnMut(&LinkRequest, &mut Checkpoint<'_>) -> Result<LinkReply>,
+) -> Result<()> {
+    while let Some(pending) = relay.next()? {
+        progress()?;
+        let reply = resolve(&pending.request, progress)?;
+        progress()?;
+        pending.reply(&reply)?;
+    }
+    Ok(())
+}
+
 impl RunningChild {
     fn wait(
         &mut self,
@@ -988,12 +1002,7 @@ impl RunningChild {
             ensure!(Instant::now() < deadline, "native execution timed out");
             progress()?;
             if let Some(relay) = relay.as_deref_mut() {
-                while let Some(pending) = relay.next()? {
-                    progress()?;
-                    let reply = resolve(&pending.request, progress)?;
-                    progress()?;
-                    pending.reply(&reply)?;
-                }
+                drain_link_requests(relay, progress, resolve)?;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "native execution timed out");
@@ -1246,6 +1255,12 @@ pub struct LinkExecution<'a> {
     policy: &'a ExecutionPolicy,
     deadline: Instant,
     diagnostic_limit: u64,
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    observation: Option<&'a crate::discovery::runtime::ObservationSession>,
 }
 
 impl LinkExecution<'_> {
@@ -1307,6 +1322,38 @@ impl LinkExecution<'_> {
         self.run_in_plan(&plan, command, check)
     }
 
+    fn run_process(
+        &self,
+        plan: &SandboxPlan,
+        invocation: &SandboxInvocation,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<ProcessResult> {
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(session) = self.observation {
+            return run_observed_process(
+                plan,
+                Stdio::null(),
+                invocation,
+                self.policy,
+                session,
+                check,
+            );
+        }
+        run_child(
+            plan,
+            Stdio::null(),
+            invocation,
+            self.policy,
+            self.deadline,
+            check,
+            None,
+        )
+    }
+
     fn run_in_plan(
         &self,
         plan: &SandboxPlan,
@@ -1318,15 +1365,7 @@ impl LinkExecution<'_> {
             "linker continuation stdin is not supported"
         );
         let invocation = SandboxInvocation::from_spec(command)?;
-        let mut result = run_child(
-            plan,
-            Stdio::null(),
-            &invocation,
-            self.policy,
-            self.deadline,
-            check,
-            None,
-        )?;
+        let mut result = self.run_process(plan, &invocation, check)?;
         let mut remaining = self.diagnostic_limit;
         let mut read = |file: &mut File| -> Result<Vec<u8>> {
             file.rewind()?;
@@ -1369,6 +1408,15 @@ pub struct LiveLinker<'a> {
     pub resolve: &'a mut LinkResolver<'a>,
 }
 
+fn prepare_link_relay(
+    build: &PreparedBuild,
+    linker: &LiveLinker<'_>,
+) -> Result<link_relay::LinkRelay> {
+    let (point, view) = backing(&build.views, &linker.control)?;
+    let directory = view.writable_path(relative(&linker.control, point)?)?;
+    link_relay::LinkRelay::new(directory, linker.metadata_limit, linker.max_requests)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "live execution retains its verified CAS store"
@@ -1384,12 +1432,7 @@ fn run_live_child(
     linker: &mut LiveLinker<'_>,
     early: Option<&mut EarlyCapture<'_, '_>>,
 ) -> Result<ProcessResult> {
-    // The control directory must be an explicitly writable private mount.
-    // The compiler never receives an executor-owned host path.
-    let (point, view) = backing(&build.views, &linker.control)?;
-    let directory = view.writable_path(relative(&linker.control, point)?)?;
-    let mut relay =
-        link_relay::LinkRelay::new(directory, linker.metadata_limit, linker.max_requests)?;
+    let mut relay = prepare_link_relay(build, linker)?;
     let mut execution = ChildExecution::start(&build.plan, stdin, invocation, policy, check)?;
     let context = LinkExecution {
         build,
@@ -1398,6 +1441,12 @@ fn run_live_child(
         policy,
         deadline,
         diagnostic_limit: linker.metadata_limit,
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        observation: None,
     };
     let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
         (linker.resolve)(request, &context, check)
@@ -1452,7 +1501,8 @@ pub fn execute(
         &mut progress,
         observer,
         ExecutionMode::Plain,
-    )
+    )?
+    .context("ordinary execution cannot request dependency retry")
 }
 
 /// Run one live compiler with an explicit linker continuation resolver.
@@ -1490,7 +1540,8 @@ pub fn execute_with_linker(
         &mut progress,
         observer,
         ExecutionMode::Link(linker),
-    )
+    )?
+    .context("link-only execution cannot request dependency retry")
 }
 
 enum ExecutionMode<'a, 'b> {
@@ -1501,49 +1552,33 @@ enum ExecutionMode<'a, 'b> {
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    Observed {
-        limit: u64,
-        receipt: &'a mut Option<crate::runtime_receipt::RuntimeReceipt>,
-    },
+    Observed(ObservationAttempt<'a, 'b>),
 }
 
-/// A provisional execution. Its output descriptors stay private until the
-/// caller has established the complete dependency closure.
+/// The receipt callback owns origin validation and returns whether this
+/// exact attempt may proceed to capture. False discards its private outputs.
 #[cfg(all(
     feature = "normalized-discovery",
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub struct ObservedExecution {
-    captured: CapturedExecution,
-    receipt: crate::runtime_receipt::RuntimeReceipt,
+pub struct ObservationAttempt<'a, 'b> {
+    pub metadata_limit: u64,
+    pub linker: Option<&'a mut LiveLinker<'b>>,
+    pub approve: &'a mut dyn FnMut(
+        ExitStatus,
+        crate::runtime_receipt::RuntimeReceipt,
+        &mut Checkpoint<'_>,
+    ) -> Result<bool>,
 }
 
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-impl ObservedExecution {
-    /// Actual compiler exit status, even when input discovery is incomplete.
-    #[must_use = "the caller needs to distinguish compiler and observation failure"]
-    pub const fn status(&self) -> ExitStatus {
-        self.captured.status()
-    }
-
-    /// The caller must validate these observations before permitting reuse.
-    #[must_use = "the receipt is needed for dependency closure validation"]
-    pub const fn receipt(&self) -> &crate::runtime_receipt::RuntimeReceipt {
-        &self.receipt
-    }
-}
-
-/// Run the actual isolated compiler with provisional outputs and observations.
+/// Run a provisional observed attempt and capture only approved outputs.
 ///
-/// No early artifact or cache manifest can escape through this API.
+/// All compiler and live linker processes contribute to one receipt. A
+/// retry discards the entire private build before any output is staged.
 ///
 /// # Errors
-/// Invalid specification, execution or observation failure.
+/// Invalid specification, execution, observation or origin validation failure.
 #[cfg(all(
     feature = "normalized-discovery",
     target_env = "gnu",
@@ -1554,17 +1589,26 @@ pub fn execute_observed(
     store: &NativeStore,
     policy: &ExecutionPolicy,
     inputs: &[Arc<TreeLease>],
-    receipt_limit: u64,
     mut progress: impl FnMut() -> Result<()>,
     phase: impl FnMut(ExecutionPhase),
-) -> Result<ObservedExecution> {
+    attempt: ObservationAttempt<'_, '_>,
+) -> Result<Option<CapturedExecution>> {
     ensure!(
-        spec.late_link.is_none(),
-        "observed execution requires separate linker continuation integration"
+        spec.runtime_dependencies.observes(),
+        "missing runtime observation policy"
     );
-    let mut receipt = None;
+    ensure!(
+        spec.late_link.is_some() == attempt.linker.is_some(),
+        "inconsistent linker observation policy"
+    );
+    if let Some(linker) = &attempt.linker {
+        ensure!(
+            spec.scratch.contains(&linker.control),
+            "linker control directory is not declared scratch"
+        );
+    }
     let budget = Some(store.reserve_staging(0)?);
-    let captured = execute_inner(
+    execute_inner(
         spec,
         store,
         policy,
@@ -1572,15 +1616,8 @@ pub fn execute_observed(
         budget,
         &mut progress,
         ExecutionObserver { phase, early: None },
-        ExecutionMode::Observed {
-            limit: receipt_limit,
-            receipt: &mut receipt,
-        },
-    )?;
-    Ok(ObservedExecution {
-        captured,
-        receipt: receipt.context("missing completed runtime receipt")?,
-    })
+        ExecutionMode::Observed(attempt),
+    )
 }
 
 #[cfg(all(
@@ -1588,19 +1625,78 @@ pub fn execute_observed(
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn run_observed_child(
-    build: &PreparedBuild,
+fn run_observed_process(
+    plan: &SandboxPlan,
     stdin: Stdio,
+    invocation: &SandboxInvocation,
     policy: &ExecutionPolicy,
-    limit: u64,
-    receipt: &mut Option<crate::runtime_receipt::RuntimeReceipt>,
+    session: &crate::discovery::runtime::ObservationSession,
     check: &mut Checkpoint<'_>,
 ) -> Result<ProcessResult> {
     let ChildLaunch { command, files } =
-        ChildLaunch::new(&build.plan, stdin, &build.invocation, policy, check, true)?;
-    let (status, evidence) = crate::discovery::runtime::observe_command(command, limit, check)?;
-    *receipt = Some(evidence);
+        ChildLaunch::new(plan, stdin, invocation, policy, check, true)?;
+    let status = crate::discovery::runtime::observe_command(command, session, check)?;
     files.finish(status, check)
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn run_observed_attempt(
+    build: &PreparedBuild,
+    store: &NativeStore,
+    stdin: Stdio,
+    policy: &ExecutionPolicy,
+    deadline: Instant,
+    attempt: ObservationAttempt<'_, '_>,
+    check: &mut Checkpoint<'_>,
+) -> Result<Option<ProcessResult>> {
+    let session = crate::discovery::runtime::ObservationSession::new(attempt.metadata_limit)?;
+    let result = if let Some(linker) = attempt.linker {
+        let mut relay = prepare_link_relay(build, linker)?;
+        let context = LinkExecution {
+            build,
+            store,
+            policy,
+            deadline,
+            late: std::cell::RefCell::new(late_inputs::LateInputs::default()),
+            diagnostic_limit: linker.metadata_limit,
+            observation: Some(&session),
+        };
+        let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
+            (linker.resolve)(request, &context, check)
+        };
+        let result = run_observed_process(
+            &build.plan,
+            stdin,
+            &build.invocation,
+            policy,
+            &session,
+            &mut || {
+                check()?;
+                drain_link_requests(&mut relay, check, &mut resolve)
+            },
+        )?;
+        context.late.into_inner().finish(check)?;
+        result
+    } else {
+        run_observed_process(
+            &build.plan,
+            stdin,
+            &build.invocation,
+            policy,
+            &session,
+            check,
+        )?
+    };
+    let receipt = session.finish()?;
+    if (attempt.approve)(result.status, receipt, check)? {
+        Ok(Some(result))
+    } else {
+        Ok(None)
+    }
 }
 
 #[expect(
@@ -1617,11 +1713,36 @@ fn execute_inner(
     progress: &mut dyn FnMut() -> Result<()>,
     observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
     mode: ExecutionMode<'_, '_>,
-) -> Result<CapturedExecution> {
+) -> Result<Option<CapturedExecution>> {
     let ExecutionObserver { mut phase, early } = observer;
     let started = Instant::now();
     phase(ExecutionPhase::Preparation);
     spec.validate()?;
+    ensure!(
+        !matches!(
+            spec.runtime_dependencies,
+            crate::wire::RuntimeDependencies::Verified { .. }
+        ),
+        "verified runtime lookup is not executable"
+    );
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    ensure!(
+        spec.runtime_dependencies.observes() == matches!(&mode, ExecutionMode::Observed(_)),
+        "execution does not match runtime observation policy"
+    );
+    #[cfg(not(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    ensure!(
+        !spec.runtime_dependencies.observes(),
+        "runtime observation unsupported on worker ABI"
+    );
     ensure!(
         budget
             .as_ref()
@@ -1691,12 +1812,17 @@ fn execute_inner(
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        ExecutionMode::Observed { limit, receipt } => {
+        ExecutionMode::Observed(attempt) => {
             ensure!(
                 early.is_none(),
                 "unvalidated execution cannot publish early artifacts"
             );
-            run_observed_child(&build, stdin, policy, limit, receipt, &mut check)?
+            let Some(result) =
+                run_observed_attempt(&build, store, stdin, policy, deadline, attempt, &mut check)?
+            else {
+                return Ok(None);
+            };
+            result
         }
     };
     let process = running.elapsed();
@@ -1723,7 +1849,7 @@ fn execute_inner(
     if result.status.success() {
         result.incremental = build.incremental;
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 fn record_timings(

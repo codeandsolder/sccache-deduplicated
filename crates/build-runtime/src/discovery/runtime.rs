@@ -26,7 +26,10 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, RecvTimeoutError},
+    },
     time::Duration,
 };
 
@@ -297,33 +300,77 @@ pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
     })
 }
 
-pub(super) struct Receipt {
+/// Shared attempt evidence, including separately launched linker processes.
+/// The lock orders observations from all tracer threads and owns their one
+/// aggregate metadata budget.
+pub struct ObservationSession {
+    shared: Arc<Mutex<ReceiptData>>,
+}
+
+struct ReceiptData {
     observations: Vec<RuntimeObservation>,
     remaining: u64,
+}
+
+impl ObservationSession {
+    /// Start one bounded execution attempt.
+    ///
+    /// # Errors
+    /// The budget cannot contain even the receipt vector length.
+    pub fn new(limit: u64) -> Result<Self> {
+        Ok(Self {
+            shared: Arc::new(Mutex::new(ReceiptData {
+                observations: Vec::new(),
+                remaining: limit
+                    .checked_sub(8)
+                    .context("runtime receipt limit too small")?,
+            })),
+        })
+    }
+
+    /// Consume evidence only after every observed process has finished.
+    ///
+    /// # Errors
+    /// An observer is still active, the lock was poisoned, or evidence is invalid.
+    pub fn finish(self) -> Result<RuntimeReceipt> {
+        let data = Arc::try_unwrap(self.shared)
+            .map_err(|_| anyhow::anyhow!("runtime observers still active"))?
+            .into_inner()
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        let receipt = RuntimeReceipt {
+            observations: data.observations,
+        };
+        receipt.validate()?;
+        Ok(receipt)
+    }
+}
+
+pub(super) struct Receipt {
+    shared: Arc<Mutex<ReceiptData>>,
     compiler_exec: bool,
     interrupted: bool,
 }
 
 impl Receipt {
-    fn new(limit: u64) -> Result<Self> {
-        // A fixed-width vector length is part of the receipt wire encoding.
-        Ok(Self {
-            observations: Vec::new(),
-            remaining: limit
-                .checked_sub(8)
-                .context("runtime receipt limit too small")?,
+    fn new(session: &ObservationSession) -> Self {
+        Self {
+            shared: Arc::clone(&session.shared),
             compiler_exec: false,
             interrupted: false,
-        })
+        }
     }
 
-    fn record(&mut self, observation: RuntimeObservation) -> Result<()> {
+    fn record(&self, observation: RuntimeObservation) -> Result<()> {
         let size = sccache_binary_codec::encoding().serialized_size(&observation)?;
-        self.remaining = self
+        let mut data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        data.remaining = data
             .remaining
             .checked_sub(size)
             .context("runtime dependency receipt exceeds budget")?;
-        self.observations.push(observation);
+        data.observations.push(observation);
         Ok(())
     }
 
@@ -333,7 +380,7 @@ impl Receipt {
         }
     }
 
-    fn finish(self) -> Result<RuntimeReceipt> {
+    fn finish(self) -> Result<()> {
         ensure!(
             self.compiler_exec,
             "runtime observation did not reach compiler exec"
@@ -342,14 +389,17 @@ impl Receipt {
             !self.interrupted,
             "runtime observation lost syscall outcome"
         );
-        Ok(RuntimeReceipt {
-            observations: self.observations,
-        })
+        Ok(())
     }
 
     fn read_tracee(&self, pid: Pid, address: usize, size: usize) -> Result<Vec<u8>> {
         ensure!(
-            u64::try_from(size)? <= self.remaining,
+            u64::try_from(size)?
+                <= self
+                    .shared
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?
+                    .remaining,
             "runtime observation exceeds receipt budget"
         );
         let mut bytes = vec![0; size];
@@ -598,9 +648,9 @@ pub fn filter_file(private: &Path) -> Result<File> {
 fn observe_on_tracer(
     mut command: Command,
     monitor: &QueryMonitor,
-    limit: u64,
-) -> Result<(ExitStatus, RuntimeReceipt)> {
-    let receipt = Receipt::new(limit)?;
+    session: &ObservationSession,
+) -> Result<ExitStatus> {
+    let receipt = Receipt::new(session);
     // SAFETY: only PTRACE_TRACEME is called before launcher exec. The
     // syscall filter is installed by Bubblewrap after namespace setup.
     unsafe {
@@ -622,12 +672,12 @@ fn observe_on_tracer(
         mode: DiscoveryMode::Observe,
     };
     let status = trace(root, &mut observations, &mut tracees)?;
-    let receipt = observations
+    observations
         .runtime
         .take()
         .context("missing runtime receipt")?
         .finish()?;
-    Ok((status, receipt))
+    Ok(status)
 }
 
 /// Observe a command with an already installed sandbox observation filter.
@@ -639,9 +689,9 @@ fn observe_on_tracer(
 /// Setup, tracing, incomplete receipt, cancellation, or receipt budget failure.
 pub fn observe_command(
     command: Command,
-    limit: u64,
+    session: &ObservationSession,
     check: &mut Checkpoint<'_>,
-) -> Result<(ExitStatus, RuntimeReceipt)> {
+) -> Result<ExitStatus> {
     check()?;
     let monitor = QueryMonitor::new()?;
     let (send, receive) = mpsc::sync_channel(1);
@@ -650,7 +700,7 @@ pub fn observe_command(
         let tracer = std::thread::Builder::new()
             .name("runtime-observer".into())
             .spawn_scoped(scope, move || {
-                let result = observe_on_tracer(command, monitor, limit);
+                let result = observe_on_tracer(command, monitor, session);
                 let _ = send.send(result);
             })?;
         let result = loop {

@@ -229,7 +229,7 @@ pub mod sandbox;
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub use execution::{ObservedExecution, execute_observed};
+pub use execution::{ObservationAttempt, execute_observed};
 
 #[cfg(all(target_os = "linux", feature = "store"))]
 pub use execution::{
