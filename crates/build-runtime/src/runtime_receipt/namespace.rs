@@ -259,8 +259,9 @@ impl<'a> ManifestNamespace<'a> {
     }
 }
 
-/// Resolve an observed operand against a lazily supplied topology. The
-/// callback receives only the canonical path of the next component, so
+/// Resolve an observed operand against a lazily supplied topology.
+///
+/// The callback receives only the canonical path of the next component, so
 /// callers may discover new entries without lexical symlink normalization.
 ///
 /// # Errors

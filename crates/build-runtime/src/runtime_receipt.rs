@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod namespace;
 pub mod overlay;
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+pub mod validation;
 
 crate::tree::validated_path!(
     /// Absolute observed Linux path in byte spelling. Unlike a tree path,
@@ -33,7 +35,7 @@ pub enum LookupKind {
     Open {
         flags: u64,
         resolve: u64,
-        /// Canonical dirfd used by openat2's IN_ROOT/BENEATH lookup.
+        /// Canonical dirfd used by openat2's `IN_ROOT`/`BENEATH` lookup.
         boundary: Option<crate::BuildPath>,
     },
     Metadata {

@@ -50,16 +50,26 @@ pub struct RuntimeNode {
     inode: Inode,
 }
 
-impl NamespaceEntry for RuntimeNode {
+impl NamespaceEntry for PathKind {
     fn is_directory(&self) -> bool {
-        matches!(self.kind, PathKind::Directory)
+        matches!(self, Self::Directory)
     }
 
     fn symlink_target(&self) -> Option<&[u8]> {
-        match &self.kind {
-            PathKind::Symlink(target) => Some(target),
+        match self {
+            Self::Symlink(target) => Some(target),
             _ => None,
         }
+    }
+}
+
+impl NamespaceEntry for RuntimeNode {
+    fn is_directory(&self) -> bool {
+        self.kind.is_directory()
+    }
+
+    fn symlink_target(&self) -> Option<&[u8]> {
+        self.kind.symlink_target()
     }
 }
 
