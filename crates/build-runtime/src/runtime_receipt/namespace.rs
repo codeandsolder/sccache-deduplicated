@@ -21,7 +21,7 @@ pub enum ManifestObject<'a> {
     Entry(&'a TreeEntry),
 }
 
-impl ManifestObject<'_> {
+impl<'a> ManifestObject<'a> {
     #[must_use = "directory traversal depends on the resolved object type"]
     pub const fn is_directory(self) -> bool {
         matches!(
@@ -31,7 +31,7 @@ impl ManifestObject<'_> {
     }
 
     #[must_use = "symlink traversal depends on the literal target"]
-    pub fn symlink(self) -> Option<&[u8]> {
+    pub fn symlink(self) -> Option<&'a [u8]> {
         match self {
             Self::Entry(TreeEntry::Symlink { target, .. }) => Some(target),
             _ => None,

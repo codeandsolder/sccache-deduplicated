@@ -178,7 +178,7 @@ impl Operation {
             libc::SYS_creat => {
                 return Some(Self::Open {
                     path: args.named(0),
-                    flags: libc::O_CREAT as u64 | libc::O_WRONLY as u64,
+                    flags: (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u64,
                 });
             }
             libc::SYS_stat | libc::SYS_lstat => {
