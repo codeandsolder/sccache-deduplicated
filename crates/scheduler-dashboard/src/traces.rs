@@ -58,6 +58,17 @@ pub enum SpanKind {
     Other,
 }
 
+/// Terminal evidence for one native execution stage, not the enclosing request.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NativeActionTrace {
+    pub key: String,
+    pub stage: String,
+    pub mode: String,
+    pub outcome: String,
+    pub worker: String,
+    pub worker_id: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TraceSpan {
     pub id: String,
@@ -71,6 +82,7 @@ pub struct TraceSpan {
     pub duration_ns: u64,
     pub error: bool,
     pub producer: Option<String>,
+    pub native_action: Option<NativeActionTrace>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

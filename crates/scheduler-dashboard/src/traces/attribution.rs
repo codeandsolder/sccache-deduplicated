@@ -162,6 +162,7 @@ mod tests {
             duration_ns,
             error: false,
             producer: None,
+            native_action: None,
         }
     }
 
