@@ -228,6 +228,7 @@ mod tests {
                 NativeToolchain {
                     mapping: MappedTree::new(metadata),
                     search: None,
+                    coordinates: Default::default(),
                 },
                 stage,
             );
@@ -261,6 +262,7 @@ mod tests {
             inputs,
             NativeToolchain {
                 mapping: tools,
+                coordinates: Default::default(),
                 search: Some(NativeSearchEnvironment {
                     path: Some(b"/tools".to_vec()),
                     libraries: Some(b"/lib".to_vec()),

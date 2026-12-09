@@ -276,6 +276,39 @@ mod path_transform {
             }
         }
 
+        /// Runtime observations use native byte paths, not command strings.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn runtime_logical_path(&self, path: &Path) -> PathBuf {
+            self.relocated_prefix(path).map_or_else(
+                || path.to_owned(),
+                |(root, suffix)| Path::new(root).join(suffix),
+            )
+        }
+
+        /// All physical placements at the most specific logical prefix.
+        /// Round-trip filtering preserves explicit literal-root exceptions.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn runtime_candidates(&self, path: &Path) -> Vec<(usize, PathBuf)> {
+            self.roots
+                .iter()
+                .filter_map(|(local, logical)| {
+                    let root = Path::new(logical);
+                    let suffix = path.strip_prefix(root).ok()?;
+                    let physical = local.join(suffix);
+                    (self.runtime_logical_path(&physical) == path)
+                        .then(|| (root.components().count(), physical))
+                })
+                .collect()
+        }
+
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn runtime_synthetic_ancestor(&self, path: &Path) -> bool {
+            self.roots.iter().any(|(_, logical)| {
+                let root = Path::new(logical);
+                root != path && root.starts_with(path)
+            })
+        }
+
         fn relocated_prefix<'a>(&'a self, path: &'a Path) -> Option<(&'a String, &'a Path)> {
             self.roots
                 .find(path, self.literal_roots.iter().map(PathBuf::as_path))

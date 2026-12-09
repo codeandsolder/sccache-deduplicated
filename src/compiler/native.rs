@@ -43,6 +43,7 @@ use crate::{
 use super::{Compilation, CompileResult, NativePackaging};
 
 mod provenance_capture;
+mod runtime_dependencies;
 
 struct DirectEndpoint {
     config: NativeClientConfig,
@@ -932,48 +933,86 @@ impl NativeCompilerClient {
         plan: &CompilerPlan,
         resolved: &Arc<std::sync::Mutex<Option<CompilerPlan>>>,
     ) -> Option<crate::dist::native::OriginDependencyResolver> {
-        plan.live_link_inputs.as_ref().map(|inputs| {
-            let inputs = Arc::clone(inputs);
+        plan.spec.discovers_dependencies().then(|| {
             let initial = plan.clone();
             let mut current = initial.clone();
+            let mut attempt_root = initial.spec.root.id;
             let mut native = NativePreparation::new(Arc::clone(self));
             native.live_link = true;
             let resolved = Arc::clone(resolved);
             Box::new(
                 move |demand: &crate::build_runtime::wire::DependencyDemand| {
+                    use crate::build_runtime::wire::{
+                        DependencyDecision, DependencyRequest, DependencyResolution,
+                    };
                     if demand.sequence == 0 {
                         current = initial.clone();
+                        attempt_root = current.spec.root.id;
                         native.observed = Arc::default();
+                        *resolved
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("resolved dependency plan poisoned"))? =
+                            None;
                     }
-                    let crate::build_runtime::wire::DependencyRequest::Link(request) =
-                        &demand.request
-                    else {
-                        anyhow::bail!("runtime observation has no configured origin resolver");
-                    };
-                    let capture = link_capture::CapturedInvocation::from_request(request)?;
-                    let generated = current.generated_paths(&capture)?;
-                    let prepared = inputs.prepare_captured(
-                        &capture,
-                        &generated,
-                        &native.client.toolchain_digests,
-                        Some(&native),
-                        link_inputs::ProjectionRequest::default(),
-                    )?;
-                    let command = prepared.live_command(&capture, &current.spec.command)?;
                     let count = current.inputs.len();
-                    current.extend_inputs(prepared.trees)?;
-                    let mut completed = current.clone();
-                    completed.spec.late_link = None;
-                    *resolved
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))? =
-                        Some(completed);
+                    let decision = match &demand.request {
+                        DependencyRequest::Link(request) => {
+                            let inputs = Arc::clone(
+                                current
+                                    .live_link_inputs
+                                    .as_ref()
+                                    .context("missing live linker inputs")?,
+                            );
+                            let capture = link_capture::CapturedInvocation::from_request(request)?;
+                            let generated = current.generated_paths(&capture)?;
+                            let prepared = inputs.prepare_captured(
+                                &capture,
+                                &generated,
+                                &native.client.toolchain_digests,
+                                Some(&native),
+                                link_inputs::ProjectionRequest::default(),
+                            )?;
+                            let command = prepared.live_command(&capture, &current.spec.command)?;
+                            current.runtime_coordinates.push(prepared.coordinates);
+                            current.extend_inputs(prepared.trees)?;
+                            DependencyDecision::Link(Box::new(command))
+                        }
+                        DependencyRequest::Runtime(receipt) => {
+                            if current.spec.root.id != attempt_root {
+                                // A live linker expanded the root during this
+                                // attempt. Only the next whole execution sees
+                                // the same immutable namespace throughout.
+                                attempt_root = current.spec.root.id;
+                                DependencyDecision::Retry
+                            } else {
+                                let decision =
+                                    runtime_dependencies::resolve(&mut current, &native, receipt)?;
+                                attempt_root = current.spec.root.id;
+                                decision
+                            }
+                        }
+                    };
+                    let evidence = match decision {
+                        DependencyDecision::Verified(evidence) => Some(Some(evidence)),
+                        DependencyDecision::Link(_)
+                            if !current.spec.runtime_dependencies.observes() =>
+                        {
+                            Some(None)
+                        }
+                        _ => None,
+                    };
+                    if let Some(evidence) = evidence {
+                        let mut completed = current.clone();
+                        completed.spec.resolve_dependencies(evidence)?;
+                        *resolved
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("resolved dependency plan poisoned"))? =
+                            Some(completed);
+                    }
                     Ok((
-                        crate::build_runtime::wire::DependencyResolution {
+                        DependencyResolution {
                             root: current.spec.root.clone(),
-                            decision: crate::build_runtime::wire::DependencyDecision::Link(
-                                Box::new(command),
-                            ),
+                            decision,
                         },
                         current.inputs[count..].to_vec(),
                     ))
@@ -1253,7 +1292,7 @@ fn prepare_toolchain(
     native: Option<&NativePreparation>,
     command: &mut CommandSpec,
     inputs: &TreeManifest,
-) -> Result<(PreparedTree, Option<ContentId>)> {
+) -> Result<(PreparedTree, Option<ContentId>, dist::PathLayout)> {
     let opaque = packager.uses_opaque_scope() && opaque_compiler_extension(command, inputs);
     let preserves_environment = packager.preserves_environment();
     let start = Instant::now();
@@ -1320,7 +1359,7 @@ fn prepare_toolchain(
         start.elapsed().as_secs_f64()
     );
     let additional_identity = additional_stage_identity(prepared.manifest(), &additional_code)?;
-    Ok((prepared, additional_identity))
+    Ok((prepared, additional_identity, package.coordinates))
 }
 
 /// Bind supplementary compiler code to the exact prepared tree, not a
@@ -1406,6 +1445,7 @@ fn additional_driver_code_binds_exact_prepared_bytes() -> Result<()> {
 #[derive(Clone)]
 struct CompilerPlan {
     live_link_inputs: Option<Arc<link_inputs::LinkInputs>>,
+    runtime_coordinates: Vec<dist::PathLayout>,
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
     destinations: BTreeMap<String, PathBuf>,
@@ -1953,6 +1993,7 @@ impl CompilerPlan {
         let (platform, key) = identity;
         let coordinates =
             capture_coordinates(native.map(|native| native.client.as_ref()), &transformer)?;
+        let source_coordinates = transformer.fork_layout().into_layout();
         let mut layout = pkg::CompilerInputs::new(transformer);
         layout.directory(cwd)?;
         let (outputs, scratch_directories) = outputs;
@@ -1987,7 +2028,7 @@ impl CompilerPlan {
                 "projected source inputs changed after compiler verification"
             );
         }
-        let (toolchain, additional_identity) = {
+        let (toolchain, additional_identity, toolchain_coordinates) = {
             let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
             prepare_toolchain(
                 toolchain,
@@ -2028,6 +2069,7 @@ impl CompilerPlan {
         spec.validate()?;
         Ok(Self {
             live_link_inputs: None,
+            runtime_coordinates: vec![source_coordinates, toolchain_coordinates],
             spec,
             inputs,
             destinations,

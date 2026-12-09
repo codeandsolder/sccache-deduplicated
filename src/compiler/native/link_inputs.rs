@@ -277,6 +277,7 @@ pub(super) struct CapturedInputs {
     executable: crate::build_runtime::BuildPath,
     pub environment: BTreeMap<OsString, OsString>,
     pub trees: Vec<PreparedTree>,
+    pub coordinates: crate::dist::PathLayout,
     pub metadata_projection: bool,
     /// None means some part of this invocation is not a proven ordinary
     /// final-link consumer. A set contains only exclusive archive placements.
@@ -665,6 +666,7 @@ impl LinkInputs {
         } else {
             inputs.prepare()?
         };
+        let coordinates = tools.coordinates;
         let tools = if let Some(native) = native {
             native.prepare_toolchain_mapping(tools.mapping)?
         } else {
@@ -674,6 +676,7 @@ impl LinkInputs {
             executable,
             environment,
             trees: vec![tools, inputs],
+            coordinates,
             metadata_projection,
             archive_projection,
         })
@@ -1100,13 +1103,8 @@ impl LinkInputs {
             plugins,
             &compatible,
         )?;
-        Ok(pkg::NativeToolchain {
-            mapping: tools.into_native_mapping()?,
-            search: Some(pkg::NativeSearchEnvironment {
-                path: None,
-                libraries,
-            }),
-        })
+        tools.set_native_search(None, libraries);
+        tools.into_native_toolchain()
     }
 
     /// Metadata is a frontend role, but an opaque link extension can read

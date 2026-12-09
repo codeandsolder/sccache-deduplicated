@@ -35,6 +35,7 @@ pub(crate) use inputs::{CompilerInputs, InputRole};
 pub struct NativeToolchain {
     pub mapping: crate::build_runtime::MappedTree,
     pub search: Option<NativeSearchEnvironment>,
+    pub(crate) coordinates: super::PathLayout,
 }
 
 #[cfg(target_os = "linux")]
@@ -244,9 +245,11 @@ mod toolchain_imp {
         /// Returns an error if the mapped inventory cannot be constructed.
         pub fn into_native_toolchain(mut self) -> Result<super::NativeToolchain> {
             let search = self.native_search.take();
+            let coordinates = self.roots.runtime_layout()?;
             Ok(super::NativeToolchain {
                 mapping: self.into_native_mapping()?,
                 search,
+                coordinates,
             })
         }
 
@@ -1014,6 +1017,17 @@ impl ToolchainRoots {
 
     const fn is_empty(&self) -> bool {
         self.mappings.is_empty()
+    }
+
+    fn runtime_layout(&self) -> Result<super::PathLayout> {
+        let mut transformer = super::PathTransformer::new();
+        for (physical, logical) in self.mappings.iter() {
+            transformer.add_root_mapping(
+                physical.clone(),
+                logical.to_str().context("non-UTF8 toolchain root")?,
+            );
+        }
+        Ok(transformer.into_layout())
     }
 
     fn validate_aliases(&self) -> Result<()> {
