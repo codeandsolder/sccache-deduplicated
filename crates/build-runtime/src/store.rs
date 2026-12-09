@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempPath};
 
 use super::{
-    ActionFingerprint, ActionKey, ActionMode, BlobEncoding, BlobReader, BlobRef, ContentId,
-    ResultId, ResultManifest, blob_codec,
+    ActionFingerprint, ActionKey, ActionMode, BlobDestinationError, BlobEncoding, BlobReader,
+    BlobRef, ContentId, ResultId, ResultManifest, blob_codec,
 };
 
 mod allocation;
@@ -474,7 +474,7 @@ impl PhysicalStager {
     pub fn finish(mut self) -> Result<StagedBlob> {
         ensure!(!self.failed, "native staging already failed");
         if !self.synced {
-            self.flush_pending()?;
+            self.flush_pending().context(BlobDestinationError)?;
             if let Some(ingest) = self.ingest.take() {
                 ingest.finish(&mut StagingWriter {
                     file: &self.file,
@@ -482,11 +482,17 @@ impl PhysicalStager {
                 })?;
             }
             self.file
-                .set_permissions(fs::Permissions::from_mode(0o400))?;
-            self.file.sync_all()?;
+                .set_permissions(fs::Permissions::from_mode(0o400))
+                .context(BlobDestinationError)?;
+            self.file.sync_all().context(BlobDestinationError)?;
         }
-        let metadata = self.file.metadata()?;
-        let allocation = self.store.inner.allocation_policy.stage(&metadata)?;
+        let metadata = self.file.metadata().context(BlobDestinationError)?;
+        let allocation = self
+            .store
+            .inner
+            .allocation_policy
+            .stage(&metadata)
+            .context(BlobDestinationError)?;
         let mut stage = StagedBlob {
             path: self.path,
             metadata,
@@ -497,8 +503,12 @@ impl PhysicalStager {
             reservation: self.reservation,
         };
         if !self.shared_reservation {
-            stage.reconcile_shared_reservation(&self.store)?;
-            stage.admit_standalone(&self.store)?;
+            stage
+                .reconcile_shared_reservation(&self.store)
+                .context(BlobDestinationError)?;
+            stage
+                .admit_standalone(&self.store)
+                .context(BlobDestinationError)?;
         }
         Ok(stage)
     }
@@ -1694,8 +1704,14 @@ impl NativeStore {
         encoding: BlobEncoding,
     ) -> Result<PhysicalStager> {
         let reservation = self
-            .reserve_transfer(self.staging_forecast(expected.size, Self::physical_encoding())?)?;
-        let mut stager = self.prepare_physical_reserved(expected, encoding, reservation)?;
+            .reserve_transfer(
+                self.staging_forecast(expected.size, Self::physical_encoding())
+                    .context(BlobDestinationError)?,
+            )
+            .context(BlobDestinationError)?;
+        let mut stager = self
+            .prepare_physical_reserved(expected, encoding, reservation)
+            .context(BlobDestinationError)?;
         stager.shared_reservation = false;
         Ok(stager)
     }

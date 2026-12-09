@@ -8,7 +8,8 @@ use std::{
 
 use super::{NativeCacheClient, PackageTransportTracker};
 use crate::build_runtime::{
-    BlobAcquisition, BlobRef, ContentId, NativeStore, TreeLease, TreeManifest, UploadReservation,
+    BlobAcquisition, BlobDestinationError, BlobRef, ContentId, NativeStore, TreeLease,
+    TreeManifest, UploadReservation,
     wire::{BlobSourcePlan, ReplicaPull, ReplicaReply},
 };
 use anyhow::{Context, Result, ensure};
@@ -112,6 +113,7 @@ impl ReplicaReceiver {
         for blob in reservation.missing() {
             match self.acquire_blob(*blob, &plans[&blob.id], deadline).await {
                 Ok(lease) => acquired.push(lease),
+                Err(error) if error.is::<BlobDestinationError>() => return Err(error),
                 Err(error) => {
                     debug!("opportunistic replica unavailable: {error:#}");
                     return Ok(ReplicaReply::Unavailable);
@@ -143,7 +145,7 @@ impl ReplicaReceiver {
                 let staged = self
                     .client
                     .fetch_peer_staged(blob, plan, &self.store, &self.transport, deadline)
-                    .await
+                    .await?
                     .context("no authorized replica source available")?;
                 drop(slot);
                 Ok(BlobAcquisition::staged(staged))

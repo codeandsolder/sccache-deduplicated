@@ -136,7 +136,7 @@ mod blob_codec;
 mod physical_io;
 #[cfg(feature = "store")]
 pub use blob_codec::{
-    BlobEncoding, BlobReader, BlobWireEncoder, encode as encode_native_blob,
+    BlobDestinationError, BlobEncoding, BlobReader, BlobWireEncoder, encode as encode_native_blob,
     encode_raw as encode_native_raw_blob, transfer as transfer_native_blob,
 };
 
