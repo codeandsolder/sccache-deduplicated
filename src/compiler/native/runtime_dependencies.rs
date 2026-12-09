@@ -10,7 +10,7 @@ use crate::{
             overlay::PathKind,
             validation::{CallerEntry, CallerNamespace, Validation, reconcile},
         },
-        wire::DependencyDecision,
+        wire::{DependencyDecision, RuntimeDependencies},
     },
     dist::PathLayout,
 };
@@ -21,6 +21,14 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
+
+pub(super) const fn policy(observe: bool) -> RuntimeDependencies {
+    if observe {
+        RuntimeDependencies::Observe { max_attempts: 16 }
+    } else {
+        RuntimeDependencies::Static
+    }
+}
 
 fn host_path(path: &BuildPath) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()))
@@ -280,7 +288,7 @@ impl CallerNamespace for Capture<'_> {
 
 pub(super) fn resolve(
     plan: &mut CompilerPlan,
-    native: &NativePreparation,
+    native: Option<&NativePreparation>,
     receipt: &RuntimeReceipt,
 ) -> Result<DependencyDecision> {
     let root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
@@ -306,7 +314,11 @@ pub(super) fn resolve(
         MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
     );
     let tree = if validation == Validation::Retry {
-        Some(native.prepare_mapping(mapping)?)
+        Some(if let Some(native) = native {
+            native.prepare_mapping(mapping)?
+        } else {
+            mapping.prepare()?
+        })
     } else {
         None
     };

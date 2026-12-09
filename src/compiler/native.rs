@@ -985,8 +985,11 @@ impl NativeCompilerClient {
                                 attempt_root = current.spec.root.id;
                                 DependencyDecision::Retry
                             } else {
-                                let decision =
-                                    runtime_dependencies::resolve(&mut current, &native, receipt)?;
+                                let decision = runtime_dependencies::resolve(
+                                    &mut current,
+                                    Some(&native),
+                                    receipt,
+                                )?;
                                 attempt_root = current.spec.root.id;
                                 decision
                             }
@@ -1655,7 +1658,8 @@ impl CompilerPlan {
     // Keep early eligibility outside the semantic result key, and do not
     // change user-visible diagnostics or exact-output compiler actions.
     fn enable_early_metadata(&mut self) -> Result<()> {
-        if self.spec.rust_argument_offset.is_none()
+        if self.spec.runtime_dependencies.observes()
+            || self.spec.rust_argument_offset.is_none()
             || !self.spec.outputs.values().any(|output| {
                 output.required
                     && output.kind == OutputKind::File
@@ -1819,6 +1823,7 @@ impl CompilerPlan {
             for tree in &prepared.trees {
                 required.extend(tree.manifest().entries.keys().cloned());
             }
+            self.runtime_coordinates.push(prepared.coordinates);
             self.extend_inputs(prepared.trees)?;
         }
         if !self.spec.command.arguments.iter().any(|arg| {
@@ -2005,6 +2010,7 @@ impl CompilerPlan {
             paths,
             destinations,
         } = prepare_output_layout(outputs, &mut layout)?;
+        let observes_runtime = packagers.observes_runtime();
         let (inputs, toolchain) = packagers.discover_inputs()?;
         let compiler_result = toolchain.compiler_result(key);
         let rust_argument_offset = toolchain.is_rust().then_some(0);
@@ -2054,10 +2060,14 @@ impl CompilerPlan {
             compiler_result.map(|identity| extend_compiler_identity(identity, additional_identity));
         let spec = ExecutionSpec {
             late_link: None,
-            runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
+            runtime_dependencies: runtime_dependencies::policy(observes_runtime),
             rust_argument_offset,
             early_outputs: std::collections::BTreeSet::new(),
-            compiler_result,
+            compiler_result: if observes_runtime {
+                None
+            } else {
+                compiler_result
+            },
             working_inputs: BTreeSet::new(),
             scratch,
             platform,
@@ -2979,30 +2989,35 @@ mod tests {
         store: &NativeStore,
         scratch: &Path,
     ) -> Result<crate::build_runtime::CapturedExecution> {
-        let leases = plan
-            .inputs
-            .iter()
-            .map(|tree| tree.import(store).map(Arc::new))
-            .collect::<Result<Vec<_>>>()?;
-        let result = execute(
-            &plan.spec,
-            store,
-            &ExecutionPolicy {
-                platform: plan.spec.platform,
-                bubblewrap: "/usr/bin/bwrap".into(),
-                scratch: scratch.to_owned(),
-                timeout: Duration::from_secs(60),
-                max_result_bytes: 64 * 1024 * 1024,
-                compiler_cgroup: None,
-            },
-            &leases,
-            None,
-            || Ok(()),
-            crate::build_runtime::ExecutionObserver {
-                phase: |_| {},
-                early: None,
-            },
-        )?;
+        let policy = ExecutionPolicy {
+            platform: plan.spec.platform,
+            bubblewrap: "/usr/bin/bwrap".into(),
+            scratch: scratch.to_owned(),
+            timeout: Duration::from_secs(60),
+            max_result_bytes: 64 * 1024 * 1024,
+            compiler_cgroup: None,
+        };
+        let result = if plan.spec.runtime_dependencies.observes() {
+            execute_observed_fixture(plan, store, &policy)?
+        } else {
+            let leases = plan
+                .inputs
+                .iter()
+                .map(|tree| tree.import(store).map(Arc::new))
+                .collect::<Result<Vec<_>>>()?;
+            execute(
+                &plan.spec,
+                store,
+                &policy,
+                &leases,
+                None,
+                || Ok(()),
+                crate::build_runtime::ExecutionObserver {
+                    phase: |_| {},
+                    early: None,
+                },
+            )?
+        };
         if !result.status().success() {
             let mut stderr = Vec::new();
             if let Some(blob) = result.diagnostics().1 {
@@ -3018,6 +3033,52 @@ mod tests {
             .context("missing successful fixture result")?;
         plan.spec.validate_result(manifest, None)?;
         Ok(result)
+    }
+
+    fn execute_observed_fixture(
+        plan: &CompilerPlan,
+        store: &NativeStore,
+        policy: &ExecutionPolicy,
+    ) -> Result<crate::build_runtime::CapturedExecution> {
+        use crate::build_runtime::{
+            ObservationAttempt, execute_observed,
+            wire::{DependencyDecision, RuntimeDependencies},
+        };
+        let RuntimeDependencies::Observe { max_attempts } = plan.spec.runtime_dependencies else {
+            anyhow::bail!("fixture requires runtime observation");
+        };
+        let mut current = plan.clone();
+        for _ in 0..max_attempts {
+            let leases = current
+                .inputs
+                .iter()
+                .map(|tree| tree.import(store).map(Arc::new))
+                .collect::<Result<Vec<_>>>()?;
+            let mut next = current.clone();
+            let result = execute_observed(
+                &current.spec,
+                store,
+                policy,
+                &leases,
+                || Ok(()),
+                |_| {},
+                ObservationAttempt {
+                    metadata_limit: 64 * 1024 * 1024,
+                    linker: None,
+                    approve: &mut |_, receipt, _| {
+                        Ok(matches!(
+                            runtime_dependencies::resolve(&mut next, None, &receipt)?,
+                            DependencyDecision::Verified(_)
+                        ))
+                    },
+                },
+            )?;
+            if let Some(result) = result {
+                return Ok(result);
+            }
+            current = next;
+        }
+        anyhow::bail!("fixture runtime dependency closure did not converge")
     }
 
     fn publish_fixture_trees(

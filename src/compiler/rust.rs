@@ -243,6 +243,8 @@ struct RustDelivery {
 pub struct RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     incremental: bool,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    observes_runtime: bool,
     stdin: Option<Arc<[u8]>>,
     exact_outputs: bool,
     /// The path to the rustc executable, not the rustup proxy.
@@ -3963,11 +3965,12 @@ where
         if needs_native_libraries && !discover_native_libraries {
             // Older stable compilers cannot report expanded native link directives.
             // Do not admit a result under an incomplete archive identity.
-            anyhow::ensure!(
-                !native_discovery,
-                "native Rust archive discovery requires unstable compiler options"
-            );
-            eligibility.reject("native Rust archive discovery requires unstable compiler options");
+            // Native execution can discover this closure from actual rustc
+            // archive selection, even when expansion is unavailable.
+            if !native_discovery {
+                eligibility
+                    .reject("native Rust archive discovery requires unstable compiler options");
+            }
         }
         let link_names = (binary_dependencies
             && self.parsed_args.emit.contains("link")
@@ -5345,6 +5348,11 @@ where
             compilation: Box::new(RustCompilation {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                observes_runtime: needs_native_libraries
+                    || !archive_requests.is_empty()
+                    || known_opaque
+                    || self.parsed_args.link_mode != RustLinkMode::None,
                 stdin: self.stdin.clone(),
                 exact_outputs: self.parsed_args.exact_outputs,
                 executable: self.executable.clone(),
@@ -5562,7 +5570,9 @@ impl Compilation for RustCompilation {
     ) -> Result<NativePackaging> {
         use super::packaging::RustResultPolicy;
         self.validate_toolchain()?;
-        let policy = if self.exact_outputs {
+        let policy = if self.observes_runtime {
+            RustResultPolicy::Observed
+        } else if self.exact_outputs {
             RustResultPolicy::Exact
         } else {
             RustResultPolicy::Semantic
@@ -10005,6 +10015,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             let compilation = RustCompilation {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: false,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                observes_runtime: false,
                 stdin: None,
                 exact_outputs: false,
                 #[cfg(feature = "dist-client")]
@@ -10300,6 +10312,8 @@ const _: () = {{
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            observes_runtime: false,
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
@@ -10587,6 +10601,8 @@ const _: () = {{
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            observes_runtime: false,
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
@@ -10675,6 +10691,8 @@ const _: () = {{
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            observes_runtime: false,
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]

@@ -36,6 +36,7 @@ pub(super) enum CPackagingPolicy {
 pub(super) enum RustResultPolicy {
     Semantic,
     Exact,
+    Observed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,6 +96,14 @@ impl NativePackaging {
         matches!(
             self.0,
             CompilerInventory::DirectDriver(_, _, DirectDriverStage::Link)
+        )
+    }
+
+    pub(super) const fn observes_runtime(&self) -> bool {
+        matches!(
+            self.0,
+            CompilerInventory::DirectDriver(..)
+                | CompilerInventory::Rust(_, _, RustResultPolicy::Observed)
         )
     }
 

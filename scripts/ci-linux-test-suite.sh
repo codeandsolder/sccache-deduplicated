@@ -43,6 +43,7 @@ case "$tier" in
       compiler::native::link_inputs::driver::tests::clang_driver_plans_worker_generated_objects
       compiler::native::tests::native_relative_link_namespace_is_relocatable
       execution::tests::live_linker_preserves_codegen_and_post_link_processing
+      execution::tests::observed_retry_captures_only_the_approved_attempt
       compiler::native::link_inputs::closure::tests::bfd_records_skipped_incompatible_candidates
       compiler::native::link_inputs::closure::tests::bfd_skips_wrong_format_script_without_opening_its_children
       compiler::native::link_inputs::closure::tests::thin_archive_references_are_part_of_the_closure

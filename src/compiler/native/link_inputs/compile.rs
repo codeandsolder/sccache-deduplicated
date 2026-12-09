@@ -357,11 +357,15 @@ impl AssemblyDiscovery<'_> {
             assembler_args.iter().map(|arg| arg.as_bytes()),
             self.cwd,
         )?;
-        graph.inputs.extend(inline_assembler_file_dependencies(
-            &bytes,
-            self.cwd,
-            &directories,
-        )?);
+        // Literal files are an initial delivery optimization only. Actual
+        // direct-driver execution observes all dependency lookups, including
+        // substitutions and conditionals a source scan cannot evaluate.
+        match inline_assembler_file_dependencies(&bytes, self.cwd, &directories) {
+            Ok(paths) => graph.inputs.extend(paths),
+            Err(error) => {
+                debug!("defer inline assembler dependency discovery to execution: {error:#}")
+            }
+        }
         Ok(())
     }
 
@@ -405,7 +409,7 @@ impl AssemblyDiscovery<'_> {
             match assembler_file_dependencies_in_dirs(&bytes, self.cwd, &directories) {
                 AssemblerDependencyScan::Complete(paths) => graph.inputs.extend(paths),
                 AssemblerDependencyScan::Incomplete(reason) => {
-                    anyhow::bail!("assembler dependency discovery failed: {reason}")
+                    debug!("defer assembler dependency discovery to execution: {reason}");
                 }
             }
         }
