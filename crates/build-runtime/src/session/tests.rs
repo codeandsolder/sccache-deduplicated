@@ -3893,11 +3893,20 @@ async fn early_wait_finishes_without_notification_on_terminal_transition() -> Re
 }
 
 #[test]
+fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> {
+    dependency_publication(false)
+}
+
+#[test]
+fn runtime_publication_requires_a_complete_attempt_at_one_root() -> Result<()> {
+    dependency_publication(true)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "exercise one complete scheduler discovery and publication transaction"
 )]
-fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> {
+fn dependency_publication(observed: bool) -> Result<()> {
     use crate::wire::{DependencyDecision, DependencyRequest};
     use crate::{
         BuildPath, CommandSpec,
@@ -3915,6 +3924,10 @@ fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> 
         relay_arguments: vec![b"-Clinker=/relay/cc".to_vec()],
         max_requests: 2,
     });
+    if observed {
+        initial.runtime_dependencies =
+            crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    }
     let initial_key = initial.action_fingerprint()?;
     let NativeAdmission::Compile { ticket } = service.admit(
         None,
@@ -3969,8 +3982,8 @@ fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> 
         root: root.clone(),
         decision: DependencyDecision::Link(Box::new(CommandSpec {
             executable: BuildPath::new(b"/cc".to_vec())?,
-            arguments: request.arguments.clone(),
-            cwd: request.cwd.clone(),
+            arguments: request.arguments,
+            cwd: request.cwd,
             environment: BTreeMap::new(),
             stdin: None,
             umask: 0o022,
@@ -3997,8 +4010,18 @@ fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> 
     let output = manifest(b"object");
     assert!(service.begin(ticket, worker, output.clone()).is_err());
     service.inputs_staged(ticket, worker)?;
-    let discovery = DependencyDiscovery {
+    let mut discovery = DependencyDiscovery {
         requests: vec![demand.request],
+    };
+    let evidence = if observed {
+        Some(approve_runtime_attempt(
+            &service,
+            (ticket, worker, sender),
+            &root,
+            &mut discovery,
+        )?)
+    } else {
+        None
     };
     let discovery_receipt = discovery.manifest()?;
     assert!(
@@ -4007,7 +4030,7 @@ fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> 
             .is_err()
     );
     service.dependency_begin(ticket, worker, discovery_receipt.clone())?;
-    let mut resolved = initial.resolved_dependencies(None)?;
+    let mut resolved = initial.resolved_dependencies(evidence)?;
     resolved.root = root;
     resolved.input_trees.insert(extension_id);
     let final_key = resolved.action_fingerprint()?;
@@ -4048,4 +4071,77 @@ fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> 
     }
     drop(service);
     Ok(())
+}
+
+fn approve_runtime_attempt(
+    service: &TestService,
+    (ticket, worker, sender): (Ticket, Publisher, crate::PeerId),
+    root: &ExecutionRoot,
+    discovery: &mut crate::wire::DependencyDiscovery,
+) -> Result<ContentId> {
+    use crate::{
+        runtime_receipt::{ObservedPath, RuntimeObservation, RuntimeReceipt},
+        wire::{
+            DependencyDecision, DependencyDemand, DependencyRequest, DependencyResolution,
+            DependencySupply,
+        },
+    };
+    let path = ObservedPath::new(b"/cc".to_vec())?;
+    let request = DependencyRequest::Runtime(Box::new(RuntimeReceipt {
+        observations: vec![RuntimeObservation::Executed {
+            path: path.clone(),
+            image: path.clone(),
+            chain: vec![path],
+            interpreter: None,
+        }],
+    }));
+    let evidence = ContentId::of(b"origin-verified runtime dependency evidence");
+    for (sequence, decision) in [
+        (1, DependencyDecision::Retry),
+        (2, DependencyDecision::Verified(evidence)),
+    ] {
+        let demand = DependencyDemand {
+            sequence,
+            request: request.clone(),
+        };
+        assert_eq!(
+            service.dependency_request(ticket, worker, demand.clone())?,
+            None
+        );
+        let supply = |decision| DependencySupply {
+            sequence,
+            resolution: DependencyResolution {
+                root: root.clone(),
+                decision,
+            },
+            manifests: BTreeMap::new(),
+        };
+        // A live linker added the archive during the first attempt. Its
+        // result cannot be published yet. A retry at that already expanded
+        // root is valid; a second no-progress retry is not.
+        let invalid = if sequence == 1 {
+            DependencyDecision::Verified(evidence)
+        } else {
+            DependencyDecision::Retry
+        };
+        assert!(
+            service
+                .dependency_supply(ticket, sender, supply(invalid))
+                .is_err()
+        );
+        assert!(
+            service
+                .begin(ticket, worker, manifest(b"unapproved"))
+                .is_err()
+        );
+        let approved = supply(decision);
+        service.dependency_supply(ticket, sender, approved.clone())?;
+        assert_eq!(
+            service.dependency_request(ticket, worker, demand)?,
+            Some(approved.resolution)
+        );
+        service.inputs_staged(ticket, worker)?;
+        discovery.requests.push(request.clone());
+    }
+    Ok(evidence)
 }

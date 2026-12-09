@@ -2,7 +2,7 @@
 use super::{ExecutionContext, LeaseCheck, NativeCacheClient, WorkerDelivery, trace_tree_access};
 use crate::build_runtime::{
     CapturedExecution, Checkpoint, ExecutionObserver, ExecutionPhase, ExecutionRoot, ExecutionSpec,
-    LinkExecution, LinkReply, LiveLinker, TreeLease, execute_with_linker,
+    LinkExecution, LinkReply, LiveLinker, TreeId, TreeLease, execute_with_linker,
     wire::{
         ActionRequest, DependencyDecision, DependencyDemand, DependencyDiscovery,
         DependencyRequest, DependencyResolution, LinkContinuation, LinkRequest,
@@ -25,6 +25,7 @@ pub(super) struct DependencyExecution<'a> {
     check: &'a LeaseCheck<'a>,
     deadline: Instant,
     root: ExecutionRoot,
+    attempt_root: TreeId,
     leases: Vec<Arc<TreeLease>>,
     requests: Vec<DependencyRequest>,
 }
@@ -46,6 +47,7 @@ impl<'a> DependencyExecution<'a> {
                 .checked_add(context.policy.timeout)
                 .context("dependency execution deadline overflow")?,
             root: context.spec.root.clone(),
+            attempt_root: context.spec.root.id,
             leases: inputs.to_vec(),
             requests: Vec::new(),
         })
@@ -58,13 +60,16 @@ impl<'a> DependencyExecution<'a> {
         };
         let resolution = crate::http_client::io_runtime()?.block_on(self.request(&demand))?;
         self.root = resolution.root;
+        if matches!(resolution.decision, DependencyDecision::Retry) {
+            self.attempt_root = self.root.id;
+        }
         self.requests.push(demand.request);
         Ok(resolution.decision)
     }
 
     async fn request(&mut self, demand: &DependencyDemand) -> Result<DependencyResolution> {
         let resolution = self.wait_resolution(demand).await?;
-        resolution.validate(demand, &self.root)?;
+        resolution.validate(demand, &self.root, self.attempt_root)?;
         self.stage_extension(&resolution.root).await?;
         Ok(resolution)
     }

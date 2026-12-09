@@ -246,7 +246,12 @@ impl DependencyResolution {
     /// # Errors
     /// Changed previous recipe, unsupported placement, mismatched decision,
     /// or an invalid linker command.
-    pub fn validate(&self, demand: &DependencyDemand, previous: &ExecutionRoot) -> Result<()> {
+    pub fn validate(
+        &self,
+        demand: &DependencyDemand,
+        previous: &ExecutionRoot,
+        attempt_root: TreeId,
+    ) -> Result<()> {
         self.root.recipe.validate()?;
         ensure!(
             self.root.recipe.directories == previous.recipe.directories
@@ -276,15 +281,14 @@ impl DependencyResolution {
             }
             (DependencyRequest::Runtime(_), DependencyDecision::Retry) => {
                 ensure!(
-                    self.root.recipe.layers.len() > previous.recipe.layers.len()
-                        && self.root.id != previous.id,
-                    "runtime retry must expand the immutable input closure"
+                    self.root.id != attempt_root,
+                    "runtime retry must advance the attempt's immutable input closure"
                 );
             }
             (DependencyRequest::Runtime(_), DependencyDecision::Verified(_)) => {
                 ensure!(
-                    &self.root == previous,
-                    "runtime approval cannot change the executed root"
+                    &self.root == previous && self.root.id == attempt_root,
+                    "runtime approval requires one unchanged immutable attempt root"
                 );
             }
             _ => anyhow::bail!("dependency decision does not match the observed request"),

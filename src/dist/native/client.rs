@@ -1006,6 +1006,7 @@ impl NativeCacheClient {
         drop(delivery);
         let count = discovery.requests.len();
         let mut evidence = None;
+        let mut attempt_root = spec.root.id;
         for (sequence, request) in discovery.requests.into_iter().enumerate() {
             let demand = DependencyDemand {
                 sequence: u32::try_from(sequence)?,
@@ -1018,13 +1019,17 @@ impl NativeCacheClient {
                     return Ok(false);
                 }
             };
-            resolution.validate(&demand, &spec.root)?;
+            if let Err(error) = resolution.validate(&demand, &spec.root, attempt_root) {
+                debug!("dependency receipt cannot be replayed: {error:#}");
+                return Ok(false);
+            }
             match resolution.decision {
                 DependencyDecision::Verified(value) if sequence + 1 == count => {
                     evidence = Some(value)
                 }
                 DependencyDecision::Verified(_) => return Ok(false),
                 DependencyDecision::Retry if sequence + 1 == count => return Ok(false),
+                DependencyDecision::Retry => attempt_root = resolution.root.id,
                 _ => {}
             }
             spec.root = resolution.root;

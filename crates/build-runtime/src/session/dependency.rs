@@ -3,7 +3,7 @@ use super::{
     Context, NativeSessions, Phase, Publisher, Result, ResultManifest, Ticket, bail, ensure,
 };
 use crate::{
-    ContentId,
+    ContentId, TreeId,
     wire::{
         DependencyDecision, DependencyDemand, DependencyDiscovery, DependencyResolution,
         DependencySupply,
@@ -11,14 +11,23 @@ use crate::{
 };
 use bincode::Options as _;
 
-#[derive(Default)]
 pub(super) struct DependencyState {
+    attempt_root: TreeId,
     requests: Vec<(DependencyDemand, Option<DependencyResolution>)>,
     pub(super) discovery: Option<ResultManifest>,
     request_bytes: u64,
 }
 
 impl DependencyState {
+    pub(super) const fn new(root: TreeId) -> Self {
+        Self {
+            attempt_root: root,
+            requests: Vec::new(),
+            discovery: None,
+            request_bytes: 0,
+        }
+    }
+
     pub(super) fn pending_demand(&self) -> Option<&DependencyDemand> {
         self.requests
             .last()
@@ -141,7 +150,9 @@ impl NativeSessions {
             action.inputs_staged && link.discovery.is_none(),
             "dependency inputs not ready"
         );
-        supply.resolution.validate(demand, &action.request.root)?;
+        supply
+            .resolution
+            .validate(demand, &action.request.root, link.attempt_root)?;
         let mut request = action.request.clone();
         request.root = supply.resolution.root.clone();
         request
@@ -154,6 +165,9 @@ impl NativeSessions {
         action.inputs = inputs;
         action.prepared_placement = None;
         action.inputs_staged = false;
+        if matches!(supply.resolution.decision, DependencyDecision::Retry) {
+            link.attempt_root = action.request.root.id;
+        }
         *previous = Some(supply.resolution);
         drop(state);
         Ok(())

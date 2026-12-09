@@ -420,7 +420,7 @@ fn pending_action(
     Phase::Pending(Box::new(PendingAction {
         dependency: request
             .discovers_dependencies()
-            .then(super::dependency::DependencyState::default),
+            .then(|| super::dependency::DependencyState::new(request.root.id)),
         recompute,
         request,
         permit,
