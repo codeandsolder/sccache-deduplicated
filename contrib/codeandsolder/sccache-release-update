@@ -1131,17 +1131,49 @@ if [[ -z "$published_at" ]]; then
     )"
 fi
 
+# An offline build may have been deployed before its PR was squash-merged.
+# Accept the merged commit as a lineage witness only when GitHub attests
+# the exact PR head, identical full source trees, and forward ancestry.
+# Never rewrite the installed receipt: it identifies the executing ELF.
+github_release_query() {
+    curl -fsSL --retry 3 --connect-timeout "${update_timeouts[github_connect_seconds]}" --max-time "${update_timeouts[github_request_seconds]}" \
+        -H "Accept: application/vnd.github+json" -H "User-Agent: $ua" "$api/$1"
+}
+compare_revisions() {
+    github_release_query "compare/$1...$2" | jq -er '.status'
+}
+offline_merge_witness() {
+    local previous="$1" candidate="$2" tree pulls merged merged_tree relation installed_digest
+    [[ "$previous" =~ ^[0-9a-f]{40}$ && "$candidate" =~ ^[0-9a-f]{40}$ ]] || return 1
+    [[ $(state_read build | sed -n 's/^qualification=//p') == operator-authorized-offline ]] || return 1
+    installed_digest=$(sha256_file "$LIVE") || return 1
+    [[ $(state_read binary_sha256) == "$installed_digest" ]] || return 1
+    [[ "$version" == *"($candidate)"* && "$tag" == "$TAG_PREFIX$candidate" ]] || return 1
+    tree=$(github_release_query "commits/$previous" | jq -er --arg sha "$previous" 'select(.sha == $sha) | .commit.tree.sha | select(test("^[a-f0-9]{40}$"))') || return 1
+    pulls=$(github_release_query "commits/$previous/pulls") || return 1
+    local candidates
+    candidates=$(jq -er --arg sha "$previous" --arg repo "$REPO" '
+        .[] | select(.merged_at != null and .head.sha == $sha and .base.repo.full_name == $repo and .base.ref == "main")
+        | .merge_commit_sha | select(type == "string" and test("^[a-f0-9]{40}$"))
+    ' <<< "$pulls") || return 1
+    while IFS= read -r merged; do
+        merged_tree=$(github_release_query "commits/$merged" | jq -er --arg sha "$merged" 'select(.sha == $sha) | .commit.tree.sha | select(test("^[a-f0-9]{40}$"))') || continue
+        [[ "$tree" == "$merged_tree" ]] || continue
+        relation=$(compare_revisions "$merged" "$candidate") || continue
+        if [[ "$relation" == ahead || ( "$relation" == identical && "$merged" == "$candidate" ) ]]; then
+            echo "sccache-release-update: offline predecessor $previous is source-identical to merged $merged"
+            return 0
+        fi
+    done <<< "$candidates"
+    return 1
+}
+
 if [[ -z "$offline_approval" && -n "$current_sha" && "$current_sha" != "$source_sha" ]]; then
-    compare="$(
-        curl -fsSL --retry 3 --connect-timeout "${update_timeouts[github_connect_seconds]}" --max-time "${update_timeouts[github_request_seconds]}" \
-            -H "Accept: application/vnd.github+json" -H "User-Agent: $ua" \
-            "$api/compare/$current_sha...$source_sha" |
-        python3 -c 'import json,sys; print(json.load(sys.stdin).get("status") or "")'
-    )"
-    [[ "$compare" == ahead ]] || {
+    compare=$(compare_revisions "$current_sha" "$source_sha")
+    if [[ "$compare" != ahead ]] && ! offline_merge_witness "$current_sha" "$source_sha"; then
         echo "sccache-release-update: refusing non-forward update $current_sha -> $source_sha (GitHub compare: $compare)" >&2
         exit 1
-    }
+    fi
 fi
 
 candidate_sha="$(sha256_file "$release_dir/sccache")"

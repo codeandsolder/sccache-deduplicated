@@ -21,7 +21,13 @@ case "${*: -1}" in
             ok) printf '[{"draft":false,"prerelease":false,"tag_name":"%s","published_at":"2026-01-01T00:00:00Z","assets":[{"name":"sccache-linux-x86_64-v2"},{"name":"SHA256SUMS"},{"name":"build.txt"}]}]\n' "$MOCK_RELEASE_TAG";;
         esac
         ;;
-    */compare/*) printf '{"status":"ahead"}\n';;
+    */compare/3333333333333333333333333333333333333333...*) printf '{"status":"%s"}\n' "${MOCK_MERGED_RELATION:-ahead}";;
+    */compare/*) printf '{"status":"%s"}\n' "${MOCK_RELATION:-ahead}";;
+    */commits/1111111111111111111111111111111111111111/pulls)
+        jq -n --arg repo "${MOCK_PR_REPO:-codeandsolder/sccache-deduplicated}" --arg head "${MOCK_PR_HEAD:-1111111111111111111111111111111111111111}" --arg merged "${MOCK_MERGED_AT:-2026-01-01}" '[{merged_at:$merged,head:{sha:$head},base:{ref:"main",repo:{full_name:$repo}},merge_commit_sha:"3333333333333333333333333333333333333333"}]'
+        ;;
+    */commits/1111111111111111111111111111111111111111) printf '{"sha":"1111111111111111111111111111111111111111","commit":{"tree":{"sha":"4444444444444444444444444444444444444444"}}}\n';;
+    */commits/3333333333333333333333333333333333333333) printf '{"sha":"3333333333333333333333333333333333333333","commit":{"tree":{"sha":"%s"}}}\n' "${MOCK_MERGED_TREE:-4444444444444444444444444444444444444444}";;
     *) echo "Unexpected request: $*" >&2; exit 1;;
 esac
 MOCK
@@ -90,6 +96,35 @@ result=$("$updater" --plan-only)
 cmp "$root/live" "$root/original-live"
 cmp "$root/state/release.json" "$root/original-state"
 echo 'Same-protocol plan succeeds without consulting scheduler activity or local connections'
+
+# An offline deployed head can advance through its source-identical squash
+# merge, without altering the installed binary or its receipt.
+(
+    cp "$release/sccache-linux-x86_64-v2" "$root/lineage-binary"
+    sed -i "s/echo sccache-test/echo 'sccache-test ($new_sha)'/g" "$release/sccache-linux-x86_64-v2"
+    checksum
+    jq '.build = "qualification=operator-authorized-offline\n"' "$root/original-state" > "$root/state/release.json"
+    cp "$root/state/release.json" "$root/lineage-state"
+    export MOCK_RELATION=diverged
+    result=$("$updater" --plan-only)
+    [[ "$result" == *"plan update_required=1"* ]]
+    for failure in         MOCK_MERGED_RELATION=behind         MOCK_MERGED_TREE=5555555555555555555555555555555555555555         MOCK_PR_HEAD=5555555555555555555555555555555555555555         MOCK_PR_REPO=other/repo; do
+        if env "$failure" "$updater" --plan-only; then
+            echo "Invalid lineage accepted: $failure" >&2
+            exit 1
+        fi
+    done
+    cmp "$root/live" "$root/original-live"
+    cmp "$root/state/release.json" "$root/lineage-state"
+    cp "$root/original-state" "$root/state/release.json"
+    if "$updater" --plan-only; then
+        echo 'Non-offline divergent predecessor accepted' >&2
+        exit 1
+    fi
+    mv "$root/lineage-binary" "$release/sccache-linux-x86_64-v2"
+    checksum
+)
+echo 'Squash-equivalent offline lineage accepted; unrelated and backward releases rejected'
 
 # Locally staged offline releases never contact GitHub. Map the test user's
 # files to root in an isolated user namespace; do not touch live settings.
