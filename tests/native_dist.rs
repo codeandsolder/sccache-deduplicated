@@ -569,6 +569,27 @@ impl sccache::build_runtime::intermediate_fs::IntermediateContent for PrivateFus
     }
 }
 
+fn shared_command_fixture(
+    root: &Path,
+    collector: &TraceCollector,
+) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let declared = root.join("declared-action");
+    fs::create_dir(&declared)?;
+    let (_, manifest) = declared_command_manifest(&declared)?;
+    let manifest_path = declared.join("action.json");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    let trace_path = root.join("shared-traces.json");
+    fs::write(
+        &trace_path,
+        serde_json::to_vec(&trace_config(
+            root,
+            &collector.endpoint,
+            "shared-command-client",
+        ))?,
+    )?;
+    Ok((declared, manifest_path, trace_path))
+}
+
 /// This explicit root test is run only in the disposable hosted CI lane.
 #[test]
 #[ignore = "requires sudo and Linux host namespace capabilities on a disposable CI runner"]
@@ -586,20 +607,8 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         Some(&collector.endpoint),
         120,
     )?;
-    let declared = temporary.path().join("declared-action");
-    fs::create_dir(&declared)?;
-    let (_, manifest) = declared_command_manifest(&declared)?;
-    let manifest_path = declared.join("action.json");
-    fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
-    let trace_path = temporary.path().join("shared-traces.json");
-    fs::write(
-        &trace_path,
-        serde_json::to_vec(&trace_config(
-            temporary.path(),
-            &collector.endpoint,
-            "shared-command-client",
-        ))?,
-    )?;
+    let (declared, manifest_path, trace_path) =
+        shared_command_fixture(temporary.path(), &collector)?;
     let config = sccache::config::DistConfig {
         cluster: Some(fleet.cluster.clone()),
         scheduler_url: Some(HTTPUrl::from_url(fleet.scheduler_url.clone())),
