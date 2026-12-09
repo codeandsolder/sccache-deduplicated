@@ -83,6 +83,7 @@ struct TestEndpoint {
     client: Arc<PeerCredentials>,
     rejected_config: PeerConfig,
     replica_config: PeerConfig,
+    second_replica_config: PeerConfig,
     worker: Arc<PeerCredentials>,
     sources: Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
     worker_store: NativeStore,
@@ -95,6 +96,7 @@ struct TestEndpoint {
     pause_owner: Arc<OwnerPause>,
     maintenance: Arc<MaintenanceGate>,
     maintenance_marker: std::path::PathBuf,
+    prefetch_requests: Arc<std::sync::atomic::AtomicUsize>,
 }
 fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient> {
     let peer = match token {
@@ -412,6 +414,7 @@ struct FixtureWorkerState {
     reject_schedule: Arc<std::sync::atomic::AtomicBool>,
     pause_schedule: Arc<FixturePause>,
     pause_owner: Arc<OwnerPause>,
+    prefetch_requests: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
@@ -548,6 +551,7 @@ fn fixture_worker_state(
             reject_schedule: Arc::default(),
             pause_schedule: Arc::default(),
             pause_owner,
+            prefetch_requests: Arc::default(),
         },
         sessions,
     ))
@@ -582,7 +586,7 @@ fn with_native_service(
 fn fixture_enrollment(
     authority: EnrollmentAuthority,
     worker: ServerId,
-    replica_id: ServerId,
+    replica_ids: [ServerId; 2],
 ) -> Arc<SchedulerEnrollment> {
     Arc::new(SchedulerEnrollment::new(
         authority,
@@ -590,11 +594,20 @@ fn fixture_enrollment(
             Role::Client => token == "client-token",
             Role::Worker => {
                 (id == worker && token == "worker-token")
-                    || (id == replica_id && token == "replica-token")
+                    || (replica_ids.contains(&id) && token == "replica-token")
             }
             Role::Scheduler => false,
         },
     ))
+}
+
+fn fixture_replica_config(worker: &PeerConfig, name: &str) -> Result<(PeerConfig, ServerId)> {
+    let config = PeerConfig {
+        directory: worker.directory.with_file_name(name),
+        ..worker.clone()
+    };
+    let id = sccache_cluster_identity::open_identity(&config)?.id()?;
+    Ok((config, id))
 }
 
 fn with_native_service_timeout(
@@ -610,15 +623,13 @@ fn with_native_service_timeout(
         scheduler,
         worker,
     } = fixture_identity(directory.path())?;
-    let replica_config = PeerConfig {
-        directory: worker_config.directory.with_file_name("replica"),
-        ..worker_config.clone()
-    };
-    let replica_id = sccache_cluster_identity::open_identity(&replica_config)?.id()?;
+    let (replica_config, replica_id) = fixture_replica_config(&worker_config, "replica")?;
+    let (second_replica_config, second_replica_id) =
+        fixture_replica_config(&worker_config, "replica2")?;
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
     drop(credential);
-    let enrollment = fixture_enrollment(authority, worker, replica_id);
+    let enrollment = fixture_enrollment(authority, worker, [replica_id, second_replica_id]);
     let network = Arc::new(NetworkMeter::default());
     let observations = Arc::new(Observations::default());
     let sources = Arc::new(Mutex::new(BTreeMap::<ContentId, Vec<BlobSource>>::new()));
@@ -668,6 +679,7 @@ fn with_native_service_timeout(
             client,
             rejected_config,
             replica_config,
+            second_replica_config,
             worker,
             sources,
             worker_store: worker_state.store,
@@ -680,6 +692,7 @@ fn with_native_service_timeout(
             pause_owner: worker_state.pause_owner,
             maintenance: Arc::clone(&maintenance),
             maintenance_marker,
+            prefetch_requests: worker_state.prefetch_requests,
         };
         let outcome = operation(&endpoint, &sessions, &network, &observations);
         drop(endpoint);
@@ -778,6 +791,7 @@ fn fixture_native_router(
     let quote_network = Arc::clone(&network);
     let observe_result = fixture_result_observer(observations);
     let source_plan = fixture_source_plan(sources, worker_state);
+    let prefetch_requests = Arc::clone(&worker_state.prefetch_requests);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
         worker_name: Arc::new(move |peer| (peer == worker).then(|| "fixture-worker".into())),
@@ -787,6 +801,9 @@ fn fixture_native_router(
     };
     native_router(
         move |request, role, operation| {
+            if operation == "input_prefetch" {
+                prefetch_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             respond(
                 request,
                 role,
@@ -1004,7 +1021,7 @@ fn verify_compressed_download(
                 encoding,
             )?;
             Ok(decoded)
-        })
+        })?
         .context("worker peer response unavailable")?;
     assert_eq!(decoded, bytes);
     Ok(())
@@ -1087,7 +1104,7 @@ fn verify_peer_delivery(
             );
             assert_eq!(
                 direct
-                    .try_peer_blob(&alternate_plan, receive)
+                    .try_peer_blob(&alternate_plan, receive)?
                     .context("direct worker delivery via cold alternate failed")?,
                 bytes
             );
@@ -1100,7 +1117,7 @@ fn verify_peer_delivery(
                 .sum::<u64>();
             assert_eq!(before, after);
             bad.store(true, Ordering::Relaxed);
-            assert!(direct.try_peer_blob(plan, receive).is_none());
+            assert!(direct.try_peer_blob(plan, receive)?.is_none());
             // A corrupt peer is not rescued by a scheduler payload copy.
             assert!(client.download_result(ticket, blob, Vec::new()).is_err());
             Ok(())
@@ -1115,72 +1132,388 @@ fn with_peer_sources(
     open: impl Fn(BlobRef) -> Result<Option<(File, BlobEncoding)>> + Send + Sync + 'static,
     operation: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    use crate::dist::JobAuthorizer;
-    let worker = endpoint.worker.current()?;
-    let peer = worker.id()?;
-    let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
-    let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
-    let grants = blobs
-        .iter()
-        .map(|&blob| Ok((blob.id, authorizer.generate_blob_token(blob, recipient)?)))
-        .collect::<Result<Vec<_>>>()?;
-    let revocations = Arc::new(super::super::cluster_http::Revocations::default());
-    revocations.update(Vec::new());
-    let router = routes(
-        Router::new().route(
-            "/api/v3/distserver/native_blob",
-            super::super::cluster_http::route(
-                MethodFilter::POST,
-                AdmissionClass::Bulk,
-                |()| Some(40),
-                move |(): &(), request| {
-                    serve_peer_blob(request, &*authorizer, None, |blob| {
-                        Ok(open(blob)?.map(|(file, encoding)| {
-                            crate::dist::WorkerBlobSource::Physical(file, encoding)
-                        }))
-                    })
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-                },
-            ),
+    with_peer_sources_for(
+        endpoint,
+        (
+            &[Arc::clone(&endpoint.worker)],
+            BlobRecipient::Client(endpoint.client.current()?.id()?),
         ),
-        (),
-    );
-    let server = Listener::bind(
-        "127.0.0.1:0".parse()?,
-        Arc::new(ClusterListener::new(&worker)?),
-        ListenerRole::Worker {
-            scheduler: endpoint.scheduler,
-            revocations,
-        },
+        blobs,
         width,
-        router,
-    )?;
-    let advertised = sccache_peer_identity::RouteSet::new(server.local_addr()?, []);
-    {
-        let mut sources = endpoint.sources.lock().unwrap();
+        move |_, blob| open(blob),
+        operation,
+    )
+}
+
+fn with_peer_sources_for(
+    endpoint: &TestEndpoint,
+    (owners, recipient): (&[Arc<PeerCredentials>], BlobRecipient),
+    blobs: &[BlobRef],
+    width: usize,
+    open: impl Fn(ServerId, BlobRef) -> Result<Option<(File, BlobEncoding)>> + Send + Sync + 'static,
+    operation: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use crate::dist::JobAuthorizer;
+    let open = Arc::new(open);
+    let mut listeners = Vec::new();
+    let mut plans = BTreeMap::<ContentId, Vec<BlobSource>>::new();
+    for owner in owners {
+        let worker = owner.current()?;
+        let peer = worker.id()?;
+        let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+        let grants = blobs
+            .iter()
+            .map(|&blob| Ok((blob.id, authorizer.generate_blob_token(blob, recipient)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let revocations = Arc::new(super::super::cluster_http::Revocations::default());
+        revocations.update(Vec::new());
+        let open = Arc::clone(&open);
+        let router = routes(
+            Router::new().route(
+                "/api/v3/distserver/native_blob",
+                super::super::cluster_http::route(
+                    MethodFilter::POST,
+                    AdmissionClass::Bulk,
+                    |()| Some(40),
+                    move |(): &(), request| {
+                        serve_peer_blob(request, &*authorizer, None, |blob| {
+                            Ok(open(peer, blob)?.map(|(file, encoding)| {
+                                crate::dist::WorkerBlobSource::Physical(file, encoding)
+                            }))
+                        })
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                    },
+                ),
+            ),
+            (),
+        );
+        let server = Listener::bind(
+            "127.0.0.1:0".parse()?,
+            Arc::new(ClusterListener::new(&worker)?),
+            ListenerRole::Worker {
+                scheduler: endpoint.scheduler,
+                revocations,
+            },
+            width,
+            router,
+        )?;
+        let advertised = sccache_peer_identity::RouteSet::new(server.local_addr()?, []);
         for (id, token) in grants {
-            sources.insert(
-                id,
-                vec![BlobSource {
-                    peer,
-                    routes: advertised.clone(),
-                    token,
-                }],
-            );
+            plans.entry(id).or_default().push(BlobSource {
+                peer,
+                routes: advertised.clone(),
+                token,
+            });
         }
+        listeners.push(server);
     }
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let handle = thread::spawn(move || server.run_until(stopped));
+    endpoint.sources.lock().unwrap().extend(plans);
+    let handles = listeners
+        .into_iter()
+        .map(|server| {
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            (stop, thread::spawn(move || server.run_until(stopped)))
+        })
+        .collect::<Vec<_>>();
     let outcome = operation();
-    let _ = stop.send(());
-    handle
-        .join()
-        .map_err(|_| anyhow::anyhow!("peer delivery test listener panicked"))??;
+    for (stop, handle) in handles {
+        let _ = stop.send(());
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("peer delivery test listener panicked"))??;
+    }
     let mut sources = endpoint.sources.lock().unwrap();
     for blob in blobs {
         sources.remove(&blob.id);
     }
     outcome
+}
+
+fn fixture_replica_owners(endpoint: &TestEndpoint) -> Result<[Arc<PeerCredentials>; 2]> {
+    let open = |config: &PeerConfig| {
+        crate::dist::cluster::open_peer(config.clone(), &endpoint.url, Role::Worker, || {
+            Ok("replica-token".into())
+        })
+    };
+    Ok([
+        open(&endpoint.replica_config)?,
+        open(&endpoint.second_replica_config)?,
+    ])
+}
+
+fn counted_peer_blob(
+    blob: BlobRef,
+    bytes: Vec<u8>,
+    attempts: Arc<Mutex<Vec<ServerId>>>,
+    corrupt_first: bool,
+) -> impl Fn(ServerId, BlobRef) -> Result<Option<(File, BlobEncoding)>> + Send + Sync + 'static {
+    use std::io::Write;
+    move |peer, requested| {
+        if requested != blob {
+            return Ok(None);
+        }
+        let first = {
+            let mut attempts = attempts.lock().unwrap();
+            let first = attempts.is_empty();
+            attempts.push(peer);
+            first
+        };
+        let mut file = tempfile::tempfile()?;
+        if first && corrupt_first {
+            let mut corrupt = bytes.clone();
+            corrupt[0] ^= 0xff;
+            file.write_all(&corrupt)?;
+        } else {
+            file.write_all(&bytes)?;
+        }
+        file.rewind()?;
+        Ok(Some((file, BlobEncoding::Raw)))
+    }
+}
+
+#[test]
+fn failed_result_destination_does_not_retry_other_verified_owners() -> Result<()> {
+    use crate::build_runtime::BlobDestinationError;
+    with_native_service(|endpoint, sessions, network, observations| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker_client = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let fixture = DirectUploadFixture {
+            endpoint,
+            sessions,
+            network,
+            observations,
+            client: client.clone(),
+            wrong_job: worker_client.clone().for_worker(JobId(43)),
+            worker_client,
+        };
+        let (ticket, _) = fixture.admit()?;
+        let bytes = b"two independently available result owners".to_vec();
+        let blob = BlobRef {
+            id: ContentId::of(&bytes),
+            size: bytes.len() as u64,
+        };
+        let output = ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob,
+                    mode: Some(0o644),
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        };
+        fixture.worker_client.begin(ticket, output.clone())?;
+        publish_fixture_result(&endpoint.worker_store, &output, &[(blob, &bytes)])?;
+        fixture.worker_client.commit(ticket, Duration::ZERO, None)?;
+        drop(fixture);
+        let owners = fixture_replica_owners(endpoint)?;
+        let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        with_peer_sources_for(
+            endpoint,
+            (&owners, recipient),
+            &[blob],
+            2,
+            counted_peer_blob(blob, bytes.clone(), Arc::clone(&attempts), false),
+            || {
+                let destination = tempfile::NamedTempFile::new()?;
+                std::fs::write(destination.path(), b"unchanged")?;
+                let read_only = File::open(destination.path())?;
+                let expected = read_only.set_len(0).unwrap_err();
+                let error = client
+                    .test_download_owner_file(ticket, blob, read_only)
+                    .unwrap_err();
+                assert!(error.is::<BlobDestinationError>(), "{error:#}");
+                assert_eq!(
+                    error
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error),
+                    expected.raw_os_error()
+                );
+                assert_eq!(attempts.lock().unwrap().len(), 1);
+                assert_eq!(std::fs::read(destination.path())?, b"unchanged");
+                Ok(())
+            },
+        )?;
+        attempts.lock().unwrap().clear();
+        with_peer_sources_for(
+            endpoint,
+            (&owners, recipient),
+            &[blob],
+            2,
+            counted_peer_blob(blob, bytes.clone(), Arc::clone(&attempts), true),
+            || {
+                let mut file =
+                    client.test_download_owner_file(ticket, blob, tempfile::tempfile()?)?;
+                file.rewind()?;
+                let mut received = Vec::new();
+                file.read_to_end(&mut received)?;
+                assert_eq!(received, bytes);
+                let attempts = attempts.lock().unwrap();
+                assert_eq!(attempts.len(), 2);
+                assert_ne!(attempts[0], attempts[1]);
+                Ok(())
+            },
+        )?;
+        client.close(ticket)?;
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_peer_input_fixture(
+    endpoint: &TestEndpoint,
+    client: &NativeCacheClient,
+    ticket: Ticket,
+    spec: &ExecutionSpec,
+    blobs: [BlobRef; 2],
+) -> Result<crate::dist::native::PreparedWorker> {
+    use crate::{
+        build_runtime::ExecutionPolicy,
+        dist::native::{ArtifactGrace, PackageTransportTracker, WorkerDelivery, WorkerPreparation},
+    };
+    let scratch = tempfile::tempdir()?;
+    let policy = ExecutionPolicy {
+        platform: spec.platform,
+        bubblewrap: "/usr/bin/bwrap".into(),
+        scratch: scratch.path().to_owned(),
+        timeout: Duration::from_secs(10),
+        max_result_bytes: 1024,
+        compiler_cgroup: None,
+    };
+    let transport =
+        PackageTransportTracker::new(crate::build_runtime::wire::WorkerTiming::default())?;
+    let queue = crate::dist::execution_queue::ExecutionQueue::new(std::num::NonZeroUsize::MIN);
+    let grace = ArtifactGrace::new(Duration::from_secs(60), 1024 * 1024)?;
+    let delivery = WorkerDelivery {
+        renewal_interval: Duration::from_secs(1),
+        package_import: None,
+        package_origins: None,
+        transport: &transport,
+        owner_leases: &endpoint.owner_leases,
+        execution_queue: &queue,
+        artifact_grace: &grace,
+    };
+    crate::http_client::io_runtime()?.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            client.prepare_on_worker(
+                ticket,
+                spec,
+                &endpoint.worker_store,
+                &policy,
+                delivery,
+                WorkerPreparation {
+                    cancelled: Arc::default(),
+                    input_blobs: blobs.into_iter().map(|blob| (blob.id, blob.size)).collect(),
+                    on_progress: &mut |_| {},
+                    on_authorized: || std::future::ready(Ok(())),
+                },
+            ),
+        )
+        .await?
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_worker_staging_never_retries_owners_or_requests_origin() -> Result<()> {
+    use crate::build_runtime::BlobDestinationError;
+    use std::sync::atomic::Ordering;
+    with_native_service(|endpoint, _, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let owners = fixture_replica_owners(endpoint)?;
+        let recipient = BlobRecipient::Worker(endpoint.worker.current()?.id()?);
+        let store = &endpoint.worker_store;
+        let resident_bytes = b"already resident";
+        let resident = BlobRef {
+            id: ContentId::of(resident_bytes),
+            size: resident_bytes.len() as u64,
+        };
+        store.publish_tree(
+            &NativeStore::blob_retention_manifest(resident)?,
+            vec![store.stage_expected(resident, &resident_bytes[..])?],
+        )?;
+        for failed_destination in [true, false] {
+            let bytes = vec![if failed_destination { 0x55 } else { 0x66 }; 4096];
+            let blob = BlobRef {
+                id: ContentId::of(&bytes),
+                size: bytes.len() as u64,
+            };
+            let (ticket, id, spec) = admit_lazy_input_fixture(&client, blob, resident)?;
+            assert!(matches!(
+                client.schedule(ticket, spec.clone())?,
+                ScheduleReply::Assigned(_)
+            ));
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            let staging = store.root().join("staging");
+            let saved = store.root().join("staging-fixture-backup");
+            if failed_destination {
+                std::fs::rename(&staging, &saved)?;
+                std::fs::write(&staging, b"not a directory")?;
+            }
+            let result = with_peer_sources_for(
+                endpoint,
+                (&owners, recipient),
+                &[blob],
+                2,
+                counted_peer_blob(
+                    blob,
+                    bytes.clone(),
+                    Arc::clone(&attempts),
+                    !failed_destination,
+                ),
+                || {
+                    let result = prepare_peer_input_fixture(
+                        endpoint,
+                        &worker,
+                        ticket,
+                        &spec,
+                        [blob, resident],
+                    );
+                    if failed_destination {
+                        let Err(error) = result else {
+                            anyhow::bail!("invalid staging destination accepted");
+                        };
+                        assert!(error.is::<BlobDestinationError>(), "{error:#}");
+                        assert_eq!(
+                            error
+                                .downcast_ref::<std::io::Error>()
+                                .map(std::io::Error::kind),
+                            Some(std::io::ErrorKind::NotADirectory)
+                        );
+                        assert_eq!(attempts.lock().unwrap().len(), 1);
+                        assert!(store.open_available_physical(blob)?.is_none());
+                        assert!(store.lookup_tree(id)?.is_none());
+                    } else {
+                        let prepared = result?;
+                        let attempts = attempts.lock().unwrap();
+                        assert_eq!(attempts.len(), 2);
+                        assert_ne!(attempts[0], attempts[1]);
+                        let mut received = Vec::new();
+                        store
+                            .open_available_blob(blob)?
+                            .context("missing verified alternate")?
+                            .read_to_end(&mut received)?;
+                        assert_eq!(received, bytes);
+                        assert!(store.lookup_tree(id)?.is_some());
+                        drop(prepared);
+                    }
+                    assert_eq!(endpoint.prefetch_requests.load(Ordering::Relaxed), 0);
+                    Ok(())
+                },
+            );
+            if failed_destination {
+                std::fs::remove_file(&staging)?;
+                std::fs::rename(&saved, &staging)?;
+            }
+            result?;
+            client.close(ticket)?;
+        }
+        Ok(())
+    })
 }
 
 #[test]
@@ -1865,7 +2198,7 @@ fn cancellation_during_initial_admission_releases_ambiguous_owner_lease() -> Res
 #[cfg(feature = "dist-client")]
 #[test]
 fn cancellation_during_peer_delivery_preserves_destination() -> Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     with_native_service(|endpoint, sessions, network, observations| {
         let client = make_client(endpoint, "client-token")?;
         let worker_client = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
@@ -1900,17 +2233,20 @@ fn cancellation_during_peer_delivery_preserves_destination() -> Result<()> {
         fixture
             .worker_client
             .commit(ticket, Duration::from_secs(300), None)?;
-        let entered = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicUsize::new(0));
         let released = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let peer_entered = Arc::clone(&entered);
         let peer_released = Arc::clone(&released);
-        with_peer_sources(
+        let owners = fixture_replica_owners(endpoint)?;
+        let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
+        with_peer_sources_for(
             endpoint,
+            (&owners, recipient),
             &[blob],
             2,
-            move |_| {
+            move |_, _| {
                 use std::io::Write;
-                peer_entered.store(true, Ordering::Release);
+                peer_entered.fetch_add(1, Ordering::Release);
                 let (lock, ready) = &*peer_released;
                 let (guard, _) = ready
                     .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(10), |done| {
@@ -1927,7 +2263,7 @@ fn cancellation_during_peer_delivery_preserves_destination() -> Result<()> {
                 cancelled_action(
                     &fixture.client,
                     &spec,
-                    || entered.load(Ordering::Acquire),
+                    || entered.load(Ordering::Acquire) != 0,
                     || {
                         let (lock, ready) = &*released;
                         *lock.lock().unwrap() = true;
@@ -1936,6 +2272,7 @@ fn cancellation_during_peer_delivery_preserves_destination() -> Result<()> {
                 )
             },
         )?;
+        assert_eq!(entered.load(Ordering::Acquire), 1);
         assert_eq!(
             sessions
                 .telemetry()?
@@ -2044,7 +2381,7 @@ fn verify_overlapping_result(
                 payloads[0].0,
                 encoding,
             )
-        })
+        })?
         .context("warmup peer delivery failed")?;
     gate.enabled.store(true, Ordering::Release);
     let root = crate::build_runtime::MappedTree::new(TreeMetadata {

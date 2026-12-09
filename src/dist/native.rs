@@ -97,19 +97,30 @@ fn acquire_local_content(
 ) -> Result<Option<BlobAcquisition>> {
     // A producer can publish after the caller's missing-input snapshot.
     // Pin the actual indexed content rather than reading or staging it again.
-    let pins = store.reserve_blobs(&BTreeMap::from([(blob.id, blob.size)]))?;
+    use crate::build_runtime::BlobDestinationError;
+    let pins = store
+        .reserve_blobs(&BTreeMap::from([(blob.id, blob.size)]))
+        .context(BlobDestinationError)?;
     if pins.missing().is_empty() {
         return Ok(Some(BlobAcquisition::Resident(vec![pins])));
     }
     drop(pins);
-    owners
-        .open_projected(blob)?
-        .map(|reader| {
-            store
-                .stage_expected(blob, reader)
-                .map(BlobAcquisition::staged)
-        })
-        .transpose()
+    let result = owners.open_projected(blob).and_then(|reader| {
+        reader
+            .map(|reader| {
+                store
+                    .stage_expected_physical(blob, BlobEncoding::Raw, reader)
+                    .map(BlobAcquisition::staged)
+            })
+            .transpose()
+    });
+    match result {
+        Err(error) if !error.is::<BlobDestinationError>() => {
+            debug!("local projected CAS source rejected: {error:#}");
+            Ok(None)
+        }
+        result => result,
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -1084,6 +1095,7 @@ impl NativeCacheClient {
             {
                 return Ok(input);
             }
+            check()?;
             self.prefetch_inputs(ticket, vec![blob], staging).await?;
             // Wait on publication of the exact digest in this worker's CAS.
             // Re-discover peers periodically if the origin disappears or
@@ -1160,6 +1172,8 @@ impl NativeCacheClient {
             .fetch_peer_staged(blob, plan, store, transport, deadline)
             .await;
         drop(slot);
+        let result = result?;
+        check()?;
         Ok(result.map(BlobAcquisition::staged))
     }
 
@@ -1171,7 +1185,7 @@ impl NativeCacheClient {
         store: &crate::build_runtime::NativeStore,
         transport: &worker::PackageTransportTracker,
         deadline: Instant,
-    ) -> Option<crate::build_runtime::StagedBlob> {
+    ) -> Result<Option<crate::build_runtime::StagedBlob>> {
         let started = Instant::now();
         let direct = Box::pin(self.try_peer_blob_async(
             plan,
@@ -1181,11 +1195,11 @@ impl NativeCacheClient {
                 ingress::stage_blob(store.clone(), blob, encoding, &mut reader, None).await
             },
         ))
-        .await;
+        .await?;
         if direct.is_some() {
             transport.observe_raw(blob.size, started.elapsed());
         }
-        direct
+        Ok(direct)
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -1466,8 +1480,9 @@ impl NativeCacheClient {
 
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 fn reset_file(mut file: &File) -> Result<()> {
-    file.set_len(0)?;
-    file.rewind()?;
+    use crate::build_runtime::BlobDestinationError;
+    file.set_len(0).context(BlobDestinationError)?;
+    file.rewind().context(BlobDestinationError)?;
     Ok(())
 }
 

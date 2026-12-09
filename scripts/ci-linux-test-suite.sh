@@ -44,6 +44,7 @@ case "$tier" in
       compiler::native::tests::native_relative_link_namespace_is_relocatable
       execution::tests::live_linker_preserves_codegen_and_post_link_processing
       compiler::native::link_inputs::closure::tests::bfd_records_skipped_incompatible_candidates
+      compiler::native::link_inputs::closure::tests::bfd_skips_wrong_format_script_without_opening_its_children
       compiler::native::link_inputs::closure::tests::thin_archive_references_are_part_of_the_closure
       compiler::native::link_inputs::compile::tests::universal_driver_discovers_both_architecture_headers
       compiler::native::link_inputs::compile::tests::dependency_scan_captures_successful_header_existence_probes

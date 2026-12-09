@@ -2,8 +2,8 @@
 //! state machine never waits for input and buffers at most one codec frame.
 
 use super::{
-    BlobEncoding, BlobRef, CHUNK, ChunkWidths, FrameDecoder, Result, Write, parse_widths,
-    transport_header, validate_transport_header, write_encoded_chunk,
+    BlobDestinationError, BlobEncoding, BlobRef, CHUNK, ChunkWidths, FrameDecoder, Result, Write,
+    parse_widths, transport_header, validate_transport_header, write_encoded_chunk,
 };
 use crate::blob_digest::BlobDigest;
 use anyhow::{Context, ensure};
@@ -35,7 +35,8 @@ impl BlobIngest {
     ) -> Result<Self> {
         if source == BlobEncoding::Raw && target == BlobEncoding::ZstdChunks {
             // The negotiated size fixes the header before the first frame.
-            file.write_all(&transport_header(expected.size)?)?;
+            file.write_all(&transport_header(expected.size)?)
+                .context(BlobDestinationError)?;
         }
         Ok(Self {
             expected,
@@ -98,9 +99,9 @@ impl BlobIngest {
         plaintext: &mut impl Write,
     ) -> Result<()> {
         self.digest.update(bytes)?;
-        plaintext.write_all(bytes)?;
+        plaintext.write_all(bytes).context(BlobDestinationError)?;
         if self.target == BlobEncoding::Raw {
-            file.write_all(bytes)?;
+            file.write_all(bytes).context(BlobDestinationError)?;
             return Ok(());
         }
         while !bytes.is_empty() {
@@ -137,7 +138,7 @@ impl BlobIngest {
             InputState::Header => {
                 let count = validate_transport_header(part.try_into()?, self.expected)?;
                 if self.target == BlobEncoding::ZstdChunks {
-                    file.write_all(part)?;
+                    file.write_all(part).context(BlobDestinationError)?;
                 }
                 if count == 0 {
                     InputState::Complete
@@ -153,17 +154,19 @@ impl BlobIngest {
                     .context("CAS transfer chunk position overflow")?;
                 let widths = parse_widths(part.try_into()?, remaining)?;
                 if self.target == BlobEncoding::ZstdChunks {
-                    file.write_all(part)?;
+                    file.write_all(part).context(BlobDestinationError)?;
                 }
                 InputState::Frame(widths)
             }
             InputState::Frame(widths) => {
                 let bytes = self.decoder.decode(part, widths)?;
                 self.digest.update(bytes)?;
-                plaintext.write_all(bytes)?;
+                plaintext.write_all(bytes).context(BlobDestinationError)?;
                 match self.target {
-                    BlobEncoding::Raw => file.write_all(bytes)?,
-                    BlobEncoding::ZstdChunks => file.write_all(part)?,
+                    BlobEncoding::Raw => file.write_all(bytes).context(BlobDestinationError)?,
+                    BlobEncoding::ZstdChunks => {
+                        file.write_all(part).context(BlobDestinationError)?;
+                    }
                 }
                 if self.digest.size() == self.expected.size {
                     InputState::Complete

@@ -19,7 +19,10 @@ use crate::{
     },
     client::{CompileObserver, connect_to_server},
     dist::native::{NativeBuildSource, broker::ActionSubmission},
-    protocol::{CompileIdentity, NativeCompileReport, NativeStage},
+    protocol::{
+        CompileFinished, CompileIdentity, CompileResponse, DeclaredAction, NativeCompileReport,
+        NativeStage, Request, Response,
+    },
     session::IpcSession,
 };
 
@@ -279,52 +282,47 @@ fn prepare(
     ))
 }
 
-fn run(path: &Path) -> Result<i32> {
-    let path = path.canonicalize()?;
-    let declaration: Declaration = serde_json::from_reader(File::open(&path)?)?;
-    let identity = CompileIdentity {
-        client_pid: std::process::id(),
-        exe: declaration.executable.as_str().into(),
-        cwd: declaration.cwd.as_str().into(),
+/// Prepare and deliver a command in the caller's filesystem, using only the
+/// authenticated private broker on shared deployments.
+pub async fn execute(
+    path: PathBuf,
+    session: &IpcSession,
+    preparation: Option<crate::jobserver::remote::RemoteClient>,
+    descriptors: Option<std::sync::Arc<crate::dist::native::broker::NativeDescriptors>>,
+    runtime: &tokio::runtime::Handle,
+) -> Result<CompileFinished> {
+    use crate::server::activity::{self, IntervalKind, Phase, TraceInterval};
+    let permit = if let Some(preparation) = preparation {
+        activity::phase(Phase::PreparationAdmission);
+        Some(preparation.acquire().await?)
+    } else {
+        None
     };
-    let address = crate::commands::get_addr();
-    let connection = connect_to_server(&address).context("managed native daemon required")?;
-    let observer = CompileObserver::connect(&address, &identity)?;
-    let runtime = crate::http_client::io_runtime()?;
-    let (result, key, receipt) = runtime.block_on(observer.run(async {
-        use crate::server::activity::{self, IntervalKind, Phase, TraceInterval};
-        let session = IpcSession::connect(connection).await?;
-        activity::phase(Phase::HashInputs);
-        let (submission, receipt) = crate::compiler::preparation::blocking(runtime, move || {
-            let _capture = TraceInterval::new(IntervalKind::MappedInputCapture);
-            prepare(
-                declaration,
-                path.parent().context("missing manifest parent")?,
-                &mut crate::compiler::preparation::checkpoint,
-            )
-        })
-        .await??;
-        let (_, key) = crate::server::activity::record_action_fingerprint(&submission.spec)?;
-        let started = std::time::Instant::now();
-        let result = session.run_declared_action(submission).await?;
-        let report = crate::server::activity::native_stage(NativeCompileReport {
-            key,
-            mode: ActionMode::Reuse,
-            source: result.source,
-            stage: NativeStage::Command,
-            successful: result.output.status.success(),
-            duration: started.elapsed(),
-        });
-        crate::server::activity::finished_status(
-            &[report],
-            result.output.status.code(),
-            result.output.status.signal(),
-            &result.output.stderr,
-        );
-        Ok((result, key, receipt))
-    }))?;
-    std::io::stdout().lock().write_all(&result.output.stdout)?;
-    std::io::stderr().lock().write_all(&result.output.stderr)?;
+    activity::phase(Phase::HashInputs);
+    let (mut submission, receipt) = crate::compiler::preparation::blocking(runtime, move || {
+        let _permit = permit;
+        let _capture = TraceInterval::new(IntervalKind::MappedInputCapture);
+        let path = path.canonicalize()?;
+        let declaration: Declaration = serde_json::from_reader(File::open(&path)?)?;
+        prepare(
+            declaration,
+            path.parent().context("missing manifest parent")?,
+            &mut crate::compiler::preparation::checkpoint,
+        )
+    })
+    .await??;
+    submission.native_descriptors = descriptors;
+    let (_, key) = activity::record_action_fingerprint(&submission.spec)?;
+    let started = std::time::Instant::now();
+    let result = session.run_declared_action(submission).await?;
+    let report = activity::native_stage(NativeCompileReport {
+        key,
+        mode: ActionMode::Reuse,
+        source: result.source,
+        stage: NativeStage::Command,
+        successful: result.output.status.success(),
+        duration: started.elapsed(),
+    });
     if result.output.status.success() {
         let manifest = result
             .manifest
@@ -347,11 +345,53 @@ fn run(path: &Path) -> Result<i32> {
             )?;
         }
     }
+    let finished = CompileFinished {
+        retcode: result.output.status.code(),
+        signal: result.output.status.signal(),
+        stdout: result.output.stdout,
+        stderr: result.output.stderr,
+        native: vec![report],
+        ..CompileFinished::default()
+    };
+    activity::finished(&finished);
+    Ok(finished)
+}
+
+fn run(path: &Path) -> Result<i32> {
+    let path = path.canonicalize()?;
+    let declaration: Declaration = serde_json::from_reader(File::open(&path)?)?;
+    let identity = CompileIdentity {
+        client_pid: std::process::id(),
+        exe: declaration.executable.as_str().into(),
+        cwd: declaration.cwd.as_str().into(),
+    };
+    let address = crate::commands::get_addr();
+    let mut connection = connect_to_server(&address).context("managed native daemon required")?;
+    let result = match connection.request(Request::DeclaredAction(DeclaredAction {
+        manifest: path.clone(),
+        identity: identity.clone(),
+    }))? {
+        Response::Compile(CompileResponse::CompileStarted) => {
+            let Response::CompileFinished(finished) = connection.read_one_response()? else {
+                anyhow::bail!("unexpected declared command result");
+            };
+            finished
+        }
+        Response::DeclaredActionClient => {
+            let observer = CompileObserver::connect(&address, &identity)?;
+            let runtime = crate::http_client::io_runtime()?;
+            runtime.block_on(observer.run(async {
+                let session = IpcSession::connect(connection).await?;
+                execute(path, &session, None, None, runtime).await
+            }))?
+        }
+        other => anyhow::bail!("unexpected declared command response: {other:?}"),
+    };
+    std::io::stdout().lock().write_all(&result.stdout)?;
+    std::io::stderr().lock().write_all(&result.stderr)?;
     Ok(result
-        .output
-        .status
-        .code()
-        .unwrap_or_else(|| 128 + result.output.status.signal().unwrap_or(0)))
+        .retcode
+        .unwrap_or_else(|| 128 + result.signal.unwrap_or(0)))
 }
 
 pub fn run_if_requested() -> Option<Result<i32>> {

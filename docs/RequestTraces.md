@@ -77,7 +77,11 @@ The timeline aligns spans by wall-clock start times and uses monotonic duration
 measurements within each host. Cross-host clock disagreement can make spans
 appear outside the root; the UI flags that instead of changing measurements.
 Overlapping spans are not additive. The detail view shows the request's
-exact source revision, action key and outcome. Ranked latency attribution
+exact source revision, action key and outcome. Native-stage intervals also
+show their own action key, stage (including declared commands), reuse/refresh
+mode, hit/worker outcome, success/failure, and worker identity when supplied.
+These are per-action records, not inferred from the enclosing request.
+Ranked latency attribution
 partitions each client request and each worker job independently from
 explicit host-local phase spans. Repeated overlapping spans for the same
 phase count once; conflicting phases are reported as ambiguous overlap;

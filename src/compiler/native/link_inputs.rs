@@ -464,38 +464,21 @@ impl LinkInputs {
         command: &mut crate::build_runtime::CommandSpec,
     ) -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
-        for name in [
-            "PATH",
-            "COMPILER_PATH",
-            "LIBRARY_PATH",
-            "LD_LIBRARY_PATH",
-            "LD_RUN_PATH",
-            "GCC_EXEC_PREFIX",
-        ] {
-            let Some((_, value)) = self.environment.iter().rev().find(|(key, _)| key == name)
-            else {
-                if name == "PATH" {
-                    // Linux execvp uses this search path when PATH is absent.
-                    command
-                        .environment
-                        .insert(b"PATH".to_vec(), b"/bin:/usr/bin".to_vec());
-                }
+        // Linux execvp uses this search path when PATH is absent.
+        command
+            .environment
+            .insert(b"PATH".to_vec(), b"/bin:/usr/bin".to_vec());
+        for (name, value) in &self.environment {
+            if !super::super::c_driver_environment::link_caller_variable(name) {
                 continue;
-            };
-            let paths = std::env::split_paths(value)
-                .map(|path| {
-                    if path.is_absolute() {
-                        Ok(PathBuf::from(
-                            self.transformer
-                                .logical_absolute_path(&path)
-                                .context("link search path has no native mapping")?,
-                        ))
-                    } else {
-                        Ok(path)
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let logical = std::env::join_paths(paths)?;
+            }
+            let logical = driver::map_environment_value(name, value, &|path| {
+                Ok(PathBuf::from(
+                    self.transformer
+                        .logical_absolute_path(path)
+                        .context("link search path has no native mapping")?,
+                ))
+            })?;
             command
                 .environment
                 .insert(name.as_bytes().to_vec(), logical.as_bytes().to_vec());

@@ -1,8 +1,8 @@
 //! Shared asynchronous CAS ingestion and CPU codec executor.
 
 use crate::build_runtime::{
-    ArchiveLength, BlobEncoding, BlobRef, NativeStore, PackageImport, PhysicalStager, StagedBlob,
-    TransferMeter, VerifiedPackage,
+    ArchiveLength, BlobDestinationError, BlobEncoding, BlobRef, NativeStore, PackageImport,
+    PhysicalStager, StagedBlob, TransferMeter, VerifiedPackage,
 };
 use anyhow::{Context, Result, ensure};
 use std::{future::Future, sync::OnceLock};
@@ -25,14 +25,20 @@ pub(in crate::dist) async fn compute<T: Send + 'static>(
                 .build()
         })
         .as_ref()
-        .map_err(|error| anyhow::anyhow!("cannot initialize codec pool: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("cannot initialize codec pool: {error}"))
+        .context(BlobDestinationError)?;
     let (send, receive) = tokio::sync::oneshot::channel();
     pool.spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("native codec task panicked")));
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!("native codec task panicked").context(BlobDestinationError))
+            });
         let _ = send.send(result);
     });
-    receive.await.context("native codec task lost")?
+    receive
+        .await
+        .context("native codec task lost")
+        .context(BlobDestinationError)?
 }
 
 /// Shared immutable-source body adapter for uploads and downloads. With no
@@ -221,7 +227,10 @@ pub(in crate::dist) async fn receive_blob<T: BlobIngress>(
         } else {
             upload.encode_pending(&buffer[..count])?;
         }
-        upload = upload.flush_pending_async().await?;
+        upload = upload
+            .flush_pending_async()
+            .await
+            .context(BlobDestinationError)?;
         if count < buffer.len() {
             break;
         }
@@ -235,7 +244,10 @@ pub(in crate::dist) async fn receive_blob<T: BlobIngress>(
     } else {
         upload.finish_encoding()?;
     }
-    let upload = upload.finish_file_async().await?;
+    let upload = upload
+        .finish_file_async()
+        .await
+        .context(BlobDestinationError)?;
     if let Some(meter) = &mut meter {
         meter.eof();
     }
@@ -250,10 +262,13 @@ pub(in crate::dist) async fn stage_blob(
     input: &mut (impl AsyncRead + Unpin + Send),
     meter: Option<TransferMeter>,
 ) -> Result<StagedBlob> {
-    let staging =
-        tokio::task::spawn_blocking(move || store.prepare_physical(blob, encoding)).await??;
+    let staging = tokio::task::spawn_blocking(move || store.prepare_physical(blob, encoding))
+        .await
+        .context(BlobDestinationError)??;
     let staging = receive_blob(staging, input, meter, anyhow::Error::from).await?;
-    tokio::task::spawn_blocking(move || staging.finish()).await?
+    tokio::task::spawn_blocking(move || staging.finish())
+        .await
+        .context(BlobDestinationError)?
 }
 
 /// Receive and verify an original archive, then decode it outside the reactor.

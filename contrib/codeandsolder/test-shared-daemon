@@ -9,6 +9,8 @@ dist=${2:?native distribution configuration required}
 wrapper_digest=${3:?recursive wrapper digest required}
 rustc=${4:?real managed rustc required}
 private_fuse=${5:?user-owned private FUSE fixture required}
+action_manifest=${6:?declared command fixture required}
+trace_config=${7:?trace configuration required}
 [[ "$wrapper_digest" =~ ^[0-9a-f]{64}$ ]]
 uid=${SUDO_UID:?run this regression with sudo from a non-root account}
 gid=${SUDO_GID:?run this regression with sudo from a non-root account}
@@ -50,7 +52,8 @@ cp "$dist" "$root/distribution.json"
 jq -n --argjson uid "$uid" --argjson gid "$gid" \
     --arg alias "$root/strict-cc" --arg digest "$wrapper_digest" \
     --slurpfile dist "$root/distribution.json" \
-    '{shared_daemon: {socket_gid: $gid, allowed_uids: [$uid]}, compiler_aliases: {($alias): {compiler: "/usr/bin/gcc", blake3: $digest}}, dist: $dist[0]}' \
+    --slurpfile traces "$trace_config" --arg spool "$root/root-private/traces" \
+    '{shared_daemon: {socket_gid: $gid, allowed_uids: [$uid]}, compiler_aliases: {($alias): {compiler: "/usr/bin/gcc", blake3: $digest}}, dist: $dist[0], traces: ($traces[0] | .spool_directory = $spool)}' \
     > "$root/server.json"
 chmod 600 "$root/server.json" "$root/distribution.json"
 # The native-only daemon cannot start without the required scheduler CAS.
@@ -90,13 +93,13 @@ client() {
         SCCACHE_SERVER_UDS="$root/service.sock" SCCACHE_NO_AUTO_START_SERVER=1 SCCACHE_LOG=sccache::native_action=info \
         "$root/sccache" "$@"
 }
+user_prefix=(setpriv --reuid "$uid" --regid "$gid" --groups "$gid" --
+    env -i PATH=/usr/bin:/bin HOME="$root/user-private" SCCACHE_CONF="$root/client.toml"
+    SCCACHE_SERVER_UDS="$root/service.sock" SCCACHE_NO_AUTO_START_SERVER=1 SCCACHE_LOG=sccache::native_action=info)
 user_client() {
     local mode=()
     if [[ ${SCCACHE_RECACHE:-} == 1 ]]; then mode=(SCCACHE_RECACHE=1); fi
-    setpriv --reuid "$uid" --regid "$gid" --groups "$gid" -- \
-        env -i PATH=/usr/bin:/bin HOME="$root/user-private" SCCACHE_CONF="$root/client.toml" \
-        SCCACHE_SERVER_UDS="$root/service.sock" SCCACHE_NO_AUTO_START_SERVER=1 SCCACHE_LOG=sccache::native_action=info "${mode[@]}" \
-        "$root/sccache" "$@"
+    "${user_prefix[@]}" "${mode[@]}" "$root/sccache" "$@"
 }
 stats() {
     client --show-stats --stats-format=json
@@ -109,6 +112,98 @@ done
 [[ $(stat -c '%u:%g:%a' "$root/service.sock") == "0:$gid:660" ]]
 stats >/dev/null
 [[ ! -e /proc/$server_pid/fd/$inherited_fd ]]
+
+# Declared actions must work through the actual shared daemon, without
+# allowing the public peer to open native broker RPCs as root.
+action_dir=$(dirname -- "$action_manifest")
+cd "$action_dir"
+user_client --native-action "$action_manifest" >"$root/root-private/action-first.out" 2>"$root/root-private/action-first.err"
+jq -e '.cache_hit == false' first.json >/dev/null
+[[ $(cat first/generated) == generated:fixture:declared\ stdin ]]
+[[ $(stat -c '%u:%g' first/generated) == "$uid:$gid" ]]
+[[ $(stat -c '%u:%g' first.json) == "$uid:$gid" ]]
+printf 'stdout\n' | cmp - "$root/root-private/action-first.out"
+printf 'stderr\n' | cmp - "$root/root-private/action-first.err"
+
+# Independent physical checkouts with different timestamps share the same
+# logical action and deliver the exact output tree as the requesting user.
+cp -R source relocated
+chown -R "$uid:$gid" relocated
+touch -d @12345 relocated/input relocated
+jq '.mounts["/src"].source = "relocated" | .outputs.tree.destination = "second" | .receipt = "second.json"' "$action_manifest" > second-action.json
+chown "$uid:$gid" second-action.json
+user_client --native-action second-action.json >"$root/root-private/action-second.out" 2>"$root/root-private/action-second.err"
+jq -e --slurpfile first first.json '.cache_hit == true and .action == $first[0].action and .result == $first[0].result' second.json >/dev/null
+diff -r first second
+[[ $(stat -c '%a:%Y' first/generated) == "$(stat -c '%a:%Y' second/generated)" ]]
+[[ $(stat -c '%u:%g' second/generated) == "$uid:$gid" ]]
+[[ $(stat -c '%u:%g' second.json) == "$uid:$gid" ]]
+cmp "$root/root-private/action-first.out" "$root/root-private/action-second.out"
+cmp "$root/root-private/action-first.err" "$root/root-private/action-second.err"
+
+# The privileged daemon must neither read a protected mount nor materialize
+# output into a protected destination, even for an otherwise valid action.
+install -d -m 700 "$root/root-private/action-input"
+cp source/input "$root/root-private/action-input/input"
+jq --arg source "$root/root-private/action-input" '.mounts["/src"].source = $source | .outputs.tree.destination = "forbidden-input" | .receipt = "forbidden-input.json"' "$action_manifest" > forbidden-input-action.json
+jq --arg destination "$root/root-private/forbidden-output" '.outputs.tree.destination = $destination | .receipt = "forbidden-output.json"' "$action_manifest" > forbidden-output-action.json
+for kind in input output; do
+    chown "$uid:$gid" "forbidden-$kind-action.json"
+    if user_client --native-action "forbidden-$kind-action.json"; then
+        echo "Declared command escaped requester credentials ($kind)" >&2; exit 1
+    fi
+    [[ ! -e "forbidden-$kind.json" && ! -e "forbidden-$kind" ]]
+done
+[[ ! -e "$root/root-private/forbidden-output" ]]
+
+# A newly present file changes a negative lookup into an actual command
+# failure; the previously successful output and receipt must not be replayed.
+touch relocated/optional
+chown "$uid:$gid" relocated/optional
+jq '.outputs.tree.destination = "failed" | .receipt = "failed.json"' second-action.json > failed-action.json
+chown "$uid:$gid" failed-action.json
+status=0
+user_client --native-action failed-action.json >"$root/root-private/action-failed.out" 2>"$root/root-private/action-failed.err" || status=$?
+[[ $status == 7 && ! -e failed && ! -e failed.json ]]
+[[ ! -s "$root/root-private/action-failed.out" ]]
+printf 'failed\n' | cmp - "$root/root-private/action-failed.err"
+
+# Disconnect a live, admitted command while its output is still private to
+# the worker. Re-execution must be cold, followed by a verified warm replay.
+jq --arg script 'set -eu; printf partial > /out/generated; /usr/bin/sleep 5; printf complete > /out/generated; /usr/bin/touch -d @12345 /out/generated /out' \
+    '.arguments = ["-c", $script] | .stdin = null | .outputs.tree.destination = "interrupted" | .receipt = "interrupted.json"' \
+    "$action_manifest" > interrupted-action.json
+chown "$uid:$gid" interrupted-action.json
+"${user_prefix[@]}" "$root/sccache" --native-action interrupted-action.json >"$root/root-private/interrupted.log" 2>&1 &
+action_pid=$!
+admitted=false
+for ((i=0; i<200; i++)); do
+    if client --active-compiles | jq -e --argjson pid "$action_pid" 'any(.[]; .client_pid == $pid and .distributed_job != null and .phase == "run_distributed")' >/dev/null; then
+        admitted=true
+        break
+    fi
+    kill -0 "$action_pid" 2>/dev/null || break
+    sleep .05
+done
+# Always reap the child, even if admission was not observed.
+kill -KILL "$action_pid" 2>/dev/null || true
+wait "$action_pid" 2>/dev/null || true
+[[ $admitted == true ]]
+for ((i=0; i<200; i++)); do
+    if client --active-compiles | jq -e --argjson pid "$action_pid" 'all(.[]; .client_pid != $pid)' >/dev/null; then break; fi
+    sleep .05
+done
+client --active-compiles | jq -e --argjson pid "$action_pid" 'all(.[]; .client_pid != $pid)' >/dev/null
+[[ ! -e interrupted && ! -e interrupted.json ]]
+user_client --native-action interrupted-action.json
+jq -e '.cache_hit == false' interrupted.json >/dev/null
+[[ $(cat interrupted/generated) == complete ]]
+jq '.outputs.tree.destination = "recovered" | .receipt = "recovered.json"' interrupted-action.json > recovered-action.json
+chown "$uid:$gid" recovered-action.json
+user_client --native-action recovered-action.json
+jq -e --slurpfile first interrupted.json '.cache_hit == true and .action == $first[0].action and .result == $first[0].result' recovered.json >/dev/null
+diff -r interrupted recovered
+stats >/dev/null
 
 # An explicit preprocessing query may produce more than the maximum IPC
 # frame. Check byte-exact delivery through both the private executor and

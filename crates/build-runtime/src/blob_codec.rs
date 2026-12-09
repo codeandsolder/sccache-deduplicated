@@ -24,6 +24,19 @@ const CHUNK: usize = 256 * 1024;
 const HEADER: u64 = 32;
 const RAW_CHUNK: u32 = 1 << 31;
 
+/// A receiver-side write, staging or execution failure. Changing the content
+/// source cannot repair this failure. The original error remains in the chain.
+#[derive(Debug, Clone, Copy)]
+pub struct BlobDestinationError;
+
+impl std::fmt::Display for BlobDestinationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native CAS destination failed")
+    }
+}
+
+impl std::error::Error for BlobDestinationError {}
+
 /// A CAS entry's physical format, recorded in the index independently of its content hash.
 /// Original upstream package archives are raw even if they begin with the encoded-file magic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,14 +364,16 @@ fn write_physical_frame(
         "invalid encoded CAS frame"
     );
     let stored = u32::try_from(physical.len())?;
-    file.write_all(&(stored | if raw { RAW_CHUNK } else { 0 }).to_le_bytes())?;
-    file.write_all(&u32::try_from(plain)?.to_le_bytes())?;
-    file.write_all(physical)?;
+    file.write_all(&(stored | if raw { RAW_CHUNK } else { 0 }).to_le_bytes())
+        .context(BlobDestinationError)?;
+    file.write_all(&u32::try_from(plain)?.to_le_bytes())
+        .context(BlobDestinationError)?;
+    file.write_all(physical).context(BlobDestinationError)?;
     Ok(())
 }
 
 fn write_encoded_chunk(file: &mut impl Write, bytes: &[u8]) -> Result<()> {
-    let encoded = zstd::bulk::compress(bytes, 1)?;
+    let encoded = zstd::bulk::compress(bytes, 1).context(BlobDestinationError)?;
     if encoded.len() < bytes.len() {
         write_physical_frame(file, bytes.len(), &encoded, false)
     } else {
@@ -522,7 +537,9 @@ impl FrameDecoder {
         }
         let context = match &mut self.context {
             Some(context) => context,
-            slot @ None => slot.insert(zstd::bulk::Decompressor::new()?),
+            slot @ None => {
+                slot.insert(zstd::bulk::Decompressor::new().context(BlobDestinationError)?)
+            }
         };
         // Reuse initialized space, including after a short final frame.
         // Limiting the slice, not merely the allocation, enforces the
@@ -651,6 +668,65 @@ pub fn corrupt_second_frame_fixture() -> Result<(BlobReader, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_distinguishes_reader_and_destination_io_errors() -> Result<()> {
+        struct BrokenIo(i32);
+        impl Read for BrokenIo {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(self.0))
+            }
+        }
+        impl Write for BrokenIo {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(self.0))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let bytes = b"native CAS error provenance";
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let mut encoded = tempfile::tempfile()?;
+        assert_eq!(encode(&bytes[..], &mut encoded, None)?, blob);
+        encoded.rewind()?;
+        let mut framed = Vec::new();
+        encoded.read_to_end(&mut framed)?;
+        for (wire, encoding) in [
+            (bytes.as_slice(), BlobEncoding::Raw),
+            (framed.as_slice(), BlobEncoding::ZstdChunks),
+        ] {
+            // Errno alone cannot classify a failure: readers can report the
+            // same errors as writers (including EIO from a local CAS file).
+            for errno in [5, 28, 30] {
+                let read =
+                    transfer(BrokenIo(errno), io::sink(), io::sink(), blob, encoding).unwrap_err();
+                assert!(!read.is::<BlobDestinationError>(), "{read:#}");
+                for error in [
+                    transfer(wire, BrokenIo(errno), io::sink(), blob, encoding).unwrap_err(),
+                    transfer(wire, io::sink(), BrokenIo(errno), blob, encoding).unwrap_err(),
+                ] {
+                    assert!(error.is::<BlobDestinationError>(), "{error:#}");
+                    assert_eq!(
+                        error
+                            .downcast_ref::<io::Error>()
+                            .and_then(io::Error::raw_os_error),
+                        Some(errno)
+                    );
+                }
+            }
+            let wrong = BlobRef {
+                id: ContentId::of(b"wrong digest"),
+                ..blob
+            };
+            let error = transfer(wire, io::sink(), io::sink(), wrong, encoding).unwrap_err();
+            assert!(!error.is::<BlobDestinationError>(), "{error:#}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn stream_verification_preserves_both_representations_and_rejects_bad_content() -> Result<()> {

@@ -75,13 +75,13 @@ jobs:
         shell: bash
         run: echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/ci-compiler-sccache.sock" >> "$GITHUB_ENV"
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@fbb133ac4b86144b20347c514df27aed72253ab9 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@59a01c12905cdc83ed21cde3ec949f2203ef6f99 # ci-release
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           cache-scope: sccache-native-tests
           transfer-cache: ${{ !startsWith(inputs.tier, 'release-') }}
       - name: Install pinned Nextest
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest@0.9.152
       - name: Prepare test prerequisites
@@ -182,4 +182,4 @@ jobs:
           bash .release-policy/scripts/ci-linux-test-suite.sh smoke "$RUNNER_TEMP/release-test-inputs/dist/sccache-linux-x86_64-v2"
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@fbb133ac4b86144b20347c514df27aed72253ab9 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@59a01c12905cdc83ed21cde3ec949f2203ef6f99 # ci-release

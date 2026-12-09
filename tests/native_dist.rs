@@ -569,6 +569,27 @@ impl sccache::build_runtime::intermediate_fs::IntermediateContent for PrivateFus
     }
 }
 
+fn shared_command_fixture(
+    root: &Path,
+    collector: &TraceCollector,
+) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let declared = root.join("declared-action");
+    fs::create_dir(&declared)?;
+    let (_, manifest) = declared_command_manifest(&declared)?;
+    let manifest_path = declared.join("action.json");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    let trace_path = root.join("shared-traces.json");
+    fs::write(
+        &trace_path,
+        serde_json::to_vec(&trace_config(
+            root,
+            &collector.endpoint,
+            "shared-command-client",
+        ))?,
+    )?;
+    Ok((declared, manifest_path, trace_path))
+}
+
 /// This explicit root test is run only in the disposable hosted CI lane.
 #[test]
 #[ignore = "requires sudo and Linux host namespace capabilities on a disposable CI runner"]
@@ -578,7 +599,16 @@ fn shared_daemon_credential_isolation() -> Result<()> {
     let wrapper = b"#!/bin/sh\nexec \"$(dirname -- \"$0\")/sccache\" /usr/bin/gcc \"$@\"\n";
     let digest = blake3::hash(wrapper).to_hex().to_string();
     let temporary = tempfile::tempdir()?;
-    let fleet = Fleet::start(temporary.path(), BTreeMap::new())?;
+    let collector = TraceCollector::start()?;
+    let fleet = Fleet::start_with_trace(
+        temporary.path(),
+        BTreeMap::new(),
+        sccache::build_runtime::PackageTransferCost::default(),
+        Some(&collector.endpoint),
+        120,
+    )?;
+    let (declared, manifest_path, trace_path) =
+        shared_command_fixture(temporary.path(), &collector)?;
     let config = sccache::config::DistConfig {
         cluster: Some(fleet.cluster.clone()),
         scheduler_url: Some(HTTPUrl::from_url(fleet.scheduler_url.clone())),
@@ -628,12 +658,25 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         .arg(&digest)
         .arg(compiler()?)
         .arg(&mount)
+        .arg(&manifest_path)
+        .arg(&trace_path)
         .status()?;
     drop(filesystem);
     ensure!(
         distributed.success(),
         "shared native daemon regression failed: {distributed}"
     );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(declared.join("first.json"))?)?;
+    verify_declared_command_traces(
+        &collector,
+        receipt["action"]
+            .as_str()
+            .context("missing shared action receipt")?,
+        &fixture_worker_name(temporary.path())?,
+        fleet.worker_id,
+    )?;
+    verify_failed_command_trace(&collector)?;
     let (scheduler, worker) = fleet.finish()?;
     ensure!(
         scheduler.entries > 0 && worker.actions > 0,
@@ -4883,6 +4926,10 @@ fn native_staged_linker_runtime() -> Result<()> {
             "GCC LTO subprocess closure",
             native_gcc_lto_subprocess_closure,
         ),
+        (
+            "Rust SDK driver search environment",
+            native_rust_sdk_driver_search_environment,
+        ),
     ])
 }
 
@@ -7705,6 +7752,86 @@ fn preprocessing_query_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
     assert_eq!(after.cache_errors.all(), before.cache_errors.all());
     assert_eq!(after.dist_compiles, before.dist_compiles);
     assert_eq!(after.cache_hits.all(), before.cache_hits.all());
+    Ok(())
+}
+
+/// GCC's SDK specs select libraries through the caller environment, not
+/// through explicit Rust -L arguments. The selected archive must remain a
+/// link input in both modes, while split codegen remains reusable.
+fn native_rust_sdk_driver_search_environment(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let gcc = Path::new("/usr/bin/gcc");
+    fs::create_dir(cwd.join("first"))?;
+    let defaults = Command::new("ld").arg("--verbose").output()?;
+    ensure!(defaults.status.success(), "query BFD output format");
+    let other_format = if String::from_utf8_lossy(&defaults.stdout).contains("elf64-x86-64") {
+        "elf64-littleaarch64"
+    } else {
+        "elf64-x86-64"
+    };
+    fs::write(
+        cwd.join("first/libstageprobe.so"),
+        format!("OUTPUT_FORMAT({other_format})\nGROUP ( nonexistent-child.so )\n"),
+    )?;
+    fs::write(cwd.join("sdk.specs"),
+        b"%rename link original_link\n*link:\n%(original_link) -Lfirst -L%:getenv(STAGING_DIR /usr/lib)\n")?;
+    fs::write(cwd.join("main.rs"),
+        b"unsafe extern \"C\" { fn sdk_value() -> i32; }\nfn main() { println!(\"{}\", unsafe { sdk_value() }); }\n")?;
+    for (stage, value) in [("sdk-a", 23), ("sdk-b", 71)] {
+        let lib = cwd.join(stage).join("usr/lib");
+        fs::create_dir_all(&lib)?;
+        fs::write(
+            cwd.join("value.c"),
+            format!("int sdk_value(void) {{ return {value}; }}\n"),
+        )?;
+        fixture.run(gcc, &["-c", "value.c", "-o", "value.o"], None)?;
+        let archive = Command::new("ar")
+            .current_dir(cwd)
+            .arg("crs")
+            .arg(lib.join("libstageprobe.a"))
+            .arg("value.o")
+            .output()?;
+        ensure!(archive.status.success(), "create SDK archive");
+    }
+    for bootstrap in ["-1", "1"] {
+        let args = [
+            "--crate-name",
+            "sdk_probe",
+            "--edition=2021",
+            "--emit=link",
+            "-Clinker=/usr/bin/gcc",
+            "-Clink-arg=-fuse-ld=bfd",
+            "-Clink-arg=-specs=sdk.specs",
+            "-Clink-arg=-lstageprobe",
+            "main.rs",
+            "-o",
+            "sdk-probe",
+        ];
+        let binary = cwd.join("sdk-probe");
+        for (stage, expected) in [("sdk-a", "23"), ("sdk-b", "71")] {
+            let run = || {
+                fixture.run_configured(&fixture.rustc, &args, None, |command| {
+                    command
+                        .env("RUSTC_BOOTSTRAP", bootstrap)
+                        .env("STAGING_DIR", cwd.join(stage));
+                })
+            };
+            run()?;
+            let first = fs::read(&binary)?;
+            let output = Command::new(&binary).output()?;
+            ensure!(output.status.success(), "run SDK-linked Rust executable");
+            assert_eq!(String::from_utf8(output.stdout)?.trim(), expected);
+            let cold = fixture.service.stats()?;
+            fs::remove_file(&binary)?;
+            run()?;
+            assert_eq!(fs::read(&binary)?, first);
+            let warm = fixture.service.stats()?;
+            assert!(warm.cache_hits.all() > cold.cache_hits.all());
+            assert_eq!(warm.dist_compiles, cold.dist_compiles);
+            assert_eq!(warm.dist_errors, 0);
+            fs::remove_file(&binary)?;
+        }
+    }
     Ok(())
 }
 
