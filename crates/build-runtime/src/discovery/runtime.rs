@@ -371,10 +371,11 @@ impl Receipt {
             .checked_sub(size)
             .context("runtime dependency receipt exceeds budget")?;
         data.observations.push(observation);
+        drop(data);
         Ok(())
     }
 
-    pub(super) fn interrupted(&mut self, pending: &Pending) {
+    pub(super) const fn interrupted(&mut self, pending: &Pending) {
         if pending.runtime.is_some() {
             self.interrupted = true;
         }
@@ -460,7 +461,7 @@ impl Receipt {
     }
 
     pub(super) fn syscall(
-        &mut self,
+        &self,
         pid: Pid,
         mut pending: Pending,
         result: i64,

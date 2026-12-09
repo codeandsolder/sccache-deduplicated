@@ -67,7 +67,7 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
         input_closure: sccache::dist::NativeInputClosure::default(),
         spec: ExecutionSpec {
             late_link: None,
-            runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
+            runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
