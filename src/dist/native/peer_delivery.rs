@@ -17,7 +17,7 @@ use crate::{
     },
     dist::{
         cluster::AsyncResponseReader,
-        cluster_routes::{DeliveryRoute, MeasuredReader, Route, Transfer},
+        cluster_routes::{CompletedBody, DeliveryRoute, MeasuredReader, Route, Transfer},
     },
 };
 
@@ -513,6 +513,29 @@ impl NativeCacheClient {
         }
     }
 
+    fn note_verified_delivery(
+        &self,
+        plan: &BlobSourcePlan,
+        peer: crate::build_runtime::PeerId,
+        address: Route,
+        body: Option<&CompletedBody>,
+        elapsed: Duration,
+    ) {
+        if let Some(body) = body {
+            self.routes.verified_download(
+                peer,
+                address,
+                body.connection,
+                plan.blob.size,
+                Some(body.encoded_bytes),
+                elapsed,
+            );
+        }
+        // The real request established this path; sample other advertised
+        // routes away from the critical path.
+        self.prime_sources(plan);
+    }
+
     fn note_delivery_failure(&self, source: &BlobSource, address: Route, error: &anyhow::Error) {
         // HTTP admission/status errors do not invalidate a reachable path.
         if error.is::<tokio::time::error::Elapsed>()
@@ -630,19 +653,13 @@ impl NativeCacheClient {
                     match consumed {
                         Ok(value) => {
                             self.check_action()?;
-                            if let Some(body) = completion.get() {
-                                self.routes.verified_download(
-                                    source.peer,
-                                    address,
-                                    body.connection,
-                                    blob.size,
-                                    Some(body.encoded_bytes),
-                                    elapsed,
-                                );
-                            }
-                            // The real request established this path; sample
-                            // other advertised routes away from the critical path.
-                            self.prime_sources(plan);
+                            self.note_verified_delivery(
+                                plan,
+                                source.peer,
+                                address,
+                                completion.get(),
+                                elapsed,
+                            );
                             return Ok(Some(value));
                         }
                         Err(error) if error.is::<BlobDestinationError>() => return Err(error),
@@ -1547,6 +1564,45 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "dist-server")]
+    async fn assert_local_destination_terminal(
+        client: &NativeCacheClient,
+        mut with_alternate: BlobSourcePlan,
+        address: std::net::SocketAddr,
+    ) -> Result<()> {
+        let read_only = tempfile::NamedTempFile::new()?;
+        let read_only = std::sync::Arc::new(std::fs::File::open(read_only.path())?);
+        let original = read_only.set_len(0).unwrap_err();
+        with_alternate.sources.push(BlobSource {
+            peer: crate::build_runtime::PeerId::from_digest([9; 32]),
+            routes: sccache_peer_identity::RouteSet::new(address, []),
+            token: "alternate".into(),
+        });
+        let mut stats = PeerDownloadStats::default();
+        let error = client
+            .try_result_file(
+                &with_alternate,
+                Instant::now() + Duration::from_secs(2),
+                Some(read_only),
+                Some(&mut stats),
+            )
+            .await
+            .err()
+            .context("read-only destination accepted")?;
+        assert!(error.is::<BlobDestinationError>(), "{error:#}");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            original.raw_os_error()
+        );
+        assert_eq!(
+            stats.attempts, 0,
+            "local sink failure must not trigger a network transfer"
+        );
+        Ok(())
+    }
+
     // The local path must work without any listening worker network endpoint,
     // yet still reject a wrong grant or corrupted stored content.
     #[cfg(feature = "dist-server")]
@@ -1622,37 +1678,7 @@ mod tests {
             assert_eq!(stats.local_bytes, blob.size);
             assert_eq!(stats.attempts, 0);
         }
-        let read_only = tempfile::NamedTempFile::new()?;
-        let read_only = Arc::new(std::fs::File::open(read_only.path())?);
-        let original = read_only.set_len(0).unwrap_err();
-        let mut with_alternate = plan("physical");
-        with_alternate.sources.push(BlobSource {
-            peer: crate::build_runtime::PeerId::from_digest([9; 32]),
-            routes: sccache_peer_identity::RouteSet::new(address, []),
-            token: "alternate".into(),
-        });
-        let mut stats = PeerDownloadStats::default();
-        let error = client
-            .try_result_file(
-                &with_alternate,
-                Instant::now() + Duration::from_secs(2),
-                Some(read_only),
-                Some(&mut stats),
-            )
-            .await
-            .err()
-            .context("read-only destination accepted")?;
-        assert!(error.is::<BlobDestinationError>(), "{error:#}");
-        assert_eq!(
-            error
-                .downcast_ref::<std::io::Error>()
-                .and_then(std::io::Error::raw_os_error),
-            original.raw_os_error()
-        );
-        assert_eq!(
-            stats.attempts, 0,
-            "local sink failure must not trigger a network transfer"
-        );
+        assert_local_destination_terminal(&client, plan("physical"), address).await?;
         for grant in ["missing", "corrupt"] {
             destination = Arc::new(tempfile::tempfile()?);
             assert!(

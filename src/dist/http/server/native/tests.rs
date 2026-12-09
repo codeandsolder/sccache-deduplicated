@@ -600,6 +600,15 @@ fn fixture_enrollment(
     ))
 }
 
+fn fixture_replica_config(worker: &PeerConfig, name: &str) -> Result<(PeerConfig, ServerId)> {
+    let config = PeerConfig {
+        directory: worker.directory.with_file_name(name),
+        ..worker.clone()
+    };
+    let id = sccache_cluster_identity::open_identity(&config)?.id()?;
+    Ok((config, id))
+}
+
 fn with_native_service_timeout(
     allocation_timeout: Duration,
     operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
@@ -613,22 +622,13 @@ fn with_native_service_timeout(
         scheduler,
         worker,
     } = fixture_identity(directory.path())?;
-    let replica_config = PeerConfig {
-        directory: worker_config.directory.with_file_name("replica"),
-        ..worker_config.clone()
-    };
-    let second_replica_config = PeerConfig {
-        directory: worker_config.directory.with_file_name("replica2"),
-        ..worker_config.clone()
-    };
-    let replica_ids = [
-        sccache_cluster_identity::open_identity(&replica_config)?.id()?,
-        sccache_cluster_identity::open_identity(&second_replica_config)?.id()?,
-    ];
+    let (replica_config, replica_id) = fixture_replica_config(&worker_config, "replica")?;
+    let (second_replica_config, second_replica_id) =
+        fixture_replica_config(&worker_config, "replica2")?;
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
     drop(credential);
-    let enrollment = fixture_enrollment(authority, worker, replica_ids);
+    let enrollment = fixture_enrollment(authority, worker, [replica_id, second_replica_id]);
     let network = Arc::new(NetworkMeter::default());
     let observations = Arc::new(Observations::default());
     let sources = Arc::new(Mutex::new(BTreeMap::<ContentId, Vec<BlobSource>>::new()));
@@ -1305,6 +1305,7 @@ fn failed_result_destination_does_not_retry_other_verified_owners() -> Result<()
         fixture.worker_client.begin(ticket, output.clone())?;
         publish_fixture_result(&endpoint.worker_store, &output, &[(blob, &bytes)])?;
         fixture.worker_client.commit(ticket, Duration::ZERO, None)?;
+        drop(fixture);
         let owners = fixture_replica_owners(endpoint)?;
         let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
         let attempts = Arc::new(Mutex::new(Vec::new()));
