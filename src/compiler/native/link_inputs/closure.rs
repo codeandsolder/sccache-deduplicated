@@ -90,9 +90,24 @@ impl InformationOptions {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) enum OutputEndian {
+    #[default]
+    Default,
+    Big,
+    Little,
+}
+
+#[derive(Clone)]
+pub(super) struct BfdOutputFormat {
+    pub name: OsString,
+    pub endian: OutputEndian,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct LinkerSearch {
     pub default_paths: Vec<PathBuf>,
+    pub output_format: Option<BfdOutputFormat>,
     pub bfd: bool,
     pub information: InformationOptions,
     pub coff: bool,
@@ -757,6 +772,44 @@ fn script_inputs(bytes: &[u8]) -> Result<Vec<ScriptInput>> {
     Ok(result)
 }
 
+/// BFD checks OUTPUT_FORMAT in a searched linker script before processing
+/// its INPUT/GROUP directives. The optional big/little alternatives are
+/// selected by the same -EB/-EL switches as the real linker.
+pub(super) fn script_output_formats(script: &[u8], endian: OutputEndian) -> Result<Vec<OsString>> {
+    let tokens = script_tokens(script)?.into_iter().collect::<Vec<_>>();
+    let mut formats = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if !matches!(token, ScriptToken::Word(word) if word == "OUTPUT_FORMAT") {
+            continue;
+        }
+        let name = match &tokens[index + 1..] {
+            [
+                ScriptToken::Open,
+                ScriptToken::Word(default),
+                ScriptToken::Close,
+                ..,
+            ] => default,
+            [
+                ScriptToken::Open,
+                ScriptToken::Word(default),
+                ScriptToken::Separator,
+                ScriptToken::Word(big),
+                ScriptToken::Separator,
+                ScriptToken::Word(little),
+                ScriptToken::Close,
+                ..,
+            ] => match endian {
+                OutputEndian::Default => default,
+                OutputEndian::Big => big,
+                OutputEndian::Little => little,
+            },
+            _ => continue,
+        };
+        formats.push(name.clone());
+    }
+    Ok(formats)
+}
+
 pub(super) fn default_search_paths(script: &[u8]) -> Result<Vec<PathBuf>> {
     Ok(script_inputs(script)?
         .into_iter()
@@ -1135,12 +1188,48 @@ impl Resolver<'_> {
         bail!("linker input {} not found", path.display())
     }
 
-    fn incompatible(&self, candidate: &Path) -> Result<bool> {
-        Ok(self.bfd
-            && !(self.virtual_file)(candidate)
-            && self.target.is_some()
-            && Identity::read(&(self.physical)(candidate)?)?
-                .is_some_and(|identity| Some(identity) != self.target))
+    fn skip_incompatible(&mut self, candidate: &Path, mode: LibraryMode) -> Result<bool> {
+        if !self.bfd || (self.virtual_file)(candidate) {
+            return Ok(false);
+        }
+        let physical = (self.physical)(candidate)?;
+        if let Some(identity) = Identity::read(&physical)? {
+            if self.target.is_some_and(|target| target != identity) {
+                // A thin archive can cause BFD to open its member even
+                // while deciding whether the archive matches.
+                self.file(candidate, None, mode, false)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let Some(format) = &self.configuration.output_format else {
+            return Ok(false);
+        };
+        let mut prefix = Vec::new();
+        fs::File::open(&physical)?
+            .take(64)
+            .read_to_end(&mut prefix)?;
+        // Non-ELF objects and archives without an identifiable member
+        // are not linker scripts.
+        if prefix.starts_with(b"!<arch>\n")
+            || prefix.starts_with(b"!<thin>\n")
+            || prefix.starts_with(b"BC\xc0\xde")
+            || prefix.starts_with(b"\xde\xc0\x17\x0b")
+            || prefix.starts_with(b"\0asm")
+            || object::FileKind::parse(prefix.as_slice()).is_ok()
+        {
+            return Ok(false);
+        }
+        if script_output_formats(&fs::read(physical)?, format.endian)?
+            .iter()
+            .any(|name| *name != format.name)
+        {
+            // The rejected script itself is an observed dependency. Its
+            // children are not: BFD never processes its input directives.
+            self.record(candidate)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn script_file(&mut self, path: &Path, script: &Path, mode: LibraryMode) -> Result<PathBuf> {
@@ -1152,9 +1241,7 @@ impl Resolver<'_> {
         for directory in self.search.clone() {
             let candidate = directory.join(path);
             if self.exists(&candidate)? {
-                if self.incompatible(&candidate)? {
-                    self.file(&candidate, None, mode, false)?;
-                } else {
+                if !self.skip_incompatible(&candidate, mode)? {
                     return Ok(candidate);
                 }
             }
@@ -1180,11 +1267,7 @@ impl Resolver<'_> {
             for name in &names {
                 let candidate = directory.join(name);
                 if self.exists(&candidate)? {
-                    if self.incompatible(&candidate)? {
-                        self.record(&candidate)?;
-                        // A thin archive can cause BFD to open its member
-                        // even while deciding whether the archive matches.
-                        self.file(&candidate, None, mode, false)?;
+                    if self.skip_incompatible(&candidate, mode)? {
                         continue;
                     }
                     return self.file(&candidate, None, mode, false);
@@ -1961,6 +2044,87 @@ mod tests {
         assert_eq!(closure.files, observed);
         assert!(closure.files.contains(&root.join("first/libx.a")));
         assert!(closure.files.contains(&root.join("second/libx.a")));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GNU ld and an installed C runtime startup object"]
+    fn bfd_skips_wrong_format_script_without_opening_its_children() -> Result<()> {
+        use std::process::Command;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for name in ["first", "second"] {
+            fs::create_dir(root.join(name))?;
+        }
+        let crt = Command::new("cc").arg("-print-file-name=crti.o").output()?;
+        ensure!(crt.status.success(), "C runtime discovery failed");
+        fs::copy(
+            Path::new(std::str::from_utf8(&crt.stdout)?.trim()),
+            root.join("probe.o"),
+        )?;
+        let defaults = Command::new("ld").arg("--verbose").output()?;
+        ensure!(defaults.status.success(), "query linker default script");
+        let name = script_output_formats(&defaults.stdout, OutputEndian::Default)?
+            .pop()
+            .context("missing BFD output format")?;
+        let other = if name == "elf64-x86-64" {
+            "elf64-littleaarch64"
+        } else {
+            "elf64-x86-64"
+        };
+        fs::write(
+            root.join("first/libx.so"),
+            format!("OUTPUT_FORMAT({other})\nGROUP ( nonexistent-child.so )\n"),
+        )?;
+        let library = Command::new("ld")
+            .current_dir(root)
+            .args(["-shared", "-o", "second/libx.so", "probe.o"])
+            .output()?;
+        ensure!(library.status.success(), "create shared library");
+        let args = words(&[
+            "-shared",
+            "-Lfirst",
+            "-Lsecond",
+            "probe.o",
+            "-lx",
+            "-o",
+            "result.so",
+            "--dependency-file=dependencies",
+        ]);
+        let closure = LinkClosure::discover(
+            args.clone(),
+            root,
+            LinkerSearch {
+                bfd: true,
+                output_format: Some(BfdOutputFormat {
+                    name,
+                    endian: OutputEndian::Default,
+                }),
+                ..Default::default()
+            },
+            &|p| Ok(p.to_owned()),
+            &|_| false,
+        )?;
+        let observed = observed_linker_inputs(root, "ld", &args)?;
+        assert_eq!(closure.files, observed);
+        assert!(closure.files.contains(&root.join("first/libx.so")));
+        assert!(closure.files.contains(&root.join("second/libx.so")));
+        Ok(())
+    }
+
+    #[test]
+    fn bfd_script_format_respects_explicit_endianness() -> Result<()> {
+        let script = b"/* OUTPUT_FORMAT(ignored) */ OUTPUT_FORMAT(\"default\", big, little)";
+        for (endian, expected) in [
+            (OutputEndian::Default, "default"),
+            (OutputEndian::Big, "big"),
+            (OutputEndian::Little, "little"),
+        ] {
+            assert_eq!(
+                script_output_formats(script, endian)?,
+                vec![OsString::from(expected)]
+            );
+        }
         Ok(())
     }
 

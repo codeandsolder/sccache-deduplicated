@@ -178,31 +178,74 @@ pub(super) fn driver_search_arguments(args: &[OsString]) -> Vec<OsString> {
     result
 }
 
+/// Use the same typed environment mapping in both directions. Unknown
+/// values are literal data; path lists preserve empty and relative entries.
+pub(super) fn map_environment_value(
+    name: &OsStr,
+    value: &OsStr,
+    map: &impl Fn(&Path) -> Result<PathBuf>,
+) -> Result<OsString> {
+    let map_path = |path: PathBuf| {
+        if path.is_absolute() {
+            let mut mapped = map(&path)?;
+            // GCC_EXEC_PREFIX is concatenated with program names. Preserve
+            // the trailing separator across a canonical root mapping.
+            if path.as_os_str().as_bytes().ends_with(b"/")
+                && !mapped.as_os_str().as_bytes().ends_with(b"/")
+            {
+                mapped.as_mut_os_string().push("/");
+            }
+            Ok(mapped)
+        } else {
+            Ok(path)
+        }
+    };
+    match name.to_str() {
+        Some(
+            "PATH" | "COMPILER_PATH" | "LIBRARY_PATH" | "LD_LIBRARY_PATH" | "LD_RUN_PATH" | "CPATH"
+            | "C_INCLUDE_PATH" | "CPLUS_INCLUDE_PATH" | "OBJC_INCLUDE_PATH",
+        ) => {
+            let paths = std::env::split_paths(value)
+                .map(map_path)
+                .collect::<Result<Vec<_>>>()?;
+            Ok(std::env::join_paths(paths)?)
+        }
+        Some("LIB") => {
+            let paths = value
+                .as_bytes()
+                .split(|byte| *byte == b';')
+                .map(|path| map_path(PathBuf::from(OsStr::from_bytes(path))))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(OsString::from_vec(
+                paths
+                    .iter()
+                    .map(|path| path.as_os_str().as_bytes())
+                    .collect::<Vec<_>>()
+                    .join(&b';'),
+            ))
+        }
+        Some(
+            "GCC_EXEC_PREFIX" | "STAGING_DIR" | "SDKROOT" | "HOME" | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME" | "COMPILER_RT_PATH",
+        ) => Ok(map_path(PathBuf::from(value))?.into_os_string()),
+        _ => Ok(value.to_owned()),
+    }
+}
+
 pub(super) fn environment(
     input: &LinkInputs,
     capture: &CapturedInvocation,
 ) -> Result<BTreeMap<OsString, OsString>> {
-    let mut result = capture.environment.clone();
-    for key in ["PATH", "COMPILER_PATH", "LIBRARY_PATH", "LD_LIBRARY_PATH"] {
-        if let Some(value) = result.get_mut(OsStr::new(key)) {
-            let paths = std::env::split_paths(value)
-                .map(|path| {
-                    if path.is_absolute() {
-                        input.physical(&path)
-                    } else {
-                        Ok(path)
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            *value = std::env::join_paths(paths)?;
-        }
-    }
-    if let Some(value) = result.get_mut(OsStr::new("GCC_EXEC_PREFIX"))
-        && Path::new(value).is_absolute()
-    {
-        *value = input.physical(Path::new(value))?.into_os_string();
-    }
-    Ok(result)
+    capture
+        .environment
+        .iter()
+        .map(|(name, value)| {
+            Ok((
+                name.clone(),
+                map_environment_value(name, value, &|path| input.physical(path))?,
+            ))
+        })
+        .collect()
 }
 
 pub(super) fn locate(
@@ -780,11 +823,11 @@ impl DriverPlan {
         );
         let bfd = version.stdout.starts_with(b"GNU ld");
         let plugin_loader = PluginLoader::from_version(&version.stdout);
-        let default_search = if bfd {
-            gnu_default_search_paths(&linker, &arguments, input, &cwd, &environment)?
+        let (default_search, output_format) = if bfd {
+            gnu_linker_defaults(&linker, &arguments, input, &cwd, &environment)?
         } else {
             // ELF lld uses the explicit search paths supplied by its driver.
-            Vec::new()
+            (Vec::new(), None)
         };
         let coff = coff_linker(flavor, &linker, &arguments);
         let information = if coff {
@@ -809,6 +852,7 @@ impl DriverPlan {
             gcc_lto,
             search: closure::LinkerSearch {
                 default_paths: default_search,
+                output_format,
                 bfd,
                 information,
                 coff,
@@ -830,13 +874,13 @@ impl DriverPlan {
     }
 }
 
-fn gnu_default_search_paths(
+fn gnu_linker_defaults(
     linker: &Path,
     arguments: &[OsString],
     input: &LinkInputs,
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
-) -> Result<Vec<PathBuf>> {
+) -> Result<(Vec<PathBuf>, Option<closure::BfdOutputFormat>)> {
     // GNU ld's default script reflects the selected emulation and
     // sysroot; neither is necessarily the compiler's host default.
     let mut command = Command::new(linker);
@@ -846,8 +890,11 @@ fn gnu_default_search_paths(
         .envs(environment)
         .arg("--verbose");
     let mut args = arguments.iter();
+    let mut endian = closure::OutputEndian::Default;
+    let mut explicit_format = None;
+    let mut custom_script = false;
     while let Some(arg) = args.next() {
-        if arg == "-m" || arg == "--sysroot" {
+        if arg == "-m" || arg == "--emulation" || arg == "--sysroot" {
             let value = args
                 .next()
                 .context("missing linker emulation/sysroot operand")?;
@@ -856,11 +903,56 @@ fn gnu_default_search_paths(
                 .arg(translate_argument(value, &|path| input.physical(path))?);
         } else if arg.as_bytes().starts_with(b"--sysroot=") {
             command.arg(translate_argument(arg, &|path| input.physical(path))?);
+        } else if arg.as_bytes().starts_with(b"--emulation=")
+            || arg.as_bytes().starts_with(b"-m") && !arg.as_bytes().starts_with(b"-mmap")
+        {
+            command.arg(arg);
+        } else if arg == "-EB" {
+            endian = closure::OutputEndian::Big;
+            command.arg(arg);
+        } else if arg == "-EL" {
+            endian = closure::OutputEndian::Little;
+            command.arg(arg);
+        } else if arg == "--oformat" || arg == "-oformat" {
+            explicit_format = Some(args.next().context("missing linker output format")?.clone());
+        } else if let Some(value) = arg
+            .as_bytes()
+            .strip_prefix(b"--oformat=")
+            .or_else(|| arg.as_bytes().strip_prefix(b"-oformat="))
+        {
+            explicit_format = Some(OsString::from_vec(value.to_vec()));
+        } else if arg == "--script" || arg == "--default-script" || arg == "-dT" || arg == "-T" {
+            custom_script = true;
+            args.next().context("missing linker script")?;
+        } else if arg.as_bytes().starts_with(b"--script=")
+            || arg.as_bytes().starts_with(b"--default-script=")
+            || arg.as_bytes().starts_with(b"-dT")
+            || (arg.as_bytes().starts_with(b"-T")
+                && ![
+                    "-Ttext",
+                    "-Tdata",
+                    "-Tbss",
+                    "-Ttext-segment",
+                    "-Trodata-segment",
+                    "-Tldata-segment",
+                ]
+                .iter()
+                .any(|prefix| arg.as_bytes().starts_with(prefix.as_bytes())))
+        {
+            custom_script = true;
         }
     }
     let output = command.output()?;
     ensure!(output.status.success(), "query GNU ld search directories");
-    closure::default_search_paths(&output.stdout)
+    let name = if explicit_format.is_some() || custom_script {
+        explicit_format
+    } else {
+        closure::script_output_formats(&output.stdout, endian)?.pop()
+    };
+    Ok((
+        closure::default_search_paths(&output.stdout)?,
+        name.map(|name| closure::BfdOutputFormat { name, endian }),
+    ))
 }
 
 #[cfg(test)]

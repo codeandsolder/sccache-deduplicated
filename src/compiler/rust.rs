@@ -1395,15 +1395,6 @@ fn compiler_execution_environment(
     effective_environment(result)
 }
 
-const LINK_SEARCH_ENVIRONMENT: &[&str] = &[
-    "PATH",
-    "COMPILER_PATH",
-    "LIBRARY_PATH",
-    "LD_LIBRARY_PATH",
-    "LD_RUN_PATH",
-    "GCC_EXEC_PREFIX",
-];
-
 /// Whole-source linking observes the same search environment during
 /// dependency discovery, linker capture and final compilation.
 fn compiler_link_environment(
@@ -1415,18 +1406,9 @@ fn compiler_link_environment(
 ) -> Vec<(OsString, OsString)> {
     let mut execution = compiler_execution_environment(env, observed, crate_name, clippy);
     if whole_link {
-        execution.retain(|(name, _)| {
-            !LINK_SEARCH_ENVIRONMENT
-                .iter()
-                .any(|key| name.as_os_str() == OsStr::new(key))
-        });
         execution.extend(
             env.iter()
-                .filter(|(name, _)| {
-                    LINK_SEARCH_ENVIRONMENT
-                        .iter()
-                        .any(|key| name.as_os_str() == OsStr::new(key))
-                })
+                .filter(|(name, _)| super::c_driver_environment::link_caller_variable(name))
                 .cloned(),
         );
         execution = effective_environment(execution);
@@ -11835,6 +11817,25 @@ version='2.0.0'
             compiler_execution_environment(&base, &observed, "foo", false),
             compiler_execution_environment(&changed, &observed, "foo", false)
         );
+    }
+
+    #[test]
+    fn rust_link_environment_preserves_sdk_selection_without_polluting_codegen() {
+        let env = vec![
+            ("STAGING_DIR".into(), "/sdk/target".into()),
+            ("LIBRARY_PATH".into(), "/sdk/lib".into()),
+            ("GITHUB_RUN_ID".into(), "unrelated".into()),
+        ];
+        let observed = HashSet::new();
+        let codegen = compiler_link_environment(&env, &observed, "probe", false, false);
+        let whole = compiler_link_environment(&env, &observed, "probe", false, true);
+        assert!(!codegen.iter().any(|(name, _)| name == "STAGING_DIR"));
+        assert!(whole.contains(&("STAGING_DIR".into(), "/sdk/target".into())));
+        assert!(whole.contains(&("LIBRARY_PATH".into(), "/sdk/lib".into())));
+        assert!(!whole.iter().any(|(name, _)| name == "GITHUB_RUN_ID"));
+        let observed = HashSet::from(["STAGING_DIR".into()]);
+        let codegen = compiler_link_environment(&env, &observed, "probe", false, false);
+        assert!(codegen.contains(&("STAGING_DIR".into(), "/sdk/target".into())));
     }
 
     #[test]
