@@ -41,6 +41,8 @@ pub enum Request {
         Box<crate::server::activity::CompileActivity>,
         crate::server::activity::TerminalEvidence,
     ),
+    /// Execute a declared command using the authenticated caller's filesystem.
+    DeclaredAction(DeclaredAction),
 }
 
 /// A server response.
@@ -84,6 +86,8 @@ pub enum Response {
     CompileStdinAck,
     /// A bounded portion of a compiler result or an abort diagnostic.
     CompileOutput(CompileOutputChunk),
+    /// An ordinary daemon supports caller-owned native action preparation.
+    DeclaredActionClient,
 }
 
 /// Maximum application payload in a transfer frame. The framing envelope
@@ -457,6 +461,13 @@ impl From<&Compile> for CompileIdentity {
             cwd: value.cwd.clone(),
         }
     }
+}
+
+/// A declared command request; the manifest is opened only as the caller.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeclaredAction {
+    pub manifest: std::path::PathBuf,
+    pub identity: CompileIdentity,
 }
 
 /// Session metadata returned by the daemon on `NamespaceHandshake`.
