@@ -1021,6 +1021,8 @@ impl ConnectionRole {
             #[cfg(target_os = "linux")]
             Self::SharedPublic { peer, .. } => match request {
                 Request::Compile(_) | Request::GetStats | Request::DistStatus => true,
+                #[cfg(feature = "dist-client")]
+                Request::DeclaredAction(_) => true,
                 Request::Transfer(request) if request.is_intermediate() => true,
                 Request::ZeroStats
                 | Request::Shutdown
@@ -1060,7 +1062,10 @@ where
         trace!("handle_client");
         drop(self.tx.clone().start_send(ServerMessage::Request));
         match req.into_inner() {
-            Request::Compile(_) | Request::CompileStdinChunk(_) | Request::CompileStdinEnd => {
+            Request::Compile(_)
+            | Request::DeclaredAction(_)
+            | Request::CompileStdinChunk(_)
+            | Request::CompileStdinEnd => {
                 bail!("compiler request outside its dedicated connection lifecycle")
             }
             Request::GetStats => {
@@ -1238,7 +1243,51 @@ where
                     role.permits(request),
                     "request forbidden on shared daemon connection"
                 );
-                if let Request::Compile(compile) = request {
+                if let Request::DeclaredAction(action) = request {
+                    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+                    {
+                        if let ConnectionRole::SharedPublic { executor, peer } = &role {
+                            action.identity.client_pid = peer.pid();
+                            let registration = me
+                                .activities
+                                .register(&action.identity, activity::CompileOwner::Daemon);
+                            let Message::WithoutBody(Request::DeclaredAction(action)) = req else {
+                                unreachable!()
+                            };
+                            let prepared =
+                                PreparedCompile::Ready(Box::new(Arc::clone(executor).response(
+                                    me.as_ref().clone(),
+                                    Arc::clone(peer),
+                                    shared::Operation::DeclaredAction(action),
+                                )));
+                            me.serve_compile(
+                                &registration.activity,
+                                async { Ok(prepared) },
+                                &mut sink,
+                                &mut reqs_rx,
+                                chunk_bytes,
+                            )
+                            .await?;
+                        } else {
+                            anyhow::ensure!(
+                                matches!(role, ConnectionRole::Ordinary),
+                                "invalid declared action connection"
+                            );
+                            send_ipc_frame(
+                                &mut sink,
+                                Frame::Message {
+                                    message: Response::DeclaredActionClient,
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+                    #[cfg(not(all(target_os = "linux", feature = "dist-client")))]
+                    {
+                        let _ = action;
+                        bail!("declared commands require Linux native action support");
+                    }
+                } else if let Request::Compile(compile) = request {
                     role.authenticate_compile(compile);
                     let registration = me.activities.begin(compile);
                     let Message::WithoutBody(Request::Compile(compile)) = req else {
@@ -1373,7 +1422,11 @@ where
         #[cfg(target_os = "linux")]
         if let ConnectionRole::SharedPublic { executor, peer } = role {
             return Ok(PreparedCompile::Ready(Box::new(
-                Arc::clone(executor).response(self.clone(), Arc::clone(peer), compile),
+                Arc::clone(executor).response(
+                    self.clone(),
+                    Arc::clone(peer),
+                    shared::Operation::Compile(compile),
+                ),
             )));
         }
         let _ = role;

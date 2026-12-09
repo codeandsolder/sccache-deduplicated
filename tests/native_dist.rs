@@ -578,7 +578,28 @@ fn shared_daemon_credential_isolation() -> Result<()> {
     let wrapper = b"#!/bin/sh\nexec \"$(dirname -- \"$0\")/sccache\" /usr/bin/gcc \"$@\"\n";
     let digest = blake3::hash(wrapper).to_hex().to_string();
     let temporary = tempfile::tempdir()?;
-    let fleet = Fleet::start(temporary.path(), BTreeMap::new())?;
+    let collector = TraceCollector::start()?;
+    let fleet = Fleet::start_with_trace(
+        temporary.path(),
+        BTreeMap::new(),
+        sccache::build_runtime::PackageTransferCost::default(),
+        Some(&collector.endpoint),
+        120,
+    )?;
+    let declared = temporary.path().join("declared-action");
+    fs::create_dir(&declared)?;
+    let (_, manifest) = declared_command_manifest(&declared)?;
+    let manifest_path = declared.join("action.json");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    let trace_path = temporary.path().join("shared-traces.json");
+    fs::write(
+        &trace_path,
+        serde_json::to_vec(&trace_config(
+            temporary.path(),
+            &collector.endpoint,
+            "shared-command-client",
+        ))?,
+    )?;
     let config = sccache::config::DistConfig {
         cluster: Some(fleet.cluster.clone()),
         scheduler_url: Some(HTTPUrl::from_url(fleet.scheduler_url.clone())),
@@ -628,12 +649,25 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         .arg(&digest)
         .arg(compiler()?)
         .arg(&mount)
+        .arg(&manifest_path)
+        .arg(&trace_path)
         .status()?;
     drop(filesystem);
     ensure!(
         distributed.success(),
         "shared native daemon regression failed: {distributed}"
     );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(declared.join("first.json"))?)?;
+    verify_declared_command_traces(
+        &collector,
+        receipt["action"]
+            .as_str()
+            .context("missing shared action receipt")?,
+        &fixture_worker_name(temporary.path())?,
+        fleet.worker_id,
+    )?;
+    verify_failed_command_trace(&collector)?;
     let (scheduler, worker) = fleet.finish()?;
     ensure!(
         scheduler.entries > 0 && worker.actions > 0,
