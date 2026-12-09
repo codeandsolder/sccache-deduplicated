@@ -7,6 +7,8 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+pub mod namespace;
+
 crate::tree::validated_path!(
     /// Absolute observed Linux path in byte spelling. Unlike a tree path,
     /// this preserves traversal and trailing slash semantics.

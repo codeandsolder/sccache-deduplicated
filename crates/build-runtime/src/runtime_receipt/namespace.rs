@@ -1,0 +1,429 @@
+//! Resolve names in the exact admitted immutable execution namespace.
+//!
+//! Do not canonicalize an observed operand lexically before following
+//! links: link/.., trailing slashes, and intermediate non-directories
+//! all change the kernel's lookup outcome.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ops::Bound::{Excluded, Included, Unbounded},
+};
+
+use anyhow::{Context, Result, ensure};
+
+use super::ObservedPath;
+use crate::{BuildPath, TreeEntry, TreeManifest, TreeMetadata};
+
+/// The admitted immutable object reached by a lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestObject<'a> {
+    Directory(TreeMetadata),
+    Entry(&'a TreeEntry),
+}
+
+impl ManifestObject<'_> {
+    #[must_use = "directory traversal depends on the resolved object type"]
+    pub const fn is_directory(self) -> bool {
+        matches!(
+            self,
+            Self::Directory(_) | Self::Entry(TreeEntry::Directory(_))
+        )
+    }
+
+    #[must_use = "symlink traversal depends on the literal target"]
+    pub fn symlink(self) -> Option<&[u8]> {
+        match self {
+            Self::Entry(TreeEntry::Symlink { target, .. }) => Some(target),
+            _ => None,
+        }
+    }
+}
+
+/// Path-resolution failures are not interchangeable. In particular a
+/// missing component may be provided by the caller, while an existing
+/// regular file in a prefix prevents traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupFailure {
+    Absent,
+    NotDirectory,
+    SymlinkLoop,
+    NameTooLong,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ManifestLookup<'a> {
+    Present {
+        path: BuildPath,
+        object: ManifestObject<'a>,
+    },
+    Failed {
+        path: BuildPath,
+        reason: LookupFailure,
+    },
+}
+
+/// A composed root and non-overlapping explicit mounts.
+///
+/// Manifests must already be verified. Generated writable entries and
+/// sandbox pseudo-filesystems are separate from this immutable baseline.
+pub struct ManifestNamespace<'a> {
+    root: &'a TreeManifest,
+    mounts: BTreeMap<BuildPath, &'a TreeManifest>,
+}
+
+impl<'a> ManifestNamespace<'a> {
+    /// Use the same mount topology as the execution specification.
+    ///
+    /// # Errors
+    /// Invalid mount point or overlapping mounts.
+    pub fn new(
+        root: &'a TreeManifest,
+        mounts: BTreeMap<BuildPath, &'a TreeManifest>,
+    ) -> Result<Self> {
+        for point in mounts.keys() {
+            ensure!(
+                point.as_bytes() != b"/",
+                "explicit mount replaces execution root"
+            );
+            ensure!(
+                !mounts
+                    .keys()
+                    .any(|other| other != point && point.within(other.as_bytes())),
+                "overlapping execution mounts"
+            );
+            ensure!(
+                matches!(
+                    root.entries.get(&point.as_bytes()[1..]),
+                    Some(TreeEntry::Directory(_))
+                ),
+                "mount point is not an immutable directory"
+            );
+        }
+        Ok(Self { root, mounts })
+    }
+
+    fn location(&self, path: &BuildPath) -> (&'a TreeManifest, usize) {
+        self.mounts
+            .iter()
+            .find(|(point, _)| path.within(point.as_bytes()))
+            .map_or((self.root, 0), |(point, tree)| {
+                (*tree, point.as_bytes().len())
+            })
+    }
+
+    fn object_at(&self, path: &BuildPath) -> Result<Option<ManifestObject<'a>>> {
+        let (tree, offset) = self.location(path);
+        let suffix = &path.as_bytes()[offset..];
+        if suffix.is_empty() || suffix == b"/" {
+            return Ok(Some(ManifestObject::Directory(tree.root)));
+        }
+        let Some(entry) = tree.entries.get(&suffix[1..]) else {
+            return Ok(None);
+        };
+        let entry = if let TreeEntry::Hardlink(target) = entry {
+            let target = tree
+                .entries
+                .get(target)
+                .context("missing hardlink target")?;
+            ensure!(
+                matches!(target, TreeEntry::File { .. } | TreeEntry::Symlink { .. }),
+                "invalid hardlink target"
+            );
+            target
+        } else {
+            entry
+        };
+        Ok(Some(ManifestObject::Entry(entry)))
+    }
+
+    /// Resolve a byte-spelled operand with Linux component traversal.
+    ///
+    /// Follow intermediate symlinks even for a no-follow final lookup.
+    /// Return the first failing component and its reason rather than
+    /// guessing a canonical path for a lookup that did not succeed.
+    ///
+    /// # Errors
+    /// An admitted manifest violates its tree contract.
+    pub fn resolve(
+        &self,
+        path: &'a ObservedPath,
+        follow_final: bool,
+    ) -> Result<ManifestLookup<'a>> {
+        let mut pending = VecDeque::from_iter(path.as_bytes()[1..].split(|byte| *byte == b'/'));
+        let mut current = BuildPath::new(b"/".to_vec())?;
+        let mut object = ManifestObject::Directory(self.root.root);
+        let mut followed = 0;
+        while let Some(component) = pending.pop_front() {
+            if !object.is_directory() {
+                return Ok(ManifestLookup::Failed {
+                    path: current,
+                    reason: LookupFailure::NotDirectory,
+                });
+            }
+            if component.is_empty() || component == b"." {
+                continue;
+            }
+            if component == b".." {
+                current = parent(&current)?;
+                object = self
+                    .object_at(&current)?
+                    .context("missing manifest parent")?;
+                continue;
+            }
+            current = child(&current, component)?;
+            if component.len() > 255 {
+                return Ok(ManifestLookup::Failed {
+                    path: current,
+                    reason: LookupFailure::NameTooLong,
+                });
+            }
+            let Some(found) = self.object_at(&current)? else {
+                return Ok(ManifestLookup::Failed {
+                    path: current,
+                    reason: LookupFailure::Absent,
+                });
+            };
+            if let Some(target) = found.symlink()
+                && (follow_final || !pending.is_empty())
+            {
+                followed += 1;
+                if followed > 40 {
+                    return Ok(ManifestLookup::Failed {
+                        path: current,
+                        reason: LookupFailure::SymlinkLoop,
+                    });
+                }
+                current = if target.starts_with(b"/") {
+                    BuildPath::new(b"/".to_vec())?
+                } else {
+                    parent(&current)?
+                };
+                object = self
+                    .object_at(&current)?
+                    .context("missing symlink parent")?;
+                for component in target.split(|byte| *byte == b'/').rev() {
+                    pending.push_front(component);
+                }
+            } else {
+                object = found;
+            }
+        }
+        Ok(ManifestLookup::Present {
+            path: current,
+            object,
+        })
+    }
+
+    /// List only immediate immutable directory entries, not the subtree.
+    ///
+    /// The caller can compare the observed directory stream against these
+    /// names and their types. Skip descendant ranges with ordered seeks.
+    ///
+    /// # Errors
+    /// Path is absent, not a directory, or the tree is invalid.
+    pub fn children(&self, directory: &BuildPath) -> Result<Vec<(Vec<u8>, ManifestObject<'a>)>> {
+        ensure!(
+            self.object_at(directory)?
+                .is_some_and(ManifestObject::is_directory),
+            "enumerated path is not a manifest directory"
+        );
+        let (tree, offset) = self.location(directory);
+        let suffix = &directory.as_bytes()[offset..];
+        let prefix = if suffix.is_empty() || suffix == b"/" {
+            Vec::new()
+        } else {
+            [&suffix[1..], b"/"].concat()
+        };
+        let mut cursor = prefix.clone();
+        let mut inclusive = true;
+        let mut children = Vec::new();
+        loop {
+            let start = if inclusive {
+                Included(cursor.as_slice())
+            } else {
+                Excluded(cursor.as_slice())
+            };
+            let Some((key, _)) = tree.entries.range::<[u8], _>((start, Unbounded)).next() else {
+                break;
+            };
+            let Some(name) = key.as_bytes().strip_prefix(&prefix[..]) else {
+                break;
+            };
+            if let Some(slash) = name.iter().position(|byte| *byte == b'/') {
+                // All descendants of this child share child + '/'. Jump
+                // past that range, but only after reaching a descendant:
+                // direct children with names sorting before '/' must not
+                // be skipped (for example "a" and "a\x01").
+                cursor = [&prefix[..], &name[..slash], b"0"].concat();
+                inclusive = true;
+                continue;
+            }
+            let path = child(directory, name)?;
+            let object = self.object_at(&path)?.context("missing manifest child")?;
+            children.push((name.to_vec(), object));
+            cursor = key.as_bytes().to_vec();
+            inclusive = false;
+        }
+        Ok(children)
+    }
+}
+
+fn parent(path: &BuildPath) -> Result<BuildPath> {
+    let bytes = path.as_bytes();
+    let end = bytes
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .unwrap_or(0)
+        .max(1);
+    BuildPath::new(bytes[..end].to_vec())
+}
+
+fn child(path: &BuildPath, component: &[u8]) -> Result<BuildPath> {
+    let mut bytes = path.as_bytes().to_vec();
+    if bytes != b"/" {
+        bytes.push(b'/');
+    }
+    bytes.extend_from_slice(component);
+    BuildPath::new(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BlobRef, ContentId, TreePath, TreeTimestamp};
+
+    fn tree(entries: &[(&[u8], TreeEntry)]) -> Result<TreeManifest> {
+        let entries = entries
+            .iter()
+            .map(|(name, entry)| Ok((TreePath::new(name.to_vec())?, entry.clone())))
+            .collect::<Result<_>>()?;
+        let tree = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries,
+        };
+        tree.validate()?;
+        Ok(tree)
+    }
+
+    fn directory() -> TreeEntry {
+        TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY)
+    }
+
+    fn file() -> TreeEntry {
+        TreeEntry::File {
+            blob: BlobRef {
+                id: ContentId::of(b"payload"),
+                size: 7,
+            },
+            metadata: TreeMetadata::compiler_file(0o644),
+        }
+    }
+
+    fn link(target: &[u8]) -> TreeEntry {
+        TreeEntry::Symlink {
+            target: target.to_vec(),
+            modified: TreeTimestamp::COMPILER,
+        }
+    }
+
+    #[test]
+    fn resolves_traversal_and_aliases_before_classifying_missing_inputs() -> Result<()> {
+        let root = tree(&[
+            (b"a", directory()),
+            (b"a/file", file()),
+            (b"a/sub", directory()),
+            (b"link", link(b"a/sub")),
+            (
+                b"alias",
+                TreeEntry::Hardlink(TreePath::new(b"link".to_vec())?),
+            ),
+            (b"dangling", link(b"/absent")),
+            (b"cycle", link(b"cycle")),
+            (b"mounted", directory()),
+        ])?;
+        let mount = tree(&[(b"back", link(b"../a/file")), (b"child", file())])?;
+        let namespace = ManifestNamespace::new(
+            &root,
+            BTreeMap::from([(BuildPath::new(b"/mounted".to_vec())?, &mount)]),
+        )?;
+        for (operand, expected) in [
+            (b"/link/../file".as_slice(), b"/a/file".as_slice()),
+            (b"/alias/../file", b"/a/file"),
+            (b"/mounted/back", b"/a/file"),
+            (b"/mounted/../a/file", b"/a/file"),
+            (b"/../../a//./file", b"/a/file"),
+        ] {
+            let operand = ObservedPath::new(operand.to_vec())?;
+            assert!(
+                matches!(namespace.resolve(&operand, true)?, ManifestLookup::Present {path, object: ManifestObject::Entry(TreeEntry::File {..})} if path.as_bytes() == expected)
+            );
+        }
+        for (operand, expected, failure) in [
+            (
+                b"/dangling".as_slice(),
+                b"/absent".as_slice(),
+                LookupFailure::Absent,
+            ),
+            (b"/a/file/..", b"/a/file", LookupFailure::NotDirectory),
+            (b"/a/file/", b"/a/file", LookupFailure::NotDirectory),
+            (b"/a/file/child", b"/a/file", LookupFailure::NotDirectory),
+            (b"/cycle", b"/cycle", LookupFailure::SymlinkLoop),
+            (b"/missing/sub", b"/missing", LookupFailure::Absent),
+        ] {
+            let operand = ObservedPath::new(operand.to_vec())?;
+            assert_eq!(
+                namespace.resolve(&operand, true)?,
+                ManifestLookup::Failed {
+                    path: BuildPath::new(expected.to_vec())?,
+                    reason: failure
+                }
+            );
+        }
+        let dangling = ObservedPath::new(b"/dangling".to_vec())?;
+        assert!(matches!(
+            namespace.resolve(&dangling, false)?,
+            ManifestLookup::Present {
+                object: ManifestObject::Entry(TreeEntry::Symlink { .. }),
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn directory_listing_does_not_skip_non_utf8_adjacent_children_or_expose_hidden_mount_entries()
+    -> Result<()> {
+        let root = tree(&[
+            (b"a", directory()),
+            (b"a/deep", directory()),
+            (b"a/deep/file", file()),
+            (b"a\x01", file()),
+            (b"a0", file()),
+            (b"a\xff", file()),
+            (b"mnt", directory()),
+            (b"mnt/hidden", file()),
+        ])?;
+        let mounted = tree(&[(b"visible", file())])?;
+        let mount = BuildPath::new(b"/mnt".to_vec())?;
+        let namespace = ManifestNamespace::new(&root, BTreeMap::from([(mount.clone(), &mounted)]))?;
+        let names = |path| -> Result<Vec<Vec<u8>>> {
+            Ok(namespace
+                .children(path)?
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect())
+        };
+        assert_eq!(
+            names(&BuildPath::new(b"/".to_vec())?)?,
+            [
+                b"a".to_vec(),
+                b"a\x01".to_vec(),
+                b"a0".to_vec(),
+                b"a\xff".to_vec(),
+                b"mnt".to_vec()
+            ]
+        );
+        assert_eq!(names(&mount)?, [b"visible".to_vec()]);
+        Ok(())
+    }
+}
