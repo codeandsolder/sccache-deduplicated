@@ -96,6 +96,26 @@ impl RuntimeDependencies {
         Ok(())
     }
 
+    pub(crate) fn validate_contract(
+        self,
+        semantic_identity: bool,
+        early_outputs: bool,
+        link_continuation: bool,
+    ) -> Result<()> {
+        self.validate()?;
+        if self != Self::Static {
+            ensure!(
+                !semantic_identity && !early_outputs,
+                "runtime discovery requires exact identity and no early outputs"
+            );
+            ensure!(
+                !matches!(self, Self::Verified { .. }) || !link_continuation,
+                "verified runtime lookup cannot contain an executable relay"
+            );
+        }
+        Ok(())
+    }
+
     #[must_use = "observed actions require the discovery lifecycle"]
     pub const fn observes(self) -> bool {
         matches!(self, Self::Observe { .. })

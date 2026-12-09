@@ -396,50 +396,12 @@ impl ExecutionSpec {
             );
         }
         self.dependency_limits()?;
-        if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
-            ensure!(
-                self.compiler_result.is_none() && self.early_outputs.is_empty(),
-                "runtime discovery requires exact identity and no early outputs"
-            );
-            ensure!(
-                !matches!(
-                    self.runtime_dependencies,
-                    crate::wire::RuntimeDependencies::Verified { .. }
-                ) || self.late_link.is_none(),
-                "verified runtime lookup cannot contain an executable relay"
-            );
-        }
-        for target in self.mounts.keys() {
-            target.validate()?;
-            ensure!(
-                target.0 != b"/"
-                    && ![b"/proc".as_slice(), b"/dev", b"/tmp"]
-                        .iter()
-                        .any(|reserved| target.within(reserved)),
-                "reserved build mount"
-            );
-            ensure!(
-                !self
-                    .mounts
-                    .keys()
-                    .any(|other| other != target && target.within(other.as_bytes())),
-                "overlapping build mounts"
-            );
-        }
-        for path in &self.scratch {
-            path.validate()?;
-            ensure!(
-                path.as_bytes() != b"/"
-                    && ![b"/proc".as_slice(), b"/dev"]
-                        .iter().any(|reserved| path.within(reserved))
-                    && !self.mounts.keys().any(|mount| path.within(mount.as_bytes()) || mount.within(path.as_bytes())),
-                "scratch directory conflicts with reserved or mounted path"
-            );
-        }
-        ensure!(
-            self.scratch.is_empty() || self.compiler_result.is_none(),
-            "private scratch requires exact action identity"
-        );
+        self.runtime_dependencies.validate_contract(
+            self.compiler_result.is_some(),
+            !self.early_outputs.is_empty(),
+            self.late_link.is_some(),
+        )?;
+        self.validate_mounts_and_scratch()?;
         let mut paths = BTreeMap::new();
         for (name, output) in &self.outputs {
             ensure!(
@@ -484,6 +446,41 @@ impl ExecutionSpec {
         );
         self.rust_incremental_family()?;
         self.validate_working_inputs()
+    }
+
+    fn validate_mounts_and_scratch(&self) -> Result<()> {
+        for target in self.mounts.keys() {
+            target.validate()?;
+            ensure!(
+                target.0 != b"/"
+                    && ![b"/proc".as_slice(), b"/dev", b"/tmp"]
+                        .iter()
+                        .any(|reserved| target.within(reserved)),
+                "reserved build mount"
+            );
+            ensure!(
+                !self
+                    .mounts
+                    .keys()
+                    .any(|other| other != target && target.within(other.as_bytes())),
+                "overlapping build mounts"
+            );
+        }
+        for path in &self.scratch {
+            path.validate()?;
+            ensure!(
+                path.as_bytes() != b"/"
+                    && ![b"/proc".as_slice(), b"/dev"]
+                        .iter().any(|reserved| path.within(reserved))
+                    && !self.mounts.keys().any(|mount| path.within(mount.as_bytes()) || mount.within(path.as_bytes())),
+                "scratch directory conflicts with reserved or mounted path"
+            );
+        }
+        ensure!(
+            self.scratch.is_empty() || self.compiler_result.is_none(),
+            "private scratch requires exact action identity"
+        );
+        Ok(())
     }
 
     fn validate_working_inputs(&self) -> Result<()> {

@@ -300,19 +300,12 @@ impl ActionRequest {
                 "reserved linker discovery component"
             );
         }
-        self.runtime_dependencies.validate()?;
+        self.runtime_dependencies.validate_contract(
+            self.result_fingerprint.is_some(),
+            !self.early_outputs.is_empty(),
+            self.late_link.is_some(),
+        )?;
         if self.runtime_dependencies != RuntimeDependencies::Static {
-            ensure!(
-                self.result_fingerprint.is_none() && self.early_outputs.is_empty(),
-                "runtime dependency discovery requires exact identity and no early outputs"
-            );
-            ensure!(
-                !matches!(
-                    self.runtime_dependencies,
-                    RuntimeDependencies::Verified { .. }
-                ) || self.late_link.is_none(),
-                "verified runtime lookup cannot contain an executable relay"
-            );
             ensure!(
                 fingerprint
                     .components
