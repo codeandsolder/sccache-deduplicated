@@ -240,6 +240,37 @@ active. Reviewed third-party mappings cover packages that cannot publish
 our metadata (initially yeslogic-fontconfig-sys 6.x, including dlopen).
 The canonical union rejects conflicting pinned package declarations.
 
+Caller-selected tools, such as a cross-target runner, need not be package
+dependencies. For managed Cargo's build-graph commands, add their immutable
+runtime dependencies to the ordinary Cargo configuration (including
+`--config` overrides):
+
+```toml
+[sccache-runtime]
+packages = ["qemu-user"]
+
+[target.aarch64-unknown-linux-musl]
+runner = ["/usr/bin/qemu-aarch64"]
+```
+
+For a one-off invocation without modifying the project:
+
+```sh
+cargo --config 'sccache-runtime.packages=["qemu-user"]' \
+    --config 'target.aarch64-unknown-linux-musl.runner=["/usr/bin/qemu-aarch64"]' \
+    test --locked --target aarch64-unknown-linux-musl
+```
+
+Use the toolchain/linker appropriate for the target. Stock Cargo merges the
+configuration and executes the original runner with its original arguments
+and package working directory; the runtime and retained intermediate
+filesystem remain live throughout execution. A runner installed only on the
+host's system paths is not available in the immutable image. Declare the
+package providing it (or use an executable in an existing bound project or
+home directory with its runtime dependencies declared). There is no host
+execution fallback or import of host system libraries. The native frontend
+also honors the configuration-file package declarations.
+
 Nested Cargo processes may use any subset of the enclosing immutable
 request. A missing package is reported explicitly, rather than installing
 packages during a build or silently using host libraries. Missing/empty
