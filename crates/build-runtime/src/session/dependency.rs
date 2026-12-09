@@ -2,23 +2,40 @@
 use super::{
     Context, NativeSessions, Phase, Publisher, Result, ResultManifest, Ticket, bail, ensure,
 };
-use crate::wire::{LinkDemand, LinkDiscovery, LinkResolution, LinkSupply};
+use crate::{
+    ContentId,
+    wire::{
+        DependencyDecision, DependencyDemand, DependencyDiscovery, DependencyResolution,
+        DependencySupply,
+    },
+};
+use bincode::Options as _;
 
 #[derive(Default)]
-pub(super) struct LinkState {
-    requests: Vec<(LinkDemand, Option<LinkResolution>)>,
+pub(super) struct DependencyState {
+    requests: Vec<(DependencyDemand, Option<DependencyResolution>)>,
     pub(super) discovery: Option<ResultManifest>,
+    request_bytes: u64,
 }
 
-impl LinkState {
-    pub(super) fn pending_demand(&self) -> Option<&LinkDemand> {
+impl DependencyState {
+    pub(super) fn pending_demand(&self) -> Option<&DependencyDemand> {
         self.requests
             .last()
             .and_then(|(demand, resolution)| resolution.is_none().then_some(demand))
     }
 
-    fn discovery(&self) -> LinkDiscovery {
-        LinkDiscovery {
+    pub(super) fn evidence(&self) -> Option<ContentId> {
+        self.requests
+            .last()
+            .and_then(|(_, resolution)| match &resolution.as_ref()?.decision {
+                DependencyDecision::Verified(evidence) => Some(*evidence),
+                _ => None,
+            })
+    }
+
+    fn discovery(&self) -> DependencyDiscovery {
+        DependencyDiscovery {
             requests: self
                 .requests
                 .iter()
@@ -29,53 +46,62 @@ impl LinkState {
 }
 
 impl NativeSessions {
-    /// Register or replay a worker's observed linker invocation.
+    /// Register or replay a worker's observed dependency request.
     /// # Errors
     /// Invalid lease, sequence, request, or metadata budget.
-    pub fn link_request(
+    pub fn dependency_request(
         &self,
         ticket: Ticket,
         publisher: Publisher,
-        demand: LinkDemand,
-    ) -> Result<Option<LinkResolution>> {
+        demand: DependencyDemand,
+    ) -> Result<Option<DependencyResolution>> {
         ensure!(
             matches!(publisher, Publisher::Worker { .. }),
-            "link request requires assigned worker"
+            "dependency request requires assigned worker"
         );
         demand.request.validate()?;
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         let action = self.pending_worker(&mut state, publisher)?;
-        let continuation = action
-            .request
-            .late_link
-            .as_ref()
-            .context("not a link continuation")?;
-        let link = action.link.as_mut().context("missing continuation state")?;
+        let limits = action.request.dependency_limits()?;
+        let link = action
+            .dependency
+            .as_mut()
+            .context("missing continuation state")?;
         let sequence = usize::try_from(demand.sequence)?;
         if let Some((previous, resolution)) = link.requests.get(sequence) {
-            ensure!(previous == &demand, "link request changed on replay");
+            ensure!(previous == &demand, "dependency request changed on replay");
             return Ok(resolution.clone());
         }
         ensure!(
             sequence == link.requests.len()
-                && demand.sequence < continuation.max_requests
+                && demand.sequence < limits.max_requests()?
+                && link.evidence().is_none()
                 && action.inputs_staged
                 && link.pending_demand().is_none()
                 && link.discovery.is_none(),
-            "invalid link continuation sequence"
+            "invalid dependency continuation sequence"
+        );
+        limits.validate_requests(
+            link.requests
+                .iter()
+                .map(|(demand, _)| &demand.request)
+                .chain(std::iter::once(&demand.request)),
+        )?;
+        let size = sccache_binary_codec::encoding().serialized_size(&demand.request)?;
+        let request_bytes = link
+            .request_bytes
+            .checked_add(size)
+            .context("dependency metadata overflow")?;
+        let limit = u64::try_from(self.limits.max_manifest_cache_bytes)?;
+        ensure!(
+            request_bytes
+                .checked_add(8)
+                .is_some_and(|size| size <= limit),
+            "dependency discovery metadata limit exceeded"
         );
         link.requests.push((demand, None));
-        if let Err(error) = link.discovery().encode().and_then(|bytes| {
-            ensure!(
-                bytes.len() <= self.limits.max_manifest_cache_bytes,
-                "link discovery metadata limit exceeded"
-            );
-            Ok(())
-        }) {
-            link.requests.pop();
-            return Err(error);
-        }
+        link.request_bytes = request_bytes;
         drop(state);
         Ok(None)
     }
@@ -83,34 +109,37 @@ impl NativeSessions {
     /// Admit an append-only verified root extension from the assigned origin.
     /// # Errors
     /// Invalid origin, sequence, recipe, manifests or resource bounds.
-    pub fn link_supply(
+    pub fn dependency_supply(
         &self,
         ticket: Ticket,
         sender: crate::PeerId,
-        supply: LinkSupply,
+        supply: DependencySupply,
     ) -> Result<()> {
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         self.authorize_origin(&mut state, sender)?;
         let Phase::Pending(action) = &mut state.phase else {
-            bail!("link action is no longer pending")
+            bail!("dependency action is no longer pending")
         };
-        let link = action.link.as_mut().context("missing continuation state")?;
+        let link = action
+            .dependency
+            .as_mut()
+            .context("missing continuation state")?;
         let sequence = usize::try_from(supply.sequence)?;
         let (demand, previous) = link
             .requests
             .get_mut(sequence)
-            .context("unknown link request")?;
+            .context("unknown dependency request")?;
         if let Some(previous) = previous {
             ensure!(
                 previous == &supply.resolution,
-                "link response changed on replay"
+                "dependency response changed on replay"
             );
             return Ok(());
         }
         ensure!(
             action.inputs_staged && link.discovery.is_none(),
-            "link inputs not ready"
+            "dependency inputs not ready"
         );
         supply.resolution.validate(demand, &action.request.root)?;
         let mut request = action.request.clone();
@@ -119,7 +148,7 @@ impl NativeSessions {
             .input_trees
             .extend(request.root.recipe.layers.iter().map(|layer| layer.tree));
         let Ok(inputs) = self.resolve_action_inputs(&request, supply.manifests)? else {
-            bail!("missing linker input manifest")
+            bail!("missing dependency input manifest")
         };
         action.request = request;
         action.inputs = inputs;
@@ -133,7 +162,7 @@ impl NativeSessions {
     /// Validate the discovery receipt against the actual observed requests.
     /// # Errors
     /// Unresolved inputs, invalid receipt or unauthorized worker.
-    pub fn link_begin(
+    pub fn dependency_begin(
         &self,
         ticket: Ticket,
         publisher: Publisher,
@@ -141,20 +170,27 @@ impl NativeSessions {
     ) -> Result<()> {
         ensure!(
             matches!(publisher, Publisher::Worker { .. }),
-            "link publication requires assigned worker"
+            "dependency publication requires assigned worker"
         );
         self.validate_result_limits(&manifest, &manifest.blobs()?)?;
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         let action = self.pending_worker(&mut state, publisher)?;
-        let link = action.link.as_mut().context("missing continuation state")?;
+        let link = action
+            .dependency
+            .as_mut()
+            .context("missing continuation state")?;
         ensure!(
             action.inputs_staged && link.pending_demand().is_none(),
-            "link inputs not ready"
+            "dependency inputs not ready"
+        );
+        ensure!(
+            action.request.runtime_dependencies.observes() == link.evidence().is_some(),
+            "runtime observation has not been approved by the origin"
         );
         ensure!(
             link.discovery().manifest()? == manifest,
-            "discovery differs from observed link requests"
+            "discovery differs from observed dependency requests"
         );
         link.discovery = Some(manifest);
         drop(state);

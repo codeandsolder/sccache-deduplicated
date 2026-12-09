@@ -10258,6 +10258,7 @@ fn assembler_fixture_spec(
 ) -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
         late_link: None,
+        runtime_dependencies: sccache::build_runtime::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,

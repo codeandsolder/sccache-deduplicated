@@ -770,12 +770,15 @@ impl NativeCacheClient {
         .await
     }
 
-    async fn publish_link_discovery(
+    async fn publish_dependency_discovery(
         &self,
         store: &NativeStore,
         ticket: Ticket,
         initial: &ActionRequest,
-        link: Option<&(ActionRequest, crate::build_runtime::wire::LinkDiscovery)>,
+        link: Option<&(
+            ActionRequest,
+            crate::build_runtime::wire::DependencyDiscovery,
+        )>,
         deadline: Instant,
         check: &LeaseCheck<'_>,
     ) -> Result<(
@@ -804,7 +807,7 @@ impl NativeCacheClient {
         super::retry_publication(deadline, || async {
             check()?;
             self.control_with_timeout_async::<_, ()>(
-                "link_begin",
+                "dependency_begin",
                 &(ticket, &receipt),
                 self.timeout,
             )
@@ -848,7 +851,7 @@ impl NativeCacheClient {
                 prepared.request.validate_result(&manifest)?;
                 let mut captured = captured;
                 let (fingerprint, discovery_lease) = self
-                    .publish_link_discovery(
+                    .publish_dependency_discovery(
                         context.store,
                         ticket,
                         &prepared.request,
@@ -989,7 +992,10 @@ fn service_nanoseconds(duration: Duration) -> Option<u64> {
 }
 
 struct MeasuredExecution {
-    link: Option<(ActionRequest, crate::build_runtime::wire::LinkDiscovery)>,
+    link: Option<(
+        ActionRequest,
+        crate::build_runtime::wire::DependencyDiscovery,
+    )>,
     captured: CapturedExecution,
     duration: Duration,
 }
@@ -1003,6 +1009,11 @@ fn compile(
     observer: crate::build_runtime::ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
     continuation: (&NativeCacheClient, WorkerDelivery<'_>),
 ) -> Result<MeasuredExecution> {
+    ensure!(
+        context.spec.runtime_dependencies
+            == crate::build_runtime::wire::RuntimeDependencies::Static,
+        "runtime dependency execution is not yet integrated"
+    );
     let _permit = queue.map(|queue| queue.acquire(check)).transpose()?;
     // Only actual captured output bytes enter managed CAS admission.
     let budget = Some(context.store.reserve_staging(0)?);
@@ -1029,15 +1040,17 @@ fn compile(
                 metadata_limit: client.metadata_limit,
                 max_requests: usize::try_from(config.max_requests)?,
                 resolve: &mut |request, execution, checkpoint| {
-                    let demand = crate::build_runtime::wire::LinkDemand {
+                    let demand = crate::build_runtime::wire::DependencyDemand {
                         sequence: u32::try_from(requests.len())?,
-                        request: request.clone(),
+                        request: crate::build_runtime::wire::DependencyRequest::Link(Box::new(
+                            request.clone(),
+                        )),
                     };
                     let resolution = crate::http_client::io_runtime()?.block_on(async {
                         let resolution = loop {
                             check()?;
                             ensure!(Instant::now() < deadline, "link resolution deadline exceeded");
-                            match client.control_with_timeout_async::<_, Option<crate::build_runtime::wire::LinkResolution>>("link_request", &(context.ticket, &demand), client.timeout).await {
+                            match client.control_with_timeout_async::<_, Option<crate::build_runtime::wire::DependencyResolution>>("dependency_request", &(context.ticket, &demand), client.timeout).await {
                                 Ok(Some(resolution)) => break resolution,
                                 Ok(None) => (),
                                 Err(error) if super::retryable_transport_error(&error) => (),
@@ -1059,18 +1072,23 @@ fn compile(
                     })?;
                     root = resolution.root.clone();
                     requests.push(demand.request);
-                    execution.run_extended(&resolution.command, &root, &leases, checkpoint)
+                    let crate::build_runtime::wire::DependencyDecision::Link(command) =
+                        resolution.decision
+                    else {
+                        anyhow::bail!("linker request returned a different dependency decision");
+                    };
+                    execution.run_extended(&command, &root, &leases, checkpoint)
                 },
             },
         )?;
         let mut final_spec = context.spec.clone();
         final_spec.root = root;
-        final_spec.late_link = None;
+        final_spec.resolve_dependencies(None)?;
         (
             captured,
             Some((
                 final_spec.action_request()?,
-                crate::build_runtime::wire::LinkDiscovery { requests },
+                crate::build_runtime::wire::DependencyDiscovery { requests },
             )),
         )
     } else {

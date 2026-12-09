@@ -102,3 +102,96 @@ pub enum RuntimeObservation {
 pub struct RuntimeReceipt {
     pub observations: Vec<RuntimeObservation>,
 }
+
+impl RuntimeReceipt {
+    /// Check evidence shape independently of namespace resolution.
+    ///
+    /// # Errors
+    /// Missing execution evidence, malformed directory records, inconsistent
+    /// lookup results or malformed mutation operands.
+    pub fn validate(&self) -> Result<()> {
+        let mut executed = false;
+        for observation in &self.observations {
+            match observation {
+                RuntimeObservation::Executed { path, chain, .. } => {
+                    ensure!(
+                        chain.first() == Some(path) && chain.len() <= 8,
+                        "invalid executable chain"
+                    );
+                    executed = true;
+                }
+                RuntimeObservation::Lookup { kind, outcome, .. } => {
+                    outcome.validate()?;
+                    if let LookupOutcome::Success { resolved, link } = outcome {
+                        ensure!(
+                            resolved.is_none() || matches!(kind, LookupKind::Open { .. }),
+                            "unexpected resolved descriptor"
+                        );
+                        match kind {
+                            LookupKind::Readlink { capacity } => {
+                                let link = link
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow::anyhow!("missing readlink result"))?;
+                                ensure!(
+                                    u64::try_from(link.len())? <= *capacity,
+                                    "readlink result exceeds capacity"
+                                );
+                            }
+                            _ => ensure!(link.is_none(), "unexpected readlink result"),
+                        }
+                    }
+                }
+                RuntimeObservation::Directory { entries, end, .. } => {
+                    ensure!(*end == entries.is_empty(), "invalid directory end marker");
+                    for entry in entries {
+                        ensure!(
+                            !entry.name.is_empty()
+                                && entry.name.len() <= 255
+                                && !entry.name.contains(&0)
+                                && !entry.name.contains(&b'/')
+                                && entry.kind <= 15,
+                            "invalid directory record"
+                        );
+                    }
+                }
+                RuntimeObservation::Mutation {
+                    kind,
+                    target,
+                    outcome,
+                    ..
+                } => {
+                    outcome.validate()?;
+                    ensure!(
+                        target.is_some()
+                            == matches!(
+                                kind,
+                                MutationKind::Rename { .. } | MutationKind::Hardlink { .. }
+                            ),
+                        "invalid mutation operands"
+                    );
+                    ensure!(
+                        !matches!(
+                            outcome,
+                            LookupOutcome::Success {
+                                resolved: Some(_),
+                                ..
+                            } | LookupOutcome::Success { link: Some(_), .. }
+                        ),
+                        "unexpected mutation result"
+                    );
+                }
+            }
+        }
+        ensure!(executed, "runtime receipt contains no execution");
+        Ok(())
+    }
+}
+
+impl LookupOutcome {
+    fn validate(&self) -> Result<()> {
+        if let Self::Error(errno) = self {
+            ensure!((1..=4095).contains(errno), "invalid observed errno");
+        }
+        Ok(())
+    }
+}

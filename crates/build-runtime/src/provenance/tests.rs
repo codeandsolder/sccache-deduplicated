@@ -28,6 +28,7 @@ fn spec(tree: &TreeManifest, identity: &[u8]) -> Result<ExecutionSpec> {
     let id = tree.id()?;
     Ok(ExecutionSpec {
         late_link: None,
+        runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: Some(CompilerResultIdentity {

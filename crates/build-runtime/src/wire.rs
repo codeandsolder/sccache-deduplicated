@@ -13,10 +13,11 @@ use crate::{
     RetainedPackage, TreeId, TreeManifest, identity::typed_digest,
 };
 
-mod link;
-pub use link::{
-    LINK_DISCOVERY_OUTPUT, LinkContinuation, LinkDemand, LinkDiscovery, LinkRequest,
-    LinkResolution, LinkSupply,
+mod dependency;
+pub use dependency::{
+    DEPENDENCY_DISCOVERY_OUTPUT, DependencyDecision, DependencyDemand, DependencyDiscovery,
+    DependencyLimits, DependencyRequest, DependencyResolution, DependencySupply, LinkContinuation,
+    LinkRequest, RuntimeDependencies,
 };
 
 /// Correlation only; never included in an action fingerprint or execution spec.
@@ -228,6 +229,7 @@ pub enum Publisher {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRequest {
     pub(crate) late_link: Option<LinkContinuation>,
+    pub(crate) runtime_dependencies: RuntimeDependencies,
     pub incremental: Option<crate::IncrementalIdentity>,
     pub early_outputs: BTreeSet<String>,
     pub(crate) result_fingerprint: Option<ActionFingerprint>,
@@ -292,12 +294,40 @@ impl ActionRequest {
                     .components
                     .insert(
                         "native/link-discovery".into(),
-                        ContentId(typed_digest(b"native-link-discovery-v1\0", continuation)?),
+                        ContentId(typed_digest(b"native-link-discovery-v2\0", continuation)?),
                     )
                     .is_none(),
                 "reserved linker discovery component"
             );
         }
+        self.runtime_dependencies.validate()?;
+        if self.runtime_dependencies != RuntimeDependencies::Static {
+            ensure!(
+                self.result_fingerprint.is_none() && self.early_outputs.is_empty(),
+                "runtime dependency discovery requires exact identity and no early outputs"
+            );
+            ensure!(
+                !matches!(
+                    self.runtime_dependencies,
+                    RuntimeDependencies::Verified { .. }
+                ) || self.late_link.is_none(),
+                "verified runtime lookup cannot contain an executable relay"
+            );
+            ensure!(
+                fingerprint
+                    .components
+                    .insert(
+                        "native/runtime-dependencies".into(),
+                        ContentId(typed_digest(
+                            b"native-runtime-dependencies-v1\0",
+                            &self.runtime_dependencies
+                        )?)
+                    )
+                    .is_none(),
+                "reserved runtime dependency component"
+            );
+        }
+        self.dependency_limits()?;
         self.root.recipe.validate()?;
         ensure!(
             self.root
@@ -319,13 +349,36 @@ impl ActionRequest {
         Ok(fingerprint)
     }
 
-    /// Complete a late-bound action under its fully resolved root.
+    #[must_use = "discovery actions require origin continuation"]
+    pub const fn discovers_dependencies(&self) -> bool {
+        self.late_link.is_some() || self.runtime_dependencies.observes()
+    }
+
     /// # Errors
-    /// The action has no continuation declaration.
-    pub fn resolved_link(&self) -> Result<Self> {
-        ensure!(self.late_link.is_some(), "not a late-bound linker action");
+    /// Invalid discovery request limits.
+    pub fn dependency_limits(&self) -> Result<DependencyLimits> {
+        DependencyLimits::new(self.late_link.as_ref(), self.runtime_dependencies)
+    }
+
+    /// Complete a late-bound action under its fully resolved root.
+    ///
+    /// # Errors
+    /// Missing continuation or runtime approval.
+    pub fn resolved_dependencies(&self, evidence: Option<ContentId>) -> Result<Self> {
+        ensure!(
+            self.discovers_dependencies(),
+            "not a dependency discovery action"
+        );
+        ensure!(
+            self.runtime_dependencies.observes() == evidence.is_some(),
+            "missing or unexpected runtime approval"
+        );
         let mut final_request = self.clone();
         final_request.late_link = None;
+        final_request.runtime_dependencies = evidence
+            .map_or(RuntimeDependencies::Static, |evidence| {
+                RuntimeDependencies::Verified { evidence }
+            });
         Ok(final_request)
     }
 
@@ -485,7 +538,7 @@ pub struct InputDemand {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputPoll {
     Waiting,
-    Link(Box<LinkDemand>),
+    Dependency(Box<DependencyDemand>),
     Demand {
         input: InputDemand,
         offer: Box<RoutedTreeOffer>,

@@ -439,6 +439,7 @@ fn request() -> Result<ActionRequest> {
     let id = root.id()?;
     Ok(ActionRequest {
         late_link: None,
+        runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         incremental: None,
         early_outputs: BTreeSet::new(),
         result_fingerprint: None,
@@ -3897,10 +3898,12 @@ async fn early_wait_finishes_without_notification_on_terminal_transition() -> Re
     reason = "exercise one complete scheduler discovery and publication transaction"
 )]
 fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> {
+    use crate::wire::{DependencyDecision, DependencyRequest};
     use crate::{
         BuildPath, CommandSpec,
         wire::{
-            LinkContinuation, LinkDemand, LinkDiscovery, LinkRequest, LinkResolution, LinkSupply,
+            DependencyDemand, DependencyDiscovery, DependencyResolution, DependencySupply,
+            LinkContinuation, LinkRequest,
         },
     };
     let dir = tempfile::tempdir()?;
@@ -3924,26 +3927,30 @@ fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> 
         bail!("expected discovery compilation")
     };
     let worker = delegate_input(&service, ticket, &initial, sender, 42)?;
-    let demand = LinkDemand {
+    let request = LinkRequest {
+        arguments: vec![b"/tmp/generated.o".to_vec()],
+        cwd: BuildPath::new(b"/".to_vec())?,
+        environment: BTreeMap::new(),
+        responses: BTreeMap::new(),
+        existing_paths: BTreeMap::new(),
+    };
+    let demand = DependencyDemand {
         sequence: 0,
-        request: LinkRequest {
-            arguments: vec![b"/tmp/generated.o".to_vec()],
-            cwd: BuildPath::new(b"/".to_vec())?,
-            environment: BTreeMap::new(),
-            responses: BTreeMap::new(),
-            existing_paths: BTreeMap::new(),
-        },
+        request: DependencyRequest::Link(Box::new(request.clone())),
     };
     assert!(
         service
-            .link_request(ticket, worker, demand.clone())
+            .dependency_request(ticket, worker, demand.clone())
             .is_err()
     );
     service.inputs_staged(ticket, worker)?;
-    assert_eq!(service.link_request(ticket, worker, demand.clone())?, None);
+    assert_eq!(
+        service.dependency_request(ticket, worker, demand.clone())?,
+        None
+    );
     assert_eq!(
         run(service.poll_input(ticket, sender))?,
-        InputPoll::Link(Box::new(demand.clone()))
+        InputPoll::Dependency(Box::new(demand.clone()))
     );
     let extension = input_tree(&[("lib.a", b"link dependency")])?;
     let extension_id = extension.id()?;
@@ -3958,31 +3965,31 @@ fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> 
             .id()?,
         recipe,
     };
-    let resolution = LinkResolution {
+    let resolution = DependencyResolution {
         root: root.clone(),
-        command: CommandSpec {
+        decision: DependencyDecision::Link(Box::new(CommandSpec {
             executable: BuildPath::new(b"/cc".to_vec())?,
-            arguments: demand.request.arguments.clone(),
-            cwd: demand.request.cwd.clone(),
+            arguments: request.arguments.clone(),
+            cwd: request.cwd.clone(),
             environment: BTreeMap::new(),
             stdin: None,
             umask: 0o022,
-        },
+        })),
     };
-    let supply = LinkSupply {
+    let supply = DependencySupply {
         sequence: 0,
         resolution: resolution.clone(),
         manifests: BTreeMap::from([(extension_id, extension)]),
     };
     assert!(
         service
-            .link_supply(ticket, test_peer(4), supply.clone())
+            .dependency_supply(ticket, test_peer(4), supply.clone())
             .is_err()
     );
-    service.link_supply(ticket, sender, supply.clone())?;
-    service.link_supply(ticket, sender, supply)?;
+    service.dependency_supply(ticket, sender, supply.clone())?;
+    service.dependency_supply(ticket, sender, supply)?;
     assert_eq!(
-        service.link_request(ticket, worker, demand.clone())?,
+        service.dependency_request(ticket, worker, demand.clone())?,
         Some(resolution)
     );
     let tree_read = service.open_tree(extension_id, worker, ticket)?;
@@ -3990,13 +3997,17 @@ fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> 
     let output = manifest(b"object");
     assert!(service.begin(ticket, worker, output.clone()).is_err());
     service.inputs_staged(ticket, worker)?;
-    let discovery = LinkDiscovery {
+    let discovery = DependencyDiscovery {
         requests: vec![demand.request],
     };
     let discovery_receipt = discovery.manifest()?;
-    assert!(service.link_begin(ticket, worker, output.clone()).is_err());
-    service.link_begin(ticket, worker, discovery_receipt.clone())?;
-    let mut resolved = initial.resolved_link()?;
+    assert!(
+        service
+            .dependency_begin(ticket, worker, output.clone())
+            .is_err()
+    );
+    service.dependency_begin(ticket, worker, discovery_receipt.clone())?;
+    let mut resolved = initial.resolved_dependencies(None)?;
     resolved.root = root;
     resolved.input_trees.insert(extension_id);
     let final_key = resolved.action_fingerprint()?;

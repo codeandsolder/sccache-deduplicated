@@ -1,0 +1,356 @@
+//! Portable declarations for late-bound native dependency discovery.
+use super::{
+    BTreeMap, BlobRef, ContentId, Deserialize, ExecutionRoot, Result, ResultManifest, Serialize,
+    TreeId, TreeManifest, ensure,
+};
+use crate::{
+    Artifact, BuildPath, CommandSpec, TreeLayer,
+    runtime_receipt::RuntimeReceipt,
+    spec::{validate_arguments, validate_environment_entry},
+};
+use bincode::Options as _;
+
+/// Worker execution uses the relay arguments; the ordinary command is the
+/// equivalent direct-link invocation used for the fully resolved action key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkContinuation {
+    pub control: BuildPath,
+    pub relay_arguments: Vec<Vec<u8>>,
+    pub max_requests: u32,
+}
+
+impl LinkContinuation {
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.control.validate()?;
+        ensure!(
+            self.control.as_bytes() != b"/",
+            "invalid linker control path"
+        );
+        ensure!(self.max_requests > 0, "zero linker request limit");
+        ensure!(
+            !self.relay_arguments.is_empty(),
+            "empty linker relay arguments"
+        );
+        validate_arguments(self.relay_arguments.iter().map(Vec::as_slice))?;
+        Ok(())
+    }
+}
+
+/// Byte-preserving observation of the compiler's actual linker invocation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRequest {
+    pub arguments: Vec<Vec<u8>>,
+    pub cwd: BuildPath,
+    pub environment: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub responses: BTreeMap<usize, Vec<u8>>,
+    pub existing_paths: BTreeMap<Vec<u8>, BuildPath>,
+}
+
+impl LinkRequest {
+    /// Validate metadata received from an authenticated worker.
+    /// # Errors
+    /// Malformed path, argument, environment or response-file index.
+    pub fn validate(&self) -> Result<()> {
+        self.cwd.validate()?;
+        validate_arguments(self.arguments.iter().map(Vec::as_slice))?;
+        for (name, value) in &self.environment {
+            validate_environment_entry(name, value)?;
+        }
+        ensure!(
+            self.responses.keys().all(|&index| self
+                .arguments
+                .get(index)
+                .is_some_and(|arg| arg.starts_with(b"@"))),
+            "invalid linker response-file index"
+        );
+        for (path, resolved) in &self.existing_paths {
+            ensure!(
+                !path.is_empty() && !path.contains(&0),
+                "invalid observed linker path"
+            );
+            resolved.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Runtime dependency discovery is a distinct cache contract.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RuntimeDependencies {
+    #[default]
+    Static,
+    Observe {
+        max_attempts: u32,
+    },
+    /// A replayed or origin-approved receipt, never an executable policy.
+    Verified {
+        evidence: ContentId,
+    },
+}
+
+impl RuntimeDependencies {
+    pub(crate) fn validate(self) -> Result<()> {
+        if let Self::Observe { max_attempts } = self {
+            ensure!(max_attempts > 0, "zero runtime observation attempts");
+        }
+        Ok(())
+    }
+
+    #[must_use = "observed actions require the discovery lifecycle"]
+    pub const fn observes(self) -> bool {
+        matches!(self, Self::Observe { .. })
+    }
+}
+
+/// Separate request limits for each execution attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DependencyLimits {
+    pub links_per_attempt: u32,
+    pub runtime_attempts: u32,
+}
+
+impl DependencyLimits {
+    /// Derive the request budget from the immutable execution declaration.
+    ///
+    /// # Errors
+    /// Invalid or overflowing request limits.
+    pub fn new(link: Option<&LinkContinuation>, runtime: RuntimeDependencies) -> Result<Self> {
+        runtime.validate()?;
+        let limits = Self {
+            links_per_attempt: link.map_or(0, |link| link.max_requests),
+            runtime_attempts: match runtime {
+                RuntimeDependencies::Observe { max_attempts } => max_attempts,
+                _ => 0,
+            },
+        };
+        limits.max_requests()?;
+        Ok(limits)
+    }
+
+    /// Maximum total number of requests over all attempts.
+    ///
+    /// # Errors
+    /// Overflow in the declared limits.
+    pub fn max_requests(self) -> Result<u32> {
+        if self.runtime_attempts == 0 {
+            Ok(self.links_per_attempt)
+        } else {
+            self.links_per_attempt
+                .checked_add(1)
+                .and_then(|per_attempt| per_attempt.checked_mul(self.runtime_attempts))
+                .ok_or_else(|| anyhow::anyhow!("dependency request budget overflow"))
+        }
+    }
+
+    /// Check the sequence, including the per-attempt linker budget.
+    ///
+    /// # Errors
+    /// Unexpected request type, excessive requests, or malformed observation.
+    pub fn validate_requests<'a>(
+        self,
+        requests: impl IntoIterator<Item = &'a DependencyRequest>,
+    ) -> Result<()> {
+        let mut attempts = 0;
+        let mut links = 0;
+        for request in requests {
+            ensure!(
+                self.runtime_attempts == 0 || attempts < self.runtime_attempts,
+                "runtime observation attempt limit exceeded"
+            );
+            match request {
+                DependencyRequest::Link(_) => {
+                    ensure!(
+                        links < self.links_per_attempt,
+                        "linker request limit exceeded"
+                    );
+                    links += 1;
+                }
+                DependencyRequest::Runtime(_) => {
+                    ensure!(
+                        attempts < self.runtime_attempts,
+                        "unexpected runtime receipt"
+                    );
+                    attempts += 1;
+                    links = 0;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One observed dependency demand from the assigned worker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DependencyRequest {
+    Link(Box<LinkRequest>),
+    Runtime(Box<RuntimeReceipt>),
+}
+
+impl DependencyRequest {
+    /// # Errors
+    /// Malformed linker request or runtime observation.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Link(request) => request.validate(),
+            Self::Runtime(receipt) => receipt.validate(),
+        }
+    }
+}
+
+/// Sequence numbers make worker requests and origin responses replayable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyDemand {
+    pub sequence: u32,
+    pub request: DependencyRequest,
+}
+
+/// The origin either resolves a linker invocation, requests a fresh execution
+/// with an expanded root, or approves the completed runtime receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DependencyDecision {
+    Link(Box<CommandSpec>),
+    Retry,
+    Verified(ContentId),
+}
+
+/// Append-only root recipe with the origin's authenticated decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyResolution {
+    pub root: ExecutionRoot,
+    pub decision: DependencyDecision,
+}
+
+impl DependencyResolution {
+    /// Validate the decision and append-only root extension.
+    ///
+    /// # Errors
+    /// Changed previous recipe, unsupported placement, mismatched decision,
+    /// or an invalid linker command.
+    pub fn validate(&self, demand: &DependencyDemand, previous: &ExecutionRoot) -> Result<()> {
+        self.root.recipe.validate()?;
+        ensure!(
+            self.root.recipe.directories == previous.recipe.directories
+                && self.root.recipe.layers.starts_with(&previous.recipe.layers),
+            "dependency root replaces an admitted input layer"
+        );
+        for TreeLayer {
+            source,
+            destination,
+            ..
+        } in &self.root.recipe.layers[previous.recipe.layers.len()..]
+        {
+            ensure!(
+                source.is_none() && destination.is_none(),
+                "late input is not a root extension"
+            );
+        }
+        match (&demand.request, &self.decision) {
+            (DependencyRequest::Link(request), DependencyDecision::Link(command)) => {
+                command.validate()?;
+                ensure!(
+                    command.stdin.is_none()
+                        && command.arguments == request.arguments
+                        && command.cwd == request.cwd,
+                    "resolved linker differs from observed invocation"
+                );
+            }
+            (DependencyRequest::Runtime(_), DependencyDecision::Retry) => {
+                ensure!(
+                    self.root.recipe.layers.len() > previous.recipe.layers.len()
+                        && self.root.id != previous.id,
+                    "runtime retry must expand the immutable input closure"
+                );
+            }
+            (DependencyRequest::Runtime(_), DependencyDecision::Verified(_)) => {
+                ensure!(
+                    &self.root == previous,
+                    "runtime approval cannot change the executed root"
+                );
+            }
+            _ => anyhow::bail!("dependency decision does not match the observed request"),
+        }
+        Ok(())
+    }
+}
+
+/// A discovery receipt contains only the observed invocations, never final
+/// executable bytes. Re-resolve against the current origin before looking
+/// up the complete action identity.
+pub const DEPENDENCY_DISCOVERY_OUTPUT: &str = "dependency-discovery";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyDiscovery {
+    pub requests: Vec<DependencyRequest>,
+}
+
+impl DependencyDiscovery {
+    /// # Errors
+    /// Invalid or empty discovery.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        ensure!(!self.requests.is_empty(), "empty dependency discovery");
+        for request in &self.requests {
+            request.validate()?;
+        }
+        Ok(sccache_binary_codec::encoding().serialize(self)?)
+    }
+
+    /// # Errors
+    /// Malformed, empty or oversized discovery.
+    pub fn decode(bytes: &[u8], limits: DependencyLimits) -> Result<Self> {
+        let discovery: Self = sccache_binary_codec::decode(bytes, u64::try_from(bytes.len())?)?;
+        ensure!(
+            u32::try_from(discovery.requests.len())? <= limits.max_requests()?,
+            "too many dependency requests"
+        );
+        ensure!(!discovery.requests.is_empty(), "empty dependency discovery");
+        for request in &discovery.requests {
+            request.validate()?;
+        }
+        limits.validate_requests(&discovery.requests)?;
+        Ok(discovery)
+    }
+
+    /// # Errors
+    /// Invalid or unencodable discovery metadata.
+    pub fn manifest(&self) -> Result<ResultManifest> {
+        let bytes = self.encode()?;
+        Ok(ResultManifest {
+            outputs: BTreeMap::from([(
+                DEPENDENCY_DISCOVERY_OUTPUT.into(),
+                Artifact::File {
+                    blob: BlobRef {
+                        id: ContentId::of(&bytes),
+                        size: u64::try_from(bytes.len())?,
+                    },
+                    mode: None,
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        })
+    }
+
+    /// # Errors
+    /// A receipt other than the one independent discovery artifact.
+    pub fn reference(manifest: &ResultManifest) -> Result<BlobRef> {
+        ensure!(
+            manifest.stdout.is_none() && manifest.stderr.is_none() && manifest.outputs.len() == 1,
+            "invalid linker discovery receipt"
+        );
+        let Some(Artifact::File { blob, mode: None }) =
+            manifest.outputs.get(DEPENDENCY_DISCOVERY_OUTPUT)
+        else {
+            anyhow::bail!("missing linker discovery artifact");
+        };
+        ensure!(blob.size > 0, "empty dependency discovery artifact");
+        Ok(*blob)
+    }
+}
+
+/// Authenticated origin response with manifests for the new inputs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencySupply {
+    pub sequence: u32,
+    pub resolution: DependencyResolution,
+    pub manifests: BTreeMap<TreeId, TreeManifest>,
+}

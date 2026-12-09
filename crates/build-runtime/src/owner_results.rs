@@ -99,7 +99,7 @@ impl OwnerCompilePermit {
 
     /// Publish a complete result first, then its independent discovery receipt.
     /// The original permit reserves discovery, never an incompletely keyed executable.
-    pub(crate) async fn publish_link(
+    pub(crate) async fn publish_discovery(
         self,
         producer: PeerId,
         discovery: ResultManifest,

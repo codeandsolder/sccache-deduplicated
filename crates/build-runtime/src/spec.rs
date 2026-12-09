@@ -254,6 +254,7 @@ pub struct CompilerResultIdentity {
 /// #     let id = root.id()?;
 /// #     Ok(ExecutionSpec {
 /// #         late_link: None,
+/// #         runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
 /// #         rust_argument_offset: None,
 /// #         early_outputs: std::collections::BTreeSet::new(),
 /// #         compiler_result: None,
@@ -290,6 +291,7 @@ pub struct CompilerResultIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
     pub late_link: Option<crate::wire::LinkContinuation>,
+    pub runtime_dependencies: crate::wire::RuntimeDependencies,
     /// Offset of the logical Rust argv in the command (including wrapped compilers).
     pub rust_argument_offset: Option<usize>,
     /// Required immutable file outputs eligible for verified early delivery.
@@ -308,6 +310,38 @@ pub struct ExecutionSpec {
 }
 
 impl ExecutionSpec {
+    #[must_use = "discovery actions require origin continuation"]
+    pub const fn discovers_dependencies(&self) -> bool {
+        self.late_link.is_some() || self.runtime_dependencies.observes()
+    }
+
+    /// # Errors
+    /// Invalid discovery request limits.
+    pub fn dependency_limits(&self) -> Result<crate::wire::DependencyLimits> {
+        crate::wire::DependencyLimits::new(self.late_link.as_ref(), self.runtime_dependencies)
+    }
+
+    /// Complete dependency discovery for a cache lookup or publication key.
+    ///
+    /// # Errors
+    /// Missing discovery configuration or runtime approval.
+    pub fn resolve_dependencies(&mut self, evidence: Option<ContentId>) -> Result<()> {
+        ensure!(
+            self.discovers_dependencies(),
+            "not a dependency discovery action"
+        );
+        ensure!(
+            self.runtime_dependencies.observes() == evidence.is_some(),
+            "missing or unexpected runtime approval"
+        );
+        self.late_link = None;
+        self.runtime_dependencies = evidence
+            .map_or(crate::wire::RuntimeDependencies::Static, |evidence| {
+                crate::wire::RuntimeDependencies::Verified { evidence }
+            });
+        self.validate()
+    }
+
     pub(crate) fn rust_response_offset(&self) -> Option<usize> {
         self.rust_argument_offset.filter(|&offset| {
             self.command
@@ -359,6 +393,20 @@ impl ExecutionSpec {
             ensure!(
                 self.scratch.contains(&continuation.control) && self.compiler_result.is_none(),
                 "linker relay requires declared private scratch and exact action identity"
+            );
+        }
+        self.dependency_limits()?;
+        if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
+            ensure!(
+                self.compiler_result.is_none() && self.early_outputs.is_empty(),
+                "runtime discovery requires exact identity and no early outputs"
+            );
+            ensure!(
+                !matches!(
+                    self.runtime_dependencies,
+                    crate::wire::RuntimeDependencies::Verified { .. }
+                ) || self.late_link.is_none(),
+                "verified runtime lookup cannot contain an executable relay"
             );
         }
         for target in self.mounts.keys() {
@@ -648,6 +696,7 @@ impl ExecutionSpec {
         });
         Ok(ActionRequest {
             late_link: self.late_link.clone(),
+            runtime_dependencies: self.runtime_dependencies,
             incremental: self.rust_incremental_identity()?,
             early_outputs: self.early_outputs.clone(),
             result_fingerprint,
@@ -672,6 +721,7 @@ mod tests {
     fn spec() -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
             late_link: None,
+            runtime_dependencies: crate::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,

@@ -927,11 +927,11 @@ impl NativeCompilerClient {
         .await?
     }
 
-    fn link_resolver(
+    fn dependency_resolver(
         self: &Arc<Self>,
         plan: &CompilerPlan,
         resolved: &Arc<std::sync::Mutex<Option<CompilerPlan>>>,
-    ) -> Option<crate::dist::native::OriginLinkResolver> {
+    ) -> Option<crate::dist::native::OriginDependencyResolver> {
         plan.live_link_inputs.as_ref().map(|inputs| {
             let inputs = Arc::clone(inputs);
             let initial = plan.clone();
@@ -939,36 +939,46 @@ impl NativeCompilerClient {
             let mut native = NativePreparation::new(Arc::clone(self));
             native.live_link = true;
             let resolved = Arc::clone(resolved);
-            Box::new(move |demand: &crate::build_runtime::wire::LinkDemand| {
-                if demand.sequence == 0 {
-                    current = initial.clone();
-                    native.observed = Arc::default();
-                }
-                let capture = link_capture::CapturedInvocation::from_request(&demand.request)?;
-                let generated = current.generated_paths(&capture)?;
-                let prepared = inputs.prepare_captured(
-                    &capture,
-                    &generated,
-                    &native.client.toolchain_digests,
-                    Some(&native),
-                    link_inputs::ProjectionRequest::default(),
-                )?;
-                let command = prepared.live_command(&capture, &current.spec.command)?;
-                let count = current.inputs.len();
-                current.extend_inputs(prepared.trees)?;
-                let mut completed = current.clone();
-                completed.spec.late_link = None;
-                *resolved
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))? = Some(completed);
-                Ok((
-                    crate::build_runtime::wire::LinkResolution {
-                        root: current.spec.root.clone(),
-                        command,
-                    },
-                    current.inputs[count..].to_vec(),
-                ))
-            }) as crate::dist::native::OriginLinkResolver
+            Box::new(
+                move |demand: &crate::build_runtime::wire::DependencyDemand| {
+                    if demand.sequence == 0 {
+                        current = initial.clone();
+                        native.observed = Arc::default();
+                    }
+                    let crate::build_runtime::wire::DependencyRequest::Link(request) =
+                        &demand.request
+                    else {
+                        anyhow::bail!("runtime observation has no configured origin resolver");
+                    };
+                    let capture = link_capture::CapturedInvocation::from_request(request)?;
+                    let generated = current.generated_paths(&capture)?;
+                    let prepared = inputs.prepare_captured(
+                        &capture,
+                        &generated,
+                        &native.client.toolchain_digests,
+                        Some(&native),
+                        link_inputs::ProjectionRequest::default(),
+                    )?;
+                    let command = prepared.live_command(&capture, &current.spec.command)?;
+                    let count = current.inputs.len();
+                    current.extend_inputs(prepared.trees)?;
+                    let mut completed = current.clone();
+                    completed.spec.late_link = None;
+                    *resolved
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))? =
+                        Some(completed);
+                    Ok((
+                        crate::build_runtime::wire::DependencyResolution {
+                            root: current.spec.root.clone(),
+                            decision: crate::build_runtime::wire::DependencyDecision::Link(
+                                Box::new(command),
+                            ),
+                        },
+                        current.inputs[count..].to_vec(),
+                    ))
+                },
+            ) as crate::dist::native::OriginDependencyResolver
         })
     }
 
@@ -987,7 +997,7 @@ impl NativeCompilerClient {
             }
         });
         let resolved = Arc::new(std::sync::Mutex::new(None));
-        let link_resolver = self.link_resolver(&plan, &resolved);
+        let dependency_resolver = self.dependency_resolver(&plan, &resolved);
         let (fingerprint, key) = crate::server::activity::record_action_fingerprint(&plan.spec)?;
         debug!(
             "native action {key:?}: components={:?}; input trees={:?}",
@@ -1023,7 +1033,7 @@ impl NativeCompilerClient {
                                 // SAFETY: geteuid only queries process credentials.
                                 unsafe { libc::geteuid() },
                             ),
-                            (retained, link_resolver),
+                            (retained, dependency_resolver),
                         )
                     }),
                 );
@@ -1038,7 +1048,7 @@ impl NativeCompilerClient {
                     *chunk_bytes,
                     self.policy.clone(),
                     broker::ActionSubmission {
-                        link_resolver,
+                        dependency_resolver,
                         spec: plan.spec,
                         mode,
                         inputs: plan.inputs,
@@ -2003,6 +2013,7 @@ impl CompilerPlan {
             compiler_result.map(|identity| extend_compiler_identity(identity, additional_identity));
         let spec = ExecutionSpec {
             late_link: None,
+            runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
             rust_argument_offset,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
