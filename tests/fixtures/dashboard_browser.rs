@@ -427,6 +427,40 @@ fn fixture_span(
     })
 }
 
+fn fixture_native_actions(parent: &str) -> [Value; 2] {
+    let mut command = fixture_span(
+        "cccccccccccccccc",
+        parent,
+        "native_stage",
+        90,
+        8,
+        "interval",
+        false,
+    );
+    command["span_attr:sccache.stage"] = json!("command");
+    command["span_attr:sccache.mode"] = json!("reuse");
+    command["span_attr:sccache.outcome"] = json!("hit");
+    command["span_attr:sccache.action_key"] =
+        json!("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
+    let mut compile = fixture_span(
+        "dddddddddddddddd",
+        parent,
+        "native_stage",
+        30,
+        60,
+        "interval",
+        false,
+    );
+    compile["span_attr:sccache.stage"] = json!("compile");
+    compile["span_attr:sccache.mode"] = json!("refresh");
+    compile["span_attr:sccache.outcome"] = json!("worker");
+    compile["span_attr:sccache.action_key"] =
+        json!("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
+    compile["span_attr:sccache.worker"] = json!("fixture-worker");
+    compile["span_attr:sccache.worker_id"] = json!("fixture-worker-identity");
+    [command, compile]
+}
+
 fn trace_children(context: TraceContext) -> Vec<Value> {
     let mut children = vec![trace_root(context)];
     if context == REQUEST {
@@ -441,6 +475,7 @@ fn trace_children(context: TraceContext) -> Vec<Value> {
             false,
         );
         wait["span_attr:sccache.producer_trace_id"] = json!(PRODUCER.hex_id());
+        children.extend(fixture_native_actions(parent));
         children.extend([
             fixture_span(
                 "5555555555555555",
@@ -520,6 +555,14 @@ fn trace_query(body: Bytes) -> Ready<(StatusCode, String)> {
             json!({"name":"hash_inputs","resource_attr:service.name":"sccache-client","resource_attr:host.name":"fixture-client","resource_attr:service.version":REVISION,"count":"1","bins":r#"[{"vmrange":"27830000...31620000","hits":1}]"#,"minimum":"30000000","maximum":"30000000","total":"30000000"}),
         ]
     } else if query.contains("trace_id:=") {
+        if !query.contains(r#""span_attr:sccache.stage""#)
+            || !query.contains(r#""span_attr:sccache.mode""#)
+        {
+            return ready((
+                StatusCode::BAD_REQUEST,
+                "native action trace fields missing".into(),
+            ));
+        }
         if query.contains(&REQUEST.hex_id()) {
             trace_children(REQUEST)
         } else if query.contains(&PRODUCER.hex_id()) {

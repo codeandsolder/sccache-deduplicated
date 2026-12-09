@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::Semaphore;
 
 use crate::traces::{
-    PhaseAggregate, SpanKind, TraceDetail, TraceFailure, TraceOverview, TraceSearch, TraceSpan,
-    TraceSummary,
+    NativeActionTrace, PhaseAggregate, SpanKind, TraceDetail, TraceFailure, TraceOverview,
+    TraceSearch, TraceSpan, TraceSummary,
 };
 
 const LIMIT: usize = 100;
@@ -60,7 +60,7 @@ impl Window {
 // Retry delivery preserves all of these fields byte-for-byte. Deduplicate
 // before limits, sorting or aggregates so transport retries cannot bias p99.
 const ROOT_FIELDS: &str = r#"trace_id,span_id,duration,start_time_unix_nano,"resource_attr:host.name","resource_attr:service.version","span_attr:sccache.compiler","span_attr:sccache.compiler.version","span_attr:sccache.compiler.host","span_attr:sccache.compiler.target","span_attr:sccache.output","span_attr:sccache.outcome","span_attr:sccache.worker","span_attr:sccache.worker_id","span_attr:sccache.action_key""#;
-const SPAN_FIELDS: &str = r#"trace_id,span_id,parent_span_id,name,start_time_unix_nano,duration,status_code,"resource_attr:service.name","resource_attr:host.name","resource_attr:service.version","span_attr:sccache.producer_trace_id","span_attr:sccache.span_kind","span_attr:sccache.omitted_intervals","span_attr:sccache.compiler","span_attr:sccache.compiler.version","span_attr:sccache.compiler.host","span_attr:sccache.compiler.target","span_attr:sccache.output","span_attr:sccache.outcome","span_attr:sccache.worker","span_attr:sccache.worker_id","span_attr:sccache.action_key","span_attr:sccache.exit_code","span_attr:sccache.signal","span_attr:sccache.diagnostic","span_attr:sccache.abort_reason""#;
+const SPAN_FIELDS: &str = r#"trace_id,span_id,parent_span_id,name,start_time_unix_nano,duration,status_code,"resource_attr:service.name","resource_attr:host.name","resource_attr:service.version","span_attr:sccache.producer_trace_id","span_attr:sccache.span_kind","span_attr:sccache.omitted_intervals","span_attr:sccache.compiler","span_attr:sccache.compiler.version","span_attr:sccache.compiler.host","span_attr:sccache.compiler.target","span_attr:sccache.output","span_attr:sccache.outcome","span_attr:sccache.worker","span_attr:sccache.worker_id","span_attr:sccache.action_key","span_attr:sccache.stage","span_attr:sccache.mode","span_attr:sccache.exit_code","span_attr:sccache.signal","span_attr:sccache.diagnostic","span_attr:sccache.abort_reason""#;
 const AGGREGATE_FIELDS: &str = r#"trace_id,span_id,name,duration,"resource_attr:service.name","resource_attr:host.name","resource_attr:service.version""#;
 
 #[derive(Clone)]
@@ -388,10 +388,19 @@ fn span(mut row: Row) -> Result<TraceSpan> {
         "invalid stored span ID"
     );
     let producer = take(&mut row, "span_attr:sccache.producer_trace_id");
+    let name = take(&mut row, "name");
+    let native_action = (name == "native_stage").then(|| NativeActionTrace {
+        key: take(&mut row, "span_attr:sccache.action_key"),
+        stage: take(&mut row, "span_attr:sccache.stage"),
+        mode: take(&mut row, "span_attr:sccache.mode"),
+        outcome: take(&mut row, "span_attr:sccache.outcome"),
+        worker: take(&mut row, "span_attr:sccache.worker"),
+        worker_id: take(&mut row, "span_attr:sccache.worker_id"),
+    });
     Ok(TraceSpan {
         id,
         parent,
-        name: take(&mut row, "name"),
+        name,
         kind: match take(&mut row, "span_attr:sccache.span_kind").as_str() {
             "phase" => SpanKind::Phase,
             "interval" => SpanKind::Interval,
@@ -404,6 +413,7 @@ fn span(mut row: Row) -> Result<TraceSpan> {
         duration_ns: integer(&mut row, "duration")?,
         error: take(&mut row, "status_code") == "2",
         producer: valid_id(&producer, 32).then_some(producer),
+        native_action,
     })
 }
 
@@ -453,6 +463,28 @@ mod tests {
         assert_eq!(span.start_ns, 1_795_788_023_036_154_756);
         assert_eq!(span.duration_ns, 23);
         assert!(span.error);
+        assert!(span.native_action.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn native_stage_preserves_action_specific_identity_and_outcome() -> Result<()> {
+        let row: Row = serde_json::from_str(
+            r#"{"span_id":"1111111111111111","parent_span_id":"2222222222222222","name":"native_stage","start_time_unix_nano":"100","duration":"23","status_code":"2","span_attr:sccache.action_key":"action-key","span_attr:sccache.stage":"command","span_attr:sccache.mode":"reuse","span_attr:sccache.outcome":"worker","span_attr:sccache.worker":"asus","span_attr:sccache.worker_id":"worker-identity"}"#,
+        )?;
+        let span = span(row)?;
+        assert!(span.error);
+        assert_eq!(
+            span.native_action.context("missing native action")?,
+            NativeActionTrace {
+                key: "action-key".into(),
+                stage: "command".into(),
+                mode: "reuse".into(),
+                outcome: "worker".into(),
+                worker: "asus".into(),
+                worker_id: "worker-identity".into(),
+            }
+        );
         Ok(())
     }
 }
