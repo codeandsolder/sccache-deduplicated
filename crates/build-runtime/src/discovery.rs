@@ -48,6 +48,8 @@ use std::{
 use std::time::{Duration, Instant};
 
 mod executable;
+#[cfg(feature = "mapping")]
+pub mod runtime;
 mod witness;
 pub use witness::ProbeWitness;
 
@@ -119,103 +121,125 @@ enum Operation {
         flags: u64,
     },
     Execute(PathArgument),
+    #[cfg(feature = "mapping")]
+    RuntimeOnly(PathArgument),
     Metadata {
         path: PathArgument,
         result: Metadata,
     },
 }
 
+struct SyscallArguments([u64; 6]);
+
+impl SyscallArguments {
+    fn address(&self, n: usize) -> usize {
+        usize::from_ne_bytes(self.0[n].to_ne_bytes())
+    }
+
+    fn descriptor(&self, n: usize) -> i32 {
+        let bytes = self.0[n].to_le_bytes();
+        i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    fn at(&self, dir: usize, name: usize) -> PathArgument {
+        PathArgument::Name {
+            dir: self.descriptor(dir),
+            address: self.address(name),
+        }
+    }
+
+    fn named(&self, name: usize) -> PathArgument {
+        PathArgument::Name {
+            dir: libc::AT_FDCWD,
+            address: self.address(name),
+        }
+    }
+
+    #[cfg(feature = "mapping")]
+    fn fd(&self, n: usize) -> PathArgument {
+        PathArgument::Descriptor(self.descriptor(n))
+    }
+}
+
 impl Operation {
     fn decode(number: u64, args: [u64; 6]) -> Option<Self> {
         // Only native 64-bit Linux ABIs reach this decoder. Kernel syscall
         // descriptors are signed 32-bit values in the low word of a register.
-        let address = |n: usize| usize::from_ne_bytes(args[n].to_ne_bytes());
-        let descriptor = |n: usize| {
-            let bytes = args[n].to_le_bytes();
-            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-        };
-        let at = |dir: usize, name: usize| PathArgument::Name {
-            dir: descriptor(dir),
-            address: address(name),
-        };
-        let named = |name| PathArgument::Name {
-            dir: libc::AT_FDCWD,
-            address: address(name),
-        };
+        let args = SyscallArguments(args);
         let number = libc::c_long::try_from(number).ok()?;
         #[cfg(target_arch = "x86_64")]
         match number {
             libc::SYS_open => {
                 return Some(Self::Open {
-                    path: named(0),
-                    flags: args[1],
+                    path: args.named(0),
+                    flags: args.0[1],
                 });
             }
             libc::SYS_creat => {
                 return Some(Self::Open {
-                    path: named(0),
+                    path: args.named(0),
                     flags: libc::O_CREAT as u64 | libc::O_WRONLY as u64,
                 });
             }
             libc::SYS_stat | libc::SYS_lstat => {
                 return Some(Self::Metadata {
-                    path: named(0),
-                    result: Metadata::Stat(address(1)),
+                    path: args.named(0),
+                    result: Metadata::Stat(args.address(1)),
                 });
             }
             libc::SYS_access => {
                 return Some(Self::Access {
-                    path: named(0),
-                    mode: args[1],
+                    path: args.named(0),
+                    mode: args.0[1],
                     flags: 0,
                 });
             }
             libc::SYS_readlink => {
                 return Some(Self::Readlink {
-                    path: named(0),
-                    buffer: address(1),
-                    capacity: args[2],
+                    path: args.named(0),
+                    buffer: args.address(1),
+                    capacity: args.0[2],
                 });
             }
             _ => {}
         }
         Some(match number {
-            libc::SYS_execve => Self::Execute(named(0)),
-            libc::SYS_execveat => Self::Execute(at(0, 1)),
+            libc::SYS_execve => Self::Execute(args.named(0)),
+            libc::SYS_execveat => Self::Execute(args.at(0, 1)),
             libc::SYS_openat => Self::Open {
-                path: at(0, 1),
-                flags: args[2],
+                path: args.at(0, 1),
+                flags: args.0[2],
             },
             libc::SYS_openat2 => Self::OpenAt2 {
-                path: at(0, 1),
-                how: address(2),
+                path: args.at(0, 1),
+                how: args.address(2),
             },
             libc::SYS_newfstatat => Self::Metadata {
-                path: at(0, 1),
-                result: Metadata::Stat(address(2)),
+                path: args.at(0, 1),
+                result: Metadata::Stat(args.address(2)),
             },
             libc::SYS_fstat => Self::Metadata {
-                path: PathArgument::Descriptor(descriptor(0)),
-                result: Metadata::Stat(address(1)),
+                path: PathArgument::Descriptor(args.descriptor(0)),
+                result: Metadata::Stat(args.address(1)),
             },
             libc::SYS_statx => Self::Metadata {
-                path: at(0, 1),
-                result: Metadata::Statx(address(4)),
+                path: args.at(0, 1),
+                result: Metadata::Statx(args.address(4)),
             },
             libc::SYS_faccessat => Self::Access {
-                path: at(0, 1),
-                mode: args[2],
+                path: args.at(0, 1),
+                mode: args.0[2],
                 flags: 0,
             },
             libc::SYS_faccessat2 => Self::Access {
-                path: at(0, 1),
-                mode: args[2],
-                flags: args[3],
+                path: args.at(0, 1),
+                mode: args.0[2],
+                flags: args.0[3],
             },
             libc::SYS_readlinkat => Self::Readlink {
-                path: at(0, 1),
-                buffer: address(2),
-                capacity: args[3],
+                path: args.at(0, 1),
+                buffer: args.address(2),
+                capacity: args.0[3],
             },
             _ => return None,
         })
@@ -229,6 +253,8 @@ impl Operation {
             | Self::Readlink { path, .. }
             | Self::Access { path, .. }
             | Self::Execute(path) => path,
+            #[cfg(feature = "mapping")]
+            Self::RuntimeOnly(path) => path,
         }
     }
 
@@ -648,7 +674,7 @@ const fn writable_open(flags: u64) -> bool {
         || flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64
 }
 
-fn filter(mode: DiscoveryMode) -> Result<Vec<libc::sock_filter>> {
+fn filter(mode: DiscoveryMode, runtime: bool) -> Result<Vec<libc::sock_filter>> {
     let statement = |code, k| libc::sock_filter {
         code,
         jt: 0,
@@ -749,6 +775,12 @@ fn filter(mode: DiscoveryMode) -> Result<Vec<libc::sock_filter>> {
         #[cfg(target_arch = "x86_64")]
         calls.extend([libc::SYS_access, libc::SYS_readlink]);
     }
+    #[cfg(feature = "mapping")]
+    if runtime {
+        calls.extend(runtime::additional_syscalls());
+    }
+    #[cfg(not(feature = "mapping"))]
+    let _ = runtime;
     for call in calls {
         rules.push(equal(u32::try_from(call)?));
         rules.push(statement(ret, libc::SECCOMP_RET_TRACE));
@@ -767,6 +799,8 @@ fn next_wait() -> nix::Result<WaitStatus> {
 }
 
 struct Pending {
+    #[cfg(feature = "mapping")]
+    runtime: Option<runtime::Call>,
     operation: Operation,
     path: Result<Option<PathBuf>>,
     flags: Result<Option<u64>>,
@@ -970,6 +1004,12 @@ impl<'a> Tracees<'a> {
         );
         // SAFETY: the kernel discriminant above identifies this union member.
         let event = unsafe { info.u.seccomp };
+        #[cfg(feature = "mapping")]
+        if observations.runtime.is_some() {
+            self.pending
+                .insert(pid, runtime::pending(pid, event.nr, event.args)?);
+            return self.resume(pid, None, true);
+        }
         let operation = Operation::decode(event.nr, event.args)
             .context("unhandled discovery syscall filter event")?;
         let flags = operation.open_flags(pid);
@@ -1001,6 +1041,8 @@ impl<'a> Tracees<'a> {
         self.pending.insert(
             pid,
             Pending {
+                #[cfg(feature = "mapping")]
+                runtime: None,
                 operation,
                 path,
                 flags,
@@ -1068,6 +1110,8 @@ impl<'a> Tracees<'a> {
                     self.pending.insert(
                         pid,
                         Pending {
+                            #[cfg(feature = "mapping")]
+                            runtime: None,
                             operation,
                             path,
                             flags,
@@ -1158,19 +1202,13 @@ impl<'a> Tracees<'a> {
             return Ok(());
         };
         if info.op == libc::PTRACE_SYSCALL_INFO_EXIT {
-            let Pending {
-                operation,
-                path,
-                flags,
-            } = self
+            let pending = self
                 .pending
                 .remove(&pid)
                 .context("missing discovery syscall entry")?;
             // SAFETY: the kernel reports an exit event.
             let exit = unsafe { info.u.exit };
-            if exit.is_error == 0 {
-                observations.successful(pid, operation, path?, flags?)?;
-            }
+            observations.syscall(pid, pending, exit.sval, exit.is_error != 0)?;
             self.resume(pid, None, false)?;
         } else {
             self.resume(pid, None, true)?;
@@ -1389,6 +1427,8 @@ impl DescriptorOrigins {
 }
 
 struct Observations<'a> {
+    #[cfg(feature = "mapping")]
+    runtime: Option<runtime::Receipt>,
     private: &'a Path,
     excluded: BTreeSet<PathBuf>,
     writable: BTreeSet<PathBuf>,
@@ -1536,6 +1576,8 @@ impl Observations<'_> {
                 }
             }
             Operation::Execute(_) => {}
+            #[cfg(feature = "mapping")]
+            Operation::RuntimeOnly(_) => witness.invalidate(),
         }
     }
 
@@ -1567,6 +1609,10 @@ impl Observations<'_> {
     }
 
     fn executed(&mut self, pid: Pid, operand: Option<PathBuf>) -> Result<()> {
+        #[cfg(feature = "mapping")]
+        if let Some(receipt) = &mut self.runtime {
+            return receipt.executed(pid, operand);
+        }
         if self.mode == DiscoveryMode::SelectExecutable && self.paths.first_followup_exec.is_some()
         {
             return Ok(());
@@ -1639,6 +1685,11 @@ impl Observations<'_> {
     /// already known. Include surviving possible inputs without declaring a
     /// write successful. A dead task cannot consume its returned stat buffer.
     fn interrupted(&mut self, pending: Pending) {
+        #[cfg(feature = "mapping")]
+        if let Some(receipt) = &mut self.runtime {
+            receipt.interrupted(pending);
+            return;
+        }
         self.invalidate_witness();
         if let Err(error) = self.retain_interrupted(pending) {
             self.incomplete.get_or_insert(error);
@@ -1695,6 +1746,18 @@ impl Observations<'_> {
                     });
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn syscall(&mut self, pid: Pid, pending: Pending, result: i64, failed: bool) -> Result<()> {
+        #[cfg(feature = "mapping")]
+        if let Some(receipt) = &mut self.runtime {
+            return receipt.syscall(pid, pending, result, failed);
+        }
+        let _ = result;
+        if !failed {
+            self.successful(pid, pending.operation, pending.path?, pending.flags?)?;
         }
         Ok(())
     }
@@ -1813,12 +1876,24 @@ fn trace(
         tracees.validate_wait(status)?;
         match status {
             WaitStatus::Exited(pid, code) => {
+                #[cfg(feature = "mapping")]
+                if observations.runtime.is_some()
+                    && let Some(pending) = tracees.pending.remove(&pid)
+                {
+                    observations.interrupted(pending);
+                }
                 tracees.remove(pid);
                 if pid == root {
                     root_status = Some(std::process::ExitStatus::from_raw(code << 8));
                 }
             }
             WaitStatus::Signaled(pid, signal, core) => {
+                #[cfg(feature = "mapping")]
+                if observations.runtime.is_some()
+                    && let Some(pending) = tracees.pending.remove(&pid)
+                {
+                    observations.interrupted(pending);
+                }
                 tracees.remove(pid);
                 if pid == root {
                     root_status = Some(std::process::ExitStatus::from_raw(
@@ -1913,7 +1988,7 @@ pub fn query(
 }
 
 fn configure_tracer(command: &mut Command, mode: DiscoveryMode) -> Result<()> {
-    let rules = filter(mode)?;
+    let rules = filter(mode, false)?;
     let count = u16::try_from(rules.len())?;
     // SAFETY: the pre-exec closure only invokes kernel syscalls; the filter
     // storage is inherited by fork and remains live through installation.
@@ -1985,6 +2060,8 @@ fn query_on_tracer(
     let stdout = child.stdout.take().context("missing discovery stdout")?;
     let stderr = child.stderr.take().context("missing discovery stderr")?;
     let mut observations = Observations {
+        #[cfg(feature = "mapping")]
+        runtime: None,
         private: &private,
         excluded,
         writable: BTreeSet::new(),
@@ -2926,6 +3003,8 @@ fn interrupted_exit_retains_inputs_without_inventing_writes() -> Result<()> {
     let input = root.path().join("input");
     fs::write(&input, b"input")?;
     let pending = |flags| Pending {
+        #[cfg(feature = "mapping")]
+        runtime: None,
         operation: Operation::Open {
             path: PathArgument::Descriptor(0),
             flags,
@@ -2934,6 +3013,8 @@ fn interrupted_exit_retains_inputs_without_inventing_writes() -> Result<()> {
         flags: Ok(Some(flags)),
     };
     let mut observations = Observations {
+        #[cfg(feature = "mapping")]
+        runtime: None,
         private: &private,
         excluded: BTreeSet::new(),
         writable: BTreeSet::new(),

@@ -53,8 +53,12 @@ pub fn elf_interpreter<'data, R: object::read::ReadRef<'data>>(
 /// # Errors
 /// Returns an error if the file cannot be read or its shebang is malformed.
 pub fn script_interpreter(path: &Path) -> Result<Option<PathBuf>> {
+    script_interpreter_reader(fs::File::open(path)?)
+}
+
+pub(crate) fn script_interpreter_reader(reader: impl Read) -> Result<Option<PathBuf>> {
     let mut prefix = Vec::new();
-    fs::File::open(path)?.take(256).read_to_end(&mut prefix)?;
+    reader.take(256).read_to_end(&mut prefix)?;
     let Some(line) = prefix.strip_prefix(b"#!") else {
         return Ok(None);
     };

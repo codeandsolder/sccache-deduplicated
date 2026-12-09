@@ -1,0 +1,671 @@
+//! Observation of actual worker execution, using the existing discovery
+//! tracer, process ownership and cancellation. The filter starts inside
+//! Bubblewrap, after namespace construction, not before the launcher's exec.
+
+use super::{
+    DiscoveryMode, Observations, Operation, PathArgument, Pending, QueryMonitor, SyscallArguments,
+    Tracees, descriptor_path, filter, read_bytes, trace,
+};
+use crate::{
+    Checkpoint,
+    runtime_receipt::{
+        DirectoryEntry, LookupKind, LookupOutcome, MutationKind, ObservedPath, RuntimeObservation,
+        RuntimeReceipt,
+    },
+};
+use anyhow::{Context, Result, ensure};
+use bincode::Options as _;
+use nix::{sys::ptrace, unistd::Pid};
+use rustix::fs::{Mode, OFlags, ResolveFlags, open, openat2};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File},
+    io::{Seek, Write},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
+    sync::mpsc::{self, RecvTimeoutError},
+    time::Duration,
+};
+
+pub(super) fn additional_syscalls() -> Vec<libc::c_long> {
+    let mut calls = vec![
+        libc::SYS_execve,
+        libc::SYS_getdents64,
+        libc::SYS_chdir,
+        libc::SYS_fchdir,
+        libc::SYS_statfs,
+        libc::SYS_fstatfs,
+        libc::SYS_mkdirat,
+        libc::SYS_unlinkat,
+        libc::SYS_renameat,
+        libc::SYS_renameat2,
+        libc::SYS_linkat,
+        libc::SYS_symlinkat,
+        libc::SYS_truncate,
+        libc::SYS_ftruncate,
+        libc::SYS_fchmod,
+        libc::SYS_fchmodat,
+        libc::SYS_fchown,
+        libc::SYS_fchownat,
+        libc::SYS_utimensat,
+        // These interfaces can perform filesystem work without the pathname
+        // and descriptor evidence collected by this tracer.
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
+        libc::SYS_open_by_handle_at,
+        libc::SYS_name_to_handle_at,
+        libc::SYS_mount,
+        libc::SYS_move_mount,
+        libc::SYS_open_tree,
+        libc::SYS_chroot,
+        libc::SYS_pivot_root,
+        libc::SYS_setns,
+        libc::SYS_unshare,
+    ];
+    #[cfg(target_arch = "x86_64")]
+    calls.extend([
+        libc::SYS_getdents,
+        libc::SYS_mkdir,
+        libc::SYS_rmdir,
+        libc::SYS_unlink,
+        libc::SYS_rename,
+        libc::SYS_link,
+        libc::SYS_symlink,
+        libc::SYS_chmod,
+        libc::SYS_chown,
+        libc::SYS_lchown,
+        libc::SYS_utime,
+        libc::SYS_utimes,
+    ]);
+    calls
+}
+
+#[derive(Clone, Copy)]
+enum DirectoryFormat {
+    Native64,
+    #[cfg(target_arch = "x86_64")]
+    Legacy,
+}
+
+enum CallKind {
+    Lookup(LookupKind),
+    Directory {
+        buffer: usize,
+        format: DirectoryFormat,
+    },
+    Mutation {
+        kind: MutationKind,
+        target: Result<Option<PathBuf>>,
+    },
+    Unsupported(u64),
+}
+
+pub(super) struct Call {
+    kind: CallKind,
+}
+
+fn path_bytes(path: &Path) -> Result<ObservedPath> {
+    ObservedPath::new(path.as_os_str().as_bytes().to_vec())
+}
+
+fn directory_descriptor(pid: Pid, fd: i32) -> Result<PathBuf> {
+    descriptor_path(pid, fd)?.context("missing runtime directory descriptor")
+}
+
+/// openat2 with IN_ROOT reinterprets even an absolute name under dirfd.
+/// Preserve the original scalar resolve flags, not the userspace pointer.
+fn openat2_path(pid: Pid, path: PathArgument, resolve: u64) -> Result<Option<PathBuf>> {
+    if resolve & libc::RESOLVE_IN_ROOT == 0 {
+        return path.resolve(pid);
+    }
+    let PathArgument::Name { dir, address } = path else {
+        anyhow::bail!("openat2 requires a pathname");
+    };
+    let name = super::read_path(pid, address)?;
+    let base = directory_descriptor(pid, dir)?;
+    Ok(Some(if name.is_absolute() {
+        base.join(name.strip_prefix("/")?)
+    } else {
+        base.join(name)
+    }))
+}
+
+fn lookup_kind(
+    operation: Operation,
+    number: libc::c_long,
+    args: &SyscallArguments,
+    resolve: u64,
+    flags: Option<u64>,
+) -> LookupKind {
+    match operation {
+        Operation::Open { .. } | Operation::OpenAt2 { .. } => LookupKind::Open {
+            flags: flags.unwrap_or_default(),
+            resolve,
+        },
+        Operation::Readlink { capacity, .. } => LookupKind::Readlink { capacity },
+        Operation::Access { mode, flags, .. } => LookupKind::Access { mode, flags },
+        Operation::Execute(_) => LookupKind::Execute {
+            flags: if number == libc::SYS_execveat {
+                args.0[4]
+            } else {
+                0
+            },
+        },
+        Operation::Metadata { .. } => {
+            #[cfg(target_arch = "x86_64")]
+            if number == libc::SYS_lstat {
+                return LookupKind::Metadata {
+                    flags: libc::AT_SYMLINK_NOFOLLOW as u64,
+                    mask: u64::MAX,
+                };
+            }
+            let (flags, mask) = match number {
+                libc::SYS_newfstatat => (args.0[3], u64::MAX),
+                libc::SYS_statx => (args.0[2], args.0[3]),
+                _ => (0, u64::MAX),
+            };
+            LookupKind::Metadata { flags, mask }
+        }
+        Operation::RuntimeOnly(_) => LookupKind::Filesystem,
+    }
+}
+
+fn mutation(
+    pid: Pid,
+    kind: MutationKind,
+    path: PathArgument,
+    target: Option<PathArgument>,
+) -> (PathArgument, CallKind) {
+    (
+        path,
+        CallKind::Mutation {
+            kind,
+            target: target
+                .map(|target| target.resolve(pid))
+                .transpose()
+                .map(Option::flatten),
+        },
+    )
+}
+
+fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathArgument, CallKind) {
+    use MutationKind as M;
+    let lookup = |path, kind| (path, CallKind::Lookup(kind));
+    let single = |path, kind| mutation(pid, kind, path, None);
+    let pair = |path, target, kind| mutation(pid, kind, path, Some(target));
+    #[cfg(target_arch = "x86_64")]
+    match number {
+        libc::SYS_getdents => {
+            return (
+                args.fd(0),
+                CallKind::Directory {
+                    buffer: args.address(1),
+                    format: DirectoryFormat::Legacy,
+                },
+            );
+        }
+        libc::SYS_mkdir => return single(args.named(0), M::CreateDirectory),
+        libc::SYS_rmdir | libc::SYS_unlink => return single(args.named(0), M::Remove),
+        libc::SYS_rename => return pair(args.named(0), args.named(1), M::Rename { flags: 0 }),
+        libc::SYS_link => return pair(args.named(0), args.named(1), M::Hardlink { flags: 0 }),
+        libc::SYS_symlink => return single(args.named(1), M::Symlink),
+        libc::SYS_chmod
+        | libc::SYS_chown
+        | libc::SYS_lchown
+        | libc::SYS_utime
+        | libc::SYS_utimes => return single(args.named(0), M::Metadata),
+        _ => {}
+    }
+    match number {
+        libc::SYS_getdents64 => (
+            args.fd(0),
+            CallKind::Directory {
+                buffer: args.address(1),
+                format: DirectoryFormat::Native64,
+            },
+        ),
+        libc::SYS_chdir => lookup(args.named(0), LookupKind::ChangeDirectory),
+        libc::SYS_fchdir => lookup(args.fd(0), LookupKind::ChangeDirectory),
+        libc::SYS_statfs => lookup(args.named(0), LookupKind::Filesystem),
+        libc::SYS_fstatfs => lookup(args.fd(0), LookupKind::Filesystem),
+        libc::SYS_mkdirat => single(args.at(0, 1), M::CreateDirectory),
+        libc::SYS_unlinkat => single(args.at(0, 1), M::Remove),
+        libc::SYS_renameat => pair(args.at(0, 1), args.at(2, 3), M::Rename { flags: 0 }),
+        libc::SYS_renameat2 => pair(args.at(0, 1), args.at(2, 3), M::Rename { flags: args.0[4] }),
+        libc::SYS_linkat => pair(
+            args.at(0, 1),
+            args.at(2, 3),
+            M::Hardlink { flags: args.0[4] },
+        ),
+        libc::SYS_symlinkat => single(args.at(1, 2), M::Symlink),
+        libc::SYS_truncate => single(args.named(0), M::Truncate),
+        libc::SYS_ftruncate => single(args.fd(0), M::Truncate),
+        libc::SYS_fchmod | libc::SYS_fchown => single(args.fd(0), M::Metadata),
+        libc::SYS_fchmodat | libc::SYS_fchownat | libc::SYS_utimensat => {
+            single(args.at(0, 1), M::Metadata)
+        }
+        _ => (
+            PathArgument::Descriptor(-1),
+            CallKind::Unsupported(number.cast_unsigned()),
+        ),
+    }
+}
+
+pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
+    let args = SyscallArguments(raw);
+    let number = libc::c_long::try_from(number)?;
+    let (operation, path, flags, kind) =
+        if let Some(operation) = Operation::decode(number.cast_unsigned(), raw) {
+            let flags = operation.open_flags(pid);
+            let resolve = match operation {
+                Operation::OpenAt2 { how, .. } => how
+                    .checked_add(16)
+                    .context("openat2 argument overflow")
+                    .and_then(|address| read_bytes::<8>(pid, address).map(u64::from_ne_bytes)),
+                _ => Ok(0),
+            };
+            let kind = lookup_kind(
+                operation,
+                number,
+                &args,
+                resolve.as_ref().copied().unwrap_or_default(),
+                flags.as_ref().ok().copied().flatten(),
+            );
+            let path = resolve.and_then(|resolve| openat2_path(pid, operation.path(), resolve));
+            (operation, path, flags, CallKind::Lookup(kind))
+        } else {
+            let (operand, kind) = extra_call(pid, number, &args);
+            (
+                Operation::RuntimeOnly(operand),
+                operand.resolve(pid),
+                Ok(None),
+                kind,
+            )
+        };
+    Ok(Pending {
+        runtime: Some(Call { kind }),
+        operation,
+        path,
+        flags,
+    })
+}
+
+pub(super) struct Receipt {
+    observations: Vec<RuntimeObservation>,
+    remaining: u64,
+    compiler_exec: bool,
+    interrupted: bool,
+}
+
+impl Receipt {
+    fn new(limit: u64) -> Result<Self> {
+        // A fixed-width vector length is part of the receipt wire encoding.
+        Ok(Self {
+            observations: Vec::new(),
+            remaining: limit
+                .checked_sub(8)
+                .context("runtime receipt limit too small")?,
+            compiler_exec: false,
+            interrupted: false,
+        })
+    }
+
+    fn record(&mut self, observation: RuntimeObservation) -> Result<()> {
+        let size = sccache_binary_codec::encoding().serialized_size(&observation)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(size)
+            .context("runtime dependency receipt exceeds budget")?;
+        self.observations.push(observation);
+        Ok(())
+    }
+
+    pub(super) fn interrupted(&mut self, pending: Pending) {
+        if pending.runtime.is_some() {
+            self.interrupted = true;
+        }
+    }
+
+    fn finish(self) -> Result<RuntimeReceipt> {
+        ensure!(
+            self.compiler_exec,
+            "runtime observation did not reach compiler exec"
+        );
+        ensure!(
+            !self.interrupted,
+            "runtime observation lost syscall outcome"
+        );
+        Ok(RuntimeReceipt {
+            observations: self.observations,
+        })
+    }
+
+    fn read_tracee(&self, pid: Pid, address: usize, size: usize) -> Result<Vec<u8>> {
+        ensure!(
+            u64::try_from(size)? <= self.remaining,
+            "runtime observation exceeds receipt budget"
+        );
+        let mut bytes = vec![0; size];
+        if size != 0 {
+            use nix::sys::uio::{RemoteIoVec, process_vm_readv};
+            let actual = process_vm_readv(
+                pid,
+                &mut [std::io::IoSliceMut::new(&mut bytes)],
+                &[RemoteIoVec {
+                    base: address,
+                    len: size,
+                }],
+            )?;
+            ensure!(actual == size, "truncated runtime tracee buffer");
+        }
+        Ok(bytes)
+    }
+
+    fn outcome(
+        &self,
+        pid: Pid,
+        pending: &Pending,
+        result: i64,
+        failed: bool,
+    ) -> Result<LookupOutcome> {
+        if failed {
+            return Ok(LookupOutcome::Error(i32::try_from(
+                result.checked_neg().context("invalid runtime errno")?,
+            )?));
+        }
+        // A successful open proves the flags were readable at syscall entry.
+        pending
+            .flags
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+        let resolved = if matches!(
+            pending.operation,
+            Operation::Open { .. } | Operation::OpenAt2 { .. }
+        ) {
+            descriptor_path(pid, i32::try_from(result)?)?
+                .as_deref()
+                .map(path_bytes)
+                .transpose()?
+        } else {
+            None
+        };
+        let link = if let Operation::Readlink {
+            buffer, capacity, ..
+        } = pending.operation
+        {
+            let size = usize::try_from(result)?;
+            ensure!(u64::try_from(size)? <= capacity, "invalid readlink result");
+            Some(self.read_tracee(pid, buffer, size)?)
+        } else {
+            None
+        };
+        Ok(LookupOutcome::Success { resolved, link })
+    }
+
+    pub(super) fn syscall(
+        &mut self,
+        pid: Pid,
+        mut pending: Pending,
+        result: i64,
+        failed: bool,
+    ) -> Result<()> {
+        let call = pending
+            .runtime
+            .take()
+            .context("missing runtime syscall entry")?;
+        if let CallKind::Unsupported(number) = call.kind {
+            ensure!(
+                failed,
+                "unmodeled runtime filesystem syscall succeeded: {number}"
+            );
+            return Ok(());
+        }
+        let path = match &pending.path {
+            Ok(Some(path)) => path_bytes(path)?,
+            // Non-filesystem descriptors (pipes, sockets) are not inputs.
+            Ok(None) if matches!(pending.operation.path(), PathArgument::Descriptor(_)) => {
+                return Ok(());
+            }
+            // Invalid userspace pointers and invalid descriptors don't
+            // perform a filesystem lookup. Never erase a real ENOENT.
+            _ if failed
+                && (result == -i64::from(libc::EFAULT) || result == -i64::from(libc::EBADF)) =>
+            {
+                return Ok(());
+            }
+            _ => anyhow::bail!(
+                "runtime syscall has no reconstructible pathname: {:?}",
+                pending.path
+            ),
+        };
+        let outcome = self.outcome(pid, &pending, result, failed)?;
+        match call.kind {
+            CallKind::Lookup(kind) => self.record(RuntimeObservation::Lookup {
+                path,
+                kind,
+                outcome,
+            }),
+            CallKind::Directory { buffer, format } if !failed => {
+                let bytes = self.read_tracee(pid, buffer, usize::try_from(result)?)?;
+                let entries = directory_entries(&bytes, format)?;
+                self.record(RuntimeObservation::Directory {
+                    path,
+                    entries,
+                    end: bytes.is_empty(),
+                })
+            }
+            CallKind::Directory { .. } => self.record(RuntimeObservation::Lookup {
+                path,
+                kind: LookupKind::Enumerate,
+                outcome,
+            }),
+            CallKind::Mutation { kind, target } => {
+                let target = target?.as_deref().map(path_bytes).transpose()?;
+                self.record(RuntimeObservation::Mutation {
+                    path,
+                    target,
+                    kind,
+                    outcome,
+                })
+            }
+            CallKind::Unsupported(_) => anyhow::bail!("unreachable runtime syscall class"),
+        }
+    }
+
+    pub(super) fn executed(&mut self, pid: Pid, operand: Option<PathBuf>) -> Result<()> {
+        let Some(path) = operand else {
+            ensure!(
+                !self.compiler_exec,
+                "unobserved runtime executable transition"
+            );
+            return Ok(());
+        };
+        self.compiler_exec = true;
+        let image = fs::read_link(format!("/proc/{pid}/exe"))?;
+        let cwd = directory_descriptor(pid, libc::AT_FDCWD)?;
+        let chain = executed_chain(pid, &path, &cwd)?;
+        let interpreter = super::executable::elf_interpreter(pid)?.map(|path| cwd.join(path));
+        self.record(RuntimeObservation::Executed {
+            path: path_bytes(&path)?,
+            image: path_bytes(&image)?,
+            chain,
+            interpreter: interpreter.as_deref().map(path_bytes).transpose()?,
+        })
+    }
+}
+
+/// Resolve shebang dependencies relative to the actual tracee root. Opening
+/// /proc/pid/root/<name> with ordinary open would follow absolute symlinks
+/// into the observer's namespace instead.
+fn executed_chain(pid: Pid, invoked: &Path, cwd: &Path) -> Result<Vec<ObservedPath>> {
+    let root = open(
+        format!("/proc/{pid}/root"),
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let image = fs::metadata(format!("/proc/{pid}/exe"))?;
+    let mut path = invoked.to_owned();
+    let mut chain = Vec::new();
+    loop {
+        let entry = path_bytes(&path)?;
+        ensure!(
+            !chain.contains(&entry) && chain.len() < 8,
+            "invalid runtime interpreter chain"
+        );
+        chain.push(entry);
+        let file = File::from(openat2(
+            &root,
+            &path,
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        )?);
+        let metadata = file.metadata()?;
+        if metadata.dev() == image.dev() && metadata.ino() == image.ino() {
+            return Ok(chain);
+        }
+        let interpreter = crate::executable::script_interpreter_reader(file)?
+            .context("unmodeled runtime executable format")?;
+        path = cwd.join(interpreter);
+    }
+}
+
+/// Parse the actual bytes returned by getdents, including order and EOF.
+fn directory_entries(mut bytes: &[u8], format: DirectoryFormat) -> Result<Vec<DirectoryEntry>> {
+    let mut entries = Vec::new();
+    while !bytes.is_empty() {
+        let length = usize::from(u16::from_ne_bytes(
+            bytes
+                .get(16..18)
+                .context("truncated directory record")?
+                .try_into()?,
+        ));
+        let record = bytes
+            .get(..length)
+            .context("invalid directory record length")?;
+        let (kind, name) = match format {
+            DirectoryFormat::Native64 => (
+                *record.get(18).context("missing directory entry type")?,
+                record.get(19..).context("missing directory entry name")?,
+            ),
+            #[cfg(target_arch = "x86_64")]
+            DirectoryFormat::Legacy => (
+                *record.last().context("missing directory entry type")?,
+                record
+                    .get(18..length.saturating_sub(1))
+                    .context("missing directory entry name")?,
+            ),
+        };
+        let end = name
+            .iter()
+            .position(|byte| *byte == 0)
+            .context("unterminated directory entry name")?;
+        ensure!(
+            end > 0 && !name[..end].contains(&b'/'),
+            "invalid directory entry name"
+        );
+        entries.push(DirectoryEntry {
+            name: name[..end].to_vec(),
+            kind,
+        });
+        bytes = &bytes[length..];
+    }
+    Ok(entries)
+}
+
+/// Create the observation filter for installation after sandbox setup.
+///
+/// # Errors
+/// Filter generation or private descriptor I/O failed.
+pub fn filter_file(private: &Path) -> Result<File> {
+    let mut file = tempfile::tempfile_in(private)?;
+    for instruction in filter(DiscoveryMode::Observe, true)? {
+        file.write_all(&instruction.code.to_ne_bytes())?;
+        file.write_all(&[instruction.jt, instruction.jf])?;
+        file.write_all(&instruction.k.to_ne_bytes())?;
+    }
+    file.rewind()?;
+    Ok(file)
+}
+
+fn observe_on_tracer(
+    mut command: Command,
+    monitor: &QueryMonitor,
+    limit: u64,
+) -> Result<(ExitStatus, RuntimeReceipt)> {
+    let receipt = Receipt::new(limit)?;
+    // SAFETY: only PTRACE_TRACEME is called before launcher exec. The
+    // syscall filter is installed by Bubblewrap after namespace setup.
+    unsafe {
+        command.pre_exec(|| ptrace::traceme().map_err(std::io::Error::from));
+    }
+    let child = command.spawn()?;
+    let root = Pid::from_raw(i32::try_from(child.id())?);
+    let mut tracees = Tracees::new(monitor);
+    tracees.insert(root)?;
+    let mut observations = Observations {
+        runtime: Some(receipt),
+        private: Path::new("/"),
+        excluded: BTreeSet::new(),
+        writable: BTreeSet::new(),
+        physical_metadata: Default::default(),
+        descriptor_origins: Default::default(),
+        paths: Default::default(),
+        incomplete: None,
+        mode: DiscoveryMode::Observe,
+    };
+    let status = trace(root, &mut observations, &mut tracees)?;
+    let receipt = observations
+        .runtime
+        .take()
+        .context("missing runtime receipt")?
+        .finish()?;
+    Ok((status, receipt))
+}
+
+/// Observe a command with an already installed sandbox observation filter.
+///
+/// The caller owns redirected diagnostics and the absolute execution
+/// deadline. This function owns the tracee tree and joins it on all paths.
+///
+/// # Errors
+/// Setup, tracing, incomplete receipt, cancellation, or receipt budget failure.
+pub fn observe_command(
+    command: Command,
+    limit: u64,
+    check: &mut Checkpoint<'_>,
+) -> Result<(ExitStatus, RuntimeReceipt)> {
+    check()?;
+    let monitor = QueryMonitor::new()?;
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let monitor = &monitor;
+        let tracer = std::thread::Builder::new()
+            .name("runtime-observer".into())
+            .spawn_scoped(scope, move || {
+                let result = observe_on_tracer(command, monitor, limit);
+                let _ = send.send(result);
+            })?;
+        let result = loop {
+            match receive.recv_timeout(Duration::from_millis(20)) {
+                Ok(result) => break result,
+                Err(RecvTimeoutError::Disconnected) => {
+                    break Err(anyhow::anyhow!("runtime observation tracer terminated"));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Err(error) = check() {
+                        monitor.stop();
+                        break Err(error);
+                    }
+                }
+            }
+        };
+        tracer
+            .join()
+            .map_err(|_| anyhow::anyhow!("runtime observation tracer panicked"))?;
+        check()?;
+        result
+    })
+}

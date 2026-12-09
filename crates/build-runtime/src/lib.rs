@@ -66,6 +66,8 @@ pub enum DiscoveryMode {
 #[cfg(all(target_os = "linux", feature = "normalized-discovery"))]
 pub mod executable;
 
+pub mod runtime_receipt;
+
 pub mod analytics;
 pub use analytics::{
     AdmissionStats, ManifestStatus, ResultCatalogStats, SessionStatus, TicketStatus,
@@ -220,6 +222,15 @@ pub use checkpoint::Checkpoint;
 mod execution;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub mod sandbox;
+#[cfg(all(
+    target_os = "linux",
+    feature = "store",
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use execution::{ObservedExecution, execute_observed};
+
 #[cfg(all(target_os = "linux", feature = "store"))]
 pub use execution::{
     CapturedExecution, CompilerCgroup, EarlyArtifact, EarlyArtifactObserver, ExecutionObserver,

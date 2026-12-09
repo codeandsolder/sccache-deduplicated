@@ -1104,43 +1104,79 @@ struct ProcessResult {
     stderr: File,
 }
 
-struct ChildExecution {
-    child: RunningChild,
+struct ChildLaunch {
+    command: std::process::Command,
+    files: ChildFiles,
+}
+
+struct ChildFiles {
     stdout: File,
     stderr: File,
     sandbox_status: File,
 }
 
-impl ChildExecution {
-    fn start(
+impl ChildLaunch {
+    fn new(
         plan: &SandboxPlan,
         stdin: Stdio,
         invocation: &SandboxInvocation,
         policy: &ExecutionPolicy,
         check: &mut Checkpoint<'_>,
+        observe: bool,
     ) -> Result<Self> {
-        let stdout = tempfile::tempfile_in(&policy.scratch)?;
-        let stderr = tempfile::tempfile_in(&policy.scratch)?;
-        let sandbox_status = tempfile::tempfile_in(&policy.scratch)?;
+        let files = ChildFiles {
+            stdout: tempfile::tempfile_in(&policy.scratch)?,
+            stderr: tempfile::tempfile_in(&policy.scratch)?,
+            sandbox_status: tempfile::tempfile_in(&policy.scratch)?,
+        };
         check()?;
-        let mut command =
-            plan.command(&policy.bubblewrap, invocation, sandbox_status.try_clone()?)?;
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let mut command = if observe {
+            plan.observation_command(
+                &policy.bubblewrap,
+                invocation,
+                files.sandbox_status.try_clone()?,
+                crate::discovery::runtime::filter_file(&policy.scratch)?,
+            )?
+        } else {
+            plan.command(
+                &policy.bubblewrap,
+                invocation,
+                files.sandbox_status.try_clone()?,
+            )?
+        };
+        #[cfg(not(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let mut command = {
+            ensure!(
+                !observe,
+                "runtime dependency observation is unsupported on this worker ABI"
+            );
+            plan.command(
+                &policy.bubblewrap,
+                invocation,
+                files.sandbox_status.try_clone()?,
+            )?
+        };
         command
             .stdin(stdin)
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?);
+            .stdout(files.stdout.try_clone()?)
+            .stderr(files.stderr.try_clone()?);
         if let Some(cgroup) = &policy.compiler_cgroup {
             cgroup.attach(&mut command)?;
         }
-        let child = RunningChild(command.spawn()?);
-        Ok(Self {
-            child,
-            stdout,
-            stderr,
-            sandbox_status,
-        })
+        Ok(Self { command, files })
     }
+}
 
+impl ChildFiles {
     fn finish(mut self, status: ExitStatus, check: &mut Checkpoint<'_>) -> Result<ProcessResult> {
         self.sandbox_status.rewind()?;
         if let Err(error) = crate::sandbox::verify_status(self.sandbox_status, status) {
@@ -1163,6 +1199,28 @@ impl ChildExecution {
     }
 }
 
+struct ChildExecution {
+    child: RunningChild,
+    files: ChildFiles,
+}
+
+impl ChildExecution {
+    fn start(
+        plan: &SandboxPlan,
+        stdin: Stdio,
+        invocation: &SandboxInvocation,
+        policy: &ExecutionPolicy,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<Self> {
+        let ChildLaunch { mut command, files } =
+            ChildLaunch::new(plan, stdin, invocation, policy, check, false)?;
+        Ok(Self {
+            child: RunningChild(command.spawn()?),
+            files,
+        })
+    }
+}
+
 fn run_child(
     plan: &SandboxPlan,
     stdin: Stdio,
@@ -1175,8 +1233,8 @@ fn run_child(
     let mut execution = ChildExecution::start(plan, stdin, invocation, policy, check)?;
     let status = execution
         .child
-        .wait(deadline, &execution.stderr, early, check)?;
-    execution.finish(status, check)
+        .wait(deadline, &execution.files.stderr, early, check)?;
+    execution.files.finish(status, check)
 }
 
 /// Execute the real linker with the compiler's live writable mounts.
@@ -1346,13 +1404,13 @@ fn run_live_child(
     };
     let status = execution.child.wait_with(
         deadline,
-        &execution.stderr,
+        &execution.files.stderr,
         early,
         check,
         Some(&mut relay),
         &mut resolve,
     )?;
-    let result = execution.finish(status, check)?;
+    let result = execution.files.finish(status, check)?;
     context.late.into_inner().finish(check)?;
     Ok(result)
 }
@@ -1393,7 +1451,7 @@ pub fn execute(
         budget,
         &mut progress,
         observer,
-        None,
+        ExecutionMode::Plain,
     )
 }
 
@@ -1431,8 +1489,98 @@ pub fn execute_with_linker(
         budget,
         &mut progress,
         observer,
-        Some(linker),
+        ExecutionMode::Link(linker),
     )
+}
+
+enum ExecutionMode<'a, 'b> {
+    Plain,
+    Link(&'a mut LiveLinker<'b>),
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    Observed {
+        limit: u64,
+        receipt: &'a mut Option<crate::runtime_receipt::RuntimeReceipt>,
+    },
+}
+
+/// A provisional execution. Its output descriptors stay private until the
+/// caller has established the complete dependency closure.
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub struct ObservedExecution {
+    captured: CapturedExecution,
+    receipt: crate::runtime_receipt::RuntimeReceipt,
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl ObservedExecution {
+    /// Actual compiler exit status, even when input discovery is incomplete.
+    #[must_use = "the caller needs to distinguish compiler and observation failure"]
+    pub const fn status(&self) -> ExitStatus {
+        self.captured.status()
+    }
+
+    /// The caller must validate these observations before permitting reuse.
+    #[must_use = "the receipt is needed for dependency closure validation"]
+    pub const fn receipt(&self) -> &crate::runtime_receipt::RuntimeReceipt {
+        &self.receipt
+    }
+}
+
+/// Run the actual isolated compiler with provisional outputs and observations.
+///
+/// No early artifact or cache manifest can escape through this API.
+///
+/// # Errors
+/// Invalid specification, execution or observation failure.
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn execute_observed(
+    spec: &ExecutionSpec,
+    store: &NativeStore,
+    policy: &ExecutionPolicy,
+    inputs: &[Arc<TreeLease>],
+    receipt_limit: u64,
+    mut progress: impl FnMut() -> Result<()>,
+    phase: impl FnMut(ExecutionPhase),
+) -> Result<ObservedExecution> {
+    ensure!(
+        spec.late_link.is_none(),
+        "observed execution requires separate linker continuation integration"
+    );
+    let mut receipt = None;
+    let budget = Some(store.reserve_staging(0)?);
+    let captured = execute_inner(
+        spec,
+        store,
+        policy,
+        inputs,
+        budget,
+        &mut progress,
+        ExecutionObserver { phase, early: None },
+        ExecutionMode::Observed {
+            limit: receipt_limit,
+            receipt: &mut receipt,
+        },
+    )?;
+    Ok(ObservedExecution {
+        captured,
+        receipt: receipt.context("missing completed runtime receipt")?,
+    })
 }
 
 #[expect(
@@ -1447,7 +1595,7 @@ fn execute_inner(
     budget: Option<StageBudget>,
     progress: &mut dyn FnMut() -> Result<()>,
     observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
-    linker: Option<&mut LiveLinker<'_>>,
+    mode: ExecutionMode<'_, '_>,
 ) -> Result<CapturedExecution> {
     let ExecutionObserver { mut phase, early } = observer;
     let started = Instant::now();
@@ -1496,8 +1644,8 @@ fn execute_inner(
     let running = Instant::now();
     phase(ExecutionPhase::Process);
     let stdin = std::mem::replace(&mut build.stdin, Stdio::null());
-    let process_result = match linker {
-        Some(linker) => run_live_child(
+    let process_result = match mode {
+        ExecutionMode::Link(linker) => run_live_child(
             &build,
             store,
             stdin,
@@ -1508,7 +1656,7 @@ fn execute_inner(
             linker,
             early.as_mut(),
         )?,
-        None => run_child(
+        ExecutionMode::Plain => run_child(
             &build.plan,
             stdin,
             &build.invocation,
@@ -1517,6 +1665,29 @@ fn execute_inner(
             &mut check,
             early.as_mut(),
         )?,
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        ExecutionMode::Observed { limit, receipt } => {
+            ensure!(
+                early.is_none(),
+                "unvalidated execution cannot publish early artifacts"
+            );
+            let ChildLaunch { command, files } = ChildLaunch::new(
+                &build.plan,
+                stdin,
+                &build.invocation,
+                policy,
+                &mut check,
+                true,
+            )?;
+            let (status, observed) =
+                crate::discovery::runtime::observe_command(command, limit, &mut check)?;
+            *receipt = Some(observed);
+            files.finish(status, &mut check)?
+        }
     };
     let process = running.elapsed();
     phase(ExecutionPhase::Capture);
