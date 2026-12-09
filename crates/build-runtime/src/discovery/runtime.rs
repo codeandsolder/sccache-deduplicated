@@ -1,6 +1,8 @@
 //! Observation of actual worker execution, using the existing discovery
-//! tracer, process ownership and cancellation. The filter starts inside
-//! Bubblewrap, after namespace construction, not before the launcher's exec.
+//! tracer, process ownership and cancellation.
+//!
+//! The filter starts inside Bubblewrap, after namespace construction, not
+//! before the launcher's exec.
 
 use super::{
     DiscoveryMode, Observations, Operation, PathArgument, Pending, QueryMonitor, SyscallArguments,
@@ -114,7 +116,7 @@ fn directory_descriptor(pid: Pid, fd: i32) -> Result<PathBuf> {
     descriptor_path(pid, fd)?.context("missing runtime directory descriptor")
 }
 
-/// openat2 with IN_ROOT reinterprets even an absolute name under dirfd.
+/// openat2 with `IN_ROOT` reinterprets even an absolute name under dirfd.
 /// Preserve the original scalar resolve flags, not the userspace pointer.
 fn openat2_path(pid: Pid, path: PathArgument, resolve: u64) -> Result<Option<PathBuf>> {
     if resolve & libc::RESOLVE_IN_ROOT == 0 {
@@ -256,34 +258,37 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
 pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
     let args = SyscallArguments(raw);
     let number = libc::c_long::try_from(number)?;
-    let (operation, path, flags, kind) =
-        if let Some(operation) = Operation::decode(number.cast_unsigned(), raw) {
-            let flags = operation.open_flags(pid);
-            let resolve = match operation {
-                Operation::OpenAt2 { how, .. } => how
-                    .checked_add(16)
-                    .context("openat2 argument overflow")
-                    .and_then(|address| read_bytes::<8>(pid, address).map(u64::from_ne_bytes)),
-                _ => Ok(0),
-            };
-            let kind = lookup_kind(
-                operation,
-                number,
-                &args,
-                resolve.as_ref().copied().unwrap_or_default(),
-                flags.as_ref().ok().copied().flatten(),
-            );
-            let path = resolve.and_then(|resolve| openat2_path(pid, operation.path(), resolve));
-            (operation, path, flags, CallKind::Lookup(kind))
-        } else {
-            let (operand, kind) = extra_call(pid, number, &args);
-            (
-                Operation::RuntimeOnly(operand),
-                operand.resolve(pid),
-                Ok(None),
-                kind,
-            )
-        };
+    let (operation, path, flags, kind) = Operation::decode(number.cast_unsigned(), raw)
+        .map_or_else(
+            || {
+                let (operand, kind) = extra_call(pid, number, &args);
+                (
+                    Operation::RuntimeOnly(operand),
+                    operand.resolve(pid),
+                    Ok(None),
+                    kind,
+                )
+            },
+            |operation| {
+                let flags = operation.open_flags(pid);
+                let resolve = match operation {
+                    Operation::OpenAt2 { how, .. } => how
+                        .checked_add(16)
+                        .context("openat2 argument overflow")
+                        .and_then(|address| read_bytes::<8>(pid, address).map(u64::from_ne_bytes)),
+                    _ => Ok(0),
+                };
+                let kind = lookup_kind(
+                    operation,
+                    number,
+                    &args,
+                    resolve.as_ref().copied().unwrap_or_default(),
+                    flags.as_ref().ok().copied().flatten(),
+                );
+                let path = resolve.and_then(|resolve| openat2_path(pid, operation.path(), resolve));
+                (operation, path, flags, CallKind::Lookup(kind))
+            },
+        );
     Ok(Pending {
         runtime: Some(Call { kind }),
         operation,
@@ -322,7 +327,7 @@ impl Receipt {
         Ok(())
     }
 
-    pub(super) fn interrupted(&mut self, pending: Pending) {
+    pub(super) fn interrupted(&mut self, pending: &Pending) {
         if pending.runtime.is_some() {
             self.interrupted = true;
         }
@@ -610,9 +615,9 @@ fn observe_on_tracer(
         private: Path::new("/"),
         excluded: BTreeSet::new(),
         writable: BTreeSet::new(),
-        physical_metadata: Default::default(),
-        descriptor_origins: Default::default(),
-        paths: Default::default(),
+        physical_metadata: std::collections::BTreeMap::new(),
+        descriptor_origins: super::DescriptorOrigins::default(),
+        paths: super::DiscoveryPaths::default(),
         incomplete: None,
         mode: DiscoveryMode::Observe,
     };

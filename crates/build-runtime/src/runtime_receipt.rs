@@ -1,4 +1,6 @@
-//! Evidence from the actual compiler namespace. An observation receipt is
+//! Evidence from the actual compiler namespace.
+//!
+//! An observation receipt is
 //! not a cache authorization: its consumer must resolve the observed names
 //! and outcomes against the caller's inputs, including absence and mutations.
 

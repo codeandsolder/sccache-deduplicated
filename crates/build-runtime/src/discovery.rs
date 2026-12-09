@@ -132,23 +132,23 @@ enum Operation {
 struct SyscallArguments([u64; 6]);
 
 impl SyscallArguments {
-    fn address(&self, n: usize) -> usize {
+    const fn address(&self, n: usize) -> usize {
         usize::from_ne_bytes(self.0[n].to_ne_bytes())
     }
 
-    fn descriptor(&self, n: usize) -> i32 {
+    const fn descriptor(&self, n: usize) -> i32 {
         let bytes = self.0[n].to_le_bytes();
         i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 
-    fn at(&self, dir: usize, name: usize) -> PathArgument {
+    const fn at(&self, dir: usize, name: usize) -> PathArgument {
         PathArgument::Name {
             dir: self.descriptor(dir),
             address: self.address(name),
         }
     }
 
-    fn named(&self, name: usize) -> PathArgument {
+    const fn named(&self, name: usize) -> PathArgument {
         PathArgument::Name {
             dir: libc::AT_FDCWD,
             address: self.address(name),
@@ -156,7 +156,7 @@ impl SyscallArguments {
     }
 
     #[cfg(feature = "mapping")]
-    fn fd(&self, n: usize) -> PathArgument {
+    const fn fd(&self, n: usize) -> PathArgument {
         PathArgument::Descriptor(self.descriptor(n))
     }
 }
@@ -674,6 +674,10 @@ const fn writable_open(flags: u64) -> bool {
         || flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one auditable syscall filter defines both discovery modes"
+)]
 fn filter(mode: DiscoveryMode, runtime: bool) -> Result<Vec<libc::sock_filter>> {
     let statement = |code, k| libc::sock_filter {
         code,
@@ -1687,7 +1691,7 @@ impl Observations<'_> {
     fn interrupted(&mut self, pending: Pending) {
         #[cfg(feature = "mapping")]
         if let Some(receipt) = &mut self.runtime {
-            receipt.interrupted(pending);
+            receipt.interrupted(&pending);
             return;
         }
         self.invalidate_witness();

@@ -1583,9 +1583,30 @@ pub fn execute_observed(
     })
 }
 
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn run_observed_child(
+    build: &PreparedBuild,
+    stdin: Stdio,
+    policy: &ExecutionPolicy,
+    limit: u64,
+    receipt: &mut Option<crate::runtime_receipt::RuntimeReceipt>,
+    check: &mut Checkpoint<'_>,
+) -> Result<ProcessResult> {
+    let ChildLaunch { command, files } =
+        ChildLaunch::new(&build.plan, stdin, &build.invocation, policy, check, true)?;
+    let (status, evidence) = crate::discovery::runtime::observe_command(command, limit, check)?;
+    *receipt = Some(evidence);
+    files.finish(status, check)
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "live linker control is independent of normal execution policy"
+    clippy::too_many_lines,
+    reason = "one execution lifecycle owns preparation, process, capture, and timing"
 )]
 fn execute_inner(
     spec: &ExecutionSpec,
@@ -1675,18 +1696,7 @@ fn execute_inner(
                 early.is_none(),
                 "unvalidated execution cannot publish early artifacts"
             );
-            let ChildLaunch { command, files } = ChildLaunch::new(
-                &build.plan,
-                stdin,
-                &build.invocation,
-                policy,
-                &mut check,
-                true,
-            )?;
-            let (status, observed) =
-                crate::discovery::runtime::observe_command(command, limit, &mut check)?;
-            *receipt = Some(observed);
-            files.finish(status, &mut check)?
+            run_observed_child(&build, stdin, policy, limit, receipt, &mut check)?
         }
     };
     let process = running.elapsed();
