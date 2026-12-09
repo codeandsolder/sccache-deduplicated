@@ -165,7 +165,7 @@ impl BlobIngest {
                 match self.target {
                     BlobEncoding::Raw => file.write_all(bytes).context(BlobDestinationError)?,
                     BlobEncoding::ZstdChunks => {
-                        file.write_all(part).context(BlobDestinationError)?
+                        file.write_all(part).context(BlobDestinationError)?;
                     }
                 }
                 if self.digest.size() == self.expected.size {
