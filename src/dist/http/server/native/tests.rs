@@ -2196,7 +2196,7 @@ fn cancellation_during_initial_admission_releases_ambiguous_owner_lease() -> Res
 #[cfg(feature = "dist-client")]
 #[test]
 fn cancellation_during_peer_delivery_preserves_destination() -> Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     with_native_service(|endpoint, sessions, network, observations| {
         let client = make_client(endpoint, "client-token")?;
         let worker_client = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
@@ -2231,17 +2231,20 @@ fn cancellation_during_peer_delivery_preserves_destination() -> Result<()> {
         fixture
             .worker_client
             .commit(ticket, Duration::from_secs(300), None)?;
-        let entered = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicUsize::new(0));
         let released = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let peer_entered = Arc::clone(&entered);
         let peer_released = Arc::clone(&released);
-        with_peer_sources(
+        let owners = fixture_replica_owners(endpoint)?;
+        let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
+        with_peer_sources_for(
             endpoint,
+            (&owners, recipient),
             &[blob],
             2,
-            move |_| {
+            move |_, _| {
                 use std::io::Write;
-                peer_entered.store(true, Ordering::Release);
+                peer_entered.fetch_add(1, Ordering::Release);
                 let (lock, ready) = &*peer_released;
                 let (guard, _) = ready
                     .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(10), |done| {
@@ -2258,7 +2261,7 @@ fn cancellation_during_peer_delivery_preserves_destination() -> Result<()> {
                 cancelled_action(
                     &fixture.client,
                     &spec,
-                    || entered.load(Ordering::Acquire),
+                    || entered.load(Ordering::Acquire) != 0,
                     || {
                         let (lock, ready) = &*released;
                         *lock.lock().unwrap() = true;
@@ -2267,6 +2270,7 @@ fn cancellation_during_peer_delivery_preserves_destination() -> Result<()> {
                 )
             },
         )?;
+        assert_eq!(entered.load(Ordering::Acquire), 1);
         assert_eq!(
             sessions
                 .telemetry()?

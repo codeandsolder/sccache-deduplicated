@@ -348,7 +348,25 @@ fn stage_local_candidate(
             // A clone error may originate at either descriptor. Use the same
             // source's checked copy to establish which side actually failed.
             // A successful clone is verified from the private destination.
-            if crate::build_runtime::try_reflink(&source, destination).unwrap_or(false) {
+            let cloned = match crate::build_runtime::try_reflink(&source, destination) {
+                Ok(cloned) => cloned,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::StorageFull
+                            | io::ErrorKind::ReadOnlyFilesystem
+                            | io::ErrorKind::QuotaExceeded
+                            | io::ErrorKind::FileTooLarge
+                    ) =>
+                {
+                    return Err(anyhow::Error::from(error).context(BlobDestinationError));
+                }
+                Err(error) => {
+                    debug!("native result clone failed; verifying source by copy: {error}");
+                    false
+                }
+            };
+            if cloned {
                 destination.rewind().context(BlobDestinationError)?;
                 ensure!(
                     crate::build_runtime::hash_descriptor(destination)
