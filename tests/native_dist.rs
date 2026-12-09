@@ -4926,6 +4926,10 @@ fn native_staged_linker_runtime() -> Result<()> {
             "GCC LTO subprocess closure",
             native_gcc_lto_subprocess_closure,
         ),
+        (
+            "Rust SDK driver search environment",
+            native_rust_sdk_driver_search_environment,
+        ),
     ])
 }
 
@@ -7748,6 +7752,86 @@ fn preprocessing_query_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
     assert_eq!(after.cache_errors.all(), before.cache_errors.all());
     assert_eq!(after.dist_compiles, before.dist_compiles);
     assert_eq!(after.cache_hits.all(), before.cache_hits.all());
+    Ok(())
+}
+
+/// GCC's SDK specs select libraries through the caller environment, not
+/// through explicit Rust -L arguments. The selected archive must remain a
+/// link input in both modes, while split codegen remains reusable.
+fn native_rust_sdk_driver_search_environment(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let gcc = Path::new("/usr/bin/gcc");
+    fs::create_dir(cwd.join("first"))?;
+    let defaults = Command::new("ld").arg("--verbose").output()?;
+    ensure!(defaults.status.success(), "query BFD output format");
+    let other_format = if String::from_utf8_lossy(&defaults.stdout).contains("elf64-x86-64") {
+        "elf64-littleaarch64"
+    } else {
+        "elf64-x86-64"
+    };
+    fs::write(
+        cwd.join("first/libstageprobe.so"),
+        format!("OUTPUT_FORMAT({other_format})\nGROUP ( nonexistent-child.so )\n"),
+    )?;
+    fs::write(cwd.join("sdk.specs"),
+        b"%rename link original_link\n*link:\n%(original_link) -Lfirst -L%:getenv(STAGING_DIR /usr/lib)\n")?;
+    fs::write(cwd.join("main.rs"),
+        b"unsafe extern \"C\" { fn sdk_value() -> i32; }\nfn main() { println!(\"{}\", unsafe { sdk_value() }); }\n")?;
+    for (stage, value) in [("sdk-a", 23), ("sdk-b", 71)] {
+        let lib = cwd.join(stage).join("usr/lib");
+        fs::create_dir_all(&lib)?;
+        fs::write(
+            cwd.join("value.c"),
+            format!("int sdk_value(void) {{ return {value}; }}\n"),
+        )?;
+        fixture.run(gcc, &["-c", "value.c", "-o", "value.o"], None)?;
+        let archive = Command::new("ar")
+            .current_dir(cwd)
+            .arg("crs")
+            .arg(lib.join("libstageprobe.a"))
+            .arg("value.o")
+            .output()?;
+        ensure!(archive.status.success(), "create SDK archive");
+    }
+    for bootstrap in ["-1", "1"] {
+        let args = [
+            "--crate-name",
+            "sdk_probe",
+            "--edition=2021",
+            "--emit=link",
+            "-Clinker=/usr/bin/gcc",
+            "-Clink-arg=-fuse-ld=bfd",
+            "-Clink-arg=-specs=sdk.specs",
+            "-Clink-arg=-lstageprobe",
+            "main.rs",
+            "-o",
+            "sdk-probe",
+        ];
+        let binary = cwd.join("sdk-probe");
+        for (stage, expected) in [("sdk-a", "23"), ("sdk-b", "71")] {
+            let run = || {
+                fixture.run_configured(&fixture.rustc, &args, None, |command| {
+                    command
+                        .env("RUSTC_BOOTSTRAP", bootstrap)
+                        .env("STAGING_DIR", cwd.join(stage));
+                })
+            };
+            run()?;
+            let first = fs::read(&binary)?;
+            let output = Command::new(&binary).output()?;
+            ensure!(output.status.success(), "run SDK-linked Rust executable");
+            assert_eq!(String::from_utf8(output.stdout)?.trim(), expected);
+            let cold = fixture.service.stats()?;
+            fs::remove_file(&binary)?;
+            run()?;
+            assert_eq!(fs::read(&binary)?, first);
+            let warm = fixture.service.stats()?;
+            assert!(warm.cache_hits.all() > cold.cache_hits.all());
+            assert_eq!(warm.dist_compiles, cold.dist_compiles);
+            assert_eq!(warm.dist_errors, 0);
+            fs::remove_file(&binary)?;
+        }
+    }
     Ok(())
 }
 
