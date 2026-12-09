@@ -74,22 +74,26 @@ impl PeerDownloadStats {
         }
     }
 
-    fn body(
+    fn body<T>(
         &mut self,
         elapsed: Duration,
-        source_failed: bool,
-        #[cfg(feature = "dist-client")] verified: Option<(
-            crate::build_runtime::PeerId,
-            crate::dist::cluster_routes::Route,
-            Option<u64>,
-        )>,
+        consumed: &Result<T>,
+        #[cfg(feature = "dist-client")] route: (crate::build_runtime::PeerId, Route, Option<u64>),
     ) {
         self.body += elapsed;
-        self.body_errors = self.body_errors.saturating_add(u64::from(source_failed));
-        #[cfg(feature = "dist-client")]
-        if let Some((peer, route, bytes)) = verified {
-            self.route = Some((peer, route));
-            self.wire_bytes = bytes;
+        match consumed {
+            Ok(_) => {
+                #[cfg(feature = "dist-client")]
+                {
+                    let (peer, address, bytes) = route;
+                    self.route = Some((peer, address));
+                    self.wire_bytes = bytes;
+                }
+            }
+            Err(error) if !error.is::<BlobDestinationError>() => {
+                self.body_errors = self.body_errors.saturating_add(1);
+            }
+            Err(_) => {}
         }
     }
 }
@@ -637,17 +641,13 @@ impl NativeCacheClient {
                     if let Some(stats) = stats.as_deref_mut() {
                         stats.body(
                             elapsed,
-                            consumed
-                                .as_ref()
-                                .is_err_and(|error| !error.is::<BlobDestinationError>()),
+                            &consumed,
                             #[cfg(feature = "dist-client")]
-                            consumed.is_ok().then(|| {
-                                (
-                                    source.peer,
-                                    address,
-                                    completion.get().map(|body| body.encoded_bytes),
-                                )
-                            }),
+                            (
+                                source.peer,
+                                address,
+                                completion.get().map(|body| body.encoded_bytes),
+                            ),
                         );
                     }
                     match consumed {
@@ -1926,14 +1926,18 @@ mod tests {
             route,
             &Err(anyhow::anyhow!("timeout")),
         );
-        stats.body(Duration::from_millis(200), false, None);
+        stats.body(
+            Duration::from_millis(200),
+            &Err::<(), _>(anyhow::anyhow!("source rejected")),
+            (peer, route, None),
+        );
         assert!(stats.route.is_none());
         assert_eq!(stats.wire_bytes, None);
         stats.header(Duration::from_millis(20), route, &Ok(Some(())));
         stats.body(
             Duration::from_millis(30),
-            true,
-            Some((peer, route, Some(1234))),
+            &Ok(()),
+            (peer, route, Some(1234)),
         );
         assert_eq!(stats.passes, 2);
         assert_eq!(stats.empty_passes, 1);
