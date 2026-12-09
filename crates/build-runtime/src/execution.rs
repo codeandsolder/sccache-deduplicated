@@ -1701,6 +1701,9 @@ fn run_observed_attempt(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "one execution lifecycle owns preparation, process, capture, and timing"
+)]
+#[expect(
     clippy::too_many_lines,
     reason = "one execution lifecycle owns preparation, process, capture, and timing"
 )]

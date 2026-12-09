@@ -406,7 +406,7 @@ mod tests {
         let mounted = tree(&[(b"visible", file())])?;
         let mount = BuildPath::new(b"/mnt".to_vec())?;
         let namespace = ManifestNamespace::new(&root, BTreeMap::from([(mount.clone(), &mounted)]))?;
-        let names = |path| -> Result<Vec<Vec<u8>>> {
+        let names = |path: &BuildPath| -> Result<Vec<Vec<u8>>> {
             Ok(namespace
                 .children(path)?
                 .into_iter()
