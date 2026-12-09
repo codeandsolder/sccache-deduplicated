@@ -2119,3 +2119,106 @@ printf 'post-link\n' >> /out/nested/object
     }
     Ok(())
 }
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
+fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
+    use crate::runtime_receipt::{
+        namespace::ManifestNamespace,
+        overlay::PathKind,
+        validation::{CallerEntry, CallerNamespace, Validation, reconcile},
+    };
+    struct Caller(bool);
+    impl CallerNamespace for Caller {
+        fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+            Ok(if self.0 && path.as_bytes() == b"/src/selected" {
+                CallerEntry::Present(PathKind::File)
+            } else {
+                CallerEntry::Absent
+            })
+        }
+        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let id = shell_root(&store)?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        id,
+        ContentId::of(b"runtime retry"),
+        br#"if test -f selected; then IFS= read -r value < selected; else value=missing; fi; printf '%s' "$value" > /out/nested/object"#,
+    )?;
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    for attempt in 0..2 {
+        let leases = acquire_execution_inputs(&spec, &store)?;
+        let root = store.resident_recipe(
+            &spec.root,
+            &leases
+                .iter()
+                .map(|lease| (lease.id(), Arc::clone(lease)))
+                .collect(),
+            &mut || Ok(()),
+        )?;
+        let ns = ManifestNamespace::new(root.manifest(), BTreeMap::new())?;
+        let mut caller = Caller(attempt == 0);
+        let mut decision = None;
+        let result = execute_observed(
+            &spec,
+            &store,
+            &policy,
+            &leases,
+            || Ok(()),
+            |_| {},
+            ObservationAttempt {
+                metadata_limit: 8 << 20,
+                linker: None,
+                approve: &mut |status, receipt, _| {
+                    ensure!(status.success(), "observed fixture failed");
+                    // Report exact observations on validation failure.
+                    let validated = reconcile(&ns, &mut caller, &receipt)
+                        .with_context(|| format!("actual receipt: {receipt:?}"))?;
+                    decision = Some(validated);
+                    Ok(matches!(validated, Validation::Verified(_)))
+                },
+            },
+        )?;
+        if attempt == 0 {
+            assert_eq!(decision, Some(Validation::Retry));
+            assert!(result.is_none(), "discarded attempt exposed outputs");
+            let mut manifest = root.manifest().clone();
+            let blob = store.stage(&b"selected\n"[..])?;
+            manifest.entries.insert(
+                TreePath::new(b"src/selected".to_vec())?,
+                TreeEntry::File {
+                    blob: blob.reference(),
+                    metadata: metadata(0o644),
+                },
+            );
+            let extended = store.publish_tree(&manifest, vec![blob])?;
+            spec.root = ExecutionRoot {
+                id: extended,
+                recipe: TreeRecipe::union(metadata(0o755), [extended]),
+            };
+        } else {
+            assert!(matches!(decision, Some(Validation::Verified(_))));
+            let result = result.context("approved attempt lost result")?;
+            let manifest = result
+                .successful_result()
+                .context("missing approved output")?;
+            let mut bytes = Vec::new();
+            result
+                .open_blob(manifest.outputs["object"].test_file_blob().id)?
+                .read_to_end(&mut bytes)?;
+            assert_eq!(bytes, b"selected");
+        }
+    }
+    Ok(())
+}

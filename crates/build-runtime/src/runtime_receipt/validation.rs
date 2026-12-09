@@ -197,7 +197,7 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                     self.overlay.create(missing, PathKind::File);
                     Ok(())
                 }
-                _ => anyhow::bail!(
+                NamespaceLookup::Failed { .. } => anyhow::bail!(
                     "successful runtime lookup contradicts admitted topology: {path:?}"
                 ),
             },
@@ -265,16 +265,18 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                         reason: LookupFailure::Absent,
                         ..
                     } => self.absent_destination(target)?,
-                    _ => anyhow::bail!("invalid successful rename destination"),
+                    NamespaceLookup::Failed { .. } => {
+                        anyhow::bail!("invalid successful rename destination")
+                    }
                 };
                 ensure!(
-                    flags & !(libc::RENAME_NOREPLACE | libc::RENAME_EXCHANGE) as u64 == 0,
+                    flags & !u64::from(libc::RENAME_NOREPLACE | libc::RENAME_EXCHANGE) == 0,
                     "unsupported successful rename flags"
                 );
                 self.overlay.rename(
                     source,
                     destination,
-                    flags & libc::RENAME_EXCHANGE as u64 != 0,
+                    flags & u64::from(libc::RENAME_EXCHANGE) != 0,
                 )?;
             }
             MutationKind::Hardlink { flags } => {
