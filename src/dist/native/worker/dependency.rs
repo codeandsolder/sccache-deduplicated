@@ -1,0 +1,333 @@
+//! Shared worker continuation for actual compiler and linker dependencies.
+use super::{ExecutionContext, LeaseCheck, NativeCacheClient, WorkerDelivery, trace_tree_access};
+use crate::build_runtime::{
+    CapturedExecution, Checkpoint, ExecutionObserver, ExecutionPhase, ExecutionRoot, ExecutionSpec,
+    LinkExecution, LinkReply, LiveLinker, TreeLease, execute_with_linker,
+    wire::{
+        ActionRequest, DependencyDecision, DependencyDemand, DependencyDiscovery,
+        DependencyRequest, DependencyResolution, LinkContinuation, LinkRequest,
+        RuntimeDependencies,
+    },
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub(super) type CompletedDiscovery = (ActionRequest, DependencyDiscovery);
+
+pub(super) struct DependencyExecution<'a> {
+    context: ExecutionContext<'a>,
+    client: &'a NativeCacheClient,
+    delivery: WorkerDelivery<'a>,
+    check: &'a LeaseCheck<'a>,
+    deadline: Instant,
+    root: ExecutionRoot,
+    leases: Vec<Arc<TreeLease>>,
+    requests: Vec<DependencyRequest>,
+}
+
+impl<'a> DependencyExecution<'a> {
+    pub(super) fn new(
+        context: ExecutionContext<'a>,
+        (client, delivery): (&'a NativeCacheClient, WorkerDelivery<'a>),
+        inputs: &[Arc<TreeLease>],
+        check: &'a LeaseCheck<'a>,
+        started: Instant,
+    ) -> Result<Self> {
+        Ok(Self {
+            context,
+            client,
+            delivery,
+            check,
+            deadline: started
+                .checked_add(context.policy.timeout)
+                .context("dependency execution deadline overflow")?,
+            root: context.spec.root.clone(),
+            leases: inputs.to_vec(),
+            requests: Vec::new(),
+        })
+    }
+
+    fn resolve(&mut self, request: DependencyRequest) -> Result<DependencyDecision> {
+        let demand = DependencyDemand {
+            sequence: u32::try_from(self.requests.len())?,
+            request,
+        };
+        let resolution = crate::http_client::io_runtime()?.block_on(self.request(&demand))?;
+        self.root = resolution.root;
+        self.requests.push(demand.request);
+        Ok(resolution.decision)
+    }
+
+    async fn request(&mut self, demand: &DependencyDemand) -> Result<DependencyResolution> {
+        let resolution = self.wait_resolution(demand).await?;
+        resolution.validate(demand, &self.root)?;
+        self.stage_extension(&resolution.root).await?;
+        Ok(resolution)
+    }
+
+    async fn wait_resolution(&self, demand: &DependencyDemand) -> Result<DependencyResolution> {
+        loop {
+            (self.check)()?;
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "dependency resolution deadline exceeded"
+            );
+            match self
+                .client
+                .control_with_timeout_async::<_, Option<DependencyResolution>>(
+                    "dependency_request",
+                    &(self.context.ticket, demand),
+                    self.client.timeout.min(remaining),
+                )
+                .await
+            {
+                Ok(Some(resolution)) => return Ok(resolution),
+                Ok(None) => (),
+                Err(error) if super::super::retryable_transport_error(&error) => (),
+                Err(error) => return Err(error),
+            }
+            tokio::time::sleep(Duration::from_millis(20).min(remaining)).await;
+        }
+    }
+
+    async fn stage_extension(&mut self, root: &ExecutionRoot) -> Result<()> {
+        let existing = self
+            .leases
+            .iter()
+            .map(|lease| lease.id())
+            .collect::<BTreeSet<_>>();
+        let added = root
+            .recipe
+            .layers
+            .iter()
+            .map(|layer| layer.tree)
+            .filter(|id| !existing.contains(id))
+            .collect::<BTreeSet<_>>();
+        for id in added {
+            let cached = self.context.store.lookup_shared_tree(id)?;
+            let (lease, hit) = self
+                .client
+                .acquire_worker_input(
+                    self.context.ticket,
+                    (id, cached),
+                    self.context.store,
+                    self.delivery,
+                    (self.deadline, self.check),
+                    &mut |_| {},
+                )
+                .await?;
+            trace_tree_access(id, &lease, hit)?;
+            self.leases.push(lease);
+        }
+        self.client
+            .announce_worker_inputs(self.context.ticket, self.deadline, self.check)
+            .await?;
+        Ok(())
+    }
+
+    fn link(
+        &mut self,
+        request: &LinkRequest,
+        execution: &LinkExecution<'_>,
+        checkpoint: &mut Checkpoint<'_>,
+    ) -> Result<LinkReply> {
+        let DependencyDecision::Link(command) =
+            self.resolve(DependencyRequest::Link(Box::new(request.clone())))?
+        else {
+            anyhow::bail!("linker request returned a different dependency decision");
+        };
+        execution.run_extended(&command, &self.root, &self.leases, checkpoint)
+    }
+
+    fn complete(
+        self,
+        evidence: Option<crate::build_runtime::ContentId>,
+    ) -> Result<CompletedDiscovery> {
+        let mut final_spec = self.context.spec.clone();
+        final_spec.root = self.root;
+        final_spec.resolve_dependencies(evidence)?;
+        Ok((
+            final_spec.action_request()?,
+            DependencyDiscovery {
+                requests: self.requests,
+            },
+        ))
+    }
+
+    pub(super) fn execute(
+        mut self,
+        observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
+    ) -> Result<(CapturedExecution, CompletedDiscovery)> {
+        let spec = self.context.spec;
+        match spec.runtime_dependencies {
+            RuntimeDependencies::Observe { max_attempts } => self.observed(observer, max_attempts),
+            RuntimeDependencies::Static => {
+                let config = spec
+                    .late_link
+                    .as_ref()
+                    .context("missing linker continuation")?;
+                let captured = self.link_only(config, observer)?;
+                Ok((captured, self.complete(None)?))
+            }
+            RuntimeDependencies::Verified { .. } => {
+                anyhow::bail!("verified dependency lookup cannot execute")
+            }
+        }
+    }
+
+    fn link_only(
+        &mut self,
+        config: &LinkContinuation,
+        observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
+    ) -> Result<CapturedExecution> {
+        let context = self.context;
+        let inputs = self.leases.clone();
+        let budget = Some(context.store.reserve_staging(0)?);
+        execute_with_linker(
+            context.spec,
+            context.store,
+            context.policy,
+            &inputs,
+            budget,
+            self.check,
+            observer,
+            &mut LiveLinker {
+                control: config.control.clone(),
+                metadata_limit: self.client.metadata_limit,
+                max_requests: usize::try_from(config.max_requests)?,
+                resolve: &mut |request, execution, checkpoint| {
+                    self.link(request, execution, checkpoint)
+                },
+            },
+        )
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn observed(
+        mut self,
+        observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
+        max_attempts: u32,
+    ) -> Result<(CapturedExecution, CompletedDiscovery)> {
+        let ExecutionObserver { mut phase, early } = observer;
+        ensure!(
+            early.is_none(),
+            "unapproved runtime execution cannot deliver early artifacts"
+        );
+        let mut spec = self.context.spec.clone();
+        for _ in 0..max_attempts {
+            spec.root = self.root.clone();
+            let (captured, evidence) = self.observed_attempt(&spec, &mut phase)?;
+            if let Some(captured) = captured {
+                return Ok((
+                    captured,
+                    self.complete(Some(evidence.context("missing runtime approval")?))?,
+                ));
+            }
+            ensure!(evidence.is_none(), "approved attempt discarded its result");
+        }
+        anyhow::bail!("runtime dependency closure did not converge within its attempt limit")
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn observed_attempt(
+        &mut self,
+        spec: &ExecutionSpec,
+        phase: impl FnMut(ExecutionPhase),
+    ) -> Result<(
+        Option<CapturedExecution>,
+        Option<crate::build_runtime::ContentId>,
+    )> {
+        use crate::build_runtime::{
+            ObservationAttempt, execute_observed, runtime_receipt::RuntimeReceipt,
+        };
+        use std::{
+            cell::{Cell, RefCell},
+            process::ExitStatus,
+        };
+        let inputs = self.leases.clone();
+        let context = self.context;
+        let deadline = self.deadline;
+        let check = self.check;
+        let metadata_limit = self.client.metadata_limit;
+        let state = RefCell::new(self);
+        let evidence = Cell::new(None);
+        let mut resolve = |request: &LinkRequest,
+                           execution: &LinkExecution<'_>,
+                           checkpoint: &mut Checkpoint<'_>| {
+            state.borrow_mut().link(request, execution, checkpoint)
+        };
+        let mut linker = spec
+            .late_link
+            .as_ref()
+            .map(|config| -> Result<_> {
+                Ok(LiveLinker {
+                    control: config.control.clone(),
+                    metadata_limit,
+                    max_requests: usize::try_from(config.max_requests)?,
+                    resolve: &mut resolve,
+                })
+            })
+            .transpose()?;
+        let mut approve =
+            |_: ExitStatus, receipt: RuntimeReceipt, checkpoint: &mut Checkpoint<'_>| {
+                checkpoint()?;
+                match state
+                    .borrow_mut()
+                    .resolve(DependencyRequest::Runtime(Box::new(receipt)))?
+                {
+                    DependencyDecision::Retry => Ok(false),
+                    DependencyDecision::Verified(id) => {
+                        evidence.set(Some(id));
+                        Ok(true)
+                    }
+                    DependencyDecision::Link(_) => {
+                        anyhow::bail!("runtime receipt received a linker decision")
+                    }
+                }
+            };
+        let captured = execute_observed(
+            spec,
+            context.store,
+            context.policy,
+            &inputs,
+            || {
+                check()?;
+                ensure!(
+                    Instant::now() < deadline,
+                    "runtime dependency execution deadline exceeded"
+                );
+                Ok(())
+            },
+            phase,
+            ObservationAttempt {
+                metadata_limit,
+                linker: linker.as_mut(),
+                approve: &mut approve,
+            },
+        )?;
+        Ok((captured, evidence.get()))
+    }
+
+    #[cfg(not(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    fn observed(
+        self,
+        _observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
+        _max_attempts: u32,
+    ) -> Result<(CapturedExecution, CompletedDiscovery)> {
+        anyhow::bail!("runtime observation unsupported on worker ABI")
+    }
+}
