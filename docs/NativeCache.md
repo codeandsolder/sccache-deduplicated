@@ -1646,6 +1646,17 @@ only after worker commit succeeds. Lazy backfill and original-package
 acquisition use peer-owned ingress and receiver-selected sources. The
 scheduler retains authorization, lease and catalog metadata only.
 
+Backfill observation refreshes an existing worker reservation and reports its
+currently missing stages; it never creates an absent reservation. An expired
+worker ticket is replaced under a new identity, and delayed commits or renewals
+for the old ticket cannot mutate the replacement. Interrupted transfers may
+resume against a still-live offer, while a definitive expiry requires a new
+offer before reopening source bytes. Generic operation conflicts and deterministic
+local I/O failures are terminal, not evidence that an offer is stale. An origin
+re-observes the missing-stage set after an uncertain acknowledgement and skips
+already staged bytes. Retry backoff persists across replacements until an actual
+stage or demand advances, within the original action deadline.
+
 ### Multi-interface measurement and route selection
 
 The transport tests reachability using authenticated lightweight probes;
@@ -1819,9 +1830,29 @@ Independent nested launchers that do not inherit a build-directory
 selection use unique scratch leases rather than claiming the primary slot.
 No container-wide Cargo configuration forces unrelated builds into that
 slot. Different runtime sessions own disjoint mount namespaces and backing
-directories. Explicit caller-owned build directories remain unchanged.
-`sccache --cargo-all -- <cargo arguments>` instead uses the regular Cargo build
-directory and retains materialized intermediates.
+directories. An explicit `CARGO_BUILD_BUILD_DIR` is a caller-owned retention
+root: the launcher appends Cargo's `{workspace-path-hash}` template unless it
+already contains one. This isolates Cargo fingerprints and check artifacts
+between worktrees without partitioning the content-addressed compiler cache.
+Explicit CLI build-directory overrides retain Cargo's precedence and are
+partitioned as well. The launcher asks the selected Cargo to resolve the
+effective root, including relative paths in CLI configuration files; it
+does not reinterpret those paths relative to its own working directory.
+`sccache --cargo-all -- <cargo arguments>` retains materialized intermediates
+under the selected Cargo build or target directory, partitioned by workspace.
+Arbitrary external subcommands inherit an explicitly selected root template
+and remain responsible for their own additional output configuration.
+
+Final target aliases are still caller-owned mutable publication paths. Use
+distinct final target roots for concurrent build/run operations from different
+workspaces: stock Cargo can release its build lock before a configured runner
+opens the final executable, allowing another workspace to replace it
+([#1274](https://github.com/codeandsolder/sccache-deduplicated/issues/1274)).
+Likewise, partitioning intermediates does not change stock Cargo's input
+freshness semantics. Its experimental content-fingerprint mode requires both
+checksum freshness and `build.fingerprint = "content"`, and does not detect
+same-mtime changes to build-script rerun-if-changed inputs
+([#1275](https://github.com/codeandsolder/sccache-deduplicated/issues/1275)).
 
 Hardware-dependent execution is an explicit separate phase. The managed site
 `cargo --destination-artifacts NEW_DIRECTORY build|test ...` materializes

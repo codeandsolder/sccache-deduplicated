@@ -387,7 +387,18 @@ impl Drop for OutputDirectory {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     Execute,
+    ExecutePrimary,
     RuntimePackages,
+}
+
+impl Purpose {
+    const fn layout(self) -> crate::cargo_launcher::ScratchLayout {
+        use crate::cargo_launcher::ScratchLayout;
+        match self {
+            Self::ExecutePrimary => ScratchLayout::RuntimePrimary,
+            Self::Execute | Self::RuntimePackages => ScratchLayout::Unique,
+        }
+    }
 }
 
 fn import_root(
@@ -663,10 +674,10 @@ impl BuildRequest<'_> {
             !self.args.locked || lock.version.is_some(),
             "--locked requires an existing lockfile"
         );
-        let result = crate::cargo_launcher::with_build_namespace(
-            crate::cargo_launcher::ScratchLayout::Unique,
-            |namespace| self.leased_build(namespace, lock, &target_root),
-        );
+        let result =
+            crate::cargo_launcher::with_build_namespace(self.purpose.layout(), |namespace| {
+                self.leased_build(namespace, lock, &target_root)
+            });
         drop(output);
         result
     }
@@ -984,6 +995,14 @@ pub fn run_if_requested() -> Option<Result<i32>> {
     let purpose = match first {
         "--native-runtime-packages" => Purpose::RuntimePackages,
         "--native-rust" => Purpose::Execute,
+        "--native-rust-primary" => {
+            if !Path::new(crate::runtime_requirements::profile::SESSION).is_file() {
+                return Some(Err(anyhow::anyhow!(
+                    "primary native Rust frontend requires an exclusive managed runtime"
+                )));
+            }
+            Purpose::ExecutePrimary
+        }
         _ => {
             let mode = args
                 .get(if first.starts_with('+') { 2 } else { 1 })?
