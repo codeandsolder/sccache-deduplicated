@@ -207,7 +207,9 @@ impl LocalContent {
             .as_ref()
             .and_then(|services| services.watch.as_ref())
             .ok_or(NativeLeaseRejected::Expired)?;
-        watch(sender, allocation, after)
+        let observation = watch(sender, allocation, after);
+        drop(services);
+        observation
     }
 
     // Revoke every clone and wait for admitted synchronous operations.

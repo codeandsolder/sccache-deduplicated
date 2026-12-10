@@ -1571,25 +1571,17 @@ mod tests {
         Ok(())
     }
 
-    // The local path must work without any listening worker network endpoint,
-    // yet still reject a wrong grant or corrupted stored content.
     #[cfg(feature = "dist-server")]
-    #[tokio::test]
-    async fn local_result_delivery_verifies_content_without_a_network_route() -> Result<()> {
+    fn local_result_source(
+        client_id: crate::build_runtime::PeerId,
+        blob: BlobRef,
+        source: std::sync::Arc<[u8]>,
+    ) -> crate::dist::native::LocalContent {
         use crate::build_runtime::wire::BlobRecipient;
         use crate::dist::{WorkerBlobSource, native::LocalContent};
-        use std::{io::Write, os::unix::fs::FileExt, sync::Arc};
-        let (_root, _unavailable, address, peer, client_id) = local_delivery_identity().await?;
-        let peer_id = client_id;
-        let contents = b"exact worker-owned result bytes".repeat(1 << 16);
-        let payload: Arc<[u8]> = contents.into();
-        let blob = BlobRef {
-            id: ContentId::of(payload.as_ref()),
-            size: u64::try_from(payload.len())?,
-        };
-        let source = Arc::clone(&payload);
-        let local = LocalContent::new(
-            peer_id,
+        use std::{io::Write, sync::Arc};
+        LocalContent::new(
+            client_id,
             move |requested, recipient, grant| {
                 if requested != blob || recipient != BlobRecipient::Node(client_id) {
                     return Ok(None);
@@ -1614,7 +1606,24 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+    }
+
+    // The local path must work without any listening worker network endpoint,
+    // yet still reject a wrong grant or corrupted stored content.
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn local_result_delivery_verifies_content_without_a_network_route() -> Result<()> {
+        use std::{os::unix::fs::FileExt, sync::Arc};
+        let (_root, _unavailable, address, peer, client_id) = local_delivery_identity().await?;
+        let peer_id = client_id;
+        let contents = b"exact worker-owned result bytes".repeat(1 << 16);
+        let payload: Arc<[u8]> = contents.into();
+        let blob = BlobRef {
+            id: ContentId::of(payload.as_ref()),
+            size: u64::try_from(payload.len())?,
+        };
+        let local = local_result_source(client_id, blob, Arc::clone(&payload));
         let client = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{address}"))?,
             crate::dist::cluster::PeerTransport::new(peer),
@@ -1787,16 +1796,29 @@ mod tests {
     }
 
     #[cfg(feature = "dist-server")]
+    fn verify_ingress_blob(
+        store: &crate::build_runtime::NativeStore,
+        blob: BlobRef,
+        expected: &[u8],
+    ) -> Result<()> {
+        use std::io::Read;
+        let mut read = Vec::new();
+        store
+            .open_available_blob(blob)?
+            .context("missing committed blob")?
+            .read_to_end(&mut read)?;
+        assert_eq!(read, expected);
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
     #[tokio::test]
     async fn local_ingress_publishes_verified_trees_without_a_network_route() -> Result<()> {
         use crate::build_runtime::{
             NativeInputRejected, NativeLeaseRejected, NativeStore,
             wire::{RoutedTreeOffer, Ticket},
         };
-        use std::{
-            io::{Read, Write},
-            sync::Arc,
-        };
+        use std::{io::Write, sync::Arc};
         let (root, _unavailable, address, peer, sender) = local_delivery_identity().await?;
         let worker = sender;
         let store = NativeStore::open(&root.path().join("cas"))?;
@@ -1835,15 +1857,6 @@ mod tests {
                 blob,
             ))
         };
-        let verify = |blob: BlobRef, expected: &[u8]| -> Result<()> {
-            let mut read = Vec::new();
-            store
-                .open_available_blob(blob)?
-                .context("missing committed blob")?
-                .read_to_end(&mut read)?;
-            assert_eq!(read, expected);
-            Ok(())
-        };
         let contents = b"input read directly into the worker CAS".repeat(1 << 16);
         let (routed, blob) = offer(&contents, sender)?;
         let other = crate::build_runtime::PeerId::from_digest([8; 32]);
@@ -1868,7 +1881,7 @@ mod tests {
         // A replay can finish before consuming any bytes, including after commit.
         client.upload_origin_input(&routed, blob, std::io::empty())?;
         assert_eq!(ingress.commit(routed.ticket).await?, routed.id);
-        verify(blob, &contents)?;
+        verify_ingress_blob(&store, blob, &contents)?;
         assert_eq!(
             local.rates(),
             rates,
@@ -1883,7 +1896,7 @@ mod tests {
             .upload_stored_file_async(&routed, blob, BlobEncoding::Raw, file)
             .await?;
         assert_eq!(ingress.commit(routed.ticket).await?, routed.id);
-        verify(blob, stored)?;
+        verify_ingress_blob(&store, blob, stored)?;
         let (routed, blob) = offer(b"unadmitted after close", sender)?;
         local.close();
         assert!(

@@ -736,7 +736,7 @@ impl NativeCacheClient {
     ) -> Result<(Arc<TreeLease>, bool)> {
         if let Some(tree) = cached {
             return Ok((tree, true));
-        };
+        }
         Box::pin(
             store.acquire_tree(id, deadline, std::future::pending(), || {
                 self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)

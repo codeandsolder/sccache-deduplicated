@@ -13,8 +13,8 @@ use super::{
 use crate::build_runtime::{
     ResultManifest,
     wire::{
-        NativeJobPhase, NativeRunRequest, NativeRunResult, NativeStatus, PublicationState, Ticket,
-        WorkerAllocation,
+        JobWatch, MESH_WATCH_JOB, NativeJobPhase, NativeRunRequest, NativeRunResult, NativeStatus,
+        PublicationState, Ticket, WorkerAllocation,
     },
 };
 use crate::dist::JobId;
@@ -173,7 +173,6 @@ impl NativeCacheClient {
                 if let Some((local, sender)) = self.local_worker(allocation.peer)? {
                     return Ok(local.watch(sender, allocation, after)?.await);
                 }
-                use crate::build_runtime::wire::{JobWatch, MESH_WATCH_JOB};
                 self.mesh_watch(
                     allocation.peer,
                     sccache_cluster_identity::Role::Node,
