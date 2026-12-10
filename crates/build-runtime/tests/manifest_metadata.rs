@@ -154,9 +154,6 @@ fn representative_metadata_round_trip() -> Result<()> {
 #[ignore = "isolated representative codec benchmark"]
 fn benchmark_typed_metadata_codec() -> Result<()> {
     const N: usize = 8;
-    let codec = sccache_binary_codec::encoding();
-    let tree = tree(0, 20_000)?;
-    let result = output_manifest(5_000)?;
     fn benchmark<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq>(
         label: &str,
         value: &T,
@@ -188,6 +185,9 @@ fn benchmark_typed_metadata_codec() -> Result<()> {
         ensure!(codec.decode::<T>(&data)? == *value);
         Ok(())
     }
+    let codec = sccache_binary_codec::encoding();
+    let tree = tree(0, 20_000)?;
+    let result = output_manifest(5_000)?;
     benchmark("20k-entry toolchain", &tree)?;
     benchmark("four 5k-entry output trees", &result)?;
     ensure!(

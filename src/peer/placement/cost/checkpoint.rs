@@ -114,7 +114,7 @@ fn unix_millis() -> Result<u64> {
     )?)
 }
 
-fn codec() -> sccache_binary_codec::Codec {
+const fn codec() -> sccache_binary_codec::Codec {
     sccache_binary_codec::encoding().with_limit(LIMIT)
 }
 

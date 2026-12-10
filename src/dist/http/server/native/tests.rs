@@ -471,7 +471,7 @@ fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
                 super::super::cluster_http::route(
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
-                    |()| Some(40),
+                    |()| Some(BlobRef::MAX_ENCODED_BYTES),
                     move |(): &(), request| {
                         serve_peer_blob(request, &*authorizer, None, |blob| {
                             if let Some((file, encoding)) =
@@ -1254,7 +1254,7 @@ fn with_peer_sources_for(
                 super::super::cluster_http::route(
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
-                    |()| Some(40),
+                    |()| Some(BlobRef::MAX_ENCODED_BYTES),
                     move |(): &(), request| {
                         serve_peer_blob(request, &*authorizer, None, |blob| {
                             Ok(open(peer, blob)?.map(|(file, encoding)| {
@@ -3356,6 +3356,46 @@ fn raw_physical_transport_preserves_original_magic_prefixed_bytes() -> Result<()
         client.close_tree(offer.ticket)?;
         Ok(())
     })
+}
+
+#[test]
+fn full_width_blob_reference_reaches_authenticated_content_lookup() -> Result<()> {
+    let blob = BlobRef {
+        id: ContentId::of(b"not present"),
+        size: u64::MAX,
+    };
+    let address = "127.0.0.1:0".parse()?;
+    let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+    let body = codec().encode(&blob)?;
+    for (path, original) in [
+        (crate::dist::http::paths::WORKER_BLOB, false),
+        (crate::dist::http::paths::WORKER_ARCHIVE, true),
+    ] {
+        let token = authorizer
+            .generate_blob_token(blob, BlobRecipient::Node(ServerId::from_digest([1; 32])))?;
+        let request = Request::fake_http_from(
+            address,
+            "POST",
+            path,
+            vec![("Authorization".into(), format!("Bearer {token}"))],
+            body.clone(),
+        );
+        let mut opened = false;
+        let response = serve_peer_content(
+            &request,
+            &*authorizer,
+            None,
+            |actual| {
+                assert_eq!(actual, blob);
+                opened = true;
+                Ok(None)
+            },
+            original,
+        )?;
+        assert!(opened);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    Ok(())
 }
 
 #[test]

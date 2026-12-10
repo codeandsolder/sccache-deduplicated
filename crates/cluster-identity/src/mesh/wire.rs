@@ -92,7 +92,7 @@ pub(super) enum Frame {
     },
 }
 
-fn codec() -> sccache_binary_codec::Codec {
+const fn codec() -> sccache_binary_codec::Codec {
     sccache_binary_codec::encoding().with_limit(MAX_FRAME as u64)
 }
 

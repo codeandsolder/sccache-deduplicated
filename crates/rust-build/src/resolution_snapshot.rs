@@ -22,7 +22,7 @@ use std::{
 const MAGIC: &[u8; 8] = b"SRPLAN03";
 const MAX_PAYLOAD: u64 = 128 * 1024 * 1024;
 
-fn codec() -> sccache_binary_codec::Codec {
+const fn codec() -> sccache_binary_codec::Codec {
     sccache_binary_codec::encoding().with_limit(MAX_PAYLOAD)
 }
 

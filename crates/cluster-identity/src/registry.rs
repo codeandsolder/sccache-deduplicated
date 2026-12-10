@@ -26,7 +26,7 @@ struct Record {
 
 type Records = BTreeMap<PeerId, Record>;
 
-fn codec() -> sccache_binary_codec::Codec {
+const fn codec() -> sccache_binary_codec::Codec {
     sccache_binary_codec::encoding().with_limit(REGISTRY_LIMIT - REGISTRY_MAGIC.len() as u64)
 }
 

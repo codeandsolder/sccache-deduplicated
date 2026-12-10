@@ -699,6 +699,14 @@ pub const MAX_PACKAGE_PINS: usize = 256;
 pub const MAX_SOURCE_BATCH: usize = 256;
 /// Limit cold archive derivation work per worker RPC.
 pub const MAX_ARCHIVE_PROJECTION_BATCH: usize = 64;
+/// Retained projection contains a ticket and a bounded vector of blob references.
+/// Allow the complete Postcard representation, including its length prefix.
+pub const MAX_RETAIN_PROJECTION_REQUEST_BYTES: usize =
+    33 + 2 + MAX_SOURCE_BATCH * BlobRef::MAX_ENCODED_BYTES;
+/// Owner projection adds a one-byte enum variant to the ticket and vector.
+/// The maximum archive projection batch count fits in one varint byte.
+pub const MAX_ARCHIVE_PROJECTION_REQUEST_BYTES: usize =
+    1 + 33 + 1 + MAX_ARCHIVE_PROJECTION_BATCH * BlobRef::MAX_ENCODED_BYTES;
 pub const MAX_BLOB_SOURCES: usize = 4;
 
 /// Fixed header of an upload. Physical bytes follow in the declared encoding.
@@ -1347,6 +1355,59 @@ pub enum NativeRunResult {
 mod owner_object_tests {
     use super::*;
     use crate::{PackageCompression, PackageIdentity, PackageReceipt, PackageSource, TreeMetadata};
+
+    #[test]
+    fn projection_requests_accept_full_width_blob_lengths() -> Result<()> {
+        let codec = sccache_binary_codec::encoding();
+        let blob = BlobRef {
+            id: ContentId([0xff; 32]),
+            size: u64::MAX,
+        };
+        let single = codec.with_limit(BlobRef::MAX_ENCODED_BYTES as u64);
+        let bytes = single.encode(&blob)?;
+        assert_eq!(bytes.len(), BlobRef::MAX_ENCODED_BYTES);
+        assert_eq!(single.decode::<BlobRef>(&bytes)?, blob);
+        let group = Ticket([0xab; 32]);
+        let originals = |count: usize| {
+            (0..count)
+                .map(|index| BlobRef {
+                    id: ContentId::of(&index.to_le_bytes()),
+                    size: u64::MAX,
+                })
+                .collect::<Vec<_>>()
+        };
+        let retained = (group, originals(MAX_SOURCE_BATCH));
+        let retain_codec = codec.with_limit(MAX_RETAIN_PROJECTION_REQUEST_BYTES as u64);
+        let bytes = retain_codec.encode(&retained)?;
+        assert_eq!(
+            retain_codec.decode::<(Ticket, Vec<BlobRef>)>(&bytes)?,
+            retained
+        );
+        assert!(
+            retain_codec
+                .encode(&(group, originals(MAX_SOURCE_BATCH + 1)))
+                .is_err()
+        );
+        let projection = OwnerLeaseRequest::ProjectArchives {
+            group,
+            originals: originals(MAX_ARCHIVE_PROJECTION_BATCH),
+        };
+        let project_codec = codec.with_limit(MAX_ARCHIVE_PROJECTION_REQUEST_BYTES as u64);
+        let bytes = project_codec.encode(&projection)?;
+        assert_eq!(
+            project_codec.decode::<OwnerLeaseRequest>(&bytes)?,
+            projection
+        );
+        assert!(
+            project_codec
+                .encode(&OwnerLeaseRequest::ProjectArchives {
+                    group,
+                    originals: originals(MAX_ARCHIVE_PROJECTION_BATCH + 1),
+                })
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn upload_and_package_headers_have_explicit_wire_layouts() -> Result<()> {

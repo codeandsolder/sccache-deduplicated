@@ -957,7 +957,7 @@ mod server {
                 route(
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
-                    |_| Some(40),
+                    |_| Some(BlobRef::MAX_ENCODED_BYTES),
                     |state: &WorkerHttp<S>, request| {
                         let handler = &state.handler;
                         let job_authorizer = &state.job_authorizer;
@@ -980,7 +980,7 @@ mod server {
                 route(
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
-                    |_| Some(40),
+                    |_| Some(BlobRef::MAX_ENCODED_BYTES),
                     |state: &WorkerHttp<S>, request| {
                         logged(&state.request_count, request, |req_id| {
                             try_or_500_log!(
@@ -1030,9 +1030,11 @@ mod server {
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
                     |state: &WorkerHttp<S>| {
-                        Some(state.handler.native_metadata_limit().min(
-                            64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40,
-                        ))
+                        Some(
+                            state.handler.native_metadata_limit().min(
+                                crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_REQUEST_BYTES,
+                            ),
+                        )
                     },
                     |state: &WorkerHttp<S>, request| {
                         logged(&state.request_count, request, |_| {

@@ -56,7 +56,7 @@ const ENROLL_NODE: &str = "/api/v1/cluster/enroll/node";
 const RENEW: &str = "/api/v1/cluster/renew";
 const PROBE: &str = "/api/v1/cluster/probe";
 
-fn codec() -> sccache_binary_codec::Codec {
+const fn codec() -> sccache_binary_codec::Codec {
     sccache_binary_codec::encoding().with_limit(CONTROL_LIMIT as u64)
 }
 

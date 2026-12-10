@@ -1121,7 +1121,7 @@ fn serve_peer_content(
 ) -> Result<Response> {
     use crate::dist::WorkerBlobSource;
     use sccache_cluster_identity::Role;
-    let Ok(blob) = metadata::<BlobRef>(request, 40) else {
+    let Ok(blob) = metadata::<BlobRef>(request, BlobRef::MAX_ENCODED_BYTES) else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
     let Some(token) = super::bearer_http_auth(request) else {
@@ -1771,7 +1771,7 @@ async fn retain_projection_response(
     }
     let owner = request.id();
     let result = async {
-        let body_limit = limit.min(64 + crate::build_runtime::wire::MAX_SOURCE_BATCH * 40);
+        let body_limit = limit.min(crate::build_runtime::wire::MAX_RETAIN_PROJECTION_REQUEST_BYTES);
         let data = request
             .read_bounded(body_limit)
             .await
@@ -1803,7 +1803,7 @@ pub(super) fn owner_projection_response(
     }
     let result = (|| {
         let body_limit =
-            limit.min(64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40);
+            limit.min(crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_REQUEST_BYTES);
         let operation = metadata(request, body_limit)?;
         ensure!(
             matches!(operation, OwnerLeaseRequest::ProjectArchives { .. }),

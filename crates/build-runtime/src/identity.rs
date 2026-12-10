@@ -109,6 +109,10 @@ pub struct BlobRef {
 }
 
 impl BlobRef {
+    /// Maximum typed wire length: byte-string length tag, 32 digest bytes
+    /// and a ten-byte unsigned 64-bit Postcard varint.
+    pub const MAX_ENCODED_BYTES: usize = 1 + 32 + 10;
+
     /// Verify that the observed bytes have exactly the declared length and identity.
     ///
     /// # Errors
