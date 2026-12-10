@@ -82,7 +82,7 @@ impl LinkProbe {
     fn validate_consistency(
         &self,
         snapshot: Option<&LinkResponseSnapshot>,
-        prior: &BTreeMap<LinkProbe, Option<LinkResponseSnapshot>>,
+        prior: &BTreeMap<Self, Option<LinkResponseSnapshot>>,
     ) -> Result<()> {
         let other = Self {
             path: self.path.clone(),
@@ -325,7 +325,7 @@ impl DependencyLimits {
 /// operand would make linker continuations quadratic in the closure size.
 #[cfg(all(unix, feature = "store"))]
 #[derive(Clone, Copy, Default)]
-pub(crate) struct DependencySequence {
+pub struct DependencySequence {
     attempts: u32,
     links: u32,
     seed_guard: Option<ContentId>,

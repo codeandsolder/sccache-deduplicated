@@ -172,7 +172,7 @@ impl NativeSessions {
         );
         match &demand.request {
             DependencyRequest::Link(_) | DependencyRequest::Runtime(_) => {
-                link.answered_probes.clear()
+                link.answered_probes.clear();
             }
             DependencyRequest::LinkResponse(response) => link
                 .answered_probes

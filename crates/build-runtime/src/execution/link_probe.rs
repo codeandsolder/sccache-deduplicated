@@ -163,7 +163,8 @@ impl<'a> LinkNamespace<'a> {
         if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
             ensure!(
                 probe.kind != LinkProbeKind::Contents,
-                "linker metadata is not a regular file: {path:?}"
+                "linker metadata is not a regular file: {}",
+                path.display()
             );
             return Ok(None);
         }
@@ -231,9 +232,13 @@ fn pin(root: &File, path: &Path, check: &mut Checkpoint<'_>) -> Result<Option<Fi
             Err(Errno::NOENT | Errno::NOTDIR) => return Ok(None),
             Err(Errno::AGAIN) => {}
             Err(error) => {
-                return Err(error).with_context(|| format!("resolve linker operand {path:?}"));
+                return Err(error)
+                    .with_context(|| format!("resolve linker operand {}", path.display()));
             }
         }
     }
-    anyhow::bail!("linker operand resolution did not stabilize: {path:?}")
+    anyhow::bail!(
+        "linker operand resolution did not stabilize: {}",
+        path.display()
+    )
 }

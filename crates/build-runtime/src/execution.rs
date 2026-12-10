@@ -1494,7 +1494,7 @@ impl LinkExecution<'_> {
         ))]
         let _permit = self
             .observation
-            .map(|session| session.path_permit())
+            .map(crate::discovery::runtime::ObservationSession::path_permit)
             .transpose()?;
         ensure!(!probes.is_empty(), "empty linker probe batch");
         // Measure the actual representation, including map/variant overhead,

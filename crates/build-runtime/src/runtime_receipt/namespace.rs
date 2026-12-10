@@ -357,11 +357,11 @@ impl<'a> ManifestNamespace<'a> {
     pub fn traverses_matching(
         &self,
         path: &ObservedPath,
-        mut matches: impl FnMut(&BuildPath) -> bool,
+        mut predicate: impl FnMut(&BuildPath) -> bool,
     ) -> Result<bool> {
         let mut matched = false;
         resolve_path(path, ResolutionPolicy::ordinary(true), |path| {
-            matched |= matches(path);
+            matched |= predicate(path);
             self.object_at(path)
         })?;
         Ok(matched)
