@@ -4860,6 +4860,7 @@ fn native_runtime_speculation_does_not_bind_unused_bytes() -> Result<()> {
         let cwd = fixture.cwd;
         // The provisional empty selector causes the assembler to read the
         // fallback. The real selector chooses the primary in the final run.
+        fs::create_dir(cwd.join("payloads"))?;
         fs::write(
             cwd.join("input.c"),
             r#"
@@ -4868,7 +4869,7 @@ void payload(void) {
                   ".set use_primary,0\n"
                   ".include \"selector%c0.s\"\n"
                   ".if use_primary\n"
-                  ".incbin \"primary.bin\"\n"
+                  ".incbin \"payloads/primary.bin\"\n"
                   ".else\n"
                   ".incbin \"fallback.bin\"\n"
                   ".endif\n.popsection" : : "i"(7));
@@ -4876,7 +4877,7 @@ void payload(void) {
 "#,
         )?;
         fs::write(cwd.join("selector7.s"), b".set use_primary,1\n")?;
-        fs::write(cwd.join("primary.bin"), b"actual-selected-unique")?;
+        fs::write(cwd.join("payloads/primary.bin"), b"actual-selected-unique")?;
         let fallback = cwd.join("fallback.bin");
         fs::write(&fallback, b"speculative-unused-original")?;
         let args = ["-c", "input.c", "-o", "input.o"];
@@ -4904,7 +4905,16 @@ void payload(void) {
         assert_eq!(run(true)?, (key.clone(), "worker".into()));
         fs::remove_file(&fallback)?;
         assert_eq!(run(false)?, (key.clone(), "hit".into()));
-        assert_eq!(run(true)?, (key, "worker".into()));
+        assert_eq!(run(true)?, (key.clone(), "worker".into()));
+
+        // Replacing a retained parent directory with a symlink is a
+        // different namespace even though the selected bytes are identical.
+        fs::rename(cwd.join("payloads"), cwd.join("relocated"))?;
+        std::os::unix::fs::symlink("relocated", cwd.join("payloads"))?;
+        let (relocated, origin) = run(false)?;
+        assert_ne!(relocated, key);
+        assert_eq!(origin, "worker");
+        assert_eq!(run(false)?, (relocated, "hit".into()));
         Ok(())
     })
 }

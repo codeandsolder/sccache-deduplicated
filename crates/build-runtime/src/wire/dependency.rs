@@ -335,9 +335,10 @@ pub const DEPENDENCY_DISCOVERY_OUTPUT: &str = "dependency-discovery";
 /// The retained runtime input coordinates from the approved execution.
 ///
 /// Paths, not content digests or caller inode numbers, are replayed against
-/// the current origin. Ancestor directories are implied by selected leaves.
+/// the current origin. Directory topology is retained explicitly.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeSeed {
+    pub directories: BTreeSet<TreePath>,
     pub content: BTreeSet<TreePath>,
     pub membership: BTreeSet<TreePath>,
 }
@@ -353,7 +354,9 @@ impl RuntimeSeed {
                 continue;
             }
             for (path, entry) in &manifest(layer.tree)?.entries {
-                if layer.kind.is_membership() && matches!(entry, TreeEntry::File { .. }) {
+                if matches!(entry, TreeEntry::Directory(_)) {
+                    seed.directories.insert(path.clone());
+                } else if layer.kind.is_membership() && matches!(entry, TreeEntry::File { .. }) {
                     seed.membership.insert(path.clone());
                 } else {
                     seed.content.insert(path.clone());
@@ -361,20 +364,14 @@ impl RuntimeSeed {
             }
         }
         seed.membership.retain(|path| !seed.content.contains(path));
-        let ancestors = seed
-            .content
-            .iter()
-            .chain(&seed.membership)
-            .flat_map(TreePath::ancestors)
-            .map(|path| TreePath::new(path.to_vec()))
-            .collect::<Result<BTreeSet<_>>>()?;
-        seed.content.retain(|path| !ancestors.contains(path));
         Ok(seed)
     }
 
     fn validate(&self) -> Result<()> {
         ensure!(
-            self.content.is_disjoint(&self.membership),
+            self.content.is_disjoint(&self.membership)
+                && self.directories.is_disjoint(&self.content)
+                && self.directories.is_disjoint(&self.membership),
             "overlapping runtime seed entries"
         );
         Ok(())

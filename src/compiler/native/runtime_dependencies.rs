@@ -605,7 +605,29 @@ pub(super) fn restore_seed(
     native: &NativePreparation,
     seed: &crate::build_runtime::wire::RuntimeSeed,
 ) -> Result<()> {
+    let base = crate::build_runtime::PreparedComposition::new(
+        plan.spec.root.recipe.clone(),
+        &plan.inputs,
+    )?;
     let mut capture = Capture::new(plan);
+    // Auto-generated parent entries may be synthetic ancestors of a
+    // relocated toolchain. Trust only directories already established by
+    // the initial plan. All other retained directories must still be real
+    // caller directories; never follow a newly substituted ancestor link.
+    for path in &seed.directories {
+        if let Some(entry) = base.entry(path) {
+            ensure!(
+                matches!(entry, TreeEntry::Directory(_)),
+                "retained runtime parent changed type: {path:?}"
+            );
+            continue;
+        }
+        let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
+        ensure!(
+            capture.discover(&path)? == CallerEntry::Present(PathKind::Directory),
+            "retained runtime parent changed type or disappeared: {path:?}"
+        );
+    }
     for path in &seed.content {
         let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
         ensure!(
