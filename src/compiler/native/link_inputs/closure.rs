@@ -2,7 +2,7 @@
 //! it never launches the linker or recursively inventories a library directory.
 //! The caller supplies the path mapping and any already-declared virtual files.
 use crate::compiler::response_files::{
-    Dialect, ResponseBudget, gnu_response_words as response_words,
+    Dialect, ResponseBudget, ResponseFileExpansion, gnu_response_words_bounded,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -151,41 +151,46 @@ impl ResponseSyntax {
         }
     }
 
-    fn words(self, bytes: &[u8]) -> Result<Vec<OsString>> {
+    fn words(self, bytes: &[u8], budget: &mut ResponseBudget) -> Result<Vec<OsString>> {
         match self {
-            Self::Gnu => response_words(bytes),
-            Self::CoffPosix => Dialect::LlvmGnu.words(bytes, &mut ResponseBudget::default()),
-            Self::CoffWindows => Dialect::LlvmWindows.words(bytes, &mut ResponseBudget::default()),
+            Self::Gnu => gnu_response_words_bounded(bytes, budget),
+            Self::CoffPosix => Dialect::LlvmGnu.words(bytes, budget),
+            Self::CoffWindows => Dialect::LlvmWindows.words(bytes, budget),
         }
     }
 }
 
-pub(super) fn expand_response(
-    words: impl IntoIterator<Item = OsString>,
+/// Captured responses are owned by the invocation; ordinary responses
+/// resolve to a file in the planning namespace. Keep these sources distinct
+/// rather than silently reading a current file in place of captured bytes.
+pub(super) enum ResponseSource<'a> {
+    Captured(&'a [u8]),
+    File(PathBuf),
+}
+
+pub(super) fn expand_response<'a>(
+    words: &[OsString],
     syntax: ResponseSyntax,
-    read: &mut impl FnMut(&Path) -> Result<Vec<u8>>,
-    active: &mut BTreeSet<PathBuf>,
-    files: &mut BTreeSet<PathBuf>,
-    output: &mut Vec<OsString>,
-) -> Result<()> {
-    for word in words {
+    mut source: impl FnMut(&Path) -> Result<ResponseSource<'a>>,
+) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
+    let mut expansion = ResponseFileExpansion::new(words);
+    let mut files = BTreeSet::new();
+    let mut output = Vec::new();
+    while let Some(word) = expansion.next_argument() {
         if let Some(response) = word.as_bytes().strip_prefix(b"@").filter(|p| !p.is_empty()) {
             let path = PathBuf::from(OsString::from_vec(response.to_vec()));
-            ensure!(
-                active.insert(path.clone()),
-                "recursive linker response file: {}",
-                path.display()
-            );
-            files.insert(path.clone());
-            let bytes =
-                read(&path).with_context(|| format!("read linker response {}", path.display()))?;
-            expand_response(syntax.words(&bytes)?, syntax, read, active, files, output)?;
-            active.remove(&path);
+            let split = |bytes: &[u8], budget: &mut ResponseBudget| syntax.words(bytes, budget);
+            match source(&path)? {
+                ResponseSource::Captured(bytes) => expansion.expand_captured(&path, bytes, split),
+                ResponseSource::File(physical) => expansion.expand_checked(&physical, split),
+            }
+            .with_context(|| format!("expand linker response {}", path.display()))?;
+            files.insert(path);
         } else {
             output.push(word);
         }
     }
-    Ok(())
+    Ok((output, files))
 }
 
 /// Keep the original argument positions while parsing the linker grammar.
@@ -893,17 +898,10 @@ impl LinkClosure {
         virtual_file: &dyn Fn(&Path) -> bool,
     ) -> Result<Self> {
         ensure!(cwd.is_absolute(), "linker cwd must be absolute");
-        let mut response_files = BTreeSet::new();
-        let mut expanded = Vec::new();
         let syntax = ResponseSyntax::for_linker(configuration.coff, &words)?;
-        expand_response(
-            words,
-            syntax,
-            &mut |path| Ok(fs::read(physical(&cwd.join(path))?)?),
-            &mut BTreeSet::new(),
-            &mut response_files,
-            &mut expanded,
-        )?;
+        let (expanded, response_files) = expand_response(&words, syntax, |path| {
+            Ok(ResponseSource::File(physical(&cwd.join(path))?))
+        })?;
         if configuration.coff {
             return coff::discover(
                 expanded,
@@ -1477,6 +1475,7 @@ mod tests {
 
     #[test]
     fn response_syntax_preserves_bytes_and_literal_hash() -> Result<()> {
+        use crate::compiler::response_files::gnu_response_words as response_words;
         assert_eq!(
             response_words(b"one 'two three' \"four five\" six\\ seven #hash '' \xff")?,
             [
@@ -1508,11 +1507,20 @@ mod tests {
             "'literal'",
             "/ENTRY:efi_main",
         ]);
-        assert_eq!(windows.words(text.as_bytes())?, expected);
-        assert_eq!(windows.words(&utf16)?, expected);
+        assert_eq!(
+            windows.words(text.as_bytes(), &mut ResponseBudget::default())?,
+            expected
+        );
+        assert_eq!(
+            windows.words(&utf16, &mut ResponseBudget::default())?,
+            expected
+        );
         let posix = ResponseSyntax::for_linker(true, &words(&["--rsp-quoting=posix"]))?;
         assert_eq!(
-            posix.words(br"/OUT:'file with spaces.efi' a\ b.obj")?,
+            posix.words(
+                br"/OUT:'file with spaces.efi' a\ b.obj",
+                &mut ResponseBudget::default()
+            )?,
             words(&["/OUT:file with spaces.efi", "a b.obj"])
         );
         Ok(())

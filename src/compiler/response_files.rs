@@ -45,14 +45,18 @@ impl ResponseBudget {
         Ok(())
     }
 
-    fn open(&mut self, path: &Path) -> Result<(File, Metadata)> {
+    fn charge_path(&mut self, path: &Path) -> Result<()> {
         // Charge even empty and missing files so expansion cannot perform
         // unbounded repeated opens without consuming the request budget.
         self.charge(
             u64::try_from(path.as_os_str().len())?
                 .checked_add(size_of::<Metadata>() as u64)
                 .context("response path size overflow")?,
-        )?;
+        )
+    }
+
+    fn open(&mut self, path: &Path) -> Result<(File, Metadata)> {
+        self.charge_path(path)?;
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -126,15 +130,19 @@ impl ResponseBudget {
 /// File identity is obtained from the descriptor we read, not a separately
 /// canonicalized pathname. Hardlinks and symlinks name the same active file.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct ResponseIdentity {
-    volume: u64,
-    id: [u8; 16],
+enum ResponseIdentity {
+    File {
+        volume: u64,
+        id: [u8; 16],
+    },
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    Captured(blake3::Hash),
 }
 
 #[cfg(unix)]
 fn response_identity(metadata: &Metadata) -> ResponseIdentity {
     use std::os::unix::fs::MetadataExt as _;
-    ResponseIdentity {
+    ResponseIdentity::File {
         volume: metadata.dev(),
         id: u128::from(metadata.ino()).to_le_bytes(),
     }
@@ -160,7 +168,7 @@ fn response_identity(file: &File) -> Result<ResponseIdentity> {
     if success == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    Ok(ResponseIdentity {
+    Ok(ResponseIdentity::File {
         volume: info.VolumeSerialNumber,
         id: info.FileId.Identifier,
     })
@@ -233,7 +241,37 @@ impl ResponseFileExpansion {
             "cyclic response file reference"
         );
         let contents = self.budget.read_opened(file, &metadata)?;
-        let arguments = split(&contents, &mut self.budget)?;
+        self.push_response(identity, &contents, split)
+    }
+
+    /// Replay bytes captured in another execution namespace. Identical
+    /// active bytes expand to identical cwd-relative directives, so a
+    /// content identity detects recursion through captured path aliases
+    /// without requiring a file to exist on the planning host.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn expand_captured(
+        &mut self,
+        path: &Path,
+        contents: &[u8],
+        split: impl FnOnce(&[u8], &mut ResponseBudget) -> Result<Vec<OsString>>,
+    ) -> Result<()> {
+        self.budget.charge_path(path)?;
+        self.budget.charge(u64::try_from(contents.len())?)?;
+        let identity = ResponseIdentity::Captured(blake3::hash(contents));
+        self.push_response(identity, contents, split)
+    }
+
+    fn push_response(
+        &mut self,
+        identity: ResponseIdentity,
+        contents: &[u8],
+        split: impl FnOnce(&[u8], &mut ResponseBudget) -> Result<Vec<OsString>>,
+    ) -> Result<()> {
+        ensure!(
+            !self.active.contains(&identity),
+            "cyclic response file reference"
+        );
+        let arguments = split(contents, &mut self.budget)?;
         self.active.insert(identity);
         self.pending.push(Entry::EndFile(identity));
         self.pending
@@ -279,6 +317,14 @@ pub(super) fn expand_driver_arguments<'a>(
 // GNU response files support backslash quoting and either quote style.
 // Unlike a shell, '#' is not a comment delimiter and there is no expansion.
 pub(super) fn gnu_response_words(bytes: &[u8]) -> anyhow::Result<Vec<OsString>> {
+    gnu_response_words_bounded(bytes, &mut ResponseBudget::default())
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn gnu_response_words_bounded(
+    bytes: &[u8],
+    budget: &mut ResponseBudget,
+) -> Result<Vec<OsString>> {
     use std::os::unix::ffi::OsStringExt;
     let mut result = Vec::new();
     let mut word = Vec::new();
@@ -304,7 +350,7 @@ pub(super) fn gnu_response_words(bytes: &[u8]) -> anyhow::Result<Vec<OsString>> 
             started = true;
         } else if byte.is_ascii_whitespace() {
             if started {
-                result.push(OsString::from_vec(std::mem::take(&mut word)));
+                budget.push_argument(&mut result, OsString::from_vec(std::mem::take(&mut word)))?;
                 started = false;
             }
         } else {
@@ -317,7 +363,7 @@ pub(super) fn gnu_response_words(bytes: &[u8]) -> anyhow::Result<Vec<OsString>> 
         "unterminated GNU response-file quoting"
     );
     if started {
-        result.push(OsString::from_vec(word));
+        budget.push_argument(&mut result, OsString::from_vec(word))?;
     }
     Ok(result)
 }

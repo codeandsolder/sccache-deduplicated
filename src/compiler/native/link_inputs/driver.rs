@@ -271,7 +271,7 @@ fn expand_capture(
     capture: &CapturedInvocation,
     syntax: closure::ResponseSyntax,
 ) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
-    let mut response_data = BTreeMap::new();
+    let mut response_data = BTreeMap::<PathBuf, &[u8]>::new();
     for (index, bytes) in &capture.responses {
         let arg = capture
             .arguments
@@ -281,26 +281,28 @@ fn expand_capture(
             .as_bytes()
             .strip_prefix(b"@")
             .context("response capture argument mismatch")?;
-        response_data.insert(capture.cwd.join(OsStr::from_bytes(path)), bytes);
-    }
-    let mut expanded = Vec::new();
-    let mut response_files = BTreeSet::new();
-    closure::expand_response(
-        capture.arguments.clone(),
-        syntax,
-        &mut |path| {
-            let logical = capture.cwd.join(path);
-            if let Some(bytes) = response_data.get(&logical) {
-                Ok((*bytes).clone())
-            } else {
-                Ok(std::fs::read(input.physical(&logical)?)?)
+        let logical = capture.cwd.join(OsStr::from_bytes(path));
+        let resolved = capture.existing_paths.get(&logical).cloned();
+        for path in std::iter::once(logical).chain(resolved) {
+            if let Some(previous) = response_data.insert(path, bytes.as_slice()) {
+                ensure!(previous == bytes, "linker response changed during capture");
             }
-        },
-        &mut BTreeSet::new(),
-        &mut response_files,
-        &mut expanded,
-    )?;
-    response_files = response_files
+        }
+    }
+    let (expanded, response_files) =
+        closure::expand_response(&capture.arguments, syntax, |path| {
+            let logical = capture.cwd.join(path);
+            let resolved = capture.existing_paths.get(&logical).unwrap_or(&logical);
+            if let Some(bytes) = response_data
+                .get(&logical)
+                .or_else(|| response_data.get(resolved))
+            {
+                Ok(closure::ResponseSource::Captured(bytes))
+            } else {
+                Ok(closure::ResponseSource::File(input.physical(&logical)?))
+            }
+        })?;
+    let response_files = response_files
         .into_iter()
         .map(|path| capture.cwd.join(path))
         .collect();
