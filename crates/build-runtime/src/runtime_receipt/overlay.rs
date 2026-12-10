@@ -5,11 +5,12 @@ use super::{
     ObservedPath,
     namespace::{
         ManifestNamespace, ManifestObject, NamespaceEntry, NamespaceLookup, ResolutionPolicy,
-        resolve_path,
+        child, parent, resolve_path,
     },
 };
 use crate::{BuildPath, TreeEntry};
 use anyhow::{Context, Result, ensure};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PathKind {
@@ -262,6 +263,99 @@ impl<'a> RuntimeOverlay<'a> {
         }
     }
 
+    /// The revision changes whenever execution changes namespace topology.
+    #[must_use = "directory stream validation requires a stable overlay revision"]
+    pub const fn revision(&self) -> usize {
+        self.changes.len()
+    }
+
+    /// Immediate current directory names, including generated and moved
+    /// entries. Walk the mutation log backwards, rebasing only this
+    /// directory and collecting affected direct children, never subtrees.
+    ///
+    /// # Errors
+    /// Invalid namespace or directory mutation topology.
+    pub fn children(&self, directory: &BuildPath) -> Result<BTreeSet<Vec<u8>>> {
+        let mut current = directory.clone();
+        let mut names = BTreeSet::new();
+        let mut baseline = true;
+        for change in self.changes.iter().rev() {
+            match change {
+                Change::Create { path, .. } | Change::Remove(path) => {
+                    immediate_name(&current, path, &mut names)?;
+                    if current.within(path.as_bytes()) {
+                        baseline = false;
+                        break;
+                    }
+                }
+                Change::Rename {
+                    source,
+                    destination,
+                    exchange,
+                } => {
+                    immediate_name(&current, source, &mut names)?;
+                    immediate_name(&current, destination, &mut names)?;
+                    if current.within(destination.as_bytes()) {
+                        current = rebase(&current, destination, source)?;
+                    } else if current.within(source.as_bytes()) {
+                        if *exchange {
+                            current = rebase(&current, source, destination)?;
+                        } else {
+                            baseline = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if baseline {
+            names.extend(self.initial_children(&current)?);
+        }
+        let mut present = BTreeSet::new();
+        for name in names {
+            if matches!(
+                self.entry(&child(directory, &name)?)?,
+                PathState::Present(_)
+            ) {
+                present.insert(name);
+            }
+        }
+        Ok(present)
+    }
+
+    fn initial_children(&self, directory: &BuildPath) -> Result<BTreeSet<Vec<u8>>> {
+        if let Some((point, tree)) = self.private_mounts.and_then(|mounts| {
+            mounts
+                .iter()
+                .find(|(point, _)| directory.within(point.as_bytes()))
+        }) {
+            let suffix = &directory.as_bytes()[point.as_bytes().len()..];
+            let local = BuildPath::new(if suffix.is_empty() {
+                b"/".to_vec()
+            } else {
+                suffix.to_vec()
+            })?;
+            let namespace = ManifestNamespace::new(tree, BTreeMap::new())?;
+            return Ok(namespace
+                .children(&local)?
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect());
+        }
+        let mut names: BTreeSet<_> = self
+            .baseline
+            .children(directory)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        if let Some(mounts) = self.private_mounts {
+            for point in mounts.keys() {
+                immediate_name(directory, point, &mut names)?;
+            }
+        }
+        Ok(names)
+    }
+
     /// Resolve an observed path through the current overlay, with the same
     /// component traversal as the immutable baseline.
     /// # Errors
@@ -342,6 +436,22 @@ impl<'a> RuntimeOverlay<'a> {
         });
         Ok(())
     }
+}
+
+fn immediate_name(
+    directory: &BuildPath,
+    path: &BuildPath,
+    names: &mut BTreeSet<Vec<u8>>,
+) -> Result<()> {
+    if path != directory && parent(path)? == *directory {
+        let name = path
+            .as_bytes()
+            .rsplit(|byte| *byte == b'/')
+            .next()
+            .context("missing child name")?;
+        names.insert(name.to_vec());
+    }
+    Ok(())
 }
 
 fn rebase(path: &BuildPath, from: &BuildPath, to: &BuildPath) -> Result<BuildPath> {
@@ -466,6 +576,36 @@ mod tests {
                 ..
             })
         ));
+        Ok(())
+    }
+    #[test]
+    fn current_directory_membership_follows_moves_and_generated_children() -> Result<()> {
+        let manifest = fixture()?;
+        let baseline = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let mut overlay = RuntimeOverlay::new(&baseline);
+        overlay.create(path(b"/caller/generated")?, PathKind::File);
+        overlay.remove(path(b"/caller/file")?);
+        overlay.rename(path(b"/caller")?, path(b"/moved")?, false)?;
+        overlay.create(path(b"/moved/after")?, PathKind::File);
+        assert_eq!(
+            overlay.children(&path(b"/moved")?)?,
+            BTreeSet::from([b"linked".to_vec(), b"generated".to_vec(), b"after".to_vec()])
+        );
+        overlay.rename(path(b"/moved")?, path(b"/other")?, true)?;
+        assert_eq!(
+            overlay.children(&path(b"/other")?)?,
+            BTreeSet::from([b"linked".to_vec(), b"generated".to_vec(), b"after".to_vec()])
+        );
+        assert_eq!(
+            overlay.children(&path(b"/moved")?)?,
+            BTreeSet::from([b"other-file".to_vec()])
+        );
+        overlay.create(path(b"/caller")?, PathKind::Directory);
+        overlay.create(path(b"/caller/new")?, PathKind::Directory);
+        assert_eq!(
+            overlay.children(&path(b"/caller")?)?,
+            BTreeSet::from([b"new".to_vec()])
+        );
         Ok(())
     }
 }

@@ -77,6 +77,17 @@ pub struct DirectoryEntry {
     pub kind: u8,
 }
 
+/// Opaque kernel directory cookies identify contiguous enumeration pages.
+/// Task and descriptor identify a stream within this attempt only; they
+/// never participate in persistent action identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryCursor {
+    pub task: i32,
+    pub descriptor: i32,
+    pub start: i64,
+    pub next: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MutationKind {
     CreateDirectory,
@@ -101,6 +112,7 @@ pub enum RuntimeObservation {
         path: ObservedPath,
         entries: Vec<DirectoryEntry>,
         end: bool,
+        cursor: DirectoryCursor,
         kernel_entries: std::collections::BTreeMap<crate::BuildPath, overlay::PathKind>,
     },
     Mutation {
@@ -192,10 +204,17 @@ impl RuntimeReceipt {
                 RuntimeObservation::Directory {
                     entries,
                     end,
+                    cursor,
                     kernel_entries,
                     ..
                 } => {
                     validate_kernel_entries(kernel_entries)?;
+                    ensure!(
+                        cursor.task > 0
+                            && cursor.descriptor >= 0
+                            && (!*end || cursor.start == cursor.next),
+                        "invalid directory cursor"
+                    );
                     ensure!(*end == entries.is_empty(), "invalid directory end marker");
                     for entry in entries {
                         ensure!(

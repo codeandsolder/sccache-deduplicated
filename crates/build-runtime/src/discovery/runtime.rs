@@ -11,8 +11,8 @@ use super::{
 use crate::{
     BuildPath, Checkpoint,
     runtime_receipt::{
-        DirectoryEntry, LookupKind, LookupOutcome, MutationKind, ObservedPath, RuntimeObservation,
-        RuntimeReceipt, overlay::PathKind,
+        DirectoryCursor, DirectoryEntry, LookupKind, LookupOutcome, MutationKind, ObservedPath,
+        RuntimeObservation, RuntimeReceipt, overlay::PathKind,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -102,6 +102,8 @@ enum CallKind {
     Directory {
         buffer: usize,
         format: DirectoryFormat,
+        descriptor: i32,
+        start: Result<i64>,
     },
     Mutation {
         kind: MutationKind,
@@ -216,6 +218,16 @@ fn mutation(
     )
 }
 
+fn directory_position(pid: Pid, fd: i32) -> Result<i64> {
+    let info = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}"))?;
+    Ok(info
+        .lines()
+        .find_map(|line| line.strip_prefix("pos:"))
+        .context("missing directory descriptor position")?
+        .trim()
+        .parse()?)
+}
+
 fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathArgument, CallKind) {
     use MutationKind as M;
     let lookup = |path, kind| (path, CallKind::Lookup(kind));
@@ -239,6 +251,8 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
                 CallKind::Directory {
                     buffer: args.address(1),
                     format: DirectoryFormat::Legacy,
+                    descriptor: args.descriptor(0),
+                    start: directory_position(pid, args.descriptor(0)),
                 },
             );
         }
@@ -267,6 +281,8 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
             CallKind::Directory {
                 buffer: args.address(1),
                 format: DirectoryFormat::Native64,
+                descriptor: args.descriptor(0),
+                start: directory_position(pid, args.descriptor(0)),
             },
         ),
         libc::SYS_chdir => lookup(args.named(0), LookupKind::ChangeDirectory),
@@ -798,13 +814,26 @@ impl Receipt {
                 outcome,
                 kernel_entries: call.kernel_entries?,
             }),
-            CallKind::Directory { buffer, format } if !failed => {
+            CallKind::Directory {
+                buffer,
+                format,
+                descriptor,
+                start,
+            } if !failed => {
                 let bytes = self.read_tracee(pid, buffer, usize::try_from(result)?)?;
-                let entries = directory_entries(&bytes, format)?;
+                let start = start?;
+                let (entries, next) = directory_entries(&bytes, format, start)?;
+                let cursor = DirectoryCursor {
+                    task: pid.as_raw(),
+                    descriptor,
+                    start,
+                    next,
+                };
                 self.record(RuntimeObservation::Directory {
                     path,
                     entries,
                     end: bytes.is_empty(),
+                    cursor,
                     kernel_entries: call.kernel_entries?,
                 })
             }
@@ -899,8 +928,13 @@ fn executed_chain(pid: Pid, invoked: &Path, cwd: &Path) -> Result<Vec<ObservedPa
 }
 
 /// Parse the actual bytes returned by getdents, including order and EOF.
-fn directory_entries(mut bytes: &[u8], format: DirectoryFormat) -> Result<Vec<DirectoryEntry>> {
+fn directory_entries(
+    mut bytes: &[u8],
+    format: DirectoryFormat,
+    start: i64,
+) -> Result<(Vec<DirectoryEntry>, i64)> {
     let mut entries = Vec::new();
+    let mut next = start;
     while !bytes.is_empty() {
         let length = usize::from(u16::from_ne_bytes(
             bytes
@@ -911,6 +945,12 @@ fn directory_entries(mut bytes: &[u8], format: DirectoryFormat) -> Result<Vec<Di
         let record = bytes
             .get(..length)
             .context("invalid directory record length")?;
+        next = i64::from_ne_bytes(
+            record
+                .get(8..16)
+                .context("missing directory cookie")?
+                .try_into()?,
+        );
         let (kind, name) = match format {
             DirectoryFormat::Native64 => (
                 *record.get(18).context("missing directory entry type")?,
@@ -938,7 +978,7 @@ fn directory_entries(mut bytes: &[u8], format: DirectoryFormat) -> Result<Vec<Di
         });
         bytes = &bytes[length..];
     }
-    Ok(entries)
+    Ok((entries, next))
 }
 
 /// Create the observation filter for installation after sandbox setup.

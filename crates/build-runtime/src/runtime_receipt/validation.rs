@@ -2,7 +2,8 @@
 //! No caller filesystem operation is performed by the worker.
 
 use super::{
-    LookupKind, LookupOutcome, MutationKind, ObservedPath, RuntimeObservation, RuntimeReceipt,
+    DirectoryCursor, DirectoryEntry, LookupKind, LookupOutcome, MutationKind, ObservedPath,
+    RuntimeObservation, RuntimeReceipt,
     namespace::{
         Boundary, LookupFailure, ManifestNamespace, NamespaceEntry, NamespaceLookup,
         ResolutionPolicy, child, resolve_path,
@@ -52,6 +53,13 @@ pub enum Validation {
     Verified(ContentId),
 }
 
+struct DirectoryStream {
+    inode: RuntimeNode,
+    revision: usize,
+    next: i64,
+    seen: BTreeSet<Vec<u8>>,
+}
+
 struct Reconciliation<'a, C> {
     overlay: RuntimeOverlay<'a>,
     caller: &'a mut C,
@@ -60,6 +68,7 @@ struct Reconciliation<'a, C> {
     discovered_members: BTreeSet<BuildPath>,
     absence: BTreeSet<BuildPath>,
     enumerated: BTreeSet<BuildPath>,
+    streams: BTreeMap<(i32, i32), DirectoryStream>,
     extended: bool,
     executed_images: Vec<RuntimeNode>,
 }
@@ -198,7 +207,13 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         Ok(missing)
     }
 
-    fn directory(&mut self, path: &ObservedPath, entries: &[super::DirectoryEntry]) -> Result<()> {
+    fn directory(
+        &mut self,
+        path: &ObservedPath,
+        entries: &[DirectoryEntry],
+        cursor: DirectoryCursor,
+        end: bool,
+    ) -> Result<()> {
         let (directory, node) = self.present(path, true)?;
         ensure!(node.kind.is_directory(), "enumeration of a non-directory");
         if super::kernel::mounted(&directory) {
@@ -212,13 +227,13 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
             );
             return Ok(());
         }
-        if let Some(origin) = node.origin
+        if let Some(origin) = &node.origin
             && self.enumerated.insert(origin.clone())
         {
             // Enumerating a caller directory establishes its immediate
             // membership, including candidates the worker could not see.
             // New files are captured only in this actually read directory.
-            for name in self.caller.children(&origin)? {
+            for name in self.caller.children(origin)? {
                 let current = child(&directory, &name)?;
                 if let PathState::CallerAbsent(path) = self.overlay.entry(&current)? {
                     self.discover_member(&path)?;
@@ -252,6 +267,62 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 entry.kind == 0 || entry.kind == kind,
                 "directory entry type changed"
             );
+        }
+        self.directory_page(&directory, node, entries, cursor, end)
+    }
+
+    fn directory_page(
+        &mut self,
+        directory: &BuildPath,
+        node: RuntimeNode,
+        entries: &[DirectoryEntry],
+        cursor: DirectoryCursor,
+        end: bool,
+    ) -> Result<()> {
+        let key = (cursor.task, cursor.descriptor);
+        let revision = self.overlay.revision();
+        if cursor.start == 0 {
+            self.streams.insert(
+                key,
+                DirectoryStream {
+                    inode: node.clone(),
+                    revision,
+                    next: 0,
+                    seen: BTreeSet::new(),
+                },
+            );
+        }
+        let Some(mut stream) = self.streams.remove(&key) else {
+            // A partial stream or one continued through another descriptor
+            // still has individually validated records. Do not claim EOF
+            // completeness without having observed its start.
+            return Ok(());
+        };
+        if !stream.inode.same_inode(&node)
+            || stream.revision != revision
+            || stream.next != cursor.start
+        {
+            // A seek, descriptor reuse or namespace mutation changed the
+            // stream. Subsequent pages remain valid individual evidence.
+            return Ok(());
+        }
+        for entry in entries {
+            if !matches!(entry.name.as_slice(), b"." | b"..") {
+                ensure!(
+                    stream.seen.insert(entry.name.clone()),
+                    "duplicate directory name in contiguous stream"
+                );
+            }
+        }
+        if end {
+            let expected = self.overlay.children(directory)?;
+            ensure!(
+                stream.seen == expected,
+                "completed directory stream differs from actual admitted membership: {directory:?}"
+            );
+        } else {
+            stream.next = cursor.next;
+            self.streams.insert(key, stream);
         }
         Ok(())
     }
@@ -454,10 +525,11 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 path,
                 entries,
                 kernel_entries,
-                ..
+                cursor,
+                end,
             } => {
                 self.install_kernel_entries(kernel_entries)?;
-                let result = self.directory(path, entries);
+                let result = self.directory(path, entries, *cursor, *end);
                 self.overlay.kernel_entries(&BTreeMap::new());
                 result
             }
@@ -691,6 +763,7 @@ pub fn reconcile<'a>(
         discovered_members: BTreeSet::new(),
         absence: BTreeSet::new(),
         enumerated: BTreeSet::new(),
+        streams: BTreeMap::new(),
         extended: false,
         executed_images: Vec::new(),
     };
@@ -904,6 +977,12 @@ mod tests {
                     kind: libc::DT_REG,
                 }],
                 end: false,
+                cursor: DirectoryCursor {
+                    task: 1,
+                    descriptor: 3,
+                    start: 0,
+                    next: 3,
+                },
                 kernel_entries: BTreeMap::new(),
             },
         ])?;
@@ -931,6 +1010,12 @@ mod tests {
             path: operand(b"/src")?,
             entries: vec![],
             end: true,
+            cursor: DirectoryCursor {
+                task: 1,
+                descriptor: 3,
+                start: 0,
+                next: 0,
+            },
             kernel_entries: BTreeMap::new(),
         }])?;
         let mut caller = Caller::default();
@@ -1105,6 +1190,12 @@ mod tests {
                 kind: libc::DT_REG,
             }],
             end: false,
+            cursor: DirectoryCursor {
+                task: 1,
+                descriptor: 3,
+                start: 0,
+                next: 3,
+            },
             kernel_entries: BTreeMap::new(),
         };
         let read = receipt(vec![enumeration.clone()])?;
@@ -1173,6 +1264,75 @@ mod tests {
             .nodes
             .insert(path(b"/tmp/generated-a")?, PathKind::File);
         assert_eq!(verify(&mut caller, &first)?, Validation::Retry);
+        Ok(())
+    }
+    #[test]
+    fn complete_directory_stream_checks_membership_and_independent_descriptors() -> Result<()> {
+        let mut manifest = baseline()?;
+        let file = manifest
+            .entries
+            .get(&TreePath::new(b"cc".to_vec())?)
+            .context("fixture file")?
+            .clone();
+        for name in [b"src/a".as_slice(), b"src/b"] {
+            manifest
+                .entries
+                .insert(TreePath::new(name.to_vec())?, file.clone());
+        }
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let page = |descriptor, start, next, names: &[&[u8]]| -> Result<RuntimeObservation> {
+            Ok(RuntimeObservation::Directory {
+                path: operand(b"/src")?,
+                entries: names
+                    .iter()
+                    .map(|name| DirectoryEntry {
+                        name: name.to_vec(),
+                        kind: libc::DT_REG,
+                    })
+                    .collect(),
+                end: names.is_empty(),
+                cursor: DirectoryCursor {
+                    task: 1,
+                    descriptor,
+                    start,
+                    next,
+                },
+                kernel_entries: BTreeMap::new(),
+            })
+        };
+        let verify = |observations| -> Result<Validation> {
+            reconcile(
+                &ns,
+                &mut Caller::default(),
+                &receipt(observations)?,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            )
+        };
+        assert!(matches!(
+            verify(vec![
+                page(3, 0, 7, &[b"a"])?,
+                page(4, 0, 11, &[b"b"])?,
+                page(3, 7, 9, &[b"b"])?,
+                page(3, 9, 9, &[])?,
+            ])?,
+            Validation::Verified(_)
+        ));
+        assert!(verify(vec![page(3, 0, 7, &[b"a"])?, page(3, 7, 7, &[])?]).is_err());
+        assert!(
+            verify(vec![
+                page(3, 0, 7, &[b"a"])?,
+                page(3, 7, 9, &[b"a"])?,
+                page(3, 9, 9, &[])?
+            ])
+            .is_err()
+        );
+        // A stream beginning at an independently seeked offset is not a
+        // complete directory inventory.
+        assert!(matches!(
+            verify(vec![page(3, 7, 9, &[b"b"])?, page(3, 9, 9, &[])?])?,
+            Validation::Verified(_)
+        ));
         Ok(())
     }
 }
