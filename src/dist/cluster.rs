@@ -1,7 +1,8 @@
 //! Cluster transport shared by the legacy archive and native CAS RPCs.
 use std::{
+    collections::HashMap,
     num::NonZeroUsize,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
     time::{Duration, Instant},
 };
 
@@ -33,6 +34,8 @@ type AsyncResponseStream =
 ))]
 pub(super) type AsyncResponseReader =
     tokio_util::io::StreamReader<AsyncResponseStream, bytes::Bytes>;
+
+pub(in crate::dist) mod mesh;
 
 type Current = dyn Fn() -> Result<Arc<TlsCredentials>> + Send + Sync;
 
@@ -144,7 +147,7 @@ pub struct PeerTransport {
 impl PeerTransport {
     #[must_use = "retain and clone the transport for services using this peer"]
     pub fn new(peer: Arc<PeerCredentials>) -> Self {
-        let routes = Arc::new(ClusterRoutes::for_peer(Arc::clone(&peer)));
+        let routes = ClusterRoutes::for_peer(Arc::clone(&peer));
         Self { peer, routes }
     }
 
@@ -158,6 +161,7 @@ pub struct ClusterRoutes {
     current: Arc<Current>,
     paths: Mutex<LruCache<PathKey, Arc<TransportPath>>>,
     book: Arc<RouteBook>,
+    roster_routes: OnceLock<tokio::sync::watch::Sender<Option<RouteSet>>>,
 }
 
 impl ClusterRoutes {
@@ -166,18 +170,64 @@ impl ClusterRoutes {
             current: Arc::new(current),
             paths: Mutex::new(LruCache::new(ROUTE_POOL_CAPACITY)),
             book: Arc::default(),
+            roster_routes: OnceLock::new(),
         }
     }
 
-    pub fn for_peer(peer: Arc<PeerCredentials>) -> Self {
-        Self::new(move || {
+    /// One transport and measurement pool for every operation using this
+    /// process-owned credential lifecycle. The pool keeps the credential
+    /// alive, so its address cannot be recycled while the weak entry upgrades.
+    pub fn for_peer(peer: Arc<PeerCredentials>) -> Arc<Self> {
+        static POOLS: OnceLock<Mutex<HashMap<usize, Weak<ClusterRoutes>>>> = OnceLock::new();
+        let key = Arc::as_ptr(&peer).addr();
+        let mut pools = POOLS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pools.retain(|_, pool| pool.strong_count() != 0);
+        if let Some(pool) = pools.get(&key).and_then(Weak::upgrade) {
+            drop(pools);
+            return pool;
+        }
+        let pool = Arc::new(Self::new(move || {
             let current = peer.current()?;
             anyhow::ensure!(
                 !current.renewal_due(Duration::ZERO),
                 "cluster credential expired"
             );
             Ok(current)
-        })
+        }));
+        pools.insert(key, Arc::downgrade(&pool));
+        drop(pools);
+        pool
+    }
+
+    #[cfg(feature = "dist-server")]
+    pub(super) fn enable_roster_routes(&self) {
+        self.roster_routes
+            .get_or_init(|| tokio::sync::watch::channel(None).0);
+    }
+
+    /// Managed nodes discover the scheduler's data endpoints through the
+    /// authenticated membership subscription, not another polling loop.
+    pub(super) fn roster_routes(&self) -> Option<tokio::sync::watch::Receiver<Option<RouteSet>>> {
+        self.roster_routes
+            .get()
+            .map(tokio::sync::watch::Sender::subscribe)
+    }
+
+    #[cfg(feature = "dist-server")]
+    pub(super) fn update_roster_routes(&self, routes: RouteSet) {
+        if let Some(sender) = self.roster_routes.get() {
+            sender.send_if_modified(|previous| {
+                if previous.as_ref() == Some(&routes) {
+                    false
+                } else {
+                    *previous = Some(routes);
+                    true
+                }
+            });
+        }
     }
 
     async fn probe(&self, peer: PeerId, role: Role, probe: Probe) {
@@ -406,6 +456,52 @@ impl ClusterRoutes {
         Ok(path)
     }
 
+    /// Reuse authenticated connectivity even when a route advertisement has
+    /// expired or never contained an inbound route to this member.
+    /// # Errors
+    /// Local credentials or transport state are unavailable.
+    pub(super) fn existing_mesh_link(
+        &self,
+        peer: PeerId,
+        role: Role,
+    ) -> Result<Option<Arc<sccache_cluster_identity::mesh::Link>>> {
+        Ok((self.current)()?.mesh()?.best_link(peer, role))
+    }
+
+    /// Reuse an established bidirectional link, or race a bounded set of
+    /// source-specific connection candidates. No application request is sent
+    /// until a single authenticated link has been selected.
+    /// # Errors
+    /// All available paths failed or the local credential is invalid.
+    pub async fn mesh_link(
+        &self,
+        peer: PeerId,
+        role: Role,
+        routes: &RouteSet,
+    ) -> Result<Arc<sccache_cluster_identity::mesh::Link>> {
+        use futures::{StreamExt as _, stream};
+        if let Some(link) = self.existing_mesh_link(peer, role)? {
+            return Ok(link);
+        }
+        let mut candidates = self.ordered(peer, role, routes);
+        for route in routes.iter().map(Route::unbound) {
+            if !candidates.contains(&route) {
+                candidates.push(route);
+            }
+        }
+        let mut attempts = stream::iter(candidates)
+            .map(|route| async move { self.endpoint(peer, role, route)?.mesh_link().await })
+            .buffer_unordered(8);
+        let mut last = None;
+        while let Some(result) = attempts.next().await {
+            match result {
+                Ok(link) => return Ok(link),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.context("no authenticated mesh route available")?)
+    }
+
     /// Open or reuse a client pinned to the enrolled peer and chosen endpoint.
     ///
     /// # Errors
@@ -451,12 +547,12 @@ mod tests {
 
     fn credentials(ca: &ClusterCa, path: &std::path::Path) -> Result<Arc<TlsCredentials>> {
         let identity = Identity::open(path)?;
-        let leaf = ca.issue(&identity.request()?, Role::Client, 1)?;
+        let leaf = ca.issue(&identity.request()?, Role::Node, 1)?;
         Ok(Arc::new(TlsCredentials::new(
             identity,
             leaf,
             ca.certificate().clone(),
-            Role::Client,
+            Role::Node,
         )?))
     }
 
@@ -478,18 +574,18 @@ mod tests {
         renewed.persist(&after)?;
         assert_ne!(std::fs::read(&before)?, std::fs::read(&after)?);
         for (credentials, expected) in [(Arc::clone(&old), before), (Arc::clone(&renewed), after)] {
-            let slot = pool.path_slot(peer, Role::Worker, route, credentials)?;
+            let slot = pool.path_slot(peer, Role::Node, route, credentials)?;
             let initialized = expected.with_extension("observed");
             slot.client(|actual| {
                 actual.persist(&initialized)?;
-                ClusterHttpClient::new(actual, peer, Role::Worker, route.address)
+                ClusterHttpClient::new(actual, peer, Role::Node, route.address)
             })?;
             assert_eq!(std::fs::read(&initialized)?, std::fs::read(&expected)?);
         }
         // A stale request racing renewal must not rebuild either pool or
         // replace the renewed credentials with its older certificate.
         for credentials in [old, renewed] {
-            pool.path_slot(peer, Role::Worker, route, credentials)?
+            pool.path_slot(peer, Role::Node, route, credentials)?
                 .client(|_| anyhow::bail!("live credential pool was rebuilt"))?;
         }
         Ok(())
@@ -506,19 +602,14 @@ mod tests {
         let slot = |port: u16| {
             pool.path_slot(
                 peer,
-                Role::Worker,
+                Role::Node,
                 Route::unbound(([127, 0, 0, 1], port).into()),
                 Arc::clone(&credential),
             )
         };
         let initialize = |port: u16| -> Result<()> {
             slot(port)?.client(|credentials| {
-                ClusterHttpClient::new(
-                    credentials,
-                    peer,
-                    Role::Worker,
-                    ([127, 0, 0, 1], port).into(),
-                )
+                ClusterHttpClient::new(credentials, peer, Role::Node, ([127, 0, 0, 1], port).into())
             })?;
             Ok(())
         };
@@ -533,7 +624,7 @@ mod tests {
         let rebuilt = std::cell::Cell::new(false);
         slot(2)?.client(|credentials| {
             rebuilt.set(true);
-            ClusterHttpClient::new(credentials, peer, Role::Worker, ([127, 0, 0, 1], 2).into())
+            ClusterHttpClient::new(credentials, peer, Role::Node, ([127, 0, 0, 1], 2).into())
         })?;
         assert!(rebuilt.get(), "old idle route was not evicted");
         Ok(())
@@ -551,12 +642,7 @@ mod tests {
                 .is_err()
         );
         slot.client(|credentials| {
-            ClusterHttpClient::new(
-                credentials,
-                peer,
-                Role::Worker,
-                ([127, 0, 0, 1], 1234).into(),
-            )
+            ClusterHttpClient::new(credentials, peer, Role::Node, ([127, 0, 0, 1], 1234).into())
         })?;
         let guard = slot
             .initialize
@@ -587,7 +673,7 @@ mod tests {
         let peer = credential.id()?;
         let blocked = pool.path_slot(
             peer,
-            Role::Worker,
+            Role::Node,
             Route::unbound(([127, 0, 0, 1], 1234).into()),
             credential,
         )?;
@@ -599,7 +685,7 @@ mod tests {
         let (done, received) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let result = pool.endpoint(peer, Role::Worker, route).map(|_| ());
+                let result = pool.endpoint(peer, Role::Node, route).map(|_| ());
                 let _ = done.send(result);
             });
             let result = received.recv_timeout(Duration::from_secs(5));

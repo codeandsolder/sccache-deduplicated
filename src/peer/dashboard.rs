@@ -12,7 +12,10 @@ use sccache_dashboard::{
 };
 
 use super::{JobDetail, Scheduler, ServerDetails};
-use sccache::dist::{self, JobId, ServerId};
+use sccache::{
+    build_runtime::wire::NativeJobPhase,
+    dist::{self, JobId, ServerId},
+};
 
 // Keep only bounded, human-facing labels. Never retain argv, environment,
 // authorization, or absolute paths in the dashboard's job roster.
@@ -105,7 +108,11 @@ fn worker(id: ServerId, details: &ServerDetails, draining: bool) -> Worker {
         }
         NativeWorker {
             cache_analytics: placement.cache_analytics.clone(),
-            reservations: queue.jobs.len(),
+            reservations: queue
+                .jobs
+                .values()
+                .filter(|job| job.phase != NativeJobPhase::Terminal)
+                .count(),
             compiler_active: queue.compiler_active,
             compiler_slots: queue.compiler_slots,
             staging_slots: queue.staging_slots,
@@ -306,7 +313,7 @@ pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
         snapshot.topology.hosts.push(node(
             id,
             worker.name.clone(),
-            HostRole::Worker,
+            HostRole::Node,
             if stale { "Heartbeat delayed" } else { "Online" },
             &placement.interfaces,
         ));
@@ -326,13 +333,24 @@ pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
         if now.saturating_duration_since(*seen) > sccache_timing::timeouts().cluster_peer_expiry() {
             continue;
         }
-        snapshot.topology.hosts.push(node(
-            id,
-            format!("Client {}", &id.to_string()[..12]),
-            HostRole::Client,
-            "Recently requested work",
-            &rates.interfaces,
-        ));
+        let identity = id.to_string();
+        // A submission is another observation of the same node. In
+        // particular it must not overwrite the registered name or online
+        // status with a synthetic origin-only topology row.
+        if !snapshot
+            .topology
+            .hosts
+            .iter()
+            .any(|host| host.id == identity)
+        {
+            snapshot.topology.hosts.push(node(
+                id,
+                format!("Node {}", &identity[..12]),
+                HostRole::Node,
+                "Recently requested work",
+                &rates.interfaces,
+            ));
+        }
         peer_links(&mut snapshot, id, &rates.peers);
     }
     drop(clients);

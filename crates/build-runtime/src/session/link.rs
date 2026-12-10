@@ -76,8 +76,49 @@ impl NativeSessions {
             link.requests.pop();
             return Err(error);
         }
+        state.changes.send_replace(());
         drop(state);
         Ok(None)
+    }
+
+    /// Wait for the origin's resolution of an authenticated worker request.
+    /// # Errors
+    /// Invalid lease, publisher, or request sequence.
+    pub async fn wait_link(
+        &self,
+        ticket: Ticket,
+        publisher: Publisher,
+        sequence: u32,
+    ) -> Result<LinkResolution> {
+        ensure!(
+            matches!(publisher, Publisher::Worker { .. }),
+            "link observation requires assigned worker"
+        );
+        loop {
+            let mut changes = {
+                let session = self.get(ticket)?;
+                let mut state = Self::lock(&session)?;
+                self.authorize(&mut state, publisher)?;
+                let Phase::Pending(action) = &state.phase else {
+                    bail!("link action is no longer pending")
+                };
+                let link = action.link.as_ref().context("missing continuation state")?;
+                let (_, resolution) = link
+                    .requests
+                    .get(usize::try_from(sequence)?)
+                    .context("unknown link request")?;
+                if let Some(resolution) = resolution {
+                    return Ok(resolution.clone());
+                }
+                let changes = state.changes.subscribe();
+                drop(state);
+                changes
+            };
+            changes
+                .changed()
+                .await
+                .map_err(|_| crate::NativeLeaseRejected::Expired)?;
+        }
     }
 
     /// Admit an append-only verified root extension from the assigned origin.
@@ -126,6 +167,7 @@ impl NativeSessions {
         action.prepared_placement = None;
         action.inputs_staged = false;
         *previous = Some(supply.resolution);
+        state.changes.send_replace(());
         drop(state);
         Ok(())
     }

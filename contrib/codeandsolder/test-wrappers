@@ -92,6 +92,15 @@ else
     [[ $? == 69 ]]
 fi
 [[ $(wc -l <"$RUNTIME_LOG") == 1 ]]
+# Destination builds are outer-only and do not request the ephemeral FUSE mode.
+(cd "$root/empty-project"; cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/absent-marker" +1.99.0 --destination-artifacts "$root/output bundle" test --no-run --locked)
+rg -Fxq "args=--project-dir $(printf '%q' "$root/empty-project") --host-toolchain --destination-artifacts $(printf '%q' "$root/output bundle") -- cargo +1.99.0 test --no-run --locked " "$RUNTIME_LOG"
+if (cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/marker" +1.99.0 --destination-artifacts "$root/output bundle" test --no-run); then
+    echo 'nested Cargo unexpectedly accepted destination materialization' >&2
+    exit 1
+else
+    [[ $? == 64 ]]
+fi
 mkdir -p "$root/project with spaces/rust"
 printf '[package]\n' > "$root/project with spaces/rust/Cargo.toml"
 printf 'poppler-utils\n' > "$root/project with spaces/.sccache-runtime-packages"

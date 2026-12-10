@@ -238,6 +238,65 @@ pub fn fixture_storage() -> Result<FixtureStorage> {
     })
 }
 
+/// Prepare a complete zero-core origin for the fixture. The caller retains
+/// its storage and listener until the node process has exited.
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub fn zero_core_node(
+    mut config: sccache::config::FileConfig,
+    socket: PathBuf,
+    cluster: sccache_peer_identity::PeerConfig,
+    token: &str,
+    address: std::net::SocketAddr,
+    storage: &mut FixtureStorage,
+    space: SpacePolicy,
+) -> Result<sccache::config::node::NodeConfig> {
+    use sccache::config::{
+        node::{NodeConfig, Submission},
+        server,
+    };
+    let native = config
+        .dist
+        .native
+        .as_ref()
+        .context("native origin settings")?;
+    let directory = storage.path().join("origin");
+    storage.track_store(directory.clone(), None);
+    let worker = server::Config {
+        timeouts: None,
+        cas_codec: None,
+        traces: None,
+        cluster,
+        public_addr: address,
+        bind_address: Some(address),
+        advertised_routes: None,
+        scheduler_url: config
+            .dist
+            .scheduler_url
+            .clone()
+            .context("origin scheduler")?,
+        scheduler_auth: server::SchedulerAuth::Token {
+            token: token.to_owned(),
+        },
+        native_worker: server::NativeWorkerConfig {
+            cache_url: native.endpoint.clone(),
+            directory: directory.clone(),
+            index_directory: directory,
+            space,
+            request_timeout_secs: native.request_timeout_secs,
+            max_metadata_bytes: native.max_metadata_bytes,
+            execution_cores: Some(0),
+            execution: None,
+            package_import: None,
+            package_upstreams: std::collections::BTreeMap::new(),
+            package_transfer: sccache::build_runtime::PackageTransferCost::default(),
+            replication: sccache::build_runtime::wire::ReplicaPolicy::default(),
+        },
+    };
+    config.dist.cluster = None;
+    config.dist.auth = sccache::config::DistAuth::default();
+    NodeConfig::compose(Submission { socket, config }, worker, None)
+}
+
 /// Copy the small host-specific digest catalog into the private caller
 /// fixture, including callers that run inside a mount namespace.
 pub fn copy_catalog(fixture: &Path) -> Result<PathBuf> {

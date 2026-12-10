@@ -180,13 +180,18 @@ fn node_commands(
                 .arg(flag_infer_long("scheduler").value_parser(clap::value_parser!(PathBuf)))
         }))
         .subcommand(
+            ClapCommand::new("migrate-node-config")
+                .about("Convert an offline combined-process configuration to a unified node")
+                .arg(config_with_help_message("Use the previous node configuration at PATH").required(true)),
+        )
+        .subcommand(
             ClapCommand::new("validate-node-config")
                 .about("Validate node configuration and print enabled capabilities without starting either service")
                 .arg(config_with_help_message("Use the node config file at PATH").required(true)),
         )
         .subcommand(
             ClapCommand::new("node-status")
-                .about("Read scheduler status using the node submission identity")
+                .about("Read scheduler status using the unified node identity")
                 .arg(flag_infer_long("maintenance").action(clap::ArgAction::SetTrue).help("Read the maintenance barrier and live lease counts"))
                 .arg(config_with_help_message("Use the node config file at PATH").required(true)),
         )
@@ -237,6 +242,11 @@ fn identity_commands(
                 ),
         )
         .subcommand(
+            ClapCommand::new("cluster-migrate-registry")
+                .about("Convert the offline split-role registry to unified node identities")
+                .arg(flag_infer_long("directory").value_parser(clap::value_parser!(PathBuf)).required(true)),
+        )
+        .subcommand(
             ClapCommand::new("cluster-revoke")
                 .about("Permanently revoke a peer in the offline scheduler registry")
                 .arg(
@@ -274,41 +284,41 @@ fn identity_commands(
                 .about("Validate worker configuration and print a replacement only when migration is required")
                 .arg(flag_infer_long("config").value_parser(clap::value_parser!(PathBuf)).required(true)),
         )
+        .subcommand(auth_commands(config_with_help_message))
+}
+
+fn auth_commands(config_with_help_message: &impl Fn(&'static str) -> Arg) -> ClapCommand {
+    ClapCommand::new("auth")
+        .about("Helper commands to generate authentication tokens")
+        .subcommand_required(true)
+        .subcommand(ClapCommand::new("generate-jwt-hs256-key"))
         .subcommand(
-            ClapCommand::new("auth")
-                .about("Helper commands to generate authentication tokens")
-                .subcommand_required(true)
-                .subcommand(ClapCommand::new("generate-jwt-hs256-key"))
-                .subcommand(
-                    ClapCommand::new("generate-jwt-hs256-server-token")
-                        .args(&[
-                            flag_infer_long("server")
-                                .help("Generate a key for the specified server")
-                                .value_name("PEER_ID")
-                                .value_parser(clap::value_parser!(ServerId))
-                                .required(true),
-                            flag_infer_long("secret-key")
-                                .help("Use specified key to create the token")
-                                .value_name("KEY"),
-                            config_with_help_message(
-                                "Use the key from the scheduler config file at PATH",
-                            ),
-                        ])
-                        .group(
-                            ArgGroup::new("key_source_mutual_exclusion")
-                                .args(["config", "secret-key"])
-                                .required(true),
-                        ),
-                )
-                .subcommand(
-                    ClapCommand::new("generate-shared-token").arg(
-                        flag_infer_long("bits")
-                            .help("Use the specified number of bits of randomness")
-                            .value_name("BITS")
-                            .default_value("256")
-                            .value_parser(TokenLength::from_bits),
-                    ),
+            ClapCommand::new("generate-jwt-hs256-server-token")
+                .args(&[
+                    flag_infer_long("server")
+                        .help("Generate a key for the specified server")
+                        .value_name("PEER_ID")
+                        .value_parser(clap::value_parser!(ServerId))
+                        .required(true),
+                    flag_infer_long("secret-key")
+                        .help("Use specified key to create the token")
+                        .value_name("KEY"),
+                    config_with_help_message("Use the key from the scheduler config file at PATH"),
+                ])
+                .group(
+                    ArgGroup::new("key_source_mutual_exclusion")
+                        .args(["config", "secret-key"])
+                        .required(true),
                 ),
+        )
+        .subcommand(
+            ClapCommand::new("generate-shared-token").arg(
+                flag_infer_long("bits")
+                    .help("Use the specified number of bits of randomness")
+                    .value_name("BITS")
+                    .default_value("256")
+                    .value_parser(TokenLength::from_bits),
+            ),
         )
 }
 
@@ -379,6 +389,12 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
                 .context("missing member directory")?
                 .clone(),
         },
+        Some(("cluster-migrate-registry", matches)) => Command::ClusterMigrateRegistry {
+            directory: matches
+                .get_one::<PathBuf>("directory")
+                .context("missing cluster directory")?
+                .clone(),
+        },
         Some(("cluster-revoke", matches)) => Command::ClusterRevoke {
             directory: matches
                 .get_one::<PathBuf>("directory")
@@ -433,6 +449,7 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
             | "node-storage-plan"
             | "node-reclaim-worker-mounts"
             | "validate-node-config"
+            | "migrate-node-config"
             | "node-status"),
             matches,
         )) => Command::Node(parse_node_command(name, matches)?),
@@ -496,20 +513,23 @@ fn parse_node_command(
                 .context("missing worker path")?,
             scheduler: matches.get_one::<PathBuf>("scheduler").cloned(),
         },
+        "migrate-node-config" => NodeCommand::Migrate {
+            config: matches
+                .get_one::<PathBuf>("config")
+                .context("missing node config")?
+                .clone(),
+        },
         "validate-node-config" => {
-            let node = load_service_config(matches, NodeConfig::from_path)?;
+            load_service_config(matches, NodeConfig::from_path)?;
             NodeCommand::Validate {
-                submission: node.submission.is_some(),
-                worker: node.worker.is_some(),
+                submission: true,
+                worker: true,
             }
         }
         "node-status" => {
             let node = load_service_config(matches, NodeConfig::from_path)?;
-            let submission = node
-                .submission
-                .context("node status requires submission capability")?;
             NodeCommand::Status {
-                config: Box::new(submission.config.dist),
+                config: Box::new(node.worker),
                 maintenance: matches.get_flag("maintenance"),
                 timeouts: node.timeouts.map(Box::new),
             }
@@ -591,10 +611,10 @@ fn parse_auth(matches: &clap::ArgMatches) -> anyhow::Result<AuthSubcommand> {
                     .get_one::<PathBuf>("config")
                     .context("clap did not provide required `config` value")?;
                 if let Some(config) = config::scheduler::from_path(config_path)? {
-                    match config.server_auth {
-                        config::scheduler::ServerAuth::JwtHS256 { secret_key } => secret_key,
-                        config::scheduler::ServerAuth::Insecure
-                        | config::scheduler::ServerAuth::Token { .. } => {
+                    match config.node_identity_auth {
+                        config::scheduler::NodeIdentityAuth::JwtHS256 { secret_key } => secret_key,
+                        config::scheduler::NodeIdentityAuth::Insecure
+                        | config::scheduler::NodeIdentityAuth::Token { .. } => {
                             bail!("Scheduler not configured with JWT HS256")
                         }
                     }

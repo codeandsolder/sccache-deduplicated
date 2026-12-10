@@ -15,7 +15,7 @@ fn id(port: u16) -> ServerId {
 }
 
 fn peer(port: u16) -> Peer {
-    Peer::Worker(id(port))
+    Peer::Node(id(port))
 }
 
 fn capacity(remaining: u64) -> PeerCapacity {
