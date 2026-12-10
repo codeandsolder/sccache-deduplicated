@@ -106,7 +106,7 @@ impl Integrity {
         blob: BlobRef,
         encoding: BlobEncoding,
         version: FileVersion,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         // Fresh observations must never age into a memo hit. A same-tick
         // rewrite on ZFS can preserve both timestamps and the inode number.
         if !version.is_mature() {
@@ -118,7 +118,7 @@ impl Integrity {
             encoding: encoding as u8,
         };
         if let Some(valid) = self.cached(blob.id, attestation)? {
-            return Ok(valid && same_version(reader, version)?);
+            return Ok(same_version(reader, version)?.then_some(valid));
         }
         // Only concurrent misses for the same content identity serialize.
         // Neither the state mutex nor the database writer is held while hashing.
@@ -130,7 +130,7 @@ impl Integrity {
             return verify_open_inode(reader, blob, version);
         }
         if let Some(valid) = self.cached(blob.id, attestation)? {
-            return Ok(valid && same_version(reader, version)?);
+            return Ok(same_version(reader, version)?.then_some(valid));
         }
         let persisted = {
             let read = db.begin_read()?;
@@ -142,13 +142,15 @@ impl Integrity {
         };
         if persisted == Some(attestation) {
             self.observe(blob.id, attestation, true, false)?;
-            return same_version(reader, version);
+            return Ok(same_version(reader, version)?.then_some(true));
         }
-        let valid = verify_open_inode(reader, blob, version)?;
-        if version.is_mature() && same_version(reader, version)? {
+        let verified = verify_open_inode(reader, blob, version)?;
+        if let Some(valid) = verified
+            && version.is_mature()
+        {
             self.observe(blob.id, attestation, valid, valid)?;
         }
-        Ok(valid)
+        Ok(verified)
     }
 
     pub(super) fn checkpoint_due(&self, maintenance: bool) -> bool {
@@ -224,7 +226,11 @@ fn same_version(reader: &BlobReader, version: FileVersion) -> Result<bool> {
     Ok(FileVersion::from(&reader.physical_file().metadata()?) == version)
 }
 
-fn verify_open_inode(reader: &mut BlobReader, blob: BlobRef, version: FileVersion) -> Result<bool> {
+fn verify_open_inode(
+    reader: &mut BlobReader,
+    blob: BlobRef,
+    version: FileVersion,
+) -> Result<Option<bool>> {
     let verified = match reader.verify_content(blob) {
         Ok(()) => true,
         Err(error)
@@ -237,8 +243,10 @@ fn verify_open_inode(reader: &mut BlobReader, blob: BlobRef, version: FileVersio
         }
         Err(error) => return Err(error).context("verify resident CAS content"),
     };
-    // A racing writer cannot authorize reuse of an observation about a
-    // different inode version. The caller treats unavailable content as a
-    // repairable miss. The opened descriptor, not its pathname, is checked.
-    Ok(verified && same_version(reader, version)?)
+    // A different metadata observation is not a corrupt blob. In
+    // particular, independently owned seed stores can link or unlink
+    // the same immutable inode while this store verifies its bytes.
+    // Reopen and verify a fresh version rather than publishing a miss
+    // or caching a negative attestation for a moving observation.
+    Ok(same_version(reader, version)?.then_some(verified))
 }

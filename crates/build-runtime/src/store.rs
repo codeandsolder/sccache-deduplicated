@@ -1083,41 +1083,46 @@ impl Inner {
     ) -> Result<Option<(BlobReader, BlobEncoding)>> {
         use rustix::fs::{Mode, OFlags};
         let encoding = Self::indexed_encoding(layouts, id)?;
-        let file = match rustix::fs::open(
-            self.physical_blob_path(id, encoding),
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        ) {
-            Ok(fd) => File::from(fd),
-            Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.mode() & 0o222 != 0
-            || metadata.uid() != rustix::process::geteuid().as_raw()
-        {
-            return Ok(None);
+        loop {
+            let file = match rustix::fs::open(
+                self.physical_blob_path(id, encoding),
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(fd) => File::from(fd),
+                Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let metadata = file.metadata()?;
+            if !metadata.is_file()
+                || metadata.mode() & 0o222 != 0
+                || metadata.uid() != rustix::process::geteuid().as_raw()
+            {
+                return Ok(None);
+            }
+            let mut reader = match BlobReader::open_indexed(file, encoding, metadata.len(), size) {
+                Ok(reader) => reader,
+                // A malformed or truncated container needs verified replacement,
+                // not a transport retry. Preserve real OS and index errors.
+                Err(error) if blob_codec::is_invalid_blob_payload(&error) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            match self.integrity.verify(
+                &self.db,
+                &mut reader,
+                BlobRef { id, size },
+                encoding,
+                crate::FileVersion::from(&metadata),
+            )? {
+                Some(true) => {
+                    // Batch mature observations outside publication exclusion.
+                    self.checkpoint_integrity(false)?;
+                    return Ok(Some((reader, encoding)));
+                }
+                Some(false) => return Ok(None),
+                None => {}
+            }
         }
-        let mut reader = match BlobReader::open_indexed(file, encoding, metadata.len(), size) {
-            Ok(reader) => reader,
-            // A malformed or truncated container needs verified replacement,
-            // not a transport retry. Preserve real OS and index errors.
-            Err(error) if blob_codec::is_invalid_blob_payload(&error) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        if !self.integrity.verify(
-            &self.db,
-            &mut reader,
-            BlobRef { id, size },
-            encoding,
-            crate::FileVersion::from(&metadata),
-        )? {
-            return Ok(None);
-        }
-        // Batch new mature observations outside publication exclusion.
-        self.checkpoint_integrity(false)?;
-        Ok(Some((reader, encoding)))
     }
 
     fn checkpoint_integrity(&self, maintenance: bool) -> Result<()> {

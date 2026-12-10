@@ -1422,6 +1422,52 @@ fn wait_until_versions_mature(paths: &[&Path]) -> Result<()> {
 }
 
 #[test]
+fn shared_immutable_inode_remains_readable_while_other_stores_create_and_remove_aliases()
+-> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let source = NativeStore::open(&directory.path().join("source"))?;
+    let receiver = NativeStore::open(&directory.path().join("receiver"))?;
+    // A sizeable input makes an inode-version change during full content
+    // verification realistic, as with a shared compiler DSO.
+    let bytes = b"immutable compiler library content".repeat(512 * 1024);
+    let staged = source.stage(bytes.as_slice())?;
+    let blob = staged.reference();
+    let lease =
+        source.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, vec![staged])?;
+    receiver.seed_input_tree(&lease)?;
+    let path = source.inner.encoded_blob_path(blob.id);
+    let alias = directory.path().join("independent-store-alias");
+    fs::hard_link(&path, &alias)?;
+    let start = Barrier::new(2);
+    thread::scope(|scope| -> Result<()> {
+        let churn = scope.spawn(|| -> Result<()> {
+            start.wait();
+            // The other store is free to repeatedly evict and reacquire its
+            // link. None of those operations changes the logical content.
+            for _ in 0..2048 {
+                fs::remove_file(&alias)?;
+                fs::hard_link(&path, &alias)?;
+            }
+            fs::remove_file(&alias)?;
+            Ok(())
+        });
+        start.wait();
+        let observed = receiver
+            .lookup_tree(lease.id())?
+            .context("immutable input disappeared during independent alias changes")?;
+        let mut actual = Vec::new();
+        observed.open_blob(blob.id)?.read_to_end(&mut actual)?;
+        assert_eq!(actual, bytes);
+        churn.join().expect("alias churn panicked")?;
+        Ok(())
+    })?;
+    // Eviction of a separate alias must not destroy the indexed source.
+    assert!(source.lookup_tree(lease.id())?.is_some());
+    assert!(receiver.lookup_tree(lease.id())?.is_some());
+    Ok(())
+}
+
+#[test]
 fn mature_attestations_survive_restart_and_shared_inode_mutations_invalidate_both_stores()
 -> Result<()> {
     let directory = tempfile::tempdir()?;
