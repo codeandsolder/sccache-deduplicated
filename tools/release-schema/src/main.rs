@@ -367,10 +367,9 @@ impl<'ast> Visit<'ast> for Inventory {
             "macro",
             name,
             format!(
-                "{} {} {}",
+                "{} {} {tokens}",
                 schema_attrs(&item.attrs),
-                item.mac.path.to_token_stream(),
-                tokens
+                item.mac.path.to_token_stream()
             ),
             tokens,
             selected,
