@@ -1819,7 +1819,12 @@ Independent nested launchers that do not inherit a build-directory
 selection use unique scratch leases rather than claiming the primary slot.
 No container-wide Cargo configuration forces unrelated builds into that
 slot. Different runtime sessions own disjoint mount namespaces and backing
-directories. Explicit caller-owned build directories remain unchanged.
+directories. An explicit `CARGO_BUILD_BUILD_DIR` is a caller-owned retention
+root: the launcher appends Cargo's `{workspace-path-hash}` template unless it
+already contains one. This isolates Cargo fingerprints and check artifacts
+between worktrees without partitioning the content-addressed compiler cache.
+CLI build-directory overrides retain Cargo's precedence; a shared override
+must likewise include the workspace template.
 `sccache --cargo-all -- <cargo arguments>` instead uses the regular Cargo build
 directory and retains materialized intermediates.
 

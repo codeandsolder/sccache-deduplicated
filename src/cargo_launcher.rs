@@ -369,6 +369,19 @@ fn toolchain(args: &mut Vec<OsString>) -> Result<OsString> {
     Ok(OsString::from_vec(name.to_vec()))
 }
 
+// Cargo fingerprints mutable path packages relative to their workspace. A
+// retained directory can therefore report an artifact from a different
+// checkout as fresh before the compiler wrapper sees the invocation.
+fn retained_build_directory(root: &OsStr) -> PathBuf {
+    const WORKSPACE: &str = "{workspace-path-hash}";
+    let root = Path::new(root);
+    if root.as_os_str().to_string_lossy().contains(WORKSPACE) {
+        root.to_path_buf()
+    } else {
+        root.join(WORKSPACE)
+    }
+}
+
 fn cargo_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Result<Command> {
     let toolchain = toolchain(&mut args)?;
     let path = rustup_output(&[
@@ -395,6 +408,11 @@ fn cargo_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Res
     }
     #[cfg(not(any(feature = "dist-client", test)))]
     let _ = scratch;
+    if scratch.is_none()
+        && let Some(root) = env::var_os("CARGO_BUILD_BUILD_DIR")
+    {
+        command.env("CARGO_BUILD_BUILD_DIR", retained_build_directory(&root));
+    }
     command.args(args);
     Ok(command)
 }
@@ -470,8 +488,8 @@ fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
     #[cfg(feature = "dist-client")]
     {
         if env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
-            // Explicit/inherited build-directory ownership remains with the
-            // caller. Remote compiler routing remains unchanged.
+            // Keep the caller's retention root, partitioned by workspace.
+            // Remote compiler routing remains unchanged.
             return Err(execution_command(args, None)?.exec())
                 .context("execute Cargo with explicit intermediate directory");
         }
@@ -663,6 +681,20 @@ pub fn run_if_requested() -> Option<Result<i32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_root_is_partitioned_once() {
+        for root in ["/retained", "relative/retained", "/retained with spaces"] {
+            let partitioned = retained_build_directory(OsStr::new(root));
+            assert_eq!(partitioned, Path::new(root).join("{workspace-path-hash}"));
+            assert_eq!(
+                retained_build_directory(partitioned.as_os_str()),
+                partitioned
+            );
+        }
+        let nested = Path::new("/retained/{workspace-path-hash}/nested");
+        assert_eq!(retained_build_directory(nested.as_os_str()), nested);
+    }
 
     #[test]
     fn scratch_roots_are_unique_and_reclaimed() -> Result<()> {

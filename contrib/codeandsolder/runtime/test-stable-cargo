@@ -183,4 +183,45 @@ RUST
 ) > "$root/explicit.log" 2>&1 || { tail -60 "$root/explicit.log"; exit 1; }
 rg -Fq 'test result: ok. 1 passed' "$root/explicit.log"
 test -f "$(cat "$explicit/primary/observed-out-dir")/generated.rs"
-echo "Verified stable literal OUT_DIR, generated source, nested stock Cargo, concurrent FUSE isolation and explicit build-dir: $root"
+# Cargo's persistent check and link fingerprints have different lifetimes.
+# A second checkout can have older sources than the first checkout's check
+# metadata. Its link build must not make that metadata eligible for reuse.
+shared="$scratch/retained-worktrees"
+mkdir -p "$shared"/{first,second}/{src,tests}
+for tree in first second; do
+    cat > "$shared/$tree/Cargo.toml" <<'TOML'
+[package]
+name = "retained-worktree-witness"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+TOML
+    cat > "$shared/$tree/Cargo.lock" <<'LOCK'
+version = 4
+
+[[package]]
+name = "retained-worktree-witness"
+version = "0.1.0"
+LOCK
+    printf 'pub fn %s() {}\n' "$tree" > "$shared/$tree/src/lib.rs"
+    printf '#[test] fn call() { retained_worktree_witness::%s(); }\n' "$tree" > "$shared/$tree/tests/api.rs"
+done
+cp "$shared/second/tests/api.rs" "$shared/second/tests/new_api.rs"
+mkdir -p "$shared/target" "$shared/build"
+retained() {
+    local tree=$1 action=$2
+    (
+        cd "$shared/$tree"
+        CARGO_TARGET_DIR="$shared/target" CARGO_BUILD_BUILD_DIR="$shared/build" \
+            "$here/run" --image "$image" --project-dir "$shared" --host-toolchain --leased-intermediates --report-actions -- \
+            cargo "+$toolchain" "$action" --locked --offline --all-targets
+    ) > "$root/retained-$tree-$action.log" 2>&1 || { tail -60 "$root/retained-$tree-$action.log"; return 1; }
+}
+retained first clippy
+retained second test
+retained second clippy
+retained first test
+retained first clippy
+rg -Fq 'test result: ok. 1 passed' "$root/retained-second-test.log"
+rg -Fq 'test result: ok. 1 passed' "$root/retained-first-test.log"
+echo "Verified stable literal OUT_DIR, generated source, nested stock Cargo, concurrent FUSE isolation and workspace-partitioned retained directories: $root"
