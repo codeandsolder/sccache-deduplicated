@@ -4851,10 +4851,13 @@ fn approve_runtime_attempt(
         }],
     }));
     let evidence = ContentId::of(b"origin-verified runtime dependency evidence");
+    let first_sequence = u32::try_from(requests.len())?;
     for (sequence, decision) in [
-        (1, DependencyDecision::Retry),
+        (first_sequence, DependencyDecision::Retry),
         (
-            2,
+            first_sequence
+                .checked_add(1)
+                .context("request sequence overflow")?,
             DependencyDecision::Verified {
                 evidence,
                 incremental_guard: evidence,
@@ -4880,7 +4883,7 @@ fn approve_runtime_attempt(
         // A live linker added the archive during the first attempt. Its
         // result cannot be published yet. A retry at that already expanded
         // root is valid; a second no-progress retry is not.
-        let invalid = if sequence == 1 {
+        let invalid = if sequence == first_sequence {
             DependencyDecision::Verified {
                 evidence,
                 incremental_guard: evidence,
