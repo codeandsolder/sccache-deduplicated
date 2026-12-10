@@ -2441,17 +2441,30 @@ impl NativeSessions {
         {
             return Ok(InputPoll::Waiting);
         }
-        let routed = if let Some(previous) = current.as_ref().filter(|offer| offer.live()) {
+        let observed = if let Some(previous) = current.as_ref().filter(|offer| offer.live()) {
             match previous.refresh().await {
-                Ok(routed) => routed,
-                Err(error) if error.is::<NativeLeaseRejected>() => {
-                    *current = None;
-                    return Err(NativeServiceBusy.into());
+                Ok(routed) => Some(routed),
+                Err(error)
+                    if error.downcast_ref::<NativeLeaseRejected>()
+                        == Some(&NativeLeaseRejected::Expired) =>
+                {
+                    None
                 }
                 Err(error) => return Err(error),
             }
         } else {
+            None
+        };
+        let routed = if let Some(routed) = observed {
+            routed
+        } else {
+            // An observation cannot resurrect the worker's old ticket. Drop
+            // that lease before allocating a distinct replacement, and avoid
+            // provisioning an offer for a claim that has already been lost.
             *current = None;
+            if !flight.current(ticket, &offer)? {
+                return Ok(InputPoll::Waiting);
+            }
             let manifest = NativeStore::blob_retention_manifest(demand.blob)?;
             current
                 .insert(
@@ -2571,7 +2584,9 @@ impl NativeSessions {
             .claim
             .as_mut()
             .filter(|claim| claim.ticket == ticket && claim.live(Instant::now()))
-            .ok_or(NativeLeaseRejected::Unauthorized)?;
+            // The action principal and exact demand were already verified.
+            // Losing this claim is stale state, not an authorization failure.
+            .ok_or(NativeLeaseRejected::Expired)?;
         claim.expires = self.deadline();
         Ok(Some(Arc::clone(&claim.offer)))
     }
