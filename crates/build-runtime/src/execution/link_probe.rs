@@ -95,8 +95,8 @@ impl<'a> LinkNamespace<'a> {
         let before = fstat(&pinned)?;
         if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
             ensure!(
-                probe.kind != LinkProbeKind::ResponseFile,
-                "linker response is not a regular file: {path:?}"
+                probe.kind != LinkProbeKind::Contents,
+                "linker metadata is not a regular file: {path:?}"
             );
             return Ok(None);
         }
@@ -109,7 +109,7 @@ impl<'a> LinkNamespace<'a> {
         let remaining = limit
             .checked_sub(u64::try_from(resolved.as_bytes().len())?)
             .context("linker probe exceeds metadata limit")?;
-        let bytes = if probe.kind == LinkProbeKind::ResponseFile {
+        let bytes = if probe.kind == LinkProbeKind::Contents {
             let file = File::from(open(
                 descriptor_path(&pinned),
                 OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -117,11 +117,11 @@ impl<'a> LinkNamespace<'a> {
             )?);
             unchanged(&before, &fstat(&file)?)?;
             let size = u64::try_from(before.st_size)?;
-            ensure!(size <= remaining, "linker response exceeds metadata limit");
+            ensure!(size <= remaining, "linker metadata exceeds metadata limit");
             let bytes = sccache_bounded_io::read(CheckedReader::new(&file, check), remaining)?;
             ensure!(
                 u64::try_from(bytes.len())? == size,
-                "linker response size changed"
+                "linker metadata size changed"
             );
             Some(bytes)
         } else {

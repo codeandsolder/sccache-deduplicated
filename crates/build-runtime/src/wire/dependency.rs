@@ -52,7 +52,7 @@ pub struct LinkRequest {
 /// generated operands require identity, not a transfer of their contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum LinkProbeKind {
-    ResponseFile,
+    Contents,
     RegularFile,
 }
 
@@ -72,7 +72,7 @@ impl LinkProbe {
         if let Some(snapshot) = snapshot {
             snapshot.resolved.validate()?;
             ensure!(
-                snapshot.bytes.is_some() == (self.kind == LinkProbeKind::ResponseFile),
+                snapshot.bytes.is_some() == (self.kind == LinkProbeKind::Contents),
                 "linker probe returned unexpected contents"
             );
         }

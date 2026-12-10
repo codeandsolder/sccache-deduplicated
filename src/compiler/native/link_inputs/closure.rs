@@ -993,6 +993,20 @@ fn selection_script(bytes: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
+/// The selected linker can either promise a file on successful exit or
+/// conditionally emit it (e.g. import libraries from lazy COFF exports).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputPresence {
+    Required,
+    Optional,
+}
+
+impl OutputPresence {
+    pub(super) const fn required(self) -> bool {
+        matches!(self, Self::Required)
+    }
+}
+
 /// Resolve a GNU-compatible link command in a caller-supplied logical
 /// filesystem. Absent candidate paths are never captured. A subsequently
 /// created higher-priority candidate changes the resolved path on the next
@@ -1004,7 +1018,10 @@ pub(super) struct LinkClosure {
     pub opaque_files: BTreeSet<PathBuf>,
     pub plugins: Vec<OsString>,
     pub directories: BTreeSet<PathBuf>,
-    pub outputs: BTreeSet<PathBuf>,
+    pub outputs: BTreeMap<PathBuf, OutputPresence>,
+    /// Metadata parsed to establish output names or other execution
+    /// contracts must be packaged from those exact bytes.
+    pub snapshots: BTreeMap<PathBuf, Vec<u8>>,
     pub information_exit: bool,
     pub paths: LinkPaths,
     // Order and selection matter even when the set of accessed files is
@@ -1049,6 +1066,7 @@ impl LinkClosure {
             && self.plugins == other.plugins
             && self.directories == other.directories
             && self.outputs == other.outputs
+            && self.snapshots == other.snapshots
             && self.information_exit == other.information_exit
             && self.needed == other.needed
     }
@@ -1073,6 +1091,7 @@ impl LinkClosure {
             response_files.into_keys().collect(),
             physical,
             &|path| Ok(virtual_file(path)),
+            &|path, budget| budget.read(&physical(path)?),
         )
     }
 
@@ -1086,9 +1105,10 @@ impl LinkClosure {
         response_paths: BTreeSet<PathBuf>,
         physical: &dyn Fn(&Path) -> Result<PathBuf>,
         virtual_file: &dyn Fn(&Path) -> Result<bool>,
+        read_contents: &dyn Fn(&Path, &mut ResponseBudget) -> Result<Vec<u8>>,
     ) -> Result<Self> {
         ensure!(cwd.is_absolute(), "linker cwd must be absolute");
-        if configuration.coff {
+        let mut closure = if configuration.coff {
             coff::discover(
                 expanded,
                 cwd,
@@ -1096,6 +1116,7 @@ impl LinkClosure {
                 response_paths,
                 physical,
                 virtual_file,
+                read_contents,
             )
         } else {
             Self::discover_elf(
@@ -1106,7 +1127,62 @@ impl LinkClosure {
                 physical,
                 virtual_file,
             )
+        }?;
+        closure.remove_unreachable_optional_outputs(physical)?;
+        Ok(closure)
+    }
+
+    /// Conditional outputs do not require the caller to create an otherwise
+    /// unused directory. Preserve its absence in the sandbox: an actual
+    /// attempt to write there must still fail instead of manufacturing a
+    /// directory that the original linker could not open.
+    fn remove_unreachable_optional_outputs(
+        &mut self,
+        physical: &dyn Fn(&Path) -> Result<PathBuf>,
+    ) -> Result<()> {
+        let mut unavailable = Vec::new();
+        for (path, presence) in &self.outputs {
+            if presence.required() {
+                continue;
+            }
+            let parent = path.parent().context("missing optional output parent")?;
+            match physical(parent)?.metadata() {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => unavailable.push(path.clone()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    unavailable.push(path.clone());
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
+        for path in unavailable {
+            self.outputs.remove(&path);
+        }
+        Ok(())
+    }
+
+    fn elf_outputs(
+        cwd: &Path,
+        primary: PathBuf,
+        side: BTreeSet<PathBuf>,
+        reports: BTreeSet<PathBuf>,
+        information_exit: bool,
+    ) -> BTreeMap<PathBuf, OutputPresence> {
+        let presence = if information_exit {
+            OutputPresence::Optional
+        } else {
+            OutputPresence::Required
+        };
+        std::iter::once(primary)
+            .chain(side)
+            .chain(reports)
+            .map(|path| (cwd.join(path), presence))
+            .collect()
     }
 
     fn discover_elf(
@@ -1146,6 +1222,13 @@ impl LinkClosure {
             && (state.copy_needed
                 || !allow_shlib_undefined.unwrap_or(output == LinkOutput::Shared));
         let default_paths = configuration.default_paths.clone();
+        let outputs = Self::elf_outputs(
+            cwd,
+            primary_output,
+            side_outputs,
+            report_outputs,
+            information_exit,
+        );
         let mut resolver = Resolver {
             cwd,
             physical,
@@ -1153,19 +1236,10 @@ impl LinkClosure {
             search: Vec::new(),
             sysroot,
             closure: Self {
-                files: BTreeSet::new(),
-                archives: BTreeSet::new(),
-                opaque_files: BTreeSet::new(),
-                plugins: Vec::new(),
-                directories: BTreeSet::new(),
-                needed: Vec::new(),
-                outputs: std::iter::once(primary_output)
-                    .chain(side_outputs)
-                    .chain(report_outputs)
-                    .map(|path| cwd.join(path))
-                    .collect(),
+                outputs,
                 information_exit,
                 paths,
+                ..Self::default()
             },
             visited: BTreeSet::new(),
             bfd,
@@ -1752,13 +1826,14 @@ mod tests {
         ] {
             fs::write(root.join(name), b"opaque bytes")?;
         }
+        fs::write(root.join("module.def"), b"LIBRARY ignored")?;
         fs::write(
             root.join("inner.rsp"),
             br#"/LiBpAtH:first -libpath:second /defaultlib:wanted /defaultlib:missing /NODEFAULTLIB:missing /defaultlib:ambient /order:@"symbols order.txt" /def:module.def /pdbstream:stream="debug stream" stub"#,
         )?;
         fs::write(
             root.join("args.rsp"),
-            b"/NOLOGO /ENTRY:efi_main /SUBSYSTEM:efi_application /WX:NO /debug /OUT:app.efi /PDB:app.pdb /map:app.map @inner.rsp",
+            b"/NOLOGO /ENTRY:efi_main /SUBSYSTEM:efi_application /WX:NO /noimplib /debug /OUT:app.efi /PDB:app.pdb /map:app.map @inner.rsp",
         )?;
         let mut args = words(&["-flavor", "link", "@args.rsp"]);
         args.push(source.clone().into_os_string());
@@ -1793,9 +1868,13 @@ mod tests {
         .collect::<BTreeSet<_>>();
         assert_eq!(closure.files, expected);
         assert_eq!(
+            closure.snapshots.get(&root.join("module.def")),
+            Some(&b"LIBRARY ignored".to_vec())
+        );
+        assert_eq!(
             closure.outputs,
             ["app.efi", "app.pdb", "app.map"]
-                .map(|name| root.join(name))
+                .map(|name| (root.join(name), OutputPresence::Required))
                 .into_iter()
                 .collect()
         );
@@ -1806,6 +1885,42 @@ mod tests {
         assert!(suppressed.files.contains(&source));
         args.push("/missing/absolute.obj".into());
         assert!(discover(args).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn generated_coff_definition_controls_outputs_without_origin_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let definition = root.join("generated.def");
+        let object = root.join("unit.obj");
+        let bytes = b"LIBRARY generated.dll\nEXPORTS\nentry\n";
+        let closure = LinkClosure::discover_prepared(
+            words(&["/dll", "/noimplib", "/def:generated.def", "unit.obj"]),
+            root,
+            LinkerSearch {
+                coff: true,
+                ..Default::default()
+            },
+            BTreeSet::new(),
+            &|path| Ok(path.to_owned()),
+            &|path| Ok(path == definition || path == object),
+            &|path, budget| {
+                assert_eq!(path, definition);
+                budget.charge(u64::try_from(bytes.len())?)?;
+                Ok(bytes.to_vec())
+            },
+        )?;
+        assert_eq!(
+            closure.outputs,
+            BTreeMap::from([(root.join("generated.dll"), OutputPresence::Required)])
+        );
+        assert_eq!(
+            closure.snapshots.get(&definition).map(Vec::as_slice),
+            Some(bytes.as_slice())
+        );
+        assert!(closure.files.is_empty());
+        assert!(!definition.exists());
         Ok(())
     }
 
@@ -2415,8 +2530,12 @@ mod tests {
             snapshot.into_keys().collect(),
             &|path| Ok(path.to_owned()),
             &|_| Ok(false),
+            &|path, budget| budget.read(path),
         )?;
-        assert_eq!(closure.outputs, BTreeSet::from([root.join("result")]));
+        assert_eq!(
+            closure.outputs,
+            BTreeMap::from([(root.join("result"), OutputPresence::Required)])
+        );
         assert!(closure.files.contains(&script));
 
         // Values that resemble flags must not change the default-script

@@ -2517,7 +2517,7 @@ fn assert_live_link_probes(
         ),
     ] {
         expected.insert(
-            query(path, LinkProbeKind::ResponseFile)?,
+            query(path, LinkProbeKind::Contents)?,
             Some(crate::wire::LinkResponseSnapshot {
                 resolved: BuildPath::new(resolved.to_vec())?,
                 bytes: Some(contents.to_vec()),
@@ -2536,7 +2536,7 @@ fn assert_live_link_probes(
         b"/tmp/outside",
         b"/tmp/generated/not-a-directory",
     ] {
-        expected.insert(query(absent, LinkProbeKind::ResponseFile)?, None);
+        expected.insert(query(absent, LinkProbeKind::Contents)?, None);
     }
     expected.insert(
         query(b"/tmp/not-regular", LinkProbeKind::RegularFile)?,
@@ -2549,7 +2549,7 @@ fn assert_live_link_probes(
     assert!(
         execution
             .snapshot_link_paths(
-                &BTreeSet::from([query(b"/tmp/not-regular", LinkProbeKind::ResponseFile)?]),
+                &BTreeSet::from([query(b"/tmp/not-regular", LinkProbeKind::Contents)?]),
                 check,
             )
             .is_err()

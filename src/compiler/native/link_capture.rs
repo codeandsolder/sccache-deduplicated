@@ -547,7 +547,7 @@ impl CapturedInvocation {
                     );
                 }
             }
-            if probe.kind == LinkProbeKind::ResponseFile {
+            if probe.kind == LinkProbeKind::Contents {
                 live.responses.insert(
                     path.clone(),
                     snapshot
@@ -600,14 +600,14 @@ impl CapturedInvocation {
             .is_none_or(|live| live.generated.contains(path))
     }
 
-    pub(super) fn response_snapshot(&self, path: &Path) -> Result<Option<&[u8]>> {
+    pub(super) fn contents_snapshot(&self, path: &Path) -> Result<Option<&[u8]>> {
         let Some(live) = &self.live else {
             return Ok(None);
         };
         match live.responses.get(path) {
             Some(snapshot) if self.use_captured_response(path) => Ok(snapshot.as_deref()),
             Some(_) => Ok(None),
-            None => Err(need_probe(path, LinkProbeKind::ResponseFile)?.into()),
+            None => Err(need_probe(path, LinkProbeKind::Contents)?.into()),
         }
     }
 

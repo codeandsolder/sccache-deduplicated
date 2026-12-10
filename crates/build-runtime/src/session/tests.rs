@@ -4672,7 +4672,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
     })?;
     let response_probe = LinkProbe {
         path: crate::runtime_receipt::ObservedPath::new(b"/tmp/nested.rsp".to_vec())?,
-        kind: LinkProbeKind::ResponseFile,
+        kind: LinkProbeKind::Contents,
     };
     let object_probe = LinkProbe {
         path: crate::runtime_receipt::ObservedPath::new(b"/tmp/generated.o".to_vec())?,
