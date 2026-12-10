@@ -1461,12 +1461,16 @@ struct CompilerPlan {
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
 
 fn prepare_compiler_identity(
+    observes_runtime: bool,
     compiler_result: Option<CompilerResultIdentity>,
     source_prefix_maps: Option<pkg::SourcePrefixMaps>,
     key: &ContentId,
     manifest: &TreeManifest,
     additional_identity: Option<ContentId>,
 ) -> Result<Option<CompilerResultIdentity>> {
+    if observes_runtime {
+        return Ok(None);
+    }
     let compiler_result = match source_prefix_maps {
         Some(maps) => {
             let semantic = source_replay_identity(key, manifest, &maps)?;
@@ -2102,17 +2106,14 @@ impl CompilerPlan {
         let inputs = vec![toolchain, inputs, layout];
         let recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
         let root = ExecutionRoot::resolve_prepared(recipe, &inputs)?;
-        let compiler_result = if observes_runtime {
-            None
-        } else {
-            prepare_compiler_identity(
-                compiler_result,
-                source_prefix_maps,
-                key,
-                inputs[1].manifest(),
-                additional_identity,
-            )?
-        };
+        let compiler_result = prepare_compiler_identity(
+            observes_runtime,
+            compiler_result,
+            source_prefix_maps,
+            key,
+            inputs[1].manifest(),
+            additional_identity,
+        )?;
         let spec = ExecutionSpec {
             late_link: None,
             runtime_dependencies: runtime_dependencies::policy(observes_runtime),

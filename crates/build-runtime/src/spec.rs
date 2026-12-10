@@ -388,16 +388,6 @@ impl ExecutionSpec {
             "early delivery requires a declared required file output"
         );
         self.root.recipe.validate()?;
-        ensure!(
-            self.runtime_dependencies != crate::wire::RuntimeDependencies::Static
-                || !self
-                    .root
-                    .recipe
-                    .layers
-                    .iter()
-                    .any(|layer| layer.membership_only),
-            "static action contains directory membership placeholders"
-        );
         if let Some(continuation) = &self.late_link {
             continuation.validate()?;
             ensure!(
@@ -410,6 +400,7 @@ impl ExecutionSpec {
             self.compiler_result.is_some(),
             !self.early_outputs.is_empty(),
             self.late_link.is_some(),
+            &self.root,
         )?;
         self.validate_mounts_and_scratch()?;
         let mut paths = BTreeMap::new();

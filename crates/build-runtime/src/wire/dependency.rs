@@ -101,8 +101,13 @@ impl RuntimeDependencies {
         semantic_identity: bool,
         early_outputs: bool,
         link_continuation: bool,
+        root: &ExecutionRoot,
     ) -> Result<()> {
         self.validate()?;
+        ensure!(
+            self != Self::Static || !root.recipe.layers.iter().any(|layer| layer.membership_only),
+            "static action contains directory membership placeholders"
+        );
         if self != Self::Static {
             ensure!(
                 !semantic_identity && !early_outputs,

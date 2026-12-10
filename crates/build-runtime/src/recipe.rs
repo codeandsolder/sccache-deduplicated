@@ -381,7 +381,7 @@ impl PreparedComposition {
     }
 
     /// A regular directory member has not yet been materialized.
-    #[must_use]
+    #[must_use = "only membership markers may be superseded by materialized inputs"]
     pub fn is_membership(&self, path: &TreePath) -> bool {
         self.members.contains(path)
     }
