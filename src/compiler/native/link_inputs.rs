@@ -277,6 +277,7 @@ pub(super) struct CapturedInputs {
     executable: crate::build_runtime::BuildPath,
     pub environment: BTreeMap<OsString, OsString>,
     pub trees: Vec<PreparedTree>,
+    pub outputs: auxiliary::AuxiliaryOutputs,
     pub coordinates: crate::dist::PathLayout,
     pub metadata_projection: bool,
     /// None means some part of this invocation is not a proven ordinary
@@ -656,6 +657,7 @@ impl LinkInputs {
         let DirectDriverPlan {
             tools,
             inputs,
+            outputs,
             metadata_projection,
             archive_projection,
             environment,
@@ -676,6 +678,7 @@ impl LinkInputs {
             executable,
             environment,
             trees: vec![tools, inputs],
+            outputs,
             coordinates,
             metadata_projection,
             archive_projection,

@@ -307,6 +307,24 @@ impl ActionRequest {
             &self.root,
         )?;
         if self.runtime_dependencies != RuntimeDependencies::Static {
+            if self.result_fingerprint.is_some() {
+                // A receipt can only establish a closure for the command and
+                // execution context actually observed. Do not bind unconsumed
+                // tree bytes, but do bind the exact pre-execution declaration.
+                ensure!(
+                    fingerprint
+                        .components
+                        .insert(
+                            "native/runtime-context".into(),
+                            ContentId(typed_digest(
+                                b"native-runtime-context-v1\0",
+                                &self.fingerprint
+                            )?),
+                        )
+                        .is_none(),
+                    "reserved runtime context component"
+                );
+            }
             ensure!(
                 fingerprint
                     .components

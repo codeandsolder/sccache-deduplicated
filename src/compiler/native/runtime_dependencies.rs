@@ -699,7 +699,7 @@ fn semantic_runtime_evidence(
         .collect::<Result<BTreeSet<_>>>()?;
     retain_observable_inode_groups(root, &mut content, &topology);
     let mut entries = BTreeMap::new();
-    for path in content.union(topology) {
+    for path in content.union(&topology) {
         let Some((name, entry)) = root.entries.get_key_value(path) else {
             continue;
         };

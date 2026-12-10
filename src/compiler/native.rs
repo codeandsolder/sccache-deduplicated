@@ -1808,6 +1808,26 @@ impl CompilerPlan {
         Ok(generated)
     }
 
+    /// The actual linker command supplies output roles, including implicit
+    /// sidecars not reported by rustc's file-names query. These outputs are
+    /// newly produced in the worker view, not dependencies on prior delivery.
+    fn declare_link_outputs(
+        &mut self,
+        outputs: &link_inputs::auxiliary::AuxiliaryOutputs,
+        cwd: &Path,
+    ) -> Result<()> {
+        for (path, output) in &outputs.files {
+            if !output.append {
+                let path = cwd.join(path);
+                self.runtime_private_outputs
+                    .insert(BuildPath::new(path.as_os_str().as_bytes().to_vec())?);
+            }
+        }
+        // Generated directories are writable deltas, not wholly private:
+        // actual runtime discovery must still be able to select inputs there.
+        Ok(())
+    }
+
     fn complete_link_inputs(
         &mut self,
         inputs: &link_inputs::LinkInputs,
@@ -1830,6 +1850,7 @@ impl CompilerPlan {
                     archives: archives.enabled(),
                 },
             )?;
+            self.declare_link_outputs(&prepared.outputs, &invocation.cwd)?;
             project_metadata &= prepared.metadata_projection;
             archives.observe(&prepared.trees, prepared.archive_projection.as_ref());
             for tree in &prepared.trees {
@@ -1990,6 +2011,7 @@ impl CompilerPlan {
             link_inputs::ProjectionRequest::default(),
         )?;
         let command = prepared.live_command(&capture, &self.spec.command)?;
+        self.declare_link_outputs(&prepared.outputs, &capture.cwd)?;
         self.runtime_coordinates.push(prepared.coordinates);
         let kind = if self.spec.runtime_dependencies.observes() {
             // Keep the preflight closure of the linkers actually invoked
