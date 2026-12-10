@@ -3,7 +3,8 @@
 set -euo pipefail
 here=$(dirname -- "$(realpath -- "$0")")
 root=$(mktemp -d)
-trap 'rm -rf -- "$root"' EXIT
+destination_test_parent=
+trap 'rm -rf -- "$root"; if [[ -n $destination_test_parent ]]; then rm -rf -- "$destination_test_parent"; fi' EXIT
 cd "$root"
 mkdir cargo-home
 mkdir "$root/update-state"
@@ -23,6 +24,10 @@ reject --image "$digest" --bind /tmp -- true
 reject --image "$digest" --unknown -- true
 reject --image "$digest" --bind
 reject --image "$digest" --
+reject --image "$digest" --destination-artifacts "$root/output" -- cargo build
+reject --image "$digest" --host-toolchain --destination-artifacts /usr/local/destination-test -- cargo build
+reject --image "$digest" --host-toolchain --destination-artifacts "$root/output" -- cargo build
+[[ ! -e "$root/output" ]]
 # No managed host or Docker daemon is required to exercise the asynchronous
 # engine gate. Failure must precede any image selection or launch.
 mkdir "$root/bin" "$root/scratch"
@@ -79,4 +84,16 @@ timeout 10 "$root/runner/run" --image "$digest" --update-state "$root/update-sta
 [[ $status == 43 ]] || { cat "$root/log" >&2; exit 1; }
 if kill -0 "$(<"$root/probe-pid")" 2>/dev/null; then exit 1; fi
 [[ -z $(find "$root/scratch" -mindepth 1 -print -quit) ]]
+# The supervisor owns only a newly created destination; planning failures
+# remove it, while pre-existing directories and their contents are untouched.
+mkdir -p "$HOME/.cache"
+destination_test_parent=$(mktemp -d "$HOME/.cache/sccache-destination-test.XXXXXXXX")
+mkdir "$destination_test_parent/existing"
+printf 'caller-owned' > "$destination_test_parent/existing/witness"
+status=0
+"$root/runner/run" --image "$digest" --update-state "$root/update-state/state" --scheduler-state "$root/update-state/state" --host-toolchain --destination-artifacts "$destination_test_parent/existing" -- cargo build > "$root/log" 2>&1 || status=$?
+[[ $status == 73 && $(<"$destination_test_parent/existing/witness") == caller-owned ]]
+status=0
+timeout 10 "$root/runner/run" --image "$digest" --update-state "$root/update-state/state" --scheduler-state "$root/update-state/state" --host-toolchain --destination-artifacts "$destination_test_parent/new" -- cargo build > "$root/log" 2>&1 || status=$?
+[[ $status == 43 && ! -e "$destination_test_parent/new" ]]
 echo 'runtime CLI and engine gate reject invalid arguments, rootless engines, failed probes and clean up on planning failure'
