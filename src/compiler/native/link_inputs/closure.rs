@@ -1270,25 +1270,7 @@ impl LinkClosure {
         for response in response_files {
             resolver.record_opaque(&cwd.join(response))?;
         }
-        for operand in operands {
-            match operand {
-                Operand::File(path) => resolver.file(&path, None, LibraryMode::Dynamic, false)?,
-                Operand::Script(path) => resolver.file(&path, None, LibraryMode::Dynamic, true)?,
-                Operand::OpaqueFile(path) => {
-                    let path = resolver.find(&path, None)?;
-                    resolver.record_opaque(&path)?;
-                }
-                Operand::Plugin(plugin) => resolver.closure.plugins.push(plugin),
-                Operand::SymbolsOrDirectory(path) => {
-                    if !(resolver.physical)(&resolver.cwd.join(&path))?.is_dir() {
-                        resolver.file(&path, None, LibraryMode::Dynamic, false)?;
-                        let path = resolver.find(&path, None)?;
-                        resolver.record_opaque(&path)?;
-                    }
-                }
-                Operand::Library(name, mode) => resolver.library(&name, mode)?,
-            }
-        }
+        resolver.resolve_operands(operands)?;
         resolver.transitive_shared_libraries()?;
         if explicit_input_format {
             resolver.closure.archives.clear();
@@ -1298,6 +1280,29 @@ impl LinkClosure {
 }
 
 impl Resolver<'_> {
+    fn resolve_operands(&mut self, operands: Vec<Operand>) -> Result<()> {
+        for operand in operands {
+            match operand {
+                Operand::File(path) => self.file(&path, None, LibraryMode::Dynamic, false)?,
+                Operand::Script(path) => self.file(&path, None, LibraryMode::Dynamic, true)?,
+                Operand::OpaqueFile(path) => {
+                    let path = self.find(&path, None)?;
+                    self.record_opaque(&path)?;
+                }
+                Operand::Plugin(plugin) => self.closure.plugins.push(plugin),
+                Operand::SymbolsOrDirectory(path) => {
+                    if !(self.physical)(&self.cwd.join(&path))?.is_dir() {
+                        self.file(&path, None, LibraryMode::Dynamic, false)?;
+                        let path = self.find(&path, None)?;
+                        self.record_opaque(&path)?;
+                    }
+                }
+                Operand::Library(name, mode) => self.library(&name, mode)?,
+            }
+        }
+        Ok(())
+    }
+
     fn infer_target(&mut self, operands: &[Operand]) -> Result<()> {
         // BFD can inspect and skip incompatible candidates before reaching
         // a usable library. The actual dependency file includes the skipped
@@ -2114,13 +2119,19 @@ mod tests {
             ),
             (
                 true,
-                &["/out:image", "unit.o", "/lldignoreenv"],
+                &["/out:image", "/noimplib", "unit.o", "/lldignoreenv"],
                 Some("ambient.tar"),
                 Some("ambient.tar"),
             ),
             (
                 true,
-                &["/out:image", "unit.o", "/linkrepro:old", "/linkrepro:last"],
+                &[
+                    "/out:image",
+                    "/noimplib",
+                    "unit.o",
+                    "/linkrepro:old",
+                    "/linkrepro:last",
+                ],
                 Some("ambient.tar"),
                 Some("last/repro.tar"),
             ),
@@ -2128,6 +2139,7 @@ mod tests {
                 true,
                 &[
                     "/out:image",
+                    "/noimplib",
                     "unit.o",
                     "/reproduce:old.tar",
                     "/reproduce:last.tar",
@@ -2138,7 +2150,13 @@ mod tests {
             ),
             (
                 true,
-                &["/out:image", "unit.o", "/reproduce:", "/linkrepro:ignored"],
+                &[
+                    "/out:image",
+                    "/noimplib",
+                    "unit.o",
+                    "/reproduce:",
+                    "/linkrepro:ignored",
+                ],
                 Some("ambient.tar"),
                 None,
             ),
@@ -2169,6 +2187,35 @@ mod tests {
                 assert!(!closure.paths.archive_projection);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn coff_definition_only_reproduction_survives_early_return() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(
+            root.join("module.def"),
+            b"LIBRARY module.dll\nEXPORTS\n f\n",
+        )?;
+        let closure = LinkClosure::discover(
+            &words(&["/machine:x64", "/def:module.def", "/implib:module.lib"]),
+            root,
+            LinkerSearch {
+                coff: true,
+                reproduce: Some("report.tar".into()),
+                ..Default::default()
+            },
+            &|path| Ok(path.to_owned()),
+            &|_| false,
+        )?;
+        assert_eq!(
+            closure.outputs,
+            BTreeMap::from([
+                (root.join("module.lib"), OutputPresence::Required),
+                (root.join("report.tar"), OutputPresence::Required),
+            ])
+        );
         Ok(())
     }
 

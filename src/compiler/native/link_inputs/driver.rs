@@ -1110,14 +1110,7 @@ impl DriverPlan {
                 information,
                 coff,
                 coff_library_path: coff_library_path(capture),
-                reproduce: (plugin_loader == PluginLoader::Ignored)
-                    .then(|| {
-                        capture
-                            .environment
-                            .get(OsStr::new("LLD_REPRODUCE"))
-                            .map(PathBuf::from)
-                    })
-                    .flatten(),
+                reproduce: reproduce_destination(plugin_loader, capture),
                 native,
                 ld_library_path: capture
                     .environment
@@ -1132,6 +1125,17 @@ impl DriverPlan {
             compilation,
             discovery,
         })
+    }
+}
+
+fn reproduce_destination(loader: PluginLoader, capture: &CapturedInvocation) -> Option<PathBuf> {
+    if loader == PluginLoader::Ignored {
+        capture
+            .environment
+            .get(OsStr::new("LLD_REPRODUCE"))
+            .map(PathBuf::from)
+    } else {
+        None
     }
 }
 

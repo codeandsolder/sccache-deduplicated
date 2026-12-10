@@ -580,8 +580,8 @@ impl CoffInputs {
         if let Some((file, presence)) = import {
             insert(file, presence);
         }
-        // LLD returns immediately after writing a DEF-only import
-        // library: /out is an image-name selector, not another artifact.
+        // Reproduction starts before even the DEF-only import-library
+        // exit; all other ordinary image companions remain inactive.
         if let Some(file) = self.outputs.remove("reproduce") {
             insert(file, OutputPresence::Required);
         }
