@@ -31,15 +31,18 @@ impl_cuda_stage_compiler!(
     CCompilerKind::CudaFE,
     Language::CudaFE,
     ARGS,
-    1,
     cicc::OutputStyle::ModuleIdFile,
 );
 
-use cicc::ArgData::{GenModuleIdFileFlag, Output, UnhashedOutput, UnhashedPassThrough};
+use cicc::ArgData::{
+    GenModuleIdFileFlag, Output, PassThrough, PassThroughFlag, UnhashedOutput, UnhashedPassThrough,
+};
 
 pub static ARGS: &[ArgInfo<cicc::ArgData>] = &[
     take_arg!("--gen_c_file_name", PathBuf, Separated, UnhashedOutput),
     flag!("--gen_module_id_file", GenModuleIdFileFlag),
     take_arg!("--module_id_file_name", PathBuf, Separated, Output),
+    flag!("--simt-only", PassThroughFlag),
     take_arg!("--stub_file_name", OsString, Separated, UnhashedPassThrough),
+    take_arg!("-arch", OsString, CanBeSeparated(b'='), PassThrough),
 ];
