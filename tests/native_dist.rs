@@ -4791,6 +4791,85 @@ fn native_assembler_dependency_contracts() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
+fn native_runtime_opaque_directory_membership() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        fs::create_dir(cwd.join("membership"))?;
+        fs::write(cwd.join("membership/first"), b"original contents")?;
+        fs::write(
+            cwd.join("count_names.rs"),
+            br#"
+extern crate proc_macro;
+#[proc_macro]
+pub fn count_names(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let count = std::fs::read_dir("membership").unwrap().count();
+    format!("{count}usize").parse().unwrap()
+}
+"#,
+        )?;
+        fixture.run(
+            &fixture.rustc,
+            &[
+                "--crate-name",
+                "count_names",
+                "--crate-type=proc-macro",
+                "--edition=2024",
+                "--emit=link",
+                "count_names.rs",
+            ],
+            None,
+        )?;
+        fs::write(
+            cwd.join("consumer.rs"),
+            b"fn main() { println!(\"{}\", count_names::count_names!()); }",
+        )?;
+        let args = [
+            "--crate-name",
+            "consumer",
+            "--edition=2024",
+            "--emit=link",
+            "--extern",
+            "count_names=libcount_names.so",
+            "-o",
+            "consumer",
+            "consumer.rs",
+        ];
+        let compile = |count: &[u8]| -> Result<Vec<(String, String)>> {
+            let result = fixture.run(&fixture.rustc, &args, None)?;
+            let executable = cwd.join("consumer");
+            let output = Command::new(&executable).output()?;
+            assert!(output.status.success());
+            assert_eq!(output.stdout, count);
+            fs::remove_file(executable)?;
+            action_reports(&result)
+        };
+        let first = compile(b"1\n")?;
+        let key = |reports: &[(String, String)]| {
+            reports
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()
+        };
+        let hit = compile(b"1\n")?;
+        assert_eq!(key(&first), key(&hit));
+        assert!(hit.iter().all(|(_, origin)| origin == "hit"));
+        fs::write(cwd.join("membership/first"), b"unconsumed contents changed")?;
+        let unchanged = compile(b"1\n")?;
+        assert_eq!(key(&first), key(&unchanged));
+        assert!(unchanged.iter().all(|(_, origin)| origin == "hit"));
+        fs::write(cwd.join("membership/second"), b"new visible name")?;
+        let changed = compile(b"2\n")?;
+        assert_ne!(key(&first), key(&changed));
+        assert!(changed.iter().any(|(_, origin)| origin == "worker"));
+        let hit = compile(b"2\n")?;
+        assert_eq!(key(&changed), key(&hit));
+        assert!(hit.iter().all(|(_, origin)| origin == "hit"));
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_runtime_dependency_publication_and_replay() -> Result<()> {
     direct_compiler_fixture(None, |fixture| {
