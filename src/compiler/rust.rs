@@ -5734,7 +5734,7 @@ impl RustCompilation {
 fn compiler_projected_dependency_dirs(
     parsed: &ParsedArguments,
     cwd: &Path,
-    observed_dirs: &[PathBuf],
+    observed_dirs: &BTreeSet<PathBuf>,
     sources: &[PathBuf],
 ) -> BTreeSet<PathBuf> {
     let output = cwd.join(&parsed.output_dir);
