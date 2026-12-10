@@ -43,6 +43,7 @@ case "$tier" in
       compiler::native::link_inputs::driver::tests::clang_driver_plans_worker_generated_objects
       compiler::native::tests::native_relative_link_namespace_is_relocatable
       execution::tests::live_linker_preserves_codegen_and_post_link_processing
+      execution::tests::observed_linker_probes_share_live_compiler_namespace
       execution::tests::observed_retry_captures_only_the_approved_attempt
       execution::tests::composed_caller_hardlinks_retain_worker_inode_and_write_propagation
       execution::tests::concurrent_namespace_operations_preserve_observation_order

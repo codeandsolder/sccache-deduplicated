@@ -2482,31 +2482,80 @@ async fn incremental_clippy_replays_only_current_diagnostics() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires Linux Bubblewrap and ldd"]
-#[expect(
-    clippy::too_many_lines,
-    reason = "exercise the complete live compiler and linker lifecycle in one isolated execution"
-)]
-fn live_linker_preserves_codegen_and_post_link_processing() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = NativeStore::open(&dir.path().join("store"))?;
-    let root = shell_root_with_tools(
-        &store,
-        &[
-            "/bin/sh",
-            "/usr/bin/mkdir",
-            "/usr/bin/mkfifo",
-            "/usr/bin/cat",
-            "/usr/bin/realpath",
-            "/usr/bin/ln",
-        ],
-    )?;
-    let (mut spec, policy) = shell_output_fixture(
-        dir.path(),
-        root,
-        ContentId::of(b"live-link"),
-        br#"set -eu
+fn assert_live_link_probes(
+    execution: &LinkExecution<'_>,
+    check: &mut Checkpoint<'_>,
+) -> Result<()> {
+    use crate::{
+        runtime_receipt::ObservedPath,
+        wire::{LinkProbe, LinkProbeKind},
+    };
+    let query = |path: &[u8], kind| -> Result<_> {
+        Ok(LinkProbe {
+            path: ObservedPath::new(path.to_vec())?,
+            kind,
+        })
+    };
+    for (path, resolved, contents) in [
+        (
+            b"/tmp/outer".as_slice(),
+            b"/tmp/outer".as_slice(),
+            b"@\"/tmp/inner with space\"\n".as_slice(),
+        ),
+        (
+            b"/tmp/alias",
+            b"/tmp/inner with space",
+            b"argument with spaces\n",
+        ),
+        (
+            b"/tmp/subdir/../alias",
+            b"/tmp/inner with space",
+            b"argument with spaces\n",
+        ),
+    ] {
+        let snapshot = execution
+            .snapshot_link_path(&query(path, LinkProbeKind::ResponseFile)?, check)?
+            .context("missing live response snapshot")?;
+        assert_eq!(snapshot.resolved.as_bytes(), resolved);
+        assert_eq!(snapshot.bytes.as_deref(), Some(contents));
+    }
+    let snapshot = execution
+        .snapshot_link_path(&query(b"/tmp/alias", LinkProbeKind::RegularFile)?, check)?
+        .context("missing generated operand identity")?;
+    assert_eq!(snapshot.resolved.as_bytes(), b"/tmp/inner with space");
+    assert!(snapshot.bytes.is_none());
+    for absent in [
+        b"/tmp/missing".as_slice(),
+        b"/tmp/outside",
+        b"/tmp/generated/not-a-directory",
+    ] {
+        assert!(
+            execution
+                .snapshot_link_path(&query(absent, LinkProbeKind::ResponseFile)?, check)?
+                .is_none()
+        );
+    }
+    assert!(
+        execution
+            .snapshot_link_path(
+                &query(b"/tmp/not-regular", LinkProbeKind::ResponseFile)?,
+                check
+            )
+            .is_err()
+    );
+    assert!(
+        execution
+            .snapshot_link_path(
+                &query(b"/tmp/not-regular", LinkProbeKind::RegularFile)?,
+                check
+            )?
+            .is_none()
+    );
+    Ok(())
+}
+
+fn live_link_script(after: &[u8]) -> Vec<u8> {
+    let mut script = br#"set -eu
 printf 'codegen\n' > /tmp/generated
 printf '@"/tmp/inner with space"\n' > /tmp/outer
 printf 'argument with spaces\n' > '/tmp/inner with space'
@@ -2531,22 +2580,25 @@ exec 3>&-
 /usr/bin/cat stderr >&2
 test "$kind" = exit
 test "$status" = 0
-test -f /out/nested/late.a
-test ! -e /src/late.a
-printf 'post-link\n' >> /out/nested/object
-"#,
-    )?;
-    let control = BuildPath::new(b"/other".to_vec())?;
-    spec.scratch.insert(control.clone());
-    spec.outputs.insert(
-        "generated".into(),
-        OutputSpec {
-            path: BuildPath::new(b"/out/nested".to_vec())?,
-            required: true,
-            kind: OutputKind::GeneratedFiles,
-        },
-    );
-    let inputs = acquire_execution_inputs(&spec, &store)?;
+"#
+    .to_vec();
+    script.extend_from_slice(after);
+    script
+}
+
+const LIVE_LINK_TOOLS: &[&str] = &[
+    "/bin/sh",
+    "/usr/bin/mkdir",
+    "/usr/bin/mkfifo",
+    "/usr/bin/cat",
+    "/usr/bin/ln",
+];
+
+fn live_link_extension(
+    store: &NativeStore,
+    root: crate::TreeId,
+    inputs: &[Arc<TreeLease>],
+) -> Result<(ExecutionRoot, Vec<Arc<TreeLease>>)> {
     let immutable = store.stage(&b"immutable\n"[..])?;
     let writable = store.stage(&b"writable\n"[..])?;
     let mut entries = BTreeMap::new();
@@ -2571,83 +2623,51 @@ printf 'post-link\n' >> /out/nested/object
         vec![immutable, writable],
     )?;
     let late_lease = Arc::new(store.lookup_tree(late)?.context("missing late tree")?);
-    let mut extended_inputs = inputs.clone();
+    let mut extended_inputs = inputs.to_vec();
     extended_inputs.push(late_lease);
     let recipe = TreeRecipe::union(metadata(0o755), [root, late]);
     let extended_root = ExecutionRoot {
         id: store.lease_recipe(&recipe)?.id(),
         recipe,
     };
+    Ok((extended_root, extended_inputs))
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
+fn live_linker_preserves_codegen_and_post_link_processing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let root = shell_root_with_tools(&store, LIVE_LINK_TOOLS)?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        root,
+        ContentId::of(b"live-link"),
+        &live_link_script(
+            br#"test -f /out/nested/late.a
+test ! -e /src/late.a
+printf 'post-link\n' >> /out/nested/object
+"#,
+        ),
+    )?;
+    let control = BuildPath::new(b"/other".to_vec())?;
+    spec.scratch.insert(control.clone());
+    spec.outputs.insert(
+        "generated".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/nested".to_vec())?,
+            required: true,
+            kind: OutputKind::GeneratedFiles,
+        },
+    );
+    let inputs = acquire_execution_inputs(&spec, &store)?;
+    let (extended_root, extended_inputs) = live_link_extension(&store, root, &inputs)?;
     let mut count = 0;
     let mut resolve = |request: &LinkRequest,
                        execution: &LinkExecution<'_>,
                        check: &mut Checkpoint<'_>| {
-        use crate::{
-            runtime_receipt::ObservedPath,
-            wire::{LinkProbe, LinkProbeKind},
-        };
         count += 1;
-        let query = |path: &[u8], kind| -> Result<_> {
-            Ok(LinkProbe {
-                path: ObservedPath::new(path.to_vec())?,
-                kind,
-            })
-        };
-        for (path, resolved, contents) in [
-            (
-                b"/tmp/outer".as_slice(),
-                b"/tmp/outer".as_slice(),
-                b"@\"/tmp/inner with space\"\n".as_slice(),
-            ),
-            (
-                b"/tmp/alias",
-                b"/tmp/inner with space",
-                b"argument with spaces\n",
-            ),
-            (
-                b"/tmp/subdir/../alias",
-                b"/tmp/inner with space",
-                b"argument with spaces\n",
-            ),
-        ] {
-            let snapshot = execution
-                .snapshot_link_path(&query(path, LinkProbeKind::ResponseFile)?, check)?
-                .context("missing live response snapshot")?;
-            assert_eq!(snapshot.resolved.as_bytes(), resolved);
-            assert_eq!(snapshot.bytes.as_deref(), Some(contents));
-        }
-        let snapshot = execution
-            .snapshot_link_path(&query(b"/tmp/alias", LinkProbeKind::RegularFile)?, check)?
-            .context("missing generated operand identity")?;
-        assert_eq!(snapshot.resolved.as_bytes(), b"/tmp/inner with space");
-        assert!(snapshot.bytes.is_none());
-        for absent in [
-            b"/tmp/missing".as_slice(),
-            b"/tmp/outside",
-            b"/tmp/generated/not-a-directory",
-        ] {
-            assert!(
-                execution
-                    .snapshot_link_path(&query(absent, LinkProbeKind::ResponseFile)?, check)?
-                    .is_none()
-            );
-        }
-        assert!(
-            execution
-                .snapshot_link_path(
-                    &query(b"/tmp/not-regular", LinkProbeKind::ResponseFile)?,
-                    check
-                )
-                .is_err()
-        );
-        assert!(
-            execution
-                .snapshot_link_path(
-                    &query(b"/tmp/not-regular", LinkProbeKind::RegularFile)?,
-                    check
-                )?
-                .is_none()
-        );
+        assert_live_link_probes(execution, check)?;
         assert_eq!(
             request.arguments,
             [b"/tmp/generated".to_vec(), b"/out/nested/object".to_vec()]
@@ -2706,6 +2726,79 @@ printf 'post-link\n' >> /out/nested/object
             .read_to_end(&mut actual)?;
         assert_eq!(actual, expected);
     }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
+fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let root = shell_root_with_tools(&store, LIVE_LINK_TOOLS)?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        root,
+        ContentId::of(b"observed live link"),
+        &live_link_script(b"printf 'post-link\n' >> /out/nested/object\n"),
+    )?;
+    let control = BuildPath::new(b"/other".to_vec())?;
+    spec.scratch.insert(control.clone());
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    spec.late_link = Some(crate::wire::LinkContinuation {
+        control: control.clone(),
+        relay_arguments: spec.command.arguments.clone(),
+        max_requests: 1,
+    });
+    let inputs = acquire_execution_inputs(&spec, &store)?;
+    let mut count = 0;
+    let mut approved = false;
+    let execution = execute_observed(
+        &spec, &store, &policy, &inputs, || Ok(()), |_| {},
+        ObservationAttempt {
+            metadata_limit: 8 << 20,
+            incremental_seed: None,
+            linker: Some(&mut LiveLinker {
+                control, metadata_limit: 4096, max_requests: 1,
+                resolve: &mut |request, execution, check| {
+                    count += 1;
+                    assert_live_link_probes(execution, check)?;
+                    execution.run(&CommandSpec {
+                        executable: BuildPath::new(b"/bin/sh".to_vec())?,
+                        arguments: vec![b"-c".to_vec(), b"/usr/bin/cat /tmp/alias > /out/nested/object; printf 'linked'; printf 'diagnostic' >&2".to_vec()],
+                        cwd: request.cwd.clone(),
+                        environment: request.environment.clone(),
+                        stdin: None, umask: 0o022,
+                    }, check)
+                },
+            }),
+            approve: &mut |status, receipt, _| {
+                ensure!(status.success(), "observed linker fixture failed");
+                receipt.validate()?;
+                assert!(receipt.observations.iter().any(|entry| matches!(
+                    entry,
+                    crate::runtime_receipt::RuntimeObservation::Lookup { path, outcome: crate::runtime_receipt::LookupOutcome::Success { .. }, .. }
+                    if path.as_bytes() == b"/tmp/alias"
+                )));
+                approved = true;
+                Ok(Some(ContentId::of(b"observed linker guard")))
+            },
+        },
+    )?.context("observed linker attempt not approved")?;
+    assert_eq!(count, 1);
+    assert!(approved);
+    let result = execution
+        .successful_result()
+        .context("missing observed linker output")?;
+    let mut bytes = Vec::new();
+    execution
+        .open_blob(result.outputs["object"].test_file_blob().id)?
+        .read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"argument with spaces\npost-link\n");
     Ok(())
 }
 
