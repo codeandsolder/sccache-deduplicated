@@ -2481,6 +2481,37 @@ fn replaced_or_modified_staging_file_cannot_be_published() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn staged_fifo_replacement_is_rejected_without_waiting_for_a_writer() -> Result<()> {
+    use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+    use std::{sync::mpsc, time::Duration};
+
+    let directory = tempfile::tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    let staged = store.stage(b"verified content".as_slice())?;
+    let path = staged.path.to_path_buf();
+    fs::remove_file(&path)?;
+    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR)?;
+    thread::scope(|scope| -> Result<()> {
+        let (send, receive) = mpsc::channel();
+        let staged = &staged;
+        scope.spawn(move || {
+            let _ = send.send(staged.open_file().is_err());
+        });
+        // Release a regressed blocking reader before propagating a timeout.
+        let result = receive.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            let _writer = open(&path, OFlags::RDWR | OFlags::NONBLOCK, Mode::empty())?;
+            receive.recv_timeout(Duration::from_secs(2))?;
+        }
+        assert!(result?);
+        Ok(())
+    })?;
+    assert_eq!(store.stats()?.blobs, 0);
+    Ok(())
+}
+
 #[test]
 fn evicted_result_receipts_survive_restart_and_remain_bounded() -> Result<()> {
     let dir = tempfile::tempdir()?;

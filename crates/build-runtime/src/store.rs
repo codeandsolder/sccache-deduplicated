@@ -595,7 +595,7 @@ impl StagedBlob {
         use rustix::fs::{Mode, OFlags, open};
         let file = File::from(open(
             &*self.path,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::empty(),
         )?);
         self.validate_metadata(&file.metadata()?)?;
