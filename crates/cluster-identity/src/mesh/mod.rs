@@ -230,8 +230,26 @@ impl Mesh {
         F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
     {
-        policy.validate()?;
+        policy.validate(Lane::Ordinary)?;
         self.register_lane(method, handler, Lane::Ordinary, Some(policy))
+    }
+
+    /// Register a small, reliable lifecycle operation with reserved capacity,
+    /// independent of large messages and connection-scoped subscriptions.
+    /// # Errors
+    /// The policy exceeds the control-lane limits or the method already exists.
+    pub fn register_reliable_control<F, Fut>(
+        self: &Arc<Self>,
+        method: u16,
+        policy: ReliablePolicy,
+        handler: F,
+    ) -> Result<ServiceRegistration>
+    where
+        F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
+    {
+        policy.validate(Lane::Control)?;
+        self.register_lane(method, handler, Lane::Control, Some(policy))
     }
 
     fn register_lane<F, Fut>(

@@ -9,12 +9,14 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
+const INVOKE_CONTROL: u16 = u16::MAX - 3;
 const OPEN: u16 = u16::MAX - 2;
 const INVOKE: u16 = u16::MAX - 1;
 const RETIRE: u16 = u16::MAX;
 const WINDOW: u64 = 256;
 const MAX_SESSIONS: usize = 512;
 const MAX_PAYLOAD: usize = MAX_MESSAGE - 4096;
+pub(super) const MAX_CONTROL_PAYLOAD: usize = super::link::MAX_CONTROL_BODY - 128;
 
 type Nonce = [u8; 16];
 
@@ -39,12 +41,17 @@ pub struct ReliablePolicy {
 }
 
 impl ReliablePolicy {
-    pub(super) fn validate(self) -> Result<()> {
+    pub(super) fn validate(self, lane: Lane) -> Result<()> {
+        let limit = if lane == Lane::Control {
+            MAX_CONTROL_PAYLOAD
+        } else {
+            MAX_PAYLOAD
+        };
         ensure!(
             !self.timeout.is_zero()
                 && self.timeout <= idle_lifetime()
-                && self.max_request <= MAX_PAYLOAD
-                && self.max_reply <= MAX_PAYLOAD,
+                && self.max_request <= limit
+                && self.max_reply <= limit,
             "invalid reliable RPC policy"
         );
         Ok(())
@@ -77,6 +84,27 @@ struct Sequence {
     acknowledge_before: u64,
 }
 
+/// A contiguous acknowledgement and a bounded sparse retirement set.
+/// Both are irrevocable, including when a retirement precedes an invoke.
+#[derive(Serialize, Deserialize)]
+struct Retirement {
+    session: Session,
+    floor: u64,
+    retired: [u64; 4],
+}
+
+impl Retirement {
+    fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
+        self.retired.iter().enumerate().flat_map(|(word, &bits)| {
+            (0..64).filter_map(move |bit| {
+                (bits & (1 << bit) != 0)
+                    .then(|| self.floor.checked_add((word * 64 + bit) as u64))
+                    .flatten()
+            })
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Invoke {
     sequence: Sequence,
@@ -102,7 +130,7 @@ pub(super) struct Reliable {
 }
 
 pub(super) const fn reserved(method: u16) -> bool {
-    method >= OPEN
+    method >= INVOKE_CONTROL
 }
 
 pub(super) fn service(mesh: &Arc<Mesh>, method: u16) -> Service {
@@ -114,10 +142,19 @@ pub(super) fn service(mesh: &Arc<Mesh>, method: u16) -> Service {
                 let mesh = owner.upgrade().ok_or(ReliableSessionLost)?;
                 match method {
                     OPEN => encode(&mesh.reliable.server.open(&mesh, peer, decode(&body)?)?),
-                    INVOKE => {
+                    INVOKE | INVOKE_CONTROL => {
                         mesh.reliable
                             .server
-                            .invoke(&mesh, peer, decode(&body)?)
+                            .invoke(
+                                &mesh,
+                                peer,
+                                decode(&body)?,
+                                if method == INVOKE_CONTROL {
+                                    Lane::Control
+                                } else {
+                                    Lane::Ordinary
+                                },
+                            )
                             .await
                     }
                     RETIRE => {

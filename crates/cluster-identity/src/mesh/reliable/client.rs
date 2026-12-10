@@ -1,6 +1,7 @@
 use super::{
-    ExchangeReply, INVOKE, Invoke, MAX_PAYLOAD, MAX_SESSIONS, Nonce, OPEN, RETIRE,
-    ReliableSessionLost, Sequence, Session, WINDOW, decode, encode, idle_lifetime, nonce,
+    ExchangeReply, INVOKE, INVOKE_CONTROL, Invoke, MAX_CONTROL_PAYLOAD, MAX_PAYLOAD, MAX_SESSIONS,
+    Nonce, OPEN, RETIRE, ReliableSessionLost, Retirement, Sequence, Session, WINDOW, decode,
+    encode, idle_lifetime, nonce,
 };
 use crate::{PeerId, Role, mesh::Mesh};
 use anyhow::{Context, Result, ensure};
@@ -25,6 +26,8 @@ struct SendWindow {
     next: u64,
     active: BTreeSet<u64>,
     touched: Instant,
+    retired: BTreeSet<u64>,
+    acknowledged: u64,
 }
 
 impl SendWindow {
@@ -38,6 +41,7 @@ struct SenderSession {
     receiver: OnceCell<Session>,
     window: Mutex<SendWindow>,
     changes: watch::Sender<()>,
+    retirement: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl SenderSession {
@@ -49,8 +53,11 @@ impl SenderSession {
                 next: 0,
                 active: BTreeSet::new(),
                 touched: Instant::now(),
+                retired: BTreeSet::new(),
+                acknowledged: 0,
             }),
             changes: watch::Sender::default(),
+            retirement: Mutex::default(),
         })
     }
 
@@ -90,27 +97,73 @@ impl SenderSession {
     fn release(&self, number: u64) {
         let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
         window.active.remove(&number);
+        let floor = window.floor();
+        window.retired.retain(|&number| number >= floor);
+        if number >= floor {
+            window.retired.insert(number);
+        }
         window.touched = Instant::now();
         drop(window);
         self.changes.send_replace(());
     }
 
-    async fn reserve(
-        self: &Arc<Self>,
-        mesh: &Arc<Mesh>,
-        peer: Principal,
-        receiver: Session,
-    ) -> Result<Call> {
+    fn retirement_batch(&self, receiver: Session) -> Option<Retirement> {
+        let window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        let floor = window.floor();
+        let batch = if floor > window.acknowledged || !window.retired.is_empty() {
+            let mut retired = [0; 4];
+            for &number in &window.retired {
+                let offset = number - floor;
+                let word = usize::try_from(offset / 64).ok()?;
+                retired[word] |= 1 << (offset % 64);
+            }
+            Some(Retirement {
+                session: receiver,
+                floor,
+                retired,
+            })
+        } else {
+            None
+        };
+        drop(window);
+        batch
+    }
+
+    fn acknowledged(&self, batch: &Retirement) {
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        window.acknowledged = window.acknowledged.max(batch.floor);
+        for number in batch.numbers() {
+            window.retired.remove(&number);
+        }
+    }
+
+    fn start_retirement(self: &Arc<Self>, mesh: &Arc<Mesh>, peer: Principal, receiver: Session) {
+        let mut task = self
+            .retirement
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if task
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
+        {
+            *task = Some(tokio::spawn(retire_completed(
+                Arc::downgrade(mesh),
+                Arc::downgrade(self),
+                peer,
+                receiver,
+                self.changes.subscribe(),
+            )));
+        }
+    }
+
+    async fn reserve(self: &Arc<Self>, receiver: Session) -> Result<Call> {
         let mut changes = self.changes.subscribe();
         loop {
             if let Some(number) = self.allocate()? {
                 return Ok(Call {
-                    owner: Arc::downgrade(mesh),
-                    peer,
                     session: Arc::clone(self),
                     receiver,
                     number,
-                    complete: false,
                 });
             }
             changes.changed().await?;
@@ -118,13 +171,62 @@ impl SenderSession {
     }
 }
 
-struct Call {
+impl Drop for SenderSession {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .retirement
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+    }
+}
+
+async fn retire_completed(
     owner: Weak<Mesh>,
+    session: Weak<SenderSession>,
     peer: Principal,
+    receiver: Session,
+    mut changes: watch::Receiver<()>,
+) {
+    loop {
+        let Some(current) = session.upgrade() else {
+            break;
+        };
+        let batch = current.retirement_batch(receiver);
+        drop(current);
+        if let Some(batch) = batch {
+            let Some(mesh) = owner.upgrade() else {
+                break;
+            };
+            let Ok(body) = encode(&batch) else {
+                break;
+            };
+            let result = tokio::time::timeout(
+                sccache_timing::timeouts().cluster_control(),
+                mesh.exchange(peer, RETIRE, &body),
+            )
+            .await;
+            drop(mesh);
+            if matches!(result, Ok(Ok(_))) {
+                if let Some(current) = session.upgrade() {
+                    current.acknowledged(&batch);
+                }
+            } else {
+                tokio::time::sleep(RETRY_MAX).await;
+            }
+        } else if changes.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+struct Call {
     session: Arc<SenderSession>,
     receiver: Session,
     number: u64,
-    complete: bool,
 }
 
 impl Call {
@@ -135,27 +237,9 @@ impl Call {
 
 impl Drop for Call {
     fn drop(&mut self) {
+        // Both normal acknowledgement and logical cancellation retire the
+        // exact exchange. A shared event-driven worker batches these notices.
         self.session.release(self.number);
-        if !self.complete
-            && let Some(mesh) = self.owner.upgrade()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            // The caller canceled a logical operation, not just one path.
-            // Acknowledged retirement prevents even a delayed first packet
-            // from starting it. If disconnected, later window advances
-            // or receiver expiry also retire it.
-            let sequence = self.sequence();
-            let peer = self.peer;
-            runtime.spawn(async move {
-                if let Ok(body) = encode(&sequence) {
-                    let _ = tokio::time::timeout(
-                        sccache_timing::timeouts().cluster_control(),
-                        mesh.exchange(peer, RETIRE, &body),
-                    )
-                    .await;
-                }
-            });
-        }
     }
 }
 
@@ -229,12 +313,39 @@ impl Mesh {
             !super::reserved(method) && body.len() <= MAX_PAYLOAD,
             "invalid reliable RPC request"
         );
-        tokio::time::timeout(timeout, self.logical_call((peer, role), method, body)).await?
+        tokio::time::timeout(
+            timeout,
+            self.logical_call((peer, role), INVOKE, method, body),
+        )
+        .await?
+    }
+
+    /// Reliably execute a registered small lifecycle RPC on reserved capacity.
+    /// # Errors
+    /// The request is oversized, the deadline expires or the operation fails.
+    pub async fn call_reliable_control(
+        self: &Arc<Self>,
+        peer: PeerId,
+        role: Role,
+        method: u16,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            !super::reserved(method) && body.len() <= MAX_CONTROL_PAYLOAD,
+            "invalid reliable control RPC request"
+        );
+        tokio::time::timeout(
+            timeout,
+            self.logical_call((peer, role), INVOKE_CONTROL, method, body),
+        )
+        .await?
     }
 
     async fn logical_call(
         self: &Arc<Self>,
         peer: Principal,
+        transport_method: u16,
         method: u16,
         body: Vec<u8>,
     ) -> Result<Vec<u8>> {
@@ -251,7 +362,8 @@ impl Mesh {
                 Ok::<_, anyhow::Error>(receiver)
             })
             .await?;
-        let mut call = session.reserve(self, peer, receiver).await?;
+        session.start_retirement(self, peer, receiver);
+        let call = session.reserve(receiver).await?;
         let mut request = Invoke {
             sequence: call.sequence(),
             method,
@@ -260,24 +372,24 @@ impl Mesh {
         let mut backoff = RETRY_MIN;
         loop {
             request.sequence = call.sequence();
-            let reply: ExchangeReply =
-                decode(&self.exchange(peer, INVOKE, &encode(&request)?).await?)?;
+            let reply: ExchangeReply = decode(
+                &self
+                    .exchange(peer, transport_method, &encode(&request)?)
+                    .await?,
+            )?;
             match reply {
                 ExchangeReply::Capacity => {
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(RETRY_MAX);
                 }
                 ExchangeReply::Complete(bytes) => {
-                    call.complete = true;
                     return Ok(bytes);
                 }
                 ExchangeReply::SessionLost => {
-                    call.complete = true;
                     self.reliable.client.invalidate(peer, &session);
                     return Err(ReliableSessionLost.into());
                 }
                 ExchangeReply::ApplicationBusy => {
-                    call.complete = true;
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "reliable RPC operation busy",
@@ -285,11 +397,9 @@ impl Mesh {
                     .into());
                 }
                 ExchangeReply::Rejected(message) => {
-                    call.complete = true;
                     anyhow::bail!("reliable RPC rejected: {message}");
                 }
                 ExchangeReply::Retired | ExchangeReply::Indeterminate => {
-                    call.complete = true;
                     anyhow::bail!("reliable RPC outcome is indeterminate or retired");
                 }
             }
@@ -312,6 +422,11 @@ impl Mesh {
             links.sort_unstable_by_key(|link| {
                 let info = link.info();
                 (info.round_trip.unwrap_or(Duration::MAX), info.connection)
+            });
+            attempted.retain(|connection| {
+                links
+                    .iter()
+                    .any(|link| link.info().connection == *connection)
             });
             let candidate = links
                 .iter()
@@ -354,7 +469,7 @@ impl Mesh {
                         // A different receiver incarnation may have accepted
                         // another path under the same peer identity. Prefer a
                         // surviving session; never replay in a new session.
-                        if method == INVOKE && matches!(decode::<ExchangeReply>(&reply), Ok(ExchangeReply::SessionLost)) {
+                        if matches!(method, INVOKE | INVOKE_CONTROL) && matches!(decode::<ExchangeReply>(&reply), Ok(ExchangeReply::SessionLost)) {
                             lost = Some(reply);
                             hedge = Instant::now();
                         } else {

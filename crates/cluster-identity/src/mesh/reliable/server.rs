@@ -1,10 +1,10 @@
 use super::{
-    ExchangeReply, Invoke, MAX_SESSIONS, Nonce, Sequence, Session, WINDOW, encode, idle_lifetime,
-    nonce,
+    ExchangeReply, Invoke, MAX_SESSIONS, Nonce, Retirement, Sequence, Session, WINDOW, encode,
+    idle_lifetime, nonce,
 };
 use crate::{
     PeerId, Role,
-    mesh::{Mesh, RemotePeer, Service},
+    mesh::{Lane, Mesh, RemotePeer, Service},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -29,6 +29,7 @@ struct Budget {
 }
 
 struct Live {
+    lane: Lane,
     method: u16,
     digest: [u8; 32],
     outcome: Outcome,
@@ -52,6 +53,7 @@ impl Drop for Entry {
 
 struct Window {
     touched: Instant,
+    expired: bool,
     floor: u64,
     entries: BTreeMap<u64, Entry>,
 }
@@ -60,9 +62,15 @@ impl Window {
     fn new(now: Instant) -> Self {
         Self {
             touched: now,
+            expired: false,
             floor: 0,
             entries: BTreeMap::new(),
         }
+    }
+
+    fn advance(&mut self, floor: u64) {
+        self.floor = self.floor.max(floor);
+        self.entries.retain(|number, _| *number >= self.floor);
     }
 
     fn accepts(&mut self, sequence: Sequence) -> bool {
@@ -71,8 +79,7 @@ impl Window {
         }
         // A delayed packet may advertise an old acknowledgement. It may
         // never move the receiver's retirement boundary backwards.
-        self.floor = self.floor.max(sequence.acknowledge_before);
-        self.entries.retain(|number, _| *number >= self.floor);
+        self.advance(sequence.acknowledge_before);
         sequence.number >= self.floor && sequence.number - self.floor < WINDOW
     }
 }
@@ -83,16 +90,26 @@ struct ReceiverSession {
 }
 
 impl ReceiverSession {
-    fn alive(&self, now: Instant) -> bool {
-        let window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        let alive = now.saturating_duration_since(window.touched) < idle_lifetime();
+    fn expire_if_idle(&self, now: Instant) -> bool {
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        if now.saturating_duration_since(window.touched) >= idle_lifetime() {
+            window.expired = true;
+            window.entries.clear();
+        }
+        let expired = window.expired;
         drop(window);
-        alive
+        expired
     }
 
-    fn touch(&self, now: Instant) {
+    fn touch(&self, now: Instant) -> bool {
         let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        if window.expired || now.saturating_duration_since(window.touched) >= idle_lifetime() {
+            window.expired = true;
+            window.entries.clear();
+            return false;
+        }
         window.touched = now;
+        true
     }
 }
 
@@ -128,14 +145,16 @@ impl Server {
     ) -> Result<Session> {
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        sessions.retain(|_, session| session.alive(now));
+        sessions.retain(|_, session| !session.expire_if_idle(now));
         let key = (peer.id, peer.role, client);
         if let Some(session) = sessions.get(&key) {
-            session.touch(now);
-            return Ok(Session {
-                client,
-                receiver: session.token,
-            });
+            ensure!(
+                session.touch(now),
+                "reliable RPC session expired while opening"
+            );
+            let receiver = session.token;
+            drop(sessions);
+            return Ok(Session { client, receiver });
         }
         ensure!(sessions.len() < MAX_SESSIONS, busy());
         let receiver = nonce()?;
@@ -180,7 +199,7 @@ impl Server {
         if current.token != token {
             return true;
         }
-        if current.alive(Instant::now()) {
+        if !current.expire_if_idle(Instant::now()) {
             return false;
         }
         let expired = sessions.remove(&key);
@@ -194,14 +213,15 @@ impl Server {
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (peer.id, peer.role, session.client);
         let current = sessions.get(&key)?;
-        if !current.alive(now) {
-            sessions.remove(&key);
-            return None;
-        }
         if current.token != session.receiver {
             return None;
         }
-        current.touch(now);
+        if !current.touch(now) {
+            let expired = sessions.remove(&key);
+            drop(sessions);
+            drop(expired);
+            return None;
+        }
         let result = Arc::clone(current);
         drop(sessions);
         Some(result)
@@ -217,14 +237,20 @@ impl Server {
         }))
     }
 
-    pub(super) fn retire(&self, peer: RemotePeer, sequence: Sequence) {
-        if let Some(session) = self.lookup(peer, sequence.session) {
+    pub(super) fn retire(&self, peer: RemotePeer, retirement: Retirement) {
+        if let Some(session) = self.lookup(peer, retirement.session) {
             let mut window = session
                 .window
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if window.accepts(sequence) {
-                window.entries.insert(sequence.number, Entry::Retired);
+            if window.expired {
+                return;
+            }
+            window.advance(retirement.floor);
+            for number in retirement.numbers() {
+                if number >= window.floor && number - window.floor < WINDOW {
+                    window.entries.insert(number, Entry::Retired);
+                }
             }
         }
     }
@@ -234,14 +260,16 @@ impl Server {
         mesh: &Arc<Mesh>,
         peer: RemotePeer,
         request: Invoke,
+        lane: Lane,
     ) -> Result<Vec<u8>> {
         let Some(session) = self.lookup(peer, request.sequence.session) else {
             return encode(&ExchangeReply::SessionLost);
         };
-        let outcome = match self.claim(mesh, peer, &session, request) {
+        let outcome = match self.claim(mesh, peer, &session, request, lane) {
             Ok(outcome) => outcome,
             Err(reply) => return encode(&reply),
         };
+        drop(session);
         wait(outcome).await
     }
 
@@ -251,6 +279,7 @@ impl Server {
         peer: RemotePeer,
         session: &ReceiverSession,
         request: Invoke,
+        lane: Lane,
     ) -> std::result::Result<Outcome, ExchangeReply> {
         let digest = btls::sha::sha256(&request.body);
         let mut window = session
@@ -258,12 +287,19 @@ impl Server {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let number = request.sequence.number;
+        if window.expired {
+            return Err(ExchangeReply::SessionLost);
+        }
         if !window.accepts(request.sequence) {
             return Err(ExchangeReply::Retired);
         }
         if let Some(entry) = window.entries.get(&number) {
             return match entry {
-                Entry::Live(live) if live.method == request.method && live.digest == digest => {
+                Entry::Live(live)
+                    if live.lane == lane
+                        && live.method == request.method
+                        && live.digest == digest =>
+                {
                     Ok(live.outcome.clone())
                 }
                 Entry::Live(_) => Err(ExchangeReply::Rejected(
@@ -284,6 +320,9 @@ impl Server {
                 "method is not a reliable RPC".into(),
             ));
         };
+        if service.lane != lane {
+            return Err(ExchangeReply::Rejected("wrong reliable RPC lane".into()));
+        }
         if request.body.len() > policy.max_request {
             window.entries.insert(number, Entry::Retired);
             return Err(ExchangeReply::Rejected(
@@ -298,6 +337,7 @@ impl Server {
         window.entries.insert(
             number,
             Entry::Live(Live {
+                lane,
                 method: request.method,
                 digest,
                 outcome: outcome.clone(),
@@ -373,3 +413,6 @@ async fn wait(mut outcome: Outcome) -> Result<Vec<u8>> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
