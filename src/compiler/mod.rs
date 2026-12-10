@@ -30,6 +30,7 @@ mod clippy_policy;
 mod discovery;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod driver_plan;
+mod driver_transcript;
 #[cfg(all(
     target_os = "linux",
     target_env = "gnu",
