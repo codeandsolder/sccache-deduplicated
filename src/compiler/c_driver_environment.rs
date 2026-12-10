@@ -298,6 +298,8 @@ fn link_variable(name: &OsStr) -> bool {
                 | "STAGING_DIR"
                 | "LIB"
                 | "LLD_REPRODUCE"
+                | "LINK"
+                | "_LINK_"
         )
 }
 
@@ -337,6 +339,8 @@ mod tests {
             ("PATH", "/tool/bin:/usr/bin"),
             ("LIBRARY_PATH", "/sdk/lib"),
             ("LLD_REPRODUCE", "report.tar"),
+            ("LINK", "/debug"),
+            ("_LINK_", "/noimplib"),
             ("CPATH", "/sdk/include"),
             ("LD_RUN_PATH", "/runtime/lib"),
             ("GCC_EXEC_PREFIX", "/tool/libexec/"),
@@ -367,6 +371,8 @@ mod tests {
             ("PATH", "/tool/bin:/usr/bin"),
             ("LIBRARY_PATH", "/sdk/lib"),
             ("LLD_REPRODUCE", "report.tar"),
+            ("LINK", "/debug"),
+            ("_LINK_", "/noimplib"),
             ("CPATH", "/sdk/include"),
             ("LD_RUN_PATH", "/runtime/lib"),
             ("GCC_EXEC_PREFIX", "/tool/libexec/"),

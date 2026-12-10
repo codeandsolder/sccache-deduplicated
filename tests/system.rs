@@ -4206,6 +4206,100 @@ fn verify_native_coff_link_delivery(fixture: &mut WarmDistFixture) -> anyhow::Re
 
 #[test]
 #[serial]
+fn test_system_native_coff_link_environment() -> anyhow::Result<()> {
+    run_warm_regressions(&[(
+        "COFF environment-injected options",
+        verify_coff_link_environment,
+    )])
+}
+
+fn verify_coff_link_environment(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    use object::Object as _;
+
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    fs::write(cwd.join("unit.c"), "int f(void) { return 7; }\n")?;
+    sccache_command()
+        .arg(&compiler)
+        .current_dir(cwd)
+        .args([
+            "--target=x86_64-pc-windows-msvc",
+            "-g",
+            "-O2",
+            "-c",
+            "unit.c",
+            "-o",
+            "unit.obj",
+        ])
+        .assert()
+        .success();
+
+    let response = cwd.join("ambient options.rsp");
+    let command = |ignore: bool| {
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(cwd)
+            .env("_LINK_", "/pdb:shadowed.pdb")
+            .env("LINK", r#"@"ambient options.rsp""#)
+            .args([
+                "--target=x86_64-pc-windows-msvc",
+                "-fuse-ld=lld",
+                "-nostdlib",
+                "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/brepro",
+                "-o",
+                "unit.exe",
+                "unit.obj",
+            ]);
+        if ignore {
+            command.args(["-Xlinker", "/lldignoreenv"]);
+        }
+        command
+    };
+    let link = |name: &str| -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        command(false).assert().success();
+        let executable = cwd.join("unit.exe");
+        let pdb = cwd.join(name);
+        let exe = fs::read(&executable)?;
+        verify_pe_pdb(&exe, &pdb, Path::new(name))?;
+        let symbols = fs::read(&pdb)?;
+        fs::remove_file(executable)?;
+        fs::remove_file(pdb)?;
+        Ok((exe, symbols))
+    };
+    fs::write(
+        &response,
+        r#"/debug /pdb:"first symbols.pdb" /pdbaltpath:%_PDB% /pdbsourcepath:/canonical"#,
+    )?;
+    zero_stats();
+    let first = link("first symbols.pdb")?;
+    assert_eq!(first, link("first symbols.pdb")?);
+    fs::write(
+        &response,
+        r#"/debug /pdb:"second symbols.pdb" /pdbaltpath:%_PDB% /pdbsourcepath:/canonical /lldignoreenv"#,
+    )?;
+    let second = link("second symbols.pdb")?;
+    assert_ne!(first, second);
+    assert_eq!(second, link("second symbols.pdb")?);
+    get_stats(|info| {
+        assert_eq!(2, info.stats.cache_misses.all());
+        assert_eq!(2, info.stats.cache_hits.all());
+        assert_eq!(0, info.stats.dist_errors);
+    });
+    assert!(!cwd.join("shadowed.pdb").exists());
+
+    // A raw ignore option suppresses even an absent environment response.
+    fs::remove_file(response)?;
+    command(true).assert().success();
+    let exe = fs::read(cwd.join("unit.exe"))?;
+    assert!(object::File::parse(exe.as_slice())?.pdb_info()?.is_none());
+    assert!(!cwd.join("unit.pdb").exists());
+    Ok(())
+}
+
+#[test]
+#[serial]
 fn test_system_native_lld_reproduction_outputs() -> anyhow::Result<()> {
     run_warm_regressions(&[
         (
@@ -4280,7 +4374,7 @@ fn verify_elf_reproduction(fixture: &mut WarmDistFixture) -> anyhow::Result<()> 
     // Alter only a valid archive header timestamp. The link still
     // selects identical object bytes, but a reproducer must carry the
     // exact archive, not a normalized substitute or a prior result.
-    let mut updated = original.clone();
+    let mut updated = original;
     assert_eq!(&updated[..8], b"!<arch>\n");
     updated[24..36].copy_from_slice(b"1234567890  ");
     fs::write(&library, &updated)?;
@@ -4831,5 +4925,107 @@ fn write_pch_header(path: &Path, contents: &str, modified: SystemTime) -> anyhow
         .write(true)
         .open(path)?
         .set_times(std::fs::FileTimes::new().set_modified(modified))?;
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_coff_read_before_write() -> anyhow::Result<()> {
+    run_warm_regressions(&[("COFF archive replacement", verify_coff_read_before_write)])
+}
+
+fn verify_coff_read_before_write(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    let ar = which("llvm-ar")?;
+    for (name, source) in [
+        ("caller", "extern int g(void); int f(void) { return g(); }"),
+        ("first", "__declspec(dllexport) int g(void) { return 7; }"),
+        ("second", "__declspec(dllexport) int g(void) { return 19; }"),
+    ] {
+        let input = format!("{name}.c");
+        fs::write(cwd.join(&input), source)?;
+        sccache_command()
+            .arg(&compiler)
+            .current_dir(cwd)
+            .args([
+                "--target=x86_64-pc-windows-msvc",
+                "-O2",
+                "-c",
+                &input,
+                "-o",
+                &format!("{name}.obj"),
+            ])
+            .assert()
+            .success();
+    }
+    let archive = cwd.join("in-place.lib");
+    let image = cwd.join("in-place.exe");
+    let initial_archive = |member: &str| -> anyhow::Result<Vec<u8>> {
+        if archive.exists() {
+            fs::remove_file(&archive)?;
+        }
+        Command::new(&ar)
+            .current_dir(cwd)
+            .args(["cr", "in-place.lib", member])
+            .assert()
+            .success();
+        Ok(fs::read(&archive)?)
+    };
+    let run = |before: &[u8]| -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        fs::write(&archive, before)?;
+        sccache_command()
+            .arg(&compiler)
+            .current_dir(cwd)
+            .args([
+                "--target=x86_64-pc-windows-msvc",
+                "-fuse-ld=lld",
+                "-nostdlib",
+                "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/brepro,/implib:in-place.lib",
+                "-o",
+                "in-place.exe",
+                "caller.obj",
+                "in-place.lib",
+            ])
+            .assert()
+            .success();
+        let executable = fs::read(&image)?;
+        let import = fs::read(&archive)?;
+        assert_ne!(before, import);
+        fs::remove_file(&image)?;
+        Ok((executable, import))
+    };
+    let first = initial_archive("first.obj")?;
+    zero_stats();
+    let expected = run(&first)?;
+    assert_eq!(expected, run(&first)?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+    });
+    let second = initial_archive("second.obj")?;
+    zero_stats();
+    let changed = run(&second)?;
+    assert_ne!(expected.0, changed.0);
+    get_stats(|info| assert_eq!(1, info.stats.cache_misses.all()));
+
+    // Independently verify the exact linker output for the new input.
+    fs::write(&archive, &second)?;
+    Command::new(which("lld-link")?)
+        .current_dir(cwd)
+        .args([
+            "/entry:f",
+            "/subsystem:console",
+            "/nodefaultlib",
+            "/brepro",
+            "/implib:in-place.lib",
+            "/out:in-place.exe",
+            "caller.obj",
+            "in-place.lib",
+        ])
+        .assert()
+        .success();
+    assert_eq!(changed, (fs::read(&image)?, fs::read(&archive)?));
     Ok(())
 }
