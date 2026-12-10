@@ -3,7 +3,7 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use super::{
@@ -63,7 +63,7 @@ impl<'a> PreparedResult<'a> {
         let results = read.open_table(RESULTS)?;
         let previous = actions
             .get(&self.action.0)?
-            .map(|value| encoding().deserialize::<ActionRecord>(value.value()))
+            .map(|value| encoding().decode::<ActionRecord>(value.value()))
             .transpose()?;
         if let Some(stored) = &previous {
             ensure!(
@@ -74,7 +74,7 @@ impl<'a> PreparedResult<'a> {
                 let old = results
                     .get(&stored.result.0)?
                     .context("missing indexed result")?;
-                let old: ResultManifest = encoding().deserialize(old.value())?;
+                let old: ResultManifest = encoding().decode(old.value())?;
                 ensure!(
                     !store.blobs_present(&old.blobs()?)?,
                     "conflicting result for action {:?}",
@@ -83,7 +83,7 @@ impl<'a> PreparedResult<'a> {
             }
         }
         let existing_result = if let Some(stored) = results.get(&self.result.0)? {
-            let stored: ResultManifest = encoding().deserialize(stored.value())?;
+            let stored: ResultManifest = encoding().decode(stored.value())?;
             ensure!(
                 stored == *self.manifest,
                 "conflicting native result manifest"
@@ -130,7 +130,7 @@ impl<'a> PreparedResult<'a> {
         let old = results
             .get(&previous.result.0)?
             .context("missing indexed result")?;
-        let old: ResultManifest = encoding().deserialize(old.value())?;
+        let old: ResultManifest = encoding().decode(old.value())?;
         let layouts = write.open_table(BLOB_LAYOUTS)?;
         for (id, size) in old.blobs()? {
             if !store.inner.blob_present(&layouts, id, size)? {
@@ -174,14 +174,14 @@ impl<'a> PreparedResult<'a> {
             if !existing_result {
                 results.insert(
                     &self.result.0,
-                    encoding().serialize(self.manifest.as_ref())?.as_slice(),
+                    encoding().encode(self.manifest.as_ref())?.as_slice(),
                 )?;
             }
             let record = ActionRecord {
                 fingerprint: self.fingerprint.as_ref().clone(),
                 result: self.result,
             };
-            actions.insert(&self.action.0, encoding().serialize(&record)?.as_slice())?;
+            actions.insert(&self.action.0, encoding().encode(&record)?.as_slice())?;
             result_actions.insert(&self.result.0, &self.action.0)?;
             if let Some(previous) = &plan.previous {
                 let (_, retired) = NativeStore::release_result_reference(

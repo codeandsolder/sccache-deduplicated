@@ -529,8 +529,8 @@ fn changed_projected_manifest_semantics_invalidate_reuse() -> Result<()> {
 fn native_path_serialization_preserves_non_utf8_bytes() -> Result<()> {
     use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
     let path = PathBuf::from(OsString::from_vec(b"/tmp/\xff/native".to_vec()));
-    let encoded = codec().serialize(&PortablePath::from(path.as_path()))?;
-    let decoded: PortablePath = codec().deserialize(&encoded)?;
+    let encoded = codec().encode(&PortablePath::from(path.as_path()))?;
+    let decoded: PortablePath = codec().decode(&encoded)?;
     assert_eq!(decoded.as_path(), path);
     Ok(())
 }

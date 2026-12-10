@@ -51,7 +51,7 @@ impl ExecutionSpec {
             .iter()
             .map(|(name, output)| (name, output.kind, output.required))
             .collect::<Vec<_>>();
-        bincode::serialize_into(
+        sccache_binary_codec::encoding().encode_into(
             &mut hash,
             &(
                 self.platform,

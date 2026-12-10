@@ -14,7 +14,7 @@ use std::{
 use super::PackagePolicy;
 use crate::PackageCompression;
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use serde::{Deserialize, Serialize};
 
 pub(super) const MAX_MEMBER_PATH: usize = 4096;
@@ -179,7 +179,7 @@ fn read_tar(
 }
 
 fn write_frame(writer: &mut impl Write, entry: Option<&ArchiveEntry>) -> Result<()> {
-    let frame = encoding().with_limit(FRAME_LIMIT).serialize(&entry)?;
+    let frame = encoding().with_limit(FRAME_LIMIT).encode(&entry)?;
     writer.write_all(&u32::try_from(frame.len())?.to_le_bytes())?;
     writer.write_all(&frame)?;
     Ok(())

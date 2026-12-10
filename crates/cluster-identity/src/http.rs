@@ -18,7 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{MethodRouter, any, get},
 };
-use bincode::Options;
+
 use btls::{
     asn1::Asn1Time,
     ssl::{
@@ -54,7 +54,7 @@ const ENROLL_CLIENT: &str = "/api/v1/cluster/enroll/client";
 const RENEW: &str = "/api/v1/cluster/renew";
 const PROBE: &str = "/api/v1/cluster/probe";
 
-fn codec() -> impl Options {
+fn codec() -> sccache_binary_codec::Codec {
     sccache_binary_codec::encoding().with_limit(CONTROL_LIMIT as u64)
 }
 
@@ -547,7 +547,7 @@ fn issue_result(
     result: std::result::Result<Result<EnrollmentResponse>, tokio::task::JoinError>,
 ) -> Response {
     match result {
-        Ok(Ok(issued)) => codec().serialize(&issued).map_or_else(
+        Ok(Ok(issued)) => codec().encode(&issued).map_or_else(
             |_| {
                 response(
                     StatusCode::INTERNAL_SERVER_ERROR,

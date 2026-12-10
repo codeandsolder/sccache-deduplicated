@@ -704,8 +704,8 @@ pub fn exit_status_from_code(code: i32) -> process::ExitStatus {
     process::ExitStatus::from_raw(code as u32)
 }
 
-/// Write `data` to `writer` with bincode serialization, prefixed by a `u32` length.
-pub fn write_length_prefixed_bincode<W, S>(mut writer: W, data: S) -> Result<()>
+/// Write `data` to `writer` with native metadata encoding, prefixed by a `u32` length.
+pub fn write_length_prefixed_metadata<W, S>(mut writer: W, data: S) -> Result<()>
 where
     W: Write,
     S: Serialize,
@@ -2827,8 +2827,8 @@ mod tests {
     }
 
     #[test]
-    fn test_write_length_prefixed_bincode_single_write() {
-        use super::write_length_prefixed_bincode;
+    fn test_write_length_prefixed_metadata_single_write() {
+        use super::write_length_prefixed_metadata;
         use std::io::Write;
 
         #[derive(Default)]
@@ -2845,11 +2845,11 @@ mod tests {
 
         let data = vec![7u8; 20_000];
         let mut writes = Writes::default();
-        write_length_prefixed_bincode(&mut writes, &data).unwrap();
+        write_length_prefixed_metadata(&mut writes, &data).unwrap();
 
         assert_eq!(writes.0.len(), 1);
         let frame = &writes.0[0];
-        let body = bincode::serialize(&data).unwrap();
+        let body = sccache_binary_codec::encoding().encode(&data).unwrap();
         assert_eq!(
             u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize,
             body.len()

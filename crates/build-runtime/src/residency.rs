@@ -75,7 +75,8 @@ mod tests {
         assert!(snapshot.may_contain(first));
         assert!(!snapshot.may_contain(second));
         assert!(inventory.may_contain(second));
-        let decoded: BlobResidency = bincode::deserialize(&bincode::serialize(&snapshot)?)?;
+        let decoded: BlobResidency = sccache_binary_codec::encoding()
+            .decode(&sccache_binary_codec::encoding().encode(&snapshot)?)?;
         assert_eq!(decoded, snapshot);
         Ok(())
     }

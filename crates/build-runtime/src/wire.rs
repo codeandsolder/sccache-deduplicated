@@ -622,12 +622,48 @@ pub const MAX_ARCHIVE_PROJECTION_BATCH: usize = 64;
 pub const MAX_BLOB_SOURCES: usize = 4;
 
 /// Fixed header of an upload. Physical bytes follow in the declared encoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UploadHeader {
     pub ticket: Ticket,
     pub blob: BlobRef,
     /// Byte representation of the verified `BlobEncoding` enum.
     pub encoding: u8,
+}
+
+impl UploadHeader {
+    /// Size of the fixed header preceding the streamed blob body.
+    pub const SIZE: usize = 73;
+
+    /// Encode the header independently of the typed metadata codec.
+    #[must_use]
+    pub fn to_wire(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..32].copy_from_slice(&self.ticket.0);
+        bytes[32..64].copy_from_slice(&self.blob.id.0);
+        bytes[64..72].copy_from_slice(&self.blob.size.to_le_bytes());
+        bytes[72] = self.encoding;
+        bytes
+    }
+
+    /// Decode exactly the fixed header; the following body is not metadata.
+    ///
+    /// # Errors
+    /// The physical representation tag is unknown.
+    pub fn from_wire(bytes: [u8; Self::SIZE]) -> Result<Self> {
+        ensure!(
+            bytes[72] <= 1,
+            "unknown CAS physical encoding: {}",
+            bytes[72]
+        );
+        Ok(Self {
+            ticket: Ticket(bytes[..32].try_into()?),
+            blob: BlobRef {
+                id: ContentId(bytes[32..64].try_into()?),
+                size: u64::from_le_bytes(bytes[64..72].try_into()?),
+            },
+            encoding: bytes[72],
+        })
+    }
 }
 
 /// Distinguish a newly verified body from a replay of an existing stage.
@@ -1228,9 +1264,12 @@ mod owner_object_tests {
             ),
         ];
         for (object, expected) in cases {
-            let bytes = bincode::serialize(&object)?;
-            assert_eq!(bytes, bincode::serialize(&expected)?);
-            assert_eq!(bincode::deserialize::<OwnerObject>(&bytes)?, object);
+            let bytes = sccache_binary_codec::encoding().encode(&object)?;
+            assert_eq!(bytes, sccache_binary_codec::encoding().encode(&expected)?);
+            assert_eq!(
+                sccache_binary_codec::encoding().decode::<OwnerObject>(&bytes)?,
+                object
+            );
         }
         Ok(())
     }

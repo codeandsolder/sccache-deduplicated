@@ -353,8 +353,12 @@ mod tests {
             b"a\0b",
         ] {
             assert!(TreePath::new(invalid.to_vec()).is_err());
-            let raw = bincode::serialize(&invalid.to_vec())?;
-            assert!(bincode::deserialize::<TreePath>(&raw).is_err());
+            let raw = sccache_binary_codec::encoding().encode(&invalid.to_vec())?;
+            assert!(
+                sccache_binary_codec::encoding()
+                    .decode::<TreePath>(&raw)
+                    .is_err()
+            );
             let tree = TreeManifest {
                 root: metadata(),
                 entries: BTreeMap::from([(
@@ -367,9 +371,15 @@ mod tests {
         }
         for valid in [b"ordinary/path".as_slice(), b"non-utf8/\xff"] {
             let path = TreePath::new(valid.to_vec())?;
-            let encoded = bincode::serialize(&path)?;
-            assert_eq!(encoded, bincode::serialize(&valid.to_vec())?);
-            assert_eq!(bincode::deserialize::<TreePath>(&encoded)?, path);
+            let encoded = sccache_binary_codec::encoding().encode(&path)?;
+            assert_eq!(
+                encoded,
+                sccache_binary_codec::encoding().encode(&valid.to_vec())?
+            );
+            assert_eq!(
+                sccache_binary_codec::encoding().decode::<TreePath>(&encoded)?,
+                path
+            );
         }
         Ok(())
     }

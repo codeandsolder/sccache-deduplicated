@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use bincode::Options;
+
 use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -409,7 +409,7 @@ impl NativeStore {
         let Some(record) = table.get(&key.0)? else {
             return Ok(None);
         };
-        let record: PackageRecord = encoding().deserialize(record.value())?;
+        let record: PackageRecord = encoding().decode(record.value())?;
         if !accept(&record)? {
             return Ok(None);
         }

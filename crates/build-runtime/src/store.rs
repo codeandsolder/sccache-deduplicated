@@ -16,7 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use bincode::Options;
+
 use redb::{
     Database, MultimapTableDefinition, ReadTransaction, ReadableDatabase, ReadableMultimapTable,
     ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction,
@@ -714,7 +714,7 @@ fn persist_usage(db: &Database, records: &[(space::UsageRoot, space::UsageRecord
     {
         let mut usage = write.open_table(USAGE)?;
         for (root, record) in records {
-            let bytes = encoding().serialize(record)?;
+            let bytes = encoding().encode(record)?;
             usage.insert(&root.key(), bytes.as_slice())?;
         }
     }
@@ -1593,7 +1593,7 @@ impl NativeStore {
         for entry in read.open_table(USAGE)?.iter()? {
             let (key, value) = entry?;
             let root = space::UsageRoot::from_key(*key.value())?;
-            let record: space::UsageRecord = encoding().deserialize(value.value())?;
+            let record: space::UsageRecord = encoding().decode(value.value())?;
             pins.usage.insert(root, record);
         }
         Ok(pins)
@@ -2628,7 +2628,7 @@ impl NativeStore {
         let Some(encoded) = actions.get(&action.0)? else {
             return Ok(ResultPin::Missing);
         };
-        let record: ActionRecord = encoding().deserialize(encoded.value())?;
+        let record: ActionRecord = encoding().decode(encoded.value())?;
         ensure!(
             record.fingerprint.key()? == action,
             "invalid indexed action fingerprint"
@@ -2643,7 +2643,7 @@ impl NativeStore {
         let manifest = results
             .get(&record.result.0)?
             .context("missing indexed result")?;
-        let manifest: ResultManifest = encoding().deserialize(manifest.value())?;
+        let manifest: ResultManifest = encoding().decode(manifest.value())?;
         ensure!(
             manifest.id()? == record.result,
             "invalid indexed result manifest"
@@ -2709,7 +2709,7 @@ impl NativeStore {
             .map(|entry| {
                 let key = ActionKey(*entry?.value());
                 let record = actions.get(&key.0)?.context("missing indexed action")?;
-                let record: ActionRecord = encoding().deserialize(record.value())?;
+                let record: ActionRecord = encoding().decode(record.value())?;
                 ensure!(record.result == result, "inconsistent result reverse index");
                 Ok((key, record.fingerprint))
             })
@@ -2735,7 +2735,7 @@ impl NativeStore {
                 let Some(record) = actions.get(&action.0)? else {
                     return Ok(Eviction::Missing);
                 };
-                encoding().deserialize(record.value())?
+                encoding().decode(record.value())?
             };
             ensure!(
                 actions.remove(&action.0)?.is_some(),
@@ -2746,7 +2746,7 @@ impl NativeStore {
                 let manifest = results
                     .get(&record.result.0)?
                     .context("missing indexed result")?;
-                let manifest: ResultManifest = encoding().deserialize(manifest.value())?;
+                let manifest: ResultManifest = encoding().decode(manifest.value())?;
                 history::remember(&write, action, &manifest, None, limit, None)?;
             } else {
                 duplicate_results::forget(&write, action)?;
@@ -2787,7 +2787,7 @@ impl NativeStore {
             let Some(value) = results.remove(&result.0)? else {
                 return Ok((Eviction::Missing, 0));
             };
-            let manifest: ResultManifest = encoding().deserialize(value.value())?;
+            let manifest: ResultManifest = encoding().decode(value.value())?;
             drop(value);
             let mut actions = write.open_table(ACTIONS)?;
             let mut aliases = write.open_multimap_table(RESULT_ACTIONS)?;
@@ -2800,7 +2800,7 @@ impl NativeStore {
                 let record = actions
                     .remove(&action.0)?
                     .context("missing eviction action")?;
-                let record: ActionRecord = encoding().deserialize(record.value())?;
+                let record: ActionRecord = encoding().decode(record.value())?;
                 ensure!(record.result == result, "inconsistent result reverse index");
                 if limit == 0 {
                     duplicate_results::forget(&write, action)?;
@@ -2842,7 +2842,7 @@ impl NativeStore {
         let manifest = results
             .remove(&result.0)?
             .context("missing indexed result")?;
-        let manifest: ResultManifest = encoding().deserialize(manifest.value())?;
+        let manifest: ResultManifest = encoding().decode(manifest.value())?;
         Ok((
             Self::detach_blobs(write, &result.0, manifest.blobs()?)?,
             Some(result),

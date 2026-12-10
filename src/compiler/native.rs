@@ -244,7 +244,7 @@ fn retained_authorization_batches_ipc_and_rechecks_later_requests() -> Result<()
             let mut bytes = vec![0; usize::try_from(u32::from_be_bytes(header))?];
             server.read_exact(&mut bytes)?;
             let Request::Transfer(TransferRequest::IntermediateAuthorize { session, blobs }) =
-                bincode::deserialize(&bytes)?
+                sccache_binary_codec::encoding().decode(&bytes)?
             else {
                 anyhow::bail!("unexpected authorization request");
             };
@@ -265,7 +265,7 @@ fn retained_authorization_batches_ipc_and_rechecks_later_requests() -> Result<()
             }
             requests += 1;
             assert!(requests <= 6, "authorization regressed to excessive IPC");
-            crate::util::write_length_prefixed_bincode(
+            crate::util::write_length_prefixed_metadata(
                 &mut server,
                 Response::Transfer(Ok(TransferReply::Ack)),
             )?;
@@ -281,7 +281,7 @@ fn retained_authorization_batches_ipc_and_rechecks_later_requests() -> Result<()
                 size: 0
             }]
         );
-        crate::util::write_length_prefixed_bincode(
+        crate::util::write_length_prefixed_metadata(
             &mut server,
             Response::Transfer(Err("closed intermediate session".into())),
         )?;

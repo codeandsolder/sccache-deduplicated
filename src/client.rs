@@ -48,7 +48,7 @@ impl ServerConnection {
     pub fn request(&mut self, request: Request) -> Result<Response> {
         trace!("ServerConnection::request");
         ensure!(!self.closed.is_cancelled(), IpcTransportFailure);
-        if let Err(error) = util::write_length_prefixed_bincode(&mut self.writer, request) {
+        if let Err(error) = util::write_length_prefixed_metadata(&mut self.writer, request) {
             return self.invalidate(Err(error));
         }
         trace!("ServerConnection::request: sent request");
@@ -335,7 +335,7 @@ mod test {
             None,
             Some(vec![0xff]),
             Some({
-                let mut body = bincode::serialize(&Response::ZeroStats)?;
+                let mut body = sccache_binary_codec::encoding().encode(&Response::ZeroStats)?;
                 body.push(0);
                 body
             }),
@@ -388,16 +388,16 @@ mod test {
             worker_id: None,
             trace: crate::server::activity::TraceHistory::new(),
         };
-        util::write_length_prefixed_bincode(
+        util::write_length_prefixed_metadata(
             &mut server,
             Response::CompileProgress(Box::new(progress.clone())),
         )?;
-        util::write_length_prefixed_bincode(
+        util::write_length_prefixed_metadata(
             &mut server,
             Response::CompileProgress(Box::new(progress)),
         )?;
-        util::write_length_prefixed_bincode(&mut server, Response::Heartbeat)?;
-        util::write_length_prefixed_bincode(
+        util::write_length_prefixed_metadata(&mut server, Response::Heartbeat)?;
+        util::write_length_prefixed_metadata(
             &mut server,
             Response::CompileFinished(crate::protocol::CompileFinished {
                 retcode: Some(0),
@@ -426,13 +426,13 @@ mod test {
                 ..Default::default()
             };
             for chunk in finished.output_chunks(TRANSFER_CHUNK_BYTES) {
-                util::write_length_prefixed_bincode(&mut server, Response::CompileOutput(chunk))?;
+                util::write_length_prefixed_metadata(&mut server, Response::CompileOutput(chunk))?;
             }
-            util::write_length_prefixed_bincode(
+            util::write_length_prefixed_metadata(
                 &mut server,
                 Response::CompileFinished(finished.without_output()),
             )?;
-            util::write_length_prefixed_bincode(
+            util::write_length_prefixed_metadata(
                 &mut server,
                 Response::CompileOutput(crate::protocol::CompileOutputChunk::Stdout(vec![1])),
             )?;
@@ -463,9 +463,9 @@ mod test {
         let expected = reason.clone();
         let writer = std::thread::spawn(move || -> Result<()> {
             for chunk in CompileOutputChunk::abort_chunks(&reason, TRANSFER_CHUNK_BYTES) {
-                util::write_length_prefixed_bincode(&mut server, Response::CompileOutput(chunk))?;
+                util::write_length_prefixed_metadata(&mut server, Response::CompileOutput(chunk))?;
             }
-            util::write_length_prefixed_bincode(&mut server, Response::CompileAborted)?;
+            util::write_length_prefixed_metadata(&mut server, Response::CompileAborted)?;
             Ok(())
         });
         let mut conn = ServerConnection::new(Box::new(stream))?;

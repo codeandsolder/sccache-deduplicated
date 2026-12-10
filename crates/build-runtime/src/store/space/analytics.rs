@@ -164,7 +164,7 @@ impl NativeStore {
                         )]);
                     }
                     if let Some(package) = packages.get(&owner.0)? {
-                        let package: PackageRecord = encoding().deserialize(package.value())?;
+                        let package: PackageRecord = encoding().decode(package.value())?;
                         return Ok(vec![(
                             UsageRoot::Tree(package.tree),
                             Root::Tree(package.tree),

@@ -7,7 +7,7 @@ use super::{
     overhead::{OverheadHistory, TimedMean},
 };
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 const LIMIT: u64 = 16 << 20;
 const INTERVAL: Duration = Duration::from_secs(60);
 
@@ -112,7 +112,7 @@ fn unix_millis() -> Result<u64> {
     )?)
 }
 
-fn codec() -> impl Options {
+fn codec() -> sccache_binary_codec::Codec {
     sccache_binary_codec::encoding().with_limit(LIMIT)
 }
 
@@ -280,7 +280,7 @@ fn load(path: &Path, listener: SocketAddr, now: Instant, wall: u64) -> Result<Co
 
 fn save(path: &Path, snapshot: &Snapshot) -> Result<()> {
     sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
-        Ok(codec().serialize_into(file, snapshot)?)
+        Ok(codec().encode_into(file, snapshot)?)
     })
 }
 

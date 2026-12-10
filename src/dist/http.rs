@@ -25,7 +25,7 @@ pub use transport::CONTROL_RESPONSE_LIMIT;
 
 #[cfg(feature = "dist-server")]
 mod common {
-    use bincode::Options as _;
+
     use http::header;
     use serde::{Deserialize, Serialize};
     #[cfg(all(test, feature = "dist-server"))]
@@ -36,14 +36,14 @@ mod common {
 
     // Note that content-length is necessary due to https://github.com/tiny-http/tiny-http/issues/147
     pub trait RequestBuilderExt: Sized {
-        fn bincode<T: serde::Serialize + ?Sized>(self, bincode: &T) -> Result<Self>;
+        fn metadata<T: serde::Serialize + ?Sized>(self, metadata: &T) -> Result<Self>;
         fn bytes(self, bytes: Vec<u8>) -> Self;
     }
     impl RequestBuilderExt for wreq::RequestBuilder {
-        fn bincode<T: serde::Serialize + ?Sized>(self, bincode: &T) -> Result<Self> {
+        fn metadata<T: serde::Serialize + ?Sized>(self, metadata: &T) -> Result<Self> {
             let bytes = sccache_binary_codec::encoding()
-                .serialize(bincode)
-                .context("Failed to serialize body to bincode")?;
+                .encode(metadata)
+                .context("Failed to serialize body as native metadata")?;
             Ok(self.bytes(bytes))
         }
         fn bytes(self, bytes: Vec<u8>) -> Self {
@@ -68,29 +68,6 @@ mod common {
         pub worker_name: Option<String>,
     }
 
-    // Heartbeats have always required a native store at admission. Keep the
-    // existing bincode Option tag, but reject None during decoding rather
-    // than allowing an invalid request to reach the worker registry.
-    #[cfg(feature = "dist-server")]
-    mod heartbeat_placement {
-        use super::dist::NativePlacement;
-        use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
-
-        pub(super) fn serialize<S: Serializer>(
-            placement: &NativePlacement,
-            serializer: S,
-        ) -> Result<S::Ok, S::Error> {
-            Some(placement).serialize(serializer)
-        }
-
-        pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-            deserializer: D,
-        ) -> Result<NativePlacement, D::Error> {
-            Option::<NativePlacement>::deserialize(deserializer)?
-                .ok_or_else(|| D::Error::custom("peer advertises no native store"))
-        }
-    }
-
     #[cfg(feature = "dist-server")]
     #[derive(Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -99,7 +76,6 @@ mod common {
         pub cpu_capacity: f64,
         // Executing jobs and pending jobs receiving bytes from a client.
         pub active_job_ids: Vec<dist::JobId>,
-        #[serde(with = "heartbeat_placement")]
         pub native_placement: dist::NativePlacement,
         pub server_nonce: dist::ServerNonce,
         pub routes: sccache_peer_identity::RouteSet,
@@ -130,7 +106,7 @@ mod common {
         use super::*;
 
         #[test]
-        fn heartbeat_requires_placement_without_changing_wire_encoding() -> Result<()> {
+        fn heartbeat_round_trips_required_placement() -> Result<()> {
             let heartbeat = HeartbeatServerHttpRequest {
                 jwt_key: vec![0x5a; 32],
                 cpu_capacity: 0.0,
@@ -142,29 +118,14 @@ mod common {
                 server_nonce: dist::ServerNonce::new(),
                 routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
             };
-            // Bincode encodes a struct's fields in order; reproduce the
-            // original request with its optional placement field verbatim.
-            let legacy_wire = |placement: Option<&dist::NativePlacement>| {
-                bincode::serialize(&(
-                    &heartbeat.jwt_key,
-                    heartbeat.cpu_capacity,
-                    &heartbeat.active_job_ids,
-                    placement,
-                    &heartbeat.server_nonce,
-                    &heartbeat.routes,
-                ))
-            };
-            let encoded = bincode::serialize(&heartbeat)?;
-            assert_eq!(encoded, legacy_wire(Some(&heartbeat.native_placement))?);
-            let decoded: HeartbeatServerHttpRequest = bincode::deserialize(&encoded)?;
+            let codec = sccache_binary_codec::encoding();
+            let encoded = codec.encode(&heartbeat)?;
+            let decoded: HeartbeatServerHttpRequest = codec.decode(&encoded)?;
             assert_eq!(decoded.native_placement, heartbeat.native_placement);
-            let absent = legacy_wire(None)?;
-            let error = bincode::deserialize::<HeartbeatServerHttpRequest>(&absent)
-                .expect_err("missing native placement must not decode");
             assert!(
-                error
-                    .to_string()
-                    .contains("peer advertises no native store")
+                codec
+                    .decode::<HeartbeatServerHttpRequest>(&encoded[..encoded.len() - 1])
+                    .is_err()
             );
             Ok(())
         }
@@ -270,7 +231,6 @@ mod server {
     use crate::errors::{Context, Result, anyhow};
     use crate::util::BASE64_URL_SAFE_ENGINE;
     use base64::Engine;
-    use bincode::Options;
 
     mod cluster_http;
     #[cfg(feature = "scheduler-dashboard")]
@@ -417,19 +377,19 @@ mod server {
     });
 
     #[derive(Debug)]
-    pub enum BincodeInputError {
+    pub enum MetadataInputError {
         BodyAlreadyExtracted,
         WrongContentType,
         BodyTooLarge,
         BodyReadError(std::io::Error),
-        ParseError(bincode::Error),
+        ParseError(sccache_binary_codec::Error),
     }
-    impl From<bincode::Error> for BincodeInputError {
-        fn from(err: bincode::Error) -> Self {
+    impl From<sccache_binary_codec::Error> for MetadataInputError {
+        fn from(err: sccache_binary_codec::Error) -> Self {
             Self::ParseError(err)
         }
     }
-    impl std::error::Error for BincodeInputError {
+    impl std::error::Error for MetadataInputError {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
             match *self {
                 Self::ParseError(ref e) => Some(e),
@@ -438,7 +398,7 @@ mod server {
             }
         }
     }
-    impl std::fmt::Display for BincodeInputError {
+    impl std::fmt::Display for MetadataInputError {
         fn fmt(
             &self,
             fmt: &mut std::fmt::Formatter<'_>,
@@ -455,33 +415,33 @@ mod server {
                     }
                     Self::BodyTooLarge => "control-plane request body exceeds limit",
                     Self::BodyReadError(_) => "error reading control-plane request body",
-                    Self::ParseError(_) => "error while parsing the bincode body",
+                    Self::ParseError(_) => "error while parsing the metadata body",
                 }
             )
         }
     }
-    fn bincode_input<O>(request: &Request) -> std::result::Result<O, BincodeInputError>
+    fn metadata_input<O>(request: &Request) -> std::result::Result<O, MetadataInputError>
     where
         O: serde::de::DeserializeOwned,
     {
         if let Some(header) = request.header("Content-Type") {
             if !header.starts_with("application/octet-stream") {
-                return Err(BincodeInputError::WrongContentType);
+                return Err(MetadataInputError::WrongContentType);
             }
         } else {
-            return Err(BincodeInputError::WrongContentType);
+            return Err(MetadataInputError::WrongContentType);
         }
 
         let bytes = request
             .read_buffered(transport::CONTROL_REQUEST_LIMIT)
             .map_err(|error| match error {
-                transport::BoundedReadError::TooLarge => BincodeInputError::BodyTooLarge,
+                transport::BoundedReadError::TooLarge => MetadataInputError::BodyTooLarge,
                 transport::BoundedReadError::AlreadyExtracted => {
-                    BincodeInputError::BodyAlreadyExtracted
+                    MetadataInputError::BodyAlreadyExtracted
                 }
-                transport::BoundedReadError::Io(error) => BincodeInputError::BodyReadError(error),
+                transport::BoundedReadError::Io(error) => MetadataInputError::BodyReadError(error),
             })?;
-        transport::decode_bincode(&bytes).map_err(From::from)
+        transport::decode_metadata(&bytes).map_err(From::from)
     }
 
     #[derive(Serialize)]
@@ -533,14 +493,14 @@ mod server {
             try_or_err_and_log!($reqid, StatusCode::BAD_REQUEST, $result)
         };
     }
-    macro_rules! try_bincode_result {
+    macro_rules! try_metadata_result {
         ($reqid:expr, $result:expr) => {{
             match $result {
                 Ok(value) => value,
                 Err(error) => {
                     let status = match &error {
-                        BincodeInputError::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-                        BincodeInputError::BodyReadError(source)
+                        MetadataInputError::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                        MetadataInputError::BodyReadError(source)
                             if source.kind() == std::io::ErrorKind::TimedOut =>
                         {
                             StatusCode::REQUEST_TIMEOUT
@@ -554,9 +514,9 @@ mod server {
         }};
     }
 
-    macro_rules! try_bincode_input {
+    macro_rules! try_metadata_input {
         ($reqid:expr, $request:expr) => {
-            try_bincode_result!($reqid, bincode_input($request))
+            try_metadata_result!($reqid, metadata_input($request))
         };
     }
 
@@ -602,15 +562,15 @@ mod server {
         split.next()
     }
 
-    /// Return `content` as a bincode-encoded `Response`.
-    pub fn bincode_response<T>(content: &T) -> Response
+    /// Return `content` as a native-metadata-encoded `Response`.
+    pub fn metadata_response<T>(content: &T) -> Response
     where
         T: serde::Serialize,
     {
         let data = sccache_binary_codec::encoding()
-            .serialize(content)
+            .encode(content)
             .context("Failed to serialize response body");
-        let data = try_or_500_log!("bincode body serialization", data);
+        let data = try_or_500_log!("metadata body serialization", data);
 
         binary(data)
     }
@@ -669,7 +629,7 @@ mod server {
         if accept_quality(accept, "json") > accept_quality(accept, "octet-stream") {
             Json(content).into_response()
         } else {
-            bincode_response(content)
+            metadata_response(content)
         }
     }
 
@@ -998,7 +958,7 @@ mod server {
                         let bytes = BASE64_URL_SAFE_ENGINE.decode(value)?;
                         Ok(ContentId(bytes.try_into().map_err(|_| anyhow!("invalid native platform digest"))?))
                     }).transpose());
-                    let heartbeat_server = try_bincode_input!(req_id, request);
+                    let heartbeat_server = try_metadata_input!(req_id, request);
 
                     trace!(target: "sccache_heartbeat", "Req {req_id}: heartbeat_server: {heartbeat_server:?}");
 
@@ -1042,7 +1002,7 @@ mod server {
                 logged(&state.request_count, request, |req_id| {
                     if let Some(response) = role_error(request, Role::Worker) { return response; }
                     let server_id = request.id();
-                    let job_state = try_bincode_input!(req_id, request);
+                    let job_state = try_metadata_input!(req_id, request);
                     trace!("Req {req_id}: job state: {job_state:?}");
 
                     let res: UpdateJobStateResult = try_or_500_log!(req_id, handler.handle_update_job_state(
@@ -1374,7 +1334,7 @@ mod server {
                             handler.handle_run_native_job(job_id, operation)
                         );
                         let data =
-                            try_or_500_log!(req_id, crate::dist::native::codec().serialize(&res));
+                            try_or_500_log!(req_id, crate::dist::native::codec().encode(&res));
                         binary(data)
                     })
                 },
@@ -1833,7 +1793,7 @@ mod server {
             request: &T,
             deadline: Instant,
         ) -> Result<R> {
-            let data = crate::dist::native::codec().serialize(request)?;
+            let data = crate::dist::native::codec().encode(request)?;
             let mut last_error = None;
             for address in self.endpoints(worker)? {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1957,8 +1917,7 @@ mod server {
         };
         if offer.max_cost.is_zero()
             || !source.valid()
-            || crate::dist::native::codec().serialized_size(&offer)?
-                > u64::try_from(metadata_limit)?
+            || crate::dist::native::codec().encoded_size(&offer)? > u64::try_from(metadata_limit)?
         {
             return Ok(());
         }
@@ -2070,7 +2029,7 @@ mod server {
                 } else {
                     paths::WORKER_OWNER_LEASE
                 };
-                let data = bytes::Bytes::from(crate::dist::native::codec().serialize(&request)?);
+                let data = bytes::Bytes::from(crate::dist::native::codec().encode(&request)?);
                 drop(request);
                 let addresses = self.endpoints(server_id)?;
                 anyhow::ensure!(!addresses.is_empty(), "worker has no route");
@@ -2124,7 +2083,7 @@ mod server {
             assignment: NativeAssignment,
             auth: String,
         ) -> Result<AssignJobResult> {
-            let body = bytes::Bytes::from(crate::dist::native::codec().serialize(&assignment)?);
+            let body = bytes::Bytes::from(crate::dist::native::codec().encode(&assignment)?);
             drop(assignment);
             let addresses = self.endpoints(server_id)?;
             anyhow::ensure!(!addresses.is_empty(), "worker has no route");
@@ -2440,7 +2399,7 @@ mod server {
                             heartbeat_request =
                                 heartbeat_request.header("X-Sccache-Incremental-Pending", "1");
                         }
-                        send_control(heartbeat_request.bincode(&heartbeat_req)?).await
+                        send_control(heartbeat_request.metadata(&heartbeat_req)?).await
                     }
                     .await;
                     match heartbeat_result {
@@ -2556,7 +2515,7 @@ mod server {
                         .request(http::Method::POST, &paths::scheduler_job_state(job_id))?
                         // Never retain an execution slot forever on a stalled ACK.
                         .timeout(sccache_timing::timeouts().cluster_state_update())
-                        .bincode(&state)?,
+                        .metadata(&state)?,
                 )
                 .await
             };
@@ -2609,7 +2568,7 @@ mod server {
         }
 
         #[test]
-        fn inbound_control_bincode_is_bounded() {
+        fn inbound_control_metadata_is_bounded() {
             let headers = vec![(
                 "Content-Type".to_owned(),
                 "application/octet-stream".to_owned(),
@@ -2619,9 +2578,14 @@ mod server {
                 "POST",
                 "/api/test",
                 headers.clone(),
-                bincode::serialize(&123_u64).expect("serialize control value"),
+                sccache_binary_codec::encoding()
+                    .encode(&123_u64)
+                    .expect("serialize control value"),
             );
-            assert_eq!(bincode_input::<u64>(&good).expect("decode valid body"), 123);
+            assert_eq!(
+                metadata_input::<u64>(&good).expect("decode valid body"),
+                123
+            );
 
             let oversized = Request::fake_http_from(
                 SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345)),
@@ -2631,8 +2595,8 @@ mod server {
                 vec![0; transport::CONTROL_REQUEST_LIMIT + 1],
             );
             assert!(matches!(
-                bincode_input::<u64>(&oversized),
-                Err(BincodeInputError::BodyTooLarge)
+                metadata_input::<u64>(&oversized),
+                Err(MetadataInputError::BodyTooLarge)
             ));
         }
 

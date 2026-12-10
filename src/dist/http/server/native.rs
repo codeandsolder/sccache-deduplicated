@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::MethodFilter,
 };
-use bincode::Options;
+
 use http::StatusCode;
 use sccache_cluster_identity::{ClusterListener, Role, SchedulerEnrollment};
 use serde::{Serialize, de::DeserializeOwned};
@@ -150,9 +150,9 @@ impl PackageService {
             .body_stream()
             .context("missing original package body")?;
         let mut input = StreamReader::new(Box::pin(stream));
-        let mut header = [0; 44];
+        let mut header = [0; PackageSource::SIZE];
         input.read_exact(&mut header).await?;
-        let source: PackageSource = sccache_binary_codec::decode(&header, 44)?;
+        let source = PackageSource::from_wire(header)?;
         self.import_source(source, &mut input, Some(peer)).await
     }
 
@@ -1181,9 +1181,9 @@ pub(super) async fn worker_ingress_upload(
     let result = async {
         let stream = request.body_stream().context("missing tree upload body")?;
         let mut input = StreamReader::new(Box::pin(stream));
-        let mut header = [0; 73];
+        let mut header = [0; UploadHeader::SIZE];
         input.read_exact(&mut header).await?;
-        let header: UploadHeader = sccache_binary_codec::decode(&header, 73)?;
+        let header = UploadHeader::from_wire(header)?;
         let encoding = BlobEncoding::try_from(header.encoding)?;
         let (claim, stager) = tokio::task::spawn_blocking(move || {
             service.prepare_upload(header.ticket, sender, header.blob, encoding)
@@ -2129,7 +2129,7 @@ fn decode_metadata<T: DeserializeOwned>(data: &[u8], limit: usize) -> Result<T> 
 }
 
 fn encode<T: Serialize>(value: &T, limit: usize) -> Result<Response> {
-    let data = codec().with_limit(u64::try_from(limit)?).serialize(value)?;
+    let data = codec().with_limit(u64::try_from(limit)?).encode(value)?;
     Ok(binary(data))
 }
 

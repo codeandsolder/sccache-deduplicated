@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use redb::{ReadableTable, WriteTransaction};
 
 use super::{PackagePublication, PackageRecord};
@@ -20,7 +20,7 @@ pub(super) fn load_origins(
 ) -> Result<BTreeSet<PackageOrigin>> {
     let locations: BTreeSet<PackageOrigin> = table
         .get(&key.0)?
-        .map(|entry| encoding().deserialize(entry.value()))
+        .map(|entry| encoding().decode(entry.value()))
         .transpose()?
         .unwrap_or_default();
     for origin in &locations {
@@ -78,7 +78,7 @@ impl NativeStore {
         let mut packages = write.open_table(PACKAGES)?;
         let previous = packages
             .get(&key.0)?
-            .map(|entry| encoding().deserialize::<PackageRecord>(entry.value()))
+            .map(|entry| encoding().decode::<PackageRecord>(entry.value()))
             .transpose()?;
         let mut origins = write.open_table(PACKAGE_ORIGINS)?;
         let mut locations = load_origins(&origins, key)?;
@@ -141,7 +141,7 @@ impl NativeStore {
                 if locations.len() > MAX_ORIGINS_PER_PACKAGE {
                     drop(locations.pop_last());
                 }
-                origins.insert(&key.0, encoding().serialize(&locations)?.as_slice())?;
+                origins.insert(&key.0, encoding().encode(&locations)?.as_slice())?;
             }
         }
         update_coverage(
@@ -151,7 +151,7 @@ impl NativeStore {
             previously_deliverable,
             record.has_delivery(&locations),
         )?;
-        packages.insert(&key.0, encoding().serialize(&record)?.as_slice())?;
+        packages.insert(&key.0, encoding().encode(&record)?.as_slice())?;
         write
             .open_multimap_table(TREE_PACKAGES)?
             .insert(&id.0, &key.0)?;
@@ -172,7 +172,7 @@ impl NativeStore {
             let previous = packages
                 .remove(&key.0)?
                 .context("missing reverse package reference")?;
-            let record: PackageRecord = encoding().deserialize(previous.value())?;
+            let record: PackageRecord = encoding().decode(previous.value())?;
             ensure!(record.tree == id, "inconsistent package index");
             let locations = load_origins(&origins, key)?;
             origins.remove(&key.0)?;

@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -108,7 +108,7 @@ impl BaselineArchive {
     /// # Errors
     /// Serialization failure or exceeding the bound rejects publication.
     pub fn encode(&self, limit: u64) -> Result<Vec<u8>> {
-        Ok(encoding().with_limit(limit).serialize(self)?)
+        Ok(encoding().with_limit(limit).encode(self)?)
     }
 
     /// Decode versioned archive payload only after authenticating its digest.

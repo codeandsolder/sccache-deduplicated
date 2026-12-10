@@ -1355,14 +1355,24 @@ mod tests {
             b"/a\0b",
         ] {
             assert!(BuildPath::new(path.to_vec()).is_err());
-            let raw = bincode::serialize(&path.to_vec())?;
-            assert!(bincode::deserialize::<BuildPath>(&raw).is_err());
+            let raw = sccache_binary_codec::encoding().encode(&path.to_vec())?;
+            assert!(
+                sccache_binary_codec::encoding()
+                    .decode::<BuildPath>(&raw)
+                    .is_err()
+            );
         }
         for valid in [b"/".as_slice(), b"/ordinary/path", b"/non-utf8/\xff"] {
             let path = BuildPath::new(valid.to_vec())?;
-            let encoded = bincode::serialize(&path)?;
-            assert_eq!(encoded, bincode::serialize(&valid.to_vec())?);
-            assert_eq!(bincode::deserialize::<BuildPath>(&encoded)?, path);
+            let encoded = sccache_binary_codec::encoding().encode(&path)?;
+            assert_eq!(
+                encoded,
+                sccache_binary_codec::encoding().encode(&valid.to_vec())?
+            );
+            assert_eq!(
+                sccache_binary_codec::encoding().decode::<BuildPath>(&encoded)?,
+                path
+            );
         }
         let mut invalid = spec()?;
         invalid

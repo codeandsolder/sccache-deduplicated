@@ -245,7 +245,7 @@ impl TreeIngress {
     ) -> Result<TreeOffer> {
         self.reap()?;
         let (id, blobs) = manifest.identity_and_blobs()?;
-        let charge = usize::try_from(bincode::serialized_size(&manifest)?)?
+        let charge = usize::try_from(sccache_binary_codec::encoding().encoded_size(&manifest)?)?
             .checked_add(
                 blobs
                     .len()

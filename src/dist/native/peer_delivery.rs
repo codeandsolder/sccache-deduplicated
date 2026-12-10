@@ -1,7 +1,7 @@
 //! A receiver negotiates exact content against its authorized lease. The same
 //! peer transport serves committed results and worker input closures.
 use anyhow::{Context, Result};
-use bincode::Options;
+
 use sccache_cluster_identity::Role;
 use std::{
     collections::BTreeMap,
@@ -743,7 +743,7 @@ impl NativeCacheClient {
             .bearer_auth(&source.token)
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
             .timeout(budget.total)
-            .body(codec().serialize(&blob)?);
+            .body(codec().encode(&blob)?);
         let response = tokio::time::timeout(budget.headers, request.send()).await??;
         self.routes.observe_response(
             source.peer,

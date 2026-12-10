@@ -21,7 +21,6 @@ btls = { workspace = true }
 tokio-btls = { workspace = true }
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
-bincode.workspace = true
 bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }

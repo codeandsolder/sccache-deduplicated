@@ -130,12 +130,11 @@ fn open_trusted_catalog(path: &Path) -> Result<(CatalogVersion, File)> {
 }
 
 pub(super) fn scope(peer: &peer::Peer) -> Result<ContentId> {
-    use bincode::Options as _;
     let mount = peer.mount.metadata()?;
     let root = peer.root.metadata()?;
     let pid = peer.pid_namespace.metadata()?;
     let credentials = &peer.credentials;
-    Ok(ContentId::of(&sccache_binary_codec::encoding().serialize(
+    Ok(ContentId::of(&sccache_binary_codec::encoding().encode(
         &(
             credentials.uid,
             credentials.gid,

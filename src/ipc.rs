@@ -1,7 +1,7 @@
-//! One bounded, fixed-width bincode contract for local IPC, including the
+//! One bounded, native metadata contract for local IPC, including the
 //! private executor connection and startup notification.
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use serde::{Serialize, de::DeserializeOwned};
 
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -29,9 +29,7 @@ pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
 }
 
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    Ok(codec()
-        .with_limit(MAX_FRAME_BYTES as u64)
-        .serialize(value)?)
+    Ok(codec().with_limit(MAX_FRAME_BYTES as u64).encode(value)?)
 }
 
 pub fn frame<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -39,7 +37,7 @@ pub fn frame<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     // The limit checks encoded size before serializing into the buffer.
     codec()
         .with_limit(MAX_FRAME_BYTES as u64)
-        .serialize_into(&mut bytes, value)?;
+        .encode_into(&mut bytes, value)?;
     let len = u32::try_from(bytes.len() - 4)?;
     bytes[..4].copy_from_slice(&len.to_be_bytes());
     Ok(bytes)
@@ -72,14 +70,14 @@ mod tests {
 
     #[test]
     fn exact_boundary_and_strict_decoding() -> Result<()> {
-        let value = ByteBuf::from(vec![42; MAX_FRAME_BYTES - 8]);
+        let value = ByteBuf::from(vec![42; MAX_FRAME_BYTES - 4]);
         let body = encode(&value)?;
         assert_eq!(body.len(), MAX_FRAME_BYTES);
         assert_eq!(decode::<ByteBuf>(&body)?, value);
         let framed = frame(&value)?;
         assert_eq!(&framed[..4], &u32::try_from(MAX_FRAME_BYTES)?.to_be_bytes());
         assert_eq!(&framed[4..], &body);
-        let too_large = ByteBuf::from(vec![42; MAX_FRAME_BYTES - 7]);
+        let too_large = ByteBuf::from(vec![42; MAX_FRAME_BYTES - 3]);
         assert!(encode(&too_large).is_err());
         assert!(frame(&too_large).is_err());
         assert!(allocate_body(u32::MAX.to_be_bytes()).is_err());
@@ -90,7 +88,7 @@ mod tests {
         let mut encoded = encode(&42u32)?;
         encoded.push(0);
         assert!(decode::<u32>(&encoded).is_err());
-        assert!(decode::<u32>(&encoded[..3]).is_err());
+        assert!(decode::<u32>(&encoded[..0]).is_err());
         Ok(())
     }
 

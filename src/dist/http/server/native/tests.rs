@@ -214,7 +214,7 @@ impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
                         crate::dist::http::paths::WORKER_ARCHIVE_PROJECTION,
                     )?
                     .header("Content-Type", "application/octet-stream")
-                    .body(codec().serialize(&request)?)
+                    .body(codec().encode(&request)?)
                     .send()
                     .await?
                     .error_for_status()?;
@@ -300,7 +300,7 @@ impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
             let response = transport
                 .request(http::Method::POST, path)?
                 .header("Content-Type", "application/octet-stream")
-                .body(codec().serialize(&request)?)
+                .body(codec().encode(&request)?)
                 .send()
                 .await?
                 .error_for_status()?;
@@ -884,9 +884,9 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
         assert!(pending.requested && !pending.ready && !pending.frozen);
         assert_eq!(pending.build_retention_groups, 2);
         client.close_retention(left)?;
-        let renewed = control("retain_renew", codec().serialize(&right)?)?;
+        let renewed = control("retain_renew", codec().encode(&right)?)?;
         assert_eq!(renewed.status(), StatusCode::OK);
-        let _: LeaseRenewal = codec().deserialize(&runtime.block_on(renewed.bytes())?)?;
+        let _: LeaseRenewal = codec().decode(&runtime.block_on(renewed.bytes())?)?;
         assert_eq!(endpoint.maintenance.status()?.build_retention_groups, 1);
 
         // A still-admitted build can start subsequent native work while
@@ -913,12 +913,12 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
         assert_eq!(ready.native_requests, 0);
         for operation in ["retain_open", "admission_open"] {
             assert_eq!(
-                control(operation, codec().serialize(&())?)?.status(),
+                control(operation, codec().encode(&())?)?.status(),
                 StatusCode::SERVICE_UNAVAILABLE
             );
         }
         assert_eq!(
-            control("tree_offer", codec().serialize(&tree)?)?.status(),
+            control("tree_offer", codec().encode(&tree)?)?.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
 
@@ -948,14 +948,14 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
                         &format!("/api/v5/native/client/{operation}"),
                     )?
                     .header("Content-Type", "application/octet-stream")
-                    .body(codec().serialize(&ticket)?)
+                    .body(codec().encode(&ticket)?)
                     .timeout(Duration::from_secs(5))
                     .send(),
             )?)
         };
         let response = renew("retain_renew", group)?;
         assert_eq!(response.status(), http::StatusCode::OK);
-        let reply: LeaseRenewal = codec().deserialize(&runtime.block_on(response.bytes())?)?;
+        let reply: LeaseRenewal = codec().decode(&runtime.block_on(response.bytes())?)?;
         assert_eq!(reply.valid_for, limits().idle_timeout);
         client.close_retention(group)?;
         assert_eq!(
@@ -1562,13 +1562,17 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
             };
             let offer = client.offer_tree(&tree)?;
             assert_eq!(offer.missing, vec![blob]);
-            let header = codec().serialize(&UploadHeader {
+            let header = UploadHeader {
                 ticket: offer.ticket,
                 blob,
                 encoding: BlobEncoding::Raw as u8,
-            })?;
+            }
+            .to_wire();
             let (resume, paused) = tokio::sync::oneshot::channel::<()>();
-            let stream = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(header)) })
+            let stream =
+                stream::once(
+                    async move { Ok::<_, std::io::Error>(Bytes::copy_from_slice(&header)) },
+                )
                 .chain(stream::once(async move {
                     paused.await.map_err(std::io::Error::other)?;
                     Ok(Bytes::from(bytes))
@@ -2673,7 +2677,7 @@ impl DirectUploadFixture<'_> {
                 transport
                     .request(http::Method::POST, "/api/v5/native/client/blob_sources")?
                     .header("Content-Type", "application/octet-stream")
-                    .body(codec().serialize(&BlobSourceRequest { ticket, blobs })?)
+                    .body(codec().encode(&BlobSourceRequest { ticket, blobs })?)
                     .timeout(Duration::from_secs(10))
                     .send(),
             )?)
@@ -3293,8 +3297,9 @@ fn metadata_is_bounded_and_rejects_trailing_bytes() -> Result<()> {
         },
         encoding: crate::build_runtime::BlobEncoding::ZstdChunks as u8,
     };
-    let encoded = codec().serialize(&header)?;
+    let encoded = header.to_wire();
     assert_eq!(encoded.len(), 73);
+    assert_eq!(UploadHeader::from_wire(encoded)?, header);
     Ok(())
 }
 
@@ -3735,7 +3740,7 @@ fn verify_pending_prefetch(
                 .bearer_auth("worker-token")
                 .header("Content-Type", "application/octet-stream")
                 .header("X-Sccache-Native-Job", "42")
-                .body(codec().serialize(&prefetch)?)
+                .body(codec().encode(&prefetch)?)
                 .timeout(Duration::from_secs(10))
                 .send(),
         )?
@@ -3746,7 +3751,7 @@ fn verify_pending_prefetch(
             .bearer_auth("worker-token")
             .header("Content-Type", "application/octet-stream")
             .header("X-Sccache-Native-Job", "42")
-            .body(codec().serialize(&(ticket, missing.id))?)
+            .body(codec().encode(&(ticket, missing.id))?)
             .timeout(Duration::from_secs(10))
             .send(),
     )?;

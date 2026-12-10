@@ -93,7 +93,7 @@ pub enum Response {
 /// Maximum application payload in a transfer frame. The framing envelope
 /// stays well below the default 8 MiB IPC frame limit.
 pub const TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
-pub const NAMESPACE_PROTOCOL_VERSION: u32 = 21;
+pub const NAMESPACE_PROTOCOL_VERSION: u32 = 22;
 /// Bound authorization work and metadata per local IPC frame.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub const MAX_INTERMEDIATE_AUTHORIZATION_BLOBS: usize = 256;
@@ -511,7 +511,8 @@ mod tests {
         assert!(!diagnostic.contains("sentinel"));
         assert!(diagnostic.contains("argument_count: 1"));
         assert!(diagnostic.contains("environment_count: 1"));
-        let Request::Compile(decoded) = bincode::deserialize(&bincode::serialize(&request)?)?
+        let Request::Compile(decoded) = sccache_binary_codec::encoding()
+            .decode(&sccache_binary_codec::encoding().encode(&request)?)?
         else {
             anyhow::bail!("unexpected request");
         };
@@ -527,20 +528,21 @@ mod tests {
             .collect::<Vec<_>>();
         {
             let request = TransferRequest::NativeWrite(payload.clone());
-            let bytes = bincode::serialize(&Request::Transfer(request))?;
+            let bytes = sccache_binary_codec::encoding().encode(&Request::Transfer(request))?;
             assert!(bytes.len() <= payload.len() + 32);
-            match bincode::deserialize(&bytes)? {
+            match sccache_binary_codec::encoding().decode(&bytes)? {
                 Request::Transfer(TransferRequest::NativeWrite(decoded)) => {
                     assert_eq!(decoded, payload);
                 }
                 _ => anyhow::bail!("unexpected decoded transfer request"),
             }
         }
-        let bytes = bincode::serialize(&Response::Transfer(Ok(TransferReply::Chunk(
-            payload.clone(),
-        ))))?;
+        let bytes = sccache_binary_codec::encoding().encode(&Response::Transfer(Ok(
+            TransferReply::Chunk(payload.clone()),
+        )))?;
         assert!(bytes.len() <= payload.len() + 32);
-        let Response::Transfer(Ok(TransferReply::Chunk(decoded))) = bincode::deserialize(&bytes)?
+        let Response::Transfer(Ok(TransferReply::Chunk(decoded))) =
+            sccache_binary_codec::encoding().decode(&bytes)?
         else {
             anyhow::bail!("unexpected decoded transfer response");
         };

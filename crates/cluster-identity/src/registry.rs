@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use serde::{Deserialize, Serialize};
 
 use super::{PeerId, Role};
@@ -24,12 +24,12 @@ struct Record {
 
 type Records = BTreeMap<PeerId, Record>;
 
-fn codec() -> impl Options {
+fn codec() -> sccache_binary_codec::Codec {
     sccache_binary_codec::encoding().with_limit(REGISTRY_LIMIT)
 }
 
 fn publish(path: &Path, records: &RwLock<Records>, updated: Records) -> Result<()> {
-    let bytes = codec().serialize(&updated)?;
+    let bytes = codec().encode(&updated)?;
     sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
         Ok(file.write_all(&bytes)?)
     })?;

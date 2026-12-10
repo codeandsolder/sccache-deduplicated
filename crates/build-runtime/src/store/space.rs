@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use bincode::Options;
+
 use redb::{
     ReadOnlyMultimapTable, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableMultimapTable,
     ReadableTable,
@@ -747,7 +747,7 @@ impl EvictionScan<'_> {
             if pinned {
                 continue;
             }
-            let manifest: ResultManifest = encoding().deserialize(value.value())?;
+            let manifest: ResultManifest = encoding().decode(value.value())?;
             let score = self.score(
                 UsageRoot::Result(result),
                 &manifest.blobs()?,
@@ -770,7 +770,7 @@ impl EvictionScan<'_> {
             if self.store.inner.lock_pins()?.trees.contains_key(&id) {
                 continue;
             }
-            let manifest: TreeManifest = encoding().deserialize(value.value())?;
+            let manifest: TreeManifest = encoding().decode(value.value())?;
             let mut blobs = manifest.blobs()?;
             let mut disappearing = BTreeSet::from([id.0]);
             for package in tree_packages.get(&id.0)? {
@@ -778,7 +778,7 @@ impl EvictionScan<'_> {
                 let record = packages
                     .get(&package)?
                     .context("missing native eviction package")?;
-                let record: PackageRecord = encoding().deserialize(record.value())?;
+                let record: PackageRecord = encoding().decode(record.value())?;
                 ensure!(record.tree == id, "inconsistent native package tree");
                 disappearing.insert(package);
                 if let Some(BlobRef { id, size }) = record.archive

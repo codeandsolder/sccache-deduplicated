@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use redb::{ReadOnlyDatabase, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 
@@ -123,13 +123,13 @@ impl NativeIndexAudit {
         let Some(record) = actions.get(&key.0)? else {
             return Ok(None);
         };
-        let record: ActionRecord = encoding().deserialize(record.value())?;
+        let record: ActionRecord = encoding().decode(record.value())?;
         ensure!(
             record.fingerprint.key()? == key,
             "invalid indexed action fingerprint"
         );
         let results = read.open_table(RESULTS)?;
-        let manifest: crate::ResultManifest = encoding().deserialize(
+        let manifest: crate::ResultManifest = encoding().decode(
             results
                 .get(&record.result.0)?
                 .context("missing indexed result")?
@@ -170,7 +170,7 @@ fn inventory(db: &impl ReadableDatabase) -> Result<BTreeMap<String, SchemaInvent
     let mut schemas = BTreeMap::<String, SchemaInventory>::new();
     for row in actions.iter()? {
         let (key, value) = row?;
-        let record: ActionRecord = encoding().deserialize(value.value())?;
+        let record: ActionRecord = encoding().decode(value.value())?;
         ensure!(
             record.fingerprint.key()?.0 == *key.value(),
             "invalid indexed action fingerprint"
@@ -208,7 +208,7 @@ fn compare(db: &impl ReadableDatabase, schema: &str, ignored: &[String]) -> Resu
         let ActionRecord {
             mut fingerprint,
             result,
-        } = encoding().deserialize(value.value())?;
+        } = encoding().decode(value.value())?;
         ensure!(
             fingerprint.key()? == key,
             "invalid indexed action fingerprint"

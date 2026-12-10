@@ -15,7 +15,6 @@ object = { version = "0.41", default-features = false, features = ["read", "std"
 sccache-peer-identity = { path = "../peer-identity" }
 sccache-timing = { path = "../timing" }
 anyhow = "1"
-bincode.workspace = true
 blake3 = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 zstd = { version = "0.14", optional = true }

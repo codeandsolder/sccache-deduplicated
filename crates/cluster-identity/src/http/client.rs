@@ -3,7 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Result, ensure};
-use bincode::Options;
+
 use btls::x509::X509;
 use futures::TryStreamExt as _;
 use http::{
@@ -227,7 +227,7 @@ impl EnrollmentClient {
         let reply = request
             .timeout(sccache_timing::timeouts().cluster_control())
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
-            .body(codec().serialize(&EnrollmentRequest::new(&identity)?)?)
+            .body(codec().encode(&EnrollmentRequest::new(&identity)?)?)
             .send()
             .await?
             .error_for_status()?;

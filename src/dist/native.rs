@@ -519,8 +519,8 @@ impl NativeCacheClient {
             request = request.header("X-Sccache-Incarnation", known.to_string());
         }
         let response = request.send().await?.error_for_status()?;
-        let bytes = crate::http_client::read_bounded_bytes_async(response, 9).await?;
-        Ok(sccache_binary_codec::decode(&bytes, 9)?)
+        let bytes = crate::http_client::read_bounded_bytes_async(response, 11).await?;
+        Ok(sccache_binary_codec::decode(&bytes, 11)?)
     }
 
     /// Query scheduler status using the same pinned cluster identity as builds.
@@ -1485,7 +1485,7 @@ fn reset_file(mut file: &File) -> Result<()> {
 
 fn interrupted_http(error: &wreq::Error) -> bool {
     // Wreq's body stream reports truncated HTTP responses as decode errors.
-    // Complete invalid bincode messages are decoded separately and are fatal.
+    // Complete invalid metadata messages are decoded separately and are fatal.
     error.is_timeout()
         || error.is_connect()
         || error.is_body()

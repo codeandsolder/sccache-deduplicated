@@ -826,7 +826,7 @@ impl NativeDispatcher {
         // the potentially large input map. The authenticated job ID scopes
         // replay; a different declaration can never replace an active job.
         let mut digest = blake3::Hasher::new();
-        bincode::serialize_into(&mut digest, &spec)?;
+        sccache_binary_codec::encoding().encode_into(&mut digest, &spec)?;
         let declaration = ContentId(*digest.finalize().as_bytes());
         let remaining = RemainingInputs {
             bytes: spec

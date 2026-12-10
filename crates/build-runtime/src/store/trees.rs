@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 
 use super::packages::PackagePublication;
@@ -91,7 +91,7 @@ fn tree_exists(
     let Some(stored) = trees.get(&id.0)? else {
         return Ok(false);
     };
-    let stored: TreeManifest = encoding().deserialize(stored.value())?;
+    let stored: TreeManifest = encoding().decode(stored.value())?;
     ensure!(stored == *manifest, "conflicting native tree");
     Ok(true)
 }
@@ -302,7 +302,7 @@ impl NativeStore {
         let exists = tree_exists(&trees, id, manifest)?;
         self.attach_blobs(write, &id.0, blobs, staged, exists, publication)?;
         if !exists {
-            trees.insert(&id.0, encoding().serialize(manifest)?.as_slice())?;
+            trees.insert(&id.0, encoding().encode(manifest)?.as_slice())?;
         }
         Ok(())
     }
@@ -427,7 +427,7 @@ impl NativeStore {
             inner: Arc::clone(&self.inner),
             id,
         };
-        let manifest: TreeManifest = encoding().deserialize(record.value())?;
+        let manifest: TreeManifest = encoding().decode(record.value())?;
         let (actual, blobs) = manifest.identity_and_blobs()?;
         ensure!(actual == id, "invalid indexed tree");
         if !self.blobs_present(&blobs)? {
@@ -479,7 +479,7 @@ impl NativeStore {
             let Some(record) = trees.remove(&id.0)? else {
                 return Ok(Eviction::Missing);
             };
-            let manifest: TreeManifest = encoding().deserialize(record.value())?;
+            let manifest: TreeManifest = encoding().decode(record.value())?;
             let (actual, contents) = manifest.identity_and_blobs()?;
             ensure!(actual == id, "invalid indexed tree");
             let archive_bytes = Self::evict_tree_packages(&write, id, &contents)?;

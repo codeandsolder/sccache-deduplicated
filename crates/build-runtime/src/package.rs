@@ -91,6 +91,48 @@ pub struct PackageSource {
     pub size: u64,
 }
 
+impl PackageSource {
+    /// Size of the fixed header preceding the original archive bytes.
+    pub const SIZE: usize = 44;
+
+    /// Encode a fixed archive header independently of the typed codec.
+    #[must_use]
+    pub fn to_wire(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..32].copy_from_slice(&self.identity.sha256);
+        let tag: u32 = match self.identity.compression {
+            PackageCompression::Tar => 0,
+            PackageCompression::Gzip => 1,
+            PackageCompression::Xz => 2,
+            PackageCompression::Zstd => 3,
+        };
+        bytes[32..36].copy_from_slice(&tag.to_le_bytes());
+        bytes[36..44].copy_from_slice(&self.size.to_le_bytes());
+        bytes
+    }
+
+    /// Decode a fixed archive header.
+    ///
+    /// # Errors
+    /// The compression tag is unknown.
+    pub fn from_wire(bytes: [u8; Self::SIZE]) -> Result<Self> {
+        let compression = match u32::from_le_bytes(bytes[32..36].try_into()?) {
+            0 => PackageCompression::Tar,
+            1 => PackageCompression::Gzip,
+            2 => PackageCompression::Xz,
+            3 => PackageCompression::Zstd,
+            tag => anyhow::bail!("unknown package compression: {tag}"),
+        };
+        Ok(Self {
+            identity: PackageIdentity {
+                sha256: bytes[..32].try_into()?,
+                compression,
+            },
+            size: u64::from_le_bytes(bytes[36..44].try_into()?),
+        })
+    }
+}
+
 /// A verified repository-relative location.
 ///
 /// Receivers resolve the name against their own administrator-approved

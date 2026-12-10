@@ -8,7 +8,7 @@ use crate::dist::{
     cluster_routes::{Route, Transfer},
 };
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use sccache_peer_identity::RouteSet;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -439,7 +439,7 @@ impl NativeCacheClient {
         deadline: RequestDeadline,
     ) -> Result<R> {
         deadline.remaining()?;
-        let data = codec().with_limit(self.metadata_limit).serialize(value)?;
+        let data = codec().with_limit(self.metadata_limit).encode(value)?;
         let bytes = self.control_bytes(operation, data.into(), deadline).await?;
         Ok(sccache_binary_codec::decode(&bytes, self.metadata_limit)?)
     }
@@ -530,7 +530,7 @@ impl NativeCacheClient {
         retryable: fn(&anyhow::Error) -> bool,
     ) -> Result<R> {
         let deadline = RequestDeadline::new(self.action_timeout(self.timeout)?)?;
-        let data = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(value)?);
+        let data = bytes::Bytes::from(codec().with_limit(self.metadata_limit).encode(value)?);
         self.action_wait(retry_native(
             deadline.remaining()?,
             || async {
@@ -671,7 +671,7 @@ mod tests {
             address,
             [std::net::SocketAddr::from(([127, 0, 0, 2], address.port()))],
         );
-        let reply = codec().serialize(&advertised)?;
+        let reply = codec().encode(&advertised)?;
         let unavailable = std::net::TcpListener::bind("127.0.0.1:0")?;
         let missing = unavailable.local_addr()?;
         drop(unavailable);
@@ -788,7 +788,7 @@ mod tests {
         let body = tokio::time::timeout(Duration::from_secs(5), seen.recv())
             .await?
             .context("cancelled tree ticket was not closed")?;
-        let request: super::super::CloseRequest = codec().deserialize(&body)?;
+        let request: super::super::CloseRequest = codec().decode(&body)?;
         assert_eq!(request.ticket, ticket);
         assert!(request.delivery.is_none());
         Ok(())

@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{ActionProvenance, FrontendEvidence, Origin, ProvenanceGraph};
@@ -135,7 +135,7 @@ impl ProvenanceJournal {
                 let mut writer = BufWriter::new(temporary.as_file_mut());
                 encoding()
                     .with_limit(self.limit)
-                    .serialize_into(&mut writer, value)?;
+                    .encode_into(&mut writer, value)?;
                 writer.flush()?;
                 drop(writer);
                 ensure!(

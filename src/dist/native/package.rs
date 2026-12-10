@@ -3,7 +3,7 @@
 use super::{codec, decode_response_async, retry_busy};
 use crate::build_runtime::PeerId;
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use sccache_peer_identity::RouteSet;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
@@ -212,7 +212,7 @@ impl NativeCacheClient {
         let (peer, routes) = worker;
         self.routes.prime(*peer, Role::Worker, routes);
         let path = format!("/api/v1/distserver/{operation}");
-        let bytes = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(value)?);
+        let bytes = bytes::Bytes::from(codec().with_limit(self.metadata_limit).encode(value)?);
         retry_busy(self.timeout, || async {
             let mut last = None;
             for address in self.routes.ordered(*peer, Role::Worker, routes) {

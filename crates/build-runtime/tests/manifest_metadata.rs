@@ -220,7 +220,7 @@ fn benchmark_manifest_metadata() -> Result<()> {
     measure(
         "large-output verify + hedged misses",
         N,
-        bincode::serialized_size(&result)?,
+        sccache_binary_codec::encoding().encoded_size(&result)?,
         || {
             runtime.block_on(async {
         for manifest in raw {
@@ -257,7 +257,7 @@ fn benchmark_manifest_metadata() -> Result<()> {
     measure(
         "toolchain offer + eight-route retry + commit",
         N,
-        bincode::serialized_size(&toolchain)?,
+        sccache_binary_codec::encoding().encoded_size(&toolchain)?,
         || {
             runtime.block_on(async {
                 for manifest in raw {
