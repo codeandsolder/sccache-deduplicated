@@ -66,6 +66,18 @@ impl RequestDeadline {
     }
 }
 
+/// Every attempted route failed before the request was sent. This is
+/// stronger than a generic transport failure: even a non-idempotent
+/// control operation may safely try a fresh connection.
+#[derive(Debug)]
+struct UnsentControlRequest;
+
+impl std::fmt::Display for UnsentControlRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("native control request could not establish any route")
+    }
+}
+
 struct Advertisement {
     routes: RouteSet,
     received_at: Instant,
@@ -371,6 +383,21 @@ impl NativeCacheClient {
         deadline: RequestDeadline,
         transfer: Option<Transfer>,
     ) -> Result<(wreq::Response, crate::dist::cluster_routes::Route)> {
+        retry_native(
+            deadline.remaining()?,
+            || self.send_to_cache_once(operation, body.clone(), deadline, transfer),
+            |error| error.is::<UnsentControlRequest>(),
+        )
+        .await
+    }
+
+    async fn send_to_cache_once(
+        &self,
+        operation: &str,
+        body: bytes::Bytes,
+        deadline: RequestDeadline,
+        transfer: Option<Transfer>,
+    ) -> Result<(wreq::Response, Route)> {
         deadline
             .run(async {
                 let mut last_error = None;
@@ -392,12 +419,18 @@ impl NativeCacheClient {
                                 sccache_cluster_identity::Role::Scheduler,
                                 address,
                             );
-                            last_error = Some(error);
+                            last_error = Some(anyhow::Error::new(error).context(format!(
+                                "native {operation} connection via {address:?} failed"
+                            )));
                         }
+                        // A request which reached HTTP transmission might have
+                        // mutated the scheduler. Never replay it at this layer.
                         result => return Ok((result?, address)),
                     }
                 }
-                Err(last_error.context("native cache route unavailable")?.into())
+                Err(last_error
+                    .context("native cache route unavailable")?
+                    .context(UnsentControlRequest))
             })
             .await
     }
@@ -641,6 +674,7 @@ mod tests {
         NativeCacheClient,
         RouteSet,
         tokio_util::task::AbortOnDropHandle<()>,
+        tokio::net::TcpSocket,
     )> {
         use sccache_cluster_identity::{
             ClusterCa, ClusterListener, EnrollmentAuthority, Identity, PeerConfig, PeerCredentials,
@@ -672,9 +706,11 @@ mod tests {
             [std::net::SocketAddr::from(([127, 0, 0, 2], address.port()))],
         );
         let reply = codec().serialize(&advertised)?;
-        let unavailable = std::net::TcpListener::bind("127.0.0.1:0")?;
+        // Keep the address reserved without listening. The recovery test
+        // can bring the configured path back without a free-port race.
+        let unavailable = tokio::net::TcpSocket::new_v4()?;
+        unavailable.bind("127.0.0.1:0".parse()?)?;
         let missing = unavailable.local_addr()?;
-        drop(unavailable);
         let expected = RouteSet::new(missing, advertised.iter());
         let router = tls.scheduler_router(
             enrollment,
@@ -729,7 +765,7 @@ mod tests {
             Duration::from_secs(5),
             1024,
         )?;
-        Ok((client, expected, server))
+        Ok((client, expected, server, unavailable))
     }
 
     #[cfg(feature = "dist-server")]
@@ -738,7 +774,7 @@ mod tests {
     -> Result<()> {
         let directory = tempfile::tempdir()?;
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        let (client, advertised, _server) = discovery_fixture(
+        let (client, advertised, _server, _unavailable) = discovery_fixture(
             directory.path(),
             std::sync::Arc::clone(&release),
             axum::Router::new(),
@@ -754,6 +790,95 @@ mod tests {
         );
         assert_eq!(reply?, 7);
         assert_eq!(client.cache_routes(), advertised);
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn control_recovers_after_all_initial_connections_fail() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        // Never answer the advisory discovery request: the first pass has
+        // only its configured, non-listening route to try.
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (client, advertised, _server, dormant) =
+            discovery_fixture(directory.path(), release, axum::Router::new()).await?;
+        assert_eq!(client.cache_routes(), RouteSet::new(advertised.primary, []));
+        let mut discovery = client
+            .candidates
+            .lock()
+            .map_err(|_| anyhow::anyhow!("route discovery lock poisoned"))?
+            .pending
+            .clone()
+            .context("missing initial discovery attempt")?;
+        let destination = client.peer.scheduler_address();
+        let recovered = async move {
+            // The refresh timeout completes the initial failed-route pass.
+            // Reopen the original endpoint and forward TCP bytes transparently;
+            // the scheduler still terminates and verifies the real TLS session.
+            let _ = discovery.changed().await;
+            let listener = dormant.listen(128)?;
+            let proxy = crate::util::spawn(async move {
+                let mut connections = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        accepted = listener.accept() => {
+                            let Ok((mut incoming, _)) = accepted else { break; };
+                            connections.spawn(async move {
+                                if let Ok(mut outgoing) = tokio::net::TcpStream::connect(destination).await {
+                                    let _ = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await;
+                                }
+                            });
+                        }
+                        Some(_) = connections.join_next(), if !connections.is_empty() => {},
+                    }
+                }
+            });
+            Ok::<_, anyhow::Error>(proxy)
+        };
+        let (reply, proxy) = tokio::join!(biased;
+            client.control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5)),
+            recovered,
+        );
+        let _proxy = proxy?;
+        assert_eq!(reply?, 7);
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn control_does_not_repeat_a_request_after_response_body_failure() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let directory = tempfile::tempdir()?;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let routes = axum::Router::new().route(
+            "/api/v5/native/client/ambiguous",
+            axum::routing::post(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    axum::body::Body::from_stream(futures::stream::iter([
+                        Ok(bytes::Bytes::from_static(&[7])),
+                        Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+                    ]))
+                }
+            }),
+        );
+        let (client, _, _server, _unavailable) =
+            discovery_fixture(directory.path(), Arc::clone(&release), routes).await?;
+        release.notify_one();
+        client
+            .control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5))
+            .await?;
+        let result = client
+            .control_with_timeout_async::<_, u8>("ambiguous", &(), Duration::from_secs(5))
+            .await;
+        assert!(result.is_err());
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
         Ok(())
     }
 
@@ -773,7 +898,7 @@ mod tests {
                 }
             }),
         );
-        let (client, _, _server) =
+        let (client, _, _server, _unavailable) =
             discovery_fixture(directory.path(), release.clone(), routes).await?;
         release.notify_one();
         client
