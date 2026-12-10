@@ -255,7 +255,7 @@ impl BlobReader {
         })
     }
 
-    #[cfg(all(unix, feature = "store"))]
+    #[cfg(all(target_os = "linux", feature = "store"))]
     pub(crate) const fn physical_file(&self) -> &File {
         &self.file
     }

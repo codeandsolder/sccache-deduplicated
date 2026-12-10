@@ -175,7 +175,7 @@ fn heterogeneous_zfs_and_non_zfs_stores_exchange_all_physical_encodings() -> Res
                 .lookup_tree(id)?
                 .context("transferred CAS tree missing")?;
             assert_eq!(
-                lease.physical_encoding(expected.id)?,
+                lease.open_physical(expected.id)?.1,
                 NativeStore::physical_encoding()
             );
             let mut recovered = Vec::new();
@@ -273,26 +273,18 @@ fn orphaned_native_views_are_reclaimed_without_following_links() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn literal_magic_prefix_in_raw_cas_blob_survives_restart() -> Result<()> {
-    use crate::{TreeEntry, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
-    let directory = tempfile::tempdir()?;
-    let store = NativeStore::open(directory.path())?;
-    let content = b"SC-CAS-ZSTD-0002arbitrary-original-bytes";
+fn stage_raw(store: &NativeStore, content: &[u8]) -> Result<StagedBlob> {
     let mut file = NamedTempFile::new_in(store.root().join("staging"))?;
-    let reference = crate::encode_native_raw_blob(
-        content.as_slice(),
-        file.as_file_mut(),
-        Some(content.len() as u64),
-    )?;
+    let reference =
+        crate::encode_native_raw_blob(content, file.as_file_mut(), Some(content.len() as u64))?;
     file.as_file()
         .set_permissions(fs::Permissions::from_mode(0o400))?;
     file.as_file().sync_all()?;
     let metadata = file.as_file().metadata()?;
     let allocation = store.inner.allocation_policy.stage(&metadata)?;
-    let reservation = space::StageBudget::new(&store).finish_verified(allocation.bytes())?;
-    reservation.admit(&store, 0, true)?;
-    let staged = StagedBlob {
+    let reservation = space::StageBudget::new(store).finish_verified(allocation.bytes())?;
+    reservation.admit(store, 0, true)?;
+    Ok(StagedBlob {
         allocation,
         path: file.into_temp_path(),
         metadata,
@@ -300,7 +292,16 @@ fn literal_magic_prefix_in_raw_cas_blob_survives_restart() -> Result<()> {
         encoding: BlobEncoding::Raw,
         owner: Arc::clone(&store.inner),
         reservation,
-    };
+    })
+}
+
+#[test]
+fn literal_magic_prefix_in_raw_cas_blob_survives_restart() -> Result<()> {
+    use crate::{TreeEntry, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
+    let directory = tempfile::tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    let content = b"SC-CAS-ZSTD-0002arbitrary-original-bytes";
+    let staged = stage_raw(&store, content)?;
     let reference = staged.reference();
     let metadata = TreeMetadata {
         mode: 0o755,
@@ -399,7 +400,7 @@ fn aliases_and_shared_artifacts_reclaim_only_last_reference() -> Result<()> {
             trees: 0,
             blobs: 1,
             logical_bytes: 6,
-            allocated_bytes: allocation::measure(&store.inner.blob_path(object.id))?,
+            allocated_bytes: allocation::measure(&store.inner.encoded_blob_path(object.id))?,
             pending_gc_allocated_bytes: 0,
             pending_gc_blobs: 0,
             pending_gc_bytes: 0
@@ -424,8 +425,8 @@ fn aliases_and_shared_artifacts_reclaim_only_last_reference() -> Result<()> {
             trees: 0,
             blobs: 2,
             logical_bytes: 13,
-            allocated_bytes: allocation::measure(&store.inner.blob_path(object.id))?
-                + allocation::measure(&store.inner.blob_path(ContentId::of(b"warning")))?,
+            allocated_bytes: allocation::measure(&store.inner.encoded_blob_path(object.id))?
+                + allocation::measure(&store.inner.encoded_blob_path(ContentId::of(b"warning")))?,
             pending_gc_allocated_bytes: 0,
             pending_gc_blobs: 0,
             pending_gc_bytes: 0
@@ -471,13 +472,16 @@ fn aliases_and_shared_artifacts_reclaim_only_last_reference() -> Result<()> {
             blobs: 0,
             logical_bytes: 0,
             allocated_bytes: 0,
-            pending_gc_allocated_bytes: allocation::measure(&store.inner.blob_path(object.id))?
-                + allocation::measure(&store.inner.blob_path(ContentId::of(b"warning")))?,
+            pending_gc_allocated_bytes: allocation::measure(
+                &store.inner.encoded_blob_path(object.id)
+            )? + allocation::measure(
+                &store.inner.encoded_blob_path(ContentId::of(b"warning"))
+            )?,
             pending_gc_blobs: 2,
             pending_gc_bytes: 13
         }
     );
-    assert!(store.inner.blob_path(object.id).exists());
+    assert!(store.inner.encoded_blob_path(object.id).exists());
     verify_final_collection(&store, object)
 }
 
@@ -489,7 +493,7 @@ fn verify_final_collection(store: &NativeStore, object: BlobRef) -> Result<()> {
     assert_eq!(gc.blobs, 1);
     assert_eq!(gc.failed, []);
     assert_eq!(store.stats()?.pending_gc_bytes, 0);
-    assert!(!store.inner.blob_path(object.id).exists());
+    assert!(!store.inner.encoded_blob_path(object.id).exists());
     Ok(())
 }
 
@@ -667,7 +671,7 @@ async fn repaired_result_prevents_conditional_replacement_in_same_batch() -> Res
     let old_blob = original.reference();
     let old = result(old_blob);
     store.publish_pinned(&action("old"), &old, vec![original], ActionMode::Reuse)?;
-    std::fs::remove_file(store.inner.blob_path(old_blob.id))?;
+    std::fs::remove_file(store.inner.encoded_blob_path(old_blob.id))?;
     let repair = store.stage(&b"original result"[..])?;
     let replacement = store.stage(&b"replacement result"[..])?;
     let replacement_manifest = result(replacement.reference());
@@ -802,7 +806,7 @@ fn incomplete_publication_never_installs_or_exposes_partial_results() -> Result<
             )
             .is_err()
     );
-    assert!(!store.inner.blob_path(reference.id).exists());
+    assert!(!store.inner.encoded_blob_path(reference.id).exists());
     assert!(store.lookup(fingerprint.key()?)?.is_none());
     assert_eq!(store.stats()?.blobs, 0);
     Ok(())
@@ -840,7 +844,7 @@ fn reopen_recovers_unindexed_content_and_keeps_committed_results() -> Result<()>
         crate::ActionMode::Reuse,
     )?;
     let orphan = ContentId::of(b"unindexed");
-    let orphan_path = store.inner.blob_path(orphan);
+    let orphan_path = store.inner.encoded_blob_path(orphan);
     fs::create_dir_all(orphan_path.parent().context("missing parent")?)?;
     fs::write(&orphan_path, b"unindexed")?;
     fs::write(dir.path().join("staging").join("interrupted"), b"partial")?;
@@ -861,6 +865,287 @@ fn reopen_recovers_unindexed_content_and_keeps_committed_results() -> Result<()>
     Ok(())
 }
 
+// Exercise a real raw/encoded length collision: a stale raw index used to
+// accept the replacement compressed container as a valid logical blob.
+fn equal_physical_length_fixture() -> Result<Vec<u8>> {
+    for size in 40..128 {
+        let bytes = vec![b'x'; size];
+        let mut file = tempfile::tempfile()?;
+        blob_codec::encode(bytes.as_slice(), &mut file, None)?;
+        if file.metadata()?.len() == u64::try_from(size)? {
+            return Ok(bytes);
+        }
+    }
+    anyhow::bail!("could not construct a raw/encoded physical length collision")
+}
+
+#[test]
+fn cross_encoding_repair_is_atomic_for_old_and_new_index_snapshots() -> Result<()> {
+    use std::borrow::Cow;
+    let bytes = equal_physical_length_fixture()?;
+    for old_encoding in [BlobEncoding::Raw, BlobEncoding::ZstdChunks] {
+        for pending in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let store = NativeStore::open(dir.path())?;
+            let stage = |encoding| match encoding {
+                BlobEncoding::Raw => stage_raw(&store, &bytes),
+                BlobEncoding::ZstdChunks => store.stage(bytes.as_slice()),
+            };
+            let old = stage(old_encoding)?;
+            let blob = old.reference();
+            let manifest = result(blob);
+            let fingerprint = action("encoding-repair");
+            let published = store.publish(&fingerprint, &manifest, vec![old], ActionMode::Reuse)?;
+            // A descriptor obtained before the pathname is unlinked remains usable.
+            let (original, original_encoding) = store
+                .open_available_physical(blob)?
+                .context("missing original representation")?;
+            assert_eq!(original_encoding, old_encoding);
+            if pending {
+                assert!(matches!(
+                    store.evict(published.action)?,
+                    Eviction::Removed { .. }
+                ));
+            }
+            let old_path = store.inner.physical_blob_path(blob.id, old_encoding);
+            fs::remove_file(&old_path)?;
+            let new_encoding = match old_encoding {
+                BlobEncoding::Raw => BlobEncoding::ZstdChunks,
+                BlobEncoding::ZstdChunks => BlobEncoding::Raw,
+            };
+            let replacement = stage(new_encoding)?;
+            assert_eq!(replacement.metadata.len(), blob.size);
+            let allocation = replacement.allocated_bytes();
+            let new_path = store.inner.physical_blob_path(blob.id, new_encoding);
+            let mutation = store.inner.lock_mutations()?;
+            let before = store.inner.db.begin_read()?;
+            let before_layouts = before.open_table(BLOB_LAYOUTS)?;
+            let mut prepared = results::PreparedResult::new(
+                &store,
+                Cow::Borrowed(&fingerprint),
+                Cow::Borrowed(&manifest),
+                vec![replacement],
+                ActionMode::Reuse,
+            )?;
+            let plan = prepared.preflight(&store, &before)?;
+            let write = store.inner.db.begin_write()?;
+            let mut publication = Publication::default();
+            prepared.attach(&store, &write, &mut publication, &plan)?;
+            assert!(new_path.is_file());
+            assert!(!old_path.exists());
+            assert!(store.open_available_physical(blob)?.is_none());
+            publication.commit(&store.inner, write)?;
+            // A snapshot taken before commit must never interpret the
+            // replacement file using the previous representation.
+            assert!(
+                store
+                    .inner
+                    .open_checked_reader(&before_layouts, blob.id, blob.size)?
+                    .is_none()
+            );
+            let lease = store
+                .lookup(published.action)?
+                .context("missing repaired result")?;
+            assert_eq!(lease.open_physical(blob.id)?.1, new_encoding);
+            let stats = store.stats()?;
+            assert_eq!(stats.blobs, 1);
+            assert_eq!(stats.pending_gc_blobs, 0);
+            assert_eq!(stats.allocated_bytes, allocation);
+            let mut decoded = Vec::new();
+            lease.open_blob(blob.id)?.read_to_end(&mut decoded)?;
+            assert_eq!(decoded, bytes);
+            let mut retained = Vec::new();
+            BlobReader::open(original, original_encoding)?.read_to_end(&mut retained)?;
+            assert_eq!(retained, bytes);
+            drop(lease);
+            drop(before_layouts);
+            drop(before);
+            drop(mutation);
+            assert!(matches!(
+                store.evict(published.action)?,
+                Eviction::Removed { .. }
+            ));
+            assert_eq!(store.collect_garbage(8)?.blobs, 1);
+            assert!(!new_path.exists());
+            assert!(!old_path.exists());
+            assert_eq!(store.stats()?.pending_gc_allocated_bytes, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn aborted_cross_encoding_repair_never_adopts_an_uncommitted_representation() -> Result<()> {
+    use std::borrow::Cow;
+    for interrupted in [false, true] {
+        let directory = tempfile::tempdir()?;
+        let bytes = equal_physical_length_fixture()?;
+        let store = NativeStore::open(directory.path())?;
+        let raw = stage_raw(&store, &bytes)?;
+        let blob = raw.reference();
+        let fingerprint = action("aborted-format-switch");
+        let manifest = result(blob);
+        let published = store.publish(&fingerprint, &manifest, vec![raw], ActionMode::Reuse)?;
+        let raw_path = store.inner.physical_blob_path(blob.id, BlobEncoding::Raw);
+        let encoded_path = store.inner.encoded_blob_path(blob.id);
+        fs::remove_file(&raw_path)?;
+        let staged = store.stage(bytes.as_slice())?;
+        {
+            let _mutation = store.inner.lock_mutations()?;
+            let read = store.inner.db.begin_read()?;
+            let mut prepared = results::PreparedResult::new(
+                &store,
+                Cow::Borrowed(&fingerprint),
+                Cow::Borrowed(&manifest),
+                vec![staged],
+                ActionMode::Reuse,
+            )?;
+            let plan = prepared.preflight(&store, &read)?;
+            drop(read);
+            let write = store.inner.db.begin_write()?;
+            let mut publication = Publication::default();
+            prepared.attach(&store, &write, &mut publication, &plan)?;
+            assert!(encoded_path.exists());
+            if interrupted {
+                // Model process loss after directory synchronization but
+                // before committing the index; destructors would not run.
+                store
+                    .inner
+                    .sync_publication_directories(&publication.directories)?;
+                publication.uncommitted.0.clear();
+            }
+            drop(write);
+            drop(publication);
+        }
+        assert_eq!(encoded_path.exists(), interrupted);
+        assert!(store.open_available_physical(blob)?.is_none());
+        drop(store);
+        let store = NativeStore::open(directory.path())?;
+        assert!(!encoded_path.exists());
+        assert_eq!(store.inner.blob_encoding(blob.id)?, BlobEncoding::Raw);
+        assert!(store.lookup(published.action)?.is_none());
+        assert_eq!(store.stats()?.allocated_bytes, 0);
+        let staged = store.stage(bytes.as_slice())?;
+        let repaired =
+            store.publish_pinned(&fingerprint, &manifest, vec![staged], ActionMode::Reuse)?;
+        let mut actual = Vec::new();
+        repaired.open_blob(blob.id)?.read_to_end(&mut actual)?;
+        assert_eq!(actual, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn startup_keeps_only_indexed_representations_and_clears_abandoned_seed_staging() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    let raw = stage_raw(&store, b"retained raw bytes")?;
+    let encoded = store.stage(b"retained encoded bytes".as_slice())?;
+    let pending = stage_raw(&store, b"evicted raw bytes")?;
+    let fixtures = [raw.reference(), encoded.reference(), pending.reference()];
+    for (index, stage) in [raw, encoded, pending].into_iter().enumerate() {
+        let published = store.publish(
+            &action(&format!("recovery-{index}")),
+            &result(stage.reference()),
+            vec![stage],
+            ActionMode::Reuse,
+        )?;
+        if index == 2 {
+            store.evict(published.action)?;
+        }
+    }
+    let raw_orphan = store.inner.encoded_blob_path(fixtures[0].id);
+    let encoded_orphan = store
+        .inner
+        .physical_blob_path(fixtures[1].id, BlobEncoding::Raw);
+    let pending_path = store
+        .inner
+        .physical_blob_path(fixtures[2].id, BlobEncoding::Raw);
+    let pending_orphan = store.inner.encoded_blob_path(fixtures[2].id);
+    for path in [&raw_orphan, &encoded_orphan, &pending_orphan] {
+        fs::write(path, b"interrupted alternate")?;
+    }
+    let staging = store.root().join("staging");
+    let abandoned = staging.join("interrupted-seed");
+    fs::create_dir(&abandoned)?;
+    fs::write(abandoned.join("blob"), b"abandoned hardlink scratch")?;
+    drop(store);
+    let store = NativeStore::open(directory.path())?;
+    for path in [&raw_orphan, &encoded_orphan, &pending_path, &pending_orphan] {
+        assert!(!path.exists());
+    }
+    assert_eq!(fs::read_dir(staging)?.count(), 0);
+    for (index, bytes) in [b"retained raw bytes".as_slice(), b"retained encoded bytes"]
+        .into_iter()
+        .enumerate()
+    {
+        let lease = store
+            .lookup(action(&format!("recovery-{index}")).key()?)?
+            .context("selected representation lost during recovery")?;
+        let mut actual = Vec::new();
+        lease
+            .open_blob(fixtures[index].id)?
+            .read_to_end(&mut actual)?;
+        assert_eq!(actual, bytes);
+    }
+    assert_eq!(store.stats()?.blobs, 2);
+    assert_eq!(store.stats()?.pending_gc_blobs, 0);
+    Ok(())
+}
+
+#[test]
+fn raw_path_migration_resumes_without_invalidating_other_blobs() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    let raw = stage_raw(&store, b"legacy archive")?;
+    let moved = stage_raw(&store, b"already migrated archive")?;
+    let encoded = store.stage(b"encoded object".as_slice())?;
+    let fixtures = [raw.reference(), moved.reference(), encoded.reference()];
+    for (index, stage) in [raw, moved, encoded].into_iter().enumerate() {
+        let manifest = result(stage.reference());
+        store.publish(
+            &action(&format!("migration-{index}")),
+            &manifest,
+            vec![stage],
+            ActionMode::Reuse,
+        )?;
+    }
+    let old = store
+        .inner
+        .physical_blob_path(fixtures[0].id, BlobEncoding::Raw);
+    let legacy = store.inner.encoded_blob_path(fixtures[0].id);
+    fs::rename(&old, &legacy)?;
+    // Simulate an existing store with one completed rename before the
+    // migration marker was committed.
+    let write = store.inner.db.begin_write()?;
+    write.open_table(STORE_PATH_FORMAT)?.remove(0)?;
+    write.commit()?;
+    drop(store);
+    for _ in 0..2 {
+        let store = NativeStore::open(directory.path())?;
+        assert!(old.is_file());
+        assert!(!legacy.exists());
+        for (index, expected) in [
+            b"legacy archive".as_slice(),
+            b"already migrated archive",
+            b"encoded object",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lease = store
+                .lookup(action(&format!("migration-{index}")).key()?)?
+                .context("migration lost an indexed result")?;
+            let mut actual = Vec::new();
+            lease
+                .open_blob(fixtures[index].id)?
+                .read_to_end(&mut actual)?;
+            assert_eq!(actual, expected);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn missing_content_is_not_returned_as_a_hit() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -873,7 +1158,7 @@ fn missing_content_is_not_returned_as_a_hit() -> Result<()> {
         vec![stage],
         crate::ActionMode::Reuse,
     )?;
-    fs::remove_file(store.inner.blob_path(object.id))?;
+    fs::remove_file(store.inner.encoded_blob_path(object.id))?;
     assert!(store.lookup(published.action)?.is_none());
     assert_eq!(
         store.result_receipt(published.action)?,
@@ -913,12 +1198,13 @@ fn existing_leases_reject_replaced_cas_paths_and_wrong_lengths() -> Result<()> {
     )?;
     let tree =
         store.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, Vec::new())?;
-    let path = store.inner.blob_path(blob.id);
+    let path = store.inner.encoded_blob_path(blob.id);
     let backup = dir.path().join("retained-inode");
     fs::rename(&path, &backup)?;
     let reject = || {
         assert!(result.open_file(blob.id).is_err());
         assert!(result.open_blob(blob.id).is_err());
+        assert!(result.open_physical(blob.id).is_err());
         assert!(tree.open_file(blob.id).is_err());
         assert!(tree.open_decoded(blob.id).is_err());
         assert!(tree.open_physical(blob.id).is_err());
@@ -1016,7 +1302,7 @@ fn concurrent_publishers_share_content_and_result() -> Result<()> {
             blobs: 1,
             logical_bytes: 9,
             allocated_bytes: allocation::measure(
-                &store.inner.blob_path(ContentId::of(b"identical"))
+                &store.inner.encoded_blob_path(ContentId::of(b"identical"))
             )?,
             pending_gc_allocated_bytes: 0,
             pending_gc_blobs: 0,
@@ -1107,7 +1393,7 @@ fn restart_reclaims_pending_garbage_including_empty_files() -> Result<()> {
         }
     );
     assert_eq!(store.stats()?.pending_gc_blobs, 1);
-    let path = store.inner.blob_path(content.id);
+    let path = store.inner.encoded_blob_path(content.id);
     assert!(path.exists());
     drop(store);
     let store = NativeStore::open(dir.path())?;
@@ -1133,7 +1419,7 @@ fn malformed_physical_payloads_are_repaired_for_live_and_pending_content() -> Re
                 Eviction::Removed { .. }
             ));
         }
-        let path = store.inner.blob_path(blob.id);
+        let path = store.inner.encoded_blob_path(blob.id);
         let mut bad_frame = fs::read(&path)?;
         // Keep the valid header but invalidate the first chunk width.
         bad_frame[32..36].fill(0);
@@ -1182,7 +1468,7 @@ fn pending_publication_does_not_ignore_invalid_index_encoding() -> Result<()> {
     write.commit()?;
     for remove in [false, true] {
         if remove {
-            fs::remove_file(store.inner.blob_path(blob.id))?;
+            fs::remove_file(store.inner.encoded_blob_path(blob.id))?;
         }
         let stage = store.stage_expected(blob, bytes.as_slice())?;
         assert!(
@@ -1209,7 +1495,7 @@ fn physically_missing_pending_blob_can_be_repaired_before_gc() -> Result<()> {
         ActionMode::Reuse,
     )?;
     store.evict(published.action)?;
-    fs::remove_file(store.inner.blob_path(blob.id))?;
+    fs::remove_file(store.inner.encoded_blob_path(blob.id))?;
     let staged = store.stage_expected(blob, &b"pending repair"[..])?;
     let new = store.publish_pinned(
         &action("new"),
@@ -1236,7 +1522,7 @@ fn garbage_collection_failures_remain_queued() -> Result<()> {
         crate::ActionMode::Reuse,
     )?;
     store.evict(published.action)?;
-    let path = store.inner.blob_path(content.id);
+    let path = store.inner.encoded_blob_path(content.id);
     fs::remove_file(&path)?;
     fs::create_dir(&path)?;
     let failed = store.collect_garbage(1)?;
@@ -1657,10 +1943,10 @@ fn publication_tracks_unsynced_shards_across_aborted_transactions() -> Result<()
     let store = NativeStore::open(dir.path())?;
     let first = store.stage(&b"aborted staging"[..])?;
     let blob = first.reference();
-    let mut directories = BTreeSet::new();
     {
         let _mutation = store.inner.lock_mutations()?;
-        let _reservation = store.inner.install_blob(first, &mut directories)?;
+        let mut publication = Publication::default();
+        store.inner.install_blob(first, &mut publication)?;
         assert!(store.inner.dirty_blob_directory.load(Ordering::Relaxed));
     }
     assert!(store.inner.dirty_blob_directory.load(Ordering::Relaxed));
@@ -1739,7 +2025,7 @@ fn shared_result_snapshot_still_detects_missing_physical_content() -> Result<()>
         crate::ActionMode::Reuse,
     )?;
     let key = fingerprint.key()?;
-    fs::remove_file(store.inner.blob_path(blob.id))?;
+    fs::remove_file(store.inner.encoded_blob_path(blob.id))?;
     assert!(store.lookup(key)?.is_none());
     let repaired = store.stage(&b"content"[..])?;
     let replacement = store.publish_pinned(
@@ -1875,7 +2161,7 @@ fn replaced_or_modified_staging_file_cannot_be_published() -> Result<()> {
     assert!(
         store
             .inner
-            .install_blob(first, &mut BTreeSet::new())
+            .install_blob(first, &mut Publication::default())
             .is_err()
     );
 
@@ -1886,7 +2172,7 @@ fn replaced_or_modified_staging_file_cannot_be_published() -> Result<()> {
     assert!(
         store
             .inner
-            .install_blob(second, &mut BTreeSet::new())
+            .install_blob(second, &mut Publication::default())
             .is_err()
     );
     assert_eq!(store.stats()?.blobs, 0);
@@ -2080,7 +2366,7 @@ fn epoch_change_clears_live_cache_evicted_receipts_and_duplicate_counters() -> R
     store.enable_result_history(4096)?;
     let blob = store.stage(&b"same output"[..])?;
     let id = blob.reference().id;
-    let path = store.inner.blob_path(id);
+    let path = store.inner.encoded_blob_path(id);
     let manifest = result(blob.reference());
     store.publish(&a, &manifest, vec![blob], ActionMode::Reuse)?;
     store.publish(&b, &manifest, vec![], ActionMode::Reuse)?;
@@ -2394,7 +2680,7 @@ fn managed_local_seed_charges_resident_allocation_and_rejects_over_budget() -> R
     let enough = NativeStore::open_managed(1, &enough, &enough, policy(allocated))?;
     // A previous failed transaction can leave an unindexed pathname. The
     // normal immutable publication semantics must replace it, not trust it.
-    let orphan = enough.inner.blob_path(blob.id);
+    let orphan = enough.inner.encoded_blob_path(blob.id);
     fs::create_dir_all(orphan.parent().context("missing blob directory")?)?;
     fs::write(&orphan, b"stale unindexed content")?;
     assert_eq!(enough.seed_input_tree(&lease)?, lease.id());
@@ -2429,7 +2715,7 @@ fn allocated_accounting_survives_aliases_pending_gc_and_restart() -> Result<()> 
             vec![],
             crate::ActionMode::Reuse,
         )?;
-        expected = allocation::measure(&store.inner.blob_path(id))?;
+        expected = allocation::measure(&store.inner.encoded_blob_path(id))?;
         let stats = store.stats()?;
         assert_eq!(stats.logical_bytes, 1024 * 1024);
         assert_eq!(stats.allocated_bytes, expected);
@@ -2469,6 +2755,6 @@ fn allocated_accounting_survives_aliases_pending_gc_and_restart() -> Result<()> 
     assert_eq!(store.stats()?.pending_gc_allocated_bytes, expected);
     store.collect_garbage(8)?;
     assert_eq!(store.stats()?.pending_gc_allocated_bytes, 0);
-    assert!(!store.inner.blob_path(id).exists());
+    assert!(!store.inner.encoded_blob_path(id).exists());
     Ok(())
 }

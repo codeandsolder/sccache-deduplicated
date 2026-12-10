@@ -485,6 +485,7 @@ impl super::NativeStore {
         {
             let live = write.open_table(super::BLOBS)?;
             let pending = write.open_table(super::PENDING_DELETIONS)?;
+            let layouts = write.open_table(super::BLOB_LAYOUTS)?;
             let mut ledger = Ledger::open(&write)?;
             for &id in &ready {
                 let class = if live.get(&id.0)?.is_some() {
@@ -495,7 +496,8 @@ impl super::NativeStore {
                     None
                 };
                 if let Some(class) = class {
-                    let actual = measure(&self.inner.blob_path(id))?;
+                    let encoding = super::Inner::indexed_encoding(&layouts, id)?;
+                    let actual = measure(&self.inner.physical_blob_path(id, encoding))?;
                     ledger.transition(id, Some(class), Some(class), Some(actual))?;
                 }
             }
@@ -779,11 +781,11 @@ mod tests {
             .allocation_policy
             .clock = Some(clock.clone());
         let (action, id) = publish_payload(&store, b"repair this content")?;
-        let actual = measure(&store.inner.blob_path(id))?;
+        let actual = measure(&store.inner.encoded_blob_path(id))?;
         let initial = store.stats()?.allocated_bytes;
         assert!(initial > actual);
         store.reconcile_allocations(8)?;
-        fs::remove_file(store.inner.blob_path(id))?;
+        fs::remove_file(store.inner.encoded_blob_path(id))?;
         assert_eq!(
             publish_payload(&store, b"repair this content")?,
             (action, id)
@@ -807,7 +809,7 @@ mod tests {
         store.reconcile_allocations(8)?;
         assert_eq!(
             store.stats()?.allocated_bytes,
-            measure(&store.inner.blob_path(id))?
+            measure(&store.inner.encoded_blob_path(id))?
         );
         Ok(())
     }
@@ -953,7 +955,7 @@ mod tests {
         let store = super::super::NativeStore::open_managed(1, &root, &root, limits)?;
         let started = std::time::Instant::now();
         let (action, id) = publish_payload(&store, b"small enough after settlement")?;
-        let measured = measure(&store.inner.blob_path(id))?;
+        let measured = measure(&store.inner.encoded_blob_path(id))?;
         assert_eq!(store.stats()?.allocated_bytes, measured);
         assert!(store.lookup(action)?.is_some());
         assert!(!store.inner.has_unsettled([id])?);
@@ -982,7 +984,7 @@ mod tests {
         blake3::Hasher::new().finalize_xof().fill(&mut payload);
         let (_action, id) = publish_payload(&store, &payload)?;
         let initial = store.stats()?.allocated_bytes;
-        let immediate = measure(&store.inner.blob_path(id))?;
+        let immediate = measure(&store.inner.encoded_blob_path(id))?;
         assert!(initial >= immediate && initial >= payload.len() as u64);
         let started = Instant::now();
         loop {
@@ -1002,7 +1004,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
-        let actual = measure(&store.inner.blob_path(id))?;
+        let actual = measure(&store.inner.encoded_blob_path(id))?;
         assert_eq!(store.stats()?.allocated_bytes, actual);
         assert!(actual >= payload.len() as u64);
         println!(
@@ -1015,8 +1017,8 @@ mod tests {
         let (_, second) = publish_payload(&store, &payload)?;
         drop(store);
         let recovered = NativeStore::open_managed(1, &root, &root, policy())?;
-        let total =
-            measure(&recovered.inner.blob_path(id))? + measure(&recovered.inner.blob_path(second))?;
+        let total = measure(&recovered.inner.encoded_blob_path(id))?
+            + measure(&recovered.inner.encoded_blob_path(second))?;
         assert_eq!(recovered.stats()?.allocated_bytes, total);
         println!("ZFS recovered settled allocation: {total}");
         Ok(())
@@ -1149,7 +1151,7 @@ mod tests {
             let mut decoded = Vec::new();
             lease.open_blob(id)?.read_to_end(&mut decoded)?;
             assert_eq!(decoded, bytes);
-            measured += measure(&store.inner.blob_path(id))?;
+            measured += measure(&store.inner.encoded_blob_path(id))?;
         }
         assert_eq!(store.stats()?.allocated_bytes, measured);
         assert_eq!(store.space_status()?.reserved_bytes, Some(0));

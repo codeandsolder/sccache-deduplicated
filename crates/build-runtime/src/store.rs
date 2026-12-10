@@ -36,6 +36,8 @@ const INDEX_PAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 const STORE_ROOT: TableDefinition<'static, u8, &[u8]> = TableDefinition::new("store_root_v1");
 const STORE_EPOCH: TableDefinition<'static, u8, u64> = TableDefinition::new("store_epoch_v1");
+const STORE_PATH_FORMAT: TableDefinition<'static, u8, u8> =
+    TableDefinition::new("store_path_format");
 const ACTIONS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("actions_v1");
 const RESULTS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("results_v1");
 const PACKAGES: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("packages_v1");
@@ -877,11 +879,34 @@ where
 /// durable index commit. Multiple roots and original archives share this set.
 #[derive(Default)]
 struct Publication {
+    // Drop newly installed but unindexed files before their staging charges.
+    uncommitted: UncommittedFiles,
     directories: BTreeSet<PathBuf>,
     reservations: Vec<space::StagingReservation>,
     changed: Vec<ContentId>,
     allocations: Vec<(ContentId, Option<u64>)>,
     retired_results: BTreeSet<ResultId>,
+}
+
+// An installed path was either unindexed or replaced unavailable content.
+// Discard it on abort rather than leave an inode charged to a stale ledger.
+// Once commit is attempted, recovery must decide what is authoritative.
+#[derive(Default)]
+struct UncommittedFiles(Vec<PathBuf>);
+
+impl Drop for UncommittedFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            if let Err(error) = fs::remove_file(path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                log::warn!(
+                    "could not remove aborted CAS publication {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
 }
 
 impl Publication {
@@ -902,6 +927,9 @@ impl Publication {
             self.retired_results = retired;
         }
         inner.sync_publication_directories(&self.directories)?;
+        // A commit error does not prove that the old index is authoritative.
+        // Leave the files in place for exclusive startup recovery in that case.
+        self.uncommitted.0.clear();
         write.commit()?;
         if !self.retired_results.is_empty() {
             let mut pins = inner.lock_pins()?;
@@ -988,13 +1016,42 @@ impl Inner {
         }))
     }
 
-    fn blob_path(&self, id: ContentId) -> PathBuf {
+    fn physical_blob_path(&self, id: ContentId, encoding: BlobEncoding) -> PathBuf {
         let hex = blake3::Hash::from_bytes(id.0).to_hex();
         let hex = hex.as_str();
         // A BLAKE3 hex string is always exactly 64 ASCII characters.
-        self.root.join("blobs").join(&hex[..2]).join(&hex[2..])
+        let mut path = self.root.join("blobs").join(&hex[..2]).join(&hex[2..]);
+        if encoding == BlobEncoding::Raw {
+            path.set_extension("raw");
+        }
+        path
     }
 
+    #[cfg(test)]
+    fn encoded_blob_path(&self, id: ContentId) -> PathBuf {
+        self.physical_blob_path(id, BlobEncoding::ZstdChunks)
+    }
+
+    // The index selects one representation. Never open an alternate path
+    // using the selected encoding, including from an older read snapshot.
+    fn remove_alternate_blob(&self, id: ContentId, encoding: BlobEncoding) -> Result<()> {
+        let alternate = match encoding {
+            BlobEncoding::Raw => BlobEncoding::ZstdChunks,
+            BlobEncoding::ZstdChunks => BlobEncoding::Raw,
+        };
+        Self::unlink_blob_path(&self.physical_blob_path(id, alternate))?;
+        Ok(())
+    }
+
+    fn unlink_blob_path(path: &Path) -> Result<bool> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    #[cfg(test)]
     fn blob_encoding(&self, id: ContentId) -> Result<BlobEncoding> {
         let read = self.db.begin_read()?;
         Self::indexed_encoding(&read.open_table(BLOB_LAYOUTS)?, id)
@@ -1023,7 +1080,7 @@ impl Inner {
         use rustix::fs::{Mode, OFlags};
         let encoding = Self::indexed_encoding(layouts, id)?;
         let file = match rustix::fs::open(
-            self.blob_path(id),
+            self.physical_blob_path(id, encoding),
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::empty(),
         ) {
@@ -1088,32 +1145,46 @@ impl Inner {
         self.open_reference(BlobRef { id, size })
     }
 
-    fn install_blob(
-        &self,
-        blob: StagedBlob,
-        directories: &mut BTreeSet<PathBuf>,
-    ) -> Result<space::StagingReservation> {
-        let path = self.blob_path(blob.reference.id);
-        let parent = path.parent().context("invalid blob storage path")?;
-        if directories.insert(parent.to_owned()) {
+    fn prepare_blob_directory(&self, parent: &Path, publication: &mut Publication) -> Result<()> {
+        if publication.directories.insert(parent.to_owned()) {
             match fs::create_dir(parent) {
                 Ok(()) => self.dirty_blob_directory.store(true, Ordering::Relaxed),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let metadata = fs::symlink_metadata(parent)?;
+                    ensure!(
+                        metadata.is_dir()
+                            && metadata.uid() == rustix::process::geteuid().as_raw()
+                            && metadata.mode() & 0o022 == 0,
+                        "native CAS shard is not owner-controlled"
+                    );
+                }
                 Err(error) => return Err(error.into()),
             }
         }
+        Ok(())
+    }
+
+    fn install_blob(&self, blob: StagedBlob, publication: &mut Publication) -> Result<()> {
+        let path = self.physical_blob_path(blob.reference.id, blob.encoding);
+        let parent = path.parent().context("invalid blob storage path")?;
+        self.prepare_blob_directory(parent, publication)?;
         // An unindexed file can remain after a failed transaction; replace it
         // with verified bytes rather than trusting its name or its length.
         blob.validate_metadata(&fs::symlink_metadata(&blob.path)?)?;
+        // A repair may switch encoding only because the indexed payload is
+        // unavailable. Unlink the invalid (or orphaned) alternate before
+        // installing the new path, so one resident allocation remains.
+        self.remove_alternate_blob(blob.reference.id, blob.encoding)?;
         let StagedBlob {
             path: staged_path,
             reservation,
             ..
         } = blob;
         staged_path.persist(&path)?;
-        // The caller keeps this reservation alive until the redb transaction
-        // commits the blob's index entry and its resident-byte accounting.
-        Ok(reservation)
+        publication.uncommitted.0.push(path);
+        // Keep this reservation until the durable index accounts for the inode.
+        publication.reservations.push(reservation);
+        Ok(())
     }
 
     fn sync_publication_directories(&self, directories: &BTreeSet<PathBuf>) -> Result<()> {
@@ -1131,14 +1202,76 @@ impl Inner {
     }
 
     fn remove_blob(&self, id: ContentId) -> Result<()> {
-        let path = self.blob_path(id);
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                File::open(path.parent().context("invalid blob storage path")?)?.sync_all()?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        let raw = self.physical_blob_path(id, BlobEncoding::Raw);
+        let encoded = self.physical_blob_path(id, BlobEncoding::ZstdChunks);
+        // Reclaim either representation, including an alternate orphan left
+        // by a failed commit. The mutation lock excludes new publication.
+        let removed_raw = Self::unlink_blob_path(&raw)?;
+        let removed_encoded = Self::unlink_blob_path(&encoded)?;
+        if removed_raw || removed_encoded {
+            File::open(encoded.parent().context("invalid blob storage path")?)?.sync_all()?;
         }
+        Ok(())
+    }
+
+    fn regular_blob_exists(path: &Path) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                ensure!(metadata.is_file(), "invalid raw CAS migration inode");
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    // One-time, exclusively owned store migration. No runtime fallback
+    // probes the old raw path. Persist every renamed shard before marking
+    // the format current; a restart during migration resumes the same work.
+    fn initialize_physical_paths(&self) -> Result<()> {
+        let write = self.db.begin_write()?;
+        {
+            let mut format = write.open_table(STORE_PATH_FORMAT)?;
+            if let Some(version) = format.get(0)?.map(|value| value.value()) {
+                ensure!(version == 1, "unknown native CAS path format");
+                return Ok(());
+            }
+            let blobs = write.open_table(BLOBS)?;
+            let layouts = write.open_table(BLOB_LAYOUTS)?;
+            let mut changed = BTreeSet::new();
+            for entry in layouts.iter()? {
+                let (id, encoding) = entry?;
+                if encoding.value() != BlobEncoding::Raw as u8 || blobs.get(id.value())?.is_none() {
+                    continue;
+                }
+                let id = ContentId(*id.value());
+                let legacy = self.physical_blob_path(id, BlobEncoding::ZstdChunks);
+                let current = self.physical_blob_path(id, BlobEncoding::Raw);
+                let shard = current.parent().context("invalid raw CAS path")?;
+                match fs::symlink_metadata(shard) {
+                    Ok(metadata) => ensure!(metadata.is_dir(), "invalid raw CAS shard"),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                }
+                let legacy_exists = Self::regular_blob_exists(&legacy)?;
+                let current_exists = Self::regular_blob_exists(&current)?;
+                ensure!(
+                    !(legacy_exists && current_exists),
+                    "ambiguous raw CAS path during exclusive migration"
+                );
+                if legacy_exists {
+                    fs::rename(&legacy, &current)?;
+                }
+                if legacy_exists || current_exists {
+                    changed.insert(shard.to_owned());
+                }
+            }
+            for shard in changed {
+                File::open(shard)?.sync_all()?;
+            }
+            format.insert(0, 1)?;
+        }
+        write.commit()?;
         Ok(())
     }
 
@@ -1146,7 +1279,7 @@ impl Inner {
         // Only run at open, while the exclusive database lock prevents a
         // second live store from staging or publishing files.
         for entry in fs::read_dir(self.root.join("staging"))? {
-            fs::remove_file(entry?.path())?;
+            remove_transient_tree(&entry?.path())?;
         }
         let read = self.db.begin_read()?;
         let blobs = read.open_table(BLOBS)?;
@@ -1172,20 +1305,22 @@ impl Inner {
                 let entry = entry?;
                 let suffix = entry.file_name();
                 let suffix = suffix.to_str().context("invalid blob file name")?;
+                let (suffix, encoding) = suffix
+                    .strip_suffix(".raw")
+                    .map_or((suffix, BlobEncoding::ZstdChunks), |suffix| {
+                        (suffix, BlobEncoding::Raw)
+                    });
                 let id =
                     ContentId(*blake3::Hash::from_hex(format!("{prefix}{suffix}"))?.as_bytes());
                 ensure!(
-                    entry.file_type()?.is_file() && entry.path() == self.blob_path(id),
+                    entry.file_type()?.is_file()
+                        && entry.path() == self.physical_blob_path(id, encoding),
                     "invalid blob file"
                 );
-                if blobs.get(&id.0)?.is_none() {
+                if blobs.get(&id.0)?.is_none() || Self::indexed_encoding(&layouts, id)? != encoding
+                {
                     fs::remove_file(entry.path())?;
                     removed = true;
-                } else {
-                    ensure!(
-                        layouts.get(&id.0)?.is_some(),
-                        "indexed CAS entry missing physical encoding"
-                    );
                 }
             }
             if removed {
@@ -1201,6 +1336,7 @@ impl Inner {
         {
             let read = self.db.begin_read()?;
             let blobs = read.open_table(BLOBS)?;
+            let layouts = read.open_table(BLOB_LAYOUTS)?;
             let mut allocations = allocation::Ledger::open(&write)?;
             allocations.reset()?;
             for entry in blobs.iter()? {
@@ -1210,7 +1346,10 @@ impl Inner {
                     id,
                     None,
                     Some(allocation::Class::Live),
-                    Some(allocation::measure(&self.blob_path(id))?),
+                    Some(allocation::measure(&self.physical_blob_path(
+                        id,
+                        Self::indexed_encoding(&layouts, id)?,
+                    ))?),
                 )?;
             }
             let mut layouts = write.open_table(BLOB_LAYOUTS)?;
@@ -1610,6 +1749,7 @@ impl NativeStore {
             space_released: space::SpaceReleases::default(),
             result_history_limit: AtomicU64::new(result_history_limit),
         });
+        inner.initialize_physical_paths()?;
         inner.recover_orphans()?;
         Ok(Self {
             inner,
@@ -2320,11 +2460,9 @@ impl NativeStore {
                     publication
                         .allocations
                         .push((id, blob.allocation.provisional().then_some(charge)));
-                    layouts.insert(&id.0, blob.encoding as u8)?;
-                    publication.reservations.push(
-                        self.inner
-                            .install_blob(blob, &mut publication.directories)?,
-                    );
+                    let encoding = blob.encoding;
+                    self.inner.install_blob(blob, publication)?;
+                    layouts.insert(&id.0, encoding as u8)?;
                     allocations.transition(
                         id,
                         Some(allocation::Class::Live),
@@ -2342,15 +2480,12 @@ impl NativeStore {
                         publication
                             .allocations
                             .push((id, blob.allocation.provisional().then_some(charge)));
-                        publication.reservations.push(
-                            self.inner
-                                .install_blob(blob, &mut publication.directories)?,
-                        );
-                        let previous_layout = layouts.insert(&id.0, encoding as u8)?;
                         ensure!(
-                            previous_layout.is_none() || pending.get(&id.0)?.is_some(),
+                            layouts.get(&id.0)?.is_none() || pending.get(&id.0)?.is_some(),
                             "physical encoding already indexed for new CAS content"
                         );
+                        self.inner.install_blob(blob, publication)?;
+                        layouts.insert(&id.0, encoding as u8)?;
                         Some(charge)
                     } else {
                         None
@@ -3056,13 +3191,13 @@ impl ResultLease {
         Ok(self.open_owned_blob(id)?.into_file())
     }
 
-    /// The immutable physical CAS encoding of a declared result blob.
+    /// Open declared physical content and the encoding of that descriptor.
     ///
     /// # Errors
-    /// Returns an error for undeclared content or missing index metadata.
-    pub fn physical_encoding(&self, id: ContentId) -> Result<BlobEncoding> {
-        ensure!(self.blobs().contains_key(&id), "undeclared result content");
-        self.content.inner.blob_encoding(id)
+    /// Returns an error for undeclared content, invalid payload or storage failure.
+    pub fn open_physical(&self, id: ContentId) -> Result<(File, BlobEncoding)> {
+        let (reader, encoding) = self.content.inner.open_declared(self.blobs(), id)?;
+        Ok((reader.into_file(), encoding))
     }
 
     /// Open a decoded blob as an owned reader. Its open file descriptor

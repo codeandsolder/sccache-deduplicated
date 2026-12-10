@@ -24,6 +24,21 @@ result or tree still needs the blob. Ingest computes the digest while staging
 each new byte stream; receivers independently verify advertised digests and
 lengths before publication, including across worker/client trust boundaries.
 
+Physical CAS names include the indexed representation: compressed objects
+use the digest filename and original raw objects use the digest filename
+with a `.raw` suffix. Readers open only the representation selected by their
+index snapshot. A repair can switch representation without making a stale
+snapshot interpret the replacement as its former encoding. The replacement
+inode and its directory are synchronized before committing the new index
+entry. Aborted publications reclaim uncommitted replacements; startup
+recovers interrupted commits by removing unselected representations and
+reconstructing allocation accounting from the selected files.
+
+Existing stores move indexed raw objects to their representation-specific
+names once under exclusive startup ownership. The durable format marker is
+committed after directory synchronization; an interrupted migration resumes
+without clearing the cache. Older binaries cannot reopen the new path layout.
+
 BLAKE3-256 is the existing identity format, not a configurable algorithm.
 The considered XXH3-128 and GxHash-128 alternatives hash warm memory faster,
 but bulk hash throughput is not the observed import bottleneck, and their use
