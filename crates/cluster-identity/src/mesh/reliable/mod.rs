@@ -95,7 +95,7 @@ struct Retirement {
 
 impl Retirement {
     fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
-        self.retired.iter().enumerate().flat_map(|(word, &bits)| {
+        self.retired.iter().enumerate().flat_map(move |(word, &bits)| {
             (0..64).filter_map(move |bit| {
                 (bits & (1 << bit) != 0)
                     .then(|| self.floor.checked_add((word * 64 + bit) as u64))
