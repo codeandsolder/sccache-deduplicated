@@ -32,6 +32,7 @@ type Principal = (PeerId, Role);
 struct SendWindow {
     next: u64,
     active: BTreeSet<u64>,
+    users: usize,
     touched: Instant,
     released: BTreeMap<u64, bool>,
     floor: u64,
@@ -64,6 +65,7 @@ impl SenderSession {
             window: Mutex::new(SendWindow {
                 next: 0,
                 active: BTreeSet::new(),
+                users: 0,
                 touched: Instant::now(),
                 released: BTreeMap::new(),
                 floor: 0,
@@ -74,12 +76,37 @@ impl SenderSession {
         })
     }
 
+    // Idle retirement and acquiring a session for a new call must be
+    // serialized. In particular OPEN and waiting for window capacity are
+    // already users even though they have not allocated a sequence yet.
+    fn keep_alive(window: &mut SendWindow) -> bool {
+        if window.invalid {
+            return false;
+        }
+        if window.users != 0
+            || !window.active.is_empty()
+            || window.touched.elapsed() < idle_lifetime() / 2
+        {
+            return true;
+        }
+        window.invalid = true;
+        window.released.clear();
+        false
+    }
+
     fn alive(&self) -> bool {
-        let window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        let alive = !window.invalid
-            && (!window.active.is_empty() || window.touched.elapsed() < idle_lifetime() / 2);
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::keep_alive(&mut window)
+    }
+
+    fn acquire(self: &Arc<Self>) -> Option<SessionUse> {
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        if !Self::keep_alive(&mut window) {
+            return None;
+        }
+        window.users += 1;
         drop(window);
-        alive
+        Some(SessionUse(Arc::clone(self)))
     }
 
     fn allocate(&self) -> Result<Option<u64>> {
@@ -251,6 +278,16 @@ async fn retire_completed(
     }
 }
 
+struct SessionUse(Arc<SenderSession>);
+
+impl Drop for SessionUse {
+    fn drop(&mut self) {
+        let mut window = self.0.window.lock().unwrap_or_else(PoisonError::into_inner);
+        window.users -= 1;
+        window.touched = Instant::now();
+    }
+}
+
 struct Call {
     session: Arc<SenderSession>,
     receiver: Session,
@@ -281,22 +318,25 @@ pub(super) struct Client {
 }
 
 impl Client {
-    fn session(&self, peer: Principal, lane: Lane) -> Result<Arc<SenderSession>> {
+    fn session(&self, peer: Principal, lane: Lane) -> Result<SessionUse> {
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         sessions.retain(|_, session| session.alive());
-        if let Some(session) = sessions.get(&(peer, lane)) {
-            let session = Arc::clone(session);
+        if let Some(session) = sessions.get(&(peer, lane)).and_then(SenderSession::acquire) {
             drop(sessions);
             return Ok(session);
         }
+        sessions.remove(&(peer, lane));
         ensure!(
             sessions.keys().filter(|key| key.1 == lane).count() < MAX_SESSIONS,
             "reliable RPC sender session capacity exhausted"
         );
         let session = Arc::new(SenderSession::new()?);
-        sessions.insert((peer, lane), Arc::clone(&session));
+        let acquired = session
+            .acquire()
+            .context("new reliable RPC session expired")?;
+        sessions.insert((peer, lane), session);
         drop(sessions);
-        Ok(session)
+        Ok(acquired)
     }
 
     fn invalidate(&self, peer: Principal, lane: Lane, session: &Arc<SenderSession>) {
@@ -367,7 +407,8 @@ impl Mesh {
             Lane::Control => INVOKE_CONTROL,
             Lane::Ordinary => INVOKE,
         };
-        let session = self.reliable.client.session(peer, lane)?;
+        let usage = self.reliable.client.session(peer, lane)?;
+        let session = &usage.0;
         let receiver = *session
             .receiver
             .get_or_try_init(|| async {
@@ -406,7 +447,7 @@ impl Mesh {
                     return Ok(bytes);
                 }
                 ExchangeReply::SessionLost => {
-                    self.reliable.client.invalidate(peer, lane, &session);
+                    self.reliable.client.invalidate(peer, lane, session);
                     return Err(ReliableSessionLost.into());
                 }
                 ExchangeReply::ApplicationBusy => {
