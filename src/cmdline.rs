@@ -186,10 +186,8 @@ fn compiler_request_environment(
     environment
         .into_iter()
         .filter(|(key, _)| {
-            !matches!(
-                key.to_str(),
-                Some("LD_PRELOAD" | "RUNNING_UNDER_RR" | "CARGO_MAKEFLAGS")
-            )
+            !matches!(key.to_str(), Some("LD_PRELOAD" | "RUNNING_UNDER_RR"))
+                && !sccache_build::JOBSERVER_ENV.iter().any(|name| key == *name)
         })
         .collect()
 }
@@ -335,6 +333,9 @@ mod tests {
             "RPM_BUILD_ROOT",
             "DESTDIR",
             "CARGO_MAKEFLAGS",
+            "MAKEFLAGS",
+            "MFLAGS",
+            "GNUMAKEFLAGS",
             "LD_PRELOAD",
         ]
         .map(|name| (std::ffi::OsString::from(name), "value".into()));
