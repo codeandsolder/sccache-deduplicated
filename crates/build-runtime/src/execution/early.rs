@@ -439,6 +439,7 @@ mod tests {
                 directory: File::open(root)?,
                 relative: "lib.rmeta".into(),
                 baseline: None,
+                previous_file: None,
             },
         )]);
         Ok((spec, locations))

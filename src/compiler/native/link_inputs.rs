@@ -444,6 +444,10 @@ fn independent_output_arguments(
         && driver.links
         && !closure.information_exit
         && closure.outputs.len() == 1
+        && !closure
+            .outputs
+            .keys()
+            .any(|path| closure.files.contains(path))
         && driver.compilation.tools.is_empty()
         && driver.compilation.generated.is_empty()
         && driver.compilation.inputs.is_empty()
@@ -896,6 +900,13 @@ impl LinkInputs {
             .filter(|path| !generated(path))
             .map(|path| inode(&self.physical(path)?))
             .collect::<Result<BTreeSet<_>>>()?;
+        let mut independent = independent;
+        for output in closure.outputs.keys() {
+            let path = self.physical(output)?;
+            if path.is_file() {
+                independent.insert(inode(&path)?);
+            }
+        }
         let mut selected = BTreeSet::new();
         for archive in &closure.archives {
             let path = self.physical(archive)?.canonicalize()?;
@@ -1165,6 +1176,10 @@ impl LinkInputs {
             && driver.plugin_loader != driver::PluginLoader::Deferred
             && !driver.opaque_driver
             && !closure.paths.opaque
+            && !closure
+                .outputs
+                .keys()
+                .any(|path| closure.files.contains(path))
             && !capture.environment.iter().any(|(name, value)| {
                 !value.is_empty()
                     && matches!(
@@ -1276,6 +1291,76 @@ impl LinkInputs {
         Ok(())
     }
 
+    fn add_existing_link_directories(
+        &self,
+        inputs: &mut pkg::ToolchainPackageBuilder,
+        directories: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<()> {
+        for directory in directories {
+            let physical = self.physical(&directory)?;
+            if physical.is_dir() {
+                inputs.add_dir(&physical)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_selected_link_inputs(
+        &self,
+        inputs: &mut pkg::ToolchainPackageBuilder,
+        driver: &mut driver::DriverPlan,
+        closure: &mut closure::LinkClosure,
+        generated_paths: &BTreeSet<PathBuf>,
+        mut normalized: BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<()> {
+        let generated = |path: &Path| {
+            generated_paths.contains(path) || driver.compilation.generated.contains(path)
+        };
+        self.add_existing_link_directories(
+            inputs,
+            std::mem::take(&mut closure.directories)
+                .into_iter()
+                .chain(std::mem::take(&mut driver.discovery.directories))
+                .chain(std::mem::take(&mut driver.compilation.directories)),
+        )?;
+        let mut files = std::mem::take(&mut closure.files);
+        let snapshots = merge_link_snapshots(
+            std::mem::take(&mut driver.response_files),
+            std::mem::take(&mut closure.snapshots),
+        )?;
+        for (file, bytes) in snapshots {
+            files.remove(&file);
+            if !generated(&file) {
+                // Package the exact bytes used to establish the execution
+                // contract, not a later read of the same pathname.
+                inputs.add_file_bytes(&self.physical(&file)?, bytes)?;
+            }
+        }
+        for file in files
+            .into_iter()
+            .chain(std::mem::take(&mut driver.compilation.inputs))
+            .chain(
+                std::mem::take(&mut driver.discovery.files)
+                    .into_iter()
+                    .filter(|file| !closure.outputs.contains_key(file)),
+            )
+            .chain(std::mem::take(&mut driver.discovery.executed_files))
+            .chain(std::mem::take(&mut driver.discovery.interpreter_files))
+        {
+            if !generated(&file) {
+                let physical = self.physical(&file)?;
+                if !normalized.is_empty()
+                    && let Some(bytes) = normalized.remove(&physical.canonicalize()?)
+                {
+                    inputs.add_file_bytes(&physical, bytes)?;
+                } else {
+                    inputs.add_file(physical)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn prepare_mappings(
         &self,
         mut driver: driver::DriverPlan,
@@ -1290,7 +1375,7 @@ impl LinkInputs {
         let generated = |path: &Path| {
             generated_paths.contains(path) || driver.compilation.generated.contains(path)
         };
-        let closure =
+        let mut closure =
             self.discover_link_closure(&driver, capture, driver.search.clone(), &generated)?;
         // Share the section-header proof with link relocation; a large
         // archive need not be inspected twice just to classify the inputs.
@@ -1336,47 +1421,14 @@ impl LinkInputs {
             &generated,
             projection.archives && compatible,
         )?;
-        let mut normalized =
-            self.normalize_archives(&driver, &closure, preserve_search, &generated)?;
-        for directory in closure
-            .directories
-            .into_iter()
-            .chain(driver.discovery.directories)
-            .chain(driver.compilation.directories)
-        {
-            let physical = self.physical(&directory)?;
-            if physical.is_dir() {
-                inputs.add_dir(&physical)?;
-            }
-        }
-        let mut files = closure.files;
-        let snapshots = merge_link_snapshots(driver.response_files, closure.snapshots)?;
-        for (file, bytes) in snapshots {
-            files.remove(&file);
-            if !generated(&file) && !closure.outputs.contains_key(&file) {
-                // Package the exact bytes used to establish the execution
-                // contract, not a later read of the same pathname.
-                inputs.add_file_bytes(&self.physical(&file)?, bytes)?;
-            }
-        }
-        for file in files
-            .into_iter()
-            .chain(driver.compilation.inputs)
-            .chain(driver.discovery.files)
-            .chain(driver.discovery.executed_files)
-            .chain(driver.discovery.interpreter_files)
-        {
-            if !generated(&file) && !closure.outputs.contains_key(&file) {
-                let physical = self.physical(&file)?;
-                if !normalized.is_empty()
-                    && let Some(bytes) = normalized.remove(&physical.canonicalize()?)
-                {
-                    inputs.add_file_bytes(&physical, bytes)?;
-                } else {
-                    inputs.add_file(physical)?;
-                }
-            }
-        }
+        let normalized = self.normalize_archives(&driver, &closure, preserve_search, &generated)?;
+        self.add_selected_link_inputs(
+            &mut inputs,
+            &mut driver,
+            &mut closure,
+            generated_paths,
+            normalized,
+        )?;
         let archive_projection = archive_sources
             .as_ref()
             .map(|sources| inputs.selected_native_files(sources))

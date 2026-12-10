@@ -215,18 +215,28 @@ impl<'a> ManifestNamespace<'a> {
             writable.insert(path.clone());
         }
         for output in spec.outputs.values() {
-            if self.object_at(&output.path)?.is_some() {
-                ensure!(
-                    output.kind.is_tree(),
-                    "declared file output already exists in immutable input"
-                );
+            if output.kind.is_tree() && self.object_at(&output.path)?.is_some() {
                 require_directory(&output.path)?;
                 writable.insert(output.path.clone());
-            } else {
-                let parent = parent(&output.path)?;
-                require_directory(&parent)?;
-                writable.insert(parent);
+                continue;
             }
+            let (tree, offset) = self.location(&output.path);
+            let suffix = &output.path.as_bytes()[offset..];
+            ensure!(
+                !suffix.is_empty() && suffix != b"/",
+                "file output cannot replace a mount root"
+            );
+            if let Some(entry) = tree.entries.get(&suffix[1..]) {
+                ensure!(
+                    spec.compiler_result.is_none()
+                        && output.kind == crate::OutputKind::File
+                        && matches!(entry, TreeEntry::File { .. }),
+                    "existing file output is not a regular replacement input"
+                );
+            }
+            let parent = parent(&output.path)?;
+            require_directory(&parent)?;
+            writable.insert(parent);
         }
         let mut result = BTreeSet::new();
         for path in writable {
