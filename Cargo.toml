@@ -208,7 +208,7 @@ dist-tests = ["dist-client", "dist-server"]
 
 [workspace]
 exclude = ["tests/test-crate"]
-members = ["crates/atomic-file", "crates/binary-codec", "crates/bounded-io", "crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/timing", "crates/scheduler-dashboard", "tools/cpu-target-profile"]
+members = ["crates/atomic-file", "crates/binary-codec", "crates/bounded-io", "crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/timing", "crates/scheduler-dashboard", "tools/cpu-target-profile", "tools/release-schema"]
 
 [workspace.package]
 edition = "2024"

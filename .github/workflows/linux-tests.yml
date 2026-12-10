@@ -144,6 +144,18 @@ jobs:
           "$dashboard/sccache" --peer verify-dashboard --assets "$dashboard/pkg"
           cmp "$dashboard/sccache" "$bundle/sccache-linux-x86_64-v2"
 
+      - name: Verify serialization contract changes
+        if: inputs.tier == 'routine' && (github.event_name == 'pull_request' || github.event_name == 'push')
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          fi
+          scripts/ci-release-schema.sh "$BASE_SHA"
+
       - name: Verify test runner environment isolation
         if: inputs.tier == 'routine'
         run: scripts/test-ci-linux-test-suite.sh

@@ -3725,7 +3725,7 @@ fn replace_expired_http_offer(
         .complete_input(ticket, input, offer.ticket)
         .expect_err("old origin commit must not affect the replacement");
     assert!(crate::dist::native::lease_revoked(&error));
-    Ok(replacement)
+    Ok(*replacement)
 }
 
 #[test]

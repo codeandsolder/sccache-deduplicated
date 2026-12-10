@@ -2480,7 +2480,7 @@ fn replace_expired_origin_offer(
             Some(&NativeLeaseRejected::Expired)
         );
     }
-    Ok(replacement)
+    Ok(*replacement)
 }
 
 #[test]
