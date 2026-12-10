@@ -22,6 +22,7 @@ use std::{
 };
 
 mod fix;
+mod retained;
 
 mod destination;
 pub mod runtime_profile;
@@ -446,14 +447,18 @@ fn command_index_with_directory(
     None
 }
 
-fn execution_command(args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Result<Command> {
-    if let Some(fix) = fix::FixInvocation::parse(&args)? {
+fn execution_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Result<Command> {
+    let inherited = env::var_os("CARGO_BUILD_BUILD_DIR");
+    let directory = retained::prepare(&mut args, scratch.is_some(), inherited.as_deref())?;
+    let mut command = if let Some(fix) = fix::FixInvocation::parse(&args)? {
         let mut command = cargo_command(fix.cargo.clone(), scratch)?;
         fix.configure(&mut command)?;
-        Ok(command)
+        command
     } else {
-        cargo_command(args, scratch)
-    }
+        cargo_command(args, scratch)?
+    };
+    retained::configure(&mut command, directory.as_deref());
+    Ok(command)
 }
 
 fn exit_code(status: ExitStatus) -> Result<i32> {
@@ -470,8 +475,8 @@ fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
     #[cfg(feature = "dist-client")]
     {
         if env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
-            // Explicit/inherited build-directory ownership remains with the
-            // caller. Remote compiler routing remains unchanged.
+            // Keep the caller's retention root, partitioned by workspace.
+            // Remote compiler routing remains unchanged.
             return Err(execution_command(args, None)?.exec())
                 .context("execute Cargo with explicit intermediate directory");
         }

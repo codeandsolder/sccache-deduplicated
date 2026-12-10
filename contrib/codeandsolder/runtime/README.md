@@ -92,6 +92,9 @@ only when the lockfile, compiler cfg, dependency semantics and mutable
 workspace observations still match. No global Cargo package-cache lock
 is required. The ordinary Cargo launcher remains distinct during native
 frontend qualification; the native mode does not silently fall back to it.
+The runtime explicitly selects the native primary lease, so generated inputs
+and observable `OUT_DIR` use a stable absolute path in its private `/tmp`.
+Independent nested native invocations still allocate unique leases.
 
 Use `--offline` to remove container networking (the host daemon still
 has its normal authenticated scheduler connection). `--report-actions`
@@ -365,7 +368,13 @@ independent runtime sessions:
 ```sh
 contrib/codeandsolder/runtime/test-stable-cargo sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-stable-cargo
 contrib/codeandsolder/runtime/test-cargo-fix sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-cargo-fix
+contrib/codeandsolder/runtime/test-native-primary sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-native-primary
 ```
+
+The native-primary acceptance verifies all compiler and linker actions hit
+on repeated and relocated generated-source builds, concurrent sessions
+remain isolated, and equal-size source/build-script input changes with
+restored timestamps still produce the new result.
 
 For source-fixing commands, dependency discovery projects Cargo's fix intent
 onto a read-only check graph; the actual fix proxy remains responsible for

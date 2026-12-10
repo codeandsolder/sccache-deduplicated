@@ -109,6 +109,7 @@ enum SelectorValue {
     Directory,
     Manifest,
     Features,
+    TargetDirectory,
     Config,
     Unstable,
     Other,
@@ -123,8 +124,9 @@ fn selector_value(arg: &OsStr) -> Option<(SelectorValue, Option<&OsStr>)> {
             b"manifest-path" => SelectorValue::Manifest,
             b"config" => SelectorValue::Config,
             b"features" => SelectorValue::Features,
-            b"color" | b"jobs" | b"target-dir" | b"profile" | b"message-format"
-            | b"artifact-dir" | b"out-dir" | b"exclude" => SelectorValue::Other,
+            b"target-dir" => SelectorValue::TargetDirectory,
+            b"color" | b"jobs" | b"profile" | b"message-format" | b"artifact-dir" | b"out-dir"
+            | b"exclude" => SelectorValue::Other,
             _ => return None,
         };
         return Some((
@@ -177,24 +179,29 @@ struct Selectors {
     common: Vec<OsString>,
     features: Vec<OsString>,
     informational: bool,
+    target_dir: Option<OsString>,
+    cli_config: bool,
+    end: usize,
 }
 
 impl Selectors {
     fn scan(args: &[OsString]) -> Option<Self> {
         let mut selected = Self::default();
-        let mut remaining = args.iter().peekable();
+        let mut remaining = args.iter().enumerate().peekable();
         if remaining
             .peek()
-            .is_some_and(|arg| arg.as_bytes().starts_with(b"+"))
+            .is_some_and(|(_, arg)| arg.as_bytes().starts_with(b"+"))
         {
-            selected.toolchain = remaining.next().cloned();
+            selected.toolchain = remaining.next().map(|(_, arg)| arg.clone());
         }
-        while let Some(arg) = remaining.next() {
+        selected.end = args.len();
+        while let Some((index, arg)) = remaining.next() {
             if arg == "--" {
+                selected.end = index;
                 break;
             }
             if let Some((flag, inline)) = selector_value(arg) {
-                let value = inline.or_else(|| remaining.next().map(OsString::as_os_str))?;
+                let value = inline.or_else(|| remaining.next().map(|(_, arg)| arg.as_os_str()))?;
                 match flag {
                     SelectorValue::Directory => selected.directories.push(value.to_owned()),
                     SelectorValue::Manifest => selected.manifest = Some(PathBuf::from(value)),
@@ -204,7 +211,9 @@ impl Selectors {
                         value,
                         inline.is_some(),
                     ),
+                    SelectorValue::TargetDirectory => selected.target_dir = Some(value.to_owned()),
                     SelectorValue::Config => {
+                        selected.cli_config = true;
                         push_selector(&mut selected.common, "--config", value, inline.is_some());
                     }
                     SelectorValue::Unstable => {
@@ -240,6 +249,39 @@ impl Selectors {
 
     fn directory(&self) -> Result<PathBuf> {
         resolve_project_directory(&self.directories, self.manifest.as_deref())
+    }
+}
+
+pub(super) struct DirectoryQueries {
+    pub(super) metadata: Vec<OsString>,
+    pub(super) config: Vec<OsString>,
+    pub(super) target_dir: Option<OsString>,
+    pub(super) end: usize,
+    pub(super) cli_config: bool,
+}
+
+pub(super) fn directory_queries(args: &[OsString]) -> Result<Option<DirectoryQueries>> {
+    let Some(command) = command_index(args) else {
+        return Ok(None);
+    };
+    match args[command].to_str() {
+        Some("run" | "r") => run::directory_queries(args, command),
+        Some(
+            "build" | "b" | "check" | "c" | "test" | "t" | "bench" | "clippy" | "doc" | "rustdoc"
+            | "rustc" | "fix" | "clean" | "metadata" | "nextest",
+        ) => Ok(Selectors::scan(args)
+            .filter(|selected| !selected.informational)
+            .map(|selected| {
+                let (metadata, config) = selected.queries();
+                DirectoryQueries {
+                    metadata,
+                    config,
+                    target_dir: selected.target_dir,
+                    end: selected.end,
+                    cli_config: selected.cli_config,
+                }
+            })),
+        _ => Ok(None),
     }
 }
 
