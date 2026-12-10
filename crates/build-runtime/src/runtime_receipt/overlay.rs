@@ -15,7 +15,9 @@ use anyhow::{Context, Result, ensure};
 pub enum PathKind {
     Directory,
     File,
+    CharacterDevice,
     Symlink(Vec<u8>),
+    MagicLink(Vec<u8>),
 }
 
 impl PathKind {
@@ -50,6 +52,12 @@ pub struct RuntimeNode {
     inode: Inode,
 }
 
+impl RuntimeNode {
+    pub(super) fn same_inode(&self, other: &Self) -> bool {
+        self.inode == other.inode
+    }
+}
+
 impl NamespaceEntry for PathKind {
     fn is_directory(&self) -> bool {
         matches!(self, Self::Directory)
@@ -57,9 +65,13 @@ impl NamespaceEntry for PathKind {
 
     fn symlink_target(&self) -> Option<&[u8]> {
         match self {
-            Self::Symlink(target) => Some(target),
+            Self::Symlink(target) | Self::MagicLink(target) => Some(target),
             _ => None,
         }
+    }
+
+    fn is_magic_link(&self) -> bool {
+        matches!(self, Self::MagicLink(_))
     }
 }
 
@@ -70,6 +82,10 @@ impl NamespaceEntry for RuntimeNode {
 
     fn symlink_target(&self) -> Option<&[u8]> {
         self.kind.symlink_target()
+    }
+
+    fn is_magic_link(&self) -> bool {
+        self.kind.is_magic_link()
     }
 }
 
@@ -102,6 +118,8 @@ enum Change {
 pub struct RuntimeOverlay<'a> {
     baseline: &'a ManifestNamespace<'a>,
     changes: Vec<Change>,
+    #[cfg(target_os = "linux")]
+    process_links: std::collections::BTreeMap<BuildPath, Vec<u8>>,
 }
 
 impl<'a> RuntimeOverlay<'a> {
@@ -110,7 +128,19 @@ impl<'a> RuntimeOverlay<'a> {
         Self {
             baseline,
             changes: Vec::new(),
+            #[cfg(target_os = "linux")]
+            process_links: std::collections::BTreeMap::new(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn process_links(&mut self, links: &[super::ProcessLink]) {
+        self.process_links.clear();
+        self.process_links.extend(
+            links
+                .iter()
+                .map(|link| (link.name.clone(), link.target.as_bytes().to_vec())),
+        );
     }
 
     /// Inspect a canonical name after all preceding runtime mutations.
@@ -150,6 +180,20 @@ impl<'a> RuntimeOverlay<'a> {
                 }
                 _ => {}
             }
+        }
+        #[cfg(target_os = "linux")]
+        if super::kernel::mounted(&path) {
+            let kind = self.process_links.get(&path).map_or_else(
+                || super::kernel::fixed_entry(&path),
+                |target| Some(PathKind::MagicLink(target.clone())),
+            );
+            return Ok(kind.map_or(PathState::PrivateAbsent, |kind| {
+                PathState::Present(RuntimeNode {
+                    origin: None,
+                    inode: Inode::Immutable(path),
+                    kind,
+                })
+            }));
         }
         match self.baseline.object_identity_at(&path)? {
             Some((object, inode)) => Ok(PathState::Present(RuntimeNode {
@@ -292,7 +336,7 @@ mod tests {
     #[test]
     fn moved_caller_directory_keeps_unseen_children_in_its_original_namespace() -> Result<()> {
         let manifest = fixture()?;
-        let baseline = ManifestNamespace::new(&manifest, Default::default())?;
+        let baseline = ManifestNamespace::new(&manifest, std::collections::BTreeMap::new())?;
         let mut overlay = RuntimeOverlay::new(&baseline);
         overlay.rename(path(b"/caller")?, path(b"/moved")?, false)?;
         assert_eq!(
@@ -328,7 +372,7 @@ mod tests {
     #[test]
     fn generated_links_and_renames_keep_topology_and_hardlink_identity() -> Result<()> {
         let manifest = fixture()?;
-        let baseline = ManifestNamespace::new(&manifest, Default::default())?;
+        let baseline = ManifestNamespace::new(&manifest, std::collections::BTreeMap::new())?;
         let mut overlay = RuntimeOverlay::new(&baseline);
         overlay.rename(path(b"/caller/file")?, path(b"/caller/linked")?, false)?;
         assert!(matches!(

@@ -978,21 +978,16 @@ impl NativeCompilerClient {
                             DependencyDecision::Link(Box::new(command))
                         }
                         DependencyRequest::Runtime(receipt) => {
-                            if current.spec.root.id != attempt_root {
+                            let decision = if current.spec.root.id == attempt_root {
+                                runtime_dependencies::resolve(&mut current, Some(&native), receipt)?
+                            } else {
                                 // A live linker expanded the root during this
                                 // attempt. Only the next whole execution sees
                                 // the same immutable namespace throughout.
-                                attempt_root = current.spec.root.id;
                                 DependencyDecision::Retry
-                            } else {
-                                let decision = runtime_dependencies::resolve(
-                                    &mut current,
-                                    Some(&native),
-                                    receipt,
-                                )?;
-                                attempt_root = current.spec.root.id;
-                                decision
-                            }
+                            };
+                            attempt_root = current.spec.root.id;
+                            decision
                         }
                     };
                     let evidence = match decision {

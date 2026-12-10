@@ -11,8 +11,8 @@ use super::{
 use crate::{
     BuildPath, Checkpoint,
     runtime_receipt::{
-        DirectoryEntry, LookupKind, LookupOutcome, MutationKind, ObservedPath, RuntimeObservation,
-        RuntimeReceipt,
+        DirectoryEntry, LookupKind, LookupOutcome, MutationKind, ObservedPath, ProcessLink,
+        RuntimeObservation, RuntimeReceipt,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -115,6 +115,7 @@ enum CallKind {
 
 pub(super) struct Call {
     kind: CallKind,
+    process_links: Result<Vec<ProcessLink>>,
 }
 
 fn path_bytes(path: &Path) -> Result<ObservedPath> {
@@ -292,6 +293,127 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
     }
 }
 
+// The observer is outside the sandbox PID namespace. Resolve magic
+// links using the stopped tracee's proc entry, not our own /proc/self.
+// Ordinary paths need no additional witness. A kernel probe that refuses
+// symlinks cheaply establishes that no indirect alias could be traversed.
+// Otherwise walk the actual namespace with the same component resolver
+// used by the origin. This also handles caller/generated symlinks into procfs.
+fn process_links(pid: Pid, path: &Path, kind: &LookupKind) -> Result<Vec<ProcessLink>> {
+    use crate::runtime_receipt::{
+        kernel,
+        namespace::{ResolutionPolicy, resolve_path},
+        overlay::PathKind,
+        validation::lookup_policy,
+    };
+    let root = open(
+        format!("/proc/{pid}/root"),
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let policy = lookup_policy(kind).unwrap_or_else(|_| ResolutionPolicy::ordinary(true));
+    let bytes = path.as_os_str().as_bytes();
+    let kernel_component = bytes
+        .split(|byte| *byte == b'/')
+        .any(|name| matches!(name, b"proc" | b"dev"));
+    if !kernel_component {
+        let flags = OFlags::PATH
+            | OFlags::CLOEXEC
+            | if policy.follow_final {
+                OFlags::empty()
+            } else {
+                OFlags::NOFOLLOW
+            };
+        let probe = openat2(
+            &root,
+            path,
+            flags,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_SYMLINKS,
+        );
+        if !matches!(probe, Err(rustix::io::Errno::LOOP)) {
+            return Ok(Vec::new());
+        }
+        // Common ordinary symlinks (e.g. /lib -> /usr/lib) are still
+        // handled entirely by origin replay if the kernel can reach
+        // the name without traversing a magic link.
+        if let Ok(fd) = openat2(
+            &root,
+            path,
+            flags,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        ) && rustix::fs::fstatfs(&fd)?.f_type != rustix::fs::PROC_SUPER_MAGIC
+        {
+            return Ok(Vec::new());
+        }
+    }
+
+    let mut links = std::collections::BTreeMap::new();
+    resolve_path(&path_bytes(path)?, policy, |logical| {
+        if kernel::process_link_name(logical) {
+            let suffix = logical
+                .as_bytes()
+                .strip_prefix(b"/proc/self/")
+                .or_else(|| logical.as_bytes().strip_prefix(b"/proc/thread-self/"))
+                .context("invalid process-local link")?;
+            let physical =
+                Path::new(&format!("/proc/{pid}")).join(std::ffi::OsStr::from_bytes(suffix));
+            let target = match fs::read_link(physical) {
+                Ok(target) if target.is_absolute() => target,
+                Ok(_) => return Ok(None), // non-filesystem descriptor
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let target = if suffix == b"root" {
+                PathBuf::from("/")
+            } else {
+                target
+            };
+            let target = path_bytes(&target)?;
+            links.insert(logical.clone(), target.clone());
+            return Ok(Some(PathKind::MagicLink(target.as_bytes().to_vec())));
+        }
+        if kernel::mounted(logical) {
+            return Ok(kernel::fixed_entry(logical));
+        }
+        let name = Path::new(std::ffi::OsStr::from_bytes(logical.as_bytes()));
+        let fd = match openat2(
+            &root,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        ) {
+            Ok(fd) => fd,
+            Err(
+                rustix::io::Errno::NOENT
+                | rustix::io::Errno::NOTDIR
+                | rustix::io::Errno::ACCES
+                | rustix::io::Errno::LOOP,
+            ) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let file = File::from(fd);
+        let metadata = file.metadata()?;
+        Ok(if metadata.is_dir() {
+            Some(PathKind::Directory)
+        } else if metadata.is_file() {
+            Some(PathKind::File)
+        } else if metadata.is_symlink() {
+            Some(PathKind::Symlink(
+                rustix::fs::readlinkat(&file, "", Vec::new())?.into_bytes(),
+            ))
+        } else {
+            None
+        })
+    })?;
+    Ok(links
+        .into_iter()
+        .map(|(name, target)| ProcessLink { name, target })
+        .collect())
+}
+
 pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
     let args = SyscallArguments(raw);
     let number = libc::c_long::try_from(number)?;
@@ -334,8 +456,15 @@ pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
                 (operation, path, flags, CallKind::Lookup(kind))
             },
         );
+    let process_links = match (&path, &kind) {
+        (Ok(Some(path)), CallKind::Lookup(kind)) => process_links(pid, path, kind),
+        _ => Ok(Vec::new()),
+    };
     Ok(Pending {
-        runtime: Some(Call { kind }),
+        runtime: Some(Call {
+            kind,
+            process_links,
+        }),
         operation,
         path,
         flags,
@@ -544,6 +673,7 @@ impl Receipt {
                 path,
                 kind,
                 outcome,
+                process_links: call.process_links?,
             }),
             CallKind::Directory { buffer, format } if !failed => {
                 let bytes = self.read_tracee(pid, buffer, usize::try_from(result)?)?;
@@ -558,6 +688,7 @@ impl Receipt {
                 path,
                 kind: LookupKind::Enumerate,
                 outcome,
+                process_links: call.process_links?,
             }),
             CallKind::Mutation { kind, target } => {
                 let target = target?.as_deref().map(path_bytes).transpose()?;

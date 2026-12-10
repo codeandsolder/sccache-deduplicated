@@ -57,6 +57,9 @@ pub enum LookupFailure {
 pub trait NamespaceEntry {
     fn is_directory(&self) -> bool;
     fn symlink_target(&self) -> Option<&[u8]>;
+    fn is_magic_link(&self) -> bool {
+        false
+    }
 }
 
 impl NamespaceEntry for ManifestObject<'_> {
@@ -95,6 +98,7 @@ pub struct ResolutionPolicy<'a> {
     pub follow_final: bool,
     pub boundary: Option<Boundary<'a>>,
     pub no_symlinks: bool,
+    pub no_magic_links: bool,
 }
 
 impl ResolutionPolicy<'_> {
@@ -104,6 +108,7 @@ impl ResolutionPolicy<'_> {
             follow_final,
             boundary: None,
             no_symlinks: false,
+            no_magic_links: false,
         }
     }
 }
@@ -335,7 +340,10 @@ pub fn resolve_path<T: NamespaceEntry>(
             && (policy.follow_final || !pending.is_empty())
         {
             followed += 1;
-            if followed > 40 || policy.no_symlinks {
+            if followed > 40
+                || policy.no_symlinks
+                || (policy.no_magic_links && found.is_magic_link())
+            {
                 return Ok(NamespaceLookup::Failed {
                     path: current,
                     reason: LookupFailure::SymlinkLoop,
@@ -433,7 +441,7 @@ mod tests {
             (b"base/link", link(b"/inside")),
             (b"base/escape", link(b"../outside")),
         ])?;
-        let ns = ManifestNamespace::new(&root, Default::default())?;
+        let ns = ManifestNamespace::new(&root, BTreeMap::new())?;
         let base = BuildPath::new(b"/base".to_vec())?;
         let lookup = |operand: &[u8], policy| -> Result<_> {
             resolve_path(&ObservedPath::new(operand.to_vec())?, policy, |path| {

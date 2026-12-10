@@ -2222,3 +2222,119 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
+fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() -> Result<()> {
+    use crate::runtime_receipt::{
+        RuntimeObservation,
+        namespace::ManifestNamespace,
+        overlay::PathKind,
+        validation::{CallerEntry, CallerNamespace, Validation, reconcile},
+    };
+    struct Caller {
+        missing: bool,
+    }
+    impl CallerNamespace for Caller {
+        fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+            ensure!(
+                !path.within(b"/proc") && !path.within(b"/dev"),
+                "kernel name consulted caller"
+            );
+            Ok(if self.missing && path.as_bytes() == b"/src/selected" {
+                CallerEntry::Present(PathKind::File)
+            } else {
+                CallerEntry::Absent
+            })
+        }
+        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let root = shell_root_with_tools(&store, &["/bin/sh", "/usr/bin/readlink"])?;
+    let mut manifest = store
+        .lookup_tree(root)?
+        .context("missing initial tree")?
+        .manifest()
+        .clone();
+    manifest.entries.insert(
+        TreePath::new(b"src/alias".to_vec())?,
+        TreeEntry::Symlink {
+            target: b"/proc/self/cwd/selected".to_vec(),
+            modified: metadata(0o755).modified,
+        },
+    );
+    let root = store.publish_tree(&manifest, Vec::new())?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        root,
+        ContentId::of(b"process alias"),
+        br#"/usr/bin/readlink /proc/self/exe > /dev/null || exit 4; if test -f alias; then IFS= read -r value < alias; else value=missing; fi; printf '%s' "$value" > /out/nested/object"#,
+    )?;
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    for missing in [true, false] {
+        let leases = acquire_execution_inputs(&spec, &store)?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let mut caller = Caller { missing };
+        let result = execute_observed(
+            &spec,
+            &store,
+            &policy,
+            &leases,
+            || Ok(()),
+            |_| {},
+            ObservationAttempt {
+                metadata_limit: 8 << 20,
+                linker: None,
+                approve: &mut |status, receipt, _| {
+                    ensure!(status.success(), "process alias fixture failed");
+                    assert!(receipt.observations.iter().any(|observation| matches!(observation,
+                        RuntimeObservation::Lookup { process_links, .. }
+                        if process_links.iter().any(|link| link.name.as_bytes() == b"/proc/self/exe")
+                    )));
+                    assert!(receipt.observations.iter().any(|observation| matches!(observation,
+                        RuntimeObservation::Lookup { path, process_links, .. }
+                        if path.as_bytes() == b"/src/alias" &&
+                            process_links.iter().any(|link| link.name.as_bytes() == b"/proc/self/cwd")
+                    )));
+                    let decision = reconcile(&ns, &mut caller, &receipt)?;
+                    assert_eq!(decision == Validation::Retry, missing);
+                    Ok(!missing)
+                },
+            },
+        )?;
+        if missing {
+            assert!(result.is_none());
+            let blob = store.stage(&b"alias-selected\n"[..])?;
+            manifest.entries.insert(
+                TreePath::new(b"src/selected".to_vec())?,
+                TreeEntry::File {
+                    blob: blob.reference(),
+                    metadata: metadata(0o644),
+                },
+            );
+            let extended = store.publish_tree(&manifest, vec![blob])?;
+            spec.root = ExecutionRoot {
+                id: extended,
+                recipe: TreeRecipe::union(metadata(0o755), [extended]),
+            };
+        } else {
+            let result = result.context("missing verified result")?;
+            let manifest = result.successful_result().context("unsuccessful result")?;
+            let mut bytes = Vec::new();
+            result
+                .open_blob(manifest.outputs["object"].test_file_blob().id)?
+                .read_to_end(&mut bytes)?;
+            assert_eq!(bytes, b"alias-selected");
+        }
+    }
+    Ok(())
+}

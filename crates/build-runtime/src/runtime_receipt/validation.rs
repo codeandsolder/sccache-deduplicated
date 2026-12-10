@@ -50,6 +50,7 @@ struct Reconciliation<'a, C> {
     discovered: BTreeMap<BuildPath, CallerEntry>,
     enumerated: BTreeSet<BuildPath>,
     extended: bool,
+    executed_images: Vec<RuntimeNode>,
 }
 
 impl<C: CallerNamespace> Reconciliation<'_, C> {
@@ -158,7 +159,8 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
             let kind = match node.kind {
                 PathKind::Directory => libc::DT_DIR,
                 PathKind::File => libc::DT_REG,
-                PathKind::Symlink(_) => libc::DT_LNK,
+                PathKind::Symlink(_) | PathKind::MagicLink(_) => libc::DT_LNK,
+                PathKind::CharacterDevice => libc::DT_CHR,
             };
             ensure!(
                 entry.kind == 0 || entry.kind == kind,
@@ -299,7 +301,37 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 path,
                 kind,
                 outcome,
-            } => self.lookup_observation(path, kind, outcome),
+                process_links,
+            } => {
+                self.overlay.process_links(process_links);
+                // A magic link target must be an admitted or generated
+                // namespace object, not an arbitrary worker-host filename.
+                for link in process_links {
+                    let (_, target) = self.present(&link.target, true)?;
+                    let name = link.name.as_bytes();
+                    if name.ends_with(b"/exe") {
+                        ensure!(
+                            self.executed_images
+                                .iter()
+                                .any(|image| image.same_inode(&target)),
+                            "process executable link does not refer to an observed image"
+                        );
+                    } else if name.ends_with(b"/cwd") {
+                        ensure!(
+                            target.kind.is_directory(),
+                            "process cwd link is not a directory"
+                        );
+                    } else if name.ends_with(b"/root") {
+                        ensure!(
+                            link.target.as_bytes() == b"/",
+                            "process root link escaped the execution root"
+                        );
+                    }
+                }
+                let result = self.lookup_observation(path, kind, outcome);
+                self.overlay.process_links(&[]);
+                result
+            }
             RuntimeObservation::Directory { path, entries, .. } => self.directory(path, entries),
             RuntimeObservation::Mutation {
                 path,
@@ -313,6 +345,7 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 chain,
                 interpreter,
             } => {
+                let (_, installed) = self.present(image, true)?;
                 for executable in chain.iter().chain([path, image]).chain(interpreter.iter()) {
                     let (_, node) = self.present(executable, true)?;
                     ensure!(
@@ -320,6 +353,7 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                         "executed dependency is not a regular file"
                     );
                 }
+                self.executed_images.push(installed);
                 Ok(())
             }
         }
@@ -349,7 +383,7 @@ fn final_name(path: &ObservedPath) -> Result<&[u8]> {
     Ok(name)
 }
 
-fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
+pub(crate) fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
     let follow = match kind {
         LookupKind::Open { flags, .. } => {
             flags & libc::O_NOFOLLOW as u64 == 0
@@ -384,6 +418,9 @@ fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
             "unmodeled openat2 resolution policy"
         );
         policy.no_symlinks = resolve & libc::RESOLVE_NO_SYMLINKS != 0;
+        policy.no_magic_links = resolve
+            & (libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_BENEATH | libc::RESOLVE_IN_ROOT)
+            != 0;
         policy.boundary = match boundary {
             Some(path) if resolve & libc::RESOLVE_IN_ROOT != 0 => Some(Boundary::Rooted(path)),
             Some(path) if resolve & libc::RESOLVE_BENEATH != 0 => Some(Boundary::Beneath(path)),
@@ -510,6 +547,7 @@ pub fn reconcile(
         discovered: BTreeMap::new(),
         enumerated: BTreeSet::new(),
         extended: false,
+        executed_images: Vec::new(),
     };
     for observation in &receipt.observations {
         replay
@@ -617,11 +655,12 @@ mod tests {
         Ok(RuntimeObservation::Lookup {
             path: operand(path)?,
             kind: LookupKind::Open {
-                flags: flags as u64,
+                flags: u64::try_from(flags)?,
                 resolve: 0,
                 boundary: None,
             },
             outcome,
+            process_links: Vec::new(),
         })
     }
 
@@ -635,7 +674,7 @@ mod tests {
     #[test]
     fn search_shadowing_appears_even_when_the_original_selection_is_unchanged() -> Result<()> {
         let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, Default::default())?;
+        let ns = ManifestNamespace::new(&manifest, std::collections::BTreeMap::new())?;
         let receipt = receipt(vec![
             open(
                 b"/src/nested/selected",
@@ -666,7 +705,7 @@ mod tests {
     #[test]
     fn generated_directory_is_not_an_origin_inventory() -> Result<()> {
         let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, Default::default())?;
+        let ns = ManifestNamespace::new(&manifest, std::collections::BTreeMap::new())?;
         let directory = operand(b"/tmp/generated")?;
         let receipt = receipt(vec![
             RuntimeObservation::Mutation {
@@ -715,7 +754,7 @@ mod tests {
     #[test]
     fn enumeration_extends_only_immediate_caller_membership() -> Result<()> {
         let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, Default::default())?;
+        let ns = ManifestNamespace::new(&manifest, std::collections::BTreeMap::new())?;
         let receipt = receipt(vec![RuntimeObservation::Directory {
             path: operand(b"/src")?,
             entries: vec![],

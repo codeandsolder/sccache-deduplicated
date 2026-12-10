@@ -363,7 +363,7 @@ impl AssemblyDiscovery<'_> {
         match inline_assembler_file_dependencies(&bytes, self.cwd, &directories) {
             Ok(paths) => graph.inputs.extend(paths),
             Err(error) => {
-                debug!("defer inline assembler dependency discovery to execution: {error:#}")
+                debug!("defer inline assembler dependency discovery to execution: {error:#}");
             }
         }
         Ok(())

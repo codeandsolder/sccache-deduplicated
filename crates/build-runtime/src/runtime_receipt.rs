@@ -7,6 +7,7 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod kernel;
 pub mod namespace;
 pub mod overlay;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
@@ -93,6 +94,7 @@ pub enum RuntimeObservation {
         path: ObservedPath,
         kind: LookupKind,
         outcome: LookupOutcome,
+        process_links: Vec<ProcessLink>,
     },
     Directory {
         path: ObservedPath,
@@ -112,6 +114,15 @@ pub enum RuntimeObservation {
         chain: Vec<ObservedPath>,
         interpreter: Option<ObservedPath>,
     },
+}
+
+/// Process-local kernel links are supplied by the actual stopped tracee,
+/// never by the caller's procfs. Both aliases and their logical targets
+/// participate in ordinary namespace traversal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessLink {
+    pub name: crate::BuildPath,
+    pub target: ObservedPath,
 }
 
 /// Ordered runtime evidence. Only a completed tracer can construct this
@@ -138,7 +149,19 @@ impl RuntimeReceipt {
                     );
                     executed = true;
                 }
-                RuntimeObservation::Lookup { kind, outcome, .. } => {
+                RuntimeObservation::Lookup {
+                    kind,
+                    outcome,
+                    process_links,
+                    ..
+                } => {
+                    let mut names = std::collections::BTreeSet::new();
+                    for link in process_links {
+                        ensure!(
+                            kernel::process_link_name(&link.name) && names.insert(&link.name),
+                            "invalid process-local link"
+                        );
+                    }
                     outcome.validate()?;
                     if let LookupOutcome::Success { resolved, link } = outcome {
                         ensure!(
