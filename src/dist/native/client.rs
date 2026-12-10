@@ -136,7 +136,7 @@ impl InputBlob {
         let outcome = upload(self.clone());
         if outcome
             .as_ref()
-            .is_err_and(|error| error.is::<crate::build_runtime::LocalUploadError>())
+            .is_err_and(anyhow::Error::is::<crate::build_runtime::LocalUploadError>)
         {
             // A failed producer cannot be safely drained or replayed. End
             // this input exchange rather than reading the broken source again.
@@ -1898,7 +1898,7 @@ mod input_blob_tests {
     }
 
     #[test]
-    fn broken_framed_source_is_not_drained_again() -> Result<()> {
+    fn broken_framed_source_is_not_drained_again() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Broken(Arc<AtomicUsize>);
         impl Read for Broken {
@@ -1918,7 +1918,6 @@ mod input_blob_tests {
             .expect_err("failed framed producer is terminal");
         assert!(error.is::<crate::build_runtime::LocalUploadError>());
         assert_eq!(reads.load(Ordering::Relaxed), 1);
-        Ok(())
     }
 
     #[test]

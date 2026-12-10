@@ -1512,17 +1512,19 @@ fn retryable_transport_error(error: &anyhow::Error) -> bool {
         return false;
     }
     if let Some(error) = error.downcast_ref::<wreq::Error>() {
-        return match error.status() {
-            Some(status) => matches!(
-                status,
-                http::StatusCode::REQUEST_TIMEOUT
-                    | http::StatusCode::TOO_MANY_REQUESTS
-                    | http::StatusCode::BAD_GATEWAY
-                    | http::StatusCode::SERVICE_UNAVAILABLE
-                    | http::StatusCode::GATEWAY_TIMEOUT
-            ),
-            None => interrupted_http(error),
-        };
+        return error.status().map_or_else(
+            || interrupted_http(error),
+            |status| {
+                matches!(
+                    status,
+                    http::StatusCode::REQUEST_TIMEOUT
+                        | http::StatusCode::TOO_MANY_REQUESTS
+                        | http::StatusCode::BAD_GATEWAY
+                        | http::StatusCode::SERVICE_UNAVAILABLE
+                        | http::StatusCode::GATEWAY_TIMEOUT
+                )
+            },
+        );
     }
     error.downcast_ref::<io::Error>().is_some_and(|error| {
         matches!(
