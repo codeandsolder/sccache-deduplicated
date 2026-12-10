@@ -213,7 +213,7 @@ The managed Cargo launcher selects the repository containing an explicit
 non-Cargo command can select its declaration with `--project-dir DIR`.
 
 For normal Cargo compilation commands (build, check, test, run, bench,
-clippy, doc, rustdoc and rustc, including built-in aliases), the selected
+clippy, fix, doc, rustdoc and rustc, including built-in aliases), the selected
 nightly Cargo first emits its unit graph without executing build scripts.
 Only packages in that graph contribute declarations, including transitive
 path and Git dependencies, build dependencies and selected test dependencies.
@@ -364,4 +364,12 @@ independent runtime sessions:
 
 ```sh
 contrib/codeandsolder/runtime/test-stable-cargo sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-stable-cargo
+contrib/codeandsolder/runtime/test-cargo-fix sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-cargo-fix
 ```
+
+For source-fixing commands, dependency discovery projects Cargo's fix intent
+onto a read-only check graph; the actual fix proxy remains responsible for
+applying suggestions. Its primary-unit compiler calls use the managed
+workspace wrapper, and nested wrappers collapse to one managed action.
+The real-runtime fix acceptance checks source edits and primary-unit action
+receipts for both Rust and Clippy.

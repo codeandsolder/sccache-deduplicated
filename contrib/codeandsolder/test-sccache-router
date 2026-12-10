@@ -15,8 +15,11 @@ printf 'arg=<%s>\n' "$@"
 EOF
 cat >"$root/bin/rustup" <<'EOF'
 #!/usr/bin/env bash
-[[ "$*" == 'which rustc' ]]
-printf '/fixture/toolchain/rustc\n'
+case "$*" in
+    'which rustc') printf '/fixture/toolchain/rustc\n' ;;
+    'which clippy-driver') printf '/fixture/toolchain/clippy-driver\n' ;;
+    *) exit 1 ;;
+esac
 EOF
 cat >"$root/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
@@ -67,6 +70,19 @@ touch "$root/toolchain/bin/rustc" "$root/toolchain/bin/clippy-driver" "$root/too
 for compiler in rustc clippy-driver sccache-clippy-driver; do
     output="$(CARGO_TARGET_DIR="$root/target" route compiler 1000 "$root/campaign/rustup/nightly/bin/$compiler" --version)"
     rg -Fxq "arg=<$root/toolchain/bin/$compiler>" <<<"$output"
+done
+# Primary fix units call only the workspace wrapper; other workspace
+# units traverse both wrappers. Both must submit exactly one compiler.
+for kind in rustc clippy; do
+    wrapper="$root/bin/sccache-fix-$kind"
+    expected=('/fixture/toolchain/rustc')
+    if [[ "$kind" == clippy ]]; then
+        expected=('/fixture/toolchain/clippy-driver' 'rustc')
+    fi
+    direct="$(CARGO_TARGET_DIR="$root/target" route "fix-$kind" 1000 rustc '--crate-name' 'fixture')"
+    nested="$(CARGO_TARGET_DIR="$root/target" RUSTC_WORKSPACE_WRAPPER="$wrapper" route compiler 1000 "$wrapper" rustc '--crate-name' 'fixture')"
+    [[ "$direct" == "$nested" ]]
+    [[ "$direct" == "$(printf 'uds=%s port= canonical=1 start=0 no_auto=1\n' "$root/listener.sock"; printf 'arg=<%s>\n' "${expected[@]}" '--crate-name' 'fixture')" ]]
 done
 output="$(route public 1000 rustc --version)"
 rg -Fxq 'arg=<rustc>' <<<"$output"

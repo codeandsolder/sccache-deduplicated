@@ -1,6 +1,7 @@
 //! Resolve the executable selected by Cargo run before asking Cargo for a build graph.
 //! Unlike `cargo run --unit-graph`, `cargo build --unit-graph` does not attempt
 //! to launch a binary after emitting the graph.
+use super::super::command_index;
 use super::{Discovery, json, queries};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
@@ -289,37 +290,6 @@ impl RunArgs {
     }
 }
 
-/// Locate a command after Cargo's global options (including their operands).
-pub(super) fn command_index(args: &[OsString]) -> Option<usize> {
-    let mut index = usize::from(
-        args.first()
-            .and_then(|a| a.to_str())
-            .is_some_and(|a| a.starts_with('+')),
-    );
-    while let Some(value) = args.get(index)?.to_str() {
-        if value == "--" {
-            return None;
-        }
-        if !value.starts_with('-') {
-            return Some(index);
-        }
-        if matches!(value, "--config" | "--color") {
-            index += 1;
-        } else if let Some(shorts) = value.strip_prefix('-').filter(|s| !s.starts_with('-')) {
-            // In a short-option cluster, -C/-Z consume the remainder or the
-            // next argv element; a value must not be mistaken for a command.
-            if let Some((offset, flag)) =
-                shorts.char_indices().find(|(_, c)| matches!(c, 'C' | 'Z'))
-                && offset + flag.len_utf8() == shorts.len()
-            {
-                index += 1;
-            }
-        }
-        index += 1;
-    }
-    None
-}
-
 fn parse(args: &[OsString], command: usize) -> Result<RunArgs> {
     let toolchain = args
         .first()
@@ -384,114 +354,12 @@ pub(super) fn plan(args: &[OsString], command: usize) -> Result<Option<Discovery
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{fixture, repository_toolchain, request};
     use super::*;
     use crate::cargo_launcher::runtime_profile::{
         Graph, collect, configuration, host_platform, inventory,
     };
-    use std::{fs, path::Path};
-
-    fn write(root: &Path, path: &str, body: &str) -> Result<()> {
-        let path = root.join(path);
-        fs::create_dir_all(path.parent().context("missing fixture parent")?)?;
-        fs::write(path, body)?;
-        Ok(())
-    }
-
-    fn fixture(root: &Path) -> Result<()> {
-        write(
-            root,
-            "Cargo.toml",
-            r#"
-[workspace]
-members = ["app", "single", "ambiguous"]
-default-members = ["app"]
-exclude = ["optional", "dev"]
-resolver = "3"
-"#,
-        )?;
-        write(
-            root,
-            "app/Cargo.toml",
-            r#"
-[package]
-name = "app"
-version = "0.1.0"
-edition = "2024"
-default-run = "second"
-[features]
-extra = ["dep:optional"]
-[dependencies]
-optional = { path = "../optional", optional = true }
-[dev-dependencies]
-dev = { path = "../dev" }
-[[bin]]
-name = "second"
-path = "src/bin/second.rs"
-required-features = ["extra"]
-[[example]]
-name = "library"
-path = "examples/library.rs"
-crate-type = ["lib"]
-"#,
-        )?;
-        for path in [
-            "app/src/main.rs",
-            "app/src/bin/second.rs",
-            "app/examples/demo.rs",
-            "single/src/main.rs",
-            "ambiguous/src/main.rs",
-            "ambiguous/src/bin/other.rs",
-        ] {
-            write(
-                root,
-                path,
-                "fn main() { panic!(\"graph discovery must not execute a binary\"); }",
-            )?;
-        }
-        write(root, "app/examples/library.rs", "")?;
-        for name in ["single", "ambiguous", "optional", "dev"] {
-            write(
-                root,
-                &format!("{name}/Cargo.toml"),
-                &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
-            )?;
-        }
-        for name in ["optional", "dev"] {
-            write(root, &format!("{name}/src/lib.rs"), "")?;
-            write(
-                root,
-                &format!("{name}/.sccache-runtime-packages"),
-                &format!("lib{name}-dev\n"),
-            )?;
-        }
-        // A selected build script is in the graph but must never execute.
-        write(
-            root,
-            "app/build.rs",
-            "fn main() { panic!(\"graph discovery must not build\"); }",
-        )?;
-        Ok(())
-    }
-
-    fn repository_toolchain() -> Result<OsString> {
-        let pin: toml::Value = toml::from_str(include_str!("../../../rust-toolchain.toml"))?;
-        let channel = pin
-            .get("toolchain")
-            .and_then(|toolchain| toolchain.get("channel"))
-            .and_then(toml::Value::as_str)
-            .context("missing repository toolchain channel")?;
-        Ok(format!("+{channel}").into())
-    }
-
-    fn request(root: &Path, command: &str, extra: &[&str]) -> Result<Vec<OsString>> {
-        let mut args = vec![repository_toolchain()?];
-        args.extend(
-            ["--color", "never", command, "--offline", "--manifest-path"].map(OsString::from),
-        );
-        args.push(root.join("Cargo.toml").into_os_string());
-        args.extend(extra.iter().map(OsString::from));
-        Ok(args)
-    }
+    use std::path::Path;
 
     fn compare(
         root: &Path,
