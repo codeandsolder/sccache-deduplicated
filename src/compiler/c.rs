@@ -4469,7 +4469,9 @@ impl CToolchainPackager {
         )?;
         if self.kind == CCompilerKind::Gcc {
             let frontend = match language {
-                Language::Assembler | Language::AssemblerToPreprocess => None,
+                // Raw assembly bypasses the frontend; assembly-with-cpp
+                // actually executes cc1 during preprocessing and replay.
+                Language::Assembler => None,
                 Language::Cxx
                 | Language::CxxHeader
                 | Language::CxxPreprocessed
