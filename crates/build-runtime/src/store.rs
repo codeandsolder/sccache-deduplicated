@@ -2443,13 +2443,13 @@ impl NativeStore {
                 "resident admission deadline exceeded"
             );
             let store = self.clone();
-            let (pins, stages, admission) = tokio::task::spawn_blocking(move || {
+            let (pins, sealed, admission) = tokio::task::spawn_blocking(move || {
                 let admission = store.admit_verified_group(&mut existing, &mut staged);
                 (existing, staged, admission)
             })
             .await?;
             existing = pins;
-            staged = stages;
+            staged = sealed;
             match admission {
                 Ok(()) => {
                     check()?;
