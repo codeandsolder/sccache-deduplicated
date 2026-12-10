@@ -379,10 +379,11 @@ fn may_traverse_kernel_links(
             ResolveFlags::IN_ROOT | ResolveFlags::NO_SYMLINKS,
         );
         match probe {
-            Err(rustix::io::Errno::LOOP) => {}
-            Err(rustix::io::Errno::AGAIN) => {
-                return Err(rustix::io::Errno::AGAIN).context("inspect kernel-link traversal");
-            }
+            // The fast path is only a proof that no kernel alias could
+            // have been traversed. A scoped lookup can return EAGAIN
+            // during an unrelated rename in the host mount namespace.
+            // In that case inspect each actual path component below.
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::AGAIN) => {}
             _ => return Ok(false),
         }
         // Common ordinary symlinks (e.g. /lib -> /usr/lib) are still
@@ -833,7 +834,9 @@ fn blocking_open(pid: Pid, pending: &Pending) -> Result<OpenBlocking> {
             | rustix::io::Errno::NAMETOOLONG,
         ) => return Ok(OpenBlocking::No),
         // A magic link may denote a named or anonymous IPC endpoint.
-        Err(rustix::io::Errno::LOOP | rustix::io::Errno::XDEV) => None,
+        // EAGAIN also requires component resolution, not an assumption
+        // about the endpoint type or a failed compiler operation.
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::XDEV | rustix::io::Errno::AGAIN) => None,
         Err(error) => {
             return Err(error).with_context(|| {
                 format!(
