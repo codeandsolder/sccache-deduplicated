@@ -58,14 +58,14 @@ impl Lockfile {
     /// # Errors
     /// Unreadable, malformed or unsupported lockfile.
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = match fs::read_to_string(path) {
+        let bytes = match crate::workspace_io::read_document(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
             }
             Err(error) => return Err(error.into()),
         };
-        let lock: Self = toml::from_str(&bytes)?;
+        let lock: Self = toml::from_str(std::str::from_utf8(&bytes)?)?;
         ensure!(
             matches!(lock.version, Some(3 | 4)),
             "unsupported lockfile version {:?}",
@@ -182,13 +182,15 @@ struct LocalObservations {
 impl LocalObservations {
     fn record(&mut self, location: &LocatedManifest, alias: &WorkspaceInputs) -> Result<()> {
         self.inputs.merge(alias)?;
-        if self.packages.insert(location.manifest.root.clone()) {
+        if !self.packages.contains(&location.manifest.root) {
             self.inputs.merge(&location.inputs)?;
+            self.packages.insert(location.manifest.root.clone());
         }
         if let Some(shared) = &location.shared
-            && self.workspaces.insert(shared.workspace.root.clone())
+            && !self.workspaces.contains(&shared.workspace.root)
         {
             self.inputs.merge(&shared.inputs)?;
+            self.workspaces.insert(shared.workspace.root.clone());
         }
         Ok(())
     }

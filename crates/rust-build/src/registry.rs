@@ -333,8 +333,17 @@ impl Registry {
         let relative = index_path(name)?;
         if let Some(root) = &self.offline_index {
             for path in [root.join(".cache").join(&relative), root.join(&relative)] {
-                if path.is_file() {
-                    return Ok(Some(fs::read(path)?));
+                match crate::workspace_io::read_document(&path) {
+                    Ok(bytes) => return Ok(Some(bytes)),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("read registry index {}", path.display()));
+                    }
                 }
             }
             return Ok(None);
@@ -363,13 +372,23 @@ impl Registry {
                 continue;
             }
             let path = entry.path().join(".cache").join(&relative);
-            if path.is_file() {
-                let bytes = fs::read(path)?;
-                ensure!(
-                    found.as_ref().is_none_or(|old| old == &bytes),
-                    "conflicting offline crates.io indexes for {name}"
-                );
-                found = Some(bytes);
+            match crate::workspace_io::read_document(&path) {
+                Ok(bytes) => {
+                    ensure!(
+                        found.as_ref().is_none_or(|old| old == &bytes),
+                        "conflicting offline crates.io indexes for {name}"
+                    );
+                    found = Some(bytes);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("read registry index {}", path.display()));
+                }
             }
         }
         Ok(found)

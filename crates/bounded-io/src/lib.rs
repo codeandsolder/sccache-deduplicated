@@ -4,8 +4,9 @@
 
 use std::{
     fmt,
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, Read},
+    path::Path,
 };
 
 #[derive(Debug)]
@@ -36,6 +37,30 @@ impl From<io::Error> for ReadError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
     }
+}
+
+/// Open a regular metadata file, following intentional filesystem aliases.
+///
+/// Check the type of the opened descriptor rather than trusting a prior
+/// pathname probe. On Unix a substituted FIFO must not wait for a writer.
+/// # Errors
+/// Filesystem access failure or an opened object that is not a regular file.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "metadata input is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 /// Read to EOF, rejecting oversized input rather than returning a prefix.
