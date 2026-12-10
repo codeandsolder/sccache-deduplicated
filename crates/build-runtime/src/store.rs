@@ -1146,18 +1146,16 @@ impl Inner {
         Ok(self.open_checked_reader(layouts, id, size)?.is_some())
     }
 
-    fn check_blob(&self, id: ContentId, size: u64) -> Result<()> {
+    fn open_reference_if_present(
+        &self,
+        blob: BlobRef,
+    ) -> Result<Option<(BlobReader, BlobEncoding)>> {
         let read = self.db.begin_read()?;
-        ensure!(
-            self.blob_present(&read.open_table(BLOB_LAYOUTS)?, id, size)?,
-            "missing or invalid native store content {id:?}"
-        );
-        Ok(())
+        self.open_checked_reader(&read.open_table(BLOB_LAYOUTS)?, blob.id, blob.size)
     }
 
     fn open_reference(&self, blob: BlobRef) -> Result<(BlobReader, BlobEncoding)> {
-        let read = self.db.begin_read()?;
-        self.open_checked_reader(&read.open_table(BLOB_LAYOUTS)?, blob.id, blob.size)?
+        self.open_reference_if_present(blob)?
             .with_context(|| format!("missing or invalid native store content {:?}", blob.id))
     }
 

@@ -6,7 +6,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek},
     os::unix::fs::{FileExt, PermissionsExt},
-    sync::Arc,
+    sync::{Arc, MutexGuard},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Inner, NativeStore, PACKAGE_ORIGINS, PACKAGES, StageBudget, StagedBlob, TreeLease, encoding,
+    Inner, NativeStore, PACKAGE_ORIGINS, PACKAGES, Pins, StageBudget, StagedBlob, TREES, TreeLease,
+    TreePin, encoding,
 };
 use crate::{
     ArchiveLength, BlobRef, ContentId, NativeServiceBusy, PackageArchive, PackageIdentity,
@@ -161,7 +162,7 @@ impl PackageRecord {
 /// A compressed package delivery bound to a pin on its verified source tree.
 pub struct PackageArchiveLease {
     archive: PackageArchive,
-    tree: TreeLease,
+    tree: TreePin,
 }
 
 impl PackageArchiveLease {
@@ -174,7 +175,7 @@ impl PackageArchiveLease {
     /// # Errors
     /// Returns an error for an unavailable archive or filesystem failure.
     pub fn open_file(&self) -> Result<std::fs::File> {
-        let (mut decoded, _) = self.tree.inner.open_reference(self.archive.blob)?;
+        let (mut decoded, _) = self.tree.open_reference(self.archive.blob)?;
         if !decoded.is_encoded() {
             return Ok(decoded.into_file());
         }
@@ -370,6 +371,7 @@ impl NativeStore {
 
     /// Resolve a previously imported exact package without transferring or
     /// decompressing it again. Expansion limits apply to new imports only.
+    /// A retaining policy also requires a usable original archive.
     ///
     /// # Errors
     /// Returns an error for index or storage failure.
@@ -379,27 +381,41 @@ impl NativeStore {
         policy: PackagePolicy,
     ) -> Result<Option<VerifiedPackage>> {
         let key = package_key(identity, policy)?;
-        self.lookup_indexed_package(key, |record| {
-            ensure!(
-                record.source.identity == identity,
-                "inconsistent package identity"
-            );
-            Ok(true)
-        })
-        .map(|found| {
-            found.map(|(record, tree)| VerifiedPackage {
-                key,
-                source: record.source,
-                tree,
-            })
-        })
+        let found = self.lookup_indexed_package(
+            key,
+            |record| {
+                ensure!(
+                    record.source.identity == identity,
+                    "inconsistent package identity"
+                );
+                Ok(true)
+            },
+            |id, encoded, pins| self.lease_indexed_tree_record(id, encoded, pins),
+        )?;
+        let Some((record, tree)) = found else {
+            return Ok(None);
+        };
+        if policy.retain_original {
+            let Some(archive) = record.archive else {
+                return Ok(None);
+            };
+            if self.inner.open_reference_if_present(archive)?.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(VerifiedPackage {
+            key,
+            source: record.source,
+            tree,
+        }))
     }
 
-    fn lookup_indexed_package(
+    fn lookup_indexed_package<T>(
         &self,
         key: ContentId,
         accept: impl FnOnce(&PackageRecord) -> Result<bool>,
-    ) -> Result<Option<(PackageRecord, TreeLease)>> {
+        lease: impl FnOnce(TreeId, &[u8], MutexGuard<'_, Pins>) -> Result<Option<T>>,
+    ) -> Result<Option<(PackageRecord, T)>> {
         // Eviction removes the package mapping and its tree under the pin
         // mutex. Pin that same snapshot's tree before releasing the mutex;
         // manifest decoding and physical validation need no mutation lock.
@@ -417,11 +433,9 @@ impl NativeStore {
         if pins.evicting == Some(super::space::Root::Tree(id)) {
             return Ok(None);
         }
-        Ok(Some((
-            record,
-            self.lookup_tree_in(id, &read, pins)?
-                .context("indexed package tree missing")?,
-        )))
+        let trees = read.open_table(TREES)?;
+        let encoded = trees.get(&id.0)?.context("indexed package tree missing")?;
+        Ok(lease(id, encoded.value(), pins)?.map(|lease| (record, lease)))
     }
 
     /// Resolve durable locations for a pinned, verified package.
@@ -490,7 +504,6 @@ impl NativeStore {
                 "reconstructed original package tree mismatch"
             );
         }
-        let original = policy.retain_original.then_some(archive);
         let key = package_key(source.identity, policy)?;
         let tree = self.publish_tree_indexed_pinned(
             &manifest,
@@ -498,7 +511,8 @@ impl NativeStore {
             Some(PackagePublication {
                 key,
                 source,
-                original,
+                original: archive,
+                retain_original: policy.retain_original,
                 origin: provenance.origin,
             }),
         )?;
@@ -517,7 +531,8 @@ struct PackageProvenance {
 pub(super) struct PackagePublication {
     pub key: ContentId,
     pub source: PackageSource,
-    pub original: Option<StagedBlob>,
+    pub original: StagedBlob,
+    pub retain_original: bool,
     pub origin: Option<PackageOrigin>,
 }
 

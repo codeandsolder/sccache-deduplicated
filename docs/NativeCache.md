@@ -1069,7 +1069,15 @@ identity. A full original may contain more files than a specific build
 uses. Enable retained originals only for packages intended to be shared
 with all workers on this authenticated private fleet. Retention adds the
 compressed original's physical storage expense on the provisioning peer; it
-is optional and governs new ingestion. Recreate earlier draft stores
+is optional and governs new ingestion. An archive-delivery lease pins package
+provenance and the original independently of expanded-file availability.
+Missing or corrupt expanded files make package lookup a repairable miss,
+but do not prevent delivery of a verified original. Missing or corrupt
+originals are omitted from retained routes while verified upstream origins
+remain eligible. A retaining lookup requires both the expanded tree and the
+original; a non-retaining lookup requires only the expanded tree. Re-import
+repairs any previously retained original without duplicating package
+references or discarding provenance. Recreate earlier draft stores
 because the package index layout has changed.
 
 ### Direct upstream acquisition
