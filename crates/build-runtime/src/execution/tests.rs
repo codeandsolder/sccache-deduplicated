@@ -268,6 +268,70 @@ fn read_shell_output(
 
 #[test]
 #[ignore = "requires Linux Bubblewrap and ldd"]
+fn composed_caller_hardlinks_retain_worker_inode_and_write_propagation() -> Result<()> {
+    use crate::{MappedMetadata, MappedTree};
+    let directory = tempfile::tempdir()?;
+    let store = NativeStore::open(&directory.path().join("store"))?;
+    let shell = shell_root(&store)?;
+    let source = directory.path().join("source");
+    let alias = directory.path().join("alias");
+    let independent = directory.path().join("independent");
+    fs::write(&source, b"initial\n")?;
+    fs::hard_link(&source, &alias)?;
+    fs::write(&independent, b"initial\n")?;
+    let capture = |files: &[(&[u8], &Path)]| -> Result<_> {
+        let mut mapping = MappedTree::new(metadata(0o755));
+        for (logical, physical) in files {
+            mapping.add_file(
+                TreePath::new(logical.to_vec())?,
+                physical.to_path_buf(),
+                MappedMetadata::Normalize(metadata(0o755).modified),
+            )?;
+        }
+        mapping.prepare()
+    };
+    let first = capture(&[(b"src/source", &source), (b"src/independent", &independent)])?;
+    let second = capture(&[(b"src/alias", &alias)])?;
+    let first_lease = first.import(&store)?;
+    let second_lease = second.import(&store)?;
+    let mut recipe = TreeRecipe::union(metadata(0o755), [first.id(), second.id()]);
+    recipe.capture_hardlinks([&first, &second])?;
+    recipe.layers.insert(
+        0,
+        crate::TreeLayer {
+            tree: shell,
+            membership_only: false,
+            source: None,
+            destination: None,
+        },
+    );
+    let (mut spec, policy) = shell_output_fixture(
+        directory.path(),
+        shell,
+        ContentId::of(b"cross-layer inode test"),
+        br#"test source -ef alias || exit 3
+test ! source -ef independent || exit 4
+printf 'changed\n' > source
+IFS= read -r value < alias
+IFS= read -r unchanged < independent
+printf '%s:%s' "$value" "$unchanged" > /out/nested/object"#,
+    )?;
+    spec.root = ExecutionRoot {
+        id: store.lease_recipe(&recipe)?.id(),
+        recipe,
+    };
+    spec.scratch.insert(BuildPath::new(b"/src".to_vec())?);
+    assert_eq!(
+        read_shell_output(&spec, &store, &policy)?,
+        b"changed:initial"
+    );
+    assert_eq!(fs::read(&source)?, b"initial\n");
+    drop((first_lease, second_lease));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
 fn command_stdin_is_read_from_its_declared_unmounted_tree() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;
