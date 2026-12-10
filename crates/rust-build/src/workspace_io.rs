@@ -116,7 +116,7 @@ fn path_state(path: &Path) -> Result<Option<PathState>> {
     }))
 }
 
-pub(crate) fn read_document(path: &Path) -> io::Result<Vec<u8>> {
+pub fn read_document(path: &Path) -> io::Result<Vec<u8>> {
     let mut file = sccache_bounded_io::open_regular(path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
