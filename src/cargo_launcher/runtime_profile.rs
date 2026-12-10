@@ -101,73 +101,153 @@ fn configuration(args: Vec<OsString>) -> Result<Option<RuntimeConfiguration>> {
     Ok(json::<CargoConfiguration>(args)?.runtime)
 }
 
-fn discovery_args(args: &[OsString]) -> Option<Discovery> {
-    let mut prefix = Vec::new();
-    let mut common = Vec::new();
-    let mut manifest = Vec::new();
-    let mut features = Vec::new();
-    let command = args.get(command_index(args)?)?.to_str()?;
-    let mut index = 0;
-    while let Some(arg) = args.get(index) {
-        let value = arg.to_str()?;
-        if value == "--" {
-            break;
-        }
-        if matches!(
-            value,
-            "--help" | "-h" | "--version" | "-V" | "--list" | "--unit-graph" | "--explain"
-        ) {
-            return None;
-        }
-        if index == 0 && value.starts_with('+') {
-            prefix.push(arg.clone());
-            index += 1;
-            continue;
-        }
-        if matches!(value, "--features" | "-F") {
-            features.extend([arg.clone(), args.get(index + 1)?.clone()]);
-            index += 2;
-            continue;
-        }
-        if value.starts_with("--features=")
-            || value.starts_with("-F")
-            || matches!(value, "--all-features" | "--no-default-features")
+// Keep one selector scan for dependency discovery and project-directory
+// selection. Short value-taking options consume the rest of their cluster,
+// or the next argument. Do not reinterpret their operands as other flags.
+#[derive(Clone, Copy)]
+enum SelectorValue {
+    Directory,
+    Manifest,
+    Features,
+    Config,
+    Unstable,
+    Other,
+}
+
+fn selector_value(arg: &OsStr) -> Option<(SelectorValue, Option<&OsStr>)> {
+    let bytes = arg.as_bytes();
+    if let Some(long) = bytes.strip_prefix(b"--") {
+        let split = long.iter().position(|&byte| byte == b'=');
+        let name = split.map_or(long, |index| &long[..index]);
+        let flag = match name {
+            b"manifest-path" => SelectorValue::Manifest,
+            b"config" => SelectorValue::Config,
+            b"features" => SelectorValue::Features,
+            b"color" | b"jobs" | b"target-dir" | b"profile" | b"message-format"
+            | b"artifact-dir" | b"out-dir" | b"exclude" => SelectorValue::Other,
+            _ => return None,
+        };
+        return Some((
+            flag,
+            split.map(|index| OsStr::from_bytes(&long[index + 1..])),
+        ));
+    }
+    let short = bytes.strip_prefix(b"-")?;
+    let index = short
+        .iter()
+        .position(|&byte| !matches!(byte, b'v' | b'q' | b'r'))?;
+    let flag = match short[index] {
+        b'C' => SelectorValue::Directory,
+        b'Z' => SelectorValue::Unstable,
+        b'F' => SelectorValue::Features,
+        b'm' => SelectorValue::Manifest,
+        b'j' => SelectorValue::Other,
+        _ => return None,
+    };
+    let rest = &short[index + 1..];
+    let inline = (!rest.is_empty()).then(|| {
+        // Cargo handles -C itself before Clap parses the other short
+        // options. The latter accept an optional equals separator.
+        let rest = if matches!(flag, SelectorValue::Directory) {
+            rest
+        } else {
+            rest.strip_prefix(b"=").unwrap_or(rest)
+        };
+        OsStr::from_bytes(rest)
+    });
+    Some((flag, inline))
+}
+
+fn push_selector(args: &mut Vec<OsString>, name: &str, value: &OsStr, joined: bool) {
+    if joined && name.starts_with("--") {
+        let mut arg = OsString::from(name);
+        arg.push("=");
+        arg.push(value);
+        args.push(arg);
+    } else {
+        args.extend([name.into(), value.to_owned()]);
+    }
+}
+
+#[derive(Default)]
+struct Selectors {
+    toolchain: Option<OsString>,
+    directories: Vec<OsString>,
+    manifest: Option<PathBuf>,
+    common: Vec<OsString>,
+    features: Vec<OsString>,
+    informational: bool,
+}
+
+impl Selectors {
+    fn scan(args: &[OsString]) -> Option<Self> {
+        let mut selected = Self::default();
+        let mut remaining = args.iter().peekable();
+        if remaining
+            .peek()
+            .is_some_and(|arg| arg.as_bytes().starts_with(b"+"))
         {
-            features.push(arg.clone());
-            index += 1;
-            continue;
+            selected.toolchain = remaining.next().cloned();
         }
-        if matches!(value, "-C" | "--manifest-path" | "-m" | "--config" | "-Z") {
-            let operand = args.get(index + 1)?;
-            if value == "-C" {
-                prefix.extend([arg.clone(), operand.clone()]);
-            } else if matches!(value, "--manifest-path" | "-m") {
-                manifest.extend([arg.clone(), operand.clone()]);
-            } else {
-                common.extend([arg.clone(), operand.clone()]);
+        while let Some(arg) = remaining.next() {
+            if arg == "--" {
+                break;
             }
-            index += 2;
-            continue;
+            if let Some((flag, inline)) = selector_value(arg) {
+                let value = inline.or_else(|| remaining.next().map(OsString::as_os_str))?;
+                match flag {
+                    SelectorValue::Directory => selected.directories.push(value.to_owned()),
+                    SelectorValue::Manifest => selected.manifest = Some(PathBuf::from(value)),
+                    SelectorValue::Features => push_selector(
+                        &mut selected.features,
+                        "--features",
+                        value,
+                        inline.is_some(),
+                    ),
+                    SelectorValue::Config => {
+                        push_selector(&mut selected.common, "--config", value, inline.is_some())
+                    }
+                    SelectorValue::Unstable => {
+                        push_selector(&mut selected.common, "-Z", value, inline.is_some())
+                    }
+                    SelectorValue::Other => {}
+                }
+                continue;
+            }
+            match arg.as_bytes() {
+                b"--help" | b"-h" | b"--version" | b"-V" | b"--list" | b"--unit-graph"
+                | b"--explain" => selected.informational = true,
+                b"--all-features" | b"--no-default-features" => selected.features.push(arg.clone()),
+                b"--locked" | b"--offline" | b"--frozen" => selected.common.push(arg.clone()),
+                _ => {}
+            }
         }
-        if value.starts_with("-C") {
-            prefix.push(arg.clone());
-            index += 1;
-            continue;
+        Some(selected)
+    }
+
+    fn queries(&self) -> (Vec<OsString>, Vec<OsString>) {
+        let mut prefix = self.toolchain.iter().cloned().collect::<Vec<_>>();
+        for directory in &self.directories {
+            prefix.extend(["-C".into(), directory.clone()]);
         }
-        if value.starts_with("--manifest-path=") || value.starts_with("-m") {
-            manifest.push(arg.clone());
-            index += 1;
-            continue;
-        }
-        if value.starts_with("-Z")
-            || value.starts_with("--config=")
-            || matches!(value, "--locked" | "--offline" | "--frozen")
-        {
-            common.push(arg.clone());
-            index += 1;
-            continue;
-        }
-        index += 1;
+        let manifest = self.manifest.as_ref().map_or_else(Vec::new, |path| {
+            let mut args = Vec::new();
+            push_selector(&mut args, "--manifest-path", path.as_os_str(), true);
+            args
+        });
+        queries(prefix, &self.common, manifest)
+    }
+
+    fn directory(&self) -> Result<PathBuf> {
+        resolve_project_directory(&self.directories, self.manifest.as_deref())
+    }
+}
+
+fn discovery_args(args: &[OsString]) -> Option<Discovery> {
+    let command = args.get(command_index(args)?)?.to_str()?;
+    let selected = Selectors::scan(args)?;
+    if selected.informational {
+        return None;
     }
     if !matches!(
         command,
@@ -191,12 +271,12 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
         .cloned()
         .collect();
     graph.extend(["-Zunstable-options".into(), "--unit-graph".into()]);
-    let (metadata, config) = queries(prefix, &common, manifest);
+    let (metadata, config) = selected.queries();
     Some(Discovery {
         graph,
         metadata,
         config,
-        features,
+        features: selected.features,
     })
 }
 
@@ -338,37 +418,9 @@ pub(super) fn project_directory(args: &[OsString]) -> Result<i32> {
     {
         run::project_directory(args, index)?
     } else {
-        let mut directories = Vec::new();
-        let mut manifest = None;
-        let mut remaining = args.iter();
-        while let Some(arg) = remaining.next() {
-            let bytes = arg.as_bytes();
-            match bytes {
-                b"--" => break,
-                b"-C" => directories.push(
-                    remaining
-                        .next()
-                        .context("missing Cargo -C directory")?
-                        .clone(),
-                ),
-                b"--manifest-path" | b"-m" => {
-                    manifest = Some(Path::new(
-                        remaining.next().context("missing Cargo manifest path")?,
-                    ));
-                }
-                _ => {
-                    if let Some(path) = bytes.strip_prefix(b"-C") {
-                        directories.push(OsStr::from_bytes(path).to_owned());
-                    } else if let Some(path) = bytes
-                        .strip_prefix(b"--manifest-path=")
-                        .or_else(|| bytes.strip_prefix(b"-m"))
-                    {
-                        manifest = Some(Path::new(OsStr::from_bytes(path)));
-                    }
-                }
-            }
-        }
-        resolve_project_directory(&directories, manifest)?
+        Selectors::scan(args)
+            .context("missing Cargo option operand")?
+            .directory()?
     };
     let mut output = io::stdout().lock();
     output.write_all(directory.as_os_str().as_bytes())?;
@@ -497,7 +549,7 @@ mod tests {
             "[sccache-runtime]\npackages = ['qemu-user']\n",
         )?;
         let args = vec![
-            "-Zunstable-options".into(),
+            "-qZunstable-options".into(),
             "-C".into(),
             root.join("app").into_os_string(),
             "--config".into(),
@@ -507,6 +559,14 @@ mod tests {
             "--manifest-path".into(),
             root.join("app/Cargo.toml").into_os_string(),
         ];
+        let selected = Selectors::scan(&args).context("expected Cargo selectors")?;
+        assert_eq!(selected.directory()?, root.join("app").canonicalize()?);
+        assert!(
+            selected
+                .common
+                .windows(2)
+                .any(|pair| pair == ["-Z", "unstable-options"])
+        );
         let discovery = discovery_args(&args).context("expected check plan")?;
         let graph: Graph = json(discovery.graph)?;
         let metadata = inventory(
@@ -584,6 +644,43 @@ mod tests {
             assert_eq!(fs::read_to_string(&manifest)?, body);
             assert_eq!(fs::read_to_string(&source)?, original);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn clustered_features_and_global_options_preserve_actual_cargo_inventory() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        test_support::fixture(&root)?;
+        let args = vec![
+            test_support::repository_toolchain()?,
+            "-vZunstable-options".into(),
+            "-C".into(),
+            root.join("app").into_os_string(),
+            "check".into(),
+            "--manifest-path=Cargo.toml".into(),
+            "-Fextra".into(),
+            "--offline".into(),
+            "--config=sccache-runtime.packages=['ripgrep']".into(),
+        ];
+        let selectors = Selectors::scan(&args).context("missing selectors")?;
+        assert_eq!(selectors.directory()?, root.join("app"));
+        let discovery = discovery_args(&args).context("missing discovery")?;
+        let graph: Graph = json(discovery.graph)?;
+        let inventory = inventory(
+            &graph,
+            discovery.metadata,
+            &discovery.features,
+            &host_platform(&args)?,
+        )?;
+        assert_eq!(
+            collect(
+                &graph,
+                &inventory,
+                configuration(discovery.config)?.as_ref()
+            )?,
+            BTreeSet::from(["liboptional-dev".to_owned(), "ripgrep".to_owned()])
+        );
         Ok(())
     }
 
