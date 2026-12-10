@@ -16,6 +16,7 @@ use crate::compiler::discovery::{self, DiscoveryPaths};
 #[cfg(test)]
 use crate::compiler::driver_plan::DriverCommand;
 use crate::compiler::driver_plan::{dry_commands, query_driver};
+use crate::compiler::driver_transcript::collect_environment;
 use crate::compiler::native::link_capture::CapturedInvocation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -325,31 +326,10 @@ pub(super) struct GccLtoPlan {
     collect_environment: BTreeMap<OsString, OsString>,
 }
 
-fn dry_assignment<'a>(dry_run: &'a [u8], name: &[u8]) -> Option<&'a OsStr> {
-    dry_run
-        .split(|byte| *byte == b'\n')
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(b"="))
-        .map(OsStr::from_bytes)
-}
-
-fn collect_environment(dry_run: &[u8]) -> BTreeMap<OsString, OsString> {
-    [
-        "COMPILER_PATH",
-        "COLLECT_GCC",
-        "COLLECT_LTO_WRAPPER",
-        "LIBRARY_PATH",
-    ]
-    .into_iter()
-    .filter_map(|name| {
-        dry_assignment(dry_run, name.as_bytes()).map(|value| (name.into(), value.to_owned()))
-    })
-    .collect()
-}
-
 impl GccLtoPlan {
     fn discover(
         command: &[OsString],
-        dry_run: &[u8],
+        collect_environment: &BTreeMap<OsString, OsString>,
         driver_arguments: &[OsString],
     ) -> Option<Self> {
         // With the ordinary GCC plugin the wrapper may run even when the
@@ -362,14 +342,16 @@ impl GccLtoPlan {
             return None;
         }
         Some(Self {
-            driver: dry_assignment(dry_run, b"COLLECT_GCC")
+            driver: collect_environment
+                .get(OsStr::new("COLLECT_GCC"))
                 .filter(|value| !value.is_empty())?
-                .to_owned(),
-            wrapper: dry_assignment(dry_run, b"COLLECT_LTO_WRAPPER")
+                .clone(),
+            wrapper: collect_environment
+                .get(OsStr::new("COLLECT_LTO_WRAPPER"))
                 .filter(|value| !value.is_empty())?
-                .to_owned(),
+                .clone(),
             search_arguments: driver_search_arguments(driver_arguments),
-            collect_environment: collect_environment(dry_run),
+            collect_environment: collect_environment.clone(),
         })
     }
 
@@ -436,7 +418,7 @@ impl GccLtoPlan {
 fn collect2_linker(
     program: &Path,
     command: &[OsString],
-    dry_run: &[u8],
+    collect_environment: &BTreeMap<OsString, OsString>,
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
     private: &Path,
@@ -446,7 +428,7 @@ fn collect2_linker(
     // into the probe. Selection is controlled by COMPILER_PATH, PATH and
     // the collect2 arguments, not the driver's output name.
     query_env.remove(OsStr::new("COLLECT_GCC_OPTIONS"));
-    query_env.extend(collect_environment(dry_run));
+    query_env.extend(collect_environment.clone());
     let mut selection = Vec::new();
     let mut args = command.iter();
     while let Some(arg) = args.next() {
@@ -632,11 +614,12 @@ fn resolve_driver(
         let program = locate(program.as_os_str(), cwd, environment, input)?;
         tools.insert(program.clone());
         let linker = if program.file_name() == Some(OsStr::new("collect2")) {
-            gcc_lto = GccLtoPlan::discover(&command, &output.stderr, &arguments);
+            let collect_environment = collect_environment(&output.stderr)?;
+            gcc_lto = GccLtoPlan::discover(&command, &collect_environment, &arguments);
             collect2_linker(
                 &program,
                 &command,
-                &output.stderr,
+                &collect_environment,
                 cwd,
                 environment,
                 private.path(),
