@@ -1105,7 +1105,7 @@ impl NativeCompilerClient {
             .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))?
             .take();
         let key = resolved.as_ref().map_or(Ok(key), |plan| {
-            plan.spec.action_request()?.action_fingerprint()?.key()
+            plan.spec.action_request()?.action_fingerprint()?()
         })?;
         let result = record_completed_provenance(
             result,
@@ -4050,6 +4050,88 @@ void payload(void) {
         );
         let changed = replay(changed)?;
         assert_ne!(key, changed.spec.action_request()?.action_fingerprint()?);
+        Ok(())
+    }
+
+    /// Manual qualification of an external compiler invocation without
+    /// checking private projects or toolchain assets into this repository.
+    /// Run the compiled libtest executable from a fixture directory
+    /// containing native-invocation.json. No compiler result is imported,
+    /// and no local reference code generation or test daemon is needed.
+    #[test]
+    #[ignore = "manual recorded compiler invocation; run from its fixture directory"]
+    fn native_recorded_compiler_invocation() -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Invocation {
+            executable: PathBuf,
+            cwd: PathBuf,
+            arguments: Vec<String>,
+            environment: Vec<(String, String)>,
+        }
+        let invocation: Invocation =
+            serde_json::from_slice(&std::fs::read("native-invocation.json")?)?;
+        let args = invocation
+            .arguments
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let environment = invocation
+            .environment
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect::<Vec<_>>();
+        let fixture = CompilerPlanFixture::new()?;
+        let hashed = hash_test_invocation(
+            &fixture.rt,
+            &fixture.creator,
+            &invocation.executable,
+            &invocation.cwd,
+            &args,
+            &environment,
+            &fixture.config,
+        )?;
+        let (plan, _) = plan_fixture_compilation(
+            hashed,
+            &invocation.cwd,
+            &fixture.config,
+            false,
+            &fixture.digests,
+        )?;
+        if plan.spec.runtime_dependencies.observes() {
+            let policy = ExecutionPolicy {
+                platform: plan.spec.platform,
+                bubblewrap: "/usr/bin/bwrap".into(),
+                scratch: fixture.root.path().to_owned(),
+                timeout: Duration::from_secs(120),
+                max_result_bytes: 64 * 1024 * 1024,
+                compiler_cgroup: None,
+            };
+            let (result, completed, receipts) =
+                execute_observed_fixture(&plan, &fixture.store, &policy)?;
+            let manifest = result
+                .successful_result()
+                .context("recorded invocation failed")?;
+            completed.spec.validate_result(manifest, None)?;
+            eprintln!(
+                "runtime attempts: {}; verified action: {:?}",
+                receipts.len(),
+                completed.spec.action_request()?.action_fingerprint()?
+            );
+            eprintln!("outputs: {:?}", manifest.outputs);
+        } else {
+            let result = execute_fixture_plan(&plan, &fixture.store, fixture.root.path())?;
+            eprintln!(
+                "static action: {:?}",
+                plan.spec.action_request()?.action_fingerprint()?
+            );
+            eprintln!(
+                "outputs: {:?}",
+                result
+                    .successful_result()
+                    .context("recorded invocation failed")?
+                    .outputs
+            );
+        }
         Ok(())
     }
 
