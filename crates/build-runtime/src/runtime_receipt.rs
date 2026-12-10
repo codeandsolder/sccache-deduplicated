@@ -126,6 +126,7 @@ pub enum RuntimeObservation {
         target: Option<ObservedPath>,
         kind: MutationKind,
         outcome: LookupOutcome,
+        kernel_entries: std::collections::BTreeMap<crate::BuildPath, overlay::PathKind>,
     },
     Executed {
         path: ObservedPath,
@@ -221,8 +222,10 @@ impl RuntimeReceipt {
                     kind,
                     target,
                     outcome,
+                    kernel_entries,
                     ..
                 } => {
+                    validate_kernel_entries(kernel_entries)?;
                     outcome.validate()?;
                     if let MutationKind::Symlink { target } = kind {
                         ensure!(

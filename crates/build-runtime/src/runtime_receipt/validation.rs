@@ -523,7 +523,11 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
             MutationKind::Rename { flags } => {
                 let (source, _) = self.present(path, false)?;
                 let target = target.context("missing rename destination")?;
-                let destination = match self.lookup(target, ResolutionPolicy::ordinary(false))? {
+                let destination = match self.lookup_with_creation(
+                    target,
+                    ResolutionPolicy::ordinary(false),
+                    true,
+                )? {
                     NamespaceLookup::Present { path, .. } => path,
                     NamespaceLookup::Failed {
                         reason: LookupFailure::Absent,
@@ -623,7 +627,13 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 target,
                 kind,
                 outcome,
-            } => self.mutation(path, target.as_ref(), kind, outcome),
+                kernel_entries,
+            } => {
+                self.install_kernel_entries(kernel_entries)?;
+                let result = self.mutation(path, target.as_ref(), kind, outcome);
+                self.overlay.kernel_entries(&BTreeMap::new());
+                result
+            }
             RuntimeObservation::Executed {
                 path,
                 image,
@@ -645,7 +655,7 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
     }
 }
 
-fn mutation_follows(kind: &MutationKind) -> bool {
+pub(crate) fn mutation_follows(kind: &MutationKind) -> bool {
     matches!(
         kind,
         MutationKind::Truncate | MutationKind::Metadata { follow_final: true }
@@ -1050,6 +1060,7 @@ mod tests {
                 path: directory.clone(),
                 target: None,
                 kind: MutationKind::CreateDirectory,
+                kernel_entries: BTreeMap::new(),
                 outcome: LookupOutcome::Success {
                     resolved: None,
                     link: None,
@@ -1230,6 +1241,7 @@ mod tests {
             path: operand(b"/src/target/target")?,
             target: None,
             kind: MutationKind::CreateDirectory,
+            kernel_entries: BTreeMap::new(),
             outcome: LookupOutcome::Success {
                 resolved: None,
                 link: None,
@@ -1363,6 +1375,44 @@ mod tests {
         assert_eq!(verify(&mut caller, &first)?, Validation::Retry);
         Ok(())
     }
+    #[test]
+    fn rename_creation_preconditions_do_not_bind_generated_destination_names() -> Result<()> {
+        let manifest = baseline()?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let make = |name: &[u8]| {
+            receipt(vec![
+                open(
+                    b"/tmp/generated",
+                    libc::O_CREAT | libc::O_WRONLY,
+                    opened(b"/tmp/generated")?,
+                )?,
+                RuntimeObservation::Mutation {
+                    path: operand(b"/tmp/generated")?,
+                    target: Some(operand(name)?),
+                    kind: MutationKind::Rename { flags: 0 },
+                    outcome: LookupOutcome::Success {
+                        resolved: None,
+                        link: None,
+                    },
+                    kernel_entries: BTreeMap::new(),
+                },
+                open(name, libc::O_RDONLY, opened(name)?)?,
+            ])
+        };
+        let verify = |caller: &mut Caller, receipt: &RuntimeReceipt| {
+            reconcile(&ns, caller, receipt, &BTreeSet::new(), &BTreeSet::new())
+        };
+        let mut caller = Caller::default();
+        let first = make(b"/tmp/renamed-a")?;
+        let second = make(b"/tmp/renamed-b")?;
+        assert_eq!(verify(&mut caller, &first)?, verify(&mut caller, &second)?);
+        caller
+            .nodes
+            .insert(path(b"/tmp/renamed-b")?, PathKind::File);
+        assert_eq!(verify(&mut caller, &second)?, Validation::Retry);
+        Ok(())
+    }
+
     #[test]
     fn missing_search_names_do_not_import_counterfactual_contents() -> Result<()> {
         let mut manifest = baseline()?;

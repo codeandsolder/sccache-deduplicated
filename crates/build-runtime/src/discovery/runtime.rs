@@ -502,6 +502,34 @@ fn kernel_entries(
     Ok(entries)
 }
 
+fn mutation_kernel_entries(
+    pid: Pid,
+    path: &Path,
+    follow: bool,
+    target: Option<&Path>,
+) -> Result<BTreeMap<BuildPath, PathKind>> {
+    let metadata = |follow| LookupKind::Metadata {
+        flags: if follow {
+            0
+        } else {
+            libc::AT_SYMLINK_NOFOLLOW as u64
+        },
+        mask: 0,
+    };
+    let mut entries = kernel_entries(pid, path, &metadata(follow))?;
+    if let Some(target) = target {
+        for (path, entry) in kernel_entries(pid, target, &metadata(false))? {
+            if let Some(previous) = entries.insert(path, entry.clone()) {
+                ensure!(
+                    previous == entry,
+                    "mutation operands saw different kernel aliases"
+                );
+            }
+        }
+    }
+    Ok(entries)
+}
+
 pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
     let args = SyscallArguments(raw);
     let number = libc::c_long::try_from(number)?;
@@ -576,6 +604,17 @@ pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
         (Ok(Some(path)), CallKind::Directory { .. }) => {
             kernel_entries(pid, path, &LookupKind::Enumerate)
         }
+        (Ok(Some(path)), CallKind::Mutation { kind, target }) if !descriptor_only => {
+            mutation_kernel_entries(
+                pid,
+                path,
+                crate::runtime_receipt::validation::mutation_follows(kind),
+                target.as_ref().ok().and_then(Option::as_deref),
+            )
+        }
+        (Ok(Some(path)), CallKind::Symlink { .. }) => {
+            mutation_kernel_entries(pid, path, false, None)
+        }
         _ => Ok(BTreeMap::new()),
     };
     Ok(Pending {
@@ -640,6 +679,7 @@ impl ObservationSession {
             path: ObservedPath::new(path.as_bytes().to_vec())?,
             target: None,
             kind: MutationKind::CreateNode { mode },
+            kernel_entries: BTreeMap::new(),
             outcome: LookupOutcome::Success {
                 resolved: None,
                 link: None,
@@ -881,6 +921,7 @@ impl Receipt {
                     target,
                     kind,
                     outcome,
+                    kernel_entries: call.kernel_entries?,
                 })
             }
             CallKind::Symlink { target } => {
@@ -894,6 +935,7 @@ impl Receipt {
                     target: None,
                     kind: MutationKind::Symlink { target },
                     outcome,
+                    kernel_entries: call.kernel_entries?,
                 })
             }
             CallKind::Unsupported(_) => anyhow::bail!("unreachable runtime syscall class"),

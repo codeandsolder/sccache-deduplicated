@@ -2334,7 +2334,10 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
 
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;
-    let root = shell_root_with_tools(&store, &["/bin/sh", "/usr/bin/readlink", "/usr/bin/ls"])?;
+    let root = shell_root_with_tools(
+        &store,
+        &["/bin/sh", "/usr/bin/readlink", "/usr/bin/ls", "/usr/bin/mv"],
+    )?;
     let mut manifest = store
         .lookup_tree(root)?
         .context("missing initial tree")?
@@ -2352,7 +2355,7 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
         dir.path(),
         root,
         ContentId::of(b"process alias"),
-        br#"/usr/bin/readlink /proc/self/exe > /dev/null || exit 4; IFS= read -r mapping < /proc/self/maps || exit 5; /usr/bin/ls -1 /proc/self/fd >/dev/null || exit 6; if test -f alias; then IFS= read -r value < alias; else value=missing; fi; printf '%s' "$value" > /out/nested/object"#,
+        br#"/usr/bin/readlink /proc/self/exe > /dev/null || exit 4; IFS= read -r mapping < /proc/self/maps || exit 5; /usr/bin/ls -1 /proc/self/fd >/dev/null || exit 6; if test -f alias; then IFS= read -r value < alias; else value=missing; fi; printf '%s' "$value" > /tmp/alias-output; /usr/bin/mv /proc/self/root/tmp/alias-output /proc/self/root/out/nested/object"#,
     )?;
     spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     for missing in [true, false] {
