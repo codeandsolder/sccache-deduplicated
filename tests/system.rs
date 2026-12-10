@@ -3589,6 +3589,158 @@ fn verify_native_codeview_provenance(fixture: &mut WarmDistFixture) -> anyhow::R
     Ok(())
 }
 
+#[test]
+#[serial]
+fn test_system_native_coff_link_delivery() -> anyhow::Result<()> {
+    run_warm_regressions(&[(
+        "managed PE/PDB companion delivery",
+        verify_native_coff_link_delivery,
+    )])
+}
+
+/// Read the actual PE debug record and the independently parsed PDB
+/// information stream; checking only the existence of both files would
+/// not establish that a cached executable refers to its delivered symbols.
+fn verify_pe_pdb(executable: &[u8], pdb: &Path, expected_path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use object::Object as _;
+    let pe = object::File::parse(executable)?;
+    let record = pe.pdb_info()?.context("PE has no CodeView record")?;
+    let recorded = std::str::from_utf8(record.path())?.replace('\\', "/");
+    assert_eq!(Path::new(&recorded), expected_path);
+    let summary = Command::new(which("llvm-pdbutil")?)
+        .args(["dump", "-summary"])
+        .arg(pdb)
+        .output()?;
+    assert!(
+        summary.status.success(),
+        "{}",
+        String::from_utf8_lossy(&summary.stderr)
+    );
+    let summary = std::str::from_utf8(&summary.stdout)?;
+    let field = |name: &str| {
+        summary.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    };
+    let guid = uuid::Uuid::parse_str(field("GUID").context("PDB GUID missing")?)?;
+    assert_eq!(guid, uuid::Uuid::from_bytes_le(record.guid()));
+    assert_eq!(
+        field("Age").context("PDB age missing")?.parse::<u32>()?,
+        record.age()
+    );
+    Ok(())
+}
+
+fn verify_native_coff_link_delivery(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which("clang")?;
+    for explicit_pdb in [false, true] {
+        let cwd = case
+            .root
+            .path()
+            .join(if explicit_pdb { "explicit" } else { "default" });
+        fs::create_dir_all(cwd.join("bin"))?;
+        fs::create_dir_all(cwd.join("symbols"))?;
+        fs::write(cwd.join("unit.c"), "int f(void) { return 7; }\n")?;
+        sccache_command()
+            .arg(&compiler)
+            .current_dir(&cwd)
+            .args([
+                "--target=x86_64-pc-windows-msvc",
+                "-g",
+                "-O2",
+                "-c",
+                "unit.c",
+                "-o",
+                "unit.obj",
+            ])
+            .assert()
+            .success();
+        let executable = cwd.join("bin/unit.exe");
+        let pdb = cwd.join(if explicit_pdb {
+            "symbols/custom.pdb"
+        } else {
+            "bin/unit.pdb"
+        });
+        let recorded = if explicit_pdb {
+            std::path::PathBuf::from("custom.pdb")
+        } else {
+            pdb.clone()
+        };
+        zero_stats();
+        let link = |refresh| -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+            let mut command = sccache_command();
+            command.arg(&compiler).current_dir(&cwd).args([
+                "--target=x86_64-pc-windows-msvc",
+                "-fuse-ld=lld",
+                "-nostdlib",
+                "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/debug",
+                "-o",
+                "bin/unit.exe",
+                "unit.obj",
+            ]);
+            if explicit_pdb {
+                command.args([
+                    "-Xlinker",
+                    "/pdb:symbols/custom.pdb",
+                    "-Xlinker",
+                    "/pdbaltpath:%_PDB%",
+                    "-Xlinker",
+                    "/pdbsourcepath:/canonical",
+                ]);
+            }
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+            command.assert().success();
+            let exe = fs::read(&executable)?;
+            verify_pe_pdb(&exe, &pdb, &recorded)?;
+            let symbols = fs::read(&pdb)?;
+            fs::remove_file(&executable)?;
+            fs::remove_file(&pdb)?;
+            Ok((exe, symbols))
+        };
+        let first = link(false)?;
+        assert_eq!(first, link(false)?);
+        get_stats(|info| {
+            assert_eq!(1, info.stats.cache_misses.all());
+            assert_eq!(1, info.stats.cache_hits.all());
+            assert_eq!(0, info.stats.dist_errors);
+        });
+        assert_eq!(first, link(true)?);
+        assert!(!cwd.join("bin/unit.pdb").exists());
+
+        // PDB-specific selectors do not enable PDB production. The final
+        // debug mode disables it, even with inactive missing source files.
+        let mut disabled = sccache_command();
+        disabled.arg(&compiler).current_dir(&cwd).args([
+            "--target=x86_64-pc-windows-msvc",
+            "-fuse-ld=lld",
+            "-nostdlib",
+            "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/debug",
+            "-Xlinker",
+            "/pdb:symbols/disabled.pdb",
+            "-Xlinker",
+            "/natvis:absent.natvis",
+            "-Xlinker",
+            "/pdbstream:inactive=absent.txt",
+            "-Xlinker",
+            "/debug:none",
+            "-o",
+            "bin/disabled.exe",
+            "unit.obj",
+        ]);
+        disabled.assert().success();
+        use object::Object as _;
+        let exe = fs::read(cwd.join("bin/disabled.exe"))?;
+        assert!(object::File::parse(exe.as_slice())?.pdb_info()?.is_none());
+        assert!(!cwd.join("symbols/disabled.pdb").exists());
+    }
+    Ok(())
+}
+
 fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     for name in ["gcc", "clang"] {

@@ -14,9 +14,39 @@ enum Flag {
     IgnoreEnvironment,
     Dll,
     Driver,
-    Pdb,
     Manifest,
     Mingw,
+}
+
+/// LLD resolves these selectors only after the ordered debug modes are
+/// known. Naming a PDB, its alternate path or an auxiliary source does not
+/// itself request a symbol database.
+#[derive(Default)]
+struct PdbInputs {
+    enabled: bool,
+    destination: Option<PathBuf>,
+    natvis: BTreeSet<PathBuf>,
+    streams: BTreeMap<OsString, PathBuf>,
+}
+
+impl PdbInputs {
+    fn destination(self, primary: &Path) -> Option<PathBuf> {
+        self.enabled.then(|| {
+            self.destination
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| primary.with_extension("pdb"))
+        })
+    }
+
+    fn sources(&mut self) -> impl Iterator<Item = PathBuf> + use<> {
+        let natvis = std::mem::take(&mut self.natvis);
+        let streams = std::mem::take(&mut self.streams);
+        let enabled = self.enabled;
+        natvis
+            .into_iter()
+            .chain(streams.into_values())
+            .filter(move |_| enabled)
+    }
 }
 
 #[derive(Default)]
@@ -29,6 +59,7 @@ struct CoffInputs {
     outputs: BTreeMap<String, PathBuf>,
     default_maps: BTreeSet<String>,
     flags: BTreeSet<Flag>,
+    pdb: PdbInputs,
 }
 
 fn split_once(bytes: &[u8], separator: u8) -> Option<(&[u8], &[u8])> {
@@ -143,7 +174,6 @@ impl CoffInputs {
             | b"defarm64native"
             | b"stub"
             | b"manifestinput"
-            | b"natvis"
             | b"call-graph-ordering-file"
             | b"lto-sample-profile"
             | b"lto-cs-profile-file" => {
@@ -159,15 +189,21 @@ impl CoffInputs {
                     .context("COFF /order expects @file")?;
                 self.direct_files.insert(path(file));
             }
-            b"pdbstream" => {
-                let (_, file) =
-                    split_once(value, b'=').context("COFF /pdbstream expects name=file")?;
-                self.direct_files.insert(path(file));
+            b"natvis" => {
+                self.pdb.natvis.insert(path(value));
             }
+            b"pdbstream" => {
+                let (name, file) = split_once(value, b'=').unwrap_or((value, b""));
+                self.pdb
+                    .streams
+                    .insert(OsStr::from_bytes(name).to_owned(), path(file));
+            }
+            b"pdb" => self.pdb.destination = Some(path(value)),
+            // LLD explicitly warns and ignores /pdbstripped. The real
+            // invocation still receives it, but it does not produce a file.
+            b"pdbstripped" => {}
             b"out"
             | b"implib"
-            | b"pdb"
-            | b"pdbstripped"
             | b"manifestfile"
             | b"map"
             | b"lldmap"
@@ -229,12 +265,12 @@ impl CoffInputs {
     fn debug_modes(&mut self, value: &[u8]) {
         for mode in value.split(|byte| *byte == b',') {
             if mode.eq_ignore_ascii_case(b"none") {
-                self.set(Flag::Pdb, false);
+                self.pdb.enabled = false;
             } else if [b"full".as_slice(), b"ghash", b"noghash", b"fastlink"]
                 .iter()
                 .any(|kind| mode.eq_ignore_ascii_case(kind))
             {
-                self.set(Flag::Pdb, true);
+                self.pdb.enabled = true;
             }
         }
     }
@@ -246,7 +282,7 @@ impl CoffInputs {
             b"lldmingw" => self.set(Flag::Mingw, true),
             b"dll" => self.set(Flag::Dll, true),
             b"driver" => self.set(Flag::Driver, true),
-            b"debug" => self.set(Flag::Pdb, true),
+            b"debug" => self.pdb.enabled = true,
             b"manifest" => self.set(Flag::Manifest, true),
             b"map" | b"lldmap" => {
                 let name = String::from_utf8_lossy(name).into_owned();
@@ -295,6 +331,7 @@ impl CoffInputs {
         let primary = self
             .outputs
             .remove("out")
+            .filter(|path| !path.as_os_str().is_empty())
             .or_else(|| {
                 self.files
                     .first()
@@ -316,10 +353,8 @@ impl CoffInputs {
                 primary.with_extension(if name == "time-trace" { "json" } else { "map" }),
             );
         }
-        if self.flags.contains(&Flag::Pdb) {
-            self.outputs
-                .entry("pdb".into())
-                .or_insert_with(|| primary.with_extension("pdb"));
+        if let Some(pdb) = self.pdb.destination(&primary) {
+            self.outputs.insert("pdb".into(), pdb);
         }
         if self.flags.contains(&Flag::Manifest) {
             self.outputs
@@ -439,6 +474,7 @@ pub(super) fn discover(
     for file in response_files
         .into_iter()
         .chain(std::mem::take(&mut plan.direct_files))
+        .chain(plan.pdb.sources())
     {
         record(&mut closure, cwd.join(file))?;
     }
@@ -465,4 +501,55 @@ pub(super) fn discover(
     }
     closure.outputs = plan.output_paths(cwd)?;
     Ok(closure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_debug_modes_own_pdb_outputs_and_inputs() -> Result<()> {
+        let cwd = Path::new("/work");
+        let parse =
+            |arguments: &[&str]| CoffInputs::parse(arguments.iter().map(OsString::from).collect());
+        let mut disabled = parse(&[
+            "/debug",
+            "/pdb:unused.pdb",
+            "/natvis:unused.natvis",
+            "/pdbstream:name=unused.txt",
+            "/debug:none,dwarf",
+            "/out:app.exe",
+            "unit.obj",
+        ])?;
+        assert!(disabled.pdb.sources().next().is_none());
+        assert_eq!(
+            disabled.output_paths(cwd)?,
+            BTreeSet::from([cwd.join("app.exe")])
+        );
+
+        let mut enabled = parse(&[
+            "/debug:none",
+            "/pdb:old.pdb",
+            "/pdb:",
+            "/pdbstream:stream=old.txt",
+            "/pdbstream:stream=active.txt",
+            "/natvis:visualizer.natvis",
+            "/debug:ghash,nodwarf",
+            "/pdbstripped:unsupported.pdb",
+            "/out:bin/app.exe",
+            "unit.obj",
+        ])?;
+        assert_eq!(
+            enabled.pdb.sources().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                PathBuf::from("active.txt"),
+                PathBuf::from("visualizer.natvis")
+            ])
+        );
+        assert_eq!(
+            enabled.output_paths(cwd)?,
+            BTreeSet::from([cwd.join("bin/app.exe"), cwd.join("bin/app.pdb")])
+        );
+        Ok(())
+    }
 }

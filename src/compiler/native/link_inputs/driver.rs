@@ -655,10 +655,7 @@ fn coff_linker(flavor: &str, program: &Path, arguments: &[OsString]) -> bool {
     }
     flavor == "msvc"
         || flavor == "msvc-lld"
-        || program.file_name().is_some_and(|name| {
-            let name = name.as_bytes();
-            name.eq_ignore_ascii_case(b"lld-link") || name.eq_ignore_ascii_case(b"link.exe")
-        })
+        || crate::compiler::driver_plan::coff_linker_program(program)
 }
 
 fn coff_library_path(capture: &CapturedInvocation) -> Vec<PathBuf> {
