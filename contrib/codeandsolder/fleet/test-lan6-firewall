@@ -42,7 +42,7 @@ for ((i=0;i<50;i++)); do
     sleep 0.1
 done
 has_rule 2001:db8:5::/64
-! has_rule 2001:db8:1::/64
+if has_rule 2001:db8:1::/64; then exit 1; fi
 [[ $(rule_count) == 2 ]]
 ip link set trusted0 down
 for ((i=0;i<50;i++)); do
