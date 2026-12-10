@@ -567,7 +567,7 @@ impl ComputePipeline {
             let shared = Arc::clone(shared);
             spawn_async_pool(runtime, capacity, publishing_rx, move |task| {
                 let shared = Arc::clone(&shared);
-                async move { shared.publish(task).await }
+                async move { Box::pin(shared.publish(task)).await }
             })
         };
         let staging_task = {
