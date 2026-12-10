@@ -5547,7 +5547,7 @@ fn native_linker_plugin_transitive_runtime_closure(
 }
 
 /// A plugin can perform arbitrary runtime loads that do not appear in
-/// DT_NEEDED, the linker argv, or a compiler dependency query.
+/// `DT_NEEDED`, the linker argv, or a compiler dependency query.
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_runtime_deferred_plugin_selection() -> Result<()> {
