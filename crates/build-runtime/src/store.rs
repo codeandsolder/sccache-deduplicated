@@ -1329,6 +1329,7 @@ impl NativeStore {
     #[cfg(target_os = "linux")]
     pub(crate) fn mount_tree_protected(
         &self,
+        max_overlays: usize,
         lease: impl Into<Arc<trees::TreeLease>>,
         parent: &Path,
         protected: &[PathBuf],
@@ -1340,6 +1341,7 @@ impl NativeStore {
             "native mount lease belongs to another store"
         );
         self.resident.mount(
+            max_overlays,
             lease,
             &self.inner.root.join("mounts"),
             parent,

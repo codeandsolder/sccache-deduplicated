@@ -173,6 +173,7 @@ impl ResidentRuntime {
 
     pub(super) fn mount(
         &self,
+        max_overlays: usize,
         lease: Arc<TreeLease>,
         persistent: &Path,
         scratch: &Path,
@@ -190,14 +191,17 @@ impl ResidentRuntime {
 
         // Snapshot only the immutable references under the cache lock.
         // Diffing large manifests and all disk/FUSE work happen outside it.
-        let candidates = self
-            .retained
-            .lock()
-            .map_err(|_| anyhow!("resident view cache lock poisoned"))?
-            .entries
-            .iter()
-            .map(|(&id, view)| (id, Arc::downgrade(view)))
-            .collect::<Vec<_>>();
+        let candidates = if max_overlays == 0 {
+            Vec::new()
+        } else {
+            self.retained
+                .lock()
+                .map_err(|_| anyhow!("resident view cache lock poisoned"))?
+                .entries
+                .iter()
+                .map(|(&id, view)| (id, Arc::downgrade(view)))
+                .collect::<Vec<_>>()
+        };
         let mut best: Option<(TreeId, Arc<ReadOnlyView>, super::trees::OverlayPlan)> = None;
         for (id, candidate) in candidates {
             check()?;
@@ -207,7 +211,9 @@ impl ResidentRuntime {
             let Some(plan) = plan_overlays(view.manifest(), lease.manifest(), protected) else {
                 continue;
             };
-            if plan.materialized_entries >= lease.manifest().entries.len().div_ceil(2) {
+            if plan.files.len().saturating_add(plan.directories.len()) > max_overlays
+                || plan.materialized_entries >= lease.manifest().entries.len().div_ceil(2)
+            {
                 continue;
             }
             if best.as_ref().is_none_or(|(_, _, previous)| {
@@ -380,6 +386,7 @@ mod tests {
                     scope.spawn(|| {
                         barrier.wait();
                         store.mount_tree_protected(
+                            usize::MAX,
                             Arc::clone(&first),
                             directory.path(),
                             &[],
