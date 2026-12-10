@@ -25,6 +25,72 @@ impl ExecutionProjection {
         }
     }
 
+    /// Rebase the execution root to include all source-observed parent
+    /// traversals. Debug prefix maps remain the caller's original maps;
+    /// their source operands are lowered through this separate geometry.
+    pub(in crate::compiler) fn with_relative_geometry(
+        mut self,
+        cwd: &Path,
+        input: &Path,
+        observations: &super::super::discovery::DiscoveryPaths,
+        preprocessed: &[u8],
+    ) -> Option<Self> {
+        let marker_parents = PreprocessedAnalysis::new(preprocessed, None, true).relative_parents;
+        let parents =
+            NativeSourcePaths::relative_parent_count(cwd, input, observations, marker_parents);
+        if parents == 0 {
+            return Some(self);
+        }
+        let root = cwd.ancestors().nth(parents)?;
+        if !super::project_coordinate(root) {
+            return None;
+        }
+        // A pre-existing enclosing source mapping can already represent
+        // the complete geometry. Otherwise establish one virtual root.
+        let logical_root = self
+            .maps
+            .iter()
+            .rev()
+            .find_map(|map| {
+                root.strip_prefix(&map.physical)
+                    .ok()
+                    .map(|suffix| Path::new(&map.canonical).join(suffix))
+            })
+            .unwrap_or_else(|| PathBuf::from("/__sccache/native/relative-tree"));
+        let resolved = root.canonicalize().ok();
+        for alias in std::iter::once(root).chain(resolved.as_deref()) {
+            let from = alias.to_str()?;
+            for map in &mut self.maps {
+                if let Ok(suffix) = Path::new(&map.physical).strip_prefix(alias) {
+                    map.canonical = logical_root
+                        .join(suffix)
+                        .to_str()?
+                        .trim_end_matches('/')
+                        .to_owned();
+                }
+            }
+            if !self.maps.iter().any(|map| map.physical == from) {
+                self.maps.push(PrefixMap {
+                    physical: from.to_owned(),
+                    canonical: logical_root.to_str()?.to_owned(),
+                });
+            }
+        }
+        self.maps.sort_by_key(|map| map.physical.len());
+        Some(self)
+    }
+
+    pub(in crate::compiler) fn expected_preprocessing(&self, bytes: &[u8]) -> Vec<u8> {
+        let paths = NativeSourcePaths {
+            maps: self.maps.clone(),
+            debug_only: true,
+            explicit_prefix_maps: self.explicit_prefix_maps,
+        };
+        PreprocessedAnalysis::new(bytes, Some(&paths), true)
+            .key_bytes
+            .into_owned()
+    }
+
     pub(in crate::compiler) const fn verified_tree(&self) -> Option<TreeId> {
         self.verified_tree
     }
@@ -418,18 +484,62 @@ fn possible_names(name: &[u8], maps: &[(&[u8], &[u8])]) -> std::collections::BTr
     results
 }
 
-pub(in crate::compiler) fn expected_preprocessing(
-    bytes: &[u8],
-    paths: &NativeSourcePaths,
-) -> Vec<u8> {
-    PreprocessedAnalysis::new(bytes, Some(paths), true)
-        .key_bytes
-        .into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_source_projection_preserves_sibling_geometry() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let mut commands = Vec::new();
+        for checkout in [root.join("first"), root.join("second/deep")] {
+            let cwd = checkout.join("pkg/build");
+            std::fs::create_dir_all(&cwd)?;
+            std::fs::create_dir_all(checkout.join("pkg/src"))?;
+            std::fs::create_dir_all(checkout.join("include"))?;
+            let physical = cwd.to_str().context("cwd")?.to_owned();
+            let paths = NativeSourcePaths {
+                maps: vec![PrefixMap {
+                    physical: physical.clone(),
+                    canonical: "/__sccache/native/build".into(),
+                }],
+                debug_only: true,
+                explicit_prefix_maps: false,
+            };
+            let markers = format!(
+                "# 1 \"{physical}//\"\n# 1 \"../src/probe.c\"\n# 1 \"../../include/dep.h\" 1\n"
+            );
+            let projection = ExecutionProjection::new(&paths)
+                .with_relative_geometry(
+                    &cwd,
+                    Path::new("../src/probe.c"),
+                    &super::super::super::discovery::DiscoveryPaths::default(),
+                    markers.as_bytes(),
+                )
+                .context("missing relative projection")?;
+            let mut transformer = PathTransformer::new();
+            projection.configure(&mut transformer);
+            let worker = transformer.as_dist_abs(&cwd).context("worker cwd")?;
+            let source = transformer
+                .as_dist_abs(&checkout.join("pkg/src/probe.c"))
+                .context("worker source")?;
+            let header = transformer
+                .as_dist_abs(&checkout.join("include/dep.h"))
+                .context("worker header")?;
+            assert_eq!(source, "/__sccache/native/relative-tree/pkg/src/probe.c");
+            assert_eq!(header, "/__sccache/native/relative-tree/include/dep.h");
+            assert_eq!(worker, "/__sccache/native/relative-tree/pkg/build");
+            let args = projection.arguments(&[format!("-fdebug-prefix-map={physical}=/debug")])?;
+            assert_eq!(args, [format!("-fdebug-prefix-map={worker}=/debug")]);
+            commands.push((
+                worker,
+                projection.expected_preprocessing(markers.as_bytes()),
+            ));
+        }
+        assert_eq!(commands[0], commands[1]);
+        Ok(())
+    }
 
     #[test]
     fn projected_prefix_map_preserves_exact_source_spelling() -> Result<()> {

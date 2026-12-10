@@ -30,6 +30,7 @@ pub(super) enum CPackagingPolicy {
     SourceReplay,
     ExactSourceReplay,
     ProjectedSourceReplay(Box<crate::build_runtime::CommandSpec>),
+    ProjectedPreprocessed(Box<crate::build_runtime::CommandSpec>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +185,7 @@ impl DeferredToolchain {
                 _,
                 CPackagingPolicy::Full
                     | CPackagingPolicy::Preprocessed
+                    | CPackagingPolicy::ProjectedPreprocessed(_)
                     | CPackagingPolicy::SourceReplay
             ) | Self::Rust(
                 _,
@@ -205,15 +207,18 @@ impl DeferredToolchain {
                     CPackagingPolicy::SourceReplay
                         | CPackagingPolicy::ExactSourceReplay
                         | CPackagingPolicy::ProjectedSourceReplay(_)
-                ) || (matches!(policy, CPackagingPolicy::Preprocessed)
-                    && !opaque);
+                ) || (matches!(
+                    policy,
+                    CPackagingPolicy::Preprocessed | CPackagingPolicy::ProjectedPreprocessed(_)
+                ) && !opaque);
                 let scope = if preprocessed {
                     CToolchainScope::Preprocessed
                 } else {
                     CToolchainScope::Full
                 };
                 let physical = match &policy {
-                    CPackagingPolicy::ProjectedSourceReplay(physical) => physical.as_ref(),
+                    CPackagingPolicy::ProjectedSourceReplay(physical)
+                    | CPackagingPolicy::ProjectedPreprocessed(physical) => physical.as_ref(),
                     _ => command,
                 };
                 let selected = (!opaque && toolchain.supports_stage_planning()).then_some(physical);

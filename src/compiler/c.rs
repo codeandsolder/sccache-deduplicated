@@ -1116,6 +1116,7 @@ enum CSourceInput {
     File {
         path: PathBuf,
         bytes: Vec<u8>,
+        projection: Option<super::canonical_native::ExecutionProjection>,
     },
     Stdin(Arc<[u8]>),
     CanonicalAssembly(Vec<u8>),
@@ -1127,6 +1128,7 @@ impl CSourceInput {
         replay: Option<SourceReplay>,
         assembly: Option<Vec<u8>>,
         preprocessed: Vec<u8>,
+        preprocessed_projection: Option<super::canonical_native::ExecutionProjection>,
         cwd: &Path,
         input: &Path,
     ) -> Self {
@@ -1143,13 +1145,14 @@ impl CSourceInput {
             (None, None) => Self::File {
                 path: cwd.join(input),
                 bytes: preprocessed,
+                projection: preprocessed_projection,
             },
         }
     }
 
     const fn projection(&self) -> Option<&super::canonical_native::ExecutionProjection> {
         match self {
-            Self::Replay { projection, .. } => projection.as_ref(),
+            Self::Replay { projection, .. } | Self::File { projection, .. } => projection.as_ref(),
             _ => None,
         }
     }
@@ -2703,8 +2706,9 @@ where
             && let Some(paths) = &canonical_native
             && let Some(preparation) = &native
             && let Some((_, observed, false)) = &source_observation
+            && let Some(projection) = super::canonical_native::ExecutionProjection::new(paths)
+                .with_relative_geometry(&cwd, &parsed_args.input, observed, &preprocessor_output)
         {
-            let projection = super::canonical_native::ExecutionProjection::new(paths);
             let mut transformer = dist::PathTransformer::new();
             projection.configure(&mut transformer);
             let candidate = self
@@ -2759,10 +2763,7 @@ where
                         .chain(&parsed_args.extra_dist_files)
                         .cloned()
                         .collect::<Vec<_>>();
-                    let expected = super::canonical_native::expected_preprocessing(
-                        &preprocessor_output,
-                        paths,
-                    );
+                    let expected = projection.expected_preprocessing(&preprocessor_output);
                     match super::preparation::blocking(pool, move || {
                         projection.verify(
                             &observed,
@@ -3096,6 +3097,27 @@ where
             (key, None)
         };
 
+        // A preprocessed assembly action still has an execution namespace:
+        // the actual assembler can select additional files at runtime.
+        // Its already admitted source stream does not require another
+        // preprocessing probe, but its relative paths must use the same
+        // canonical execution frame as an original-source replay.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let preprocessed_projection = if can_normalize_assembly
+            && !canonical_section_assembly
+            && !exact_source_coordinates
+            && !super::canonical_native::observes_invocation(&parsed_args)
+            && let Some(paths) = &canonical_native
+        {
+            super::canonical_native::ExecutionProjection::new(paths).with_relative_geometry(
+                &cwd,
+                &parsed_args.input,
+                &super::discovery::DiscoveryPaths::default(),
+                &preprocessor_output,
+            )
+        } else {
+            None
+        };
         // The integrated assembler can checksum its preprocessed input in
         // DWARF. Normalize the actual stream rather than merely its key.
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -3114,6 +3136,7 @@ where
             source_replay,
             canonical_assembly,
             preprocessor_output,
+            preprocessed_projection,
             &cwd,
             &parsed_args.input,
         );
@@ -4002,6 +4025,9 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             *projection = None;
             *prefix_maps = None;
         }
+        if let CSourceInput::File { projection, .. } = &mut replay.source {
+            *projection = None;
+        }
         Some((Box::new(replay), None))
     }
 
@@ -4118,9 +4144,14 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
                 cwd: &self.cwd,
                 env_vars: &self.env_vars,
                 native_resolution: self.native_resolution.as_ref(),
-                native_source: true,
+                native_source: matches!(self.source, CSourceInput::Replay { .. }),
             })?;
-            CPackagingPolicy::ProjectedSourceReplay(Box::new(physical.into_spec()?))
+            let physical = Box::new(physical.into_spec()?);
+            if matches!(self.source, CSourceInput::Replay { .. }) {
+                CPackagingPolicy::ProjectedSourceReplay(physical)
+            } else {
+                CPackagingPolicy::ProjectedPreprocessed(physical)
+            }
         } else if let CSourceInput::Replay { prefix_maps, .. } = &self.source {
             if prefix_maps.is_some() {
                 CPackagingPolicy::SourceReplay
@@ -4273,7 +4304,7 @@ impl CInputsPackager {
         let mut source_prefix_maps = None;
         let mut verified_tree = None;
         match source {
-            CSourceInput::File { path, bytes } => {
+            CSourceInput::File { path, bytes, .. } => {
                 if super::discovery::sandbox_null_input(&path)? {
                     ensure!(
                         bytes.is_empty(),
@@ -5954,7 +5985,7 @@ mod test {
     #[test]
     fn native_preprocessed_stdin_retains_one_shared_payload() -> Result<()> {
         let bytes = vec![b'x'; 1024 * 1024];
-        let source = CSourceInput::new(None, None, bytes, Path::new("/work"), Path::new("-"));
+        let source = CSourceInput::new(None, None, bytes, None, Path::new("/work"), Path::new("-"));
         let first = source.stdin().context("missing stdin")?;
         let second = source.stdin().context("missing stdin")?;
         assert!(Arc::ptr_eq(&first, &second));
@@ -5964,6 +5995,7 @@ mod test {
             None,
             Some(b".text\n".to_vec()),
             vec![b'x'; 1024 * 1024],
+            None,
             Path::new("/work"),
             Path::new("-"),
         );
@@ -5986,6 +6018,7 @@ mod test {
             source: CSourceInput::File {
                 path: root.join("empty/deep/../../source.c"),
                 bytes: b"int f(void) { return 42; }".to_vec(),
+                projection: None,
             },
             path_transformer: transformer,
             extra_dist_files: vec![root.join("empty/../data.bin")],
