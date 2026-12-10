@@ -216,7 +216,26 @@ impl NativeSessions {
             .copied()
             .chain(request.root.recipe.layers.iter().map(|layer| layer.tree))
             .collect();
-        let Ok(inputs) = self.resolve_action_inputs(&request, supply.manifests)? else {
+        let previous_recipe = &action.request.root.recipe;
+        let validate_root = |next: &crate::TreeManifest| {
+            if matches!(
+                supply.resolution.decision,
+                DependencyDecision::Incremental { .. } | DependencyDecision::Retry
+            ) && (!previous_recipe.hardlinks.is_empty()
+                || !request.root.recipe.hardlinks.is_empty())
+            {
+                let packages = action
+                    .inputs
+                    .iter()
+                    .map(|(&id, input)| (id, input.manifest()))
+                    .collect();
+                previous_recipe.validate_immutable_inode_refinement(&packages, next)?;
+            }
+            Ok(())
+        };
+        let Ok(inputs) =
+            self.resolve_action_inputs_with(&request, supply.manifests, validate_root)?
+        else {
             bail!("missing dependency input manifest")
         };
         action.request = request;

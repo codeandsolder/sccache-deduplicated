@@ -1106,7 +1106,16 @@ impl NativeSessions {
     fn resolve_action_inputs(
         &self,
         request: &ActionRequest,
+        declared: BTreeMap<TreeId, TreeManifest>,
+    ) -> Result<InputResolution> {
+        self.resolve_action_inputs_with(request, declared, |_| Ok(()))
+    }
+
+    fn resolve_action_inputs_with(
+        &self,
+        request: &ActionRequest,
         mut declared: BTreeMap<TreeId, TreeManifest>,
+        validate_root: impl FnOnce(&TreeManifest) -> Result<()>,
     ) -> Result<InputResolution> {
         ensure!(
             declared.keys().all(|id| request.input_trees.contains(id)),
@@ -1132,6 +1141,7 @@ impl NativeSessions {
         let (root_id, blobs) = composed.identity_and_blobs()?;
         request.root.verify(root_id)?;
         self.limits.check_blobs(Kind::Tree, &blobs)?;
+        validate_root(&composed)?;
         Ok(Ok(Arc::new(inputs)))
     }
 

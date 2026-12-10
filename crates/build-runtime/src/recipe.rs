@@ -220,6 +220,45 @@ impl TreeRecipe {
         Ok((manifest, members))
     }
 
+    /// A runtime refinement may add, remove or rehome discovered aliases,
+    /// but must preserve the partition of already admitted immutable
+    /// inodes. Canonical hardlink names may change when a discovered alias
+    /// sorts before an immutable name; compare equivalence, not spelling.
+    pub(crate) fn validate_immutable_inode_refinement(
+        &self,
+        packages: &BTreeMap<TreeId, &TreeManifest>,
+        next: &TreeManifest,
+    ) -> Result<()> {
+        let mut immutable = self.clone();
+        immutable.layers.retain(|layer| !layer.kind.is_runtime());
+        immutable.hardlinks.clear();
+        if immutable.layers.is_empty() {
+            return Ok(());
+        }
+        let base = immutable.compose_verified(packages)?;
+        let previous = self.compose_verified(packages)?;
+        let mut old_groups = BTreeMap::new();
+        let mut new_groups = BTreeMap::new();
+        for (path, entry) in &base.entries {
+            if matches!(entry, TreeEntry::Directory(_)) {
+                continue;
+            }
+            ensure!(
+                inode_entry(&previous, path)? == inode_entry(next, path)?,
+                "runtime refinement changes an immutable inode: {path:?}"
+            );
+            let old = old_groups
+                .entry(inode_name(&previous, path)?)
+                .or_insert(path);
+            let new = new_groups.entry(inode_name(next, path)?).or_insert(path);
+            ensure!(
+                old == new,
+                "runtime refinement changes immutable inode equivalence at {path:?}"
+            );
+        }
+        Ok(())
+    }
+
     /// Reconcile actual locally captured inode provenance across the
     /// root-relative immutable packages. Neither equal content nor a
     /// generated/projection-only entry establishes a caller hardlink.
@@ -576,6 +615,19 @@ impl PreparedComposition {
     }
 }
 
+fn inode_name<'a>(manifest: &'a TreeManifest, path: &'a TreePath) -> Result<&'a TreePath> {
+    Ok(
+        match manifest
+            .entries
+            .get(path)
+            .context("missing immutable inode")?
+        {
+            TreeEntry::Hardlink(target) => target,
+            _ => path,
+        },
+    )
+}
+
 fn inode_entry<'a>(manifest: &'a TreeManifest, path: &TreePath) -> Result<&'a TreeEntry> {
     let entry = manifest
         .entries
@@ -829,6 +881,60 @@ mod tests {
             separate.entries.get(&path(b"source")?),
             Some(TreeEntry::File { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_refinement_preserves_immutable_aliases_across_rehoming() -> Result<()> {
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let entry = TreeEntry::File {
+            blob: BlobRef {
+                id: ContentId::of(b"same"),
+                size: 4,
+            },
+            metadata: TreeMetadata::compiler_file(0o644),
+        };
+        let base = TreeManifest {
+            root: metadata,
+            entries: BTreeMap::from([
+                (path(b"x")?, entry.clone()),
+                (path(b"y")?, entry.clone()),
+                (path(b"z")?, entry.clone()),
+            ]),
+        };
+        let observed = TreeManifest {
+            root: metadata,
+            entries: BTreeMap::from([(path(b"a")?, entry)]),
+        };
+        let packages = BTreeMap::from([(base.id()?, &base), (observed.id()?, &observed)]);
+        let mut initial = TreeRecipe::union(metadata, [base.id()?]);
+        initial.hardlinks.insert((path(b"x")?, path(b"z")?));
+        let mut extended = initial.clone();
+        extended.layers.push(TreeLayer {
+            tree: observed.id()?,
+            kind: TreeLayerKind::RuntimeContent,
+            source: None,
+            destination: None,
+        });
+        extended.hardlinks =
+            BTreeSet::from([(path(b"a")?, path(b"x")?), (path(b"a")?, path(b"z")?)]);
+        let composed = extended.compose(&packages)?;
+        initial.validate_immutable_inode_refinement(&packages, &composed)?;
+        extended.validate_immutable_inode_refinement(&packages, &initial.compose(&packages)?)?;
+        let mut split = extended.clone();
+        split.hardlinks.remove(&(path(b"a")?, path(b"z")?));
+        assert!(
+            initial
+                .validate_immutable_inode_refinement(&packages, &split.compose(&packages)?)
+                .is_err()
+        );
+        let mut merged = extended;
+        merged.hardlinks.insert((path(b"a")?, path(b"y")?));
+        assert!(
+            initial
+                .validate_immutable_inode_refinement(&packages, &merged.compose(&packages)?)
+                .is_err()
+        );
         Ok(())
     }
 
