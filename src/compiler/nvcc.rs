@@ -105,7 +105,7 @@ impl CCompilerImpl for Nvcc {
             Some(both_ver)
         }
     }
-    fn parse_arguments(
+    fn parse_prepared_arguments(
         &self,
         arguments: &[OsString],
         cwd: &Path,
@@ -139,6 +139,14 @@ impl CCompilerImpl for Nvcc {
             );
         }
 
+        let arguments = try_or_cannot_cache!(
+            super::response_files::expand_driver_arguments(
+                &arguments,
+                cwd,
+                super::response_files::Dialect::Vendor
+            ),
+            "@"
+        );
         let parsed_args =
             gcc::parse_arguments(&arguments, cwd, (gcc::ARGS, ARGS), false, self.kind());
 

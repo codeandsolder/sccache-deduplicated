@@ -7,6 +7,9 @@
 
 use anyhow::{Context, Result, ensure};
 use log::debug;
+
+mod dialect;
+pub(super) use dialect::Dialect;
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
@@ -19,6 +22,7 @@ use std::{
 /// cumulative file reads and decoded argument storage, not merely one file.
 const RESPONSE_BUDGET: u64 = 64 * 1024 * 1024;
 
+#[derive(Clone)]
 pub(super) struct ResponseBudget {
     remaining: u64,
 }
@@ -200,7 +204,7 @@ impl ResponseFileExpansion {
     pub(super) fn expand(
         &mut self,
         file: &Path,
-        split: impl FnOnce(&str, &mut ResponseBudget) -> Result<Vec<OsString>>,
+        split: impl FnOnce(&[u8], &mut ResponseBudget) -> Result<Vec<OsString>>,
     ) -> bool {
         match self.expand_checked(file, split) {
             Ok(()) => true,
@@ -214,10 +218,10 @@ impl ResponseFileExpansion {
         }
     }
 
-    fn expand_checked(
+    pub(super) fn expand_checked(
         &mut self,
         path: &Path,
-        split: impl FnOnce(&str, &mut ResponseBudget) -> Result<Vec<OsString>>,
+        split: impl FnOnce(&[u8], &mut ResponseBudget) -> Result<Vec<OsString>>,
     ) -> Result<()> {
         let (file, metadata) = self.budget.open(path)?;
         #[cfg(unix)]
@@ -229,14 +233,46 @@ impl ResponseFileExpansion {
             "cyclic response file reference"
         );
         let contents = self.budget.read_opened(file, &metadata)?;
-        let contents = std::str::from_utf8(&contents)?;
-        let arguments = split(contents, &mut self.budget)?;
+        let arguments = split(&contents, &mut self.budget)?;
         self.active.insert(identity);
         self.pending.push(Entry::EndFile(identity));
         self.pending
             .extend(arguments.into_iter().rev().map(Entry::Argument));
         Ok(())
     }
+}
+
+/// Form one immutable argument snapshot before classification or hashing.
+/// No caller may independently expand response files after this step.
+pub(super) fn expand_driver_arguments<'a>(
+    arguments: &'a [OsString],
+    cwd: &Path,
+    dialect: Dialect,
+) -> Result<std::borrow::Cow<'a, [OsString]>> {
+    use crate::util::OsStrExt as _;
+    if !arguments
+        .iter()
+        .any(|arg| arg.as_encoded_bytes().starts_with(b"@") && arg.len() > 1)
+    {
+        return Ok(std::borrow::Cow::Borrowed(arguments));
+    }
+    let mut expanded = Vec::new();
+    let mut remaining_files = dialect.max_response_files();
+    let mut expansion = ResponseFileExpansion::new(arguments);
+    while let Some(argument) = expansion.next_argument() {
+        if let Some(path) = argument.split_prefix("@").filter(|path| !path.is_empty()) {
+            remaining_files = remaining_files
+                .checked_sub(1)
+                .context("compiler response-file count limit exceeded")?;
+            let path = cwd.join(path);
+            expansion
+                .expand_checked(&path, |bytes, budget| dialect.words(bytes, budget))
+                .with_context(|| format!("expand compiler response {}", path.display()))?;
+        } else {
+            expanded.push(argument);
+        }
+    }
+    Ok(std::borrow::Cow::Owned(expanded))
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -291,8 +327,12 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn words(contents: &str, budget: &mut ResponseBudget) -> Result<Vec<OsString>> {
-        budget.collect_arguments(contents.split_whitespace().map(OsString::from))
+    fn words(contents: &[u8], budget: &mut ResponseBudget) -> Result<Vec<OsString>> {
+        budget.collect_arguments(
+            std::str::from_utf8(contents)?
+                .split_whitespace()
+                .map(OsString::from),
+        )
     }
 
     #[test]
@@ -325,11 +365,11 @@ mod tests {
         fs::write(&first, b"@alias.rsp tail")?;
         fs::hard_link(&first, &alias)?;
         let args = [OsString::from("@first.rsp"), OsString::from("@alias.rsp")];
-        let result =
-            super::super::gcc::ExpandIncludeFile::new(directory.path(), &args).collect::<Vec<_>>();
+        assert!(expand_driver_arguments(&args, directory.path(), Dialect::GccPosix).is_err());
+        fs::write(&first, b"-DVALUE=1")?;
         assert_eq!(
-            result,
-            ["@alias.rsp", "tail", "@alias.rsp", "tail"].map(OsString::from)
+            expand_driver_arguments(&args, directory.path(), Dialect::GccPosix)?.as_ref(),
+            ["-DVALUE=1", "-DVALUE=1"].map(OsString::from)
         );
         Ok(())
     }
@@ -349,7 +389,7 @@ mod tests {
             let cwd = directory.path();
             let args = &args;
             scope.spawn(move || {
-                let gcc = super::super::gcc::ExpandIncludeFile::new(cwd, args).collect::<Vec<_>>();
+                let gcc = expand_driver_arguments(args, cwd, Dialect::GccPosix);
                 let rust = super::super::rust_response::expand(args, cwd);
                 let _ = send.send((gcc, rust));
             });
@@ -361,7 +401,7 @@ mod tests {
                 drop(receive.recv_timeout(Duration::from_secs(2))?);
             }
             let (gcc, rust) = result?;
-            assert_eq!(gcc, *args);
+            assert!(gcc.is_err());
             assert!(rust.is_err());
             Ok(())
         })?;

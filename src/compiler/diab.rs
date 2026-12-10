@@ -119,6 +119,7 @@ impl Iterator for ExpandAtArgs<'_> {
 
             let file = self.cwd.join(&value);
             if !self.expansion.expand(&file, |contents, budget| {
+                let contents = std::str::from_utf8(contents)?;
                 anyhow::ensure!(
                     !contents.contains(['"', '\'']),
                     "unsupported Diab response-file quoting"

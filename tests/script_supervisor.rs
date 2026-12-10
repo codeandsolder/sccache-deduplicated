@@ -135,6 +135,23 @@ fn deadline_terminates_detached_process_tree() -> Result<()> {
 }
 
 #[test]
+fn deadline_is_observed_during_continuous_orphan_exit_activity() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    // Each producer repeatedly creates short-lived orphaned descendants.
+    // Keep at most a small number of active children per producer; this
+    // exercises signal coalescing without exhausting the host process limit.
+    let output = supervised(
+        root.path(),
+        2,
+        r#"for i in 1 2 3 4; do /bin/sh -c 'while :; do /bin/sh -c "(exit 0) &"; done' & done; printf %s $$ > child; wait"#,
+    )?.output()?;
+    assert_eq!(output.status.code(), Some(124));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("execution deadline"));
+    assert_gone(child_pid(root.path())?);
+    Ok(())
+}
+
+#[test]
 fn root_failure_preserves_exit_code_and_terminates_descendants() -> Result<()> {
     let root = tempfile::tempdir()?;
     let status = supervised(root.path(), 10, "setsid /bin/sh -c 'printf %s $$ > child; sleep 60' </dev/null >/dev/null 2>&1 & while test ! -s child; do sleep 0.01; done; exit 7")?.status()?;
