@@ -205,6 +205,11 @@ impl ResponseFileExpansion {
         self.budget
     }
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn depth(&self) -> usize {
+        self.active.len()
+    }
+
     pub(super) fn next_argument(&mut self) -> Option<OsString> {
         loop {
             match self.pending.pop()? {
@@ -339,7 +344,26 @@ pub(super) fn gnu_response_words_bounded(
     bytes: &[u8],
     budget: &mut ResponseBudget,
 ) -> Result<Vec<OsString>> {
+    strict_gnu_response_words(bytes, budget, GnuQuoteMode::Joined)
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GnuQuoteMode {
+    Joined,
+    Separate,
+}
+
+// mold <2.40.3 recognized quotes only at the beginning of a token and
+// ended that token at the closing quote. Newer mold joins quoted segments.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn strict_gnu_response_words(
+    bytes: &[u8],
+    budget: &mut ResponseBudget,
+    mode: GnuQuoteMode,
+) -> Result<Vec<OsString>> {
     use std::os::unix::ffi::OsStringExt;
+    ensure!(!bytes.contains(&0), "NUL in linker response file");
     let mut result = Vec::new();
     let mut word = Vec::new();
     let mut started = false;
@@ -356,13 +380,20 @@ pub(super) fn gnu_response_words_bounded(
         } else if let Some(delimiter) = quote {
             if byte == delimiter {
                 quote = None;
+                if mode == GnuQuoteMode::Separate {
+                    budget.push_argument(
+                        &mut result,
+                        OsString::from_vec(std::mem::take(&mut word)),
+                    )?;
+                    started = false;
+                }
             } else {
                 word.push(byte);
             }
-        } else if matches!(byte, b'\'' | b'"') {
+        } else if matches!(byte, b'\'' | b'"') && (!started || mode == GnuQuoteMode::Joined) {
             quote = Some(byte);
             started = true;
-        } else if byte.is_ascii_whitespace() {
+        } else if byte.is_ascii_whitespace() || byte == b'\x0b' {
             if started {
                 budget.push_argument(&mut result, OsString::from_vec(std::mem::take(&mut word)))?;
                 started = false;

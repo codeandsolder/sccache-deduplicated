@@ -959,10 +959,11 @@ impl LinkInputs {
         generated: &dyn Fn(&Path) -> bool,
     ) -> Result<closure::LinkClosure> {
         if driver.links {
-            closure::LinkClosure::discover(
+            closure::LinkClosure::discover_prepared(
                 driver.arguments.clone(),
                 &capture.cwd,
                 search,
+                driver.response_files.keys().cloned().collect(),
                 &|path| self.physical(path),
                 generated,
             )
@@ -1306,12 +1307,8 @@ impl LinkInputs {
                 inputs.add_dir(&physical)?;
             }
         }
-        let mut response_files = driver.response_files;
-        for (path, bytes) in closure.response_files {
-            closure::record_response(&mut response_files, path, bytes)?;
-        }
         let mut files = closure.files;
-        for (file, bytes) in response_files {
+        for (file, bytes) in driver.response_files {
             files.remove(&file);
             if !generated(&file) && !closure.outputs.contains(&file) {
                 // Package the exact response bytes used to discover inputs,

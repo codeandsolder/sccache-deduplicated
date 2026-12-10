@@ -2,7 +2,8 @@
 //! it never launches the linker or recursively inventories a library directory.
 //! The caller supplies the path mapping and any already-declared virtual files.
 use crate::compiler::response_files::{
-    Dialect, ResponseBudget, ResponseFileExpansion, gnu_response_words_bounded,
+    Dialect, GnuQuoteMode, ResponseBudget, ResponseFileExpansion, gnu_response_words_bounded,
+    strict_gnu_response_words,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -66,6 +67,9 @@ struct CommandInputs {
     explicit_input_format: bool,
     information_exit: bool,
     response_quoting: Option<OsString>,
+    emulation: Option<OsString>,
+    output_endian: OutputEndian,
+    output_format: Option<OsString>,
     observes_archive_layout: bool,
     state: LibraryState,
 }
@@ -93,12 +97,38 @@ impl InformationOptions {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum OutputEndian {
     #[default]
     Default,
     Big,
     Little,
+}
+
+/// Extract the BFD default-script query from the same semantic parser that
+/// selects linker dependencies. Never interpret another option's operand.
+pub(super) struct BfdDefaults {
+    pub emulation: Option<OsString>,
+    pub sysroot: Option<PathBuf>,
+    pub endian: OutputEndian,
+    pub format: Option<OsString>,
+    pub custom_script: bool,
+}
+
+impl BfdDefaults {
+    pub(super) fn from_arguments(words: Vec<OsString>) -> Result<Self> {
+        let parsed = CommandInputs::parse(words, InformationOptions::Bfd)?;
+        Ok(Self {
+            emulation: parsed.emulation,
+            sysroot: parsed.sysroot,
+            endian: parsed.output_endian,
+            format: parsed.output_format,
+            custom_script: parsed
+                .operands
+                .iter()
+                .any(|operand| matches!(operand, Operand::Script(_))),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -114,8 +144,6 @@ pub(super) struct LinkerSearch {
     pub bfd: bool,
     pub information: InformationOptions,
     pub coff: bool,
-    pub response_syntax: Option<ResponseSyntax>,
-    pub response_budget: ResponseBudget,
     pub coff_library_path: Vec<PathBuf>,
     pub native: bool,
     pub ld_library_path: Vec<PathBuf>,
@@ -135,6 +163,8 @@ pub(super) enum ResponseSyntax {
     #[default]
     Gnu,
     Dialect(Dialect),
+    Mold(GnuQuoteMode),
+    MoldUnknown,
 }
 
 impl ResponseSyntax {
@@ -181,8 +211,16 @@ impl ResponseSyntax {
     fn max_response_files(self) -> usize {
         match self {
             Self::Dialect(dialect) => dialect.max_response_files(),
-            Self::Gnu => usize::MAX,
+            _ => usize::MAX,
         }
+    }
+
+    const fn is_mold(self) -> bool {
+        matches!(self, Self::Mold(_) | Self::MoldUnknown)
+    }
+
+    const fn max_response_depth(self) -> usize {
+        if self.is_mold() { 10 } else { usize::MAX }
     }
 
     fn words(self, bytes: &[u8], budget: &mut ResponseBudget) -> Result<Vec<OsString>> {
@@ -200,6 +238,16 @@ impl ResponseSyntax {
                 Ok(words)
             }
             Self::Dialect(dialect) => dialect.words(bytes, budget),
+            Self::Mold(mode) => strict_gnu_response_words(bytes, budget, mode),
+            Self::MoldUnknown => {
+                let mut other = budget.clone();
+                let joined = strict_gnu_response_words(bytes, budget, GnuQuoteMode::Joined)?;
+                ensure!(
+                    joined == strict_gnu_response_words(bytes, &mut other, GnuQuoteMode::Separate)?,
+                    "ambiguous response quoting for unknown mold version"
+                );
+                Ok(joined)
+            }
         }
     }
 }
@@ -247,7 +295,16 @@ pub(super) fn expand_response<'a>(
     let mut files = ResponseFiles::new();
     let mut output = Vec::new();
     while let Some(word) = expansion.next_argument() {
-        if let Some(response) = word.as_bytes().strip_prefix(b"@").filter(|p| !p.is_empty()) {
+        if let Some(response) = word
+            .as_bytes()
+            .strip_prefix(b"@")
+            .filter(|path| !path.is_empty() || syntax.is_mold())
+        {
+            ensure!(!response.is_empty(), "empty mold response-file path");
+            ensure!(
+                expansion.depth() < syntax.max_response_depth(),
+                "linker response-file nesting limit exceeded"
+            );
             remaining_files = remaining_files
                 .checked_sub(1)
                 .context("linker response-file count limit exceeded")?;
@@ -424,7 +481,7 @@ impl CommandInputs {
             self.operands.push(Operand::Plugin(plugin));
             return Ok(());
         }
-        if self.observe_archive_layout(arg, pending)? {
+        if value(arg, b"--trace-symbol", Some(b"-y"), pending)?.is_some() {
             return Ok(());
         }
         let mut consumed = false;
@@ -445,6 +502,15 @@ impl CommandInputs {
             }
         }
         if consumed {
+            return Ok(());
+        }
+        // GNU ld accepts both --oformat and -oformat. Interpret these
+        // before joined -o, which would otherwise invent an output path.
+        if let Some(format) =
+            value(arg, b"--oformat", None, pending)?.or(value(arg, b"-oformat", None, pending)?)
+        {
+            self.observes_archive_layout = true;
+            self.output_format = Some(format);
             return Ok(());
         }
         if let Some(path) = path_value(arg, b"--output", Some(b"-o"), pending, false)? {
@@ -486,7 +552,6 @@ impl CommandInputs {
             (b"--auxiliary", None),
             (b"--trace-symbol", None),
             (b"--undefined", Some(b"-u")),
-            (b"--oformat", None),
             (b"--defsym", None),
             (b"--dynamic-linker", Some(b"-I")),
             (b"-dynamic-linker", None),
@@ -523,18 +588,6 @@ impl CommandInputs {
         Ok(())
     }
 
-    fn observe_archive_layout(&mut self, arg: &[u8], pending: &mut LinkWords<'_>) -> Result<bool> {
-        let flag = arg.split(|byte| *byte == b'=').next().unwrap_or(arg);
-        // A non-ELF output format can make bytes not normally consumed by
-        // a native final link observable. Diagnostic reports instead describe
-        // the canonical input archive and do not disable its projection.
-        if flag == b"--oformat" {
-            self.observes_archive_layout = true;
-        }
-        Ok((flag == b"--trace-symbol" || flag.starts_with(b"-y"))
-            && value(arg, b"--trace-symbol", Some(b"-y"), pending)?.is_some())
-    }
-
     /// Handle mode and output policy independently of file operands.
     fn apply_state_option(&mut self, arg: &[u8], states: &mut Vec<LibraryState>) -> Result<bool> {
         match arg {
@@ -551,6 +604,8 @@ impl CommandInputs {
             b"--no-allow-shlib-undefined" => self.allow_shlib_undefined = Some(false),
             b"--copy-dt-needed-entries" | b"--add-needed" => self.state.copy_needed = true,
             b"--no-copy-dt-needed-entries" | b"--no-add-needed" => self.state.copy_needed = false,
+            b"-EB" => self.output_endian = OutputEndian::Big,
+            b"-EL" => self.output_endian = OutputEndian::Little,
             b"--as-needed" => self.state.as_needed = true,
             b"--no-as-needed" => self.state.as_needed = false,
             b"--push-state" => states.push(self.state),
@@ -615,6 +670,7 @@ impl CommandInputs {
                 result.explicit_input_format = true;
             } else if let Some(emulation) = value(arg, b"--emulation", Some(b"-m"), &mut pending)? {
                 result.observes_archive_layout |= !emulation.as_bytes().starts_with(b"elf");
+                result.emulation = Some(emulation);
             } else if let Some(path) =
                 path_value(arg, b"--library-path", Some(b"-L"), &mut pending, false)?
             {
@@ -648,7 +704,7 @@ impl CommandInputs {
             {
                 result.operands.push(Operand::Script(PathBuf::from(path)));
             } else if let Some(path) =
-                path_value(arg, b"--default-script", None, &mut pending, false)?
+                path_value(arg, b"--default-script", Some(b"-dT"), &mut pending, false)?
             {
                 result.operands.push(Operand::Script(PathBuf::from(path)));
             } else if let Some(path) = value(arg, b"--just-symbols", Some(b"-R"), &mut pending)? {
@@ -940,7 +996,6 @@ fn selection_script(bytes: &[u8]) -> Result<bool> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct LinkClosure {
     pub files: BTreeSet<PathBuf>,
-    pub response_files: ResponseFiles,
     pub archives: BTreeSet<PathBuf>,
     pub opaque_files: BTreeSet<PathBuf>,
     pub plugins: Vec<OsString>,
@@ -985,7 +1040,6 @@ impl LinkClosure {
     /// Compare the selected graph, not advisory path relocation metadata.
     pub(super) fn same_selection(&self, other: &Self) -> bool {
         self.files == other.files
-            && self.response_files == other.response_files
             && self.archives == other.archives
             && self.opaque_files == other.opaque_files
             && self.plugins == other.plugins
@@ -995,6 +1049,7 @@ impl LinkClosure {
             && self.needed == other.needed
     }
 
+    #[cfg(test)]
     pub(super) fn discover(
         words: Vec<OsString>,
         cwd: &Path,
@@ -1002,18 +1057,37 @@ impl LinkClosure {
         physical: &dyn Fn(&Path) -> Result<PathBuf>,
         virtual_file: &dyn Fn(&Path) -> bool,
     ) -> Result<Self> {
+        let syntax = ResponseSyntax::for_linker(configuration.coff, &words)?;
+        let (expanded, response_files) = expand_response(
+            &words,
+            cwd,
+            syntax,
+            &mut ResponseBudget::default(),
+            |path| Ok(ResponseSource::File(physical(path)?)),
+        )?;
+        Self::discover_prepared(
+            expanded,
+            cwd,
+            configuration,
+            response_files.into_keys().collect(),
+            physical,
+            virtual_file,
+        )
+    }
+
+    /// The driver has already interpreted the actual selected linker's
+    /// response files. Defaults, dependency selection and relocation must
+    /// all use those same words, without reading @files again.
+    pub(super) fn discover_prepared(
+        expanded: Vec<OsString>,
+        cwd: &Path,
+        configuration: LinkerSearch,
+        response_paths: BTreeSet<PathBuf>,
+        physical: &dyn Fn(&Path) -> Result<PathBuf>,
+        virtual_file: &dyn Fn(&Path) -> bool,
+    ) -> Result<Self> {
         ensure!(cwd.is_absolute(), "linker cwd must be absolute");
-        let syntax = match configuration.response_syntax {
-            Some(syntax) => syntax,
-            None => ResponseSyntax::for_linker(configuration.coff, &words)?,
-        };
-        let mut budget = configuration.response_budget.clone();
-        let (expanded, response_files) =
-            expand_response(&words, cwd, syntax, &mut budget, |path| {
-                Ok(ResponseSource::File(physical(path)?))
-            })?;
-        let response_paths = response_files.keys().cloned().collect();
-        let mut closure = if configuration.coff {
+        if configuration.coff {
             coff::discover(
                 expanded,
                 cwd,
@@ -1021,7 +1095,7 @@ impl LinkClosure {
                 response_paths,
                 physical,
                 virtual_file,
-            )?
+            )
         } else {
             Self::discover_elf(
                 expanded,
@@ -1030,10 +1104,8 @@ impl LinkClosure {
                 response_paths,
                 physical,
                 virtual_file,
-            )?
-        };
-        closure.response_files = response_files;
-        Ok(closure)
+            )
+        }
     }
 
     fn discover_elf(
@@ -1060,6 +1132,9 @@ impl LinkClosure {
             explicit_input_format,
             information_exit,
             response_quoting: _,
+            emulation: _,
+            output_endian: _,
+            output_format: _,
             observes_archive_layout: _,
             state,
         } = command;
@@ -1078,7 +1153,6 @@ impl LinkClosure {
             sysroot,
             closure: Self {
                 files: BTreeSet::new(),
-                response_files: ResponseFiles::new(),
                 archives: BTreeSet::new(),
                 opaque_files: BTreeSet::new(),
                 plugins: Vec::new(),
@@ -2293,6 +2367,62 @@ mod tests {
         ] {
             assert!(closure.files.contains(&root.join(file)), "missing {file}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_linker_words_select_the_same_defaults_and_dependencies_after_file_change()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let response = root.join("args.rsp");
+        let script = root.join("script.ld");
+        fs::write(&script, b"SECTIONS {}")?;
+        fs::write(
+            &response,
+            b"-m elf_i386 -EB -oformat=elf32-i386 -o result -dT script.ld",
+        )?;
+        let (expanded, snapshot) = expand_response(
+            &words(&["@args.rsp"]),
+            root,
+            ResponseSyntax::Gnu,
+            &mut ResponseBudget::default(),
+            |path| Ok(ResponseSource::File(path.to_owned())),
+        )?;
+        fs::write(&response, b"-m elf_x86_64 -o different")?;
+        let defaults = BfdDefaults::from_arguments(expanded.clone())?;
+        assert_eq!(defaults.emulation.as_deref(), Some(OsStr::new("elf_i386")));
+        assert_eq!(defaults.endian, OutputEndian::Big);
+        assert_eq!(defaults.format.as_deref(), Some(OsStr::new("elf32-i386")));
+        assert!(defaults.custom_script);
+        let closure = LinkClosure::discover_prepared(
+            expanded,
+            root,
+            LinkerSearch::default(),
+            snapshot.into_keys().collect(),
+            &|path| Ok(path.to_owned()),
+            &|_| false,
+        )?;
+        assert_eq!(closure.outputs, BTreeSet::from([root.join("result")]));
+        assert!(closure.files.contains(&script));
+
+        // Values that resemble flags must not change the default-script
+        // query. Joined -oformat is not an output-file path.
+        let defaults = BfdDefaults::from_arguments(words(&[
+            "-o",
+            "-EB",
+            "--soname",
+            "-m",
+            "--sysroot=/target",
+            "-melf_x86_64",
+            "-EL",
+        ]))?;
+        assert_eq!(
+            defaults.emulation.as_deref(),
+            Some(OsStr::new("elf_x86_64"))
+        );
+        assert_eq!(defaults.endian, OutputEndian::Little);
+        assert_eq!(defaults.sysroot.as_deref(), Some(Path::new("/target")));
         Ok(())
     }
 
