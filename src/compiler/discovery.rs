@@ -10,7 +10,7 @@ use std::{
 use crate::build_runtime::DiscoveryMode;
 use anyhow::{Context, Result, ensure};
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct DiscoveryPaths {
     pub files: BTreeSet<PathBuf>,
     pub opened_files: BTreeSet<PathBuf>,

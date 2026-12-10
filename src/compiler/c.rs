@@ -2193,6 +2193,64 @@ where
             // semantic coordinates. User extensions and unexpected helpers
             // can observe the entire physical namespace.
             let absolute_identity = opaque || opaque_executable;
+            // The ordinary source compiler consumes the reproducible
+            // clock during preprocessing. Qualify equivalent epochs by
+            // asking that compiler, then execute with the same canonical
+            // representative. Arbitrary helpers and serialized compiler
+            // state retain their exact execution environment.
+            let (output, paths, environment) = if !absolute_identity
+                && known_executables.is_some()
+                && output.status.success()
+                && relocatable_object(&parsed_args)
+                && !super::canonical_native::serialized_compiler_paths(&parsed_args)
+                && !super::canonical_native::observes_invocation(&parsed_args)
+                && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+                && !self.original_arguments.iter().any(|arg| {
+                    let bytes = arg.as_encoded_bytes();
+                    bytes.starts_with(b"-B")
+                        || bytes.starts_with(b"-Xclang")
+                        || bytes.starts_with(b"-Xassembler")
+                        || bytes.starts_with(b"-mllvm")
+                })
+                && !environment.iter().any(|(name, value)| {
+                    !value.is_empty()
+                        && matches!(
+                            name.to_str(),
+                            Some("CCC_OVERRIDE_OPTIONS" | "GCC_EXEC_PREFIX" | "COMPILER_PATH")
+                        )
+                })
+                && validate_automatic_c_toolchain(&self.executable, &environment).is_ok()
+                && super::c_driver_environment::source_epoch_candidates(&environment).is_some()
+            {
+                let executable = self.executable.clone();
+                let args = parsed_args.clone();
+                let directory = cwd.clone();
+                let stdin = self.stdin.clone();
+                super::preparation::blocking(pool, move || {
+                    let environment = super::c_driver_environment::qualify_source_epoch(
+                        environment,
+                        |candidate| {
+                            let (candidate_output, candidate_paths) =
+                                super::gcc::trace_source_preprocessing(
+                                    kind,
+                                    &executable,
+                                    &args,
+                                    &directory,
+                                    candidate,
+                                    stdin.as_deref(),
+                                )?;
+                            Ok(candidate_output.status == output.status
+                                && candidate_output.stdout == output.stdout
+                                && candidate_output.stderr == output.stderr
+                                && candidate_paths == paths)
+                        },
+                    );
+                    (output, paths, environment)
+                })
+                .await?
+            } else {
+                (output, paths, environment)
+            };
             // The original preprocessing and executable closure have already
             // been observed. Canonical macro spelling is used in the replay
             // argv, key, recorded metadata and verbose diagnostics alike.
