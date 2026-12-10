@@ -1,0 +1,423 @@
+//! An authenticated duplex control plane, scoped to actual endpoint pairs.
+//! Route advertisements are dial hints; only successful authenticated sockets
+//! and their round-trip responses establish visibility.
+use crate::{NetworkPath, PeerId, Role, TlsCredentials};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::Future,
+    net::IpAddr,
+    pin::Pin,
+    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+    time::Duration,
+};
+use tokio::sync::watch;
+
+mod fragments;
+mod link;
+mod queue;
+mod session;
+mod wire;
+pub use link::Link;
+pub(crate) use wire::{MAX_FRAME, PATH, PROTOCOL};
+pub use wire::{MAX_MESSAGE, decode, encode};
+
+/// The two authenticated interfaces, excluding ephemeral TCP ports and
+/// allowing the two socket views to differ across a NAT.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct LinkKey {
+    pub peer: PeerId,
+    pub local: IpAddr,
+    pub remote: IpAddr,
+}
+
+/// The verified principal and both actual socket perspectives.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemotePeer {
+    pub id: PeerId,
+    pub role: Role,
+    pub local_path: NetworkPath,
+    pub remote_path: NetworkPath,
+}
+
+impl RemotePeer {
+    const fn key(self) -> LinkKey {
+        LinkKey {
+            peer: self.id,
+            local: self.local_path.local,
+            remote: self.remote_path.local,
+        }
+    }
+}
+
+/// A currently connected path; RTT becomes available after a matching pong.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LinkInfo {
+    pub remote: RemotePeer,
+    pub initiated_by: PeerId,
+    /// A shared random identifier for this exact connection incarnation.
+    pub connection: [u8; 16],
+    pub round_trip: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Policy {
+    pub heartbeat: Duration,
+    pub handshake: Duration,
+    pub response_ceiling: Duration,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        let timeouts = sccache_timing::timeouts();
+        let heartbeat = timeouts.cluster_heartbeat();
+        Self {
+            heartbeat,
+            handshake: timeouts.cluster_handshake(),
+            response_ceiling: timeouts
+                .cluster_state_update()
+                .max(heartbeat.saturating_mul(2)),
+        }
+    }
+}
+
+type PeerGate = dyn Fn(PeerId, Role) -> bool + Send + Sync;
+type HandlerFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
+type Handler = dyn Fn(RemotePeer, Vec<u8>) -> HandlerFuture + Send + Sync;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Ordinary,
+    Control,
+}
+#[derive(Clone)]
+struct Service {
+    handler: Arc<Handler>,
+    lane: Lane,
+}
+type Identity = (PeerId, Role, [u8; 32]);
+type SharedMeshes = Mutex<HashMap<Identity, Weak<Mesh>>>;
+const MAX_LINKS: usize = 4096;
+
+/// All control consumers of the same enrolled identity share this path table.
+/// A link never owns the mesh; destroying the final owner closes its links.
+pub struct Mesh {
+    local: PeerId,
+    role: Role,
+    pub(crate) policy: Policy,
+    links: Mutex<BTreeMap<LinkKey, Arc<Link>>>,
+    handlers: Mutex<HashMap<u16, Service>>,
+    authorization: OnceLock<Box<PeerGate>>,
+    changed: watch::Sender<u64>,
+}
+
+impl Mesh {
+    pub(crate) fn shared(credentials: &TlsCredentials) -> Result<Arc<Self>> {
+        static MESHES: OnceLock<SharedMeshes> = OnceLock::new();
+        let key = (
+            credentials.id()?,
+            credentials.role,
+            btls::sha::sha256(&credentials.ca.to_der()?),
+        );
+        let mut meshes = MESHES
+            .get_or_init(SharedMeshes::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        meshes.retain(|_, mesh| mesh.strong_count() != 0);
+        if let Some(mesh) = meshes.get(&key).and_then(Weak::upgrade) {
+            return Ok(mesh);
+        }
+        let mesh = Arc::new(Self::new(key.0, key.1, Policy::default()));
+        meshes.insert(key, Arc::downgrade(&mesh));
+        drop(meshes);
+        Ok(mesh)
+    }
+
+    fn new(local: PeerId, role: Role, policy: Policy) -> Self {
+        Self {
+            local,
+            role,
+            policy,
+            links: Mutex::default(),
+            handlers: Mutex::default(),
+            authorization: OnceLock::new(),
+            changed: watch::channel(0).0,
+        }
+    }
+
+    /// Install process-wide authorization for both accepted and dialed links.
+    /// This complements the certificate and socket-specific checks.
+    /// # Errors
+    /// A policy has already been installed for this identity.
+    pub fn install_authorizer(
+        &self,
+        policy: impl Fn(PeerId, Role) -> bool + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.authorization
+            .set(Box::new(policy))
+            .map_err(|_| anyhow::anyhow!("mesh authorizer already installed"))?;
+        self.recheck_authorization();
+        Ok(())
+    }
+
+    fn authorized(&self, peer: PeerId, role: Role) -> bool {
+        self.authorization
+            .get()
+            .is_none_or(|policy| policy(peer, role))
+    }
+
+    /// Close paths invalidated by an authorization revision immediately.
+    pub fn recheck_authorization(&self) {
+        let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut changed = false;
+        for link in links.values() {
+            if !link.closed() && !self.authorized(link.remote.id, link.remote.role) {
+                link.close();
+                changed = true;
+            }
+        }
+        drop(links);
+        if changed {
+            self.changed();
+        }
+    }
+
+    /// Register a role-specific bounded RPC handler until the registration is dropped.
+    /// # Errors
+    /// Returns an error if another handler already owns the method.
+    pub fn register<F, Fut>(
+        self: &Arc<Self>,
+        method: u16,
+        handler: F,
+    ) -> Result<ServiceRegistration>
+    where
+        F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
+    {
+        self.register_lane(method, handler, Lane::Ordinary)
+    }
+
+    /// Register a bounded, short-lived lifecycle operation with reserved capacity.
+    /// Long-running watches must use ordinary registration instead.
+    /// # Errors
+    /// Returns an error if another handler already owns the method.
+    pub fn register_control<F, Fut>(
+        self: &Arc<Self>,
+        method: u16,
+        handler: F,
+    ) -> Result<ServiceRegistration>
+    where
+        F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
+    {
+        self.register_lane(method, handler, Lane::Control)
+    }
+
+    fn register_lane<F, Fut>(
+        self: &Arc<Self>,
+        method: u16,
+        handler: F,
+        lane: Lane,
+    ) -> Result<ServiceRegistration>
+    where
+        F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
+    {
+        let mut handlers = self.handlers.lock().unwrap_or_else(PoisonError::into_inner);
+        ensure!(
+            !handlers.contains_key(&method),
+            "mesh RPC method already registered"
+        );
+        handlers.insert(
+            method,
+            Service {
+                handler: Arc::new(move |peer, bytes| Box::pin(handler(peer, bytes))),
+                lane,
+            },
+        );
+        drop(handlers);
+        Ok(ServiceRegistration {
+            mesh: Arc::downgrade(self),
+            method,
+        })
+    }
+
+    fn handler(&self, method: u16) -> Option<Service> {
+        self.handlers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&method)
+            .cloned()
+    }
+
+    /// Subscribe to connection additions, verified round trips and removals. Read the current
+    /// snapshot after subscribing, then await revisions without a lost wakeup.
+    #[must_use = "link observations identify usable authenticated paths"]
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    /// Current authenticated interface-pair connections.
+    #[must_use = "link observations identify usable authenticated paths"]
+    pub fn links(&self) -> Vec<LinkInfo> {
+        self.links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|link| !link.closed() && self.authorized(link.remote.id, link.remote.role))
+            .map(|link| link.info())
+            .collect()
+    }
+
+    /// A live, directly verified round trip is required for new assignments.
+    /// This does not revoke leases owned by already admitted operations.
+    #[must_use = "new work requires a live control path"]
+    pub fn peer_visible(&self, peer: PeerId, role: Role) -> bool {
+        let start = LinkKey {
+            peer,
+            local: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            remote: std::net::Ipv4Addr::UNSPECIFIED.into(),
+        };
+        let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        let visible = links
+            .range(start..)
+            .take_while(|(key, _)| key.peer == peer)
+            .any(|(_, link)| {
+                !link.closed()
+                    && self.authorized(peer, role)
+                    && link.remote.role == role
+                    && link.info().round_trip.is_some()
+            });
+        drop(links);
+        visible
+    }
+
+    /// All current authorized connections to an exact principal.
+    #[must_use = "each path has an independent subscription lifetime"]
+    pub fn links_to(&self, peer: PeerId, role: Role) -> Vec<Arc<Link>> {
+        self.links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|link| {
+                !link.closed()
+                    && link.remote.id == peer
+                    && link.remote.role == role
+                    && self.authorized(peer, role)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Select a verified path to this principal, independently of discovery
+    /// hints. An established inbound link is just as useful as an outbound one.
+    #[must_use = "link observations identify usable authenticated paths"]
+    pub fn best_link(&self, peer: PeerId, role: Role) -> Option<Arc<Link>> {
+        self.links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|link| {
+                !link.closed()
+                    && self.authorized(peer, role)
+                    && link.remote.id == peer
+                    && link.remote.role == role
+            })
+            .min_by_key(|link| link.info().round_trip.unwrap_or(Duration::MAX))
+            .cloned()
+    }
+
+    /// Find a live link by authenticated peer and actual source/destination.
+    #[must_use = "link observations identify usable authenticated paths"]
+    pub fn find(
+        &self,
+        peer: PeerId,
+        role: Role,
+        target: IpAddr,
+        source: Option<IpAddr>,
+    ) -> Option<Arc<Link>> {
+        self.links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|link| {
+                let remote = link.remote;
+                !link.closed()
+                    && self.authorized(peer, role)
+                    && remote.id == peer
+                    && remote.role == role
+                    && (remote.local_path.remote == target || remote.remote_path.local == target)
+                    && source.is_none_or(|source| remote.local_path.local == source)
+            })
+            .min_by_key(|link| link.info().round_trip.unwrap_or(Duration::MAX))
+            .cloned()
+    }
+
+    fn changed(&self) {
+        self.changed
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    fn install(&self, candidate: Arc<Link>) -> Result<Arc<Link>> {
+        ensure!(
+            self.authorized(candidate.remote.id, candidate.remote.role),
+            "mesh peer is not authorized"
+        );
+        let key = candidate.remote.key();
+        let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(current) = links.get(&key) {
+            if !current.closed() && current.rank <= candidate.rank {
+                return Ok(Arc::clone(current));
+            }
+            current.close();
+        } else {
+            ensure!(links.len() < MAX_LINKS, "mesh path capacity exhausted");
+        }
+        links.insert(key, Arc::clone(&candidate));
+        drop(links);
+        self.changed();
+        Ok(candidate)
+    }
+
+    fn remove(&self, link: &Arc<Link>) {
+        let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = link.remote.key();
+        if links
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(current, link))
+        {
+            links.remove(&key);
+            drop(links);
+            self.changed();
+        }
+    }
+}
+
+impl Drop for Mesh {
+    fn drop(&mut self) {
+        for link in self
+            .links
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            link.close();
+        }
+    }
+}
+
+/// Owns the registration of an application control method.
+pub struct ServiceRegistration {
+    mesh: Weak<Mesh>,
+    method: u16,
+}
+impl Drop for ServiceRegistration {
+    fn drop(&mut self) {
+        if let Some(mesh) = self.mesh.upgrade() {
+            mesh.handlers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.method);
+        }
+    }
+}

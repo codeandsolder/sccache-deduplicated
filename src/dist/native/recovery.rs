@@ -22,6 +22,7 @@ struct Observation {
     sequence: u64,
     epoch: Option<u64>,
     available: bool,
+    connected: bool,
 }
 
 pub struct Recovery {
@@ -73,16 +74,18 @@ impl Recovery {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn known(&self) -> Option<u64> {
+    fn known(&self) -> Option<SchedulerIncarnation> {
         let current = self
             .observation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if current.available {
-            current.epoch
-        } else {
-            None
-        }
+        current
+            .epoch
+            .filter(|_| current.connected)
+            .map(|epoch| SchedulerIncarnation {
+                epoch,
+                compute_registered: current.available,
+            })
     }
 
     fn record(&self, sequence: u64, epoch: Option<SchedulerIncarnation>) -> Result<()> {
@@ -99,6 +102,7 @@ impl Recovery {
             sequence,
             epoch: epoch.map(|reply| reply.epoch).or(current.epoch),
             available: epoch.is_some_and(|reply| reply.compute_registered),
+            connected: epoch.is_some(),
         };
         if updated.epoch != current.epoch || updated.available != current.available {
             self.publish(&updated)?;
@@ -115,11 +119,15 @@ impl Recovery {
         Ok(())
     }
 
-    async fn observe(&self, client: &NativeCacheClient, known: Option<u64>) -> Result<bool> {
+    async fn observe(
+        &self,
+        client: &NativeCacheClient,
+        known: Option<SchedulerIncarnation>,
+    ) -> Result<()> {
         let sequence = self.start();
         let result = client.scheduler_incarnation(known).await;
         self.record(sequence, result.as_ref().ok().copied())?;
-        result.map(|reply| reply.compute_registered)
+        result.map(|_| ())
     }
 
     /// The failing request must publish definitive epoch loss before its
@@ -135,13 +143,7 @@ impl Recovery {
         loop {
             let known = self.known();
             match self.observe(client, known).await {
-                Ok(true) => delay = Duration::from_millis(100),
-                Ok(false) => {
-                    // Startup is authenticated but no compute worker has
-                    // registered yet. Busy workers do not hold this gate.
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(1));
-                }
+                Ok(()) => delay = Duration::from_millis(100),
                 Err(error) => {
                     debug!("Scheduler incarnation watch disconnected: {error:#}");
                     tokio::time::sleep(delay).await;

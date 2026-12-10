@@ -27,16 +27,14 @@ fn host(id: String, name: String, role: HostRole, status: &str) -> NetworkHost {
 const fn member_role(role: Role) -> HostRole {
     match role {
         Role::Scheduler => HostRole::Scheduler,
-        Role::Worker => HostRole::Worker,
-        Role::Client => HostRole::Client,
+        Role::Node => HostRole::Node,
     }
 }
 
 const fn role_name(role: HostRole) -> &'static str {
     match role {
         HostRole::Scheduler => "Scheduler",
-        HostRole::Worker => "Worker",
-        HostRole::Client => "Client",
+        HostRole::Node => "Node",
         HostRole::Upstream => "Upstream",
     }
 }
@@ -116,8 +114,7 @@ impl Graph {
                 }
                 let path = peer.path();
                 let (id, role) = match peer.principal() {
-                    Peer::Worker(id) => (id.to_string(), HostRole::Worker),
-                    Peer::Client(id) => (id.to_string(), HostRole::Client),
+                    Peer::Node(id) => (id.to_string(), HostRole::Node),
                     Peer::Upstream => (
                         path.map_or_else(
                             || "upstream".into(),
@@ -261,6 +258,36 @@ pub(in crate::dist::http) fn enrich(
     drop(routes);
     for route in snapshot.topology.links.drain(..) {
         graph.observe(route);
+    }
+    for (peer, info) in requester.topology.confirmed() {
+        let source = peer.to_string();
+        let target = info.remote.id.to_string();
+        if [&source, &target].iter().any(|id| {
+            graph
+                .hosts
+                .get(*id)
+                .is_some_and(|host| host.status == "Revoked")
+        }) {
+            continue;
+        }
+        let local = info.remote.local_path.local.to_string();
+        let remote = info.remote.remote_path.local.to_string();
+        for (source, target, from, to) in [
+            (
+                source.clone(),
+                target.clone(),
+                local.clone(),
+                remote.clone(),
+            ),
+            (target, source, remote, local),
+        ] {
+            graph.observe(link(
+                source,
+                target,
+                (Some(from), Some(to)),
+                RouteEvidence::Connected,
+            ));
+        }
     }
     graph.meter(&scheduler, network);
     for host in graph.hosts.values_mut() {

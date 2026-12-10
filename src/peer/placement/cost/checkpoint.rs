@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 const LIMIT: u64 = 16 << 20;
 const INTERVAL: Duration = Duration::from_secs(60);
 
@@ -73,6 +73,7 @@ struct SavedDelivery {
     key: super::receiver::Key,
     selected: u64,
     remote: u64,
+    local: u64,
     count: u64,
     age_millis: u64,
 }
@@ -90,6 +91,7 @@ impl SavedDelivery {
         let sample = super::receiver::Sample {
             selected: self.selected,
             remote: self.remote,
+            local: self.local,
             count: self.count,
             seen: now.checked_sub(age)?,
         };
@@ -161,6 +163,7 @@ impl Snapshot {
                             key,
                             selected: sample.selected,
                             remote: sample.remote,
+                            local: sample.local,
                             count: sample.count,
                             age_millis: u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
                         },
@@ -404,6 +407,7 @@ mod tests {
             observation: sccache::build_runtime::wire::ClientDeliveryObservation {
                 selected_bytes: 500,
                 direct_bytes: 100,
+                local_bytes: 0,
                 unique_blobs: 1,
                 staging_nanoseconds: 0,
             },

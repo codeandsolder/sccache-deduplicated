@@ -3,13 +3,13 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     future::Future,
     io,
     net::{SocketAddr, TcpListener},
     sync::{Arc, OnceLock, RwLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
@@ -240,7 +240,7 @@ impl Request {
         Self {
             parts,
             id: PeerId::from_digest([1; 32]),
-            role: Role::Client,
+            role: Role::Node,
             remote_addr: address,
             path: sccache_cluster_identity::NetworkPath::new(address.ip(), address.ip()),
             body: RefCell::new(Some(RequestBody::Buffered(Ok(body)))),
@@ -757,27 +757,38 @@ fn track_response(
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
-/// Until the initial authenticated snapshot arrives, no remote member except
-/// the scheduler may access a worker. Revocations are permanent and monotonic.
+/// Revocation knowledge is owned by all live scheduler subscriptions.
+/// Permanent tombstones survive reconnects; authorization fails closed
+/// only when no authenticated subscription remains.
 #[derive(Default)]
-pub(super) struct Revocations(RwLock<Option<(Instant, BTreeSet<PeerId>)>>);
+pub(super) struct Revocations(RwLock<RevocationState>);
+
+#[derive(Default)]
+struct RevocationState {
+    active: BTreeMap<[u8; 16], tokio_util::sync::CancellationToken>,
+    revoked: BTreeSet<PeerId>,
+}
 
 impl Revocations {
-    pub(super) fn update(&self, revoked: Vec<PeerId>) {
+    pub(super) fn update(
+        &self,
+        connection: [u8; 16],
+        lifetime: &tokio_util::sync::CancellationToken,
+        revoked: Vec<PeerId>,
+    ) {
         if let Ok(mut current) = self.0.write() {
-            let (updated, entries) =
-                current.get_or_insert_with(|| (Instant::now(), BTreeSet::new()));
-            *updated = Instant::now();
-            entries.extend(revoked);
+            current.active.retain(|_, token| !token.is_cancelled());
+            current.revoked.extend(revoked);
+            if !lifetime.is_cancelled() {
+                current.active.insert(connection, lifetime.clone());
+            }
         }
     }
 
     pub(super) fn permits(&self, peer: PeerId) -> bool {
         self.0.read().is_ok_and(|current| {
-            current.as_ref().is_some_and(|(updated, revoked)| {
-                updated.elapsed() < sccache_timing::timeouts().cluster_peer_expiry()
-                    && !revoked.contains(&peer)
-            })
+            !current.revoked.contains(&peer)
+                && current.active.values().any(|token| !token.is_cancelled())
         })
     }
 }
@@ -1005,7 +1016,7 @@ impl Listener {
             } => tls.worker_router(
                 move |peer| match peer.role() {
                     Role::Scheduler => peer.id() == scheduler,
-                    Role::Client | Role::Worker => revocations.permits(peer.id()),
+                    Role::Node => revocations.permits(peer.id()),
                 },
                 router,
             )?,
@@ -1110,14 +1121,38 @@ mod revocation_tests {
         let a = PeerId::from_digest([1; 32]);
         let b = PeerId::from_digest([2; 32]);
         assert!(!state.permits(a));
-        state.update(vec![b]);
+        let connection = tokio_util::sync::CancellationToken::new();
+        state.update([1; 16], &connection, vec![b]);
         assert!(state.permits(a));
         assert!(!state.permits(b));
-        if let Some((updated, _)) = state.0.write().unwrap().as_mut() {
-            *updated -= sccache_timing::timeouts().cluster_peer_expiry();
-        }
+        connection.cancel();
         assert!(!state.permits(a));
-        state.update(Vec::new());
+        state.update(
+            [2; 16],
+            &tokio_util::sync::CancellationToken::new(),
+            Vec::new(),
+        );
+        assert!(state.permits(a));
+        assert!(!state.permits(b));
+    }
+
+    #[test]
+    fn losing_one_path_preserves_authorization_and_all_paths_share_tombstones() {
+        let state = Revocations::default();
+        let a = PeerId::from_digest([1; 32]);
+        let b = PeerId::from_digest([2; 32]);
+        let first = tokio_util::sync::CancellationToken::new();
+        let second = tokio_util::sync::CancellationToken::new();
+        state.update([1; 16], &first, Vec::new());
+        state.update([2; 16], &second, vec![b]);
+        first.cancel();
+        assert!(state.permits(a));
+        assert!(!state.permits(b));
+        state.update([1; 16], &first, Vec::new());
+        second.cancel();
+        assert!(!state.permits(a));
+        let replacement = tokio_util::sync::CancellationToken::new();
+        state.update([3; 16], &replacement, Vec::new());
         assert!(state.permits(a));
         assert!(!state.permits(b));
     }
