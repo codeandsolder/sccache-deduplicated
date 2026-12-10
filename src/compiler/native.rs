@@ -2071,17 +2071,7 @@ impl CompilerPlan {
             source_prefix_maps,
             verified_tree,
         } = inputs;
-        let inputs = if let Some(native) = native {
-            native.prepare_mapping(mapped)?
-        } else {
-            mapped.prepare()?
-        };
-        if let Some(verified) = verified_tree {
-            ensure!(
-                inputs.id() == verified,
-                "projected source inputs changed after compiler verification"
-            );
-        }
+        let inputs = prepare_verified_inputs(mapped, native, verified_tree)?;
         let (toolchain, additional_identity, toolchain_coordinates) = {
             let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
             prepare_toolchain(
@@ -2145,6 +2135,25 @@ impl CompilerPlan {
             gcov_delivery: None,
         })
     }
+}
+
+fn prepare_verified_inputs(
+    mapped: MappedTree,
+    native: Option<&NativePreparation>,
+    verified_tree: Option<crate::build_runtime::TreeId>,
+) -> Result<PreparedTree> {
+    let inputs = if let Some(native) = native {
+        native.prepare_mapping(mapped)?
+    } else {
+        mapped.prepare()?
+    };
+    if let Some(verified) = verified_tree {
+        ensure!(
+            inputs.id() == verified,
+            "projected source inputs changed after compiler verification"
+        );
+    }
+    Ok(inputs)
 }
 
 fn capture_coordinates(
