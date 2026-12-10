@@ -3918,9 +3918,13 @@ fn verify_coff_import_libraries(fixture: &mut WarmDistFixture) -> anyhow::Result
         .assert()
         .failure();
     assert!(!cwd.join("missing").exists());
+    verify_coff_selected_exports(&compiler, cwd)
+}
+
+fn verify_coff_selected_exports(compiler: &Path, cwd: &Path) -> anyhow::Result<()> {
     // Pulling that same member changes the actual output set.
     let artifacts = cached_coff_artifacts(
-        &compiler,
+        compiler,
         cwd,
         &[
             "-Wl,/entry:f,/subsystem:console,/nodefaultlib",
@@ -3939,9 +3943,9 @@ fn verify_coff_import_libraries(fixture: &mut WarmDistFixture) -> anyhow::Result
         cwd.join("consumer.c"),
         "__declspec(dllimport) int g(void); int f(void) { return g(); }",
     )?;
-    compile_coff_fixture(&compiler, cwd, "consumer.c", "consumer.obj");
+    compile_coff_fixture(compiler, cwd, "consumer.c", "consumer.obj");
     cached_coff_artifacts(
-        &compiler,
+        compiler,
         cwd,
         &[
             "-Wl,/entry:f,/subsystem:console,/nodefaultlib",
@@ -3956,7 +3960,7 @@ fn verify_coff_import_libraries(fixture: &mut WarmDistFixture) -> anyhow::Result
     // Suppression wins even over an explicit destination and actual export.
     fs::write(cwd.join("untouched.lib"), b"caller-owned file")?;
     cached_coff_artifacts(
-        &compiler,
+        compiler,
         cwd,
         &[
             "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/implib:untouched.lib,/noimplib",
