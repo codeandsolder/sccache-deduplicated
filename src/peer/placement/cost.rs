@@ -67,6 +67,7 @@ pub struct AssignedNative {
     pub class: Option<ActionClass>,
     pub cost: Option<ActionCost>,
     pub milestone: Option<super::Milestone>,
+    pub local_write_rate: Option<u64>,
 }
 
 impl AssignedNative {

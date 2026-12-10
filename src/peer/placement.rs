@@ -67,6 +67,24 @@ fn native_missing_inputs(
 
 const LOCAL_CAS_PRIOR: u64 = 128 << 20;
 
+fn local_cas_for(
+    receiver: Option<&(ServerId, ClientDeliveryRates)>,
+    worker: Peer,
+) -> Option<sccache::build_runtime::wire::LocalCasRates> {
+    let (requester, rates) = receiver?;
+    (worker.principal() == Peer::Node(*requester))
+        .then_some(rates.local_cas)
+        .flatten()
+}
+
+pub(super) fn local_write_rate(
+    receiver: Option<&(ServerId, ClientDeliveryRates)>,
+    worker: Peer,
+) -> Option<u64> {
+    local_cas_for(receiver, worker)
+        .map(|local| local.write_bytes_per_second.unwrap_or(LOCAL_CAS_PRIOR))
+}
+
 pub struct NativeTransferPlan<'a> {
     packages: Option<&'a PackageCatalog>,
     send: DirectionSnapshot,
@@ -704,10 +722,7 @@ impl<'a> NativeTransferPlan<'a> {
     }
 
     fn local_cas(&self, worker: Peer) -> Option<sccache::build_runtime::wire::LocalCasRates> {
-        let (requester, rates) = self.receiver?;
-        (worker.principal() == Peer::Node(*requester))
-            .then_some(rates.local_cas)
-            .flatten()
+        local_cas_for(self.receiver, worker)
     }
 
     /// The same authenticated node may serve the selected result in process.
@@ -883,9 +898,7 @@ pub fn native_estimate(
             rates.raw = 16 << 20;
         }
     }
-    rates.local = plan
-        .local_cas(peer)
-        .map(|local| local.write_bytes_per_second.unwrap_or(LOCAL_CAS_PRIOR));
+    rates.local = local_write_rate(plan.receiver, peer);
     let direct = plan.direct_inputs.get(&peer.principal());
     let initial = pipeline::publication_forecast(forecast, requested, plan.packages, rates, direct);
     let (network, externality) = plan.input_completion(peer, initial.traffic);

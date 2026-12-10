@@ -1861,6 +1861,10 @@ impl Scheduler {
             class: Some(class),
             cost: prediction.map(|estimate| estimate.cost),
             milestone: None,
+            local_write_rate: placement::local_write_rate(
+                assignment.receiver.as_ref(),
+                sccache::build_runtime::Peer::Node(server_id),
+            ),
         };
         server_details.reserve(job_id, assigned);
         drop(servers);
@@ -3408,6 +3412,7 @@ mod scheduler_tests {
                     class: None,
                     cost: None,
                     milestone: None,
+                    local_write_rate: None,
                 },
             ),
             (
@@ -3420,6 +3425,7 @@ mod scheduler_tests {
                     class: None,
                     cost: None,
                     milestone: None,
+                    local_write_rate: None,
                 },
             ),
         ]);

@@ -117,15 +117,12 @@ impl StagingTimeline<'_> {
         progress: Option<&NativeJobProgress>,
         catalog: Option<&PackageCatalog>,
         overhead: Duration,
-        local_origin: bool,
+        local_write_rate: Option<u64>,
     ) -> Duration {
         let mut rates = self.rates;
-        if local_origin {
-            if let Some(rate) = rates.local {
-                rates.raw = rate;
-            }
-        } else {
-            rates.local = None;
+        rates.local = local_write_rate;
+        if let Some(rate) = local_write_rate {
+            rates.raw = rate;
         }
         let start = self.slots.available();
         let mut dependency = start;
@@ -453,7 +450,7 @@ pub(super) fn publication_forecast(
                 .unwrap_or(cost)
                 .phase
                 .staging(),
-            false,
+            job.inputs.and_then(|job| job.local_write_rate),
         );
         let (execution, output) = pipeline.service(job.inputs.and_then(|job| job.cost));
         pipeline
@@ -465,7 +462,7 @@ pub(super) fn publication_forecast(
         None,
         catalog,
         cost.phase.staging(),
-        true,
+        rates.local,
     );
     let (execution, output) = pipeline.service(Some(cost));
     PipelineForecast {

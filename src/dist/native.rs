@@ -986,12 +986,6 @@ impl NativeCacheClient {
                     |blob| {
                         let plan = plans.get(&blob.id);
                         async move {
-                            let cancelled = async {
-                                loop {
-                                    check()?;
-                                    tokio::time::sleep(Duration::from_millis(100)).await;
-                                }
-                            };
                             Box::pin(store.acquire_blob(
                                 blob,
                                 deadline,
