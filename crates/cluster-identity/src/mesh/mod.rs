@@ -203,7 +203,7 @@ impl Mesh {
     /// concurrently completing handshake on a removed address. An unrelated
     /// interface change never tears down surviving sessions.
     pub fn reconcile_local_addresses(&self, addresses: &[IpAddr]) {
-        let available = addresses.iter().map(|ip| ip.to_canonical()).collect();
+        let available = addresses.iter().map(IpAddr::to_canonical).collect();
         let mut table = self.links.lock().unwrap_or_else(PoisonError::into_inner);
         if table.local_addresses.as_ref() == Some(&available) {
             return;
