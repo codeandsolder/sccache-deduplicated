@@ -12,10 +12,7 @@ use std::{
     io,
     sync::{Arc, Mutex, PoisonError},
 };
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
-    time::Instant,
-};
+use tokio::{sync::watch, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 const MAX_EXCHANGES: usize = 4096;
@@ -31,9 +28,59 @@ struct Outcome {
     _budget: Arc<Budget>,
 }
 
+// Replay admission is non-blocking: reserve both resources atomically,
+// without a queue or a transient partial reservation.
+struct Quota {
+    limit: Usage,
+    used: Mutex<Usage>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    slots: usize,
+    bytes: usize,
+}
+
+impl Quota {
+    fn new(slots: usize, bytes: usize) -> Self {
+        Self {
+            limit: Usage { slots, bytes },
+            used: Mutex::default(),
+        }
+    }
+
+    fn reserve(self: &Arc<Self>, slots: usize, bytes: usize) -> Option<Budget> {
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        if slots > self.limit.slots - used.slots || bytes > self.limit.bytes - used.bytes {
+            return None;
+        }
+        used.slots += slots;
+        used.bytes += bytes;
+        drop(used);
+        Some(Budget {
+            quota: Arc::clone(self),
+            charge: Usage { slots, bytes },
+        })
+    }
+}
+
+/// A retained outcome owns its entire charge, including while physical
+/// reply waiters are still serializing the result after retirement.
 struct Budget {
-    _slot: OwnedSemaphorePermit,
-    _bytes: OwnedSemaphorePermit,
+    quota: Arc<Quota>,
+    charge: Usage,
+}
+
+impl Drop for Budget {
+    fn drop(&mut self) {
+        let mut used = self
+            .quota
+            .used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        used.slots -= self.charge.slots;
+        used.bytes -= self.charge.bytes;
+    }
 }
 
 #[derive(Default)]
@@ -178,20 +225,16 @@ impl ReceiverSession {
 
 pub(super) struct Server {
     sessions: Mutex<HashMap<Principal, Arc<ReceiverSession>>>,
-    slots: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
-    control_slots: Arc<Semaphore>,
-    control_bytes: Arc<Semaphore>,
+    ordinary: Arc<Quota>,
+    control: Arc<Quota>,
 }
 
 impl Default for Server {
     fn default() -> Self {
         Self {
             sessions: Mutex::default(),
-            slots: Arc::new(Semaphore::new(MAX_EXCHANGES)),
-            bytes: Arc::new(Semaphore::new(MAX_BYTES)),
-            control_slots: Arc::new(Semaphore::new(MAX_EXCHANGES)),
-            control_bytes: Arc::new(Semaphore::new(CONTROL_BYTES)),
+            ordinary: Arc::new(Quota::new(MAX_EXCHANGES, MAX_BYTES)),
+            control: Arc::new(Quota::new(MAX_EXCHANGES, CONTROL_BYTES)),
         }
     }
 }
@@ -307,15 +350,12 @@ impl Server {
     }
 
     fn reserve(&self, lane: Lane, request: usize, reply: usize) -> Option<Arc<Budget>> {
-        let amount = u32::try_from(request.checked_add(reply)?.checked_add(1024)?).ok()?;
-        let (slots, bytes) = match lane {
-            Lane::Ordinary => (&self.slots, &self.bytes),
-            Lane::Control => (&self.control_slots, &self.control_bytes),
+        let bytes = request.checked_add(reply)?.checked_add(1024)?;
+        let quota = match lane {
+            Lane::Ordinary => &self.ordinary,
+            Lane::Control => &self.control,
         };
-        Some(Arc::new(Budget {
-            _slot: Arc::clone(slots).try_acquire_owned().ok()?,
-            _bytes: Arc::clone(bytes).try_acquire_many_owned(amount).ok()?,
-        }))
+        quota.reserve(1, bytes).map(Arc::new)
     }
 
     pub(super) fn retire(&self, peer: RemotePeer, retirement: &Retirement) -> ExchangeReply {

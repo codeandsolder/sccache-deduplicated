@@ -210,8 +210,12 @@ async fn acknowledgement_releases_capacity_without_permitting_reexecution() -> R
         .open(&mesh, owner, [4; 16], Lane::Control)?;
     // Leave room for just one retained exchange. Busy is a definite
     // transport-level refusal; a retry of the same identity can progress.
-    let slots = Arc::clone(&mesh.reliable.server.control_slots);
-    let _pressure = slots.try_acquire_many_owned(u32::try_from(MAX_EXCHANGES - 1)?)?;
+    let _pressure = mesh
+        .reliable
+        .server
+        .control
+        .reserve(MAX_EXCHANGES - 1, 0)
+        .context("reserve test pressure")?;
     assert!(matches!(
         invoke(&mesh, owner, request(session, 0, vec![1])).await?,
         ExchangeReply::Complete(_)
@@ -406,5 +410,21 @@ async fn cancellation_during_blocking_creation_releases_late_resource() -> Resul
         invoke(&mesh, owner, request(session, 0, vec![7])).await?,
         ExchangeReply::Retired
     ));
+    Ok(())
+}
+
+#[test]
+fn quota_refusals_do_not_consume_either_resource() -> Result<()> {
+    let quota = Arc::new(Quota::new(2, 100));
+    let first = quota.reserve(1, 80).context("first reservation")?;
+    assert!(quota.reserve(1, 21).is_none());
+    let second = quota.reserve(1, 20).context("remaining capacity")?;
+    assert!(quota.reserve(1, 0).is_none());
+    drop(first);
+    assert!(quota.reserve(2, 0).is_none());
+    let replacement = quota.reserve(1, 80).context("released capacity")?;
+    drop(second);
+    drop(replacement);
+    assert!(quota.reserve(2, 100).is_some());
     Ok(())
 }

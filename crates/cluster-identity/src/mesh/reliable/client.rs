@@ -391,9 +391,12 @@ impl Mesh {
             !super::reserved(method) && body.len() <= limit,
             "invalid reliable RPC request"
         );
-        tokio::time::timeout(timeout, self.logical_call((peer, role), lane, method, body))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "reliable RPC deadline expired"))?
+        tokio::time::timeout(
+            timeout,
+            Box::pin(self.logical_call((peer, role), lane, method, body)),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "reliable RPC deadline expired"))?
     }
 
     async fn logical_call(

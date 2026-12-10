@@ -2131,10 +2131,6 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "single exhaustive protocol dispatch preserves the operation-level authorization checks alongside each wire decoder"
-)]
 fn dispatch(
     request: &Request,
     services: NativeServices<'_>,
