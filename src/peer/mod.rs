@@ -368,7 +368,9 @@ unsafe fn run(command: Command) -> Result<i32> {
         },
         // SAFETY: the startup contract transfers exclusive listener ownership.
         Command::Server(config, fds) => unsafe {
-            start_activated_worker(*config, inherited_listeners(&fds)?)
+            let activation = inherited_listeners(&fds)?;
+            sccache::util::prepare_foreground_service(&activation.raw_fds())?;
+            start_activated_worker(*config, activation)
         },
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
         // SAFETY: fresh executable startup transfers the inherited descriptors.
