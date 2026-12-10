@@ -5,7 +5,9 @@ use serde::Deserialize;
 use std::ffi::{OsStr, OsString};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    fs,
+    io::{self, Read as _},
+    os::unix::ffi::OsStringExt as _,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -15,17 +17,38 @@ pub mod profile;
 
 pub const DECLARATION: &str = ".sccache-runtime-packages";
 
-fn read_declaration(path: &Path, declarations: &mut BTreeSet<String>) -> Result<()> {
-    match fs::read_to_string(path) {
-        Ok(content) => {
-            declarations.extend(content.lines().map(str::to_owned));
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => Ok(()),
+// Declarations and runtime session markers are replayable metadata, not
+// byte streams. Follow intentional aliases, but reject dangling aliases and
+// replaced special files rather than silently treating them as absent.
+fn read_optional_text(path: &Path) -> Result<Option<String>> {
+    let mut file = match sccache_bounded_io::open_regular(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(path) {
+            Err(inspect) if inspect.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(inspect) => {
+                return Err(inspect)
+                    .with_context(|| format!("inspect runtime metadata {}", path.display()));
+            }
+            Ok(_) => {
+                return Err(error)
+                    .with_context(|| format!("open runtime metadata {}", path.display()));
+            }
+        },
         Err(error) => {
-            Err(error).with_context(|| format!("read runtime declaration {}", path.display()))
+            return Err(error).with_context(|| format!("open runtime metadata {}", path.display()));
         }
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .with_context(|| format!("read runtime metadata {}", path.display()))?;
+    Ok(Some(text))
+}
+
+fn read_declaration(path: &Path, declarations: &mut BTreeSet<String>) -> Result<()> {
+    if let Some(content) = read_optional_text(path)? {
+        declarations.extend(content.lines().map(str::to_owned));
     }
+    Ok(())
 }
 
 pub fn repository_root(directory: &Path) -> Result<Option<PathBuf>> {
@@ -36,8 +59,15 @@ pub fn repository_root(directory: &Path) -> Result<Option<PathBuf>> {
     if !output.status.success() {
         return Ok(None);
     }
-    let path = String::from_utf8(output.stdout)?;
-    Ok(Some(PathBuf::from(path.trim_end_matches('\n'))))
+    // Git writes the raw pathname followed by exactly one newline, not
+    // a UTF-8 string or an escaped display path.
+    let path = output
+        .stdout
+        .strip_suffix(b"\n")
+        .context("missing Git path terminator")?;
+    let path = PathBuf::from(std::ffi::OsString::from_vec(path.to_vec()));
+    ensure!(path.is_absolute(), "Git repository root is not absolute");
+    Ok(Some(path))
 }
 
 // Every active compilation domain must support dlopen before the lighter
@@ -239,6 +269,58 @@ mod tests {
             ),
         )?;
         sccache_rust_build::Manifest::load(root, None)
+    }
+
+    #[test]
+    fn repository_root_preserves_raw_path_bytes_and_trailing_newlines() -> Result<()> {
+        // tmpfs permits non-UTF-8 pathnames even on hosts whose regular
+        // project filesystem has UTF-8-only names enabled.
+        let temp = tempfile::tempdir_in("/dev/shm")?;
+        for name in [b"newline\n".as_slice(), b"nonunicode-\xff"] {
+            let root = temp.path().join(OsString::from_vec(name.to_vec()));
+            let member = root.join("member");
+            fs::create_dir_all(&member)?;
+            ensure!(
+                Command::new("git")
+                    .args(["init", "-q"])
+                    .current_dir(&root)
+                    .status()?
+                    .success(),
+                "initialize repository fixture"
+            );
+            assert_eq!(repository_root(&member)?, Some(root));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_metadata_distinguishes_absence_from_special_or_dangling_files() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(DECLARATION);
+        let target = temp.path().join("metadata");
+        let mut declarations = BTreeSet::new();
+        read_declaration(&path, &mut declarations)?;
+        assert!(declarations.is_empty());
+        assert!(profile::ProfileRequest::load_session(&path)?.is_none());
+
+        symlink(&target, &path)?;
+        assert!(read_declaration(&path, &mut declarations).is_err());
+        assert!(profile::ProfileRequest::load_session(&path).is_err());
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &target,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )?;
+        assert!(read_declaration(&path, &mut declarations).is_err());
+        assert!(profile::ProfileRequest::load_session(&path).is_err());
+        fs::remove_file(&target)?;
+        fs::write(&target, "pkg-config\n")?;
+        read_declaration(&path, &mut declarations)?;
+        assert_eq!(declarations, BTreeSet::from(["pkg-config".to_owned()]));
+        Ok(())
     }
 
     #[test]
