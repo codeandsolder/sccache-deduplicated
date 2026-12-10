@@ -1208,15 +1208,17 @@ impl PhysicalInputLayout {
         for (link, target) in &self.links {
             if let Some(roots) = roots {
                 if let Some((from, to)) = roots.relocate_link(link, target)? {
-                    mapping.add_symlink(
+                    mapping.add_observed_symlink(
                         relative(&from)?,
+                        link,
                         to.as_os_str().as_bytes().to_vec(),
                         TreeMetadata::COMPILER_DIRECTORY.modified,
                     )?;
                 }
             } else {
-                mapping.add_symlink(
+                mapping.add_observed_symlink(
                     relative(link)?,
+                    link,
                     target.as_os_str().as_bytes().to_vec(),
                     TreeMetadata::COMPILER_DIRECTORY.modified,
                 )?;

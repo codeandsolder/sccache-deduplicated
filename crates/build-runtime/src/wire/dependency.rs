@@ -260,7 +260,12 @@ impl DependencyResolution {
         self.root.recipe.validate()?;
         ensure!(
             self.root.recipe.directories == previous.recipe.directories
-                && self.root.recipe.layers.starts_with(&previous.recipe.layers),
+                && self.root.recipe.layers.starts_with(&previous.recipe.layers)
+                && self
+                    .root
+                    .recipe
+                    .hardlinks
+                    .is_superset(&previous.recipe.hardlinks),
             "dependency root replaces an admitted input layer"
         );
         for TreeLayer {
@@ -280,6 +285,10 @@ impl DependencyResolution {
         }
         match (&demand.request, &self.decision) {
             (DependencyRequest::Link(request), DependencyDecision::Link(command)) => {
+                ensure!(
+                    self.root.recipe.hardlinks == previous.recipe.hardlinks,
+                    "live linker cannot change admitted inode equivalences"
+                );
                 command.validate()?;
                 ensure!(
                     command.stdin.is_none()

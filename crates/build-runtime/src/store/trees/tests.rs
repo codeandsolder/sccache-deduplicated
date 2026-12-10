@@ -632,6 +632,7 @@ fn recipe_lease_pins_original_packages_without_creating_an_indexed_root() -> Res
     let blob = staged.reference();
     let package = store.publish_tree(&sample_tree(blob)?, vec![staged])?;
     let recipe = TreeRecipe {
+        hardlinks: std::collections::BTreeSet::new(),
         directories: metadata(0o755),
         layers: vec![TreeLayer {
             membership_only: false,

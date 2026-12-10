@@ -1351,6 +1351,7 @@ mod tests {
         assert_eq!(existing.source(), package.source());
         drop(existing);
         let recipe = TreeRecipe {
+            hardlinks: std::collections::BTreeSet::new(),
             directories: policy().directory,
             layers: vec![TreeLayer {
                 membership_only: false,

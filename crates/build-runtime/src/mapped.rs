@@ -20,7 +20,8 @@ mod installation;
 mod projection;
 mod script_result;
 use crate::{
-    BlobRef, ContentId, TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTimestamp,
+    BlobRef, ContentId, FileVersion, TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath,
+    TreeTimestamp,
 };
 use digest_cache::DigestInput;
 pub use digest_cache::{
@@ -60,6 +61,7 @@ enum Source {
     Symlink {
         target: Vec<u8>,
         modified: TreeTimestamp,
+        version: Option<FileVersion>,
     },
 }
 
@@ -229,7 +231,41 @@ impl MappedTree {
         target: Vec<u8>,
         modified: TreeTimestamp,
     ) -> Result<()> {
-        self.insert(destination, Source::Symlink { target, modified })
+        self.insert(
+            destination,
+            Source::Symlink {
+                target,
+                modified,
+                version: None,
+            },
+        )
+    }
+
+    /// Record a caller symlink's actual inode provenance as well as its
+    /// translated target. Synthetic namespace aliases use add_symlink instead.
+    ///
+    /// # Errors
+    /// The observed path is not a symlink, is inaccessible, or conflicts.
+    pub fn add_observed_symlink(
+        &mut self,
+        destination: TreePath,
+        source: &Path,
+        target: Vec<u8>,
+        modified: TreeTimestamp,
+    ) -> Result<()> {
+        let stat = rustix::fs::statat(CWD, source, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            FileType::from_raw_mode(stat.st_mode) == FileType::Symlink,
+            "mapped source is not a symlink"
+        );
+        self.insert(
+            destination,
+            Source::Symlink {
+                target,
+                modified,
+                version: hardlink_version(&stat),
+            },
+        )
     }
 
     fn add_parents(&mut self) -> Result<()> {
@@ -315,12 +351,22 @@ impl MappedTree {
         self.add_parents()?;
         let mut entries = BTreeMap::new();
         let mut sources = ContentSources::default();
+        let mut hardlink_sources = BTreeMap::new();
         let mut cached_files = Vec::new();
         for (path, source) in self.entries {
             check()?;
             let entry = match source {
                 Source::Directory(metadata) => TreeEntry::Directory(metadata),
-                Source::Symlink { target, modified } => TreeEntry::Symlink { target, modified },
+                Source::Symlink {
+                    target,
+                    modified,
+                    version,
+                } => {
+                    if let Some(version) = version {
+                        hardlink_sources.insert(path.clone(), version);
+                    }
+                    TreeEntry::Symlink { target, modified }
+                }
                 Source::Bytes { data, metadata } => {
                     let blob = BlobRef {
                         id: ContentId::of(&data),
@@ -348,13 +394,13 @@ impl MappedTree {
                                 cache,
                                 observed,
                                 &mut cached_files,
-                                &mut entries,
+                                (&mut entries, &mut hardlink_sources),
                                 &mut sources,
                             )?;
                         }
                         continue;
                     }
-                    prepare_file(
+                    let (entry, version) = prepare_file(
                         source.clone(),
                         policy,
                         resolver,
@@ -362,7 +408,11 @@ impl MappedTree {
                         &mut sources,
                         check,
                     )
-                    .with_context(|| format!("capture mapped input {}", source.display()))?
+                    .with_context(|| format!("capture mapped input {}", source.display()))?;
+                    if let Some(version) = version {
+                        hardlink_sources.insert(path.clone(), version);
+                    }
+                    entry
                 }
             };
             entries.insert(path, entry);
@@ -372,7 +422,7 @@ impl MappedTree {
                 cache,
                 observed,
                 &mut cached_files,
-                &mut entries,
+                (&mut entries, &mut hardlink_sources),
                 &mut sources,
             )?;
         }
@@ -386,8 +436,13 @@ impl MappedTree {
             id,
             manifest: Arc::new(manifest),
             content: sources.finish(&blobs)?,
+            hardlink_sources: Arc::new(hardlink_sources),
         })
     }
+}
+
+fn hardlink_version(stat: &Stat) -> Option<FileVersion> {
+    (stat.st_nlink > 1).then(|| FileVersion::from(stat))
 }
 
 type CachedFile = (TreePath, PathBuf, MappedMetadata);
@@ -396,7 +451,10 @@ fn prepare_cached_files(
     cache: &SourceDigestCache,
     observed: Option<&InvocationDigests>,
     pending: &mut Vec<CachedFile>,
-    entries: &mut BTreeMap<TreePath, TreeEntry>,
+    (entries, hardlink_sources): (
+        &mut BTreeMap<TreePath, TreeEntry>,
+        &mut BTreeMap<TreePath, FileVersion>,
+    ),
     sources: &mut ContentSources,
 ) -> Result<()> {
     if pending.is_empty() {
@@ -421,6 +479,9 @@ fn prepare_cached_files(
     let blobs = cache.digest_installed(&inputs, observed)?;
     for ((destination, policy, path, stat, mature, _), blob) in opened.into_iter().zip(blobs) {
         let metadata = mapped_file_metadata(&stat, policy)?;
+        if let Some(version) = hardlink_version(&stat) {
+            hardlink_sources.insert(destination.clone(), version);
+        }
         sources.add_file(blob, PreparedFile::path(path, None, stat, mature))?;
         entries.insert(destination, TreeEntry::File { blob, metadata });
     }
@@ -434,7 +495,7 @@ fn prepare_file(
     observed: Option<&InvocationDigests>,
     sources: &mut ContentSources,
     check: &mut crate::Checkpoint<'_>,
-) -> Result<TreeEntry> {
+) -> Result<(TreeEntry, Option<FileVersion>)> {
     let input = if resolver.is_some() {
         PinnedInput::open(&path, false)?
     } else {
@@ -465,7 +526,7 @@ fn prepare_file(
     if reference.is_none() {
         sources.add_file(blob, PreparedFile::path(path, None, stat, mature))?;
     }
-    Ok(TreeEntry::File { blob, metadata })
+    Ok((TreeEntry::File { blob, metadata }, hardlink_version(&stat)))
 }
 
 fn mapped_file_metadata(stat: &Stat, policy: MappedMetadata) -> Result<TreeMetadata> {
@@ -733,6 +794,9 @@ pub struct PreparedTree {
     id: TreeId,
     manifest: Arc<TreeManifest>,
     content: PreparedContent,
+    // Source identity is local provenance, never serialized or hashed into
+    // a tree. The recipe uses it to establish cross-package inode topology.
+    hardlink_sources: Arc<BTreeMap<TreePath, FileVersion>>,
 }
 
 #[derive(Clone)]
@@ -834,6 +898,7 @@ impl PreparedTree {
             id,
             manifest: Arc::new(manifest),
             content,
+            hardlink_sources: Arc::default(),
         })
     }
 
@@ -888,6 +953,7 @@ impl PreparedTree {
             id,
             manifest: Arc::new(manifest),
             content: sources.finish(&blobs)?,
+            hardlink_sources: Arc::default(),
         })
     }
 
@@ -899,6 +965,13 @@ impl PreparedTree {
     #[must_use = "the manifest describes the selected build inputs"]
     pub fn manifest(&self) -> &TreeManifest {
         &self.manifest
+    }
+
+    /// Local mapped inode versions with more than one caller link.
+    /// Independent equal-content inodes have distinct versions.
+    #[must_use = "source provenance is not inferred from blob equality"]
+    pub fn hardlink_sources(&self) -> &BTreeMap<TreePath, FileVersion> {
+        &self.hardlink_sources
     }
 
     /// Content backed by an immutable reference provider. A referenced blob
@@ -985,10 +1058,20 @@ impl PreparedTree {
             );
             sources.add_reference(blob, provider)?;
         }
+        let hardlink_sources = self
+            .hardlink_sources
+            .iter()
+            .filter(|(path, _)| {
+                manifest.entries.get(*path) == self.manifest.entries.get(*path)
+                    && manifest.entries.contains_key(*path)
+            })
+            .map(|(path, version)| (path.clone(), *version))
+            .collect();
         Ok(Self {
             id,
             manifest: Arc::new(manifest),
             content: sources.finish(&blobs)?,
+            hardlink_sources: Arc::new(hardlink_sources),
         })
     }
 

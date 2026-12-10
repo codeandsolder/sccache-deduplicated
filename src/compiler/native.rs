@@ -974,7 +974,7 @@ impl NativeCompilerClient {
                             )?;
                             let command = prepared.live_command(&capture, &current.spec.command)?;
                             current.runtime_coordinates.push(prepared.coordinates);
-                            current.extend_inputs(prepared.trees)?;
+                            current.extend_inputs_inner(prepared.trees, false)?;
                             DependencyDecision::Link(Box::new(command))
                         }
                         DependencyRequest::Runtime(receipt) => {
@@ -984,6 +984,10 @@ impl NativeCompilerClient {
                                 // A live linker expanded the root during this
                                 // attempt. Only the next whole execution sees
                                 // the same immutable namespace throughout.
+                                // Inode equivalences may rehome a previously
+                                // admitted file, so establish them only before
+                                // the next whole attempt, never in the live view.
+                                current.bind_runtime_hardlinks()?;
                                 DependencyDecision::Retry
                             };
                             attempt_root = current.spec.root.id;
@@ -1929,6 +1933,10 @@ impl CompilerPlan {
         );
         layer.tree = projected.id();
         self.inputs[1] = projected;
+        if self.spec.runtime_dependencies.observes() {
+            recipe.hardlinks.clear();
+            recipe.capture_hardlinks(&self.inputs)?;
+        }
         self.spec.root = ExecutionRoot::resolve_prepared(recipe, &self.inputs)?;
         self.spec.compiler_result = None;
         self.spec.validate()
@@ -1963,6 +1971,23 @@ impl CompilerPlan {
     /// Require the same content and normalized executable class;
     /// never silently replace a different inode's content or symlink target.
     fn extend_inputs(&mut self, additional: Vec<PreparedTree>) -> Result<()> {
+        self.extend_inputs_inner(additional, self.spec.runtime_dependencies.observes())
+    }
+
+    fn bind_runtime_hardlinks(&mut self) -> Result<()> {
+        let mut recipe = self.spec.root.recipe.clone();
+        recipe.capture_hardlinks(&self.inputs)?;
+        if recipe != self.spec.root.recipe {
+            self.spec.root = ExecutionRoot::resolve_prepared(recipe, &self.inputs)?;
+        }
+        self.spec.validate()
+    }
+
+    fn extend_inputs_inner(
+        &mut self,
+        additional: Vec<PreparedTree>,
+        bind_hardlinks: bool,
+    ) -> Result<()> {
         if additional.is_empty() {
             self.spec.compiler_result = None;
             return self.spec.validate();
@@ -2026,6 +2051,9 @@ impl CompilerPlan {
             added.push(prepared);
         }
         if !added.is_empty() {
+            if bind_hardlinks {
+                root.capture_hardlinks(self.inputs.iter().chain(&added))?;
+            }
             self.spec.root = root.finish()?;
             self.inputs.extend(added);
         }
@@ -2094,7 +2122,10 @@ impl CompilerPlan {
         let layout = layout.prepare()?;
         let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
         let inputs = vec![toolchain, inputs, layout];
-        let recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
+        let mut recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
+        if observes_runtime {
+            recipe.capture_hardlinks(&inputs)?;
+        }
         let root = ExecutionRoot::resolve_prepared(recipe, &inputs)?;
         let compiler_result = prepare_compiler_identity(
             observes_runtime,

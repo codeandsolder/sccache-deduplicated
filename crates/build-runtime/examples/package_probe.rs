@@ -64,6 +64,7 @@ mod unix {
         ensure!(lease.tree().id() == id, "incorrect package lookup");
         let entries = lease.tree().manifest().entries.len();
         let recipe = TreeRecipe {
+            hardlinks: std::collections::BTreeSet::new(),
             directories: policy.directory,
             layers: vec![TreeLayer {
                 membership_only: false,

@@ -411,8 +411,9 @@ impl CallerNamespace for Capture<'_> {
                     | PathKind::Socket => {
                         anyhow::bail!("kernel resource cannot be captured as a caller input")
                     }
-                    PathKind::Symlink(target) => self.mapping.add_symlink(
+                    PathKind::Symlink(target) => self.mapping.add_observed_symlink(
                         destination,
+                        physical,
                         target.clone(),
                         TreeMetadata::COMPILER_DIRECTORY.modified,
                     )?,

@@ -10687,6 +10687,7 @@ fn assembler_fixture_spec(
         platform: ContentId::of(PLATFORM.as_bytes()),
         root: ExecutionRoot::resolve(
             TreeRecipe {
+                hardlinks: std::collections::BTreeSet::new(),
                 directories: root_tree.manifest().root,
                 layers: vec![
                     TreeLayer {

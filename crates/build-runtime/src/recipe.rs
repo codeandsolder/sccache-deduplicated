@@ -33,6 +33,10 @@ pub struct TreeLayer {
 pub struct TreeRecipe {
     pub directories: TreeMetadata,
     pub layers: Vec<TreeLayer>,
+    /// Additional inode equivalences established by actual caller
+    /// provenance across separately captured packages. Endpoints are
+    /// root-relative and must resolve to identical immutable entries.
+    pub hardlinks: BTreeSet<(TreePath, TreePath)>,
 }
 
 impl TreeRecipe {
@@ -42,6 +46,7 @@ impl TreeRecipe {
     pub fn union(directories: TreeMetadata, trees: impl IntoIterator<Item = TreeId>) -> Self {
         Self {
             directories,
+            hardlinks: BTreeSet::new(),
             layers: trees
                 .into_iter()
                 .map(|tree| TreeLayer {
@@ -69,6 +74,11 @@ impl TreeRecipe {
             for path in layer.source.iter().chain(&layer.destination) {
                 path.validate()?;
             }
+        }
+        for (first, second) in &self.hardlinks {
+            first.validate()?;
+            second.validate()?;
+            ensure!(first < second, "invalid composed hardlink pair");
         }
         Ok(())
     }
@@ -166,6 +176,15 @@ impl TreeRecipe {
         &self,
         packages: &BTreeMap<TreeId, &TreeManifest>,
     ) -> Result<(TreeManifest, BTreeSet<TreePath>)> {
+        let (mut manifest, members) = self.compose_layers(packages)?;
+        self.apply_hardlinks(&mut manifest, &members)?;
+        Ok((manifest, members))
+    }
+
+    fn compose_layers(
+        &self,
+        packages: &BTreeMap<TreeId, &TreeManifest>,
+    ) -> Result<(TreeManifest, BTreeSet<TreePath>)> {
         self.validate()?;
         let mut manifest = TreeManifest {
             root: self.directories,
@@ -179,6 +198,117 @@ impl TreeRecipe {
             self.compose_layer(layer, package, &mut manifest, &mut members)?;
         }
         Ok((manifest, members))
+    }
+
+    /// Reconcile actual locally captured inode provenance across the
+    /// root-relative immutable packages. Neither equal content nor a
+    /// generated/projection-only entry establishes a caller hardlink.
+    ///
+    /// # Errors
+    /// A captured inode changed version, or a required package is missing.
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub fn capture_hardlinks<'a>(
+        &mut self,
+        packages: impl IntoIterator<Item = &'a crate::PreparedTree>,
+    ) -> Result<()> {
+        let selected = self
+            .layers
+            .iter()
+            .filter(|layer| {
+                !layer.membership_only && layer.source.is_none() && layer.destination.is_none()
+            })
+            .map(|layer| layer.tree)
+            .collect::<BTreeSet<_>>();
+        let mut available = BTreeSet::new();
+        let mut provenance = BTreeMap::<TreePath, crate::FileVersion>::new();
+        let mut inodes = BTreeMap::<_, (crate::FileVersion, BTreeSet<TreePath>)>::new();
+        for package in packages {
+            // Generated working trees and relocated subtree selections
+            // have their own intrinsic topology. Caller capture adds
+            // ordinary root-relative layers.
+            if !selected.contains(&package.id()) {
+                continue;
+            }
+            available.insert(package.id());
+            for (path, &version) in package.hardlink_sources() {
+                if let Some(previous) = provenance.insert(path.clone(), version) {
+                    ensure!(
+                        previous == version,
+                        "ambiguous caller hardlink provenance at {path:?}"
+                    );
+                }
+                let (previous, paths) = inodes
+                    .entry(version.inode_identity())
+                    .or_insert_with(|| (version, BTreeSet::new()));
+                ensure!(
+                    *previous == version,
+                    "caller hardlink inode changed during capture"
+                );
+                paths.insert(path.clone());
+            }
+        }
+        ensure!(available == selected, "hardlink capture package missing");
+        for (_, paths) in inodes.values() {
+            if let Some(first) = paths.first() {
+                self.hardlinks.extend(
+                    paths
+                        .iter()
+                        .skip(1)
+                        .map(|path| (first.clone(), path.clone())),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_hardlinks(
+        &self,
+        manifest: &mut TreeManifest,
+        members: &BTreeSet<TreePath>,
+    ) -> Result<()> {
+        if self.hardlinks.is_empty() {
+            return Ok(());
+        }
+        let mut groups = InodeGroups::default();
+        for (first, second) in &self.hardlinks {
+            ensure!(
+                !members.contains(first) && !members.contains(second),
+                "hardlink aliases cannot bind provisional directory members"
+            );
+            ensure!(
+                inode_entry(manifest, first)? == inode_entry(manifest, second)?,
+                "composed hardlink aliases have different immutable contents or metadata"
+            );
+            groups.join(first, second);
+            // Existing links are direct. Bring each endpoint's original
+            // inode into the class before collecting its other aliases.
+            for path in [first, second] {
+                if let Some(TreeEntry::Hardlink(target)) = manifest.entries.get(path) {
+                    groups.join(path, target);
+                }
+            }
+        }
+        // Only canonicalize classes affected by these explicit aliases.
+        // Leave unrelated preexisting topology exactly as supplied.
+        for (path, entry) in &manifest.entries {
+            if let TreeEntry::Hardlink(target) = entry
+                && groups.parents.contains_key(target)
+            {
+                groups.join(path, target);
+            }
+        }
+        let mut changes = BTreeMap::new();
+        for path in groups.parents.keys().cloned().collect::<Vec<_>>() {
+            let root = groups.root(&path);
+            let entry = if path == root {
+                inode_entry(manifest, &path)?.clone()
+            } else {
+                TreeEntry::Hardlink(root)
+            };
+            changes.insert(path, entry);
+        }
+        manifest.entries.extend(changes);
+        Ok(())
     }
 
     fn compose_layer(
@@ -366,7 +496,7 @@ impl PreparedComposition {
             .iter()
             .map(|tree| (tree.id(), tree.manifest()))
             .collect();
-        let (manifest, members) = recipe.compose_membership(&packages)?;
+        let (manifest, members) = recipe.compose_layers(&packages)?;
         Ok(Self {
             recipe,
             manifest,
@@ -410,16 +540,83 @@ impl PreparedComposition {
         Ok(self)
     }
 
+    /// Extend the composed caller inode equivalences before finalization.
+    /// # Errors
+    /// Missing capture provenance or an inode changed during capture.
+    pub fn capture_hardlinks<'a>(
+        &mut self,
+        packages: impl IntoIterator<Item = &'a crate::PreparedTree>,
+    ) -> Result<()> {
+        self.recipe.capture_hardlinks(packages)
+    }
+
     /// Validate and hash the final composition once, independently of the
     /// number of incremental additions.
     ///
     /// # Errors
     /// Invalid composed topology or inconsistent content lengths.
-    pub fn finish(self) -> Result<crate::ExecutionRoot> {
+    pub fn finish(mut self) -> Result<crate::ExecutionRoot> {
+        self.recipe
+            .apply_hardlinks(&mut self.manifest, &self.members)?;
         Ok(crate::ExecutionRoot {
             id: self.manifest.id()?,
             recipe: self.recipe,
         })
+    }
+}
+
+fn inode_entry<'a>(manifest: &'a TreeManifest, path: &TreePath) -> Result<&'a TreeEntry> {
+    let entry = manifest
+        .entries
+        .get(path)
+        .context("composed hardlink endpoint missing")?;
+    let entry = if let TreeEntry::Hardlink(target) = entry {
+        manifest
+            .entries
+            .get(target)
+            .context("composed hardlink target missing")?
+    } else {
+        entry
+    };
+    ensure!(
+        matches!(entry, TreeEntry::File { .. } | TreeEntry::Symlink { .. }),
+        "composed hardlink endpoint is not a regular file or symlink"
+    );
+    Ok(entry)
+}
+
+#[derive(Default)]
+struct InodeGroups {
+    parents: BTreeMap<TreePath, TreePath>,
+}
+
+impl InodeGroups {
+    fn root(&mut self, path: &TreePath) -> TreePath {
+        let mut current = path.clone();
+        let mut chain = Vec::new();
+        while let Some(parent) = self.parents.get(&current) {
+            if parent == &current {
+                break;
+            }
+            chain.push(current);
+            current = parent.clone();
+        }
+        for name in chain {
+            self.parents.insert(name, current.clone());
+        }
+        current
+    }
+
+    fn join(&mut self, first: &TreePath, second: &TreePath) {
+        let first = self.root(first);
+        let second = self.root(second);
+        let (root, alias) = if first <= second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        self.parents.insert(alias, root.clone());
+        self.parents.entry(root.clone()).or_insert(root);
     }
 }
 
@@ -512,11 +709,159 @@ mod tests {
         })
     }
 
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    #[test]
+    fn caller_hardlinks_cross_late_packages_without_conflating_equal_bytes() -> Result<()> {
+        use crate::{MappedMetadata, MappedTree};
+        use std::{fs, os::unix::fs::symlink};
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        let alias = directory.path().join("alias");
+        let independent = directory.path().join("independent");
+        fs::write(&source, b"same bytes")?;
+        fs::write(&independent, b"same bytes")?;
+        fs::hard_link(&source, &alias)?;
+        let link = directory.path().join("link");
+        let link_alias = directory.path().join("link-alias");
+        symlink("source", &link)?;
+        fs::hard_link(&link, &link_alias)?;
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let capture = |files: &[(&[u8], &std::path::Path)],
+                       symlinks: &[(&[u8], &std::path::Path)]|
+         -> Result<_> {
+            let mut mapping = MappedTree::new(metadata);
+            for (logical, physical) in files {
+                mapping.add_file(
+                    path(logical)?,
+                    physical.to_path_buf(),
+                    MappedMetadata::Normalize(metadata.modified),
+                )?;
+            }
+            for (logical, physical) in symlinks {
+                mapping.add_observed_symlink(
+                    path(logical)?,
+                    physical,
+                    b"source".to_vec(),
+                    metadata.modified,
+                )?;
+            }
+            mapping.prepare()
+        };
+        let first = capture(
+            &[(b"source", &source), (b"independent", &independent)],
+            &[(b"link", &link)],
+        )?;
+        let second = capture(&[(b"alias", &alias)], &[(b"link-alias", &link_alias)])?;
+        let mut initial = TreeRecipe::union(metadata, [first.id()]);
+        initial.capture_hardlinks([&first])?;
+        assert!(initial.hardlinks.is_empty());
+        let mut composed = PreparedComposition::new(initial, std::slice::from_ref(&first))?
+            .append(
+                TreeLayer {
+                    tree: second.id(),
+                    membership_only: false,
+                    source: None,
+                    destination: None,
+                },
+                &second,
+            )?;
+        composed.capture_hardlinks([&first, &second])?;
+        let root = composed.finish()?;
+        let tree = root
+            .recipe
+            .compose_prepared(&[first.clone(), second.clone()])?;
+        assert_eq!(tree.id()?, root.id);
+        assert!(
+            matches!(tree.entries.get(&path(b"source")?), Some(TreeEntry::Hardlink(target)) if target == &path(b"alias")?)
+        );
+        assert!(
+            matches!(tree.entries.get(&path(b"link-alias")?), Some(TreeEntry::Hardlink(target)) if target == &path(b"link")?)
+        );
+        assert!(matches!(
+            tree.entries.get(&path(b"independent")?),
+            Some(TreeEntry::File { .. })
+        ));
+        // A new physical inode with exactly the same bytes must produce
+        // a different worker namespace and action identity.
+        fs::remove_file(&alias)?;
+        fs::write(&alias, b"same bytes")?;
+        let first = capture(
+            &[(b"source", &source), (b"independent", &independent)],
+            &[(b"link", &link)],
+        )?;
+        let second = capture(&[(b"alias", &alias)], &[(b"link-alias", &link_alias)])?;
+        let mut recipe = TreeRecipe::union(metadata, [first.id(), second.id()]);
+        recipe.capture_hardlinks([&first, &second])?;
+        let separate = recipe.compose_prepared(&[first, second])?;
+        assert_ne!(separate.id()?, root.id);
+        assert!(matches!(
+            separate.entries.get(&path(b"source")?),
+            Some(TreeEntry::File { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn composed_hardlinks_merge_existing_inode_groups_and_reject_mismatch() -> Result<()> {
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let entry = TreeEntry::File {
+            blob: BlobRef {
+                id: ContentId::of(b"same"),
+                size: 4,
+            },
+            metadata: TreeMetadata::compiler_file(0o644),
+        };
+        let first = TreeManifest {
+            root: metadata,
+            entries: BTreeMap::from([
+                (path(b"z")?, entry.clone()),
+                (path(b"x")?, TreeEntry::Hardlink(path(b"z")?)),
+                (path(b"q")?, entry.clone()),
+                (path(b"p")?, TreeEntry::Hardlink(path(b"q")?)),
+            ]),
+        };
+        let second = TreeManifest {
+            root: metadata,
+            entries: BTreeMap::from([
+                (path(b"a")?, entry.clone()),
+                (path(b"b")?, TreeEntry::Hardlink(path(b"a")?)),
+                (
+                    path(b"different")?,
+                    TreeEntry::File {
+                        blob: BlobRef {
+                            id: ContentId::of(b"other"),
+                            size: 5,
+                        },
+                        metadata: TreeMetadata::compiler_file(0o644),
+                    },
+                ),
+            ]),
+        };
+        let packages = BTreeMap::from([(first.id()?, &first), (second.id()?, &second)]);
+        let mut recipe = TreeRecipe::union(metadata, [first.id()?, second.id()?]);
+        recipe.hardlinks.insert((path(b"b")?, path(b"x")?));
+        let tree = recipe.compose(&packages)?;
+        for alias in [b"b", b"x", b"z"] {
+            assert_eq!(
+                tree.entries.get(&path(alias)?),
+                Some(&TreeEntry::Hardlink(path(b"a")?))
+            );
+        }
+        assert_eq!(
+            tree.entries.get(&path(b"p")?),
+            Some(&TreeEntry::Hardlink(path(b"q")?))
+        );
+        recipe.hardlinks.insert((path(b"a")?, path(b"different")?));
+        assert!(recipe.compose(&packages).is_err());
+        Ok(())
+    }
+
     #[test]
     fn subtree_rebasing_preserves_selected_hardlink_groups() -> Result<()> {
         let package = sample()?;
         let id = package.id()?;
         let recipe = TreeRecipe {
+            hardlinks: BTreeSet::new(),
             directories: TreeMetadata {
                 mode: 0o555,
                 ..package.root
@@ -592,6 +937,7 @@ mod tests {
     fn prepared_membership_respects_selected_subtrees_and_destination_directories() -> Result<()> {
         let package = prepared(sample()?)?;
         let recipe = TreeRecipe {
+            hardlinks: BTreeSet::new(),
             directories: package.manifest().root,
             layers: vec![TreeLayer {
                 membership_only: false,
@@ -821,6 +1167,7 @@ mod tests {
         let first_id = first.id()?;
         let second_id = second.id()?;
         let recipe = TreeRecipe {
+            hardlinks: BTreeSet::new(),
             directories: first.root,
             layers: vec![
                 TreeLayer {
