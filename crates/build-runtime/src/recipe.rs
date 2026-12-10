@@ -854,7 +854,7 @@ mod tests {
         let second = TreeManifest {
             root: metadata,
             entries: BTreeMap::from([
-                (path(b"a")?, entry.clone()),
+                (path(b"a")?, entry),
                 (path(b"b")?, TreeEntry::Hardlink(path(b"a")?)),
                 (
                     path(b"different")?,

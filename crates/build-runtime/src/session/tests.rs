@@ -4083,6 +4083,7 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
         matches!(&replay.receipt.observations[0], RuntimeObservation::Executed { path, .. } if path.as_bytes() == b"/attempt-2")
     );
     service.dependency_begin(ticket, worker, discovery.manifest()?)?;
+    drop(service);
     Ok(())
 }
 
