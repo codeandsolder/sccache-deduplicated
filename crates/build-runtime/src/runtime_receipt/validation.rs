@@ -298,7 +298,9 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
             let kind = match node.kind {
                 PathKind::Directory => libc::DT_DIR,
                 PathKind::File => libc::DT_REG,
-                PathKind::Symlink(_) | PathKind::MagicLink(_) => libc::DT_LNK,
+                PathKind::Symlink(_) | PathKind::MagicLink(_) | PathKind::AnonymousLink(_) => {
+                    libc::DT_LNK
+                }
                 PathKind::CharacterDevice => libc::DT_CHR,
                 PathKind::Fifo => libc::DT_FIFO,
                 PathKind::Socket => libc::DT_SOCK,

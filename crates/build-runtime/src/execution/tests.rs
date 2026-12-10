@@ -2463,7 +2463,7 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
         dir.path(),
         root,
         ContentId::of(b"process alias"),
-        br#"/usr/bin/readlink /proc/self/exe > /dev/null || exit 4; IFS= read -r mapping < /proc/self/maps || exit 5; /usr/bin/ls -1 /proc/self/fd >/dev/null || exit 6; if test -f alias; then IFS= read -r value < alias; else value=missing; fi; printf '%s' "$value" > /tmp/alias-output; /usr/bin/mv /proc/self/root/tmp/alias-output /proc/self/root/out/nested/object"#,
+        br#"printf 'anonymous-stream\n' | { /usr/bin/readlink /proc/self/fd/0 >/dev/null; IFS= read -r stream </dev/stdin; test "$stream" = anonymous-stream; } || exit 7; /usr/bin/readlink /proc/self/exe > /dev/null || exit 4; IFS= read -r mapping < /proc/self/maps || exit 5; /usr/bin/ls -1 /proc/self/fd >/dev/null || exit 6; if test -f alias; then IFS= read -r value < alias; else value=missing; fi; printf '%s' "$value" > /tmp/alias-output; /usr/bin/mv /proc/self/root/tmp/alias-output /proc/self/root/out/nested/object"#,
     )?;
     spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     for missing in [true, false] {
@@ -2494,6 +2494,10 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
                     assert!(receipt.observations.iter().any(|observation| matches!(observation,
                         RuntimeObservation::Directory { path, kernel_entries, .. }
                         if path.as_bytes().starts_with(b"/proc/") && path.as_bytes().ends_with(b"/fd") && !kernel_entries.is_empty()
+                    )));
+                    assert!(receipt.observations.iter().any(|observation| matches!(observation,
+                        RuntimeObservation::Lookup { path, kernel_entries, .. }
+                        if path.as_bytes() == b"/dev/stdin" && kernel_entries.values().any(|entry| matches!(entry, PathKind::AnonymousLink(_)))
                     )));
                     let decision = reconcile(
                         &ns,

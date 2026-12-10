@@ -31,6 +31,12 @@ pub fn process_link_name(path: &BuildPath) -> bool {
     }
 }
 
+pub fn descriptor_link_name(path: &BuildPath) -> bool {
+    let mut parts = path.as_bytes().rsplit(|byte| *byte == b'/');
+    parts.next();
+    parts.next() == Some(b"fd") && process_link_name(path)
+}
+
 #[cfg(target_os = "linux")]
 pub fn fixed_entry(path: &BuildPath) -> Option<super::overlay::PathKind> {
     use super::overlay::PathKind as K;

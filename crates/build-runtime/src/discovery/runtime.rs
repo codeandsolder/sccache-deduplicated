@@ -18,7 +18,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use bincode::Options as _;
 use nix::{sys::ptrace, unistd::Pid};
-use rustix::fs::{Mode, OFlags, ResolveFlags, open, openat2};
+use rustix::fs::{Mode, OFlags, ResolveFlags, open, openat2 as kernel_openat2};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -32,6 +32,25 @@ use std::{
     },
     time::Duration,
 };
+
+// RESOLVE_IN_ROOT may return EAGAIN if concurrent namespace changes
+// prevent the kernel from proving confinement. Retry the observer's
+// lookup, never substitute absence or change the tracee's syscall result.
+fn openat2(
+    root: &impl std::os::fd::AsFd,
+    path: &Path,
+    flags: OFlags,
+    mode: Mode,
+    resolve: ResolveFlags,
+) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    for _ in 0..16 {
+        match kernel_openat2(root, path, flags, mode, resolve) {
+            Err(rustix::io::Errno::AGAIN) => std::thread::yield_now(),
+            result => return result,
+        }
+    }
+    kernel_openat2(root, path, flags, mode, resolve)
+}
 
 pub(super) fn additional_syscalls() -> Vec<libc::c_long> {
     let mut calls = vec![
@@ -359,8 +378,12 @@ fn may_traverse_kernel_links(
             Mode::empty(),
             ResolveFlags::IN_ROOT | ResolveFlags::NO_SYMLINKS,
         );
-        if !matches!(probe, Err(rustix::io::Errno::LOOP)) {
-            return Ok(false);
+        match probe {
+            Err(rustix::io::Errno::LOOP) => {}
+            Err(rustix::io::Errno::AGAIN) => {
+                return Err(rustix::io::Errno::AGAIN).context("inspect kernel-link traversal");
+            }
+            _ => return Ok(false),
         }
         // Common ordinary symlinks (e.g. /lib -> /usr/lib) are still
         // handled entirely by origin replay if the kernel can reach
@@ -436,8 +459,7 @@ fn topology_entry(root: &impl std::os::fd::AsFd, logical: &BuildPath) -> Result<
             if target.starts_with(b"/") {
                 Some(PathKind::MagicLink(target))
             } else {
-                // Pipe/socket descriptors have no pathname target.
-                None
+                PathKind::anonymous_link(target)
             }
         } else {
             Some(PathKind::Symlink(target))
@@ -812,16 +834,22 @@ fn blocking_open(pid: Pid, pending: &Pending) -> Result<OpenBlocking> {
         ) => return Ok(OpenBlocking::No),
         // A magic link may denote a named or anonymous IPC endpoint.
         Err(rustix::io::Errno::LOOP | rustix::io::Errno::XDEV) => None,
-        Err(error) => return Err(error.into()),
-    };
-    let canonical = match canonical {
-        Some(path) => path,
-        None => {
-            let Some(path) = blocking_path(&root, path, call)? else {
-                return Ok(OpenBlocking::Unknown);
-            };
-            path
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "inspect potentially blocking open of {}",
+                    probe_path.display()
+                )
+            });
         }
+    };
+    let canonical = if let Some(path) = canonical {
+        path
+    } else {
+        let Some(path) = blocking_path(&root, path, call)? else {
+            return Ok(OpenBlocking::Unknown);
+        };
+        path
     };
     let file = if let Some(file) = pinned {
         file

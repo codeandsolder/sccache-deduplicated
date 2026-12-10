@@ -21,9 +21,43 @@ pub enum PathKind {
     Socket,
     Symlink(Vec<u8>),
     MagicLink(Vec<u8>),
+    /// A procfs descriptor link to a kernel object with no pathname.
+    AnonymousLink(Vec<u8>),
 }
 
 impl PathKind {
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        feature = "normalized-discovery",
+        feature = "mapping",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn anonymous_link(target: Vec<u8>) -> Option<Self> {
+        Self::anonymous_target(&target).map(|_| Self::AnonymousLink(target))
+    }
+
+    fn anonymous_target(target: &[u8]) -> Option<Self> {
+        let numbered = |prefix: &[u8]| {
+            target
+                .strip_prefix(prefix)
+                .and_then(|bytes| bytes.strip_suffix(b"]"))
+                .is_some_and(|bytes| !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit))
+        };
+        if numbered(b"pipe:[") {
+            Some(Self::Fifo)
+        } else if numbered(b"socket:[") {
+            Some(Self::Socket)
+        } else if target
+            .strip_prefix(b"anon_inode:")
+            .is_some_and(|name| !name.is_empty() && !name.contains(&0))
+        {
+            Some(Self::File)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn validate_kernel_entry(&self, path: &BuildPath) -> Result<()> {
         match self {
             Self::MagicLink(target) => {
@@ -33,6 +67,11 @@ impl PathKind {
                 );
                 ObservedPath::new(target.clone())?;
             }
+            Self::AnonymousLink(target) => ensure!(
+                super::kernel::descriptor_link_name(path)
+                    && Self::anonymous_target(target).is_some(),
+                "invalid anonymous kernel descriptor link"
+            ),
             Self::Symlink(target) => ensure!(
                 !target.is_empty() && !target.contains(&0),
                 "invalid kernel symlink"
@@ -62,6 +101,7 @@ impl PathKind {
 enum Inode {
     Immutable(BuildPath),
     Generated(usize),
+    KernelDescriptor(Vec<u8>),
 }
 
 /// A current name's original caller coordinate (if any) and actual type.
@@ -86,13 +126,22 @@ impl NamespaceEntry for PathKind {
 
     fn symlink_target(&self) -> Option<&[u8]> {
         match self {
-            Self::Symlink(target) | Self::MagicLink(target) => Some(target),
+            Self::Symlink(target) | Self::MagicLink(target) | Self::AnonymousLink(target) => {
+                Some(target)
+            }
             _ => None,
         }
     }
 
     fn is_magic_link(&self) -> bool {
-        matches!(self, Self::MagicLink(_))
+        matches!(self, Self::MagicLink(_) | Self::AnonymousLink(_))
+    }
+
+    fn direct_target(&self) -> Option<Self> {
+        match self {
+            Self::AnonymousLink(target) => Self::anonymous_target(target),
+            _ => None,
+        }
     }
 }
 
@@ -107,6 +156,17 @@ impl NamespaceEntry for RuntimeNode {
 
     fn is_magic_link(&self) -> bool {
         self.kind.is_magic_link()
+    }
+
+    fn direct_target(&self) -> Option<Self> {
+        let PathKind::AnonymousLink(target) = &self.kind else {
+            return None;
+        };
+        Some(Self {
+            origin: None,
+            kind: self.kind.direct_target()?,
+            inode: Inode::KernelDescriptor(target.clone()),
+        })
     }
 }
 

@@ -60,6 +60,13 @@ pub trait NamespaceEntry {
     fn is_magic_link(&self) -> bool {
         false
     }
+    /// A kernel magic link can refer directly to an inode with no pathname.
+    fn direct_target(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 impl NamespaceEntry for ManifestObject<'_> {
@@ -363,6 +370,10 @@ pub fn resolve_path<T: NamespaceEntry>(
                 || (policy.no_magic_links && found.is_magic_link())
             {
                 return Ok(failed(current, LookupFailure::SymlinkLoop, false));
+            }
+            if let Some(referent) = found.direct_target() {
+                object = referent;
+                continue;
             }
             current = if target.starts_with(b"/") {
                 if matches!(policy.boundary, Some(Boundary::Beneath(_))) {
