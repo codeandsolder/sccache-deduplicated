@@ -2520,6 +2520,7 @@ fn assert_live_link_probes(
             query(path, LinkProbeKind::Contents)?,
             Some(crate::wire::LinkResponseSnapshot {
                 resolved: BuildPath::new(resolved.to_vec())?,
+                modified_input: false,
                 bytes: Some(contents.to_vec()),
             }),
         );
@@ -2528,6 +2529,7 @@ fn assert_live_link_probes(
         query(b"/tmp/alias", LinkProbeKind::RegularFile)?,
         Some(crate::wire::LinkResponseSnapshot {
             resolved: BuildPath::new(b"/tmp/inner with space".to_vec())?,
+            modified_input: false,
             bytes: None,
         }),
     );
@@ -2748,18 +2750,111 @@ printf 'post-link\n' >> /out/nested/object
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+fn live_link_mutable_inputs(store: &NativeStore, root: crate::TreeId) -> Result<ExecutionRoot> {
+    let blob = store.stage(&b"old.o\n"[..])?;
+    let mut entries = BTreeMap::new();
+    let original = TreePath::new(b"out/nested/replace.rsp".to_vec())?;
+    for name in [
+        original.clone(),
+        TreePath::new(b"out/nested/unchanged.rsp".to_vec())?,
+    ] {
+        add_parents(&mut entries, name.as_bytes())?;
+        entries.insert(
+            name,
+            TreeEntry::File {
+                blob: blob.reference(),
+                metadata: metadata(0o644),
+            },
+        );
+    }
+    entries.insert(
+        TreePath::new(b"out/nested/replace_alias.rsp".to_vec())?,
+        TreeEntry::Hardlink(original),
+    );
+    let tree = store.publish_tree(
+        &TreeManifest {
+            root: metadata(0o755),
+            entries,
+        },
+        vec![blob],
+    )?;
+    let recipe = TreeRecipe::union(metadata(0o755), [root, tree]);
+    Ok(ExecutionRoot {
+        id: store.lease_recipe(&recipe)?.id(),
+        recipe,
+    })
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn assert_modified_link_probes(
+    execution: &LinkExecution<'_>,
+    check: &mut Checkpoint<'_>,
+) -> Result<()> {
+    use crate::{
+        runtime_receipt::ObservedPath,
+        wire::{LinkProbe, LinkProbeKind},
+    };
+    let mut probes = BTreeSet::new();
+    let mut expected = BTreeMap::new();
+    for (name, modified, contents) in [
+        ("replace.rsp", true, b"new.o\n"),
+        ("replace_alias.rsp", true, b"new.o\n"),
+        ("unchanged.rsp", false, b"old.o\n"),
+    ] {
+        let path = ObservedPath::new(format!("/out/nested/{name}").into_bytes())?;
+        for kind in [LinkProbeKind::RegularFile, LinkProbeKind::Contents] {
+            let probe = LinkProbe {
+                path: path.clone(),
+                kind,
+            };
+            probes.insert(probe.clone());
+            expected.insert(
+                probe,
+                (
+                    modified,
+                    (kind == LinkProbeKind::Contents).then(|| contents.to_vec()),
+                ),
+            );
+        }
+    }
+    let snapshots = execution.snapshot_link_paths(&probes, check)?;
+    assert_eq!(snapshots.len(), expected.len());
+    for (probe, (modified, bytes)) in expected {
+        let snapshot = snapshots[&probe]
+            .as_ref()
+            .context("missing admitted linker operand")?;
+        assert_eq!(snapshot.modified_input, modified, "{probe:?}");
+        assert_eq!(snapshot.bytes, bytes, "{probe:?}");
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 #[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
 fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;
     let root = shell_root_with_tools(&store, LIVE_LINK_TOOLS)?;
+    let mut script = b"set -eu\nprintf 'new.o\\n' > /out/nested/replace.rsp\n".to_vec();
+    script.extend(live_link_script(
+        b"printf 'post-link\n' >> /out/nested/object\n",
+    ));
     let (mut spec, policy) = shell_output_fixture(
         dir.path(),
         root,
         ContentId::of(b"observed live link"),
-        &live_link_script(b"printf 'post-link\n' >> /out/nested/object\n"),
+        &script,
     )?;
+    spec.root = live_link_mutable_inputs(&store, root)?;
     let control = BuildPath::new(b"/other".to_vec())?;
     spec.scratch.insert(control.clone());
     spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
@@ -2781,6 +2876,7 @@ fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
                 resolve: &mut |request, execution, check| {
                     count += 1;
                     assert_live_link_probes(execution, check)?;
+                    assert_modified_link_probes(execution, check)?;
                     execution.run(&CommandSpec {
                         executable: BuildPath::new(b"/bin/sh".to_vec())?,
                         arguments: vec![b"-c".to_vec(), b"/usr/bin/cat /tmp/alias > /out/nested/object; printf 'linked'; printf 'diagnostic' >&2".to_vec()],

@@ -93,7 +93,10 @@ impl LinkProbe {
         };
         if let Some(previous) = prior.get(&other) {
             ensure!(
-                snapshot.map(|file| &file.resolved) == previous.as_ref().map(|file| &file.resolved),
+                snapshot.map(|file| (&file.resolved, file.modified_input))
+                    == previous
+                        .as_ref()
+                        .map(|file| (&file.resolved, file.modified_input)),
                 "linker operand changed between probe kinds"
             );
         }
@@ -107,6 +110,10 @@ impl LinkProbe {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkResponseSnapshot {
     pub resolved: BuildPath,
+    /// The current regular file differs from an admitted object at this
+    /// writable coordinate. Its live contents are worker-generated even
+    /// though the original caller object may still be a dependency.
+    pub modified_input: bool,
     pub bytes: Option<Vec<u8>>,
 }
 
@@ -875,19 +882,26 @@ mod tests {
                 regular.clone(),
                 Some(LinkResponseSnapshot {
                     resolved: resolved.clone(),
+                    modified_input: false,
                     bytes: None,
                 }),
             )]),
         })?;
         let wrong = Some(LinkResponseSnapshot {
             resolved: BuildPath::new(b"/tmp/replaced.rsp".to_vec())?,
+            modified_input: false,
             bytes: Some(b"new.o".to_vec()),
         });
         let correct = Some(LinkResponseSnapshot {
             resolved,
+            modified_input: false,
             bytes: Some(b"generated.o".to_vec()),
         });
-        for conflicting in [None, wrong] {
+        let wrong_provenance = correct.clone().map(|mut snapshot| {
+            snapshot.modified_input = true;
+            snapshot
+        });
+        for conflicting in [None, wrong, wrong_provenance] {
             let previous = request.clone();
             assert!(
                 request

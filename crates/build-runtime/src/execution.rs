@@ -1466,7 +1466,9 @@ impl LinkExecution<'_> {
             remaining = remaining
                 .checked_sub(overhead)
                 .context("linker probe batch exceeds metadata limit")?;
-            let snapshot = self.namespace.snapshot(probe, remaining, check)?;
+            let snapshot = self
+                .namespace
+                .snapshot(probe, self.build, remaining, check)?;
             let bytes = sccache_binary_codec::encoding()
                 .serialized_size(&snapshot)?
                 .checked_sub(absent)

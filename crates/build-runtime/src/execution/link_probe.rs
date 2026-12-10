@@ -14,11 +14,77 @@ use rustix::{
 };
 
 use crate::{
-    BuildPath, Checkpoint,
+    BlobRef, BuildPath, Checkpoint, ContentId, TreeEntry,
     checkpoint::CheckedReader,
-    source::{descriptor_path, unchanged},
+    source::{descriptor_path, hash_file, open_pinned_data, unchanged},
     wire::{LinkProbe, LinkProbeKind, LinkResponseSnapshot},
 };
+
+/// Only the already-admitted contents of a writable pathname can be
+/// superseded by code generation. Newly created files are classified by
+/// their absence from the admitted manifest at the origin.
+enum Baseline {
+    Untracked,
+    NonRegular,
+    File(BlobRef),
+}
+
+impl super::PreparedBuild {
+    fn link_operand_baseline(&self, path: &BuildPath) -> Result<Baseline> {
+        if !self.observed {
+            return Ok(Baseline::Untracked);
+        }
+        let (point, view) = super::backing(&self.views, path)?;
+        if !self
+            .writable
+            .iter()
+            .any(|root| root.within(point.as_bytes()) && path.within(root.as_bytes()))
+        {
+            return Ok(Baseline::Untracked);
+        }
+        let relative = super::relative(path, point)?.as_os_str().as_bytes();
+        let manifest = view.manifest();
+        let mut entry = manifest.entries.get(relative);
+        if let Some(TreeEntry::Hardlink(target)) = entry {
+            entry = manifest.entries.get(target);
+        }
+        Ok(match entry {
+            None => Baseline::Untracked,
+            Some(TreeEntry::File { blob, .. }) => Baseline::File(*blob),
+            Some(_) => Baseline::NonRegular,
+        })
+    }
+}
+
+impl Baseline {
+    fn modified(
+        self,
+        pinned: &File,
+        stat: &rustix::fs::Stat,
+        bytes: Option<&[u8]>,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<bool> {
+        let expected = match self {
+            Self::Untracked => return Ok(false),
+            Self::NonRegular => return Ok(true),
+            Self::File(blob) => blob,
+        };
+        if u64::try_from(stat.st_size)? != expected.size {
+            return Ok(true);
+        }
+        let actual = if let Some(bytes) = bytes {
+            BlobRef {
+                id: ContentId::of(bytes),
+                size: u64::try_from(bytes.len())?,
+            }
+        } else {
+            // The object stays on its worker. Only hash an independently
+            // selected, already-admitted mutable input, never a directory.
+            hash_file(&open_pinned_data(pinned, stat)?, stat, check)?
+        };
+        Ok(expected != actual)
+    }
+}
 
 pub(super) struct LinkNamespace<'a> {
     status: &'a File,
@@ -83,6 +149,7 @@ impl<'a> LinkNamespace<'a> {
     pub(super) fn snapshot(
         &self,
         probe: &LinkProbe,
+        build: &super::PreparedBuild,
         limit: u64,
         check: &mut Checkpoint<'_>,
     ) -> Result<Option<LinkResponseSnapshot>> {
@@ -127,6 +194,12 @@ impl<'a> LinkNamespace<'a> {
         } else {
             None
         };
+        let modified_input = build.link_operand_baseline(&resolved)?.modified(
+            &pinned,
+            &before,
+            bytes.as_deref(),
+            check,
+        )?;
         let current = pin(root, path, check)?.context("linker operand disappeared")?;
         unchanged(&before, &fstat(&current)?)?;
         ensure!(
@@ -136,7 +209,11 @@ impl<'a> LinkNamespace<'a> {
                 == resolved.as_bytes(),
             "linker operand resolution changed"
         );
-        Ok(Some(LinkResponseSnapshot { resolved, bytes }))
+        Ok(Some(LinkResponseSnapshot {
+            resolved,
+            modified_input,
+            bytes,
+        }))
     }
 }
 

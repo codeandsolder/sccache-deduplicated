@@ -1747,9 +1747,10 @@ impl CompilerPlan {
         }
     }
 
-    /// Classify only files actually observed in private writable locations
-    /// that are absent from the immutable snapshot. The final compiler
-    /// recreates these files; they are not dependencies on the origin.
+    /// Classify live worker contents separately from caller-owned inputs.
+    /// A generated file may be absent from admission or may replace an
+    /// admitted file; the runtime receipt independently binds original
+    /// caller bytes and namespace operations that were actually observed.
     fn generated_paths(
         &self,
         invocation: &link_capture::CapturedInvocation,
@@ -1766,6 +1767,15 @@ impl CompilerPlan {
         let mut generated = BTreeSet::new();
         for (operand, resolved) in &invocation.existing_paths {
             let path = BuildPath::new(resolved.as_os_str().as_bytes().to_vec())?;
+            if invocation.modified_input(resolved) {
+                ensure!(
+                    self.spec.runtime_dependencies.observes()
+                        && scope.contains_writable_path(&path),
+                    "modified linker input requires an observed writable namespace"
+                );
+                generated.extend([operand.clone(), resolved.clone()]);
+                continue;
+            }
             if self.spec.runtime_dependencies.observes() && scope.generated_alias(operand, &path)? {
                 // A codegen-created alias can name an admitted immutable
                 // input. The actual lookup receipt binds its referent;

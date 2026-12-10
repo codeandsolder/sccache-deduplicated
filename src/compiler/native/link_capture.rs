@@ -15,7 +15,10 @@ use crate::{
     build_runtime::{
         BuildPath, MappedTree, OutputKind, OutputSpec, PreparedTree, SourceDigestCache,
         TreeManifest, TreeMetadata, TreePath,
-        runtime_receipt::{ObservedPath, namespace::ManifestNamespace},
+        runtime_receipt::{
+            ObservedPath,
+            namespace::{ManifestNamespace, NamespaceLookup},
+        },
         wire::{LinkProbe, LinkProbeKind},
     },
     dist::pkg,
@@ -174,6 +177,7 @@ pub(super) struct CapturedInvocation {
 pub(super) struct LiveLinkSnapshots {
     responses: BTreeMap<PathBuf, Option<Vec<u8>>>,
     probed: BTreeSet<PathBuf>,
+    modified_inputs: BTreeSet<PathBuf>,
     pub(super) generated: BTreeSet<PathBuf>,
     scope: Option<Arc<LinkProbeScope>>,
 }
@@ -562,6 +566,9 @@ impl CapturedInvocation {
             let path = PathBuf::from(OsStr::from_bytes(probe.path.as_bytes()));
             if let Some(snapshot) = snapshot {
                 let target = PathBuf::from(OsStr::from_bytes(snapshot.resolved.as_bytes()));
+                if snapshot.modified_input {
+                    live.modified_inputs.insert(target.clone());
+                }
                 if let Some(previous) = existing_paths.insert(path.clone(), target.clone()) {
                     ensure!(
                         previous == target,
@@ -600,6 +607,12 @@ impl CapturedInvocation {
             existing_paths,
             cwd,
         })
+    }
+
+    pub(super) fn modified_input(&self, path: &Path) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.modified_inputs.contains(path))
     }
 
     pub(super) fn configure_live_scope(
@@ -824,6 +837,7 @@ mod tests {
                 probe,
                 Some(LinkResponseSnapshot {
                     resolved: BuildPath::new(b"/tmp/libgenerated.a".to_vec())?,
+                    modified_input: false,
                     bytes: None,
                 }),
             )]),

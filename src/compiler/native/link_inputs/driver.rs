@@ -592,6 +592,7 @@ fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result
             need.0.first().context("missing probe")?.clone(),
             Some(LinkResponseSnapshot {
                 resolved: BuildPath::new(b"/tmp/generated-outer".to_vec())?,
+                modified_input: false,
                 bytes: Some(br#"@"inner with space""#.to_vec()),
             }),
         )]),
@@ -616,6 +617,7 @@ fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result
             need.0.first().context("missing probe")?.clone(),
             Some(LinkResponseSnapshot {
                 resolved: BuildPath::new(b"/tmp/generated-inner".to_vec())?,
+                modified_input: false,
                 bytes: Some(br#""-Lpath with space" @third"#.to_vec()),
             }),
         )]),
@@ -640,6 +642,7 @@ fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result
             need.0.first().context("missing probe")?.clone(),
             Some(LinkResponseSnapshot {
                 resolved: BuildPath::new(b"/tmp/generated-third".to_vec())?,
+                modified_input: false,
                 bytes: Some(b"-lselected".to_vec()),
             }),
         )]),
@@ -772,6 +775,7 @@ fn retained_caller_response_is_read_from_current_origin() -> Result<()> {
             },
             Some(LinkResponseSnapshot {
                 resolved: BuildPath::new(path.as_os_str().as_bytes().to_vec())?,
+                modified_input: false,
                 bytes: Some(b"-lold".to_vec()),
             }),
         )]),

@@ -4698,10 +4698,12 @@ fn dependency_publication(observed: bool) -> Result<()> {
     );
     let response = Some(LinkResponseSnapshot {
         resolved: BuildPath::new(b"/tmp/nested.rsp".to_vec())?,
+        modified_input: false,
         bytes: Some(b"-lselected".to_vec()),
     });
     let object = Some(LinkResponseSnapshot {
         resolved: BuildPath::new(b"/tmp/generated.o".to_vec())?,
+        modified_input: false,
         bytes: None,
     });
     let invocation = request.invocation_id()?;
