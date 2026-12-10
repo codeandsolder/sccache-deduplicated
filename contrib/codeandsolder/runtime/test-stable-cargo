@@ -248,4 +248,45 @@ retained first clippy env
 test ! -e "$shared/unused"
 rg -Fq 'test result: ok. 1 passed' "$root/retained-second-test.log"
 rg -Fq 'test result: ok. 1 passed' "$root/retained-first-test.log"
-echo "Verified stable literal OUT_DIR, generated source, nested stock Cargo, concurrent FUSE isolation and workspace-partitioned retained directories: $root"
+# Workspace-local freshness state must not fragment the compiler CAS. All
+# of these invocations need a compiler action: their build directories have
+# never been populated, even though their source bytes are identical.
+reuse="$scratch/retained-reuse"
+mkdir -p "$reuse"/{a,b}/src
+for tree in a b; do
+    cp "$shared/first/Cargo.toml" "$shared/first/Cargo.lock" "$reuse/$tree/"
+    cp "$shared/first/src/lib.rs" "$reuse/$tree/src/lib.rs"
+done
+retained_key() {
+    local tree=$1 layout=$2 build_root=$3 log="$root/reuse-$1-$2.log"
+    (
+        cd "$reuse/$tree"
+        CARGO_TARGET_DIR="$reuse/target" CARGO_BUILD_BUILD_DIR="$build_root" \
+            "$here/run" --image "$image" --project-dir "$reuse" --host-toolchain \
+                --leased-intermediates --report-actions -- cargo "+$toolchain" check --locked --offline --lib
+    ) > "$log" 2>&1 || { tail -60 "$log" >&2; return 1; }
+    awk '/\] native_action / && $(NF-1)=="Compile" && $NF=="success" {
+        key=$(NF-4); source=$(NF-3); count++
+    } END {
+        if(count!=1 || length(key)!=64 || (source!="worker" && source!="hit")) exit 1
+        print key,source
+    }' "$log"
+}
+read -r expected_key expected_source <<< "$(retained_key a nested "$reuse/target")"
+printf '%s %s\n' "$expected_key" "$expected_source" > "$root/retained-compile.keys"
+for layout in external suffix relative; do
+    case "$layout" in
+        external) build_root="$reuse/external" ;;
+        suffix) build_root="$reuse/suffix/{workspace-path-hash}/nested" ;;
+        relative) build_root=relative ;;
+    esac
+    for tree in a b; do
+        read -r observed_key observed_source <<< "$(retained_key "$tree" "$layout" "$build_root")"
+        [[ $observed_key == "$expected_key" && $observed_source == hit ]]
+        printf '%s %s\n' "$observed_key" "$observed_source" >> "$root/retained-compile.keys"
+    done
+done
+read -r observed_key observed_source <<< "$(retained_key b nested "$reuse/target")"
+[[ $observed_key == "$expected_key" && $observed_source == hit ]]
+printf '%s %s\n' "$observed_key" "$observed_source" >> "$root/retained-compile.keys"
+echo "Verified stable literal OUT_DIR, generated source, nested stock Cargo, concurrent FUSE isolation, workspace-partitioned retained directories and compiler CAS reuse: $root"
