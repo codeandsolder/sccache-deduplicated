@@ -1358,6 +1358,7 @@ pub(super) async fn worker_ingress_control(
             matches!(
                 operation,
                 crate::build_runtime::wire::TreeIngressRequest::Offer { .. }
+                    | crate::build_runtime::wire::TreeIngressRequest::Refresh { .. }
                     | crate::build_runtime::wire::TreeIngressRequest::Commit { .. }
             ),
             "wrong worker ingress control lane"

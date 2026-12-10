@@ -808,6 +808,11 @@ pub enum TreeIngressRequest {
     Release {
         ticket: Ticket,
     },
+    /// Observe an existing ingress ticket. Unlike Offer, this never
+    /// allocates or resurrects a retired worker reservation.
+    Refresh {
+        ticket: Ticket,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

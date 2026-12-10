@@ -1592,6 +1592,22 @@ pub fn lease_revoked(error: &anyhow::Error) -> bool {
             == Some(http::StatusCode::GONE)
 }
 
+/// Preserve the authenticated worker's explicit lease and capacity
+/// responses across the scheduler's ingress control boundary.
+#[cfg(feature = "dist-server")]
+pub(super) fn classify_worker_ingress_error(error: anyhow::Error) -> anyhow::Error {
+    use crate::build_runtime::{NativeLeaseRejected, NativeServiceBusy};
+    match error
+        .downcast_ref::<wreq::Error>()
+        .and_then(wreq::Error::status)
+    {
+        Some(http::StatusCode::SERVICE_UNAVAILABLE) => error.context(NativeServiceBusy),
+        Some(http::StatusCode::GONE) => error.context(NativeLeaseRejected::Expired),
+        Some(http::StatusCode::FORBIDDEN) => error.context(NativeLeaseRejected::Unauthorized),
+        _ => error.context("worker ingress control failed"),
+    }
+}
+
 pub(super) fn retryable_transport_error(error: &anyhow::Error) -> bool {
     if error.is::<crate::build_runtime::LocalUploadError>()
         || error.is::<crate::build_runtime::BlobDestinationError>()
