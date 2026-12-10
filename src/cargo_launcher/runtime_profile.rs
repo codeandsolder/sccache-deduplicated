@@ -101,12 +101,26 @@ fn configuration(args: Vec<OsString>) -> Result<Option<RuntimeConfiguration>> {
     Ok(json::<CargoConfiguration>(args)?.runtime)
 }
 
-fn discovery_args(args: &[OsString]) -> Option<Discovery> {
+pub(super) struct DirectoryQueries {
+    pub(super) metadata: Vec<OsString>,
+    pub(super) config: Vec<OsString>,
+    pub(super) target_dir: Option<OsString>,
+    pub(super) end: usize,
+    pub(super) cli_config: bool,
+}
+
+struct Selection {
+    queries: DirectoryQueries,
+    features: Vec<OsString>,
+}
+
+fn select(args: &[OsString]) -> Option<Selection> {
     let mut prefix = Vec::new();
     let mut common = Vec::new();
     let mut manifest = Vec::new();
     let mut features = Vec::new();
-    let command = args.get(command_index(args)?)?.to_str()?;
+    let mut target_dir = None;
+    let mut cli_config = false;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         let value = arg.to_str()?;
@@ -137,6 +151,31 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
             index += 1;
             continue;
         }
+        if value == "--target-dir" {
+            target_dir = Some(args.get(index + 1)?.clone());
+            index += 2;
+            continue;
+        }
+        if let Some(value) = value.strip_prefix("--target-dir=") {
+            target_dir = Some(value.into());
+            index += 1;
+            continue;
+        }
+        if matches!(
+            value,
+            "--color"
+                | "--jobs"
+                | "-j"
+                | "--profile"
+                | "--message-format"
+                | "--artifact-dir"
+                | "--out-dir"
+                | "--exclude"
+        ) {
+            args.get(index + 1)?;
+            index += 2;
+            continue;
+        }
         if matches!(value, "-C" | "--manifest-path" | "-m" | "--config" | "-Z") {
             let operand = args.get(index + 1)?;
             if value == "-C" {
@@ -144,6 +183,7 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
             } else if matches!(value, "--manifest-path" | "-m") {
                 manifest.extend([arg.clone(), operand.clone()]);
             } else {
+                cli_config |= value == "--config";
                 common.extend([arg.clone(), operand.clone()]);
             }
             index += 2;
@@ -163,12 +203,44 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
             || value.starts_with("--config=")
             || matches!(value, "--locked" | "--offline" | "--frozen")
         {
+            cli_config |= value.starts_with("--config=");
             common.push(arg.clone());
             index += 1;
             continue;
         }
         index += 1;
     }
+    let (metadata, config) = queries(prefix, &common, manifest);
+    Some(Selection {
+        queries: DirectoryQueries {
+            metadata,
+            config,
+            target_dir,
+            end: index,
+            cli_config,
+        },
+        features,
+    })
+}
+
+pub(super) fn directory_queries(args: &[OsString]) -> Result<Option<DirectoryQueries>> {
+    let Some(command) = command_index(args) else {
+        return Ok(None);
+    };
+    match args[command].to_str() {
+        Some("run" | "r") => run::directory_queries(args, command),
+        Some(
+            "build" | "b" | "check" | "c" | "test" | "t" | "bench" | "clippy" | "doc" | "rustdoc"
+            | "rustc" | "fix" | "clean" | "metadata" | "nextest",
+        ) => Ok(select(args).map(|selection| selection.queries)),
+        // Arbitrary external commands own their argument grammar. They
+        // still inherit an explicitly selected workspace template.
+        _ => Ok(None),
+    }
+}
+
+fn discovery_args(args: &[OsString]) -> Option<Discovery> {
+    let command = args.get(command_index(args)?)?.to_str()?;
     if !matches!(
         command,
         "build"
@@ -191,11 +263,11 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
         .cloned()
         .collect();
     graph.extend(["-Zunstable-options".into(), "--unit-graph".into()]);
-    let (metadata, config) = queries(prefix, &common, manifest);
+    let Selection { queries, features } = select(args)?;
     Some(Discovery {
         graph,
-        metadata,
-        config,
+        metadata: queries.metadata,
+        config: queries.config,
         features,
     })
 }

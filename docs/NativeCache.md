@@ -1823,10 +1823,14 @@ directories. An explicit `CARGO_BUILD_BUILD_DIR` is a caller-owned retention
 root: the launcher appends Cargo's `{workspace-path-hash}` template unless it
 already contains one. This isolates Cargo fingerprints and check artifacts
 between worktrees without partitioning the content-addressed compiler cache.
-CLI build-directory overrides retain Cargo's precedence; a shared override
-must likewise include the workspace template.
-`sccache --cargo-all -- <cargo arguments>` instead uses the regular Cargo build
-directory and retains materialized intermediates.
+Explicit CLI build-directory overrides retain Cargo's precedence and are
+partitioned as well. The launcher asks the selected Cargo to resolve the
+effective root, including relative paths in CLI configuration files; it
+does not reinterpret those paths relative to its own working directory.
+`sccache --cargo-all -- <cargo arguments>` retains materialized intermediates
+under the selected Cargo build or target directory, partitioned by workspace.
+Arbitrary external subcommands inherit an explicitly selected root template
+and remain responsible for their own additional output configuration.
 
 Hardware-dependent execution is an explicit separate phase. The managed site
 `cargo --destination-artifacts NEW_DIRECTORY build|test ...` materializes

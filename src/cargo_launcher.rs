@@ -22,6 +22,7 @@ use std::{
 };
 
 mod fix;
+mod retained;
 
 mod destination;
 pub mod runtime_profile;
@@ -369,19 +370,6 @@ fn toolchain(args: &mut Vec<OsString>) -> Result<OsString> {
     Ok(OsString::from_vec(name.to_vec()))
 }
 
-// Cargo fingerprints mutable path packages relative to their workspace. A
-// retained directory can therefore report an artifact from a different
-// checkout as fresh before the compiler wrapper sees the invocation.
-fn retained_build_directory(root: &OsStr) -> PathBuf {
-    const WORKSPACE: &str = "{workspace-path-hash}";
-    let root = Path::new(root);
-    if root.as_os_str().to_string_lossy().contains(WORKSPACE) {
-        root.to_path_buf()
-    } else {
-        root.join(WORKSPACE)
-    }
-}
-
 fn cargo_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Result<Command> {
     let toolchain = toolchain(&mut args)?;
     let path = rustup_output(&[
@@ -408,11 +396,6 @@ fn cargo_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Res
     }
     #[cfg(not(any(feature = "dist-client", test)))]
     let _ = scratch;
-    if scratch.is_none()
-        && let Some(root) = env::var_os("CARGO_BUILD_BUILD_DIR")
-    {
-        command.env("CARGO_BUILD_BUILD_DIR", retained_build_directory(&root));
-    }
     command.args(args);
     Ok(command)
 }
@@ -464,14 +447,18 @@ fn command_index_with_directory(
     None
 }
 
-fn execution_command(args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Result<Command> {
-    if let Some(fix) = fix::FixInvocation::parse(&args)? {
+fn execution_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Result<Command> {
+    let inherited = env::var_os("CARGO_BUILD_BUILD_DIR");
+    let directory = retained::prepare(&mut args, scratch.is_some(), inherited.as_deref())?;
+    let mut command = if let Some(fix) = fix::FixInvocation::parse(&args)? {
         let mut command = cargo_command(fix.cargo.clone(), scratch)?;
         fix.configure(&mut command)?;
-        Ok(command)
+        command
     } else {
-        cargo_command(args, scratch)
-    }
+        cargo_command(args, scratch)?
+    };
+    retained::configure(&mut command, directory.as_deref());
+    Ok(command)
 }
 
 fn exit_code(status: ExitStatus) -> Result<i32> {
@@ -681,20 +668,6 @@ pub fn run_if_requested() -> Option<Result<i32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn retained_root_is_partitioned_once() {
-        for root in ["/retained", "relative/retained", "/retained with spaces"] {
-            let partitioned = retained_build_directory(OsStr::new(root));
-            assert_eq!(partitioned, Path::new(root).join("{workspace-path-hash}"));
-            assert_eq!(
-                retained_build_directory(partitioned.as_os_str()),
-                partitioned
-            );
-        }
-        let nested = Path::new("/retained/{workspace-path-hash}/nested");
-        assert_eq!(retained_build_directory(nested.as_os_str()), nested);
-    }
 
     #[test]
     fn scratch_roots_are_unique_and_reclaimed() -> Result<()> {
