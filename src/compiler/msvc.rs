@@ -564,7 +564,9 @@ pub(super) fn cl_environment_name(key: &OsStr) -> bool {
 fn cl_environment_arguments(
     environment: &[(OsString, OsString)],
     name: &str,
-) -> std::result::Result<Vec<OsString>, &'static str> {
+    is_clang: bool,
+    budget: &mut super::response_files::ResponseBudget,
+) -> Result<Vec<OsString>> {
     let Some((_, value)) = environment
         .iter()
         .rev()
@@ -572,24 +574,45 @@ fn cl_environment_arguments(
     else {
         return Ok(Vec::new());
     };
-    let value = value
-        .to_str()
-        .ok_or("invalid CL or _CL_ environment encoding")?;
+    let mut arguments = if is_clang {
+        super::response_files::Dialect::windows_environment_words(value, budget)?
+    } else {
+        let value = value
+            .to_str()
+            .context("invalid CL or _CL_ environment encoding")?;
+        SplitMsvcResponseFileArgs {
+            file_content: value,
+        }
+        .map(OsString::from)
+        .collect()
+    };
     // The driver accepts the first '#' in each environment token as '='.
-    // The same substitution must not be applied to explicit argv or @files.
-    Ok(SplitMsvcResponseFileArgs {
-        file_content: value,
+    // ASCII delimiter boundaries are also valid platform-encoded boundaries;
+    // preserve non-Unicode Unix path operands instead of lossy conversion.
+    for argument in &mut arguments {
+        if let Some(index) = argument
+            .as_encoded_bytes()
+            .iter()
+            .position(|&byte| byte == b'#')
+        {
+            let argument_str = argument.as_os_str();
+            let mut replaced = argument_str.slice_encoded_bytes(..index).to_owned();
+            replaced.push("=");
+            replaced.push(argument_str.slice_encoded_bytes(index + 1..));
+            *argument = replaced;
+        }
     }
-    .map(|token| OsString::from(token.replacen('#', "=", 1)))
-    .collect())
+    Ok(arguments)
 }
 
 fn effective_arguments<'a>(
     arguments: &'a [OsString],
     environment: &[(OsString, OsString)],
-) -> std::result::Result<std::borrow::Cow<'a, [OsString]>, &'static str> {
-    let mut prefix = cl_environment_arguments(environment, "CL")?;
-    let suffix = cl_environment_arguments(environment, "_CL_")?;
+    is_clang: bool,
+) -> Result<std::borrow::Cow<'a, [OsString]>> {
+    let mut budget = super::response_files::ResponseBudget::default();
+    let mut prefix = cl_environment_arguments(environment, "CL", is_clang, &mut budget)?;
+    let suffix = cl_environment_arguments(environment, "_CL_", is_clang, &mut budget)?;
     if prefix.is_empty() && suffix.is_empty() {
         return Ok(std::borrow::Cow::Borrowed(arguments));
     }
@@ -622,10 +645,10 @@ pub fn parse_arguments(
     } else {
         arguments
     };
-    let arguments = match effective_arguments(arguments, env_vars) {
-        Ok(arguments) => arguments,
-        Err(reason) => return CompilerArguments::CannotCache(reason, None),
-    };
+    let arguments = try_or_cannot_cache!(
+        effective_arguments(arguments, env_vars, is_clang),
+        "CL or _CL_ environment"
+    );
     let mut output_arg = None;
     let mut input_arg = None;
     let mut explicit_language = None;
@@ -3096,6 +3119,34 @@ mod test {
         assert_eq!(
             super::parse_arguments(&[OsString::from("@args.rsp")], cwd, true, &env),
             expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clang_cl_environment_uses_llvm_windows_quoting() -> Result<()> {
+        // Observed with Clang 23.1.5 --driver-mode=cl -###. Adjacent
+        // quotes inside a quoted token represent a literal quote, unlike
+        // the stock MSVC response parser.
+        let f = TestFixture::new();
+        let env = [
+            ("CL".into(), r#"/DVALUE#"a""b" /DOTHER#c#d"#.into()),
+            ("_CL_".into(), r#"/DVALUE#"c""d""#.into()),
+        ];
+        let argv = ovec!["/c", "sample.c", "/Fosample.obj"];
+        let expected = ovec![
+            "/DVALUE=a\"b",
+            "/DOTHER=c#d",
+            "/c",
+            "sample.c",
+            "/Fosample.obj",
+            "/DVALUE=c\"d"
+        ];
+        let parsed = super::parse_arguments(&argv, f.tempdir.path(), true, &env);
+        assert!(matches!(parsed, CompilerArguments::Ok(_)));
+        assert_eq!(
+            parsed,
+            super::parse_arguments(&expected, f.tempdir.path(), true, &[])
         );
         Ok(())
     }

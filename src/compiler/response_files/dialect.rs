@@ -77,6 +77,16 @@ impl Dialect {
         self.gnu_words(&contents, budget)
     }
 
+    /// LLVM tokenizes CL/_CL_ directly as a Windows command line, without
+    /// the BOM decoding performed on response-file contents.
+    pub(in crate::compiler) fn windows_environment_words(
+        value: &std::ffi::OsStr,
+        budget: &mut ResponseBudget,
+    ) -> Result<Vec<OsString>> {
+        budget.charge(u64::try_from(value.len())?)?;
+        windows_words(value.as_encoded_bytes(), budget)
+    }
+
     pub(super) const fn max_response_files(self) -> usize {
         match self {
             // libiberty rejects the 2000th @file directive.
