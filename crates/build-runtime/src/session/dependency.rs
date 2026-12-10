@@ -5,8 +5,8 @@ use super::{
 use crate::{
     ContentId, TreeId,
     wire::{
-        DependencyDecision, DependencyDemand, DependencyDiscovery, DependencyResolution,
-        DependencySupply,
+        DependencyDecision, DependencyDemand, DependencyDiscovery, DependencyRequest,
+        DependencyResolution, DependencySupply,
     },
 };
 use bincode::Options as _;
@@ -34,6 +34,27 @@ impl DependencyState {
         self.requests
             .last()
             .and_then(|(demand, resolution)| resolution.is_none().then_some(demand))
+    }
+
+    fn authorized_incremental_guard(&self) -> Option<ContentId> {
+        let (first, resolution) = self.requests.first()?;
+        let DependencyRequest::Incremental(proof) = &first.request else {
+            return None;
+        };
+        if !matches!(
+            resolution.as_ref()?.decision,
+            DependencyDecision::Incremental { reuse: true }
+        ) || self.requests.iter().any(|(_, resolution)| {
+            resolution.as_ref().is_some_and(|resolution| {
+                matches!(
+                    resolution.decision,
+                    DependencyDecision::RetryCold | DependencyDecision::Retry
+                )
+            })
+        }) {
+            return None;
+        }
+        Some(proof.guard)
     }
 
     pub(super) fn evidence(&self) -> Option<ContentId> {
@@ -102,6 +123,13 @@ impl NativeSessions {
                 && link.discovery.is_none(),
             "invalid dependency continuation sequence"
         );
+        if let DependencyRequest::Runtime(receipt) = &demand.request {
+            ensure!(
+                receipt.incremental_guard.is_none()
+                    || receipt.incremental_guard == link.authorized_incremental_guard(),
+                "runtime receipt uses an unapproved retained session"
+            );
+        }
         limits.validate_requests(
             link.requests
                 .iter()
@@ -109,10 +137,14 @@ impl NativeSessions {
                 .chain(std::iter::once(&demand.request)),
         )?;
         let size = sccache_binary_codec::encoding().serialized_size(&demand.request)?;
-        let request_bytes = link
-            .request_bytes
-            .checked_add(size)
-            .context("dependency metadata overflow")?;
+        let preflight = matches!(&demand.request, DependencyRequest::Incremental(_));
+        let request_bytes = if preflight {
+            size
+        } else {
+            link.request_bytes
+                .checked_add(size)
+                .context("dependency metadata overflow")?
+        };
         let limit = u64::try_from(self.limits.max_manifest_cache_bytes)?;
         ensure!(
             request_bytes
@@ -121,7 +153,9 @@ impl NativeSessions {
             "dependency discovery metadata limit exceeded"
         );
         link.requests.push((demand, None));
-        link.request_bytes = request_bytes;
+        if !preflight {
+            link.request_bytes = request_bytes;
+        }
         drop(state);
         Ok(None)
     }
@@ -191,7 +225,9 @@ impl NativeSessions {
         action.inputs_staged = false;
         if matches!(
             supply.resolution.decision,
-            DependencyDecision::Retry | DependencyDecision::RetryCold
+            DependencyDecision::Incremental { .. }
+                | DependencyDecision::Retry
+                | DependencyDecision::RetryCold
         ) {
             link.attempt_root = action.request.root.id;
         }

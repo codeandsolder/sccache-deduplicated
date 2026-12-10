@@ -235,8 +235,8 @@ pub use execution::{ObservationAttempt, execute_observed};
 pub use execution::{
     CapturedExecution, CompilerCgroup, EarlyArtifact, EarlyArtifactObserver, ExecutionObserver,
     ExecutionPhase, ExecutionPolicy, ExecutionTimings, LinkExecution, LinkExit, LinkReply,
-    LinkRequest, LiveLinker, acquire_execution_inputs, execute, execute_with_linker,
-    runtime_response_tree,
+    LinkRequest, LiveLinker, ObservedIncrementalSeed, acquire_execution_inputs, execute,
+    execute_with_linker, runtime_response_tree,
 };
 
 #[cfg(all(target_os = "linux", feature = "store"))]

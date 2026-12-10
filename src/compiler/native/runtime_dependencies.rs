@@ -3,15 +3,15 @@
 use super::{CompilerPlan, NativePreparation};
 use crate::{
     build_runtime::{
-        BuildPath, ExecutionRoot, ExecutionSpec, MappedMetadata, MappedTree, PreparedTree,
-        TreeEntry, TreeLayer, TreeLayerKind, TreeManifest, TreeMetadata, TreePath,
+        BuildPath, ContentId, ExecutionRoot, ExecutionSpec, MappedMetadata, MappedTree,
+        PreparedTree, TreeEntry, TreeLayer, TreeLayerKind, TreeManifest, TreeMetadata, TreePath,
         runtime_receipt::{
             RuntimeReceipt,
             namespace::ManifestNamespace,
             overlay::PathKind,
-            validation::{CallerEntry, CallerNamespace, Validation, reconcile},
+            validation::{CallerEntry, CallerNamespace, Validation, absence_identity, reconcile},
         },
-        wire::{DependencyDecision, RuntimeDependencies},
+        wire::{DependencyDecision, IncrementalProof, RuntimeDependencies},
     },
     dist::PathLayout,
 };
@@ -247,6 +247,14 @@ pub(super) fn link_output_destinations(
     Ok(paths)
 }
 
+/// Prior cold observation revalidated by this origin before seed restoration.
+#[derive(Clone)]
+pub(super) struct RetainedRuntimeProof {
+    pub(super) proof: IncrementalProof,
+    pub(super) link_contexts: Vec<ContentId>,
+    pub(super) link_required: BTreeSet<TreePath>,
+}
+
 struct Capture<'a> {
     coordinates: Coordinates<'a>,
     spec: &'a ExecutionSpec,
@@ -263,6 +271,7 @@ struct Capture<'a> {
     used_content: BTreeSet<BuildPath>,
     used_metadata: BTreeSet<BuildPath>,
     used_topology: BTreeSet<BuildPath>,
+    negative: BTreeSet<BuildPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +324,7 @@ impl<'a> Capture<'a> {
             used_content: BTreeSet::new(),
             used_metadata: BTreeSet::new(),
             used_topology: BTreeSet::new(),
+            negative: BTreeSet::new(),
         }
     }
 
@@ -555,6 +565,10 @@ impl CallerNamespace for Capture<'_> {
 
     fn used_metadata(&mut self, path: &BuildPath) {
         self.used_metadata.insert(path.clone());
+    }
+
+    fn negative_witnesses(&mut self, paths: &BTreeSet<BuildPath>) {
+        self.negative.extend(paths.iter().cloned());
     }
 
     fn parent_step(&mut self, from: &BuildPath, to: &BuildPath) -> Result<()> {
@@ -935,10 +949,45 @@ pub(super) fn resolve(
                 .to_vec(),
         )?);
     }
+    // A warm compiler can skip reads entirely. Independently replay the cold
+    // attempt in a fresh overlay, retaining its dependencies alongside the
+    // actual warm observations. Never replay mutations into the warm overlay.
+    let retained = if let Some(guard) = receipt.incremental_guard {
+        let prior = plan
+            .retained_runtime
+            .as_deref()
+            .context("missing approved incremental proof")?;
+        ensure!(
+            prior.proof.guard == guard,
+            "incremental proof changed after preflight"
+        );
+        if !plan.runtime_link_contexts.is_empty()
+            && plan.runtime_link_contexts != prior.link_contexts
+        {
+            return Ok(DependencyDecision::RetryCold);
+        }
+        match reconcile(
+            &namespace,
+            &mut capture,
+            &prior.proof.replay.receipt,
+            &private_mounts,
+            &members,
+        ) {
+            Ok(Validation::Verified(_)) => Some(prior),
+            Ok(Validation::Retry) => return Ok(DependencyDecision::RetryCold),
+            Err(error) => {
+                debug!("retained dependency proof changed during execution: {error:#}");
+                return Ok(DependencyDecision::RetryCold);
+            }
+        }
+    } else {
+        None
+    };
     let validation = reconcile(&namespace, &mut capture, receipt, &private_mounts, &members)?;
     capture.log(validation);
-    if let Validation::Verified(evidence) = validation {
+    if let Validation::Verified(_) = validation {
         capture.recheck()?;
+        let negative = absence_identity(&capture.negative)?;
         let mut used_content = std::mem::take(&mut capture.used_content);
         let used_metadata = std::mem::take(&mut capture.used_metadata);
         let used_topology = std::mem::take(&mut capture.used_topology);
@@ -951,12 +1000,19 @@ pub(super) fn resolve(
             &used_content,
             &used_metadata,
             &used_topology,
-            evidence,
-            &plan.runtime_link_contexts,
+            negative,
+            retained.map_or(plan.runtime_link_contexts.as_slice(), |prior| {
+                prior.link_contexts.as_slice()
+            }),
         )?;
         // Metadata observations require the actual file attributes on the
         // next attempt, not a zero-size directory membership marker.
         used_content.extend(used_metadata);
+        if let Some(prior) = retained {
+            for path in &prior.link_required {
+                used_content.insert(BuildPath::new([b"/", path.as_bytes()].concat())?);
+            }
+        }
         if refine(plan, &root, used_content, used_topology)? {
             return Ok(DependencyDecision::Retry);
         }

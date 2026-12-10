@@ -8,6 +8,7 @@ use crate::{
     runtime_receipt::RuntimeReceipt,
     spec::{validate_arguments, validate_environment_entry},
 };
+use anyhow::Context;
 use bincode::Options as _;
 
 /// Worker execution uses the relay arguments; the ordinary command is the
@@ -137,6 +138,7 @@ impl RuntimeDependencies {
 pub struct DependencyLimits {
     pub links_per_attempt: u32,
     pub runtime_attempts: u32,
+    pub incremental_preflight: bool,
 }
 
 impl DependencyLimits {
@@ -144,9 +146,14 @@ impl DependencyLimits {
     ///
     /// # Errors
     /// Invalid or overflowing request limits.
-    pub fn new(link: Option<&LinkContinuation>, runtime: RuntimeDependencies) -> Result<Self> {
+    pub fn new(
+        link: Option<&LinkContinuation>,
+        runtime: RuntimeDependencies,
+        incremental: bool,
+    ) -> Result<Self> {
         runtime.validate()?;
         let limits = Self {
+            incremental_preflight: incremental && runtime.observes(),
             links_per_attempt: link.map_or(0, |link| link.max_requests),
             runtime_attempts: match runtime {
                 RuntimeDependencies::Observe { max_attempts } => max_attempts,
@@ -168,6 +175,7 @@ impl DependencyLimits {
             self.links_per_attempt
                 .checked_add(1)
                 .and_then(|per_attempt| per_attempt.checked_mul(self.runtime_attempts))
+                .and_then(|requests| requests.checked_add(u32::from(self.incremental_preflight)))
                 .ok_or_else(|| anyhow::anyhow!("dependency request budget overflow"))
         }
     }
@@ -182,12 +190,20 @@ impl DependencyLimits {
     ) -> Result<()> {
         let mut attempts = 0;
         let mut links = 0;
-        for request in requests {
+        let mut seed_guard = None;
+        for (index, request) in requests.into_iter().enumerate() {
             ensure!(
                 self.runtime_attempts == 0 || attempts < self.runtime_attempts,
                 "runtime observation attempt limit exceeded"
             );
             match request {
+                DependencyRequest::Incremental(proof) => {
+                    ensure!(
+                        self.incremental_preflight && index == 0,
+                        "incremental preflight must precede all observed requests"
+                    );
+                    seed_guard = Some(proof.guard);
+                }
                 DependencyRequest::Link(_) => {
                     ensure!(
                         links < self.links_per_attempt,
@@ -195,7 +211,12 @@ impl DependencyLimits {
                     );
                     links += 1;
                 }
-                DependencyRequest::Runtime(_) => {
+                DependencyRequest::Runtime(receipt) => {
+                    ensure!(
+                        receipt.incremental_guard.is_none()
+                            || receipt.incremental_guard == seed_guard,
+                        "runtime receipt refers to a seed that was not offered"
+                    );
                     ensure!(
                         attempts < self.runtime_attempts,
                         "unexpected runtime receipt"
@@ -215,6 +236,9 @@ impl DependencyLimits {
 /// One observed dependency demand from the assigned worker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DependencyRequest {
+    /// Ask the origin to validate a retained session's earlier approved closure
+    /// before the worker restores its work products.
+    Incremental(Box<IncrementalProof>),
     Link(Box<LinkRequest>),
     Runtime(Box<RuntimeReceipt>),
     /// Cache lookup only; never accepted from an executing worker.
@@ -226,6 +250,7 @@ impl DependencyRequest {
     /// Malformed linker request or runtime observation.
     pub fn validate(&self) -> Result<()> {
         match self {
+            Self::Incremental(proof) => proof.validate(),
             Self::Link(request) => request.validate(),
             Self::Runtime(receipt) => receipt.validate(),
             Self::Replay(_) => anyhow::bail!("origin replay is not a worker request"),
@@ -244,6 +269,11 @@ pub struct DependencyDemand {
 /// with an expanded root, or approves the completed runtime receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DependencyDecision {
+    /// Preflight only. The restored caller closure may be used for a cold
+    /// attempt too, but this decision never approves any compiler output.
+    Incremental {
+        reuse: bool,
+    },
     Link(Box<CommandSpec>),
     Retry,
     /// The observed compiler reused an incremental session whose prior
@@ -263,6 +293,19 @@ pub struct DependencyResolution {
 }
 
 impl DependencyResolution {
+    fn preserves_immutable_inputs(&self, previous: &ExecutionRoot) -> bool {
+        self.root
+            .recipe
+            .layers
+            .iter()
+            .filter(|layer| !layer.kind.is_runtime())
+            .eq(previous
+                .recipe
+                .layers
+                .iter()
+                .filter(|layer| !layer.kind.is_runtime()))
+    }
+
     /// Validate a live extension or a whole-attempt runtime refinement.
     ///
     /// # Errors
@@ -280,6 +323,14 @@ impl DependencyResolution {
             "dependency root changes directory metadata"
         );
         match (&demand.request, &self.decision) {
+            (DependencyRequest::Incremental(_), DependencyDecision::Incremental { .. }) => {
+                ensure!(
+                    demand.sequence == 0
+                        && previous.id == attempt_root
+                        && self.preserves_immutable_inputs(previous),
+                    "incremental preflight replaces a non-runtime input"
+                );
+            }
             (DependencyRequest::Link(request), DependencyDecision::Link(command)) => {
                 ensure!(
                     self.root.recipe.layers.starts_with(&previous.recipe.layers)
@@ -304,16 +355,7 @@ impl DependencyResolution {
             }
             (DependencyRequest::Runtime(_), DependencyDecision::Retry) => {
                 ensure!(
-                    self.root
-                        .recipe
-                        .layers
-                        .iter()
-                        .filter(|layer| !layer.kind.is_runtime())
-                        .eq(previous
-                            .recipe
-                            .layers
-                            .iter()
-                            .filter(|layer| !layer.kind.is_runtime())),
+                    self.preserves_immutable_inputs(previous),
                     "runtime retry replaces a non-runtime input"
                 );
                 ensure!(
@@ -414,6 +456,47 @@ pub struct RuntimeReplay {
     pub receipt: RuntimeReceipt,
 }
 
+impl RuntimeReplay {
+    fn validate(&self) -> Result<()> {
+        self.seed.validate()?;
+        self.receipt.validate()?;
+        for link in &self.links {
+            link.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Origin-approved external dependency proof retained with a compiler session.
+/// The receipt is re-resolved against the new caller, never trusted merely
+/// because it accompanied a local or replicated CAS tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncrementalProof {
+    pub guard: ContentId,
+    pub replay: RuntimeReplay,
+}
+
+impl IncrementalProof {
+    /// # Errors
+    /// Invalid retained observation or inconsistent seed proof.
+    pub fn validate(&self) -> Result<()> {
+        self.replay.validate()?;
+        ensure!(
+            self.replay.receipt.incremental_guard.is_none(),
+            "retained incremental proof must describe a complete cold observation"
+        );
+        ensure!(
+            self.replay
+                .receipt
+                .private_mounts
+                .keys()
+                .any(|path| path.as_bytes() == crate::RUST_INCREMENTAL_DIRECTORY.as_bytes()),
+            "retained incremental proof lacks its compiler session mount"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DependencyDiscovery {
     Link(Vec<LinkRequest>),
@@ -432,8 +515,15 @@ impl DependencyDiscovery {
     ) -> Result<Self> {
         let mut links = Vec::new();
         let mut receipt = None;
+        let mut incremental = None;
         for request in requests {
             match request {
+                DependencyRequest::Incremental(proof) => {
+                    ensure!(
+                        incremental.replace(proof).is_none(),
+                        "multiple incremental preflights"
+                    );
+                }
                 DependencyRequest::Link(link) => {
                     if receipt.take().is_some() {
                         links.clear();
@@ -451,6 +541,18 @@ impl DependencyDiscovery {
             }
         }
         let discovery = if let Some(receipt) = receipt {
+            if let Some(guard) = receipt.incremental_guard {
+                let proof = incremental.context("warm observation has no preflight proof")?;
+                ensure!(
+                    proof.guard == guard,
+                    "warm observation changed its approved proof"
+                );
+                proof.validate()?;
+                // The origin approved the union of cold and warm dependencies
+                // under the same complete action identity. Keep the complete
+                // cold replay, not an incomplete warm trace or a chain of seeds.
+                return Ok(Self::Runtime(Box::new(proof.replay)));
+            }
             Self::Runtime(Box::new(RuntimeReplay {
                 links,
                 seed: RuntimeSeed::from_root(root, manifest)?,
@@ -469,11 +571,7 @@ impl DependencyDiscovery {
                 ensure!(!links.is_empty(), "empty linker discovery");
                 links
             }
-            Self::Runtime(replay) => {
-                replay.seed.validate()?;
-                replay.receipt.validate()?;
-                &replay.links
-            }
+            Self::Runtime(replay) => return replay.validate(),
         };
         for link in links {
             link.validate()?;

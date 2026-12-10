@@ -3957,6 +3957,157 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise the complete seed authorization transaction"
+)]
+fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
+    use crate::{
+        BuildPath,
+        incremental::IncrementalIdentity,
+        runtime_receipt::{ObservedPath, RuntimeObservation, RuntimeReceipt},
+        wire::{
+            DependencyDecision, DependencyDemand, DependencyDiscovery, DependencyRequest,
+            DependencyResolution, DependencySupply, IncrementalProof, RuntimeDependencies,
+            RuntimeReplay, RuntimeSeed,
+        },
+    };
+    for reuse in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let service = service(dir.path())?;
+        let sender = test_peer(3);
+        let mut initial = request()?;
+        initial.incremental = Some(IncrementalIdentity {
+            family: ContentId::of(b"family"),
+            disambiguator: ContentId::of(b"disambiguator"),
+        });
+        initial.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 2 };
+        let NativeAdmission::Compile { ticket } = service.admit(
+            None,
+            initial.clone(),
+            Publisher::Client,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )?
+        else {
+            bail!("expected observed compilation");
+        };
+        let worker = delegate_input(&service, ticket, &initial, sender, 43)?;
+        service.inputs_staged(ticket, worker)?;
+        let guard = ContentId::of(b"verified cold closure");
+        let observation = |name: &[u8], incremental_guard| -> Result<RuntimeReceipt> {
+            let path = ObservedPath::new(name.to_vec())?;
+            Ok(RuntimeReceipt {
+                incremental_guard,
+                private_mounts: BTreeMap::from([(
+                    BuildPath::new(crate::RUST_INCREMENTAL_DIRECTORY.as_bytes().to_vec())?,
+                    empty_root(),
+                )]),
+                observations: vec![RuntimeObservation::Executed {
+                    path: path.clone(),
+                    image: path.clone(),
+                    chain: vec![path],
+                    interpreter: None,
+                }],
+            })
+        };
+        let replay = RuntimeReplay {
+            links: Vec::new(),
+            seed: RuntimeSeed::default(),
+            receipt: observation(b"/cold", None)?,
+        };
+        let prior = DependencyRequest::Incremental(Box::new(IncrementalProof {
+            guard,
+            replay: replay.clone(),
+        }));
+        let runtime = |sequence, guard| -> Result<DependencyDemand> {
+            Ok(DependencyDemand {
+                sequence,
+                request: DependencyRequest::Runtime(Box::new(observation(b"/actual", guard)?)),
+            })
+        };
+        assert!(
+            service
+                .dependency_request(ticket, worker, runtime(0, Some(guard))?)
+                .is_err()
+        );
+        let supply = |sequence, decision| -> Result<()> {
+            service.dependency_supply(
+                ticket,
+                sender,
+                DependencySupply {
+                    sequence,
+                    resolution: DependencyResolution {
+                        root: initial.root.clone(),
+                        decision,
+                    },
+                    manifests: BTreeMap::new(),
+                },
+            )?;
+            service.inputs_staged(ticket, worker)
+        };
+        service.dependency_request(
+            ticket,
+            worker,
+            DependencyDemand {
+                sequence: 0,
+                request: prior.clone(),
+            },
+        )?;
+        supply(0, DependencyDecision::Incremental { reuse })?;
+        assert!(
+            service
+                .begin(ticket, worker, manifest(b"premature"))
+                .is_err()
+        );
+        assert!(
+            service
+                .dependency_request(ticket, worker, runtime(1, Some(ContentId::of(b"wrong")))?)
+                .is_err()
+        );
+        let final_demand = if reuse {
+            runtime(1, Some(guard))?
+        } else {
+            assert!(
+                service
+                    .dependency_request(ticket, worker, runtime(1, Some(guard))?)
+                    .is_err()
+            );
+            runtime(1, None)?
+        };
+        service.dependency_request(ticket, worker, final_demand.clone())?;
+        supply(
+            1,
+            DependencyDecision::Verified {
+                evidence: ContentId::of(b"verified result"),
+                incremental_guard: guard,
+            },
+        )?;
+        let discovery = DependencyDiscovery::from_execution(
+            [prior, final_demand.request],
+            &initial.root,
+            |id| {
+                ensure!(id == initial.root.id, "unexpected manifest");
+                // No runtime extension layers in this fixture.
+                bail!("unexpected manifest request")
+            },
+        )?;
+        let DependencyDiscovery::Runtime(published) = discovery else {
+            bail!("expected runtime discovery");
+        };
+        if reuse {
+            assert_eq!(
+                *published, replay,
+                "warm publication lost the complete cold proof"
+            );
+        } else {
+            assert_eq!(published.receipt, observation(b"/actual", None)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn runtime_publication_requires_a_complete_attempt_at_one_root() -> Result<()> {
     dependency_publication(true)
 }

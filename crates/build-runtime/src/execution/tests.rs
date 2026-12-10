@@ -2243,7 +2243,7 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
             || Ok(()),
             |_| {},
             ObservationAttempt {
-                reuse_incremental: true,
+                incremental_seed: None,
                 metadata_limit: 8 << 20,
                 linker: None,
                 approve: &mut |status, receipt, _| {
@@ -2377,7 +2377,7 @@ printf 'complete' > /out/nested/object"#,
         || Ok(()),
         |_| {},
         ObservationAttempt {
-            reuse_incremental: true,
+            incremental_seed: None,
             metadata_limit: 64 << 20,
             linker: None,
             approve: &mut |status, receipt, _| {
@@ -2481,7 +2481,7 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
             || Ok(()),
             |_| {},
             ObservationAttempt {
-                reuse_incremental: true,
+                incremental_seed: None,
                 metadata_limit: 8 << 20,
                 linker: None,
                 approve: &mut |status, receipt, _| {

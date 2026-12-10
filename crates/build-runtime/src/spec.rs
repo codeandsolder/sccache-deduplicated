@@ -318,7 +318,11 @@ impl ExecutionSpec {
     /// # Errors
     /// Invalid discovery request limits.
     pub fn dependency_limits(&self) -> Result<crate::wire::DependencyLimits> {
-        crate::wire::DependencyLimits::new(self.late_link.as_ref(), self.runtime_dependencies)
+        crate::wire::DependencyLimits::new(
+            self.late_link.as_ref(),
+            self.runtime_dependencies,
+            self.rust_incremental_enabled(),
+        )
     }
 
     /// Complete dependency discovery for a cache lookup or publication key.

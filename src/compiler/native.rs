@@ -956,6 +956,12 @@ impl NativeCompilerClient {
                     }
                     let count = current.inputs.len();
                     let decision = match &demand.request {
+                        DependencyRequest::Incremental(proof) => {
+                            let decision = current.preflight_incremental(Some(&native), proof);
+                            attempt_root = current.spec.root.id;
+                            decision
+                        }
+
                         DependencyRequest::Link(request) => {
                             let command = current.resolve_live_link(&native, request)?;
                             DependencyDecision::Link(Box::new(command))
@@ -979,7 +985,7 @@ impl NativeCompilerClient {
                             decision
                         }
                         DependencyRequest::Replay(replay) => {
-                            match current.replay_runtime(&native, replay) {
+                            match current.replay_runtime(Some(&native), replay) {
                                 Ok(decision) => decision,
                                 Err(error) => {
                                     debug!("approved runtime receipt no longer matches caller: {error:#}");
@@ -1444,6 +1450,7 @@ struct CompilerPlan {
     runtime_coordinates: Vec<dist::PathLayout>,
     runtime_link_required: BTreeSet<TreePath>,
     runtime_link_contexts: Vec<ContentId>,
+    retained_runtime: Option<Box<runtime_dependencies::RetainedRuntimeProof>>,
     runtime_private_outputs: BTreeSet<BuildPath>,
     runtime_projected_dirs: BTreeSet<BuildPath>,
     runtime_private_roots: BTreeSet<BuildPath>,
@@ -2087,9 +2094,45 @@ impl CompilerPlan {
         Ok(command)
     }
 
+    /// An earlier session may prepopulate the next attempt's namespace,
+    /// but only a proof revalidated against this caller authorizes restore.
+    /// Keep a failed speculative replay entirely outside the current plan.
+    fn preflight_incremental(
+        &mut self,
+        native: Option<&NativePreparation>,
+        proof: &crate::build_runtime::wire::IncrementalProof,
+    ) -> crate::build_runtime::wire::DependencyDecision {
+        use crate::build_runtime::wire::DependencyDecision;
+        let mut candidate = self.clone();
+        let decision = match candidate.replay_runtime(native, &proof.replay) {
+            Ok(DependencyDecision::Verified {
+                incremental_guard, ..
+            }) => {
+                let reuse = incremental_guard == proof.guard;
+                let link_contexts = std::mem::take(&mut candidate.runtime_link_contexts);
+                let link_required = std::mem::take(&mut candidate.runtime_link_required);
+                candidate.retained_runtime = reuse.then(|| {
+                    Box::new(runtime_dependencies::RetainedRuntimeProof {
+                        proof: proof.clone(),
+                        link_contexts,
+                        link_required,
+                    })
+                });
+                *self = candidate;
+                reuse
+            }
+            Ok(_) => false,
+            Err(error) => {
+                debug!("retained incremental proof does not match caller: {error:#}");
+                false
+            }
+        };
+        DependencyDecision::Incremental { reuse: decision }
+    }
+
     fn replay_runtime(
         &mut self,
-        native: &NativePreparation,
+        native: Option<&NativePreparation>,
         replay: &crate::build_runtime::wire::RuntimeReplay,
     ) -> Result<crate::build_runtime::wire::DependencyDecision> {
         ensure!(
@@ -2097,14 +2140,17 @@ impl CompilerPlan {
             "runtime replay requires observed action"
         );
         for request in &replay.links {
-            self.resolve_live_link(native, request)?;
+            self.resolve_live_link(
+                native.context("missing linker preparation for replay")?,
+                request,
+            )?;
         }
-        runtime_dependencies::restore_seed(self, Some(native), &replay.seed)?;
+        runtime_dependencies::restore_seed(self, native, &replay.seed)?;
         let mut receipt = replay.receipt.clone();
         // Replaying an approved result does not restore an incremental
         // seed. Its original work-product proof was checked at publication.
         receipt.incremental_guard = None;
-        runtime_dependencies::resolve(self, Some(native), &receipt)
+        runtime_dependencies::resolve(self, native, &receipt)
     }
 
     fn bind_runtime_hardlinks(&mut self) -> Result<()> {
@@ -2306,6 +2352,7 @@ impl CompilerPlan {
             runtime_coordinates: vec![source_coordinates, toolchain_coordinates],
             runtime_link_required: BTreeSet::new(),
             runtime_link_contexts: Vec::new(),
+            retained_runtime: None,
             runtime_private_outputs: BTreeSet::new(),
             runtime_projected_dirs: compiler_projected_dirs,
             runtime_private_roots: BTreeSet::new(),
@@ -3324,15 +3371,23 @@ mod tests {
         Vec<crate::build_runtime::runtime_receipt::RuntimeReceipt>,
     )> {
         use crate::build_runtime::{
-            ObservationAttempt, execute_observed,
-            wire::{DependencyDecision, RuntimeDependencies},
+            ObservationAttempt, ObservedIncrementalSeed, execute_observed,
+            wire::{
+                DependencyDecision, DependencyDiscovery, DependencyRequest, RuntimeDependencies,
+            },
         };
         let RuntimeDependencies::Observe { max_attempts } = plan.spec.runtime_dependencies else {
             anyhow::bail!("fixture requires runtime observation");
         };
         let mut current = plan.clone();
         let mut receipts = Vec::new();
-        let mut reuse_incremental = true;
+        let seed = ObservedIncrementalSeed::select(&current.spec, store, 64 << 20)?;
+        let mut reuse_incremental = seed.as_ref().is_some_and(|seed| {
+            matches!(
+                current.preflight_incremental(None, seed.proof()),
+                DependencyDecision::Incremental { reuse: true }
+            )
+        });
         for _ in 0..max_attempts {
             let active = current.spec.input_trees();
             let leases = current
@@ -3350,7 +3405,7 @@ mod tests {
                 || Ok(()),
                 |_| {},
                 ObservationAttempt {
-                    reuse_incremental,
+                    incremental_seed: seed.as_ref().filter(|_| reuse_incremental),
                     metadata_limit: 64 * 1024 * 1024,
                     linker: None,
                     approve: &mut |_, receipt, _| {
@@ -3364,16 +3419,36 @@ mod tests {
                                 next.spec.resolve_dependencies(Some(evidence))?;
                                 Ok(Some(incremental_guard))
                             }
-                            DependencyDecision::RetryCold => {
+                            DependencyDecision::Retry | DependencyDecision::RetryCold => {
                                 reuse_incremental = false;
                                 Ok(None)
                             }
-                            _ => Ok(None),
+                            _ => anyhow::bail!("unexpected fixture runtime decision"),
                         }
                     },
                 },
             )?;
-            if let Some(result) = result {
+            if let Some(mut result) = result {
+                let discovery = DependencyDiscovery::from_execution(
+                    seed.iter()
+                        .map(|seed| DependencyRequest::Incremental(Box::new(seed.proof().clone())))
+                        .chain(
+                            receipts
+                                .iter()
+                                .cloned()
+                                .map(|receipt| DependencyRequest::Runtime(Box::new(receipt))),
+                        ),
+                    &next.spec.root,
+                    |id| {
+                        Ok(next
+                            .inputs
+                            .iter()
+                            .find(|tree| tree.id() == id)
+                            .context("missing fixture discovery input")?
+                            .manifest())
+                    },
+                )?;
+                result.qualify_incremental(&discovery)?;
                 return Ok((result, next, receipts));
             }
             current = next;
@@ -4585,26 +4660,37 @@ pub fn value() -> u32 { 42 }
             ))?
             .context("missing retained incremental successor")?;
 
-        std::fs::write(&payload, b"changed-incremental-assembly")?;
-        let second = plan()?;
-        assert_eq!(
-            first.spec.rust_incremental_family()?,
-            second.spec.rust_incremental_family()?
-        );
         let policy = ExecutionPolicy {
-            platform: second.spec.platform,
+            platform: first.spec.platform,
             bubblewrap: "/usr/bin/bwrap".into(),
             scratch: cwd.clone(),
             timeout: Duration::from_secs(60),
             max_result_bytes: 64 * 1024 * 1024,
             compiler_cgroup: None,
         };
+        let (unchanged, _, receipts) = execute_observed_fixture(&first, &fixture.store, &policy)?;
+        assert!(
+            unchanged.incremental_seed_used(),
+            "unchanged external inputs must permit seed reuse"
+        );
+        assert!(
+            receipts
+                .last()
+                .is_some_and(|receipt| receipt.incremental_guard.is_some())
+        );
+        check_payload(&unchanged, b"initial-incremental-assembly")?;
+        std::fs::write(&payload, b"changed-incremental-assembly")?;
+        let second = plan()?;
+        assert_eq!(
+            first.spec.rust_incremental_family()?,
+            second.spec.rust_incremental_family()?
+        );
         let (result, _, receipts) = execute_observed_fixture(&second, &fixture.store, &policy)?;
         assert!(
             receipts
                 .iter()
-                .any(|receipt| receipt.incremental_guard.is_some()),
-            "the warm session was never tried"
+                .all(|receipt| receipt.incremental_guard.is_none()),
+            "the changed external input must be detected before restoring the session"
         );
         assert!(
             !result.incremental_seed_used(),

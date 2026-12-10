@@ -16,8 +16,8 @@ use crate::{
 mod dependency;
 pub use dependency::{
     DEPENDENCY_DISCOVERY_OUTPUT, DependencyDecision, DependencyDemand, DependencyDiscovery,
-    DependencyLimits, DependencyRequest, DependencyResolution, DependencySupply, LinkContinuation,
-    LinkRequest, RuntimeDependencies, RuntimeReplay, RuntimeSeed,
+    DependencyLimits, DependencyRequest, DependencyResolution, DependencySupply, IncrementalProof,
+    LinkContinuation, LinkRequest, RuntimeDependencies, RuntimeReplay, RuntimeSeed,
 };
 
 /// Correlation only; never included in an action fingerprint or execution spec.
@@ -382,7 +382,11 @@ impl ActionRequest {
     /// # Errors
     /// Invalid discovery request limits.
     pub fn dependency_limits(&self) -> Result<DependencyLimits> {
-        DependencyLimits::new(self.late_link.as_ref(), self.runtime_dependencies)
+        DependencyLimits::new(
+            self.late_link.as_ref(),
+            self.runtime_dependencies,
+            self.incremental.is_some(),
+        )
     }
 
     /// Complete a late-bound action under its fully resolved root.

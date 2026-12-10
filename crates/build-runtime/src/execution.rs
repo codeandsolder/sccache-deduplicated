@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     os::{
         fd::AsRawFd,
         unix::{ffi::OsStrExt, fs::MetadataExt, process::ExitStatusExt},
@@ -19,6 +19,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use bincode::Options as _;
 use rustix::{
     event::{PollFd, PollFlags, poll},
     fs::{Mode, OFlags, ResolveFlags, Stat, openat2},
@@ -105,6 +106,33 @@ impl CapturedExecution {
             .is_some_and(|workspace| workspace.seeded)
     }
 
+    /// Attach the complete approved dependency discovery to the retained work products.
+    /// A warm attempt may carry forward its revalidated cold proof only after approval.
+    ///
+    /// # Errors
+    /// The observed compiler did not supply the approved discovery.
+    pub fn qualify_incremental(
+        &mut self,
+        discovery: &crate::wire::DependencyDiscovery,
+    ) -> Result<()> {
+        let Some(workspace) = &mut self.incremental else {
+            return Ok(());
+        };
+        let Some(guard) = workspace.guard else {
+            return Ok(());
+        };
+        let crate::wire::DependencyDiscovery::Runtime(replay) = discovery else {
+            anyhow::bail!("missing runtime discovery for incremental work products");
+        };
+        let proof = crate::wire::IncrementalProof {
+            guard,
+            replay: (**replay).clone(),
+        };
+        proof.validate()?;
+        workspace.proof = Some(proof);
+        Ok(())
+    }
+
     /// Retain the successful compiler's advisory session in the ordinary CAS.
     /// Call after committing the exact result; this is never part of its identity.
     ///
@@ -131,15 +159,18 @@ impl CapturedExecution {
                 last_space: None,
                 progress: &mut progress,
             };
-            if let Some(guard) = workspace.guard {
-                // Capture an origin-approved dependency proof with the
-                // work products, but never let rustc see the proof file.
-                let path = workspace.tree.root().join(INCREMENTAL_GUARD_FILE);
+            ensure!(
+                workspace.guard == workspace.proof.as_ref().map(|proof| proof.guard),
+                "incremental retention lacks its approved dependency proof"
+            );
+            if let Some(proof) = workspace.proof {
+                // The proof belongs to the CAS session, never to rustc.
+                let path = workspace.tree.root().join(INCREMENTAL_PROOF_FILE);
                 let mut file = fs::OpenOptions::new()
                     .create_new(true)
                     .write(true)
                     .open(path)?;
-                file.write_all(guard.as_bytes())?;
+                sccache_binary_codec::encoding().serialize_into(&mut file, &proof)?;
             }
             let lease =
                 store.capture_tree_checked(workspace.tree.root(), &mut || control.check())?;
@@ -439,23 +470,74 @@ impl GeneratedBaseline {
 
 // The proof travels with the CAS tree, including cross-worker seed
 // replication. It is never mounted into rustc's private directory.
-const INCREMENTAL_GUARD_FILE: &str = ".sccache-runtime-guard-v1";
+const INCREMENTAL_PROOF_FILE: &str = ".sccache-runtime-proof-v2";
 
-fn incremental_guard(seed: &TreeLease) -> Result<Option<ContentId>> {
-    let Some(entry) = seed
-        .manifest()
-        .entries
-        .get(INCREMENTAL_GUARD_FILE.as_bytes())
-    else {
-        return Ok(None);
-    };
-    let crate::TreeEntry::File { blob, .. } = entry else {
-        anyhow::bail!("invalid retained incremental guard");
-    };
-    ensure!(blob.size == 32, "invalid retained incremental guard length");
-    let mut bytes = [0; 32];
-    seed.open_blob(blob.id)?.read_exact(&mut bytes)?;
-    Ok(Some(ContentId(bytes)))
+/// Exact pinned CAS session offered for origin preflight. The origin may
+/// authorize this proof, not another head published while it was resolving.
+pub struct ObservedIncrementalSeed {
+    lease: TreeLease,
+    identity: crate::incremental::IncrementalIdentity,
+    proof: crate::wire::IncrementalProof,
+}
+
+impl ObservedIncrementalSeed {
+    /// Acquire a candidate without restoring or executing any work product.
+    ///
+    /// # Errors
+    /// Invalid retained proof or failure to acquire its exact CAS lease.
+    pub fn select(
+        spec: &ExecutionSpec,
+        store: &NativeStore,
+        metadata_limit: u64,
+    ) -> Result<Option<Self>> {
+        ensure!(
+            spec.runtime_dependencies.observes(),
+            "observed seed requires runtime discovery"
+        );
+        let Some(identity) = spec.rust_incremental_identity()? else {
+            return Ok(None);
+        };
+        let Some(lease) = store.incremental_seed(identity)? else {
+            return Ok(None);
+        };
+        let Some(entry) = lease
+            .manifest()
+            .entries
+            .get(INCREMENTAL_PROOF_FILE.as_bytes())
+        else {
+            return Ok(None);
+        };
+        let TreeEntry::File { blob, .. } = entry else {
+            anyhow::bail!("invalid retained incremental proof");
+        };
+        ensure!(
+            blob.size <= metadata_limit,
+            "retained incremental proof exceeds metadata limit"
+        );
+        let mut bytes = Vec::new();
+        lease
+            .open_blob(blob.id)?
+            .take(blob.size.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        blob.verify(BlobRef {
+            id: ContentId::of(&bytes),
+            size: u64::try_from(bytes.len())?,
+        })?;
+        let proof: crate::wire::IncrementalProof =
+            sccache_binary_codec::decode(&bytes, metadata_limit)?;
+        proof.validate()?;
+        Ok(Some(Self {
+            lease,
+            identity,
+            proof,
+        }))
+    }
+
+    /// The prior approved closure which must be revalidated by the origin.
+    #[must_use = "the proof must be revalidated by the origin"]
+    pub const fn proof(&self) -> &crate::wire::IncrementalProof {
+        &self.proof
+    }
 }
 
 struct IncrementalWorkspace {
@@ -471,6 +553,7 @@ struct IncrementalWorkspace {
     generation: u64,
     seeded: bool,
     guard: Option<ContentId>,
+    proof: Option<crate::wire::IncrementalProof>,
 }
 
 impl IncrementalWorkspace {
@@ -479,7 +562,7 @@ impl IncrementalWorkspace {
         store: &NativeStore,
         scratch: &Path,
         root: &TreeLease,
-        reuse_incremental: bool,
+        approved_seed: Option<&ObservedIncrementalSeed>,
         check: &mut Checkpoint<'_>,
     ) -> Result<Option<Self>> {
         let Some(identity) = spec.rust_incremental_identity()? else {
@@ -496,9 +579,14 @@ impl IncrementalWorkspace {
         let directory = tempfile::Builder::new()
             .prefix("build-mutable-rust-incremental-")
             .tempdir_in(scratch)?;
-        let seed = if reuse_incremental {
+        let local_seed = if !spec.runtime_dependencies.observes() {
             match store.incremental_seed(identity) {
-                Ok(seed) => seed,
+                Ok(seed) => seed.filter(|seed| {
+                    !seed
+                        .manifest()
+                        .entries
+                        .contains_key(INCREMENTAL_PROOF_FILE.as_bytes())
+                }),
                 Err(error) => {
                     log::warn!("incremental candidate lookup failed: {error:#}");
                     None
@@ -507,18 +595,14 @@ impl IncrementalWorkspace {
         } else {
             None
         };
-        let (seed, guard) = match seed {
-            Some(seed) => match incremental_guard(&seed) {
-                Ok(guard) if !spec.runtime_dependencies.observes() || guard.is_some() => {
-                    (Some(seed), guard)
-                }
-                Ok(_) => (None, None),
-                Err(error) => {
-                    log::warn!("incremental candidate proof unavailable: {error:#}");
-                    (None, None)
-                }
-            },
-            None => (None, None),
+        let (seed, guard) = if let Some(candidate) = approved_seed {
+            ensure!(
+                spec.runtime_dependencies.observes() && candidate.identity == identity,
+                "approved incremental seed belongs to another compiler session"
+            );
+            (Some(&candidate.lease), Some(candidate.proof.guard))
+        } else {
+            (local_seed.as_ref(), None)
         };
         let restored = seed
             .as_ref()
@@ -561,7 +645,7 @@ impl IncrementalWorkspace {
         };
         tree.mark_writable(Path::new(""));
         if seeded && guard.is_some() {
-            fs::remove_file(tree.root().join(INCREMENTAL_GUARD_FILE))?;
+            fs::remove_file(tree.root().join(INCREMENTAL_PROOF_FILE))?;
             #[cfg(all(
                 feature = "normalized-discovery",
                 target_env = "gnu",
@@ -569,7 +653,7 @@ impl IncrementalWorkspace {
             ))]
             initial_manifest
                 .entries
-                .remove(INCREMENTAL_GUARD_FILE.as_bytes());
+                .remove(INCREMENTAL_PROOF_FILE.as_bytes());
         }
         Ok(Some(Self {
             tree,
@@ -583,11 +667,8 @@ impl IncrementalWorkspace {
             identity,
             generation,
             seeded,
-            guard: if seeded && spec.runtime_dependencies.observes() {
-                guard
-            } else {
-                None
-            },
+            guard: if seeded { guard } else { None },
+            proof: None,
         }))
     }
 }
@@ -955,7 +1036,7 @@ impl PreparedBuild {
         store: &NativeStore,
         scratch: &Path,
         inputs: &[Arc<TreeLease>],
-        reuse_incremental: bool,
+        approved_seed: Option<&ObservedIncrementalSeed>,
         check: &mut Checkpoint<'_>,
     ) -> Result<Self> {
         check()?;
@@ -989,7 +1070,7 @@ impl PreparedBuild {
             require_directory(&root, host_path(&path[1..]))?;
         }
         let incremental =
-            IncrementalWorkspace::prepare(spec, store, scratch, &root, reuse_incremental, check)?;
+            IncrementalWorkspace::prepare(spec, store, scratch, &root, approved_seed, check)?;
         // The relay is a worker-side implementation detail. Derive the
         // incremental family from the original logical command, then lower
         // the actual relay argv using the same response-file machinery.
@@ -1653,7 +1734,7 @@ enum ExecutionMode<'a, 'b> {
 ))]
 pub struct ObservationAttempt<'a, 'b> {
     pub metadata_limit: u64,
-    pub reuse_incremental: bool,
+    pub incremental_seed: Option<&'a ObservedIncrementalSeed>,
     pub linker: Option<&'a mut LiveLinker<'b>>,
     pub approve: &'a mut dyn FnMut(
         ExitStatus,
@@ -1895,21 +1976,21 @@ fn execute_inner(
     };
     let mut check = || control.check();
     check()?;
-    let reuse_incremental = match &mode {
+    let approved_seed = match &mode {
         #[cfg(all(
             feature = "normalized-discovery",
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        ExecutionMode::Observed(attempt) => attempt.reuse_incremental,
-        _ => true,
+        ExecutionMode::Observed(attempt) => attempt.incremental_seed,
+        _ => None,
     };
     let mut build = PreparedBuild::prepare(
         spec,
         store,
         &policy.scratch,
         inputs,
-        reuse_incremental,
+        approved_seed,
         &mut check,
     )?;
     check()?;

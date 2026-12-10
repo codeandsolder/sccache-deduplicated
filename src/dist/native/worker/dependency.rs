@@ -64,7 +64,9 @@ impl<'a> DependencyExecution<'a> {
         self.root = resolution.root;
         if matches!(
             resolution.decision,
-            DependencyDecision::Retry | DependencyDecision::RetryCold
+            DependencyDecision::Incremental { .. }
+                | DependencyDecision::Retry
+                | DependencyDecision::RetryCold
         ) {
             self.attempt_root = self.root.id;
         }
@@ -251,16 +253,38 @@ impl<'a> DependencyExecution<'a> {
             "unapproved runtime execution cannot deliver early artifacts"
         );
         let mut spec = self.context.spec.clone();
+        let seed = match crate::build_runtime::ObservedIncrementalSeed::select(
+            &spec,
+            self.context.store,
+            self.client.metadata_limit,
+        ) {
+            Ok(seed) => seed,
+            Err(error) => {
+                log::warn!("incremental candidate proof unavailable: {error:#}");
+                None
+            }
+        };
+        if let Some(seed) = &seed {
+            let DependencyDecision::Incremental { reuse } = self.resolve(
+                DependencyRequest::Incremental(Box::new(seed.proof().clone())),
+            )?
+            else {
+                anyhow::bail!("incremental preflight received an execution decision");
+            };
+            self.reuse_incremental = reuse;
+        }
         for _ in 0..max_attempts {
             spec.root = self.root.clone();
-            let (captured, evidence) = self.observed_attempt(&spec, &mut phase)?;
-            if let Some(captured) = captured {
-                return Ok((
-                    captured,
-                    self.complete(Some(evidence.context("missing runtime approval")?))?,
-                ));
+            let authorized = seed.as_ref().filter(|_| self.reuse_incremental);
+            let (captured, evidence) = self.observed_attempt(&spec, authorized, &mut phase)?;
+            if let Some(mut captured) = captured {
+                let completed =
+                    self.complete(Some(evidence.context("missing runtime approval")?))?;
+                captured.qualify_incremental(&completed.1)?;
+                return Ok((captured, completed));
             }
             ensure!(evidence.is_none(), "approved attempt discarded its result");
+            self.reuse_incremental = false;
         }
         anyhow::bail!("runtime dependency closure did not converge within its attempt limit")
     }
@@ -272,6 +296,7 @@ impl<'a> DependencyExecution<'a> {
     fn observed_attempt(
         &mut self,
         spec: &ExecutionSpec,
+        incremental_seed: Option<&crate::build_runtime::ObservedIncrementalSeed>,
         phase: impl FnMut(ExecutionPhase),
     ) -> Result<(
         Option<CapturedExecution>,
@@ -295,7 +320,6 @@ impl<'a> DependencyExecution<'a> {
         let deadline = self.deadline;
         let check = self.check;
         let metadata_limit = self.client.metadata_limit;
-        let reuse_incremental = self.reuse_incremental;
         let state = RefCell::new(self);
         let evidence = Cell::new(None);
         let mut resolve = |request: &LinkRequest,
@@ -322,11 +346,7 @@ impl<'a> DependencyExecution<'a> {
                     .borrow_mut()
                     .resolve(DependencyRequest::Runtime(Box::new(receipt)))?;
                 match decision {
-                    DependencyDecision::Retry => Ok(None),
-                    DependencyDecision::RetryCold => {
-                        state.borrow_mut().reuse_incremental = false;
-                        Ok(None)
-                    }
+                    DependencyDecision::Retry | DependencyDecision::RetryCold => Ok(None),
                     DependencyDecision::Verified {
                         evidence: id,
                         incremental_guard,
@@ -334,7 +354,7 @@ impl<'a> DependencyExecution<'a> {
                         evidence.set(Some(id));
                         Ok(Some(incremental_guard))
                     }
-                    DependencyDecision::Link(_) => {
+                    DependencyDecision::Incremental { .. } | DependencyDecision::Link(_) => {
                         anyhow::bail!("runtime receipt received a linker decision")
                     }
                 }
@@ -354,7 +374,7 @@ impl<'a> DependencyExecution<'a> {
             },
             phase,
             ObservationAttempt {
-                reuse_incremental,
+                incremental_seed,
                 metadata_limit,
                 linker: linker.as_mut(),
                 approve: &mut approve,

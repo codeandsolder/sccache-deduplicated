@@ -37,6 +37,9 @@ pub trait CallerNamespace {
         self.used(path, true);
     }
 
+    /// Retain the verified negative witnesses for composing independent attempts.
+    fn negative_witnesses(&mut self, _paths: &BTreeSet<BuildPath>) {}
+
     /// Check that a real parent step preserves the caller projection.
     /// The observed namespace has already followed any symlink.
     ///
@@ -923,10 +926,19 @@ pub fn reconcile<'a>(
     if replay.extended {
         return Ok(Validation::Retry);
     }
-    Ok(Validation::Verified(ContentId(typed_digest(
+    replay.caller.negative_witnesses(&replay.absence);
+    Ok(Validation::Verified(absence_identity(&replay.absence)?))
+}
+
+/// Identity of a complete set of independently verified absent names.
+///
+/// # Errors
+/// The witness set cannot be encoded.
+pub fn absence_identity(paths: &BTreeSet<BuildPath>) -> Result<ContentId> {
+    Ok(ContentId(typed_digest(
         b"sccache-runtime-absence-v2\0",
-        &replay.absence,
-    )?)))
+        paths,
+    )?))
 }
 
 #[cfg(test)]
