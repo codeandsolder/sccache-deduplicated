@@ -9,7 +9,7 @@ case "${1:?expected dependencies, prepare, managed or runtime}" in
         scripts/test-dashboard-tool-versions
         ;;
     prepare)
-        sudo apt-get update -qq
+        sudo apt-get update -qq -o APT::Update::Error-Mode=any
         sudo apt-get install -y --no-install-recommends ripgrep socat bubblewrap binutils zstd iproute2 iptables jq util-linux
         ;;
     managed)
