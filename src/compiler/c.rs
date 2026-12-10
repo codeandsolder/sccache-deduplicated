@@ -2021,6 +2021,9 @@ where
                 &parsed_args,
             )
         };
+        let source_projection_required = canonical_native
+            .as_ref()
+            .is_some_and(NativeSourcePaths::requires_projection);
         if let Some(paths) = &canonical_native {
             parsed_args.common_args.extend(paths.compiler_options());
         }
@@ -2143,7 +2146,8 @@ where
                     | Language::GenericHeader
                     | Language::ObjectiveCHeader
                     | Language::ObjectiveCxxHeader
-            ) || (null_input && parsed_args.language == Language::AssemblerToPreprocess));
+            ) || ((null_input || source_projection_required)
+                && parsed_args.language == Language::AssemblerToPreprocess));
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_source = false;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -2696,7 +2700,10 @@ where
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let projection = if (gcov_candidate
-            || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args)))
+            || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args))
+            || (source_projection_required
+                && (relocate_native_object || relocate_split_dwarf)
+                && !super::canonical_native::serialized_compiler_paths(&parsed_args)))
             && self.stdin.is_none()
             && !super::canonical_native::observes_invocation(&parsed_args)
             && !super::canonical_native::assembly_observes_coordinates(
@@ -2813,7 +2820,8 @@ where
         // deterministic backend options, but cannot alias these receipts.
         let exact_source_coordinates = native_identity
             && (((super::canonical_native::serialized_compiler_paths(&parsed_args)
-                || gcov_candidate)
+                || gcov_candidate
+                || source_projection_required)
                 && !projected)
                 || (canonical_native.is_some()
                     && super::canonical_native::assembly_observes_coordinates(
@@ -2871,7 +2879,8 @@ where
             SourceReplay {
                 paths,
                 stdin: self.stdin.clone(),
-                prefix_maps: projection.is_none().then_some(prefix_maps),
+                prefix_maps: (projection.is_none() && !source_projection_required)
+                    .then_some(prefix_maps),
                 projection,
             }
         });
@@ -4460,7 +4469,9 @@ impl CToolchainPackager {
         )?;
         if self.kind == CCompilerKind::Gcc {
             let frontend = match language {
-                Language::Assembler | Language::AssemblerToPreprocess => None,
+                // Raw assembly bypasses the frontend; assembly-with-cpp
+                // actually executes cc1 during preprocessing and replay.
+                Language::Assembler => None,
                 Language::Cxx
                 | Language::CxxHeader
                 | Language::CxxPreprocessed
