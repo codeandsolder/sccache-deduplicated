@@ -26,7 +26,7 @@ pub struct FileVersion {
 
 impl FileVersion {
     /// Local device and inode identity, not a content or cache identity.
-    #[must_use]
+    #[must_use = "inode provenance must be compared independently of content identity"]
     pub const fn inode_identity(self) -> (i128, i128) {
         (self.device, self.inode)
     }

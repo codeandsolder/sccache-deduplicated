@@ -292,21 +292,12 @@ impl TreeRecipe {
         // Leave unrelated preexisting topology exactly as supplied.
         for (path, entry) in &manifest.entries {
             if let TreeEntry::Hardlink(target) = entry
-                && groups.parents.contains_key(target)
+                && groups.indices.contains_key(target)
             {
                 groups.join(path, target);
             }
         }
-        let mut changes = BTreeMap::new();
-        for path in groups.parents.keys().cloned().collect::<Vec<_>>() {
-            let root = groups.root(&path);
-            let entry = if path == root {
-                inode_entry(manifest, &path)?.clone()
-            } else {
-                TreeEntry::Hardlink(root)
-            };
-            changes.insert(path, entry);
-        }
+        let changes = groups.into_entries(manifest)?;
         manifest.entries.extend(changes);
         Ok(())
     }
@@ -587,36 +578,56 @@ fn inode_entry<'a>(manifest: &'a TreeManifest, path: &TreePath) -> Result<&'a Tr
 
 #[derive(Default)]
 struct InodeGroups {
-    parents: BTreeMap<TreePath, TreePath>,
+    indices: BTreeMap<TreePath, usize>,
+    names: Vec<TreePath>,
+    parents: Vec<usize>,
 }
 
 impl InodeGroups {
-    fn root(&mut self, path: &TreePath) -> TreePath {
-        let mut current = path.clone();
-        let mut chain = Vec::new();
-        while let Some(parent) = self.parents.get(&current) {
-            if parent == &current {
-                break;
-            }
-            chain.push(current);
-            current = parent.clone();
+    fn index(&mut self, path: &TreePath) -> usize {
+        *self.indices.entry(path.clone()).or_insert_with(|| {
+            let index = self.names.len();
+            self.names.push(path.clone());
+            self.parents.push(index);
+            index
+        })
+    }
+
+    fn root(parents: &mut [usize], mut index: usize) -> usize {
+        while parents[index] != index {
+            parents[index] = parents[parents[index]];
+            index = parents[index];
         }
-        for name in chain {
-            self.parents.insert(name, current.clone());
-        }
-        current
+        index
     }
 
     fn join(&mut self, first: &TreePath, second: &TreePath) {
-        let first = self.root(first);
-        let second = self.root(second);
-        let (root, alias) = if first <= second {
+        let first = self.index(first);
+        let second = self.index(second);
+        let first = Self::root(&mut self.parents, first);
+        let second = Self::root(&mut self.parents, second);
+        let (root, alias) = if self.names[first] <= self.names[second] {
             (first, second)
         } else {
             (second, first)
         };
-        self.parents.insert(alias, root.clone());
-        self.parents.entry(root.clone()).or_insert(root);
+        self.parents[alias] = root;
+    }
+
+    fn into_entries(mut self, manifest: &TreeManifest) -> Result<BTreeMap<TreePath, TreeEntry>> {
+        self.indices
+            .into_iter()
+            .map(|(path, index)| {
+                let root = Self::root(&mut self.parents, index);
+                let representative = &self.names[root];
+                let entry = if &path == representative {
+                    inode_entry(manifest, &path)?.clone()
+                } else {
+                    TreeEntry::Hardlink(representative.clone())
+                };
+                Ok((path, entry))
+            })
+            .collect()
     }
 }
 

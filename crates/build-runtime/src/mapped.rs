@@ -242,7 +242,7 @@ impl MappedTree {
     }
 
     /// Record a caller symlink's actual inode provenance as well as its
-    /// translated target. Synthetic namespace aliases use add_symlink instead.
+    /// translated target. Synthetic namespace aliases use `add_symlink` instead.
     ///
     /// # Errors
     /// The observed path is not a symlink, is inaccessible, or conflicts.
