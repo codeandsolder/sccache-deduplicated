@@ -16,11 +16,11 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::elf::{DynamicInfo, Identity};
+use super::elf::{DynamicInfo, Identity, RelativeFileIdentity};
 
 mod coff;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum LibraryMode {
     #[default]
     Dynamic,
@@ -810,14 +810,21 @@ fn input_list(tokens: &mut VecDeque<ScriptToken>, output: &mut Vec<ScriptInput>)
         tokens.pop_front() == Some(ScriptToken::Open),
         "missing linker script input list"
     );
-    loop {
+    let mut depth = 1_usize;
+    while depth != 0 {
         match tokens
             .pop_front()
             .context("unterminated linker script input list")?
         {
-            ScriptToken::Close => return Ok(()),
+            ScriptToken::Close => depth -= 1,
             ScriptToken::Separator => {}
-            ScriptToken::Word(word) if word == "AS_NEEDED" => input_list(tokens, output)?,
+            ScriptToken::Word(word) if word == "AS_NEEDED" => {
+                ensure!(
+                    tokens.pop_front() == Some(ScriptToken::Open),
+                    "missing linker script input list"
+                );
+                depth += 1;
+            }
             ScriptToken::Word(word) => {
                 if let Some(name) = word.as_bytes().strip_prefix(b"-l") {
                     ensure!(!name.is_empty(), "empty linker script library");
@@ -829,6 +836,7 @@ fn input_list(tokens: &mut VecDeque<ScriptToken>, output: &mut Vec<ScriptInput>)
             ScriptToken::Open => bail!("unexpected nested linker script input list"),
         }
     }
+    Ok(())
 }
 
 fn script_inputs(bytes: &[u8]) -> Result<Vec<ScriptInput>> {
@@ -977,7 +985,7 @@ fn selection_script(bytes: &[u8]) -> Result<bool> {
                 if tokens.pop_front() != Some(ScriptToken::Open) {
                     return Ok(false);
                 }
-                let mut depth = 1_u32;
+                let mut depth = 1_usize;
                 while depth != 0 {
                     match tokens.pop_front() {
                         Some(ScriptToken::Open) => depth += 1,
@@ -1021,6 +1029,76 @@ struct NeededResolution {
     selected: Option<PathBuf>,
 }
 
+// Preserve the recursive linker's depth-first ordering without putting an
+// untrusted number of archives, scripts or search continuations on the Rust
+// call stack. Search candidates are frozen when that search begins.
+enum Visit {
+    File {
+        path: PathBuf,
+        script: Option<PathBuf>,
+        mode: LibraryMode,
+        force_script: bool,
+    },
+    Selected {
+        path: PathBuf,
+        mode: LibraryMode,
+        force_script: bool,
+    },
+    Search {
+        name: OsString,
+        candidates: std::vec::IntoIter<PathBuf>,
+        mode: LibraryMode,
+    },
+    Directive {
+        input: ScriptInput,
+        script: PathBuf,
+        mode: LibraryMode,
+    },
+    Finished {
+        visit: FileVisit,
+        identity: ContainerIdentity,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FileVisit {
+    path: PathBuf,
+    mode: LibraryMode,
+    force_script: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ContainerIdentity {
+    relative: RelativeFileIdentity,
+    mode: LibraryMode,
+    script: bool,
+    sysrooted: bool,
+}
+
+#[derive(Default)]
+struct Traversal {
+    pending: Vec<Visit>,
+    active: BTreeSet<ContainerIdentity>,
+}
+
+impl Traversal {
+    fn enter(&mut self, visit: FileVisit, identity: ContainerIdentity) -> Result<()> {
+        ensure!(
+            self.active.insert(identity.clone()),
+            "recursive linker container {}",
+            visit.path.display()
+        );
+        self.pending.push(Visit::Finished { visit, identity });
+        Ok(())
+    }
+}
+
+enum Compatibility {
+    Match,
+    Skip,
+    InspectThenSkip,
+}
+
 struct Resolver<'a> {
     cwd: &'a Path,
     physical: &'a dyn Fn(&Path) -> Result<PathBuf>,
@@ -1028,7 +1106,7 @@ struct Resolver<'a> {
     search: Vec<PathBuf>,
     sysroot: Option<PathBuf>,
     closure: LinkClosure,
-    visited: BTreeSet<PathBuf>,
+    visited: BTreeSet<FileVisit>,
     bfd: bool,
     target: Option<Identity>,
     shared_libraries: BTreeMap<PathBuf, DynamicInfo>,
@@ -1302,66 +1380,51 @@ impl Resolver<'_> {
         bail!("linker input {} not found", path.display())
     }
 
-    fn skip_incompatible(&mut self, candidate: &Path, mode: LibraryMode) -> Result<bool> {
+    fn compatibility(&mut self, candidate: &Path) -> Result<Compatibility> {
         if !self.bfd || (self.virtual_file)(candidate) {
-            return Ok(false);
+            return Ok(Compatibility::Match);
         }
         let physical = (self.physical)(candidate)?;
         if let Some(identity) = Identity::read(&physical)? {
-            if self.target.is_some_and(|target| target != identity) {
+            return Ok(if self.target.is_some_and(|target| target != identity) {
                 // A thin archive can cause BFD to open its member even
                 // while deciding whether the archive matches.
-                self.file(candidate, None, mode, false)?;
-                return Ok(true);
-            }
-            return Ok(false);
+                Compatibility::InspectThenSkip
+            } else {
+                Compatibility::Match
+            });
         }
         let Some(format) = &self.configuration.output_format else {
-            return Ok(false);
+            return Ok(Compatibility::Match);
         };
-        let mut prefix = Vec::new();
-        fs::File::open(&physical)?
-            .take(64)
-            .read_to_end(&mut prefix)?;
+        let mut file = sccache_bounded_io::open_regular(&physical)?;
+        let mut bytes = Vec::new();
+        (&mut file).take(64).read_to_end(&mut bytes)?;
         // Non-ELF objects and archives without an identifiable member
         // are not linker scripts.
-        if prefix.starts_with(b"!<arch>\n")
-            || prefix.starts_with(b"!<thin>\n")
-            || prefix.starts_with(b"BC\xc0\xde")
-            || prefix.starts_with(b"\xde\xc0\x17\x0b")
-            || prefix.starts_with(b"\0asm")
-            || object::FileKind::parse(prefix.as_slice()).is_ok()
+        if bytes.starts_with(b"!<arch>\n")
+            || bytes.starts_with(b"!<thin>\n")
+            || bytes.starts_with(b"BC\xc0\xde")
+            || bytes.starts_with(b"\xde\xc0\x17\x0b")
+            || bytes.starts_with(b"\0asm")
+            || object::FileKind::parse(bytes.as_slice()).is_ok()
         {
-            return Ok(false);
+            return Ok(Compatibility::Match);
         }
-        if script_output_formats(&fs::read(physical)?, format.endian)?
+        file.read_to_end(&mut bytes)?;
+        if script_output_formats(&bytes, format.endian)?
             .iter()
             .any(|name| *name != format.name)
         {
             // The rejected script itself is an observed dependency. Its
             // children are not: BFD never processes its input directives.
             self.record(candidate)?;
-            return Ok(true);
+            return Ok(Compatibility::Skip);
         }
-        Ok(false)
+        Ok(Compatibility::Match)
     }
 
-    fn script_file(&mut self, path: &Path, script: &Path, mode: LibraryMode) -> Result<PathBuf> {
-        // BFD searches bare INPUT/GROUP names like libraries: it opens and
-        // skips incompatible search candidates before accepting a match.
-        if path.is_absolute() || !self.bfd || self.exists(&self.cwd.join(path))? {
-            return self.find(path, Some(script));
-        }
-        for directory in self.search.clone() {
-            let candidate = directory.join(path);
-            if self.exists(&candidate)? && !self.skip_incompatible(&candidate, mode)? {
-                return Ok(candidate);
-            }
-        }
-        bail!("linker input {} not found for target", path.display())
-    }
-
-    fn library(&mut self, name: &OsStr, mode: LibraryMode) -> Result<()> {
+    fn library_visit(&self, name: &OsStr, mode: LibraryMode) -> Result<Visit> {
         let bytes = name.as_bytes();
         ensure!(!bytes.is_empty(), "empty linker library name");
         let names = bytes.strip_prefix(b":").map_or_else(
@@ -1375,18 +1438,171 @@ impl Resolver<'_> {
             },
             |exact| vec![OsString::from_vec(exact.to_vec())],
         );
-        for directory in self.search.clone() {
-            for name in &names {
-                let candidate = directory.join(name);
-                if self.exists(&candidate)? {
-                    if self.skip_incompatible(&candidate, mode)? {
-                        continue;
-                    }
-                    return self.file(&candidate, None, mode, false);
+        let candidates = self
+            .search
+            .iter()
+            .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
+            .collect::<Vec<_>>()
+            .into_iter();
+        Ok(Visit::Search {
+            name: name.to_owned(),
+            candidates,
+            mode,
+        })
+    }
+
+    fn library(&mut self, name: &OsStr, mode: LibraryMode) -> Result<()> {
+        self.traverse(self.library_visit(name, mode)?)
+    }
+
+    fn resolve_visit(
+        &self,
+        path: PathBuf,
+        script: Option<&Path>,
+        mode: LibraryMode,
+        force_script: bool,
+    ) -> Result<Visit> {
+        // BFD searches bare INPUT/GROUP names like libraries, skipping
+        // incompatible search candidates. INCLUDE does not use this rule.
+        if script.is_some()
+            && !force_script
+            && !path.is_absolute()
+            && self.bfd
+            && !self.exists(&self.cwd.join(&path))?
+        {
+            let candidates = self
+                .search
+                .iter()
+                .map(|directory| directory.join(&path))
+                .collect::<Vec<_>>()
+                .into_iter();
+            return Ok(Visit::Search {
+                name: path.into_os_string(),
+                candidates,
+                mode,
+            });
+        }
+        Ok(Visit::Selected {
+            path: self.find(&path, script)?,
+            mode,
+            force_script,
+        })
+    }
+
+    fn search_visit(
+        &mut self,
+        name: OsString,
+        mut candidates: std::vec::IntoIter<PathBuf>,
+        mode: LibraryMode,
+        pending: &mut Vec<Visit>,
+    ) -> Result<()> {
+        loop {
+            let Some(path) = candidates.next() else {
+                break;
+            };
+            if !self.exists(&path)? {
+                continue;
+            }
+            match self.compatibility(&path)? {
+                Compatibility::Match => {
+                    pending.push(Visit::Selected {
+                        path,
+                        mode,
+                        force_script: false,
+                    });
+                    return Ok(());
+                }
+                Compatibility::Skip => {}
+                Compatibility::InspectThenSkip => {
+                    pending.push(Visit::Search {
+                        name,
+                        candidates,
+                        mode,
+                    });
+                    pending.push(Visit::Selected {
+                        path,
+                        mode,
+                        force_script: false,
+                    });
+                    return Ok(());
                 }
             }
         }
-        bail!("linker library {} not found", name.to_string_lossy())
+        bail!(
+            "linker input {} not found for target",
+            name.to_string_lossy()
+        )
+    }
+
+    fn traverse(&mut self, root: Visit) -> Result<()> {
+        let mut traversal = Traversal {
+            pending: vec![root],
+            ..Traversal::default()
+        };
+        while let Some(visit) = traversal.pending.pop() {
+            match visit {
+                Visit::File {
+                    path,
+                    script,
+                    mode,
+                    force_script,
+                } => {
+                    traversal.pending.push(self.resolve_visit(
+                        path,
+                        script.as_deref(),
+                        mode,
+                        force_script,
+                    )?);
+                }
+                Visit::Selected {
+                    path,
+                    mode,
+                    force_script,
+                } => {
+                    self.visit_selected(path, mode, force_script, &mut traversal)?;
+                }
+                Visit::Search {
+                    name,
+                    candidates,
+                    mode,
+                } => {
+                    self.search_visit(name, candidates, mode, &mut traversal.pending)?;
+                }
+                Visit::Finished { visit, identity } => {
+                    traversal.active.remove(&identity);
+                    self.visited.insert(visit);
+                }
+                Visit::Directive {
+                    input,
+                    script,
+                    mode,
+                } => match input {
+                    ScriptInput::File(input) => {
+                        self.closure.paths.observe(self.cwd, &input);
+                        traversal.pending.push(Visit::File {
+                            path: input,
+                            script: Some(script),
+                            mode,
+                            force_script: false,
+                        });
+                    }
+                    ScriptInput::Include(input) => {
+                        self.closure.paths.observe(self.cwd, &input);
+                        traversal.pending.push(Visit::File {
+                            path: input,
+                            script: Some(script),
+                            mode,
+                            force_script: true,
+                        });
+                    }
+                    ScriptInput::Library(name) => {
+                        traversal.pending.push(self.library_visit(&name, mode)?)
+                    }
+                    ScriptInput::Search(directory) => self.add_search(&directory)?,
+                },
+            }
+        }
+        Ok(())
     }
 
     fn transitive_shared_libraries(&mut self) -> Result<()> {
@@ -1498,10 +1714,21 @@ impl Resolver<'_> {
         mode: LibraryMode,
         force_script: bool,
     ) -> Result<()> {
-        let path = match script {
-            Some(script) if !force_script => self.script_file(path, script, mode)?,
-            _ => self.find(path, script)?,
-        };
+        self.traverse(Visit::File {
+            path: path.to_owned(),
+            script: script.map(Path::to_owned),
+            mode,
+            force_script,
+        })
+    }
+
+    fn visit_selected(
+        &mut self,
+        path: PathBuf,
+        mode: LibraryMode,
+        force_script: bool,
+        traversal: &mut Traversal,
+    ) -> Result<()> {
         if (self.virtual_file)(&path) {
             return Ok(());
         }
@@ -1511,85 +1738,136 @@ impl Resolver<'_> {
             return Ok(());
         }
         self.record(&path)?;
-        if !self.visited.insert(path.clone()) {
+        let visit = FileVisit {
+            path: path.clone(),
+            mode,
+            force_script,
+        };
+        if self.visited.contains(&visit) {
             return Ok(());
         }
+        let mut file = sccache_bounded_io::open_regular(&physical)?;
         let mut prefix = Vec::new();
-        fs::File::open(&physical)?
-            .take(64)
-            .read_to_end(&mut prefix)?;
+        (&mut file).take(64).read_to_end(&mut prefix)?;
         if !force_script {
             if prefix.starts_with(b"!<thin>\n") {
-                self.closure.archives.insert(path.clone());
-                let bytes = fs::read(&physical)?;
-                let archive = object::read::archive::ArchiveFile::parse(bytes.as_slice())?;
-                for member in archive.members() {
-                    let member = member?;
-                    ensure!(
-                        member.is_thin(),
-                        "unexpected embedded member in thin archive"
-                    );
-                    let member_path = Path::new(OsStr::from_bytes(member.name()));
-                    let target = path
-                        .parent()
-                        .context("thin archive has no parent")?
-                        .join(member_path);
-                    if member_path.is_absolute() || !path.starts_with(self.cwd) {
-                        self.closure.paths.absolute.insert(target.clone());
-                    } else {
-                        self.closure.paths.relative.insert(target.clone());
-                    }
-                    self.file(&target, None, mode, false)?;
-                }
-                return Ok(());
+                return self.visit_thin_archive(visit, &physical, file, traversal);
             }
-            if self.follow_needed
-                && prefix.starts_with(b"\x7fELF")
-                && let Some(info) = DynamicInfo::read(&physical)?
-                && (self.target.is_none() || info.identity == self.target)
-            {
-                if let Some(soname) = &info.soname {
-                    self.sonames.insert(soname.clone());
-                }
-                if let Some(name) = path.file_name() {
-                    self.sonames.insert(name.to_owned());
-                }
-                for directory in info.rpath.iter().chain(info.runpath.iter().flatten()) {
-                    if directory.is_absolute() {
-                        self.closure.paths.absolute.insert(directory.clone());
-                    }
-                }
-                self.shared_libraries.insert(path.clone(), info);
+            if prefix.starts_with(b"\x7fELF") {
+                self.record_dynamic(path, file)?;
+                self.visited.insert(visit);
+                return Ok(());
             }
             if prefix.starts_with(b"!<arch>\n") {
-                self.closure.archives.insert(path.clone());
+                self.closure.archives.insert(path);
+                self.visited.insert(visit);
                 return Ok(());
             }
-            if prefix.starts_with(b"\x7fELF")
-                || prefix.starts_with(b"BC\xc0\xde")
+            if prefix.starts_with(b"BC\xc0\xde")
                 || prefix.starts_with(b"\xde\xc0\x17\x0b")
                 || prefix.starts_with(b"\0asm")
                 || object::FileKind::parse(prefix.as_slice()).is_ok()
             {
+                self.visited.insert(visit);
                 return Ok(());
             }
         }
-        let bytes = fs::read(&physical)?;
+        traversal.enter(
+            visit,
+            ContainerIdentity {
+                relative: RelativeFileIdentity::new(&file, &physical)?,
+                mode,
+                script: true,
+                sysrooted: self
+                    .sysroot
+                    .as_ref()
+                    .is_some_and(|root| path.starts_with(root)),
+            },
+        )?;
+        file.read_to_end(&mut prefix)?;
         self.closure.paths.scripts.insert(path.clone());
-        self.closure.paths.opaque |= !selection_script(&bytes)?;
-        for input in script_inputs(&bytes)? {
-            match input {
-                ScriptInput::File(input) => {
-                    self.closure.paths.observe(self.cwd, &input);
-                    self.file(&input, Some(&path), mode, false)?;
-                }
-                ScriptInput::Include(input) => {
-                    self.closure.paths.observe(self.cwd, &input);
-                    self.file(&input, Some(&path), mode, true)?;
-                }
-                ScriptInput::Library(name) => self.library(&name, mode)?,
-                ScriptInput::Search(directory) => self.add_search(&directory)?,
+        self.closure.paths.opaque |= !selection_script(&prefix)?;
+        traversal
+            .pending
+            .extend(
+                script_inputs(&prefix)?
+                    .into_iter()
+                    .rev()
+                    .map(|input| Visit::Directive {
+                        input,
+                        script: path.clone(),
+                        mode,
+                    }),
+            );
+        Ok(())
+    }
+
+    fn visit_thin_archive(
+        &mut self,
+        visit: FileVisit,
+        physical: &Path,
+        file: fs::File,
+        traversal: &mut Traversal,
+    ) -> Result<()> {
+        let path = &visit.path;
+        let mode = visit.mode;
+        let identity = ContainerIdentity {
+            relative: RelativeFileIdentity::new(&file, physical)?,
+            mode,
+            script: false,
+            sysrooted: false,
+        };
+        // Classify and inspect members using the same opened descriptor,
+        // reading only the archive's metadata, not its entire contents.
+        let cache = object::read::ReadCache::new(file);
+        let archive = object::read::archive::ArchiveFile::parse(&cache)?;
+        let mut members = Vec::new();
+        self.closure.archives.insert(path.clone());
+        for member in archive.members() {
+            let member = member?;
+            ensure!(
+                member.is_thin(),
+                "unexpected embedded member in thin archive"
+            );
+            let member_path = Path::new(OsStr::from_bytes(member.name()));
+            let target = path
+                .parent()
+                .context("thin archive has no parent")?
+                .join(member_path);
+            if member_path.is_absolute() || !path.starts_with(self.cwd) {
+                self.closure.paths.absolute.insert(target.clone());
+            } else {
+                self.closure.paths.relative.insert(target.clone());
             }
+            members.push(Visit::File {
+                path: target,
+                script: None,
+                mode,
+                force_script: false,
+            });
+        }
+        traversal.enter(visit, identity)?;
+        traversal.pending.extend(members.into_iter().rev());
+        Ok(())
+    }
+
+    fn record_dynamic(&mut self, path: PathBuf, file: fs::File) -> Result<()> {
+        if self.follow_needed
+            && let Some(info) = DynamicInfo::read_opened(file)?
+            && (self.target.is_none() || info.identity == self.target)
+        {
+            if let Some(soname) = &info.soname {
+                self.sonames.insert(soname.clone());
+            }
+            if let Some(name) = path.file_name() {
+                self.sonames.insert(name.to_owned());
+            }
+            for directory in info.rpath.iter().chain(info.runpath.iter().flatten()) {
+                if directory.is_absolute() {
+                    self.closure.paths.absolute.insert(directory.clone());
+                }
+            }
+            self.shared_libraries.insert(path, info);
         }
         Ok(())
     }
@@ -1794,6 +2072,134 @@ mod tests {
         assert!(suppressed.files.contains(&source));
         args.push("/missing/absolute.obj".into());
         assert!(discover(args).is_err());
+        Ok(())
+    }
+
+    fn thin_archive(member: &str, size: usize) -> Vec<u8> {
+        // GNU thin archive: header refers to an external member; it has
+        // no embedded payload. All fixture names fit the short-name field.
+        format!(
+            "!<thin>\n{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            format!("{member}/"),
+            0,
+            0,
+            0,
+            "644",
+            size
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn deep_thin_archive_chain_and_hardlink_cycle() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut elf = [0; 64];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[16..18].copy_from_slice(&1_u16.to_le_bytes()); // ET_REL
+        elf[18..20].copy_from_slice(&62_u16.to_le_bytes()); // EM_X86_64
+        fs::write(root.join("leaf.o"), elf)?;
+        let leaf = Identity::read(&root.join("leaf.o"))?.context("missing leaf identity")?;
+        let depth = 1024;
+        let mut member = "leaf.o".to_owned();
+        let mut size = elf.len();
+        for index in (0..depth).rev() {
+            let name = format!("a{index:04}.a");
+            let bytes = thin_archive(&member, size);
+            size = bytes.len();
+            fs::write(root.join(&name), bytes)?;
+            member = name;
+        }
+        assert_eq!(Identity::read(&root.join(&member))?, Some(leaf));
+        let discover = |path: &str| {
+            LinkClosure::discover(
+                &words(&[path]),
+                root,
+                LinkerSearch::default(),
+                &|p| Ok(p.to_owned()),
+                &|_| false,
+            )
+        };
+        let closure = discover(&member)?;
+        assert_eq!(closure.archives.len(), depth);
+        assert_eq!(closure.files.len(), depth + 1);
+        assert!(closure.files.contains(&root.join("leaf.o")));
+
+        let cycle = root.join("cycle.a");
+        fs::write(&cycle, thin_archive("alias.a", 68))?;
+        fs::hard_link(&cycle, root.join("alias.a"))?;
+        assert!(Identity::read(&cycle).is_err());
+        assert!(discover("cycle.a").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deeply_nested_script_includes_and_input_lists_keep_search_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let depth = 1024;
+        fs::create_dir(root.join("selected"))?;
+        fs::write(root.join("selected/libwanted.a"), b"!<arch>\n")?;
+        for index in 0..depth {
+            let name = root.join(format!("s{index:04}.ld"));
+            let body = if index + 1 == depth {
+                format!(
+                    "SEARCH_DIR(selected) INPUT ( {} -lwanted {} )",
+                    "AS_NEEDED ( ".repeat(4096),
+                    ") ".repeat(4096)
+                )
+            } else {
+                format!("INCLUDE s{:04}.ld", index + 1)
+            };
+            fs::write(name, body)?;
+        }
+        let closure = LinkClosure::discover(
+            &words(&["-T", "s0000.ld"]),
+            root,
+            LinkerSearch::default(),
+            &|p| Ok(p.to_owned()),
+            &|_| false,
+        )?;
+        assert_eq!(closure.paths.scripts.len(), depth);
+        assert!(closure.files.contains(&root.join("selected/libwanted.a")));
+        assert_eq!(closure.files.len(), depth + 1);
+
+        fs::write(root.join("cycle.ld"), "INCLUDE alias.ld")?;
+        fs::hard_link(root.join("cycle.ld"), root.join("alias.ld"))?;
+        assert!(
+            LinkClosure::discover(
+                &words(&["-T", "cycle.ld"]),
+                root,
+                LinkerSearch::default(),
+                &|p| Ok(p.to_owned()),
+                &|_| false,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_script_is_visited_for_each_library_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("libscript.a"), b"INPUT ( -lwanted )")?;
+        fs::write(root.join("libwanted.a"), b"!<arch>\n")?;
+        fs::write(root.join("libwanted.so"), b"\x7fELF\0\0\0\0")?;
+        let closure = LinkClosure::discover(
+            &words(&["-L.", "-Bstatic", "-lscript", "-Bdynamic", "-lscript"]),
+            root,
+            LinkerSearch::default(),
+            &|p| Ok(p.to_owned()),
+            &|_| false,
+        )?;
+        assert_eq!(
+            closure.files,
+            ["libscript.a", "libwanted.a", "libwanted.so"]
+                .map(|name| root.join(name))
+                .into_iter()
+                .collect()
+        );
         Ok(())
     }
 
