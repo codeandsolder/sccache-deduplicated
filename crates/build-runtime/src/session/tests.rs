@@ -2517,6 +2517,37 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     let InputPoll::Demand { input, offer } = next else {
         bail!("missing second origin")
     };
+    // Lose the worker reservation while the scheduler still owns the
+    // old claim. Observation must never recreate that remote identity.
+    service.ingress.release(offer.ticket)?;
+    let error = upload_encoded(&service.ingress, offer.ticket, sender_b, blob, bytes)
+        .expect_err("retired offer cannot upload");
+    assert_eq!(
+        error.downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Expired)
+    );
+    let InputPoll::Demand {
+        input: replacement_demand,
+        offer: replacement,
+    } = run(service.poll_input(b, sender_b))?
+    else {
+        bail!("missing replacement offer")
+    };
+    assert_eq!(replacement_demand, input);
+    assert_ne!(replacement.ticket, offer.ticket);
+    assert_eq!(replacement.missing, [blob]);
+    for error in [
+        run(service.complete_input(b, sender_b, input, offer.ticket))
+            .expect_err("old commit cannot use replacement"),
+        run(service.renew_input(b, sender_b, input, offer.ticket))
+            .expect_err("old renewal cannot use replacement"),
+    ] {
+        assert_eq!(
+            error.downcast_ref::<NativeLeaseRejected>(),
+            Some(&NativeLeaseRejected::Expired)
+        );
+    }
+    let offer = replacement;
     upload_encoded(&service.ingress, offer.ticket, sender_b, blob, bytes)?;
     let InputPoll::Demand { offer: replay, .. } = run(service.poll_input(b, sender_b))? else {
         bail!("missing replay")

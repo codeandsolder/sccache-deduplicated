@@ -1608,6 +1608,17 @@ only after worker commit succeeds. Lazy backfill and original-package
 acquisition use peer-owned ingress and receiver-selected sources. The
 scheduler retains authorization, lease and catalog metadata only.
 
+Backfill observation refreshes an existing worker reservation and reports its
+currently missing stages; it never creates an absent reservation. An expired
+worker ticket is replaced under a new identity, and delayed commits or renewals
+for the old ticket cannot mutate the replacement. Interrupted transfers may
+resume against a still-live offer, while a definitive expiry requires a new
+offer before reopening source bytes. Generic operation conflicts and deterministic
+local I/O failures are terminal, not evidence that an offer is stale. An origin
+re-observes the missing-stage set after an uncertain acknowledgement and skips
+already staged bytes. Retry backoff persists across replacements until an actual
+stage or demand advances, within the original action deadline.
+
 ### Multi-interface measurement and route selection
 
 The transport tests reachability using authenticated lightweight probes;

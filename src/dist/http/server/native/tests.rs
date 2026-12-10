@@ -337,15 +337,19 @@ impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
                 }
                 _ => {}
             }
-            let transport = self.transport(worker)?;
-            let response = transport
-                .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
-                .header("Content-Type", "application/octet-stream")
-                .body(codec().serialize(&request)?)
-                .send()
-                .await?
-                .error_for_status()?;
-            crate::dist::native::decode_response_async(response, 1024 * 1024).await
+            async {
+                let transport = self.transport(worker)?;
+                let response = transport
+                    .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
+                    .header("Content-Type", "application/octet-stream")
+                    .body(codec().serialize(&request)?)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                crate::dist::native::decode_response_async(response, 1024 * 1024).await
+            }
+            .await
+            .map_err(crate::dist::native::classify_worker_ingress_error)
         })
     }
 }
@@ -3703,6 +3707,29 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
                 blob: missing
             }
         );
+        // A worker-side lease can disappear while the scheduler's last
+        // positive proof is still live. The origin receives a real HTTP
+        // 410, then the scheduler must observe expiry and issue a new ticket.
+        url.ingress.release(offer.ticket)?;
+        let error = client
+            .upload_origin_input(&offer, missing, Cursor::new(&bytes))
+            .expect_err("retired worker ticket must reject the upload");
+        assert!(crate::dist::native::lease_revoked(&error));
+        let InputPoll::Demand {
+            input: replacement_demand,
+            offer: replacement,
+        } = client.wait_input_for_test(ticket)?
+        else {
+            anyhow::bail!("missing replacement origin input");
+        };
+        assert_eq!(replacement_demand, input);
+        assert_ne!(replacement.ticket, offer.ticket);
+        assert_eq!(replacement.missing, [missing]);
+        let error = client
+            .complete_input(ticket, input, offer.ticket)
+            .expect_err("old origin commit must not affect the replacement");
+        assert!(crate::dist::native::lease_revoked(&error));
+        let offer = replacement;
         let before = network
             .snapshot()
             .receive
@@ -3711,6 +3738,18 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             .map(|peer| peer.body_bytes)
             .sum::<u64>();
         client.upload_origin_input(&offer, missing, Cursor::new(&bytes))?;
+        // A lost body acknowledgement can be recovered by observation
+        // without reopening or transferring the verified stage.
+        let InputPoll::Demand {
+            input: replay,
+            offer: observed,
+        } = client.wait_input_for_test(ticket)?
+        else {
+            anyhow::bail!("missing staged input observation");
+        };
+        assert_eq!(replay, input);
+        assert_eq!(observed.ticket, offer.ticket);
+        assert!(observed.missing.is_empty());
         client.complete_input(ticket, input, offer.ticket)?;
         let mut actual = Vec::new();
         url.worker_store
@@ -3753,6 +3792,86 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         );
         assert_eq!(client.wait_input_for_test(ticket)?, InputPoll::Complete);
         worker.fail(ticket)?;
+        client.close(ticket)?;
+        Ok(())
+    })
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn origin_supply_reopens_only_after_observing_replacement_offer() -> Result<()> {
+    use crate::build_runtime::wire::{InputDemand, InputPoll};
+    use std::time::Instant;
+    with_native_service(|endpoint, _, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let bytes = b"immutable origin payload";
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let unused = BlobRef {
+            id: ContentId::of(b"unused"),
+            size: 6,
+        };
+        let (ticket, tree, spec) = admit_lazy_input_fixture(&client, blob, unused)?;
+        assert!(matches!(
+            client.schedule(ticket, spec)?,
+            ScheduleReply::Assigned(_)
+        ));
+        let read = worker.open_tree(ticket, tree)?;
+        verify_pending_prefetch(endpoint, read.ticket, blob)?;
+        let InputPoll::Demand { input, offer } = client.wait_input_for_test(ticket)? else {
+            anyhow::bail!("missing initial offer");
+        };
+        assert_eq!(input, InputDemand { tree, blob });
+        let content_tree = NativeStore::blob_retention_manifest(blob)?.id()?;
+        // Simulate the worker finishing its ordinary local pin and staging
+        // barrier once the origin has committed actual bytes.
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        let mut opened = 0;
+        std::thread::scope(|scope| {
+            let finished = scope.spawn(|| -> Result<()> {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !cancelled.is_cancelled() && Instant::now() < deadline {
+                    if let Some(pin) = endpoint.worker_store.lookup_tree(content_tree)? {
+                        worker.inputs_staged(ticket)?;
+                        drop(pin);
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                anyhow::bail!("origin input never reached worker")
+            });
+            let result = client.supply_test_input(ticket, tree, |demand| {
+                assert_eq!(demand, input);
+                opened += 1;
+                if opened == 1 {
+                    // The initial observation is valid, then the worker
+                    // loses that reservation before the first source upload.
+                    endpoint.ingress.release(offer.ticket)?;
+                }
+                Ok(Box::new(Cursor::new(bytes)))
+            });
+            cancelled.cancel();
+            let staged = finished
+                .join()
+                .map_err(|_| anyhow::anyhow!("worker input fixture panicked"))?;
+            result?;
+            staged
+        })?;
+        assert_eq!(
+            opened, 2,
+            "one reopen is needed for the distinct worker reservation"
+        );
+        let mut actual = Vec::new();
+        endpoint
+            .worker_store
+            .open_available_blob(blob)?
+            .context("missing backfilled content")?
+            .read_to_end(&mut actual)?;
+        assert_eq!(actual, bytes);
+        worker.close(read.ticket)?;
         client.close(ticket)?;
         Ok(())
     })
