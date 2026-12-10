@@ -665,7 +665,10 @@ pub(crate) fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
     };
     let mut policy = ResolutionPolicy::ordinary(follow);
     if let LookupKind::Open {
-        resolve, boundary, ..
+        resolve,
+        boundary,
+        absolute_operand,
+        ..
     } = kind
     {
         ensure!(
@@ -684,7 +687,11 @@ pub(crate) fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
             != 0;
         policy.boundary = match boundary {
             Some(path) if resolve & libc::RESOLVE_IN_ROOT != 0 => Some(Boundary::Rooted(path)),
-            Some(path) if resolve & libc::RESOLVE_BENEATH != 0 => Some(Boundary::Beneath(path)),
+            Some(path) if resolve & libc::RESOLVE_BENEATH != 0 => Some(if *absolute_operand {
+                Boundary::BeneathAbsolute(path)
+            } else {
+                Boundary::Beneath(path)
+            }),
             None if resolve & (libc::RESOLVE_IN_ROOT | libc::RESOLVE_BENEATH) == 0 => None,
             _ => anyhow::bail!("invalid openat2 boundary"),
         };
@@ -943,6 +950,7 @@ mod tests {
                 flags: u64::try_from(flags)?,
                 resolve: 0,
                 boundary: None,
+                absolute_operand: false,
             },
             outcome,
             kernel_entries: BTreeMap::new(),

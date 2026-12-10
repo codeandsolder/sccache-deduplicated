@@ -94,6 +94,8 @@ pub type ManifestLookup<'a> = NamespaceLookup<ManifestObject<'a>>;
 pub enum Boundary<'a> {
     Rooted(&'a BuildPath),
     Beneath(&'a BuildPath),
+    /// An absolute operand is prohibited by BENEATH before traversal.
+    BeneathAbsolute(&'a BuildPath),
 }
 
 #[derive(Clone, Copy)]
@@ -302,6 +304,9 @@ pub fn resolve_path<T: NamespaceEntry>(
     let root = BuildPath::new(b"/".to_vec())?;
     let boundary = match policy.boundary {
         Some(Boundary::Rooted(path) | Boundary::Beneath(path)) => path,
+        Some(Boundary::BeneathAbsolute(path)) => {
+            return Ok(failed(path.clone(), LookupFailure::BoundaryEscape, false));
+        }
         None => &root,
     };
     let Some(relative) = path.as_bytes().strip_prefix(boundary.as_bytes()) else {
@@ -481,6 +486,25 @@ mod tests {
                 }
             ));
         }
+        // A genuine absolute pathname is not a descriptor-relative
+        // operand, even when both refer to the exact same file.
+        assert!(matches!(
+            lookup(b"/base/inside", beneath)?,
+            NamespaceLookup::Present { .. }
+        ));
+        assert!(matches!(
+            lookup(
+                b"/base/inside",
+                ResolutionPolicy {
+                    boundary: Some(Boundary::BeneathAbsolute(&base)),
+                    ..beneath
+                }
+            )?,
+            NamespaceLookup::Failed {
+                reason: LookupFailure::BoundaryEscape,
+                ..
+            }
+        ));
         let no_links = ResolutionPolicy {
             no_symlinks: true,
             ..rooted

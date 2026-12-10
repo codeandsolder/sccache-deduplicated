@@ -38,6 +38,9 @@ pub enum LookupKind {
         resolve: u64,
         /// Canonical dirfd used by openat2's `IN_ROOT`/`BENEATH` lookup.
         boundary: Option<crate::BuildPath>,
+        /// The unrebased operand was absolute. BENEATH rejects it even
+        /// when its spelling happens to be inside the descriptor root.
+        absolute_operand: bool,
     },
     Metadata {
         flags: u64,

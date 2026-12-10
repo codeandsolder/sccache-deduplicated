@@ -135,14 +135,15 @@ fn openat2_path(
     pid: Pid,
     path: PathArgument,
     resolve: u64,
-) -> Result<(Option<PathBuf>, Option<BuildPath>)> {
+) -> Result<(Option<PathBuf>, Option<BuildPath>, bool)> {
     if resolve & (libc::RESOLVE_IN_ROOT | libc::RESOLVE_BENEATH) == 0 {
-        return Ok((path.resolve(pid)?, None));
+        return Ok((path.resolve(pid)?, None, false));
     }
     let PathArgument::Name { dir, address } = path else {
         anyhow::bail!("openat2 requires a pathname");
     };
     let name = super::read_path(pid, address)?;
+    let absolute_operand = name.is_absolute();
     let base = directory_descriptor(pid, dir)?;
     let boundary = BuildPath::new(base.as_os_str().as_bytes().to_vec())?;
     let path = if resolve & libc::RESOLVE_IN_ROOT != 0 && name.is_absolute() {
@@ -155,7 +156,7 @@ fn openat2_path(
     } else {
         base.join(name)
     };
-    Ok((Some(path), Some(boundary)))
+    Ok((Some(path), Some(boundary), absolute_operand))
 }
 
 fn lookup_kind(
@@ -165,12 +166,14 @@ fn lookup_kind(
     resolve: u64,
     flags: Option<u64>,
     boundary: Option<BuildPath>,
+    absolute_operand: bool,
 ) -> LookupKind {
     match operation {
         Operation::Open { .. } | Operation::OpenAt2 { .. } => LookupKind::Open {
             flags: flags.unwrap_or_default(),
             resolve,
             boundary,
+            absolute_operand,
         },
         Operation::Readlink { capacity, .. } => LookupKind::Readlink { capacity },
         Operation::Access { mode, flags, .. } => LookupKind::Access { mode, flags },
@@ -522,13 +525,15 @@ pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
                         .and_then(|address| read_bytes::<8>(pid, address).map(u64::from_ne_bytes)),
                     _ => Ok(0),
                 };
-                let (path, boundary) = match resolve
+                let (path, boundary, absolute_operand) = match resolve
                     .as_ref()
                     .map_err(|error| anyhow::anyhow!("{error:#}"))
                     .and_then(|resolve| openat2_path(pid, operation.path(), *resolve))
                 {
-                    Ok((path, boundary)) => (Ok(path), boundary),
-                    Err(error) => (Err(error), None),
+                    Ok((path, boundary, absolute_operand)) => {
+                        (Ok(path), boundary, absolute_operand)
+                    }
+                    Err(error) => (Err(error), None, false),
                 };
                 let kind = lookup_kind(
                     operation,
@@ -537,6 +542,7 @@ pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
                     resolve.unwrap_or_default(),
                     flags.as_ref().ok().copied().flatten(),
                     boundary,
+                    absolute_operand,
                 );
                 (operation, path, flags, CallKind::Lookup(kind))
             },
