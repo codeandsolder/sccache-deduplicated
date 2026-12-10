@@ -33,6 +33,7 @@ enum Operand {
     Library(OsString, LibraryMode),
     Script(PathBuf, LibraryMode),
     Search(PathBuf),
+    NoStandardLibraries,
     OpaqueFile(PathBuf),
     Plugin(OsString),
     SymbolsOrDirectory(PathBuf, LibraryMode),
@@ -141,6 +142,7 @@ pub(super) struct BfdOutputFormat {
 pub(super) struct LinkerSearch {
     pub default_paths: Vec<PathBuf>,
     pub output_format: Option<BfdOutputFormat>,
+    pub script_directory: Option<std::sync::Arc<super::driver::BfdScriptDirectory>>,
     pub bfd: bool,
     pub information: InformationOptions,
     pub coff: bool,
@@ -678,6 +680,8 @@ impl CommandInputs {
             } else if let Some(emulation) = value(arg, b"--emulation", Some(b"-m"), &mut pending)? {
                 result.observes_archive_layout |= !emulation.as_bytes().starts_with(b"elf");
                 result.emulation = Some(emulation);
+            } else if matches!(arg, b"-nostdlib" | b"--nostdlib") {
+                result.operands.push(Operand::NoStandardLibraries);
             } else if let Some(path) =
                 path_value(arg, b"--library-path", Some(b"-L"), &mut pending, false)?
             {
@@ -980,7 +984,7 @@ impl LinkPaths {
             | Operand::Script(path, _)
             | Operand::OpaqueFile(path)
             | Operand::SymbolsOrDirectory(path, _) => self.observe(cwd, path),
-            Operand::Library(..) | Operand::Search(_) => {}
+            Operand::Library(..) | Operand::Search(_) | Operand::NoStandardLibraries => {}
             // Plugin lookup belongs to the host loader. Only an absolute
             // compiler-selected built-in plugin can participate in relocation;
             // the caller proves that separately against the driver query.
@@ -1148,11 +1152,21 @@ enum Compatibility {
     InspectThenSkip,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchOrigin {
+    CommandLine,
+    Script,
+}
+
 struct Resolver<'a> {
     cwd: &'a Path,
     physical: &'a dyn Fn(&Path) -> Result<PathBuf>,
     virtual_file: &'a dyn Fn(&Path) -> bool,
     search: Vec<PathBuf>,
+    // BFD's DT_NEEDED fallback visits non-command-line entries only.
+    // Keep this order independently of deduplication for ordinary -l.
+    implicit_search: Vec<PathBuf>,
+    standard_libraries: bool,
     sysroot: Option<PathBuf>,
     closure: LinkClosure,
     visited: BTreeSet<FileVisit>,
@@ -1277,6 +1291,8 @@ impl LinkClosure {
             physical,
             virtual_file,
             search: Vec::new(),
+            implicit_search: Vec::new(),
+            standard_libraries: true,
             sysroot,
             closure: Self {
                 files: BTreeSet::new(),
@@ -1325,9 +1341,21 @@ impl Resolver<'_> {
         // actual input entries are processed after command parsing. LLD
         // precollects every -L and parses scripts with the inputs.
         let mut explicit = BTreeMap::new();
+        // LLD treats --nostdlib as a global policy. BFD applies it
+        // while parsing argv, without removing earlier SEARCH_DIRs.
+        if !self.bfd
+            && operands
+                .iter()
+                .any(|operand| matches!(operand, Operand::NoStandardLibraries))
+        {
+            self.standard_libraries = false;
+        }
         for (index, operand) in operands.iter().enumerate() {
             match operand {
-                Operand::Search(directory) => self.add_search(directory)?,
+                Operand::NoStandardLibraries => self.standard_libraries = false,
+                Operand::Search(directory) => {
+                    self.add_search(directory, SearchOrigin::CommandLine)?
+                }
                 Operand::Script(path, mode) if self.bfd => {
                     let visits = self.parse_explicit_script(path, *mode)?;
                     explicit.insert(index, visits);
@@ -1336,7 +1364,7 @@ impl Resolver<'_> {
             }
         }
         for directory in default_paths {
-            self.add_search(&directory)?;
+            self.add_search(&directory, SearchOrigin::Script)?;
         }
         self.infer_target(&operands)?;
         for response in response_files {
@@ -1371,7 +1399,7 @@ impl Resolver<'_> {
                 }
             }
             Operand::Library(name, mode) => self.traverse(Visit::Library { name, mode })?,
-            Operand::Search(_) => {}
+            Operand::Search(_) | Operand::NoStandardLibraries => {}
         }
         Ok(())
     }
@@ -1396,7 +1424,10 @@ impl Resolver<'_> {
         Ok(())
     }
 
-    fn add_search(&mut self, path: &Path) -> Result<()> {
+    fn add_search(&mut self, path: &Path, origin: SearchOrigin) -> Result<()> {
+        if origin == SearchOrigin::Script && !self.standard_libraries {
+            return Ok(());
+        }
         let bytes = path.as_os_str().as_bytes();
         let resolved = if let Some(rest) = bytes
             .strip_prefix(b"=")
@@ -1413,6 +1444,9 @@ impl Resolver<'_> {
             self.closure.paths.observe(self.cwd, &resolved);
         } else {
             self.closure.paths.observe(self.cwd, path);
+        }
+        if origin == SearchOrigin::Script && !self.implicit_search.contains(&resolved) {
+            self.implicit_search.push(resolved.clone());
         }
         if !self.search.contains(&resolved) {
             if (self.physical)(&resolved)?.is_dir() {
@@ -1463,6 +1497,32 @@ impl Resolver<'_> {
             }
         }
         bail!("linker input {} not found", path.display())
+    }
+
+    fn find_bfd_script(&self, path: &Path) -> Result<PathBuf> {
+        // Command scripts use literal lookup before library search, unlike
+        // absolute INPUT paths in a sysrooted script. BFD concatenates
+        // search directories even when the requested name starts with /.
+        let local = self.cwd.join(path);
+        if self.exists(&local)? {
+            return Ok(local);
+        }
+        let suffix = path.strip_prefix("/").unwrap_or(path);
+        for directory in &self.search {
+            let candidate = directory.join(suffix);
+            if self.exists(&candidate)? {
+                return Ok(candidate);
+            }
+        }
+        if let Some(query) = &self.configuration.script_directory
+            && let Some(directory) = query.directory()?
+        {
+            let candidate = directory.join(suffix);
+            if self.exists(&candidate)? {
+                return Ok(candidate);
+            }
+        }
+        bail!("linker script {} not found", path.display())
     }
 
     fn compatibility(&mut self, candidate: &Path) -> Result<Compatibility> {
@@ -1563,8 +1623,13 @@ impl Resolver<'_> {
                 mode,
             });
         }
+        let path = if force_script && self.bfd {
+            self.find_bfd_script(&path)?
+        } else {
+            self.find(&path, script)?
+        };
         Ok(Visit::Selected {
-            path: self.find(&path, script)?,
+            path,
             mode,
             force_script,
         })
@@ -1701,7 +1766,9 @@ impl Resolver<'_> {
                         });
                     }
                     ScriptInput::Library(name) => traversal.input(Visit::Library { name, mode }),
-                    ScriptInput::Search(directory) => self.add_search(&directory)?,
+                    ScriptInput::Search(directory) => {
+                        self.add_search(&directory, SearchOrigin::Script)?
+                    }
                 },
             }
         }
@@ -1730,9 +1797,10 @@ impl Resolver<'_> {
                 search.extend(self.configuration.ld_library_path.iter().cloned());
                 search.extend(info.runpath.as_ref().unwrap_or(&info.rpath).iter().cloned());
             }
-            // Default directories from the actual linker script, not a
-            // recursive library inventory. Explicit -L is not rpath-link.
-            search.extend(self.configuration.default_paths.iter().cloned());
+            // BFD searches every accepted non-command-line directory,
+            // including explicit scripts and sysroot-resolved SEARCH_DIR.
+            // An explicit -L alone is not rpath-link.
+            search.extend(self.implicit_search.iter().cloned());
             let search = search
                 .into_iter()
                 .map(|directory| expand_runtime_path(&directory, &path, info.identity))
@@ -2367,6 +2435,43 @@ mod tests {
                 .files
                 .contains(&root.join("second/inc.ld"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn nostdlib_respects_linker_specific_script_search_phase() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for name in ["script", "command", "default"] {
+            fs::create_dir(root.join(name))?;
+            fs::write(root.join(name).join("libwanted.a"), b"!<arch>\n")?;
+        }
+        fs::write(root.join("search.ld"), b"SEARCH_DIR(script)")?;
+        let discover = |bfd, args: &[&str]| {
+            LinkClosure::discover(
+                &words(args),
+                root,
+                LinkerSearch {
+                    bfd,
+                    default_paths: vec!["default".into()],
+                    ..LinkerSearch::default()
+                },
+                &|p| Ok(p.to_owned()),
+                &|_| false,
+            )
+        };
+        let before = ["-T", "search.ld", "-nostdlib", "-Lcommand", "-lwanted"];
+        let after = ["-nostdlib", "-T", "search.ld", "-Lcommand", "-lwanted"];
+        let observed = discover(true, &before)?;
+        assert!(observed.files.contains(&root.join("script/libwanted.a")));
+        for (bfd, args) in [(true, &after), (false, &before), (false, &after)] {
+            let observed = discover(bfd, args)?;
+            assert!(observed.files.contains(&root.join("command/libwanted.a")));
+            assert!(!observed.files.contains(&root.join("script/libwanted.a")));
+            assert!(!observed.directories.contains(&root.join("default")));
+        }
+        assert!(discover(true, &["-nostdlib", "-lwanted"]).is_err());
+        assert!(discover(false, &["-nostdlib", "-lwanted"]).is_err());
         Ok(())
     }
 

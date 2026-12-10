@@ -7,6 +7,7 @@ use std::{
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -301,6 +302,101 @@ fn query_version(
         String::from_utf8_lossy(&version.stderr)
     );
     Ok(version.stdout)
+}
+
+/// GNU ld searches its compiled-in script directory *after* normal
+/// library directories. Discover it lazily from the selected executable,
+/// not from a guessed installation layout or a host directory inventory.
+pub(super) struct BfdScriptDirectory {
+    linker: PathBuf,
+    cwd: PathBuf,
+    environment: BTreeMap<OsString, OsString>,
+    paths: crate::dist::PathTransformer,
+    selected: OnceLock<Option<PathBuf>>,
+}
+
+impl BfdScriptDirectory {
+    fn new(
+        linker: PathBuf,
+        cwd: PathBuf,
+        environment: BTreeMap<OsString, OsString>,
+        paths: crate::dist::PathTransformer,
+    ) -> Self {
+        Self {
+            linker,
+            cwd,
+            environment,
+            paths,
+            selected: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn directory(&self) -> Result<Option<&Path>> {
+        if let Some(selected) = self.selected.get() {
+            return Ok(selected.as_deref());
+        }
+        let private = tempfile::Builder::new()
+            .prefix("sccache-bfd-script-probe-")
+            .tempdir()?;
+        let absent = private.path().join("absent.ld");
+        // An absolute nonexistent name is first attempted literally, then
+        // concatenated to the built-in directory by BFD. It cannot reach
+        // linker execution. Force only the diagnostic locale; preserve
+        // the loader environment and working directory of the real tool.
+        let output = Command::new(&self.linker)
+            .current_dir(&self.cwd)
+            .env_clear()
+            .envs(&self.environment)
+            .env("LC_ALL", "C")
+            .arg("--verbose")
+            .arg("-T")
+            .arg(&absent)
+            .output()?;
+        ensure!(
+            !output.status.success(),
+            "BFD missing-script probe unexpectedly succeeded"
+        );
+        let directory = script_probe_directory(&output.stdout, &absent)?
+            .map(|path| {
+                self.paths
+                    .logical_absolute_path(&path)
+                    .map(PathBuf::from)
+                    .context("unrepresentable BFD script directory")
+            })
+            .transpose()?;
+        // A plan may reuse this query across multiple closure proofs.
+        // Concurrent observations must agree rather than overwrite it.
+        let selected = self.selected.get_or_init(|| directory.clone());
+        ensure!(
+            *selected == directory,
+            "BFD script directory changed during planning"
+        );
+        Ok(selected.as_deref())
+    }
+}
+
+fn script_probe_directory(stdout: &[u8], absent: &Path) -> Result<Option<PathBuf>> {
+    const PREFIX: &[u8] = b"cannot find script file ";
+    let raw = [PREFIX, absent.as_os_str().as_bytes(), b"\n"].concat();
+    let offset = memchr::memmem::find(stdout, &raw)
+        .context("BFD missing-script probe did not report the raw filename")?;
+    let remaining = &stdout[offset + raw.len()..];
+    if remaining.is_empty() {
+        return Ok(None);
+    }
+    let suffix = [b"/".as_slice(), absent.as_os_str().as_bytes(), b"\n"].concat();
+    // Strip the entire unique probe operand instead of splitting lines:
+    // installation paths themselves can contain whitespace/newlines.
+    let directory = remaining
+        .strip_prefix(PREFIX)
+        .and_then(|bytes| bytes.strip_suffix(suffix.as_slice()))
+        .context("unrecognized BFD script directory trace")?;
+    let directory = PathBuf::from(OsStr::from_bytes(directory));
+    ensure!(
+        directory.is_absolute(),
+        "BFD script directory is not absolute"
+    );
+    Ok(Some(directory))
 }
 
 pub(super) struct DriverPlan {
@@ -1072,6 +1168,14 @@ impl DriverPlan {
                 PluginLoader::Deferred => closure::InformationOptions::Unknown,
             }
         };
+        let script_directory = bfd.then(|| {
+            Arc::new(BfdScriptDirectory::new(
+                linker.clone(),
+                cwd,
+                environment,
+                input.transformer.fork_layout(),
+            ))
+        });
         Ok(Self {
             executable,
             arguments,
@@ -1085,6 +1189,7 @@ impl DriverPlan {
             search: closure::LinkerSearch {
                 default_paths: default_search,
                 output_format,
+                script_directory,
                 bfd,
                 information,
                 coff,
@@ -1206,6 +1311,93 @@ fn gnu_linker_defaults(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bfd_script_directory_trace_preserves_raw_paths_and_absence() -> Result<()> {
+        let absent = Path::new("/tmp/private-probe/absent.ld");
+        let prefix = b"GNU ld test\ncannot find script file /tmp/private-probe/absent.ld\n";
+        assert_eq!(script_probe_directory(prefix, absent)?, None);
+        let output = [
+            prefix.as_slice(),
+            b"cannot find script file /custom path/line\nbreak//tmp/private-probe/absent.ld\n",
+        ]
+        .concat();
+        assert_eq!(
+            script_probe_directory(&output, absent)?,
+            Some(PathBuf::from("/custom path/line\nbreak"))
+        );
+        assert!(script_probe_directory(b"unrelated failure", absent).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed GNU ld and its script directory"]
+    fn installed_bfd_script_search_matches_verbose_open() -> Result<()> {
+        let linker = which::which("ld")?;
+        let version = Command::new(&linker).arg("--version").output()?;
+        ensure!(
+            version.stdout.starts_with(b"GNU ld"),
+            "test requires GNU ld"
+        );
+        let cwd = tempfile::tempdir()?;
+        let environment = std::env::vars_os().collect::<BTreeMap<_, _>>();
+        let query = Arc::new(BfdScriptDirectory::new(
+            linker.clone(),
+            cwd.path().to_owned(),
+            environment.clone(),
+            crate::dist::PathTransformer::new(),
+        ));
+        let Some(directory) = query.directory()? else {
+            // Some installations provide internal scripts only.
+            return Ok(());
+        };
+        let script = std::fs::read_dir(directory.join("ldscripts"))?
+            .filter_map(std::result::Result::ok)
+            .find(|entry| entry.path().extension().is_some_and(|ext| ext == "x"))
+            .context("no installed default script")?
+            .path();
+        let name = script.strip_prefix(directory)?;
+        let result = Command::new(linker)
+            .current_dir(cwd.path())
+            .env_clear()
+            .envs(environment)
+            .env("LC_ALL", "C")
+            .arg("--verbose")
+            .arg("-T")
+            .arg(name)
+            .output()?;
+        let expected = [
+            b"opened script file ".as_slice(),
+            script.as_os_str().as_bytes(),
+            b"\n",
+        ]
+        .concat();
+        assert!(memchr::memmem::find(&result.stdout, &expected).is_some());
+        // The resolver must actually select the same path; an earlier
+        // working-directory script must take precedence over this query.
+        let args = ["-T".into(), name.as_os_str().to_owned()];
+        let discover = || {
+            closure::LinkClosure::discover(
+                &args,
+                cwd.path(),
+                closure::LinkerSearch {
+                    bfd: true,
+                    script_directory: Some(Arc::clone(&query)),
+                    ..closure::LinkerSearch::default()
+                },
+                &|path| Ok(path.to_owned()),
+                &|_| false,
+            )
+        };
+        assert!(discover()?.files.contains(&script));
+        let local = cwd.path().join(name);
+        std::fs::create_dir_all(local.parent().context("script fixture has no parent")?)?;
+        std::fs::write(&local, b"/* local script */")?;
+        let observed = discover()?;
+        assert!(observed.files.contains(&local));
+        assert!(!observed.files.contains(&script));
+        Ok(())
+    }
 
     #[test]
     fn coff_grammar_follows_the_selected_linker_not_the_host() {
