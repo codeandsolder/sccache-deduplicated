@@ -814,6 +814,16 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         test_support::fixture(root)?;
+        fs::create_dir_all(root.join(".config"))?;
+        fs::write(
+            root.join(".config/nextest.toml"),
+            "experimental = ['benchmarks']",
+        )?;
+        fs::create_dir_all(root.join("app/benches"))?;
+        fs::write(
+            root.join("app/benches/sample.rs"),
+            r#"fn main() { panic!("must not execute"); }"#,
+        )?;
         let archive = root.join("tests.tar.zst");
         let archive_arg = archive.to_str().context("non-Unicode fixture archive")?;
         for (command, options, expected) in [
@@ -829,10 +839,17 @@ mod tests {
                     "extra",
                     "--max-fail",
                     "2",
+                    "--config",
+                    "sccache-runtime.packages=['ripgrep']",
                     "--",
                     "--nocapture",
                 ],
-                vec!["libdev-dev", "liboptional-dev"],
+                vec!["libdev-dev", "liboptional-dev", "ripgrep"],
+            ),
+            (
+                "bench",
+                vec!["--bench", "sample", "--no-run"],
+                vec!["libdev-dev"],
             ),
             (
                 "list",
