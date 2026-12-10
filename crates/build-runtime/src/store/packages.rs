@@ -174,16 +174,9 @@ impl PackageArchiveLease {
     /// # Errors
     /// Returns an error for an unavailable archive or filesystem failure.
     pub fn open_file(&self) -> Result<std::fs::File> {
-        self.tree
-            .inner
-            .check_blob(self.archive.blob.id, self.archive.blob.size)?;
-        let file = File::open(self.tree.inner.blob_path(self.archive.blob.id))?;
-        let mut decoded = crate::BlobReader::open(
-            file.try_clone()?,
-            self.tree.inner.blob_encoding(self.archive.blob.id)?,
-        )?;
+        let (mut decoded, _) = self.tree.inner.open_reference(self.archive.blob)?;
         if !decoded.is_encoded() {
-            return Ok(file);
+            return Ok(decoded.into_file());
         }
         // CAS identity is the original byte hash, independent of physical encoding.
         // A generated blob may have been stored under the same digest earlier.

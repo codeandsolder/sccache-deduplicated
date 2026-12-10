@@ -48,16 +48,12 @@ impl NativeStore {
         let mut linked = BTreeMap::new();
         let mut staged = Vec::new();
         for (&id, &size) in blobs {
-            let encoding = seed.physical_encoding(id)?;
+            let (file, encoding) = seed.open_physical(id)?;
             if same_filesystem && encoding == Self::physical_encoding() {
-                let allocated = allocation::bytes(&seed.open_file(id)?.metadata()?)?;
+                let allocated = allocation::bytes(&file.metadata()?)?;
                 linked.insert(id, (size, encoding, allocated));
             } else {
-                staged.push(self.stage_expected_physical(
-                    BlobRef { id, size },
-                    encoding,
-                    seed.open_file(id)?,
-                )?);
+                staged.push(self.stage_expected_physical(BlobRef { id, size }, encoding, file)?);
             }
         }
         let (linked_bytes, linked_allocated) = linked.values().try_fold(
@@ -90,7 +86,8 @@ impl NativeStore {
             let temporary = tempfile::tempdir_in(self.root().join("staging"))?;
             let link = temporary.path().join("blob");
             for (&blob, (size, encoding, allocated)) in &linked {
-                let measured = link_verified_blob(self, seed, blob, &link, &mut publication)?;
+                let measured =
+                    link_verified_blob(self, seed, blob, *encoding, &link, &mut publication)?;
                 ensure!(
                     measured == *allocated,
                     "seed allocation changed during linking"
@@ -121,6 +118,7 @@ fn link_verified_blob(
     store: &NativeStore,
     seed: &TreeLease,
     id: ContentId,
+    expected_encoding: crate::BlobEncoding,
     link: &std::path::Path,
     publication: &mut Publication,
 ) -> Result<u64> {
@@ -129,7 +127,11 @@ fn link_verified_blob(
     let directory = destination
         .parent()
         .context("missing seed blob directory")?;
-    let file = seed.open_file(id)?;
+    let (file, encoding) = seed.open_physical(id)?;
+    ensure!(
+        encoding == expected_encoding,
+        "seed blob encoding changed during linking"
+    );
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file()

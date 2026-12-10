@@ -275,14 +275,15 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
             blob.verify(final_blob)
                 .context("early artifact bytes changed before producer completion")?;
             // Content ingested by this capture uses the canonical encoding.
+            let (file, encoding) = retained.lease.open_physical(blob.id)?;
             ensure!(
-                retained.lease.physical_encoding(blob.id)? == NativeStore::physical_encoding(),
+                encoding == NativeStore::physical_encoding(),
                 "early artifact encoding mismatch"
             );
             capture
                 .files
                 .entry(blob.id)
-                .or_insert(Arc::new(retained.lease.open_file(blob.id)?));
+                .or_insert_with(|| Arc::new(file));
             capture.remaining -= blob.size;
             verified
                 .artifacts

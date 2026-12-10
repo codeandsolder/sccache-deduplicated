@@ -8,6 +8,14 @@ The driver receives `--sccache-clippy-metadata PATH`. Its input is included in c
 
 `build RUST_SOURCE_CHECKOUT RUSTUP_TOOLCHAIN SCRATCH_DIRECTORY ABSENT_OUTPUT_DIRECTORY` creates a standalone driver bundle through the managed Cargo launcher. It verifies the pinned Rust revision and toolchain commit, extracts the upstream Clippy sources into a temporary directory, applies `driver.patch`, copies the shared schema, and uses the checked-in standalone `Cargo.lock` (seeded from the pinned upstream Rust lockfile; independent security updates are resolved with Cargo against the extracted Clippy manifests). It builds with the installation-relative ELF runpath and emits a checksummed driver, ELF metadata and build receipt. Temporary sources and target directories are removed. The selected Linux Rustup installation must contain the matching `rustc-dev` component and Cargo; it is not modified by the script.
 
+The detached lockfile must be resolved against the patched upstream manifests, not the repository root workspace. To update a dependency without compiling the driver, run:
+
+```sh
+contrib/codeandsolder/native-clippy/update-lock /path/to/pinned/rust /path/to/scratch -p url --precise 2.5.9
+```
+
+The update and build share `prepare-source`, including revision verification, patch application, and schema installation. The update verifies the complete locked Cargo metadata graph before atomically replacing the checked-in lockfile. Arguments after the scratch directory are forwarded to `cargo update`.
+
 `apply` is also available for developing against a checkout at the source commit derived from the native dated pin in `rust-toolchain.toml`. It applies the patch and copies the shared input schema.
 
 ## Installing and selecting the companion

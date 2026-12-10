@@ -103,9 +103,7 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for inconsistent indexed lengths or storage failures.
     pub fn open_available_blob(&self, blob: BlobRef) -> Result<Option<crate::BlobReader>> {
-        self.open_available_physical(blob)?
-            .map(|(file, encoding)| crate::BlobReader::open(file, encoding))
-            .transpose()
+        Ok(self.open_available_reader(blob)?.map(|(reader, _)| reader))
     }
 
     /// Open the indexed physical representation for exact CAS transport.
@@ -115,6 +113,15 @@ impl NativeStore {
         &self,
         blob: BlobRef,
     ) -> Result<Option<(File, crate::BlobEncoding)>> {
+        Ok(self
+            .open_available_reader(blob)?
+            .map(|(reader, encoding)| (reader.into_file(), encoding)))
+    }
+
+    fn open_available_reader(
+        &self,
+        blob: BlobRef,
+    ) -> Result<Option<(crate::BlobReader, crate::BlobEncoding)>> {
         let read = self.inner.db.begin_read()?;
         let live = read.open_table(super::BLOBS)?;
         let pending = read.open_table(super::PENDING_DELETIONS)?;
@@ -581,7 +588,16 @@ impl TreeLease {
     /// # Errors
     /// Returns an error for undeclared content or storage failure.
     pub fn open_file(&self, id: ContentId) -> Result<File> {
-        self.inner.open_declared(&self.blobs, id)
+        Ok(self.open_decoded(id)?.into_file())
+    }
+
+    /// Open declared physical content together with its indexed representation.
+    ///
+    /// # Errors
+    /// Returns an error for undeclared content, invalid payload or storage failure.
+    pub(crate) fn open_physical(&self, id: ContentId) -> Result<(File, crate::BlobEncoding)> {
+        let (reader, encoding) = self.inner.open_declared(&self.blobs, id)?;
+        Ok((reader.into_file(), encoding))
     }
 
     /// The immutable physical CAS encoding of a declared tree blob.
@@ -599,7 +615,7 @@ impl TreeLease {
     /// # Errors
     /// Returns an error for missing content or an invalid physical payload.
     pub fn open_decoded(&self, id: ContentId) -> Result<crate::BlobReader> {
-        crate::BlobReader::open(self.open_file(id)?, self.inner.blob_encoding(id)?)
+        Ok(self.inner.open_declared(&self.blobs, id)?.0)
     }
 
     /// Open an independent reader for content declared by this tree.
@@ -608,7 +624,7 @@ impl TreeLease {
     /// Returns an error for undeclared content or filesystem failure.
     pub fn open_blob(&self, id: ContentId) -> Result<impl Read + Seek + '_> {
         Ok(LeasedReader {
-            file: crate::BlobReader::open(self.open_file(id)?, self.inner.blob_encoding(id)?)?,
+            file: self.open_decoded(id)?,
             _lease: self,
         })
     }
