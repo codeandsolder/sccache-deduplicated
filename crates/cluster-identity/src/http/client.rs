@@ -1,13 +1,16 @@
 //! Enrollment client that authenticates the scheduler before sending a token.
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::SystemTime,
+};
 
-use anyhow::{Result, ensure};
-
+use anyhow::{Context, Result, ensure};
 use btls::x509::X509;
 use futures::TryStreamExt as _;
 use http::{
-    Uri,
+    HeaderMap, StatusCode, Uri, Version, header,
     uri::{Authority, PathAndQuery, Scheme},
 };
 use wreq::tls::{
@@ -15,8 +18,11 @@ use wreq::tls::{
     trust::{CertStore, Identity as HttpIdentity},
 };
 
-use super::{CODEC_PREFIX, CONTROL_LIMIT, ENROLL_CLIENT, ENROLL_WORKER, RENEW, codec};
-use crate::{EnrollmentRequest, EnrollmentResponse, Identity, PeerId, Role, TlsCredentials};
+use super::{CODEC_PREFIX, CONTROL_LIMIT, ENROLL_NODE, RENEW, codec};
+use crate::{
+    EnrollmentRequest, EnrollmentResponse, Identity, NetworkPath, PeerId, Role, TlsCredentials,
+    mesh::{Link, Mesh, PATH, PROTOCOL, RemotePeer},
+};
 
 // A single result batch can have eight independent HTTP/1.1 responses.
 // Retain that batch's connections for subsequent transfers rather than
@@ -28,6 +34,17 @@ const IDLE_CONNECTIONS_PER_ROUTE: usize = 8;
 pub struct ClusterHttpClient {
     client: wreq::Client,
     authority: Authority,
+    mesh: Option<MeshConnector>,
+}
+
+struct MeshConnector {
+    mesh: Arc<Mesh>,
+    peer: PeerId,
+    role: Role,
+    address: SocketAddr,
+    source: Option<IpAddr>,
+    expires: SystemTime,
+    dial: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -86,10 +103,6 @@ impl ClusterHttpClient {
         address: SocketAddr,
         source: Option<(IpAddr, Option<&str>)>,
     ) -> Result<Self> {
-        ensure!(
-            role != Role::Client,
-            "client-only identity has no TLS service"
-        );
         let name = role.tls_name(expected);
         let authority = format!("{name}:{}", address.port()).parse()?;
         let roots = CertStore::builder()
@@ -101,6 +114,7 @@ impl ClusterHttpClient {
             .tls_min_version(TlsVersion::TLS_1_3)
             .tls_max_version(TlsVersion::TLS_1_3)
             .http1_only()
+            .tls_info(true)
             .resolve(name, address)
             .no_proxy()
             .pool_max_idle_per_host(IDLE_CONNECTIONS_PER_ROUTE)
@@ -126,7 +140,112 @@ impl ClusterHttpClient {
             let _ = device;
         }
         let client = builder.build()?;
-        Ok(Self { client, authority })
+        let mesh = match trust {
+            Trust::Bootstrap(_) => None,
+            Trust::Member(credentials) => Some(MeshConnector {
+                mesh: credentials.mesh()?,
+                peer: expected,
+                role,
+                address,
+                source: source.map(|(ip, _)| ip),
+                expires: credentials.expires,
+                dial: tokio::sync::Mutex::new(()),
+            }),
+        };
+        Ok(Self {
+            client,
+            authority,
+            mesh,
+        })
+    }
+
+    /// Reuse or establish the authenticated duplex link for this interface pair.
+    /// # Errors
+    /// Returns an error if the route is unreachable or authentication fails.
+    pub async fn mesh_link(&self) -> Result<Arc<Link>> {
+        let connector = self
+            .mesh
+            .as_ref()
+            .context("enrollment transport cannot open mesh links")?;
+        let find = || {
+            connector.mesh.find(
+                connector.peer,
+                connector.role,
+                connector.address.ip(),
+                connector.source,
+            )
+        };
+        if let Some(link) = find() {
+            return Ok(link);
+        }
+        let _dial = connector.dial.lock().await;
+        if let Some(link) = find() {
+            return Ok(link);
+        }
+        tokio::time::timeout(
+            connector.mesh.policy.handshake,
+            self.connect_mesh(connector),
+        )
+        .await?
+    }
+
+    async fn connect_mesh(&self, connector: &MeshConnector) -> Result<Arc<Link>> {
+        let nonce = tokio_tungstenite::tungstenite::handshake::client::generate_key();
+        let reply = self
+            .request(http::Method::GET, PATH)?
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, nonce.as_str())
+            .header(header::SEC_WEBSOCKET_PROTOCOL, PROTOCOL)
+            .send()
+            .await?;
+        validate_mesh_upgrade(reply.status(), reply.version(), reply.headers(), &nonce)?;
+        let local = reply
+            .local_addr()
+            .context("missing local mesh socket address")?;
+        let remote = reply
+            .remote_addr()
+            .context("missing remote mesh socket address")?;
+        let peer_path = reply
+            .headers()
+            .get(super::PATH_HEADER)
+            .context("missing authenticated mesh path")?
+            .to_str()?
+            .parse()?;
+        let leaf = reply
+            .extensions()
+            .get::<wreq::tls::TlsInfo>()
+            .and_then(wreq::tls::TlsInfo::peer_certificate)
+            .context("missing mesh peer certificate")?;
+        let leaf = X509::from_der(leaf)?;
+        ensure!(
+            crate::authenticated_peer_role(&leaf)? == (connector.peer, connector.role),
+            "mesh TLS peer mismatch"
+        );
+        let remote_expiry = crate::tls::certificate_expiry(leaf.not_after())?;
+        let local_expiry = connector.expires;
+        connector
+            .mesh
+            .initiate(
+                tokio_tungstenite::WebSocketStream::from_raw_socket(
+                    reply.upgrade().await?,
+                    tokio_tungstenite::tungstenite::protocol::Role::Client,
+                    Some(super::mesh_upgrade::socket_config()),
+                )
+                .await,
+                RemotePeer {
+                    id: connector.peer,
+                    role: connector.role,
+                    local_path: NetworkPath::new(local.ip(), remote.ip()),
+                    remote_path: peer_path,
+                },
+                Arc::new(move || {
+                    let now = SystemTime::now();
+                    now < local_expiry && now < remote_expiry
+                }),
+            )
+            .await
     }
 
     /// Build an HTTPS request from an origin-form RPC path and the pinned authority.
@@ -145,6 +264,52 @@ impl ClusterHttpClient {
             .build()?;
         Ok(self.client.request(method, uri))
     }
+}
+
+// Wreq owns the authenticated HTTP connection; Tungstenite owns framing
+// after the checked upgrade. No second socket or TLS handshake is opened.
+fn validate_mesh_upgrade(
+    status: StatusCode,
+    version: Version,
+    headers: &HeaderMap,
+    nonce: &str,
+) -> Result<()> {
+    ensure!(
+        status == StatusCode::SWITCHING_PROTOCOLS && version == Version::HTTP_11,
+        "invalid mesh upgrade status or HTTP version"
+    );
+    ensure!(
+        headers.get_all(header::CONNECTION).iter().any(|value| {
+            value.to_str().is_ok_and(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+            })
+        }),
+        "mesh upgrade missing connection token"
+    );
+    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(nonce.as_bytes());
+    for (name, expected, ignore_case) in [
+        (header::UPGRADE, "websocket", true),
+        (header::SEC_WEBSOCKET_ACCEPT, accept.as_str(), false),
+        (header::SEC_WEBSOCKET_PROTOCOL, PROTOCOL, false),
+    ] {
+        let values = headers.get_all(name);
+        let mut values = values.iter();
+        ensure!(
+            values.next().is_some_and(|value| if ignore_case {
+                value.as_bytes().eq_ignore_ascii_case(expected.as_bytes())
+            } else {
+                value.as_bytes() == expected.as_bytes()
+            }) && values.next().is_none(),
+            "invalid mesh upgrade header"
+        );
+    }
+    ensure!(
+        !headers.contains_key(header::SEC_WEBSOCKET_EXTENSIONS),
+        "unexpected mesh WebSocket extension"
+    );
+    Ok(())
 }
 
 /// A client pinned to the cluster CA and expected scheduler public key.
@@ -194,8 +359,7 @@ impl EnrollmentClient {
         token: &str,
     ) -> Result<TlsCredentials> {
         let path = match role {
-            Role::Worker => ENROLL_WORKER,
-            Role::Client => ENROLL_CLIENT,
+            Role::Node => ENROLL_NODE,
             Role::Scheduler => anyhow::bail!("scheduler identity cannot be remotely enrolled"),
         };
         let request = self
@@ -259,10 +423,44 @@ mod tests {
     const BATCH_WIDTH: usize = 8;
 
     #[test]
+    fn mesh_upgrade_rejects_invalid_negotiation() -> Result<()> {
+        let nonce = "dGhlIHNhbXBsZSBub25jZQ==";
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONNECTION, "keep-alive, Upgrade".parse()?);
+        headers.insert(header::UPGRADE, "WebSocket".parse()?);
+        headers.insert(
+            header::SEC_WEBSOCKET_ACCEPT,
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".parse()?,
+        );
+        headers.insert(header::SEC_WEBSOCKET_PROTOCOL, PROTOCOL.parse()?);
+        let status = StatusCode::SWITCHING_PROTOCOLS;
+        let version = Version::HTTP_11;
+        validate_mesh_upgrade(status, version, &headers, nonce)?;
+        for (name, value) in [
+            (header::CONNECTION, "keep-alive"),
+            (header::UPGRADE, "h2c"),
+            (header::SEC_WEBSOCKET_ACCEPT, "incorrect"),
+            (header::SEC_WEBSOCKET_PROTOCOL, "other"),
+            (header::SEC_WEBSOCKET_EXTENSIONS, "permessage-deflate"),
+        ] {
+            let mut invalid = headers.clone();
+            invalid.insert(name, value.parse()?);
+            assert!(validate_mesh_upgrade(status, version, &invalid, nonce).is_err());
+        }
+        let mut invalid = headers.clone();
+        invalid.append(header::SEC_WEBSOCKET_PROTOCOL, PROTOCOL.parse()?);
+        assert!(validate_mesh_upgrade(status, version, &invalid, nonce).is_err());
+        assert!(validate_mesh_upgrade(StatusCode::OK, version, &headers, nonce).is_err());
+        assert!(validate_mesh_upgrade(status, Version::HTTP_10, &headers, nonce).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn pinned_request_rejects_foreign_authorities_and_userinfo() -> Result<()> {
         let transport = ClusterHttpClient {
             client: wreq::Client::builder().no_proxy().build()?,
             authority: "cluster.invalid:4226".parse()?,
+            mesh: None,
         };
         for path in [
             "//foreign.invalid/",
@@ -323,10 +521,7 @@ mod tests {
             ClusterListener::new(&credentials)?
         });
         let enrollment = Arc::new(SchedulerEnrollment::new(authority, |role, _, _, token| {
-            matches!(
-                (role, token),
-                (Role::Worker, "worker-token") | (Role::Client, "client-token")
-            )
+            matches!((role, token), (Role::Node, "worker-token"))
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -390,13 +585,13 @@ mod tests {
         let old_uri = Uri::builder()
             .scheme(Scheme::HTTPS)
             .authority(bootstrap.transport.authority.clone())
-            .path_and_query(ENROLL_CLIENT)
+            .path_and_query(ENROLL_NODE)
             .build()?;
         let legacy = bootstrap
             .transport
             .client
             .request(http::Method::POST, old_uri)
-            .bearer_auth("client-token")
+            .bearer_auth("worker-token")
             .body(codec().encode(&EnrollmentRequest::new(&identity)?)?)
             .send()
             .await?;
@@ -406,17 +601,17 @@ mod tests {
                 .enrollment
                 .authority()
                 .registry()
-                .is_active(identity.id()?, Role::Client)?
+                .is_active(identity.id()?, Role::Node)?
         );
         let credential = bootstrap
-            .enroll(identity, Role::Client, "client-token")
+            .enroll(identity, Role::Node, "worker-token")
             .await?;
         assert!(
             server
                 .enrollment
                 .authority()
                 .registry()
-                .is_active(credential.id()?, Role::Client)?
+                .is_active(credential.id()?, Role::Node)?
         );
         Ok(())
     }
@@ -429,7 +624,7 @@ mod tests {
         let (leaf, role) = server
             .enrollment
             .authority()
-            .enroll(&EnrollmentRequest::new(&identity)?, |_| Some(Role::Client))?
+            .enroll(&EnrollmentRequest::new(&identity)?, |_| Some(Role::Node))?
             .into_certificate()?;
         let credentials = TlsCredentials::new(identity, leaf, server.ca.clone(), role)?;
         let client =
@@ -459,7 +654,7 @@ mod tests {
 
     fn expired_leaf(ca: &ClusterCa, identity: Identity) -> Result<TlsCredentials> {
         use btls::{asn1::Asn1Time, hash::MessageDigest, sign::Signer};
-        let mut builder = ca.leaf_builder(&identity.request()?, Role::Worker, 7)?;
+        let mut builder = ca.leaf_builder(&identity.request()?, Role::Node, 7)?;
         builder.set_not_before(Asn1Time::from_unix(1)?.as_ref())?;
         builder.set_not_after(Asn1Time::from_unix(2)?.as_ref())?;
         let certificate = builder.sign(Signer::new_oneshot(MessageDigest::sha256(), &ca.key)?)?;
@@ -468,7 +663,7 @@ mod tests {
             expires: crate::tls::certificate_expiry(certificate.not_after())?,
             certificate,
             ca: ca.certificate().clone(),
-            role: Role::Worker,
+            role: Role::Node,
         })
     }
 
@@ -487,7 +682,7 @@ mod tests {
         let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
         let calls = Arc::new(AtomicUsize::new(0));
         let token_calls = Arc::clone(&calls);
-        let peer = PeerCredentials::open(config.clone(), server.address, Role::Worker, move || {
+        let peer = PeerCredentials::open(config.clone(), server.address, Role::Node, move || {
             token_calls.fetch_add(1, Ordering::Relaxed);
             Ok("worker-token".into())
         })
@@ -505,7 +700,7 @@ mod tests {
             open_identity(&config)?,
             &config.directory.join("leaf.der"),
             server.ca.clone(),
-            Role::Worker,
+            Role::Node,
         )?;
         assert_eq!(first.certificate.to_der()?, reloaded.certificate.to_der()?);
         peer.install_test_credential(expired_leaf(&ca, open_identity(&config)?)?)?;
@@ -525,7 +720,7 @@ mod tests {
         let (leaf, role) = server
             .enrollment
             .authority()
-            .enroll(&EnrollmentRequest::new(&identity)?, |_| Some(Role::Worker))?
+            .enroll(&EnrollmentRequest::new(&identity)?, |_| Some(Role::Node))?
             .into_certificate()?;
         let credentials = TlsCredentials::new(identity, leaf, server.ca.clone(), role)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -578,7 +773,7 @@ mod tests {
         let (leaf, role) = server
             .enrollment
             .authority()
-            .enroll(&request, |_| Some(Role::Worker))?
+            .enroll(&request, |_| Some(Role::Node))?
             .into_certificate()?;
         let credentials = TlsCredentials::new(identity, leaf, server.ca.clone(), role)?;
         let data =
@@ -600,7 +795,7 @@ mod tests {
             EnrollmentClient::new(&server.ca, server.id, server.address, Some(&credentials))?;
         assert!(
             enrolled
-                .renew(Identity::open(&key_path)?, Role::Worker)
+                .renew(Identity::open(&key_path)?, Role::Node)
                 .await
                 .is_err()
         );
@@ -621,9 +816,7 @@ mod tests {
         let server = server(directory.path(), false).await?;
         let bootstrap = EnrollmentClient::new(&server.ca, server.id, server.address, None)?;
         let worker = Identity::open(&directory.path().join("worker.pem"))?;
-        let credential = bootstrap
-            .enroll(worker, Role::Worker, "worker-token")
-            .await?;
+        let credential = bootstrap.enroll(worker, Role::Node, "worker-token").await?;
         let foreign = ClusterCa::open(&directory.path().join("foreign-ca.pem"))?;
         assert!(
             EnrollmentClient::new(
@@ -657,20 +850,18 @@ mod tests {
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
         assert!(
             bootstrap
-                .enroll(Identity::open(&key_path)?, Role::Worker, "client-token")
+                .enroll(Identity::open(&key_path)?, Role::Node, "client-token")
                 .await
                 .is_err()
         );
         let wrong_scheduler = EnrollmentClient::new(&server.ca, worker_id, server.address, None)?;
         assert!(
             wrong_scheduler
-                .enroll(Identity::open(&key_path)?, Role::Worker, "worker-token")
+                .enroll(Identity::open(&key_path)?, Role::Node, "worker-token")
                 .await
                 .is_err()
         );
-        let credential = bootstrap
-            .enroll(worker, Role::Worker, "worker-token")
-            .await?;
+        let credential = bootstrap.enroll(worker, Role::Node, "worker-token").await?;
         assert_eq!(credential.id()?, worker_id);
 
         credential.persist(&leaf_path)?;
@@ -678,7 +869,7 @@ mod tests {
             Identity::open(&key_path)?,
             &leaf_path,
             server.ca.clone(),
-            Role::Worker,
+            Role::Node,
         )?;
         assert!(!credential.renewal_due(std::time::Duration::from_secs(3600)));
         let enrolled =
@@ -691,9 +882,9 @@ mod tests {
             .error_for_status()?
             .text()
             .await?;
-        assert_eq!(probe, format!("{worker_id}:Worker"));
+        assert_eq!(probe, format!("{worker_id}:Node"));
         let renewed = enrolled
-            .renew(Identity::open(&key_path)?, Role::Worker)
+            .renew(Identity::open(&key_path)?, Role::Node)
             .await?;
         assert_eq!(renewed.id()?, worker_id);
         assert_ne!(
@@ -705,14 +896,14 @@ mod tests {
             enrolled
                 .renew(
                     Identity::open(&directory.path().join("other.pem"))?,
-                    Role::Worker
+                    Role::Node
                 )
                 .await
                 .is_err()
         );
         assert!(
             bootstrap
-                .enroll(Identity::open(&key_path)?, Role::Client, "client-token")
+                .enroll(Identity::open(&key_path)?, Role::Node, "client-token")
                 .await
                 .is_err()
         );
@@ -726,13 +917,13 @@ mod tests {
         assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
         assert!(
             enrolled
-                .renew(Identity::open(&key_path)?, Role::Worker)
+                .renew(Identity::open(&key_path)?, Role::Node)
                 .await
                 .is_err()
         );
         assert!(
             bootstrap
-                .enroll(Identity::open(&key_path)?, Role::Worker, "worker-token")
+                .enroll(Identity::open(&key_path)?, Role::Node, "worker-token")
                 .await
                 .is_err()
         );
@@ -790,7 +981,7 @@ mod worker_tests {
         let bound = ClusterHttpClient::new_bound(
             scheduler,
             worker_id,
-            Role::Worker,
+            Role::Node,
             first_addr,
             (source, Some("lo")),
         )?;
@@ -825,7 +1016,7 @@ mod worker_tests {
         let worker_id = worker.id()?;
         let worker_request = EnrollmentRequest::new(&worker)?;
         let (leaf, role) = authority
-            .enroll(&worker_request, |_| Some(Role::Worker))?
+            .enroll(&worker_request, |_| Some(Role::Node))?
             .into_certificate()?;
         let worker = TlsCredentials::new(worker, leaf, ca.clone(), role)?;
         let scheduler = Identity::open(&directory.path().join("scheduler.pem"))?;
@@ -840,7 +1031,7 @@ mod worker_tests {
         let second_addr = second.local_addr()?;
         let first_task = listen(first, Arc::clone(&tls), scheduler_id);
         let second_task = listen(second, Arc::clone(&tls), scheduler_id);
-        let first_path = ClusterHttpClient::new(&scheduler, worker_id, Role::Worker, first_addr)?;
+        let first_path = ClusterHttpClient::new(&scheduler, worker_id, Role::Node, first_addr)?;
         assert_eq!(
             first_path
                 .request(http::Method::GET, "/probe")?
@@ -854,13 +1045,13 @@ mod worker_tests {
         #[cfg(target_os = "linux")]
         verify_bound_route(&scheduler, worker_id, scheduler_id, first_addr).await?;
         let (renewed, role) = authority
-            .renew(&worker_request, worker_id, Role::Worker)?
+            .renew(&worker_request, worker_id, Role::Node)?
             .into_certificate()?;
         let renewed =
             TlsCredentials::new(Identity::open(&worker_path)?, renewed, ca.clone(), role)?;
         tls.reload(&renewed)?;
         assert!(tls.reload(&scheduler).is_err());
-        let second_path = ClusterHttpClient::new(&scheduler, worker_id, Role::Worker, second_addr)?;
+        let second_path = ClusterHttpClient::new(&scheduler, worker_id, Role::Node, second_addr)?;
         assert_eq!(
             second_path
                 .request(http::Method::GET, "/probe")?
@@ -876,8 +1067,7 @@ mod worker_tests {
                 .request(http::Method::GET, "//foreign.invalid/")
                 .is_err()
         );
-        let wrong_peer =
-            ClusterHttpClient::new(&scheduler, scheduler_id, Role::Worker, second_addr)?;
+        let wrong_peer = ClusterHttpClient::new(&scheduler, scheduler_id, Role::Node, second_addr)?;
         assert!(
             wrong_peer
                 .request(http::Method::GET, "/probe")?
@@ -888,7 +1078,7 @@ mod worker_tests {
         let anonymous = ClusterHttpClient::with_trust(
             Trust::Bootstrap(&ca),
             worker_id,
-            Role::Worker,
+            Role::Node,
             first_addr,
             None,
         )?;
@@ -899,7 +1089,7 @@ mod worker_tests {
                 .await
                 .is_err()
         );
-        let wrong_role = ClusterHttpClient::new(&renewed, worker_id, Role::Worker, first_addr)?;
+        let wrong_role = ClusterHttpClient::new(&renewed, worker_id, Role::Node, first_addr)?;
         assert_eq!(
             wrong_role
                 .request(http::Method::GET, "/probe")?

@@ -58,6 +58,7 @@ struct Delivered {
     staging_nanoseconds: u64,
     selected_bytes: u64,
     direct_bytes: u64,
+    local_bytes: u64,
     unique_blobs: u64,
 }
 
@@ -179,6 +180,7 @@ struct Metrics {
     selected_delivery_bytes: u128,
     local_reuse_bytes: u128,
     direct_delivery_bytes: u128,
+    local_cas_delivery_bytes: u128,
     delivered_unique_blobs: u128,
     delivery_staging_nanoseconds: u128,
     inputs_ready_seconds: Errors,
@@ -197,6 +199,7 @@ struct MetricSummary {
     selected_delivery_bytes: u128,
     local_reuse_bytes: u128,
     direct_delivery_bytes: u128,
+    local_cas_delivery_bytes: u128,
     delivered_unique_blobs: u128,
     delivery_staging_nanoseconds: u128,
     inputs_ready_seconds: ErrorSummary,
@@ -284,14 +287,18 @@ impl Metrics {
             selected.completion_seconds,
             delivery.actual_client_completion_seconds,
         )?;
-        let remote = delivery.direct_bytes;
+        let fetched = delivery
+            .direct_bytes
+            .checked_add(delivery.local_bytes)
+            .context("delivery size overflow")?;
         let local = delivery
             .selected_bytes
-            .checked_sub(remote)
+            .checked_sub(fetched)
             .context("delivery exceeds selected closure")?;
         self.selected_delivery_bytes += u128::from(delivery.selected_bytes);
         self.local_reuse_bytes += u128::from(local);
         self.direct_delivery_bytes += u128::from(delivery.direct_bytes);
+        self.local_cas_delivery_bytes += u128::from(delivery.local_bytes);
         self.delivered_unique_blobs += u128::from(delivery.unique_blobs);
         self.delivery_staging_nanoseconds += u128::from(delivery.staging_nanoseconds);
         Ok(())
@@ -304,6 +311,7 @@ impl Metrics {
             selected_delivery_bytes: self.selected_delivery_bytes,
             local_reuse_bytes: self.local_reuse_bytes,
             direct_delivery_bytes: self.direct_delivery_bytes,
+            local_cas_delivery_bytes: self.local_cas_delivery_bytes,
             delivered_unique_blobs: self.delivered_unique_blobs,
             delivery_staging_nanoseconds: self.delivery_staging_nanoseconds,
             inputs_ready_seconds: self.inputs_ready_seconds.summarize(),
@@ -406,7 +414,7 @@ mod tests {
         });
         let delivered = serde_json::json!({
             "kind": "delivered", "job": 1, "worker": worker, "actual_client_completion_seconds": 2.25,
-            "staging_nanoseconds": 750_000_000, "selected_bytes": 1000, "direct_bytes": 800, "unique_blobs": 2,
+            "staging_nanoseconds": 750_000_000, "selected_bytes": 1000, "direct_bytes": 700, "local_bytes": 100, "unique_blobs": 2,
         });
         let mut unmatched = assigned.clone();
         unmatched["job"] = serde_json::json!(2);
@@ -422,7 +430,8 @@ mod tests {
         );
         assert_eq!(report.total.selected_delivery_bytes, 1000);
         assert_eq!(report.total.local_reuse_bytes, 200);
-        assert_eq!(report.total.direct_delivery_bytes, 800);
+        assert_eq!(report.total.direct_delivery_bytes, 700);
+        assert_eq!(report.total.local_cas_delivery_bytes, 100);
         assert_eq!(report.total.delivered_unique_blobs, 2);
         assert_eq!(
             report.total.inputs_ready_seconds.mean_absolute_error,

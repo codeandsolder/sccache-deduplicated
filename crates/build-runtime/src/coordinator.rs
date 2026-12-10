@@ -1,24 +1,48 @@
 //! Exclusive in-flight action ownership, independent of any content store.
-use crate::{ActionKey, wire::TraceContext};
+use crate::{
+    ActionKey,
+    wire::{Ticket, TraceContext},
+};
 use anyhow::{Result, anyhow};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
+use tokio::sync::watch;
+
+struct Running {
+    generation: Ticket,
+    trace: Option<TraceContext>,
+    finished: watch::Sender<()>,
+}
+
+/// A particular producer incarnation, not an action-key-wide wait.
+#[derive(Clone)]
+pub struct FlightObservation {
+    pub generation: Ticket,
+    pub trace: Option<TraceContext>,
+    finished: watch::Receiver<()>,
+}
+
+impl FlightObservation {
+    pub(crate) async fn released(mut self) {
+        let _ = self.finished.changed().await;
+    }
+}
 
 /// Exclusive compiler ownership, independent of any content store.
 #[derive(Clone, Default)]
 pub struct ActionFlights {
-    running: Arc<Mutex<BTreeMap<ActionKey, Option<TraceContext>>>>,
+    running: Arc<Mutex<BTreeMap<ActionKey, Running>>>,
 }
 
 pub enum FlightAdmission {
-    InFlight(Option<TraceContext>),
+    InFlight(FlightObservation),
     Reserved(ActionFlight),
 }
 
 pub struct ActionFlight {
-    running: Arc<Mutex<BTreeMap<ActionKey, Option<TraceContext>>>>,
+    running: Arc<Mutex<BTreeMap<ActionKey, Running>>>,
     key: ActionKey,
 }
 
@@ -34,10 +58,19 @@ impl ActionFlights {
             .map_err(|_| anyhow!("native action admission lock poisoned"))?;
         match running.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => {
-                Ok(FlightAdmission::InFlight(*entry.get()))
+                let owner = entry.get();
+                Ok(FlightAdmission::InFlight(FlightObservation {
+                    generation: owner.generation,
+                    trace: owner.trace,
+                    finished: owner.finished.subscribe(),
+                }))
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(trace);
+                entry.insert(Running {
+                    generation: Ticket(rand::random()),
+                    trace,
+                    finished: watch::channel(()).0,
+                });
                 Ok(FlightAdmission::Reserved(ActionFlight {
                     running: Arc::clone(&self.running),
                     key,
@@ -57,7 +90,9 @@ impl Drop for ActionFlight {
     fn drop(&mut self) {
         match self.running.lock() {
             Ok(mut running) => {
-                if running.remove(&self.key).is_none() {
+                let removed = running.remove(&self.key);
+                drop(running);
+                if removed.is_none() {
                     log::error!("native compilation permit lost its reservation");
                 }
             }

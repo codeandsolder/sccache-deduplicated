@@ -310,8 +310,6 @@ mod tests {
                     max_result_bytes: 64 * 1024 * 1024,
                 },
                 None,
-                None,
-                config.dist.auth,
                 &[],
                 config.compiler_aliases,
             ),

@@ -180,7 +180,7 @@ fn snapshot(phase: u64) -> Snapshot {
                 host(
                     "client",
                     "fixture-client",
-                    HostRole::Client,
+                    HostRole::Node,
                     "10.0.0.3",
                     phase,
                 ),
@@ -194,7 +194,7 @@ fn snapshot(phase: u64) -> Snapshot {
                 host(
                     "worker",
                     "fixture-worker",
-                    HostRole::Worker,
+                    HostRole::Node,
                     "10.0.0.2",
                     phase,
                 ),

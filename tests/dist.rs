@@ -80,7 +80,22 @@ fn test_dist_basic() {
     write_json_cfg(tmpdir, "sccache-cfg.json", &sccache_cfg);
     let sccache_cached_cfg_path = tmpdir.join("sccache-cached-cfg");
 
-    let node = system.add_node(sccache_cfg);
+    let node = system.add_node(sccache_cfg.clone(), 0);
+    // The origin is a complete node even when it cannot execute a job.
+    let status = system.scheduler_status().unwrap();
+    assert_eq!(
+        (
+            status.num_servers,
+            status.num_cpus,
+            status.max_jobs,
+            status.available_jobs
+        ),
+        (1, 0, 0, 0)
+    );
+    let _executor = system.add_node(sccache_cfg, 1);
+    let status = system.scheduler_status().unwrap();
+    assert_eq!(status.num_servers, 2);
+    assert!(status.max_jobs > 0);
     basic_compile(tmpdir, &sccache_cfg_path, &sccache_cached_cfg_path)
         .assert()
         .success();
@@ -783,6 +798,7 @@ impl ServerIncoming for FailingServer {
                     compiler_slots: 1,
                     staging_slots: 4,
                     publication_slots: 4,
+                    receipt_credits: 65536,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -797,20 +813,20 @@ impl ServerIncoming for FailingServer {
     ) -> Result<AssignJobResult> {
         anyhow::bail!("synthetic native assignment failure")
     }
-    #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    fn watch_native_job(
-        &self,
-        _id: JobId,
-    ) -> Result<Option<tokio::sync::watch::Receiver<sccache::build_runtime::wire::NativeJobPhase>>>
-    {
-        Ok(None)
-    }
     fn handle_run_native_job(
         &self,
         _job_id: JobId,
         _request: sccache::build_runtime::wire::NativeRunRequest,
     ) -> Result<sccache::build_runtime::wire::NativeRunResult> {
         anyhow::bail!("mock does not execute native assignments")
+    }
+    fn watch_native_job(
+        &self,
+        _job_id: JobId,
+        _after: Option<sccache::build_runtime::wire::NativeJobPhase>,
+    ) -> impl std::future::Future<Output = Option<sccache::build_runtime::wire::NativeJobPhase>> + Send
+    {
+        std::future::ready(None)
     }
     fn handle_reconcile_assignments(
         &self,
@@ -868,7 +884,7 @@ fn failing_server_process() -> Result<()> {
         sccache::dist::cluster::PeerTransport::new(sccache::dist::cluster::open_peer(
             cluster,
             &url::Url::parse(&scheduler_url)?,
-            sccache_cluster_identity::Role::Worker,
+            sccache_cluster_identity::Role::Node,
             move || Ok(token.clone()),
         )?),
         None,

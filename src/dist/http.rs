@@ -25,36 +25,7 @@ pub use transport::CONTROL_RESPONSE_LIMIT;
 
 #[cfg(feature = "dist-server")]
 mod common {
-
-    use http::header;
     use serde::{Deserialize, Serialize};
-    #[cfg(all(test, feature = "dist-server"))]
-    use {crate::util::BASE64_URL_SAFE_ENGINE, base64::Engine};
-
-    use crate::dist;
-    use crate::errors::{Context, Result};
-
-    // Note that content-length is necessary due to https://github.com/tiny-http/tiny-http/issues/147
-    pub trait RequestBuilderExt: Sized {
-        fn metadata<T: serde::Serialize + ?Sized>(self, metadata: &T) -> Result<Self>;
-        fn bytes(self, bytes: Vec<u8>) -> Self;
-    }
-    impl RequestBuilderExt for wreq::RequestBuilder {
-        fn metadata<T: serde::Serialize + ?Sized>(self, metadata: &T) -> Result<Self> {
-            let bytes = sccache_binary_codec::encoding()
-                .encode(metadata)
-                .context("Failed to serialize body as native metadata")?;
-            Ok(self.bytes(bytes))
-        }
-        fn bytes(self, bytes: Vec<u8>) -> Self {
-            self.header(
-                header::CONTENT_TYPE,
-                mime::APPLICATION_OCTET_STREAM.to_string(),
-            )
-            .header(header::CONTENT_LENGTH, bytes.len())
-            .body(bytes)
-        }
-    }
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -67,110 +38,20 @@ mod common {
     pub struct WorkerNameHttpResponse {
         pub worker_name: Option<String>,
     }
-
-    #[cfg(feature = "dist-server")]
-    #[derive(Clone, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct HeartbeatServerHttpRequest {
-        pub jwt_key: Vec<u8>,
-        pub cpu_capacity: f64,
-        // Executing jobs and pending jobs receiving bytes from a client.
-        pub active_job_ids: Vec<dist::JobId>,
-        pub native_placement: dist::NativePlacement,
-        pub server_nonce: dist::ServerNonce,
-        pub routes: sccache_peer_identity::RouteSet,
-    }
-
-    #[cfg(feature = "dist-server")]
-    #[derive(Serialize, Deserialize)]
-    pub struct HeartbeatReply {
-        pub scheduler_incarnation: u64,
-        pub result: dist::HeartbeatServerResult,
-        pub revoked: Vec<sccache_peer_identity::PeerId>,
-    }
-
-    #[cfg(feature = "dist-server")]
-    impl std::fmt::Debug for HeartbeatServerHttpRequest {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("HeartbeatServerHttpRequest")
-                .field("cpu_capacity", &self.cpu_capacity)
-                .field("active_job_ids", &self.active_job_ids)
-                .field("server_nonce", &self.server_nonce)
-                .field("routes", &self.routes)
-                // JWT signing key is deliberately not logged.
-                .finish_non_exhaustive()
-        }
-    }
-    #[cfg(all(test, feature = "dist-server"))]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn heartbeat_round_trips_required_placement() -> Result<()> {
-            let heartbeat = HeartbeatServerHttpRequest {
-                jwt_key: vec![0x5a; 32],
-                cpu_capacity: 0.0,
-                active_job_ids: Vec::new(),
-                native_placement: dist::NativePlacement {
-                    queue: dist::NativeQueueSnapshot::storage_only(),
-                    ..Default::default()
-                },
-                server_nonce: dist::ServerNonce::new(),
-                routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
-            };
-            let codec = sccache_binary_codec::encoding();
-            let encoded = codec.encode(&heartbeat)?;
-            let decoded: HeartbeatServerHttpRequest = codec.decode(&encoded)?;
-            assert_eq!(decoded.native_placement, heartbeat.native_placement);
-            assert!(
-                codec
-                    .decode::<HeartbeatServerHttpRequest>(&encoded[..encoded.len() - 1])
-                    .is_err()
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn heartbeat_debug_redacts_jwt_signing_key() {
-            let jwt_key = b"jwt-signing-secret".to_vec();
-            let encoded_secret = BASE64_URL_SAFE_ENGINE.encode(&jwt_key);
-            let heartbeat = HeartbeatServerHttpRequest {
-                jwt_key,
-                cpu_capacity: 4.0,
-                active_job_ids: Vec::new(),
-                native_placement: dist::NativePlacement::default(),
-                server_nonce: dist::ServerNonce::new(),
-                routes: sccache_peer_identity::RouteSet::new(
-                    "127.0.0.1:10501".parse().unwrap(),
-                    [],
-                ),
-            };
-            let debug = format!("{heartbeat:?}");
-            assert!(!debug.contains(&encoded_secret));
-            assert!(!debug.contains("jwt-signing-secret"));
-        }
-    }
 }
 
 /// Cluster RPC paths, resolved only by the authenticated transport.
 pub mod paths {
     use crate::dist::JobId;
 
-    pub const SCHEDULER_HEARTBEAT: &str = "/api/v5/scheduler/heartbeat_server";
+    pub const MESH_WATCH_INCARNATION: u16 = 16;
+    pub const MESH_OBSERVE_INCARNATION: u16 = 17;
     pub const SCHEDULER_STATUS: &str = "/api/v1/scheduler/status";
-    pub const SCHEDULER_INCARNATION: &str = "/api/v1/scheduler/incarnation";
-    /// Maximum quiet interval for an authenticated incarnation watch.
-    pub const INCARNATION_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
     pub const SCHEDULER_MAINTENANCE_STATUS: &str = "/api/v1/scheduler/maintenance_status";
     pub const WORKER_BLOB: &str = "/api/v3/distserver/native_blob";
     pub const WORKER_ARCHIVE: &str = "/api/v1/distserver/native_archive";
     pub const WORKER_OWNER_LEASE: &str = "/api/v1/distserver/owner_lease";
     pub const WORKER_ARCHIVE_PROJECTION: &str = "/api/v1/distserver/archive_projection";
-
-    #[must_use = "the path identifies the cluster RPC"]
-    pub fn scheduler_job_state(job_id: JobId) -> String {
-        format!("/api/v1/scheduler/job_state/{job_id}")
-    }
 
     #[must_use = "the path identifies the cluster RPC"]
     pub fn worker_assignment(job_id: JobId) -> String {
@@ -213,29 +94,25 @@ mod server {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::common::{
-        HeartbeatReply, HeartbeatServerHttpRequest, RequestBuilderExt, WorkerNameHttpResponse,
-        WorkerRouteHttpResponse,
-    };
+    use super::common::{WorkerNameHttpResponse, WorkerRouteHttpResponse};
     use super::paths;
     use super::transport::{self, send_control};
     use crate::build_runtime::{
-        BlobRef, ContentId,
+        BlobRef,
         wire::{ScheduleReply, WorkerAllocation},
     };
     use crate::dist::{
-        self, AllocJobResult, AssignJobResult, HeartbeatServerResult, JobAuthorizer, JobId,
-        JobState, NativeAssignment, SchedulerStatusResult, ServerId, ServerNonce,
-        UpdateJobStateResult,
+        self, AllocJobResult, AssignJobResult, JobAuthorizer, JobId, JobState, NativeAssignment,
+        SchedulerStatusResult, ServerId, ServerNonce, UpdateJobStateResult,
     };
     use crate::errors::{Context, Result, anyhow};
-    use crate::util::BASE64_URL_SAFE_ENGINE;
-    use base64::Engine;
 
     mod cluster_http;
     #[cfg(feature = "scheduler-dashboard")]
     mod dashboard;
     mod native;
+    mod revocations;
+    mod worker_report;
     pub use native::PackageService;
 
     struct LoadAwareCapacity {
@@ -376,74 +253,6 @@ mod server {
         validation
     });
 
-    #[derive(Debug)]
-    pub enum MetadataInputError {
-        BodyAlreadyExtracted,
-        WrongContentType,
-        BodyTooLarge,
-        BodyReadError(std::io::Error),
-        ParseError(sccache_binary_codec::Error),
-    }
-    impl From<sccache_binary_codec::Error> for MetadataInputError {
-        fn from(err: sccache_binary_codec::Error) -> Self {
-            Self::ParseError(err)
-        }
-    }
-    impl std::error::Error for MetadataInputError {
-        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            match *self {
-                Self::ParseError(ref e) => Some(e),
-                Self::BodyReadError(ref e) => Some(e),
-                _ => None,
-            }
-        }
-    }
-    impl std::fmt::Display for MetadataInputError {
-        fn fmt(
-            &self,
-            fmt: &mut std::fmt::Formatter<'_>,
-        ) -> std::result::Result<(), std::fmt::Error> {
-            write!(
-                fmt,
-                "{}",
-                match *self {
-                    Self::BodyAlreadyExtracted => {
-                        "the body of the request was already extracted"
-                    }
-                    Self::WrongContentType => {
-                        "the request didn't have a binary content type"
-                    }
-                    Self::BodyTooLarge => "control-plane request body exceeds limit",
-                    Self::BodyReadError(_) => "error reading control-plane request body",
-                    Self::ParseError(_) => "error while parsing the metadata body",
-                }
-            )
-        }
-    }
-    fn metadata_input<O>(request: &Request) -> std::result::Result<O, MetadataInputError>
-    where
-        O: serde::de::DeserializeOwned,
-    {
-        if let Some(header) = request.header("Content-Type") {
-            if !header.starts_with("application/octet-stream") {
-                return Err(MetadataInputError::WrongContentType);
-            }
-        } else {
-            return Err(MetadataInputError::WrongContentType);
-        }
-
-        let bytes = request
-            .read_buffered(transport::CONTROL_REQUEST_LIMIT)
-            .map_err(|error| match error {
-                transport::BoundedReadError::TooLarge => MetadataInputError::BodyTooLarge,
-                transport::BoundedReadError::AlreadyExtracted => {
-                    MetadataInputError::BodyAlreadyExtracted
-                }
-                transport::BoundedReadError::Io(error) => MetadataInputError::BodyReadError(error),
-            })?;
-        transport::decode_metadata(&bytes).map_err(From::from)
-    }
-
     #[derive(Serialize)]
     pub struct ErrJson {
         description: String,
@@ -493,33 +302,6 @@ mod server {
             try_or_err_and_log!($reqid, StatusCode::BAD_REQUEST, $result)
         };
     }
-    macro_rules! try_metadata_result {
-        ($reqid:expr, $result:expr) => {{
-            match $result {
-                Ok(value) => value,
-                Err(error) => {
-                    let status = match &error {
-                        MetadataInputError::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-                        MetadataInputError::BodyReadError(source)
-                            if source.kind() == std::io::ErrorKind::TimedOut =>
-                        {
-                            StatusCode::REQUEST_TIMEOUT
-                        }
-                        _ => StatusCode::BAD_REQUEST,
-                    };
-                    warn!("Res {} error: {}", $reqid, error);
-                    return (status, Json(ErrJson::from_err(&error))).into_response();
-                }
-            }
-        }};
-    }
-
-    macro_rules! try_metadata_input {
-        ($reqid:expr, $request:expr) => {
-            try_metadata_result!($reqid, metadata_input($request))
-        };
-    }
-
     macro_rules! try_or_500_log {
         ($reqid:expr, $result:expr) => {
             try_or_err_and_log!($reqid, StatusCode::INTERNAL_SERVER_ERROR, $result)
@@ -542,8 +324,7 @@ mod server {
     fn role_error(request: &Request, role: Role) -> Option<Response> {
         (request.role() != role).then(|| {
             make_401(match role {
-                Role::Client => "client_role_required",
-                Role::Worker => "worker_role_required",
+                Role::Node => "node_role_required",
                 Role::Scheduler => "scheduler_role_required",
             })
         })
@@ -755,13 +536,13 @@ mod server {
 
     #[test]
     fn peer_blob_token_is_exact_and_distinct_from_job_token() -> Result<()> {
-        use crate::build_runtime::wire::BlobRecipient;
+        use crate::build_runtime::{ContentId, wire::BlobRecipient};
         let authorizer = JWTJobAuthorizer::boxed(&[3; JWT_KEY_LENGTH])?;
         let blob = BlobRef {
             id: ContentId::of(b"data"),
             size: 4,
         };
-        let recipient = BlobRecipient::Client(ServerId::from_digest([4; 32]));
+        let recipient = BlobRecipient::Node(ServerId::from_digest([4; 32]));
         let token = authorizer.generate_blob_token(blob, recipient)?;
         authorizer.verify_blob_token(blob, recipient, &token)?;
         assert!(
@@ -790,7 +571,7 @@ mod server {
             authorizer
                 .verify_blob_token(
                     blob,
-                    BlobRecipient::Client(ServerId::from_digest([5; 32])),
+                    BlobRecipient::Node(ServerId::from_digest([5; 32])),
                     &token
                 )
                 .is_err()
@@ -849,14 +630,12 @@ mod server {
     struct SchedulerHttp<S> {
         handler: Arc<S>,
         requester: Arc<SchedulerRequester>,
-        registry: Arc<SchedulerEnrollment>,
         native_endpoint: (
             SocketAddr,
             SocketAddr,
             Option<sccache_peer_identity::RouteSet>,
         ),
         maintenance: Arc<native::MaintenanceGate>,
-        incremental_sessions: Arc<crate::build_runtime::NativeSessions>,
         request_count: atomic::AtomicUsize,
     }
 
@@ -911,7 +690,7 @@ mod server {
                     |state: &SchedulerHttp<S>, request, server_id: ServerId| {
                         let requester = &state.requester;
                         logged(&state.request_count, request, |req_id| {
-                            if let Some(response) = role_error(request, Role::Client) {
+                            if let Some(response) = role_error(request, Role::Node) {
                                 return response;
                             }
                             let routes = try_or_500_log!(req_id, requester.addresses(server_id));
@@ -929,7 +708,7 @@ mod server {
                     |state: &SchedulerHttp<S>, request, server_id: ServerId| {
                         let handler = &state.handler;
                         logged(&state.request_count, request, |req_id| {
-                            if let Some(response) = role_error(request, Role::Client) {
+                            if let Some(response) = role_error(request, Role::Node) {
                                 return response;
                             }
                             let worker_name =
@@ -941,113 +720,117 @@ mod server {
             )
     }
 
+    const MESH_JOB_STATE: u16 = 6;
+
+    fn register_job_state<S: dist::SchedulerIncoming + 'static>(
+        mesh: &Arc<sccache_cluster_identity::mesh::Mesh>,
+        handler: &Arc<S>,
+    ) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+        let handler = Arc::downgrade(handler);
+        mesh.register_control(MESH_JOB_STATE, move |peer, body| {
+            let handler = handler.clone();
+            async move {
+                anyhow::ensure!(
+                    peer.role == Role::Node,
+                    "job transition requires worker identity"
+                );
+                let (job, state): (JobId, JobState) =
+                    sccache_cluster_identity::mesh::decode(&body)?;
+                let handler = handler.upgrade().context("scheduler is shutting down")?;
+                let result = tokio::task::spawn_blocking(move || {
+                    handler.handle_update_job_state(job, peer.id, state)
+                })
+                .await??;
+                sccache_cluster_identity::mesh::encode(&result)
+            }
+        })
+    }
+
+    fn register_incarnation<S: dist::SchedulerIncoming + 'static>(
+        mesh: &Arc<sccache_cluster_identity::mesh::Mesh>,
+        handler: &Arc<S>,
+    ) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 2]> {
+        let watcher = Arc::downgrade(handler);
+        let watch = mesh.register(paths::MESH_WATCH_INCARNATION, move |peer, body| {
+            let watcher = watcher.clone();
+            async move {
+                anyhow::ensure!(
+                    peer.role == Role::Node,
+                    "incarnation watch requires node identity"
+                );
+                let known = sccache_cluster_identity::mesh::decode(&body)?;
+                let handler = watcher.upgrade().context("scheduler is shutting down")?;
+                let state = handler.watch_incarnation(known).await?;
+                sccache_cluster_identity::mesh::encode(&state)
+            }
+        })?;
+        let observer = Arc::downgrade(handler);
+        let observe =
+            mesh.register_control(paths::MESH_OBSERVE_INCARNATION, move |peer, body| {
+                let observer = observer.clone();
+                async move {
+                    anyhow::ensure!(
+                        peer.role == Role::Node,
+                        "incarnation observation requires node identity"
+                    );
+                    sccache_cluster_identity::mesh::decode::<()>(&body)?;
+                    let handler = observer.upgrade().context("scheduler is shutting down")?;
+                    let state = handler.incarnation_state()?;
+                    sccache_cluster_identity::mesh::encode(&state)
+                }
+            })?;
+        Ok([watch, observe])
+    }
+
     fn scheduler_worker_routes<S: dist::SchedulerIncoming + 'static>()
     -> Router<Arc<SchedulerHttp<S>>> {
         Router::new()
-            .route(paths::SCHEDULER_HEARTBEAT, route(MethodFilter::POST, AdmissionClass::Control, |_| Some(transport::CONTROL_REQUEST_LIMIT), |state: &SchedulerHttp<S>, request| {
-                let handler = &state.handler;
-                let requester = &state.requester;
-                let registry = &state.registry;
-                logged(&state.request_count, request, |req_id| {
-                    if let Some(response) = role_error(request, Role::Worker) { return response; }
-                    let server_id = request.id();
-                    let worker_name = request
-                        .header("X-Sccache-Worker-Name")
-                        .map(ToOwned::to_owned);
-                    let native_platform = try_or_400_log!(req_id, request.header("X-Sccache-Native-Platform").map(|value| -> Result<ContentId> {
-                        let bytes = BASE64_URL_SAFE_ENGINE.decode(value)?;
-                        Ok(ContentId(bytes.try_into().map_err(|_| anyhow!("invalid native platform digest"))?))
-                    }).transpose());
-                    let heartbeat_server = try_metadata_input!(req_id, request);
-
-                    trace!(target: "sccache_heartbeat", "Req {req_id}: heartbeat_server: {heartbeat_server:?}");
-
-                    let HeartbeatServerHttpRequest {
-                        cpu_capacity, active_job_ids, native_placement, jwt_key,
-                        server_nonce, routes,
-                    } = heartbeat_server;
-                    let job_authorizer = try_or_400_log!(req_id, JWTJobAuthorizer::boxed(&jwt_key));
-                    try_or_400_log!(req_id, requester.register(server_id, &routes));
-                    let worker_name_nonce = server_nonce.clone();
-                    let res: HeartbeatServerResult = try_or_500_log!(req_id, handler.handle_heartbeat_server(
-                        server_id, server_nonce,
-                        cpu_capacity, &active_job_ids,
-                        job_authorizer, dist::WorkerCapabilities {
-                            native_platform, native_placement,
-                        }
-                    ));
-                    if let Some(worker_name) = worker_name
-                        && let Err(error) = handler.handle_update_worker_name(
-                            server_id,
-                            worker_name_nonce,
-                            worker_name,
-                        )
-                    {
-                        // Display metadata must never take a healthy worker offline.
-                        warn!("Could not register display name for {server_id:?}: {error:#}");
-                    }
-                    let sessions = Arc::clone(&state.incremental_sessions);
-                    let announced_pending = request.header("X-Sccache-Incremental-Pending") == Some("1");
-                    tokio::spawn(async move {
-                        if let Err(error) = sessions.reconcile_incremental(server_id, announced_pending).await {
-                            log::debug!("incremental heartbeat reconciliation failed: {error:#}");
-                        }
-                    });
-                    let revoked = try_or_500_log!(req_id, registry.authority().registry().revoked());
-                    prepare_response(request, &HeartbeatReply { scheduler_incarnation: handler.incarnation(), result: res, revoked })
-                })
-            }))
-            .route("/api/v1/scheduler/job_state/{job_id}", path_route(MethodFilter::POST, |_| AdmissionClass::Control, |_, _| Some(transport::CONTROL_REQUEST_LIMIT), |state: &SchedulerHttp<S>, request, job_id: JobId| {
-                let handler = &state.handler;
-                logged(&state.request_count, request, |req_id| {
-                    if let Some(response) = role_error(request, Role::Worker) { return response; }
-                    let server_id = request.id();
-                    let job_state = try_metadata_input!(req_id, request);
-                    trace!("Req {req_id}: job state: {job_state:?}");
-
-                    let res: UpdateJobStateResult = try_or_500_log!(req_id, handler.handle_update_job_state(
-                        job_id, server_id, job_state
-                    ));
-                    prepare_response(request, &res)
-                })
-            }))
-            .route(paths::SCHEDULER_INCARNATION, async_route(MethodFilter::GET, AdmissionClass::Metadata, |state: Arc<SchedulerHttp<S>>, request| async move {
-                if let Some(response) = role_error(&request, Role::Client) { return response; }
-                let incarnation = state.handler.incarnation();
-                if request.header("X-Sccache-Incarnation").and_then(|value| value.parse::<u64>().ok()) == Some(incarnation) {
-                    // There is no transition inside this process. A replacement
-                    // closes the transport, waking the observer immediately.
-                    tokio::time::sleep(paths::INCARNATION_WATCH_INTERVAL).await;
-                }
-                logged(&state.request_count, &request, |req_id| {
-                    let status = try_or_500_log!(req_id, state.handler.handle_status());
-                    prepare_response(&request, &dist::SchedulerIncarnation {
-                        epoch: incarnation,
-                        compute_registered: status.max_jobs > 0,
-                    })
-                })
-            }))
-            .route(paths::SCHEDULER_STATUS, route(MethodFilter::GET, AdmissionClass::Metadata, |_| None, |state: &SchedulerHttp<S>, request| {
-                let handler = &state.handler;
-                logged(&state.request_count, request, |req_id| {
-                    try_or_500_log!(req_id, state.maintenance.refresh());
-                    let res: SchedulerStatusResult = try_or_500_log!(req_id, handler.handle_status());
-                    prepare_response(request, &res)
-                })
-            }))
-            .route("/api/v1/scheduler/drain_status", route(MethodFilter::GET, AdmissionClass::Control, |_| None, |state: &SchedulerHttp<S>, request| {
-                logged(&state.request_count, request, |req_id| {
-                    let status = try_or_500_log!(req_id, state.maintenance.status());
-                    let draining = u8::from(status.ready);
-                    format!("{draining}\n").into_response()
-                })
-            }))
-            .route(paths::SCHEDULER_MAINTENANCE_STATUS, route(MethodFilter::GET, AdmissionClass::Control, |_| None, |state: &SchedulerHttp<S>, request| {
-                logged(&state.request_count, request, |req_id| {
-                    let status = try_or_500_log!(req_id, state.maintenance.status());
-                    prepare_response(request, &status)
-                })
-            }))
+            .route(
+                paths::SCHEDULER_STATUS,
+                route(
+                    MethodFilter::GET,
+                    AdmissionClass::Metadata,
+                    |_| None,
+                    |state: &SchedulerHttp<S>, request| {
+                        let handler = &state.handler;
+                        logged(&state.request_count, request, |req_id| {
+                            try_or_500_log!(req_id, state.maintenance.refresh());
+                            let res: SchedulerStatusResult =
+                                try_or_500_log!(req_id, handler.handle_status());
+                            prepare_response(request, &res)
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/scheduler/drain_status",
+                route(
+                    MethodFilter::GET,
+                    AdmissionClass::Control,
+                    |_| None,
+                    |state: &SchedulerHttp<S>, request| {
+                        logged(&state.request_count, request, |req_id| {
+                            let status = try_or_500_log!(req_id, state.maintenance.status());
+                            let draining = u8::from(status.ready);
+                            format!("{draining}\n").into_response()
+                        })
+                    },
+                ),
+            )
+            .route(
+                paths::SCHEDULER_MAINTENANCE_STATUS,
+                route(
+                    MethodFilter::GET,
+                    AdmissionClass::Control,
+                    |_| None,
+                    |state: &SchedulerHttp<S>, request| {
+                        logged(&state.request_count, request, |req_id| {
+                            let status = try_or_500_log!(req_id, state.maintenance.status());
+                            prepare_response(request, &status)
+                        })
+                    },
+                ),
+            )
     }
 
     fn scheduler_routes<S: dist::SchedulerIncoming + 'static>(state: SchedulerHttp<S>) -> Router {
@@ -1226,7 +1009,10 @@ mod server {
                             let limit = state.handler.native_metadata_limit();
                             let operation: crate::build_runtime::wire::OwnerLeaseRequest =
                                 try_or_400_log!(req_id, native::metadata(request, limit));
-                            if matches!(operation, crate::build_runtime::wire::OwnerLeaseRequest::ProjectArchives { .. }) {
+                            if !matches!(
+                                operation,
+                                crate::build_runtime::wire::OwnerLeaseRequest::Acquire { .. }
+                            ) {
                                 return StatusCode::BAD_REQUEST.into_response();
                             }
                             let reply = try_or_500_log!(
@@ -1243,10 +1029,18 @@ mod server {
                 route(
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
-                    |state: &WorkerHttp<S>| Some(state.handler.native_metadata_limit().min(64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40)),
+                    |state: &WorkerHttp<S>| {
+                        Some(state.handler.native_metadata_limit().min(
+                            64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40,
+                        ))
+                    },
                     |state: &WorkerHttp<S>, request| {
                         logged(&state.request_count, request, |_| {
-                            native::owner_projection_response(request, state.handler.native_metadata_limit(), |operation| state.handler.handle_owner_lease(operation))
+                            native::owner_projection_response(
+                                request,
+                                state.handler.native_metadata_limit(),
+                                |operation| state.handler.handle_owner_lease(operation),
+                            )
                         })
                     },
                 ),
@@ -1265,33 +1059,8 @@ mod server {
                             return response;
                         }
                         let limit = state.handler.native_metadata_limit();
-                        native::worker_ingress_control(
-                            request,
-                            state.handler.tree_ingress(),
-                            limit,
-                            false,
-                        )
-                        .await
-                    },
-                ),
-            )
-            .route(
-                "/api/v1/distserver/tree_lease",
-                async_route(
-                    MethodFilter::POST,
-                    AdmissionClass::Control,
-                    |state: Arc<WorkerHttp<S>>, request| async move {
-                        if let Some(response) = role_error(&request, Role::Scheduler) {
-                            return response;
-                        }
-                        let limit = state.handler.native_metadata_limit();
-                        native::worker_ingress_control(
-                            request,
-                            state.handler.tree_ingress(),
-                            limit,
-                            true,
-                        )
-                        .await
+                        native::worker_ingress_control(request, state.handler.tree_ingress(), limit)
+                            .await
                     },
                 ),
             )
@@ -1312,6 +1081,36 @@ mod server {
             )
     }
 
+    fn register_job_watch<S: dist::ServerIncoming + 'static>(
+        credentials: &sccache_cluster_identity::TlsCredentials,
+        handler: &Arc<S>,
+        authorizer: &Arc<JWTJobAuthorizer>,
+    ) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+        use crate::build_runtime::wire::{JobWatch, MESH_WATCH_JOB};
+        let handler = Arc::downgrade(handler);
+        let authorizer = Arc::clone(authorizer);
+        credentials
+            .mesh()?
+            .register(MESH_WATCH_JOB, move |peer, body| {
+                let handler = handler.clone();
+                let authorizer = Arc::clone(&authorizer);
+                async move {
+                    anyhow::ensure!(
+                        peer.role == Role::Node,
+                        "job observation requires client identity"
+                    );
+                    let request: JobWatch = crate::dist::native::codec()
+                        .with_limit(8192)
+                        .decode(&body)?;
+                    let id = JobId(request.job);
+                    authorizer.verify_token(id, &request.auth)?;
+                    let handler = handler.upgrade().context("worker is shutting down")?;
+                    let phase = handler.watch_native_job(id, request.after).await;
+                    Ok(crate::dist::native::codec().encode(&phase)?)
+                }
+            })
+    }
+
     fn worker_execution_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
         Router::new().route(
             "/api/v6/distserver/run_native_job/{job_id}",
@@ -1323,7 +1122,7 @@ mod server {
                     let handler = &state.handler;
                     let job_authorizer = &state.job_authorizer;
                     logged(&state.request_count, request, |req_id| {
-                        if let Some(response) = role_error(request, Role::Client) {
+                        if let Some(response) = role_error(request, Role::Node) {
                             return response;
                         }
                         job_auth_or_401!(request, job_authorizer, job_id);
@@ -1389,7 +1188,7 @@ mod server {
         public_addr: SocketAddr,
         handler: S,
         // Is this client permitted to use the scheduler?
-        check_client_auth: Box<dyn ClientAuthCheck>,
+        check_client_auth: Option<Box<dyn ClientAuthCheck>>,
         // Do we believe the server is who they appear to be?
         check_server_auth: ServerAuthCheck,
         native_cache: crate::config::scheduler::NativeCacheConfig,
@@ -1401,7 +1200,7 @@ mod server {
             cluster_directory: PathBuf,
             public_addr: SocketAddr,
             handler: S,
-            check_client_auth: Box<dyn ClientAuthCheck>,
+            check_client_auth: Option<Box<dyn ClientAuthCheck>>,
             check_server_auth: ServerAuthCheck,
             native_cache: crate::config::scheduler::NativeCacheConfig,
             dashboard: Option<crate::config::scheduler::DashboardConfig>,
@@ -1483,16 +1282,33 @@ mod server {
                         .map_err(|_| anyhow!("scheduler credentials poisoned"))
                 })),
                 addresses: Mutex::default(),
+                topology: crate::dist::cluster::mesh::Topology::new(
+                    scheduler_id,
+                    Arc::clone(tls.mesh()),
+                ),
             });
             let handler = Arc::new(handler);
+            handler.install_worker_visibility(Arc::clone(tls.mesh()))?;
             let enrollment = Arc::new(SchedulerEnrollment::new(
                 authority,
                 move |role, id, _, token| match role {
-                    Role::Client => check_client_auth.check(token).is_ok(),
-                    Role::Worker => check_server_auth(token) == Some(id),
+                    Role::Node => {
+                        check_server_auth(token) == Some(id)
+                            || check_client_auth
+                                .as_ref()
+                                .is_some_and(|check| check.check(token).is_ok())
+                    }
                     Role::Scheduler => false,
                 },
             ));
+            let authorization = Arc::clone(&enrollment);
+            tls.mesh().install_authorizer(move |id, role| {
+                authorization
+                    .authority()
+                    .registry()
+                    .is_active(id, role)
+                    .unwrap_or(false)
+            })?;
             let renewal_enrollment = Arc::clone(&enrollment);
             let renewal_tls = Arc::clone(&tls);
             let renewal_native_tls = Arc::clone(&native_tls);
@@ -1611,10 +1427,8 @@ mod server {
                         },
                         source_plan: move |blob, recipient, producer| {
                             let requester = match recipient {
-                                crate::build_runtime::wire::BlobRecipient::Worker(peer) => {
-                                    Some(peer)
-                                }
-                                _ => None,
+                                crate::build_runtime::wire::BlobRecipient::Node(peer) => Some(peer),
+                                crate::build_runtime::wire::BlobRecipient::Scheduler => None,
                             };
                             let sources = source_handler
                                 .native_blob_sources(blob, requester, recipient, producer, None)?;
@@ -1692,7 +1506,38 @@ mod server {
                 "scheduler-dashboard feature is disabled"
             );
 
-            let registry = Arc::clone(&enrollment);
+            let roster = crate::dist::cluster::mesh::Roster::new(
+                scheduler_id,
+                crate::dist::cluster_routes::advertise(
+                    native_endpoint.0,
+                    native_endpoint.1,
+                    native_endpoint.2.as_ref(),
+                ),
+            );
+            let _roster_registration = roster.register(tls.mesh())?;
+            let topology_handler = Arc::downgrade(&handler);
+            let _topology = requester.topology.start(move || {
+                if let Some(handler) = topology_handler.upgrade() {
+                    handler.handle_topology_changed();
+                }
+            })?;
+            let _job_state_registration = register_job_state(tls.mesh(), &handler)?;
+            let _incarnation = register_incarnation(tls.mesh(), &handler)?;
+            let _worker_reports =
+                worker_report::register(tls.mesh(), &handler, &requester, &sessions)?;
+            let _revocations = revocations::register(tls.mesh(), Arc::clone(&enrollment))?;
+            let advertised_native = native_endpoint.clone();
+            let _mesh_membership = crate::dist::cluster::mesh::Membership::scheduler(
+                Arc::clone(&requester.routes),
+                roster,
+                move || {
+                    crate::dist::cluster_routes::advertise(
+                        advertised_native.0,
+                        advertised_native.1,
+                        advertised_native.2.as_ref(),
+                    )
+                },
+            )?;
             let server = Listener::from_socket(
                 match control_socket {
                     Some(socket) => socket,
@@ -1704,10 +1549,8 @@ mod server {
                 scheduler_routes(SchedulerHttp {
                     handler,
                     requester,
-                    registry,
                     native_endpoint,
                     maintenance,
-                    incremental_sessions: sessions,
                     request_count: atomic::AtomicUsize::new(0),
                 }),
             )?;
@@ -1723,6 +1566,7 @@ mod server {
     pub(super) struct SchedulerRequester {
         routes: Arc<ClusterRoutes>,
         addresses: Mutex<HashMap<ServerId, (sccache_peer_identity::RouteSet, Instant)>>,
+        topology: Arc<crate::dist::cluster::mesh::Topology>,
     }
 
     impl SchedulerRequester {
@@ -1737,7 +1581,7 @@ mod server {
             });
             addresses.insert(id, (routes.clone(), Instant::now()));
             drop(addresses);
-            self.routes.prime(id, Role::Worker, routes);
+            self.routes.prime(id, Role::Node, routes);
             Ok(())
         }
 
@@ -1754,7 +1598,7 @@ mod server {
         }
 
         fn endpoints(&self, id: ServerId) -> Result<Vec<crate::dist::cluster_routes::Route>> {
-            Ok(self.routes.ordered(id, Role::Worker, &self.addresses(id)?))
+            Ok(self.routes.ordered(id, Role::Node, &self.addresses(id)?))
         }
 
         fn endpoint(
@@ -1762,11 +1606,54 @@ mod server {
             id: ServerId,
             address: crate::dist::cluster_routes::Route,
         ) -> Result<Arc<sccache_cluster_identity::ClusterHttpClient>> {
-            self.routes.endpoint(id, Role::Worker, address)
+            self.routes.endpoint(id, Role::Node, address)
         }
 
         fn failed(&self, id: ServerId, address: crate::dist::cluster_routes::Route) {
-            self.routes.failed(id, Role::Worker, address);
+            self.routes.failed(id, Role::Node, address);
+        }
+    }
+
+    impl SchedulerRequester {
+        async fn worker_lease<R: serde::de::DeserializeOwned>(
+            &self,
+            worker: ServerId,
+            method: u16,
+            request: crate::build_runtime::wire::WorkerLeaseControl,
+        ) -> Result<R> {
+            use crate::build_runtime::{NativeLeaseRejected, wire::LeaseRenewalFailure};
+            use sccache_cluster_identity::mesh::{decode, encode};
+            let body = encode(&request)?;
+            let result = transport::replay_control(
+                sccache_timing::timeouts().cluster_assignment(),
+                |_| async {
+                    let link =
+                        if let Some(link) = self.routes.existing_mesh_link(worker, Role::Node)? {
+                            link
+                        } else {
+                            let routes = self.addresses(worker).map_err(|error| {
+                                std::io::Error::new(std::io::ErrorKind::NotConnected, error)
+                            })?;
+                            self.routes
+                                .mesh_link(worker, Role::Node, &routes)
+                                .await
+                                .map_err(|error| {
+                                    std::io::Error::new(std::io::ErrorKind::NotConnected, error)
+                                })?
+                        };
+                    let bytes = link.call_control(method, body.clone()).await?;
+                    decode::<std::result::Result<R, LeaseRenewalFailure>>(&bytes)?
+                        .map_err(Into::into)
+                },
+            )
+            .await;
+            result.map_err(|error| match error.downcast_ref::<LeaseRenewalFailure>() {
+                Some(LeaseRenewalFailure::Expired) => error.context(NativeLeaseRejected::Expired),
+                Some(LeaseRenewalFailure::Unauthorized) => {
+                    error.context(NativeLeaseRejected::Unauthorized)
+                }
+                _ => error,
+            })
         }
     }
 
@@ -1901,7 +1788,7 @@ mod server {
                         return Ok(None);
                     }
                     let blob = BlobRef { id, size };
-                    let sources = source_plan(blob, BlobRecipient::Worker(target), Some(producer))?;
+                    let sources = source_plan(blob, BlobRecipient::Node(target), Some(producer))?;
                     plans.push(BlobSourcePlan { blob, sources });
                 }
                 Ok(Some((target, plans)))
@@ -1972,34 +1859,48 @@ mod server {
             request: crate::build_runtime::wire::TreeIngressRequest,
         ) -> crate::build_runtime::TreeIngressFuture<'_> {
             Box::pin(async move {
-                use crate::build_runtime::{NativeLeaseRejected, NativeServiceBusy};
-                self.worker_control(
-                    worker,
-                    if matches!(
-                        request,
-                        crate::build_runtime::wire::TreeIngressRequest::Renew { .. }
-                            | crate::build_runtime::wire::TreeIngressRequest::Release { .. }
-                    ) {
-                        "/api/v1/distserver/tree_lease"
-                    } else {
-                        "/api/v1/distserver/tree_ingress"
-                    },
-                    &request,
-                )
-                .await
-                .map_err(|error| {
-                    match error
-                        .downcast_ref::<wreq::Error>()
-                        .and_then(wreq::Error::status)
-                    {
-                        Some(StatusCode::SERVICE_UNAVAILABLE) => error.context(NativeServiceBusy),
-                        Some(StatusCode::GONE) => error.context(NativeLeaseRejected::Expired),
-                        Some(StatusCode::FORBIDDEN) => {
-                            error.context(NativeLeaseRejected::Unauthorized)
-                        }
-                        _ => error.context("worker ingress control failed"),
+                use crate::build_runtime::{
+                    NativeLeaseRejected, NativeServiceBusy,
+                    wire::{MESH_WORKER_TREE_LEASE, TreeIngressRequest, WorkerLeaseControl},
+                };
+                match request {
+                    TreeIngressRequest::Renew { ticket } => {
+                        return self
+                            .worker_lease(
+                                worker,
+                                MESH_WORKER_TREE_LEASE,
+                                WorkerLeaseControl::Renew(ticket),
+                            )
+                            .await;
                     }
-                })
+                    TreeIngressRequest::Release { ticket } => {
+                        return self
+                            .worker_lease(
+                                worker,
+                                MESH_WORKER_TREE_LEASE,
+                                WorkerLeaseControl::Release(ticket),
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
+                self.worker_control(worker, "/api/v1/distserver/tree_ingress", &request)
+                    .await
+                    .map_err(|error| {
+                        match error
+                            .downcast_ref::<wreq::Error>()
+                            .and_then(wreq::Error::status)
+                        {
+                            Some(StatusCode::SERVICE_UNAVAILABLE) => {
+                                error.context(NativeServiceBusy)
+                            }
+                            Some(StatusCode::GONE) => error.context(NativeLeaseRejected::Expired),
+                            Some(StatusCode::FORBIDDEN) => {
+                                error.context(NativeLeaseRejected::Unauthorized)
+                            }
+                            _ => error.context("worker ingress control failed"),
+                        }
+                    })
             })
         }
     }
@@ -2017,8 +1918,32 @@ mod server {
             request: crate::build_runtime::wire::OwnerLeaseRequest,
         ) -> crate::build_runtime::OwnerLeaseFuture<'_> {
             Box::pin(async move {
-                // Acquire (including create), renew and release are all
-                // replayable on the exact same group and immutable object.
+                use crate::build_runtime::wire::{
+                    MESH_WORKER_OWNER_LEASE, OwnerLeaseRequest, WorkerLeaseControl,
+                };
+                match request {
+                    OwnerLeaseRequest::Renew { group } => {
+                        return self
+                            .worker_lease(
+                                server_id,
+                                MESH_WORKER_OWNER_LEASE,
+                                WorkerLeaseControl::Renew(group),
+                            )
+                            .await;
+                    }
+                    OwnerLeaseRequest::Release { group } => {
+                        return self
+                            .worker_lease(
+                                server_id,
+                                MESH_WORKER_OWNER_LEASE,
+                                WorkerLeaseControl::Release(group),
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
+                // Acquisition and projection can carry large immutable metadata.
+                // Replay is tied to the exact group and immutable object.
                 // A lost response must not create another group or change
                 // the worker whose content the caller is retaining.
                 let path = if matches!(
@@ -2137,6 +2062,8 @@ mod server {
     /// Keep this owner outside the runtime until all its blocking handlers have drained.
     pub struct WorkerService<S> {
         _handler: Arc<S>,
+        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        peer: Arc<PeerCredentials>,
         runner: Option<futures::future::BoxFuture<'static, Result<()>>>,
         registration: tokio::sync::watch::Receiver<bool>,
         #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
@@ -2144,6 +2071,13 @@ mod server {
     }
 
     impl<S: dist::ServerIncoming + 'static> WorkerService<S> {
+        /// The submission and execution services share this one enrolled identity.
+        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        #[must_use = "both node services must use the same enrolled credential"]
+        pub fn peer(&self) -> Arc<PeerCredentials> {
+            Arc::clone(&self.peer)
+        }
+
         #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
         /// An authorized in-process endpoint for the co-resident submission service.
         #[must_use = "the returned capability authorizes local content delivery"]
@@ -2224,13 +2158,9 @@ mod server {
             Listener::required_blocking_threads(worker_http_threads())
         }
 
-        /// Prepare worker heartbeats and the authenticated listener without starting another runtime.
+        /// Prepare worker reports and the authenticated listener without starting another runtime.
         /// # Errors
         /// Returns an error for invalid credentials or listener setup.
-        #[expect(
-            clippy::too_many_lines,
-            reason = "worker startup captures the same job reservations and authentication state in the heartbeat and execution loops"
-        )]
         pub fn prepare(
             self,
             socket: Option<TcpListener>,
@@ -2252,204 +2182,52 @@ mod server {
                 None => cluster_http::bind_data_socket(public_addr, bind_address)?,
             };
             let bind_address = socket.local_addr()?;
-            let mut load_aware_capacity = LoadAwareCapacity::new();
             let handler = Arc::new(handler);
-            let heartbeat_handler = Arc::clone(&handler);
-            let heartbeat_jwt_key = jwt_key.clone();
             let job_authorizer: Arc<JWTJobAuthorizer> = JWTJobAuthorizer::boxed(&jwt_key)?.into();
             let credentials = peer.current()?;
             let tls = Arc::new(ClusterListener::new(&credentials)?);
+            let job_watch = register_job_watch(&credentials, &handler, &job_authorizer)?;
+            let worker_leases = register_worker_leases(tls.mesh(), &handler)?;
             let scheduler_id = peer.scheduler_id();
             let requester = Arc::new(ServerRequester {
                 routes,
                 peer: Arc::clone(&peer),
             });
-            let heartbeat_requester = Arc::clone(&requester);
-            let heartbeat_tls = Arc::clone(&tls);
-            let revocations = Arc::new(cluster_http::Revocations::default());
-            let heartbeat_revocations = Arc::clone(&revocations);
+            requester.routes.enable_roster_routes();
+            let mesh_routes = Arc::clone(&requester.routes);
+            let mesh_peer = Arc::clone(&peer);
+            let mesh_advertised = advertised_routes.clone();
+            let membership =
+                crate::dist::cluster::mesh::worker(mesh_routes, mesh_peer, move || {
+                    crate::dist::cluster_routes::advertise(
+                        public_addr,
+                        bind_address,
+                        mesh_advertised.as_ref(),
+                    )
+                });
+            let (revocations, revocation_subscriber) =
+                revocations::Subscriber::new(&peer, tls.mesh())?;
             #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
-            let local_content = {
-                let worker = Arc::downgrade(&handler);
-                let authorizer = Arc::clone(&job_authorizer);
-                let job_authorizer = Arc::clone(&authorizer);
-                let revocations = Arc::clone(&revocations);
-                let worker_identity = Arc::clone(&peer);
-                let admit = Arc::new(move |client| {
-                    if worker_identity.current()?.renewal_due(Duration::ZERO)
-                        || !revocations.permits(client)
-                    {
-                        return Ok(None);
-                    }
-                    Ok::<_, anyhow::Error>(worker.upgrade())
-                });
-                let ingress = Arc::clone(&admit);
-                let package = Arc::clone(&admit);
-                let admit_job = Arc::new({
-                    let admit = Arc::clone(&admit);
-                    move |client, allocation: &crate::build_runtime::wire::WorkerAllocation| {
-                        let worker = admit(client)?
-                            .ok_or(crate::build_runtime::NativeLeaseRejected::Unauthorized)?;
-                        let job = JobId(allocation.job);
-                        job_authorizer.verify_token(job, &allocation.auth)?;
-                        Ok::<_, anyhow::Error>((worker, job))
-                    }
-                });
-                let run = Arc::clone(&admit_job);
-                crate::dist::native::LocalContent::new(
-                    credentials.id()?,
-                    move |blob, recipient, token| {
-                        use crate::build_runtime::wire::BlobRecipient;
-                        let BlobRecipient::Client(client) = recipient else {
-                            return Ok(None);
-                        };
-                        if authorizer
-                            .verify_blob_token(blob, recipient, token)
-                            .is_err()
-                        {
-                            return Ok(None);
-                        }
-                        admit(client)?.map_or(Ok(None), |worker| worker.handle_native_blob(blob))
-                    },
-                    Some(Box::new(move |client| {
-                        Ok(ingress(client)?.map(|worker| worker.tree_ingress()))
-                    })),
-                    Some(Box::new(move |client| {
-                        Ok(package(client)?.and_then(|worker| worker.package_service()))
-                    })),
-                    Some(Box::new(move |client, allocation, operation| {
-                        let (worker, job) = run(client, allocation)?;
-                        worker.handle_run_native_job(job, operation)
-                    })),
-                    Some(Box::new(move |client, allocation| {
-                        let (worker, job) = admit_job(client, allocation)?;
-                        worker.watch_native_job(job)
-                    })),
-                )
-            };
+            let local_content = local_content(
+                &handler,
+                &job_authorizer,
+                &revocations,
+                &peer,
+                credentials.id()?,
+            );
             let (registered, registration) = tokio::sync::watch::channel(false);
-            let heartbeat = async move {
-                let mut last_renewal = Instant::now();
-                let mut active = credentials;
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                loop {
-                    // A new assignment can arrive after this request starts but
-                    // before its response. Never prune that assignment.
-                    let heartbeat_started_at = Instant::now();
-                    trace!(target: "sccache_heartbeat", "Performing heartbeat");
-                    let capabilities = heartbeat_handler.capabilities();
-                    let advertised_cpus = if capabilities.native_platform.is_some() {
-                        load_aware_capacity.advertised_cpus(heartbeat_handler.executing_jobs())
-                    } else {
-                        0.0
-                    };
-                    let active_job_ids = capabilities
-                        .native_placement
-                        .queue
-                        .jobs
-                        .iter()
-                        .filter_map(|(&id, progress)| progress.phase.active().then_some(id))
-                        .collect();
-                    let heartbeat_req = HeartbeatServerHttpRequest {
-                        cpu_capacity: advertised_cpus,
-                        active_job_ids,
-                        native_placement: capabilities.native_placement,
-                        jwt_key: heartbeat_jwt_key.clone(),
-                        server_nonce: server_nonce.clone(),
-                        routes: crate::dist::cluster_routes::advertise(
-                            public_addr,
-                            bind_address,
-                            advertised_routes.as_ref(),
-                        ),
-                    };
-                    if last_renewal.elapsed() >= Duration::from_hours(1) {
-                        last_renewal = Instant::now();
-                        match peer.refresh().await {
-                            Ok(next) if !Arc::ptr_eq(&active, &next) => {
-                                if let Err(error) = heartbeat_tls.reload(&next) {
-                                    warn!("Worker TLS reload failed: {error:#}");
-                                } else {
-                                    active = next;
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(error) => warn!("Worker certificate renewal failed: {error:#}"),
-                        }
-                    }
-                    let heartbeat_result: Result<HeartbeatReply> = async {
-                        let client = heartbeat_requester.endpoint()?;
-                        let mut heartbeat_request = client
-                            .request(http::Method::POST, paths::SCHEDULER_HEARTBEAT)?
-                            // A stalled scheduler must not permanently stop heartbeats.
-                            .timeout(sccache_timing::timeouts().cluster_heartbeat_request());
-                        if let Some(worker_name) = worker_name.as_ref() {
-                            heartbeat_request =
-                                heartbeat_request.header("X-Sccache-Worker-Name", worker_name);
-                        }
-                        if let Some(platform) = capabilities.native_platform {
-                            heartbeat_request = heartbeat_request.header(
-                                "X-Sccache-Native-Platform",
-                                BASE64_URL_SAFE_ENGINE.encode(platform.0),
-                            );
-                        }
-                        if heartbeat_handler
-                            .tree_ingress()
-                            .has_incremental_announcements()
-                        {
-                            heartbeat_request =
-                                heartbeat_request.header("X-Sccache-Incremental-Pending", "1");
-                        }
-                        send_control(heartbeat_request.metadata(&heartbeat_req)?).await
-                    }
-                    .await;
-                    match heartbeat_result {
-                        Ok(HeartbeatReply {
-                            scheduler_incarnation,
-                            result:
-                                HeartbeatServerResult {
-                                    is_new,
-                                    assigned_job_ids,
-                                },
-                            revoked,
-                        }) => {
-                            heartbeat_revocations.update(revoked);
-                            registered.send_if_modified(|ready| {
-                                if *ready {
-                                    false
-                                } else {
-                                    *ready = true;
-                                    true
-                                }
-                            });
-                            trace!(target: "sccache_heartbeat", "Heartbeat success is_new={is_new}");
-                            match heartbeat_handler.handle_reconcile_assignments(
-                                scheduler_incarnation,
-                                &assigned_job_ids,
-                                heartbeat_started_at,
-                            ) {
-                                Ok(removed) if removed > 0 => {
-                                    info!("Reconciled {removed} stale worker assignments");
-                                }
-                                Err(error) => {
-                                    warn!("Unable to reconcile worker assignments: {error:#}");
-                                }
-                                _ => {}
-                            }
-                            if is_new {
-                                info!("Server connected to scheduler");
-                            }
-                            tokio::time::sleep(sccache_timing::timeouts().cluster_heartbeat())
-                                .await;
-                        }
-                        Err(e) => {
-                            error!(target: "sccache_heartbeat", "Failed to send heartbeat to server: {e}");
-                            tokio::time::sleep(
-                                sccache_timing::timeouts().cluster_heartbeat_failure(),
-                            )
-                            .await;
-                        }
-                    }
-                }
+            let reporter = worker_report::Publisher {
+                handler: Arc::clone(&handler),
+                requester: Arc::clone(&requester),
+                peer: Arc::clone(&peer),
+                tls: Arc::clone(&tls),
+                registered,
+                public_addr,
+                bind_address,
+                advertised: advertised_routes,
+                jwt_key,
+                nonce: server_nonce,
+                worker_name,
             };
 
             info!("Server listening for clients on {bind_address}");
@@ -2471,13 +2249,18 @@ mod server {
                 }),
             )?;
             let runner = Box::pin(async move {
+                let _mesh_services = (job_watch, worker_leases);
                 tokio::select! {
                     result = server.run_async(stop.cancelled_owned(), Some(ListenerKind::Worker)) => result,
-                    () = heartbeat => Err(anyhow!("worker heartbeat terminated")),
+                    () = reporter.run() => Err(anyhow!("worker report publisher terminated")),
+                    result = membership => result,
+                    () = revocation_subscriber.run() => Err(anyhow!("revocation subscriber terminated")),
                 }
             });
             Ok(WorkerService {
                 _handler: handler,
+                #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+                peer,
                 runner: Some(runner),
                 registration,
                 #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
@@ -2486,54 +2269,135 @@ mod server {
         }
     }
 
+    fn register_worker_leases<S: dist::ServerIncoming + 'static>(
+        mesh: &Arc<sccache_cluster_identity::mesh::Mesh>,
+        handler: &Arc<S>,
+    ) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 2]> {
+        let owner = Arc::downgrade(handler);
+        native::lease_control::register_worker(mesh, handler.tree_ingress(), move |request| {
+            owner
+                .upgrade()
+                .context("worker is shutting down")?
+                .handle_owner_lease(request)
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+    fn local_content<S: dist::ServerIncoming + 'static>(
+        handler: &Arc<S>,
+        authorizer: &Arc<JWTJobAuthorizer>,
+        revocations: &Arc<cluster_http::Revocations>,
+        peer: &Arc<PeerCredentials>,
+        id: ServerId,
+    ) -> crate::dist::native::LocalContent {
+        let worker = Arc::downgrade(handler);
+        let authorizer = Arc::clone(authorizer);
+        let run_authorizer = Arc::clone(&authorizer);
+        let watch_authorizer = Arc::clone(&authorizer);
+        let revocations = Arc::clone(revocations);
+        let worker_identity = Arc::clone(peer);
+        let admit = Arc::new(move |sender| {
+            if sender != id
+                || worker_identity.current()?.renewal_due(Duration::ZERO)
+                || !revocations.permits(sender)
+            {
+                return Ok(None);
+            }
+            Ok::<_, anyhow::Error>(worker.upgrade())
+        });
+        let ingress = Arc::clone(&admit);
+        let package = Arc::clone(&admit);
+        let run = Arc::clone(&admit);
+        let watch = Arc::clone(&admit);
+        crate::dist::native::LocalContent::new(
+            id,
+            move |blob, recipient, token| {
+                use crate::build_runtime::wire::BlobRecipient;
+                if recipient != BlobRecipient::Node(id)
+                    || authorizer
+                        .verify_blob_token(blob, recipient, token)
+                        .is_err()
+                {
+                    return Ok(None);
+                }
+                admit(id)?.map_or(Ok(None), |worker| worker.handle_native_blob(blob))
+            },
+            Some(Box::new(move |sender| {
+                Ok(ingress(sender)?.map(|worker| worker.tree_ingress()))
+            })),
+            Some(Box::new(move |sender| {
+                Ok(package(sender)?.and_then(|worker| worker.package_service()))
+            })),
+            Some(Box::new(move |sender, allocation, operation| {
+                let worker =
+                    run(sender)?.ok_or(crate::build_runtime::NativeLeaseRejected::Unauthorized)?;
+                let job = JobId(allocation.job);
+                run_authorizer.verify_token(job, &allocation.auth)?;
+                worker.handle_run_native_job(job, operation)
+            })),
+            Some(Box::new(move |sender, allocation, after| {
+                let worker = watch(sender)?
+                    .ok_or(crate::build_runtime::NativeLeaseRejected::Unauthorized)?;
+                let job = JobId(allocation.job);
+                watch_authorizer.verify_token(job, &allocation.auth)?;
+                Ok(Box::pin(async move {
+                    worker.watch_native_job(job, after).await
+                }))
+            })),
+        )
+    }
+
     struct ServerRequester {
         routes: Arc<ClusterRoutes>,
         peer: Arc<PeerCredentials>,
     }
 
-    impl ServerRequester {
-        fn endpoint(&self) -> Result<Arc<sccache_cluster_identity::ClusterHttpClient>> {
-            self.routes.endpoint(
-                self.peer.scheduler_id(),
-                Role::Scheduler,
-                crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
-            )
-        }
-    }
-
     #[async_trait::async_trait]
     impl dist::ServerOutgoing for ServerRequester {
+        async fn watch_receipt_release(
+            &self,
+            claims: Vec<crate::build_runtime::wire::ReceiptClaim>,
+        ) -> Result<Vec<crate::build_runtime::wire::ReceiptClaim>> {
+            use crate::build_runtime::wire::MESH_WATCH_RECEIPTS;
+            let scheduler = self.peer.scheduler_id();
+            let routes = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);
+            let link = self
+                .routes
+                .mesh_link(scheduler, Role::Scheduler, &routes)
+                .await?;
+            let body = sccache_cluster_identity::mesh::encode(&claims)?;
+            let reply = link.call(MESH_WATCH_RECEIPTS, body).await?;
+            sccache_cluster_identity::mesh::decode(&reply)
+        }
+
         async fn do_update_job_state(
             &self,
             job_id: JobId,
             state: JobState,
         ) -> Result<UpdateJobStateResult> {
-            let publish = || async {
-                let client = self.endpoint()?;
-                send_control(
-                    client
-                        .request(http::Method::POST, &paths::scheduler_job_state(job_id))?
-                        // Never retain an execution slot forever on a stalled ACK.
-                        .timeout(sccache_timing::timeouts().cluster_state_update())
-                        .metadata(&state)?,
-                )
-                .await
-            };
-            // A lost response may follow a successful scheduler transition.
-            // The scheduler accepts repeated state updates and terminal acks.
-            match publish().await {
-                Ok(result) => Ok(result),
-                Err(first_error) => {
-                    warn!(
-                        "Retrying job {job_id} state {state} after scheduler response failure: {first_error:#}"
-                    );
-                    publish().await.with_context(|| {
-                        format!(
-                            "POST to scheduler job_state failed; first attempt: {first_error:#}"
-                        )
-                    })
+            let deadline =
+                tokio::time::Instant::now() + sccache_timing::timeouts().cluster_state_update();
+            let body = sccache_cluster_identity::mesh::encode(&(job_id, state))?;
+            let scheduler = self.peer.scheduler_id();
+            let routes = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);
+            let mut last = None;
+            for _ in 0..2 {
+                let attempt = tokio::time::timeout_at(deadline, async {
+                    let link = self
+                        .routes
+                        .mesh_link(scheduler, Role::Scheduler, &routes)
+                        .await?;
+                    let reply = link.call_control(MESH_JOB_STATE, body.clone()).await?;
+                    sccache_cluster_identity::mesh::decode::<UpdateJobStateResult>(&reply)
+                })
+                .await;
+                match attempt {
+                    Ok(Ok(reply)) => return Ok(reply),
+                    Ok(Err(error)) => last = Some(error),
+                    Err(error) => return Err(error.into()),
                 }
             }
+            Err(last.context("mesh job state transition failed")?)
         }
     }
     #[cfg(test)]
@@ -2565,39 +2429,6 @@ mod server {
             assert_eq!(accept_quality("application/json;q=0.123", "json"), 123);
             assert_eq!(accept_quality("application/json+other", "json"), 0);
             assert_eq!(accept_quality("application/json;q=1.001", "json"), 0);
-        }
-
-        #[test]
-        fn inbound_control_metadata_is_bounded() {
-            let headers = vec![(
-                "Content-Type".to_owned(),
-                "application/octet-stream".to_owned(),
-            )];
-            let good = Request::fake_http_from(
-                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345)),
-                "POST",
-                "/api/test",
-                headers.clone(),
-                sccache_binary_codec::encoding()
-                    .encode(&123_u64)
-                    .expect("serialize control value"),
-            );
-            assert_eq!(
-                metadata_input::<u64>(&good).expect("decode valid body"),
-                123
-            );
-
-            let oversized = Request::fake_http_from(
-                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345)),
-                "POST",
-                "/api/test",
-                headers,
-                vec![0; transport::CONTROL_REQUEST_LIMIT + 1],
-            );
-            assert!(matches!(
-                metadata_input::<u64>(&oversized),
-                Err(MetadataInputError::BodyTooLarge)
-            ));
         }
 
         #[test]

@@ -1,7 +1,8 @@
 //! Authenticated native control requests and scheduler route discovery.
 
 use super::{
-    NativeCacheClient, Role, codec, decode_response_async, retry_native, retryable_transport_error,
+    ActionRole, NativeCacheClient, codec, decode_response_async, retry_native,
+    retryable_transport_error,
 };
 use crate::dist::{
     JobId,
@@ -175,6 +176,11 @@ impl NativeCacheClient {
     /// then refresh it independently of the caller's RPC or transfer budget.
     pub(super) fn cache_routes(&self) -> RouteSet {
         let fallback = || RouteSet::new(self.address, []);
+        if let Some(roster) = self.routes.roster_routes() {
+            return roster.borrow().as_ref().map_or_else(fallback, |routes| {
+                RouteSet::new(self.address, routes.iter())
+            });
+        }
         let (routes, attempt) = {
             let Ok(mut cached) = self.candidates.lock() else {
                 return fallback();
@@ -253,6 +259,17 @@ impl NativeCacheClient {
     // The healthy path never waits. A caller that has exhausted replay-safe
     // routes may use the remaining budget to observe one discovery completion.
     async fn routes_after_failure(&self, deadline: RequestDeadline) -> Result<RouteSet> {
+        if let Some(mut roster) = self.routes.roster_routes() {
+            let _ = deadline
+                .capped(sccache_timing::timeouts().native_route_discovery())
+                .run(async {
+                    drop(roster.wait_for(Option::is_some).await?);
+                    Ok(())
+                })
+                .await;
+            deadline.remaining()?;
+            return Ok(self.cache_routes());
+        }
         let pending = self
             .candidates
             .lock()
@@ -282,26 +299,36 @@ impl NativeCacheClient {
     #[must_use = "the snapshot supplies current route costs"]
     pub fn path_rates(&self) -> crate::build_runtime::wire::CachePathRates {
         use sccache_peer_identity::Role;
-        let cached = self.candidates.try_lock().ok();
-        let fallback = RouteSet::new(self.address, []);
-        let routes = cached
-            .as_deref()
-            .and_then(|cached| cached.usable_routes(Instant::now()))
-            .unwrap_or(&fallback);
+        let routes = self
+            .routes
+            .roster_routes()
+            .map_or_else(
+                || {
+                    self.candidates
+                        .try_lock()
+                        .ok()
+                        .and_then(|cached| cached.usable_routes(Instant::now()).cloned())
+                },
+                |roster| {
+                    roster
+                        .borrow()
+                        .as_ref()
+                        .map(|routes| RouteSet::new(self.address, routes.iter()))
+                },
+            )
+            .unwrap_or_else(|| RouteSet::new(self.address, []));
         let peer = self.peer.scheduler_id();
-        let rates = crate::build_runtime::wire::CachePathRates {
+        crate::build_runtime::wire::CachePathRates {
             download: self.routes.best_rate(
                 peer,
                 Role::Scheduler,
-                routes,
+                &routes,
                 Transfer::DownloadWire(0),
             ),
             upload: self
                 .routes
-                .best_rate(peer, Role::Scheduler, routes, Transfer::UploadWire(0)),
-        };
-        drop(cached);
-        rates
+                .best_rate(peer, Role::Scheduler, &routes, Transfer::UploadWire(0)),
+        }
     }
 
     /// Fresh verified worker-to-receiver logical delivery rates, bounded
@@ -314,8 +341,8 @@ impl NativeCacheClient {
 
     fn operation_path(&self, operation: &str) -> (String, Option<JobId>) {
         let (role, job) = match self.role {
-            Role::Client => ("client", None),
-            Role::Worker(job) => ("worker", Some(job)),
+            ActionRole::Client => ("client", None),
+            ActionRole::Worker(job) => ("worker", Some(job)),
         };
         (format!("/api/v5/native/{role}/{operation}"), job)
     }
@@ -380,6 +407,7 @@ impl NativeCacheClient {
                     let request = self.request_at(operation, address)?;
                     // Client construction and route selection are part of the same
                     // budget. Wreq carries the remaining timeout into the body.
+                    let started = Instant::now();
                     let response = request
                         .timeout(deadline.remaining()?)
                         .body(body.clone())
@@ -394,7 +422,19 @@ impl NativeCacheClient {
                             );
                             last_error = Some(error);
                         }
-                        result => return Ok((result?, address)),
+                        Ok(response) => {
+                            // A real authenticated response is route evidence even
+                            // when the advisory probe has not completed yet.
+                            self.routes.observe_response(
+                                self.peer.scheduler_id(),
+                                sccache_cluster_identity::Role::Scheduler,
+                                address,
+                                started.elapsed(),
+                                &response,
+                            );
+                            return Ok((response, address));
+                        }
+                        Err(error) => return Err(error.into()),
                     }
                 }
                 Err(last_error.context("native cache route unavailable")?.into())
@@ -418,6 +458,165 @@ impl NativeCacheClient {
     ) -> Result<R> {
         crate::http_client::io_runtime()?
             .block_on(self.control_with_timeout_async(operation, value, timeout))
+    }
+
+    /// Read-only waits survive a broken connection by resubscribing to the
+    /// current state, not by resending an execution or allocation request.
+    /// Healthy long-running waits have no per-RPC polling deadline.
+    pub(super) async fn mesh_watch<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        peer: sccache_cluster_identity::PeerId,
+        role: sccache_cluster_identity::Role,
+        routes: &RouteSet,
+        method: u16,
+        value: &T,
+        deadline: RequestDeadline,
+    ) -> Result<R> {
+        let body = codec().with_limit(8192).encode(value)?;
+        self.action_wait(deadline.run(async {
+            let mut backoff = Duration::from_millis(100);
+            loop {
+                match self.routes.mesh_link(peer, role, routes).await {
+                    Ok(link) => match link.call(method, body.clone()).await {
+                        Ok(reply) => {
+                            return Ok(codec().with_limit(reply.len() as u64).decode(&reply)?);
+                        }
+                        Err(error)
+                            if retryable_transport_error(&error)
+                                || error.downcast_ref::<io::Error>().is_some_and(|error| {
+                                    error.kind() == io::ErrorKind::WouldBlock
+                                }) =>
+                        {
+                            debug!("mesh observation interrupted: {error:#}");
+                        }
+                        Err(error) => return Err(error),
+                    },
+                    Err(error) => debug!("mesh observation awaiting reachable path: {error:#}"),
+                }
+                tokio::time::sleep(backoff.min(deadline.remaining()?)).await;
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+            }
+        }))
+        .await
+    }
+
+    pub(super) async fn await_delegation(
+        &self,
+        ticket: crate::build_runtime::wire::Ticket,
+        spec: &crate::build_runtime::ExecutionSpec,
+        timeout: Duration,
+    ) -> Result<()> {
+        use crate::build_runtime::wire::{
+            DelegationWatch, LeaseRenewalFailure, MESH_WATCH_DELEGATION,
+        };
+        let super::ActionRole::Worker(job) = self.role else {
+            anyhow::bail!("delegation requires worker identity");
+        };
+        let watch = DelegationWatch {
+            ticket,
+            job: job.0,
+            declaration: spec.action_request()?.declaration_digest()?,
+        };
+        let deadline = RequestDeadline::new(self.action_timeout(timeout)?)?;
+        self.mesh_watch::<_, std::result::Result<(), LeaseRenewalFailure>>(
+            self.peer.scheduler_id(),
+            sccache_cluster_identity::Role::Scheduler,
+            &self.cache_routes(),
+            MESH_WATCH_DELEGATION,
+            &watch,
+            deadline,
+        )
+        .await?
+        .map_err(Into::into)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    pub(super) async fn await_link(
+        &self,
+        ticket: crate::build_runtime::wire::Ticket,
+        sequence: u32,
+        deadline: std::time::Instant,
+    ) -> Result<crate::build_runtime::wire::LinkResolution> {
+        use crate::build_runtime::wire::{LinkWatch, MESH_WAIT_LINK};
+        let super::ActionRole::Worker(job) = self.role else {
+            anyhow::bail!("link observation requires worker identity");
+        };
+        self.mesh_watch(
+            self.peer.scheduler_id(),
+            sccache_cluster_identity::Role::Scheduler,
+            &self.cache_routes(),
+            MESH_WAIT_LINK,
+            &LinkWatch {
+                ticket,
+                job: job.0,
+                sequence,
+            },
+            RequestDeadline::new(deadline.saturating_duration_since(std::time::Instant::now()))?,
+        )
+        .await
+    }
+
+    pub(super) async fn watch_publication(
+        &self,
+        ticket: crate::build_runtime::wire::Ticket,
+        preview: bool,
+        deadline: RequestDeadline,
+    ) -> Result<crate::build_runtime::wire::PublicationState> {
+        use crate::build_runtime::wire::{MESH_WATCH_PUBLICATION, PublicationWatch};
+        self.mesh_watch(
+            self.peer.scheduler_id(),
+            sccache_cluster_identity::Role::Scheduler,
+            &self.cache_routes(),
+            MESH_WATCH_PUBLICATION,
+            &PublicationWatch { ticket, preview },
+            deadline,
+        )
+        .await
+    }
+
+    pub(super) const fn action_renewal_request(
+        &self,
+        ticket: crate::build_runtime::wire::Ticket,
+    ) -> crate::build_runtime::wire::LeaseRenewalRequest {
+        let job = match self.role {
+            ActionRole::Client => None,
+            ActionRole::Worker(job) => Some(job.0),
+        };
+        crate::build_runtime::wire::LeaseRenewalRequest::Action { ticket, job }
+    }
+
+    pub(super) fn renew_lease(
+        &self,
+        request: crate::build_runtime::wire::LeaseRenewalRequest,
+    ) -> Result<crate::build_runtime::wire::LeaseRenewal> {
+        crate::http_client::io_runtime()?.block_on(self.renew_lease_async(request, self.timeout))
+    }
+
+    pub(super) async fn renew_lease_async(
+        &self,
+        request: crate::build_runtime::wire::LeaseRenewalRequest,
+        timeout: Duration,
+    ) -> Result<crate::build_runtime::wire::LeaseRenewal> {
+        use crate::build_runtime::wire::{LeaseRenewal, LeaseRenewalFailure, MESH_RENEW_LEASE};
+        use sccache_cluster_identity::mesh::{decode, encode};
+        let deadline = RequestDeadline::new(self.action_timeout(timeout.min(self.timeout))?)?;
+        self.action_wait(deadline.run(async {
+            let link = self
+                .routes
+                .mesh_link(
+                    self.peer.scheduler_id(),
+                    sccache_cluster_identity::Role::Scheduler,
+                    &self.cache_routes(),
+                )
+                .await
+                .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))?;
+            let reply = link
+                .call_control(MESH_RENEW_LEASE, encode(&request)?)
+                .await?;
+            decode::<std::result::Result<LeaseRenewal, LeaseRenewalFailure>>(&reply)?
+                .map_err(Into::into)
+        }))
+        .await
     }
 
     pub(super) async fn control_with_timeout_async<T: Serialize + Sync, R: DeserializeOwned>(
@@ -663,7 +862,7 @@ mod tests {
             Role::Scheduler,
         )?)?);
         let enrollment = Arc::new(SchedulerEnrollment::new(authority, |role, _, _, token| {
-            role == Role::Client && token == "client-token"
+            role == Role::Node && token == "client-token"
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -672,9 +871,11 @@ mod tests {
             [std::net::SocketAddr::from(([127, 0, 0, 2], address.port()))],
         );
         let reply = codec().encode(&advertised)?;
-        let unavailable = std::net::TcpListener::bind("127.0.0.1:0")?;
+        // Reserve a non-listening port for the entire fixture so parallel
+        // tests cannot turn the deliberately unreachable route into a listener.
+        let unavailable = tokio::net::TcpSocket::new_v4()?;
+        unavailable.bind("127.0.0.1:0".parse()?)?;
         let missing = unavailable.local_addr()?;
-        drop(unavailable);
         let expected = RouteSet::new(missing, advertised.iter());
         let router = tls.scheduler_router(
             enrollment,
@@ -697,6 +898,7 @@ mod tests {
                 .merge(extra),
         )?;
         let server = crate::util::spawn(async move {
+            let _unavailable = unavailable;
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
@@ -719,7 +921,7 @@ mod tests {
                 scheduler_id,
             },
             address,
-            Role::Client,
+            Role::Node,
             || Ok("client-token".to_owned()),
         )
         .await?;
@@ -754,6 +956,50 @@ mod tests {
         );
         assert_eq!(reply?, 7);
         assert_eq!(client.cache_routes(), advertised);
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn managed_node_shares_route_evidence_and_recovers_via_roster() -> Result<()> {
+        use sccache_cluster_identity::Role;
+        let directory = tempfile::tempdir()?;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (origin, advertised, _server) =
+            discovery_fixture(directory.path(), release, axum::Router::new()).await?;
+        let executor = NativeCacheClient::new(
+            &url::Url::parse(&format!("https://{}/", advertised.primary))?,
+            crate::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&origin.peer)),
+            Duration::from_secs(5),
+            1024,
+        )?;
+        origin.routes.enable_roster_routes();
+        assert_eq!(
+            executor.cache_routes(),
+            RouteSet::new(advertised.primary, [])
+        );
+        // The HTTP advertisement endpoint never responds. Only the roster can
+        // enable recovery after the configured route fails.
+        let (reply, ()) = tokio::join!(biased;
+            executor.control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5)),
+            async { origin.routes.update_roster_routes(advertised.clone()); },
+        );
+        assert_eq!(reply?, 7);
+        assert_eq!(origin.cache_routes(), advertised);
+        assert_eq!(executor.cache_routes(), advertised);
+        let peer = origin.peer.scheduler_id();
+        let successful = executor.routes.ordered(peer, Role::Scheduler, &advertised)[0];
+        assert_ne!(successful.address, advertised.primary);
+        assert_eq!(
+            origin.routes.ordered(peer, Role::Scheduler, &advertised)[0],
+            successful
+        );
+        origin.routes.failed(peer, Role::Scheduler, successful);
+        assert!(
+            !executor
+                .routes
+                .delivery_allowed(peer, Role::Scheduler, successful)
+        );
         Ok(())
     }
 

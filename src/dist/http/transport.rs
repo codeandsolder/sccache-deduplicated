@@ -68,9 +68,6 @@ impl std::error::Error for BoundedReadError {
     }
 }
 
-#[cfg(feature = "dist-server")]
-pub(super) const CONTROL_REQUEST_LIMIT: usize = CONTROL_RESPONSE_LIMIT;
-
 #[cfg(feature = "dist-client")]
 pub async fn send_async<T: serde::de::DeserializeOwned>(req: wreq::RequestBuilder) -> Result<T> {
     send(req.timeout(sccache_timing::timeouts().legacy_control())).await
@@ -112,6 +109,21 @@ pub(super) fn control_transport_failed(error: &anyhow::Error) -> bool {
 #[cfg(feature = "dist-server")]
 fn control_retryable(error: &anyhow::Error) -> bool {
     error.is::<ControlDeferred>()
+        || error
+            .downcast_ref::<crate::build_runtime::wire::LeaseRenewalFailure>()
+            .is_some_and(|failure| failure.retryable())
+        || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::NotConnected
+            )
+        })
         || error
             .downcast_ref::<wreq::Error>()
             .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
