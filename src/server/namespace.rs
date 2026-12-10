@@ -167,7 +167,10 @@ impl NativeTransfer {
                     "intermediate read already active"
                 );
                 let group = self.client.intermediate(uid, session)?;
-                let file = tokio::task::spawn_blocking(move || group.read(blob)).await??;
+                // Retrieval already drives asynchronous owner lookup and peer I/O.
+                // Do not occupy a blocking worker while that same runtime needs
+                // its blocking pool to verify the retained bytes.
+                let file = group.read_async(blob).await?;
                 if blob.size != 0 {
                     self.intermediate_read = Some((tokio::fs::File::from_std(file), blob.size));
                 }

@@ -183,8 +183,12 @@ impl NativeResultSession {
     }
 
     pub fn read(&self, blob: BlobRef) -> Result<File> {
+        crate::http_client::io_runtime()?.block_on(self.read_async(blob))
+    }
+
+    pub async fn read_async(&self, blob: BlobRef) -> Result<File> {
         self.authorize(&[blob])?;
-        self.client.download_retained(self.group, blob)
+        self.client.download_retained_async(self.group, blob).await
     }
 }
 
