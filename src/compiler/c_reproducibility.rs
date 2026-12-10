@@ -522,10 +522,14 @@ mod target {
             return None;
         }
         Some(
-            output
-                .stderr
-                .split(|byte| *byte == b'\n')
-                .filter(|line| !line.starts_with(b"COLLECT_GCC_OPTIONS="))
+            super::super::driver_transcript::records(&output.stderr)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?
+                .into_iter()
+                .filter(|record| {
+                    record.kind != super::super::driver_transcript::RecordKind::CollectOptions
+                })
+                .map(|record| record.bytes)
                 .collect(),
         )
     }
@@ -659,14 +663,12 @@ mod target {
                 );
             }
         }
-        let diagnostics = output
-            .stderr
-            .split(|byte| *byte == b'\n')
-            .filter(|line| {
-                !line.first().is_some_and(u8::is_ascii_whitespace)
-                    || line.trim_ascii() == b"(in-process)"
-            })
-            .map(<[u8]>::to_vec)
+        let diagnostics = super::super::driver_transcript::records(&output.stderr)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?
+            .into_iter()
+            .filter(|record| record.kind != super::super::driver_transcript::RecordKind::Stage)
+            .map(|record| record.bytes.to_vec())
             .collect();
         Some(TargetPlan {
             stdout: output.stdout,
@@ -1274,14 +1276,12 @@ mod target {
             .collect();
         // Keep driver-level diagnostics and the actual tool search results.
         // COLLECT_GCC_OPTIONS is just the textual description of the query.
-        let diagnostics = output
-            .stderr
-            .split(|byte| *byte == b'\n')
-            .filter(|line| {
-                !line.first().is_some_and(u8::is_ascii_whitespace)
-                    && !line.starts_with(b"COLLECT_GCC_OPTIONS=")
-            })
-            .map(<[u8]>::to_vec)
+        let diagnostics = super::super::driver_transcript::records(&output.stderr)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?
+            .into_iter()
+            .filter(|record| record.kind == super::super::driver_transcript::RecordKind::Other)
+            .map(|record| record.bytes.to_vec())
             .collect();
         Some(TargetPlan {
             stdout: output.stdout,

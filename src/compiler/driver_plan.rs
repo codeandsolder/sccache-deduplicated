@@ -29,16 +29,12 @@ pub(super) type DriverCommand = (PathBuf, Vec<OsString>);
 pub(super) fn dry_commands(stderr: &[u8]) -> Result<(Option<DriverCommand>, Vec<DriverCommand>)> {
     let mut stages = Vec::new();
     let mut link = None;
-    for line in stderr.split(|byte| *byte == b'\n') {
-        if !line.first().is_some_and(u8::is_ascii_whitespace) {
+    for record in super::driver_transcript::records(stderr) {
+        let record = record?;
+        if record.kind != super::driver_transcript::RecordKind::Stage {
             continue;
         }
-        // Clang prints this annotation before an integrated cc1/cc1as
-        // command. It is not an executable stage.
-        if line.trim_ascii() == b"(in-process)" {
-            continue;
-        }
-        let words = super::response_files::gnu_response_words(line)?;
+        let words = super::response_files::gnu_response_words(record.bytes)?;
         let Some((program, arguments)) = words.split_first() else {
             continue;
         };
@@ -143,4 +139,22 @@ pub(super) fn query_driver(
         return Err(crate::errors::ProcessError(output).into());
     }
     Ok((output, discovery))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dry_plan_preserves_newline_inside_argv() -> Result<()> {
+        let transcript = b"COLLECT_GCC_OPTIONS='-o' 'out\n object.o'\n /usr/bin/cc1 \"source\n fake-stage.c\" -o temp.s\n as -o \"out\n object.o\" temp.s\n";
+        let (link, stages) = dry_commands(transcript)?;
+        assert!(link.is_none());
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].0, Path::new("/usr/bin/cc1"));
+        assert_eq!(stages[0].1, ["source\n fake-stage.c", "-o", "temp.s"]);
+        assert_eq!(stages[1].0, Path::new("as"));
+        assert_eq!(stages[1].1, ["-o", "out\n object.o", "temp.s"]);
+        Ok(())
+    }
 }

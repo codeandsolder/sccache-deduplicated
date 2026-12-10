@@ -530,10 +530,13 @@ fn direct_native_target_flags(
     native_args: &[OsString],
 ) -> Result<DirectTargetState> {
     let mut resolved = DirectTargetState::default();
-    for line in stderr.lines() {
-        let Some(args) = shlex::split(line) else {
+    for record in super::driver_transcript::records(stderr.as_bytes()) {
+        let record = record?;
+        if record.kind != super::driver_transcript::RecordKind::Stage {
             continue;
-        };
+        }
+        let line = std::str::from_utf8(record.bytes)?;
+        let args = shlex::split(line).context("unparseable compiler stage")?;
         let Some(program) = args.first() else {
             continue;
         };
@@ -1063,14 +1066,26 @@ where
         .envs(env_vars.to_vec())
         .current_dir(cwd);
     let output = run_input_output(cmd, Some(Vec::new())).await?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let driver_line = stderr
-        .lines()
-        .find(|line| {
-            shlex::split(line)
-                .is_some_and(|args| args.iter().any(|arg| is_native_driver_frontend(arg)))
-        })
-        .context("compiler did not expose a native CPU frontend expansion")?;
+    let mut driver_line = None;
+    for record in super::driver_transcript::records(&output.stderr) {
+        let record = record?;
+        if record.kind != super::driver_transcript::RecordKind::Stage {
+            continue;
+        }
+        let line = std::str::from_utf8(record.bytes)?;
+        let args = shlex::split(line).context("unparseable compiler stage")?;
+        if args
+            .first()
+            .is_some_and(|arg| is_native_driver_frontend(arg))
+            || args
+                .get(1)
+                .is_some_and(|arg| matches!(arg.as_str(), "-cc1" | "-cc1as"))
+        {
+            driver_line.get_or_insert(line);
+        }
+    }
+    let driver_line =
+        driver_line.context("compiler did not expose a native CPU frontend expansion")?;
     let flags = native_driver_replacement(driver_line, kind, &native_args)?;
     // The resolved effective CPU switches are the input. Driver transcript
     // paths, including -fdebug-compilation-dir, are not CPU information.
@@ -2021,6 +2036,9 @@ where
                 &parsed_args,
             )
         };
+        let source_projection_required = canonical_native
+            .as_ref()
+            .is_some_and(NativeSourcePaths::requires_projection);
         if let Some(paths) = &canonical_native {
             parsed_args.common_args.extend(paths.compiler_options());
         }
@@ -2143,7 +2161,8 @@ where
                     | Language::GenericHeader
                     | Language::ObjectiveCHeader
                     | Language::ObjectiveCxxHeader
-            ) || (null_input && parsed_args.language == Language::AssemblerToPreprocess));
+            ) || ((null_input || source_projection_required)
+                && parsed_args.language == Language::AssemblerToPreprocess));
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_source = false;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -2696,7 +2715,10 @@ where
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let projection = if (gcov_candidate
-            || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args)))
+            || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args))
+            || (source_projection_required
+                && (relocate_native_object || relocate_split_dwarf)
+                && !super::canonical_native::serialized_compiler_paths(&parsed_args)))
             && self.stdin.is_none()
             && !super::canonical_native::observes_invocation(&parsed_args)
             && !super::canonical_native::assembly_observes_coordinates(
@@ -2813,7 +2835,8 @@ where
         // deterministic backend options, but cannot alias these receipts.
         let exact_source_coordinates = native_identity
             && (((super::canonical_native::serialized_compiler_paths(&parsed_args)
-                || gcov_candidate)
+                || gcov_candidate
+                || source_projection_required)
                 && !projected)
                 || (canonical_native.is_some()
                     && super::canonical_native::assembly_observes_coordinates(
@@ -2871,7 +2894,8 @@ where
             SourceReplay {
                 paths,
                 stdin: self.stdin.clone(),
-                prefix_maps: projection.is_none().then_some(prefix_maps),
+                prefix_maps: (projection.is_none() && !source_projection_required)
+                    .then_some(prefix_maps),
                 projection,
             }
         });
@@ -4460,7 +4484,9 @@ impl CToolchainPackager {
         )?;
         if self.kind == CCompilerKind::Gcc {
             let frontend = match language {
-                Language::Assembler | Language::AssemblerToPreprocess => None,
+                // Raw assembly bypasses the frontend; assembly-with-cpp
+                // actually executes cc1 during preprocessing and replay.
+                Language::Assembler => None,
                 Language::Cxx
                 | Language::CxxHeader
                 | Language::CxxPreprocessed
@@ -6705,7 +6731,7 @@ ASSEMBLE("nop");
             Ok(MockChild::new(
                 exit_status(0),
                 "",
-                "/usr/lib/gcc/cc1plus -march=znver2 -mtune=znver2 -std=c++20",
+                " /usr/lib/gcc/cc1plus -march=znver2 -mtune=znver2 -std=c++20",
             ))
         });
         let result = single_threaded_runtime().block_on(native_codegen_resolution(
@@ -6752,9 +6778,13 @@ ASSEMBLE("nop");
                 .fingerprint
         }
 
-        let znver2 = fingerprint(r"/usr/lib/gcc/cc1 -march=znver2 -mtune=znver2");
-        let znver2_again = fingerprint(r"/usr/lib/gcc/cc1 -march=znver2 -mtune=znver2");
-        let skylake = fingerprint(r"/usr/lib/gcc/cc1 -march=skylake -mtune=skylake");
+        let znver2 = fingerprint(r" /usr/lib/gcc/cc1 -march=znver2 -mtune=znver2");
+        let znver2_again = fingerprint(r" /usr/lib/gcc/cc1 -march=znver2 -mtune=znver2");
+        assert_eq!(
+            znver2,
+            fingerprint(" /usr/lib/gcc/cc1 \"source\n fake-stage.c\" -march=znver2 -mtune=znver2")
+        );
+        let skylake = fingerprint(r" /usr/lib/gcc/cc1 -march=skylake -mtune=skylake");
 
         assert_eq!(znver2, znver2_again);
         assert_ne!(znver2, skylake);
@@ -6762,21 +6792,21 @@ ASSEMBLE("nop");
         assert_eq!(
             znver2,
             fingerprint(
-                "/other/gcc/cc1 -march=znver2 -mtune=znver2 -fdebug-compilation-dir=/other/worktree"
+                " /other/gcc/cc1 -march=znver2 -mtune=znver2 -fdebug-compilation-dir=/other/worktree"
             )
         );
         // Conversely, an effective ISA change must never alias the cache.
         assert_ne!(
             znver2,
-            fingerprint("/usr/lib/gcc/cc1 -march=znver2 -mtune=znver2 -mno-avx2")
+            fingerprint(" /usr/lib/gcc/cc1 -march=znver2 -mtune=znver2 -mno-avx2")
         );
     }
 
     #[test]
     fn test_native_codegen_fingerprint_rejects_unresolved_driver() {
         for driver_line in [
-            r"/usr/lib/gcc/cc1 -march=native",
-            r"/usr/bin/clang -cc1 -target-cpu native",
+            r" /usr/lib/gcc/cc1 -march=native",
+            r" /usr/bin/clang -cc1 -target-cpu native",
         ] {
             let creator = new_creator();
             next_command(

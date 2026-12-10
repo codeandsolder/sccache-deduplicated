@@ -1,7 +1,8 @@
 //! Build-script output is an ordered protocol; link arguments must not be
 //! sorted or deduplicated because the native linker's order is significant.
-use crate::TargetKind;
+use crate::{Manifest, Target, TargetKind};
 use anyhow::{Context, Result, bail, ensure};
+use cargo_util_schemas::manifest::RustVersion;
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Read},
@@ -12,18 +13,48 @@ use std::{
 pub enum LinkScope {
     All,
     Binary(String),
-    Kind(TargetKind),
+    Binaries,
+    Tests,
+    Examples,
+    Benches,
     Cdylib,
 }
 
 impl LinkScope {
+    pub(crate) fn applies_to(&self, target: &Target, test: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Binary(name) => target.kind == TargetKind::Binary && &target.name == name,
+            Self::Binaries => target.kind == TargetKind::Binary,
+            Self::Tests => target.kind == TargetKind::Test,
+            Self::Examples => {
+                target.kind == TargetKind::Example
+                    && target.crate_types.iter().any(|kind| kind == "bin")
+            }
+            Self::Benches => target.kind == TargetKind::Bench,
+            Self::Cdylib => !test && target.crate_types.iter().any(|kind| kind == "cdylib"),
+        }
+    }
+
+    fn declared_by(&self, targets: &[Target]) -> bool {
+        match self {
+            Self::All => true,
+            // Cargo checks the existence of any example declaration, but
+            // applies the argument only to executable examples.
+            Self::Examples => targets
+                .iter()
+                .any(|target| target.kind == TargetKind::Example),
+            _ => targets.iter().any(|target| self.applies_to(target, false)),
+        }
+    }
+
     fn directive(key: &str) -> Option<Self> {
         Some(match key {
             "rustc-link-arg" => Self::All,
-            "rustc-link-arg-bins" => Self::Kind(TargetKind::Binary),
-            "rustc-link-arg-tests" => Self::Kind(TargetKind::Test),
-            "rustc-link-arg-examples" => Self::Kind(TargetKind::Example),
-            "rustc-link-arg-benches" => Self::Kind(TargetKind::Bench),
+            "rustc-link-arg-bins" => Self::Binaries,
+            "rustc-link-arg-tests" => Self::Tests,
+            "rustc-link-arg-examples" => Self::Examples,
+            "rustc-link-arg-benches" => Self::Benches,
             "rustc-link-arg-cdylib" | "rustc-cdylib-link-arg" => Self::Cdylib,
             _ => return None,
         })
@@ -43,6 +74,58 @@ fn config_strings(value: &toml::Value, mut insert: impl FnMut(String)) -> Result
     Ok(())
 }
 
+/// Policy owned by the native planner, not by build-script output.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ScriptPolicy {
+    msrv: Option<RustVersion>,
+    allow_bootstrap_warning: bool,
+}
+
+impl ScriptPolicy {
+    /// Derive the script policy from the actual package and selected compiler.
+    /// # Errors
+    /// Invalid minimum Rust version declaration.
+    pub fn for_package(
+        manifest: &Manifest,
+        release: &semver::Version,
+        bootstrap: Option<&std::ffi::OsStr>,
+    ) -> Result<Self> {
+        let msrv = manifest
+            .package
+            .metadata
+            .get("rust-version")
+            .map(|value| value.parse::<RustVersion>())
+            .transpose()
+            .context("invalid package rust-version")?;
+        // Native builds have no Cargo executable. Use the selected Rust
+        // toolchain channel and the caller-owned bootstrap policy instead.
+        let allow_bootstrap_warning = matches!(release.pre.as_str(), "nightly" | "dev")
+            || bootstrap.is_some_and(|value| {
+                value == "1"
+                    || value.to_str().is_some_and(|value| {
+                        manifest
+                            .targets
+                            .iter()
+                            .filter(|target| target.kind == TargetKind::Library)
+                            .any(|target| {
+                                let name = target.name.replace('-', "_");
+                                value.split(',').any(|allowed| allowed == name)
+                            })
+                    })
+            });
+        Ok(Self {
+            msrv,
+            allow_bootstrap_warning,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ScriptDiagnostic {
+    Warning(String),
+    Error(String),
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ScriptOutput {
     pub env: BTreeMap<String, String>,
@@ -50,7 +133,7 @@ pub struct ScriptOutput {
     pub cfg: Vec<String>,
     pub check_cfg: Vec<String>,
     pub links: Vec<LinkDirective>,
-    pub warnings: Vec<String>,
+    pub diagnostics: Vec<ScriptDiagnostic>,
     pub tracked_paths: Vec<PathBuf>,
     pub tracked_env: Vec<String>,
 }
@@ -67,27 +150,54 @@ impl ScriptOutput {
     ///
     /// # Errors
     /// Unreadable output or malformed directives.
-    pub fn read(reader: impl Read) -> Result<Self> {
-        Self::parse_reader(BufReader::new(reader))
+    pub fn read(reader: impl Read, policy: ScriptPolicy) -> Result<Self> {
+        Self::parse_reader(BufReader::new(reader), policy)
     }
 
     /// Parse ordered build-script directives and dependency metadata.
     ///
     /// # Errors
     /// Invalid recognized directive syntax or values.
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
-        Self::parse_reader(bytes)
+    pub fn parse(bytes: &[u8], policy: ScriptPolicy) -> Result<Self> {
+        Self::parse_reader(bytes, policy)
     }
 
-    fn parse_reader(mut reader: impl BufRead) -> Result<Self> {
+    fn parse_reader(mut reader: impl BufRead, policy: ScriptPolicy) -> Result<Self> {
         let mut output = Self::default();
         let mut line = Vec::new();
         while let Some(modern) = read_directive(&mut reader, &mut line)? {
-            let line = line.strip_suffix(b"\n").unwrap_or(&line);
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            output.directive(line, modern)?;
+            // Cargo ignores the entire line when its UTF-8 is invalid,
+            // including lines that otherwise look like directives.
+            if let Ok(line) = std::str::from_utf8(&line) {
+                if modern && let Some(msrv) = policy.msrv {
+                    ensure!(
+                        RustVersion::new(1, 77, 0).is_compatible_with(&msrv.to_partial()),
+                        "cargo:: directives require a minimum Rust version of 1.77; package declares {msrv}"
+                    );
+                }
+                output.directive(line.trim_end(), modern, policy)?;
+            }
         }
         Ok(output)
+    }
+
+    pub(crate) fn validate_link_targets(&mut self, targets: &[Target]) -> Result<()> {
+        for directive in &self.links {
+            if let LinkDirective::Argument(scope, _) = directive
+                && !scope.declared_by(targets)
+            {
+                if matches!(scope, LinkScope::Cdylib) {
+                    // Cargo also propagates cdylib directives from linkable
+                    // dependencies, even when they have no cdylib target.
+                    self.diagnostics.push(ScriptDiagnostic::Warning(
+                        "rustc-link-arg-cdylib specified without a cdylib target".into(),
+                    ));
+                } else {
+                    bail!("build script link argument has no matching target: {scope:?}");
+                }
+            }
+        }
+        Ok(())
     }
 
     fn link_flags(&mut self, value: &str) -> Result<()> {
@@ -165,11 +275,17 @@ impl ScriptOutput {
         Ok(())
     }
 
-    fn directive(&mut self, line: &[u8], modern: bool) -> Result<()> {
-        let line = std::str::from_utf8(line).context("invalid UTF-8 build script directive")?;
+    fn directive(&mut self, line: &str, modern: bool, policy: ScriptPolicy) -> Result<()> {
         let (key, value) = line
             .split_once('=')
             .context("build script directive lacks '='")?;
+        // Cargo reserves only the legacy directives that existed before
+        // cargo::KEY=VALUE. The newer metadata and error names in cargo:
+        // syntax are ordinary dependency metadata, not instructions.
+        if !modern && matches!(key, "metadata" | "error") {
+            self.metadata.insert(key.into(), value.into());
+            return Ok(());
+        }
         if let Some(scope) = LinkScope::directive(key) {
             self.links
                 .push(LinkDirective::Argument(scope, value.into()));
@@ -185,7 +301,24 @@ impl ScriptOutput {
                     "invalid build script variable"
                 );
                 if key == "rustc-env" {
-                    self.env.insert(name.into(), value.into());
+                    if name == "RUSTC_BOOTSTRAP" {
+                        // Only the caller controls this compiler setting.
+                        // Cargo ignores the directive with a warning when
+                        // bootstrap is already allowed, otherwise errors.
+                        ensure!(
+                            policy.allow_bootstrap_warning,
+                            "build script cannot set RUSTC_BOOTSTRAP={value}; set it in the invoking build instead"
+                        );
+                        self.diagnostics.push(ScriptDiagnostic::Warning(format!(
+                            "build script cannot set RUSTC_BOOTSTRAP={value}; directive ignored"
+                        )));
+                    } else {
+                        ensure!(
+                            !value.contains('\0'),
+                            "NUL in build script environment value"
+                        );
+                        self.env.insert(name.into(), value.into());
+                    }
                 } else {
                     self.metadata.insert(name.into(), value.into());
                 }
@@ -204,8 +337,10 @@ impl ScriptOutput {
                 ));
             }
             "rustc-flags" => self.link_flags(value)?,
-            "warning" => self.warnings.push(value.into()),
-            "error" => bail!("build script: {value}"),
+            "warning" => self
+                .diagnostics
+                .push(ScriptDiagnostic::Warning(value.into())),
+            "error" => self.diagnostics.push(ScriptDiagnostic::Error(value.into())),
             "rerun-if-changed" => self.tracked_paths.push(PathBuf::from(value)),
             "rerun-if-env-changed" => self.tracked_env.push(value.into()),
             _ if !modern => {
@@ -217,10 +352,65 @@ impl ScriptOutput {
     }
 }
 
+// Cargo trims Unicode whitespace before recognizing a directive. Scan
+// padding in place and decode only one non-ASCII scalar at a time, so even
+// an arbitrarily long ordinary diagnostic or whitespace-only line requires
+// no line-sized allocation.
+fn seek_directive_start(reader: &mut impl BufRead) -> Result<bool> {
+    loop {
+        let bytes = reader.fill_buf()?;
+        let Some(&first) = bytes.first() else {
+            return Ok(false);
+        };
+        let padding = bytes
+            .iter()
+            .take_while(|&&byte| byte.is_ascii() && char::from(byte).is_whitespace())
+            .count();
+        if padding != 0 {
+            reader.consume(padding);
+            continue;
+        }
+        if first.is_ascii() {
+            return Ok(true);
+        }
+        if !consume_unicode_padding(reader, first)? {
+            // A non-whitespace scalar or invalid UTF-8 before the prefix
+            // makes this an ordinary line. Do not retain it.
+            reader.skip_until(b'\n')?;
+        }
+    }
+}
+
+fn consume_unicode_padding(reader: &mut impl BufRead, first: u8) -> Result<bool> {
+    let width = match first {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return Ok(false),
+    };
+    let mut encoded = [0; 4];
+    encoded[0] = first;
+    reader.consume(1);
+    for slot in &mut encoded[1..width] {
+        let Some(&byte) = reader.fill_buf()?.first() else {
+            return Ok(false);
+        };
+        if byte & 0xc0 != 0x80 {
+            // Leave an invalid continuation (particularly LF) unread, so
+            // skipping this line cannot consume the next valid directive.
+            return Ok(false);
+        }
+        *slot = byte;
+        reader.consume(1);
+    }
+    Ok(std::str::from_utf8(&encoded[..width])
+        .is_ok_and(|text| text.chars().all(char::is_whitespace)))
+}
+
 // The only retained line is a directive. Ordinary diagnostics can be very
 // large, even without line breaks; skip them directly from the reader buffer.
 fn read_directive(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Option<bool>> {
-    loop {
+    while seek_directive_start(reader)? {
         let mut prefix = b"cargo:".as_slice();
         while !prefix.is_empty() {
             let bytes = reader.fill_buf()?;
@@ -246,11 +436,16 @@ fn read_directive(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Optio
         reader.read_until(b'\n', line)?;
         return Ok(Some(modern));
     }
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(bytes: &[u8]) -> Result<ScriptOutput> {
+        ScriptOutput::parse(bytes, ScriptPolicy::default())
+    }
     #[test]
     fn configured_result_parses_all_link_scopes_and_preserves_array_order() -> Result<()> {
         let table = toml::from_str(
@@ -329,8 +524,8 @@ token = "metadata"
         assert_eq!(line, b"rustc-env=X=1\n");
         assert!(line.capacity() < 128);
         assert_eq!(read_directive(&mut reader, &mut line)?, None);
-        assert!(ScriptOutput::parse(b"cargo:").is_err());
-        assert!(ScriptOutput::parse(b"cargo::").is_err());
+        assert!(parse(b"cargo:").is_err());
+        assert!(parse(b"cargo::").is_err());
         Ok(())
     }
 
@@ -338,27 +533,148 @@ token = "metadata"
     fn streaming_reader_handles_partial_lines_and_non_utf8_logs() -> Result<()> {
         let bytes = b"\xff ordinary\r\ncargo::rustc-env=TOKEN=a=b\r\ncargo:root=/some/path\ncargo::rustc-link-lib=foo\ncargo::rustc-link-search=native=/a\ncargo::rustc-link-lib=bar";
         for capacity in 1..=16 {
-            let result =
-                ScriptOutput::parse_reader(BufReader::with_capacity(capacity, bytes.as_slice()))?;
+            let result = ScriptOutput::parse_reader(
+                BufReader::with_capacity(capacity, bytes.as_slice()),
+                ScriptPolicy::default(),
+            )?;
             assert_eq!(result.env["TOKEN"], "a=b");
             assert_eq!(result.metadata["root"], "/some/path");
             assert!(
                 matches!(result.links.as_slice(), [LinkDirective::Library(a), LinkDirective::Search(b), LinkDirective::Library(c)] if a == "foo" && b == "native=/a" && c == "bar")
             );
         }
-        assert!(ScriptOutput::parse(b"cargo::rustc-env=TOKEN=\xff").is_err());
+        assert!(parse(b"cargo::rustc-env=TOKEN=\xff")?.env.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn directive_syntax_matches_cargo_trimming_and_legacy_metadata() -> Result<()> {
+        // Cargo 1.102.0 (39eba940b) trims each UTF-8 line, ignores
+        // malformed UTF-8, and reserves error/metadata only in cargo::.
+        let mut bytes = "\t\u{2003}\u{a0}cargo::rustc-env=TOKEN=  keep leading \u{2002}\r\n"
+            .as_bytes()
+            .to_vec();
+        bytes.extend_from_slice(b"cargo:metadata=legacy=value\ncargo:error=ordinary metadata\n");
+        bytes.extend_from_slice(b"cargo::metadata=modern=a=b\n");
+        bytes.extend_from_slice(b"cargo::rustc-env=BAD=\xff\n\xe2\ncargo::rustc-env=AFTER=ok\n");
+        for capacity in 1..=16 {
+            let result = ScriptOutput::parse_reader(
+                BufReader::with_capacity(capacity, bytes.as_slice()),
+                ScriptPolicy::default(),
+            )?;
+            assert_eq!(result.env["TOKEN"], "  keep leading");
+            assert_eq!(result.env["AFTER"], "ok");
+            assert!(!result.env.contains_key("BAD"));
+            assert_eq!(result.metadata["metadata"], "legacy=value");
+            assert_eq!(result.metadata["error"], "ordinary metadata");
+            assert_eq!(result.metadata["modern"], "a=b");
+        }
+        assert!(
+            matches!(parse(b"cargo::error=broken")?.diagnostics.as_slice(),
+            [ScriptDiagnostic::Error(message)] if message == "broken")
+        );
+        assert!(parse(b"cargo::unknown=broken").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn script_policy_uses_package_library_name_and_caller_compiler_channel() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        std::fs::create_dir(root.join("src"))?;
+        std::fs::write(root.join("src/lib.rs"), "")?;
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "script-policy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+[lib]
+name = "actual_library"
+"#,
+        )?;
+        let workspace = crate::Workspace::discover(&root.join("Cargo.toml"))?;
+        let package = workspace.package(&root)?;
+        let stable = semver::Version::parse("1.99.0")?;
+        let nightly = semver::Version::parse("1.99.0-nightly")?;
+        let directive = b"cargo::rustc-env=RUSTC_BOOTSTRAP=0";
+        for (compiler, bootstrap, accepted) in [
+            (&stable, None, false),
+            (&stable, Some("script_policy"), false),
+            (&stable, Some("actual_library_extra"), false),
+            (&stable, Some("other,actual_library"), true),
+            (&stable, Some("1"), true),
+            (&nightly, None, true),
+        ] {
+            let policy =
+                ScriptPolicy::for_package(&package, compiler, bootstrap.map(std::ffi::OsStr::new))?;
+            let result = ScriptOutput::parse(directive, policy);
+            if accepted {
+                let output = result?;
+                assert!(!output.env.contains_key("RUSTC_BOOTSTRAP"));
+                assert!(matches!(
+                    output.diagnostics.as_slice(),
+                    [ScriptDiagnostic::Warning(_)]
+                ));
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn script_policy_validates_msrv_and_never_adopts_emitted_bootstrap() -> Result<()> {
+        let old = ScriptPolicy {
+            msrv: Some("1.76".parse()?),
+            ..ScriptPolicy::default()
+        };
+        let modern = ScriptPolicy {
+            msrv: Some("1.77".parse()?),
+            ..ScriptPolicy::default()
+        };
+        assert!(ScriptOutput::parse(b"cargo::rustc-env=X=1", old).is_err());
+        assert_eq!(
+            ScriptOutput::parse(b"cargo:rustc-env=X=1", old)?.env["X"],
+            "1"
+        );
+        assert_eq!(
+            ScriptOutput::parse(b"cargo::rustc-env=X=1", modern)?.env["X"],
+            "1"
+        );
+        let bytes = b"cargo::rustc-env=RUSTC_BOOTSTRAP=1\ncargo::warning=first\ncargo::error=second\ncargo::warning=third\ncargo::error=fourth";
+        assert!(ScriptOutput::parse(bytes, modern).is_err());
+        let policy = ScriptPolicy {
+            allow_bootstrap_warning: true,
+            ..modern
+        };
+        let output = ScriptOutput::parse(bytes, policy)?;
+        assert!(!output.env.contains_key("RUSTC_BOOTSTRAP"));
+        assert!(matches!(output.diagnostics.as_slice(), [
+            ScriptDiagnostic::Warning(bootstrap),
+            ScriptDiagnostic::Warning(first),
+            ScriptDiagnostic::Error(second),
+            ScriptDiagnostic::Warning(third),
+            ScriptDiagnostic::Error(fourth)
+        ] if bootstrap.contains("RUSTC_BOOTSTRAP=1") && first == "first" && second == "second" && third == "third" && fourth == "fourth"));
+        assert!(ScriptOutput::parse(b"cargo::rustc-env=X=abc\0def", policy).is_err());
         Ok(())
     }
 
     #[test]
     fn directives_keep_link_order_and_metadata() -> Result<()> {
-        let output = ScriptOutput::parse(b"ordinary output\ncargo:root=/some/path\ncargo::metadata=token=a=b\ncargo::rustc-link-lib=foo\ncargo:rustc-link-search=native=/a\ncargo::rustc-link-lib=bar\ncargo::rustc-env=TOKEN=x=y\n")?;
+        let output = parse(b"ordinary output\ncargo:root=/some/path\ncargo::metadata=token=a=b\ncargo::rustc-link-lib=foo\ncargo:rustc-link-search=native=/a\ncargo::rustc-link-lib=bar\ncargo::rustc-env=TOKEN=x=y\n")?;
         assert_eq!(output.metadata["token"], "a=b");
         assert_eq!(output.env["TOKEN"], "x=y");
         assert!(
             matches!(&output.links[..],[LinkDirective::Library(a),LinkDirective::Search(b),LinkDirective::Library(c)] if a=="foo" && b=="native=/a" && c=="bar")
         );
-        assert!(ScriptOutput::parse(b"cargo::error=broken").is_err());
+        assert!(
+            matches!(parse(b"cargo::error=broken")?.diagnostics.as_slice(),
+            [ScriptDiagnostic::Error(message)] if message == "broken")
+        );
         Ok(())
     }
 }
