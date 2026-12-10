@@ -2,7 +2,7 @@
 use super::{ExecutionContext, LeaseCheck, NativeCacheClient, WorkerDelivery, trace_tree_access};
 use crate::build_runtime::{
     CapturedExecution, Checkpoint, ExecutionObserver, ExecutionPhase, ExecutionRoot, ExecutionSpec,
-    LinkExecution, LinkReply, LiveLinker, TreeId, TreeLease, execute_with_linker,
+    LinkExecution, LinkExit, LinkReply, LiveLinker, TreeId, TreeLease, execute_with_linker,
     wire::{
         ActionRequest, DependencyDecision, DependencyDemand, DependencyDiscovery,
         DependencyRequest, DependencyResolution, LinkContinuation, LinkRequest,
@@ -149,6 +149,19 @@ impl<'a> DependencyExecution<'a> {
         else {
             anyhow::bail!("linker request returned a different dependency decision");
         };
+        if self.context.spec.runtime_dependencies.observes() {
+            if self.root.id != self.attempt_root {
+                // A result from two different immutable namespaces can
+                // never be approved. In particular a promoted directory
+                // member must not replace an inode visible to live codegen.
+                return Ok(LinkReply {
+                    status: LinkExit::Restart,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                });
+            }
+            return execution.run(&command, checkpoint);
+        }
         execution.run_extended(&command, &self.root, &self.leases, checkpoint)
     }
 

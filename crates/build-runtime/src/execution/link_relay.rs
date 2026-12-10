@@ -25,9 +25,11 @@ const RESOLUTION: ResolveFlags = ResolveFlags::BENEATH
 
 pub use crate::wire::LinkRequest;
 
-/// Actual linker exit status and diagnostics, not a synthetic success.
-/// The compiler remains responsible for its own final status and output
-/// handling (including post-link processing).
+/// Linker exit status and diagnostics, or a provisional attempt restart.
+///
+/// The compiler remains responsible for its final status and output
+/// handling (including post-link processing). A restart cannot publish
+/// the current attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkReply {
     pub status: LinkExit,
@@ -36,10 +38,13 @@ pub struct LinkReply {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Portable status returned by the real linker process.
+/// Portable linker continuation result.
 pub enum LinkExit {
     Code(u8),
     Signal(u8),
+    /// Runtime discovery expanded the root. Do not execute a linker in
+    /// the old namespace; end the provisional compiler attempt instead.
+    Restart,
 }
 
 fn fields(bytes: &[u8]) -> Result<Vec<&[u8]>> {
@@ -294,6 +299,7 @@ impl PendingLink {
         match result.status {
             LinkExit::Code(code) => writeln!(fifo, "exit {code}")?,
             LinkExit::Signal(signal) => writeln!(fifo, "signal {signal}")?,
+            LinkExit::Restart => writeln!(fifo, "restart")?,
         }
         Ok(())
     }
