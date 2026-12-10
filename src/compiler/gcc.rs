@@ -22,7 +22,7 @@ use crate::compiler::c::{
     ParsedArguments, PreprocessMode,
 };
 use crate::compiler::c::{assembler_include_dirs, is_native_codegen_arg};
-use crate::compiler::response_files::{ResponseBudget, ResponseFileExpansion};
+
 use crate::compiler::{ColorMode, CompilerArguments, Language, clang};
 use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
@@ -84,7 +84,7 @@ impl CCompilerImpl for Gcc {
     fn assembler_digest(&self) -> Option<ContentId> {
         self.assembler_digest
     }
-    fn parse_arguments(
+    fn parse_prepared_arguments(
         &self,
         arguments: &[OsString],
         cwd: &Path,
@@ -620,11 +620,7 @@ where
     let mut seen_arch = None;
     let mut serialize_diagnostics = None;
 
-    // Custom iterator to expand `@` arguments which stand for reading a file
-    // and interpreting it as a list of more arguments.
-    let it = ExpandIncludeFile::new(cwd, arguments);
-
-    let mut args_iter = ArgsIter::new(it, arg_info);
+    let mut args_iter = ArgsIter::new(arguments.iter().cloned(), arg_info);
     if kind == CCompilerKind::Clang {
         args_iter = args_iter.with_double_dashes();
     }
@@ -845,9 +841,8 @@ where
         }
     }
 
-    let xclang_it = ExpandIncludeFile::new(cwd, &xclangs);
     let mut follows_plugin_arg = false;
-    for arg in ArgsIter::new(xclang_it, (ARGS, clang::ARGS)) {
+    for arg in ArgsIter::new(xclangs.into_iter(), (ARGS, clang::ARGS)) {
         let arg = try_or_cannot_cache!(arg, "argument parse");
         let args = match arg.get_data() {
             Some(
@@ -1358,141 +1353,6 @@ where
     })
 }
 
-pub struct ExpandIncludeFile<'a> {
-    cwd: &'a Path,
-    expansion: ResponseFileExpansion,
-}
-
-impl<'a> ExpandIncludeFile<'a> {
-    pub fn new(cwd: &'a Path, args: &[OsString]) -> Self {
-        Self {
-            cwd,
-            expansion: ResponseFileExpansion::new(args),
-        }
-    }
-}
-impl Iterator for ExpandIncludeFile<'_> {
-    type Item = OsString;
-
-    fn next(&mut self) -> Option<OsString> {
-        loop {
-            let arg = self.expansion.next_argument()?;
-            let file = match arg.split_prefix("@") {
-                Some(arg) => self.cwd.join(arg),
-                None => return Some(arg),
-            };
-
-            // According to gcc [1], @file means:
-            //
-            //     Read command-line options from file. The options read are
-            //     inserted in place of the original @file option. If file does
-            //     not exist, or cannot be read, then the option will be
-            //     treated literally, and not removed.
-            //
-            //     Options in file are separated by whitespace. A
-            //     whitespace character may be included in an option by
-            //     surrounding the entire option in either single or double
-            //     quotes. Any character (including a backslash) may be
-            //     included by prefixing the character to be included with
-            //     a backslash. The file may itself contain additional
-            //     @file options; any such options will be processed
-            //     recursively.
-            //
-            // So here we interpret any I/O errors as "just return this
-            // argument". On a successful read the contents are tokenized using
-            // the same rules GCC and Clang apply (quotes group an argument and
-            // a backslash escapes the next character) and spliced into the
-            // argument stream in place of the original `@file`. Because the
-            // local and distributed commands are later reconstructed from the
-            // parsed (expanded) arguments, the response file never needs to
-            // exist on a remote machine, so such compilations can be both
-            // cached and distributed.
-            //
-            // If the read fails we return the original `@file` argument, which
-            // the parser treats as `TooHard` and refuses to cache, so we fall
-            // back to invoking the compiler directly.
-            //
-            // [1]: https://gcc.gnu.org/onlinedocs/gcc/Overall-Options.html#Overall-Options
-            if !self.expansion.expand(&file, split_gnu_response_file_args) {
-                return Some(arg);
-            }
-        }
-    }
-}
-
-/// Split the contents of a GCC/Clang `@response` file into arguments.
-///
-/// This mirrors `llvm::cl::TokenizeGNUCommandLine`, the routine Clang (and,
-/// equivalently, GCC) uses to parse response files:
-///
-///  - Arguments are separated by whitespace.
-///  - A single- or double-quoted string is part of a single argument; the
-///    surrounding quotes are removed and may abut unquoted text (`a"b"c` is one
-///    argument `abc`).
-///  - A backslash escapes the following character, which is taken literally.
-///    Backslashes are literal inside single quotes, but still escape inside
-///    double quotes.
-///  - Empty quoted strings, whether single or double quoted, remain empty
-///    arguments. Omitting them would shift the next compiler flag into the
-///    previous flag value and can change the invocation.
-///
-/// Whitespace is restricted to ASCII, matching the compilers' own tokenizers
-/// (a non-ASCII Unicode space inside a filename must not split an argument).
-fn split_gnu_response_file_args(
-    contents: &str,
-    budget: &mut ResponseBudget,
-) -> Result<Vec<OsString>> {
-    let mut args = Vec::new();
-    let mut token = String::new();
-    let mut token_started = false;
-    let mut chars = contents.chars();
-
-    while let Some(c) = chars.next() {
-        match c {
-            c if c.is_ascii_whitespace() => {
-                if token_started {
-                    budget.push_argument(&mut args, OsString::from(std::mem::take(&mut token)))?;
-                    token_started = false;
-                }
-            }
-            '\\' => {
-                // A backslash escapes the next character, if any.
-                if let Some(next) = chars.next() {
-                    token_started = true;
-                    token.push(next);
-                }
-            }
-            '\'' | '"' => {
-                token_started = true;
-                let quote = c;
-                while let Some(qc) = chars.next() {
-                    if qc == quote {
-                        break;
-                    }
-                    // Backslash escapes inside double-quoted strings only.
-                    if quote == '"' && qc == '\\' {
-                        if let Some(next) = chars.next() {
-                            token.push(next);
-                        }
-                    } else {
-                        token.push(qc);
-                    }
-                }
-            }
-            c => {
-                token_started = true;
-                token.push(c);
-            }
-        }
-    }
-
-    if token_started {
-        budget.push_argument(&mut args, OsString::from(token))?;
-    }
-
-    Ok(args)
-}
-
 #[cfg(test)]
 mod test {
     use fs::File;
@@ -1513,6 +1373,14 @@ mod test {
             .into_iter()
             .map(OsString::from)
             .collect::<Vec<_>>();
+        let args = try_or_cannot_cache!(
+            super::super::response_files::expand_driver_arguments(
+                &args,
+                Path::new("."),
+                super::super::response_files::Dialect::GccPosix
+            ),
+            "@"
+        );
         parse_arguments(&args, ".".as_ref(), ARGS, plusplus, CCompilerKind::Gcc)
     }
 
@@ -1524,6 +1392,14 @@ mod test {
             .into_iter()
             .map(OsString::from)
             .collect::<Vec<_>>();
+        let args = try_or_cannot_cache!(
+            super::super::response_files::expand_driver_arguments(
+                &args,
+                Path::new("."),
+                super::super::response_files::Dialect::LlvmGnu
+            ),
+            "@"
+        );
         parse_arguments(&args, ".".as_ref(), ARGS, plusplus, CCompilerKind::Clang)
     }
 
@@ -2645,63 +2521,60 @@ mod test {
 
     #[test]
     fn test_parse_arguments_response_file() {
-        assert_eq!(
-            CompilerArguments::CannotCache("@", None),
-            parse_arguments_(stringvec!["-c", "foo.c", "@foo", "-o", "foo.o"], false)
-        );
-        assert_eq!(
-            CompilerArguments::CannotCache("@", None),
-            parse_arguments_(stringvec!["-c", "foo.c", "-o", "@foo"], false)
-        );
+        for args in [
+            stringvec!["-c", "foo.c", "@foo", "-o", "foo.o"],
+            stringvec!["-c", "foo.c", "-o", "@foo"],
+        ] {
+            assert!(matches!(
+                parse_arguments_(args, false),
+                CompilerArguments::CannotCache("@", _)
+            ));
+        }
     }
 
     #[test]
-    fn recursive_response_file_cycles_fall_back_without_hanging() -> Result<()> {
+    fn recursive_response_file_cycles_are_rejected_without_hanging() -> Result<()> {
+        use super::super::response_files::{Dialect, expand_driver_arguments};
         let temp = tempfile::tempdir()?;
         fs::write(temp.path().join("self.rsp"), b"@self.rsp")?;
         let args = ovec!["-c", "@self.rsp", "source.c"];
-        assert_eq!(
-            ExpandIncludeFile::new(temp.path(), &args).collect::<Vec<_>>(),
-            args
-        );
-        assert_eq!(
-            parse_arguments(&args, temp.path(), ARGS, false, CCompilerKind::Gcc),
-            CompilerArguments::CannotCache("@", None)
-        );
-
+        assert!(expand_driver_arguments(&args, temp.path(), Dialect::GccPosix).is_err());
         fs::write(temp.path().join("first.rsp"), b"@second.rsp")?;
         fs::write(temp.path().join("second.rsp"), b"@first.rsp")?;
-        assert_eq!(
-            ExpandIncludeFile::new(
+        assert!(
+            expand_driver_arguments(
+                &["@first.rsp", "tail"].map(OsString::from),
                 temp.path(),
-                &[OsString::from("@first.rsp"), OsString::from("tail")]
+                Dialect::GccPosix
             )
-            .collect::<Vec<_>>(),
-            ovec!["@first.rsp", "tail"]
+            .is_err()
         );
         Ok(())
     }
 
     #[test]
     fn nested_response_file_reuse_remains_supported() -> Result<()> {
+        use super::super::response_files::{Dialect, expand_driver_arguments};
         let temp = tempfile::tempdir()?;
         fs::write(temp.path().join("leaf.rsp"), b"-DVALUE=1")?;
         fs::write(temp.path().join("outer.rsp"), b"@leaf.rsp -c source.c")?;
         assert_eq!(
-            ExpandIncludeFile::new(
+            expand_driver_arguments(
+                &["@outer.rsp", "@leaf.rsp"].map(OsString::from),
                 temp.path(),
-                &[OsString::from("@outer.rsp"), OsString::from("@leaf.rsp")]
-            )
-            .collect::<Vec<_>>(),
+                Dialect::GccPosix
+            )?
+            .as_ref(),
             ovec!["-DVALUE=1", "-c", "source.c", "-DVALUE=1"]
         );
         fs::write(temp.path().join("empty.rsp"), b"")?;
         assert_eq!(
-            ExpandIncludeFile::new(
+            expand_driver_arguments(
+                &["@empty.rsp", "tail"].map(OsString::from),
                 temp.path(),
-                &[OsString::from("@empty.rsp"), OsString::from("tail")]
-            )
-            .collect::<Vec<_>>(),
+                Dialect::GccPosix
+            )?
+            .as_ref(),
             ovec!["tail"]
         );
         Ok(())
@@ -2710,15 +2583,18 @@ mod test {
     #[cfg(unix)]
     #[test]
     fn recursive_response_file_symlink_alias_is_detected() -> Result<()> {
+        use super::super::response_files::{Dialect, expand_driver_arguments};
         use std::os::unix::fs::symlink;
-
         let temp = tempfile::tempdir()?;
         fs::write(temp.path().join("actual.rsp"), b"@alias.rsp")?;
         symlink("actual.rsp", temp.path().join("alias.rsp"))?;
-        assert_eq!(
-            ExpandIncludeFile::new(temp.path(), &[OsString::from("@actual.rsp")])
-                .collect::<Vec<_>>(),
-            ovec!["@alias.rsp"]
+        assert!(
+            expand_driver_arguments(
+                &["@actual.rsp"].map(OsString::from),
+                temp.path(),
+                Dialect::GccPosix
+            )
+            .is_err()
         );
         Ok(())
     }
@@ -2809,46 +2685,6 @@ mod test {
     }
 
     #[test]
-    fn test_split_gnu_response_file_args() -> Result<()> {
-        let split =
-            |contents: &str| split_gnu_response_file_args(contents, &mut ResponseBudget::default());
-        // Plain whitespace separation, including newlines and tabs.
-        assert_eq!(
-            ovec!["-c", "foo.c", "-o", "foo.o"],
-            split("-c foo.c\n\t-o  foo.o\n")?
-        );
-        // Quotes group an argument and are stripped.
-        assert_eq!(
-            ovec!["-I", "/a path/with spaces", "-DFOO=bar baz"],
-            split("-I \"/a path/with spaces\" '-DFOO=bar baz'")?
-        );
-        // Quotes may abut unquoted text.
-        assert_eq!(ovec!["-DA=a b c"], split("-DA=\"a b c\"")?);
-        // Backslash escapes the next character outside quotes.
-        assert_eq!(ovec!["a b", "c\\d"], split("a\\ b c\\\\d")?);
-        // Backslash escapes inside double quotes but not single quotes.
-        assert_eq!(ovec!["a\"b", "c\\d"], split("\"a\\\"b\" 'c\\d'")?);
-        // Empty quotes represent a real empty argument, not absent input.
-        assert_eq!(ovec!["-c", "", "foo.c"], split("-c \"\" foo.c")?);
-        assert_eq!(
-            ovec!["-I", "", "-c", "src.c", "-o", "src.o"],
-            split("-I \"\" -c src.c -o src.o")?
-        );
-        assert_eq!(ovec!["", "", "ab"], split("'' \"\" a\"\"b")?);
-        // Empty or whitespace-only input produces no arguments.
-        assert_eq!(split("")?, [] as [std::ffi::OsString; 0]);
-        assert_eq!(split("   \n\t")?, [] as [std::ffi::OsString; 0]);
-        // A trailing backslash with nothing to escape is dropped.
-        assert_eq!(ovec!["foo"], split("foo\\")?);
-        // A trailing backslash at the end of a double-quoted string is dropped.
-        assert_eq!(ovec!["x"], split("\"x\\")?);
-        // An unterminated quote consumes the rest of the input as one argument.
-        assert_eq!(ovec!["abc"], split("\"abc")?);
-        assert_eq!(ovec!["a b"], split("'a b")?);
-        Ok(())
-    }
-
-    #[test]
     fn test_parse_arguments_response_file_with_quotes() {
         // A response file containing quoted arguments (common with Clang) must
         // be expanded and remain cacheable.
@@ -2890,17 +2726,22 @@ mod test {
 
     #[test]
     fn response_file_preserves_empty_include_argument_for_gcc_and_clang() -> Result<()> {
+        use super::super::response_files::{Dialect, expand_driver_arguments};
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("args.rsp");
         fs::write(&path, b"-I \"\" -c source.c -o source.o")?;
         let args = [OsString::from(format!("@{}", path.display()))];
 
-        assert_eq!(
-            ExpandIncludeFile::new(temp.path(), &args).collect::<Vec<_>>(),
-            ovec!["-I", "", "-c", "source.c", "-o", "source.o"]
-        );
-        for kind in [CCompilerKind::Gcc, CCompilerKind::Clang] {
-            let parsed = parse_arguments(&args, temp.path(), ARGS, false, kind);
+        for (kind, dialect) in [
+            (CCompilerKind::Gcc, Dialect::GccPosix),
+            (CCompilerKind::Clang, Dialect::LlvmGnu),
+        ] {
+            let expanded = expand_driver_arguments(&args, temp.path(), dialect)?;
+            assert_eq!(
+                expanded.as_ref(),
+                ovec!["-I", "", "-c", "source.c", "-o", "source.o"]
+            );
+            let parsed = parse_arguments(&expanded, temp.path(), ARGS, false, kind);
             let CompilerArguments::Ok(parsed) = parsed else {
                 panic!("response file lost compilation semantics for {kind:?}: {parsed:?}");
             };
