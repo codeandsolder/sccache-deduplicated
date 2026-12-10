@@ -322,3 +322,155 @@ fn link_directives_follow_dependency_domains_and_order() -> Result<()> {
     }
     Ok(())
 }
+
+fn scoped_link_fixture(root: &Path) -> Result<()> {
+    write(
+        root,
+        "Cargo.toml",
+        r#"
+[package]
+name = "scope-root"
+version = "0.1.0"
+edition = "2024"
+[lib]
+crate-type = ["rlib", "cdylib"]
+[dependencies]
+native = { path = "native" }
+[[example]]
+name = "library"
+crate-type = ["rlib"]
+[[example]]
+name = "executable"
+"#,
+    )?;
+    write(
+        root,
+        "native/Cargo.toml",
+        r#"
+[package]
+name = "native"
+version = "0.1.0"
+edition = "2024"
+links = "scopefixture"
+"#,
+    )?;
+    for (path, contents) in [
+        ("src/lib.rs", "pub fn f() {}"),
+        ("src/main.rs", "fn main() {}"),
+        ("build.rs", "fn main() {}"),
+        ("native/src/lib.rs", "pub fn f() {}"),
+        ("native/build.rs", "fn main() {}"),
+        ("examples/library.rs", "pub fn f() {}"),
+        ("examples/executable.rs", "fn main() {}"),
+        ("tests/integration.rs", "#[test] fn works() {}"),
+        ("benches/bench.rs", "fn main() {}"),
+    ] {
+        write(root, path, contents)?;
+    }
+    Ok(())
+}
+
+fn assert_scoped_link_command(
+    planner: &Planner<'_>,
+    index: usize,
+    command: &CommandSpec,
+) -> Result<bool> {
+    let Action::Compile {
+        unit,
+        target,
+        test,
+        script,
+        ..
+    } = planner.nodes[index].action
+    else {
+        bail!("not a compiler action");
+    };
+    let args = command
+        .arguments
+        .windows(2)
+        .filter_map(|pair| (pair[0] == b"-C").then_some(pair[1].as_slice()))
+        .filter_map(|arg| arg.strip_prefix(b"link-arg="))
+        .map(std::str::from_utf8)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if script {
+        assert!(args.is_empty());
+        return Ok(false);
+    }
+    if package_name(command)? == "native" {
+        assert_eq!(args, ["--dependency-all"]);
+        return Ok(false);
+    }
+    let target = planner.target(unit, target);
+    let expected: &[&str] = match (target.kind, target.name.as_str(), test) {
+        (TargetKind::Library, _, false) => &["--all", "--own-cdylib", "--dependency-cdylib"],
+        (TargetKind::Library, _, true) | (TargetKind::Example, "library", _) => &["--all"],
+        (TargetKind::Binary, _, _) => &["--all", "--bins", "--named"],
+        (TargetKind::Example, "executable", _) => &["--all", "--examples"],
+        (TargetKind::Test, _, _) => &["--all", "--tests"],
+        (TargetKind::Bench, _, _) => &["--all", "--benches"],
+        _ => bail!("unexpected target {target:?}"),
+    };
+    assert_eq!(args, expected, "{target:?}, test={test}");
+    Ok(true)
+}
+
+#[test]
+fn scoped_link_arguments_follow_cargo_target_and_dependency_semantics() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    scoped_link_fixture(&root)?;
+    let mut settings = Settings::default();
+    let host = crate::CompilerIdentity::discover(&root, None, None)?
+        .platforms(None, &settings)?
+        .host
+        .triple;
+    settings.document = toml::from_str(&format!(
+        r#"
+[target.{host}.scopefixture]
+rustc-link-arg = ["--dependency-all"]
+rustc-link-arg-cdylib = ["--dependency-cdylib"]
+"#
+    ))?;
+    let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
+    let toolchain =
+        crate::CompilerIdentity::discover(&root, None, None)?.platforms(None, &settings)?;
+    let graph = fixture_graph(&root, &workspace, &toolchain)?;
+    let options = PlanOptions {
+        mode: Mode::Check,
+        flags: BTreeSet::from([crate::PlanFlag::AllTargets]),
+        ..PlanOptions::default()
+    };
+    let (planner, mut ready) = Planner::select(
+        &graph,
+        &workspace,
+        &settings,
+        &toolchain,
+        &options,
+        root.join("intermediate"),
+        root.join("target"),
+    )?
+    .lower()?;
+    let mut observed = 0;
+    while let Some(index) = ready.take_ready() {
+        let node = planner.prepare(index)?;
+        match &node.action {
+            PlanAction::Compile { command } => {
+                if assert_scoped_link_command(&planner, index, command)? {
+                    observed += 1;
+                }
+                planner.complete(index, PlanCompletion::Finished)?;
+            }
+            PlanAction::BuildScript { outputs, .. } => {
+                super::test_support::complete_script_fixture(
+                    &planner, index, outputs,
+                    b"cargo::rustc-link-arg=--all\ncargo::rustc-link-arg-cdylib=--own-cdylib\ncargo::rustc-link-arg-bins=--bins\ncargo::rustc-link-arg-bin=scope-root=--named\ncargo::rustc-link-arg-examples=--examples\ncargo::rustc-link-arg-tests=--tests\ncargo::rustc-link-arg-benches=--benches\n",
+                )?;
+            }
+            _ => planner.complete(index, PlanCompletion::Finished)?,
+        }
+        ready.complete(index)?;
+    }
+    assert!(ready.is_complete());
+    assert_eq!(observed, 8);
+    Ok(())
+}

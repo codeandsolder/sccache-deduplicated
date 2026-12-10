@@ -1,6 +1,6 @@
 //! Build-script output is an ordered protocol; link arguments must not be
 //! sorted or deduplicated because the native linker's order is significant.
-use crate::TargetKind;
+use crate::{Target, TargetKind};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeMap,
@@ -12,18 +12,48 @@ use std::{
 pub enum LinkScope {
     All,
     Binary(String),
-    Kind(TargetKind),
+    Binaries,
+    Tests,
+    Examples,
+    Benches,
     Cdylib,
 }
 
 impl LinkScope {
+    pub(crate) fn applies_to(&self, target: &Target, test: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Binary(name) => target.kind == TargetKind::Binary && &target.name == name,
+            Self::Binaries => target.kind == TargetKind::Binary,
+            Self::Tests => target.kind == TargetKind::Test,
+            Self::Examples => {
+                target.kind == TargetKind::Example
+                    && target.crate_types.iter().any(|kind| kind == "bin")
+            }
+            Self::Benches => target.kind == TargetKind::Bench,
+            Self::Cdylib => !test && target.crate_types.iter().any(|kind| kind == "cdylib"),
+        }
+    }
+
+    fn declared_by(&self, targets: &[Target]) -> bool {
+        match self {
+            Self::All => true,
+            // Cargo checks the existence of any example declaration, but
+            // applies the argument only to executable examples.
+            Self::Examples => targets
+                .iter()
+                .any(|target| target.kind == TargetKind::Example),
+            _ => targets.iter().any(|target| self.applies_to(target, false)),
+        }
+    }
+
     fn directive(key: &str) -> Option<Self> {
         Some(match key {
             "rustc-link-arg" => Self::All,
-            "rustc-link-arg-bins" => Self::Kind(TargetKind::Binary),
-            "rustc-link-arg-tests" => Self::Kind(TargetKind::Test),
-            "rustc-link-arg-examples" => Self::Kind(TargetKind::Example),
-            "rustc-link-arg-benches" => Self::Kind(TargetKind::Bench),
+            "rustc-link-arg-bins" => Self::Binaries,
+            "rustc-link-arg-tests" => Self::Tests,
+            "rustc-link-arg-examples" => Self::Examples,
+            "rustc-link-arg-benches" => Self::Benches,
             "rustc-link-arg-cdylib" | "rustc-cdylib-link-arg" => Self::Cdylib,
             _ => return None,
         })
@@ -90,6 +120,24 @@ impl ScriptOutput {
             }
         }
         Ok(output)
+    }
+
+    pub(crate) fn validate_link_targets(&mut self, targets: &[Target]) -> Result<()> {
+        for directive in &self.links {
+            if let LinkDirective::Argument(scope, _) = directive
+                && !scope.declared_by(targets)
+            {
+                if matches!(scope, LinkScope::Cdylib) {
+                    // Cargo also propagates cdylib directives from linkable
+                    // dependencies, even when they have no cdylib target.
+                    self.warnings
+                        .push("rustc-link-arg-cdylib specified without a cdylib target".into());
+                } else {
+                    bail!("build script link argument has no matching target: {scope:?}");
+                }
+            }
+        }
+        Ok(())
     }
 
     fn link_flags(&mut self, value: &str) -> Result<()> {

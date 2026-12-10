@@ -1776,8 +1776,16 @@ impl<'a> Planner<'a> {
         if !script {
             self.apply_script_output(unit, target, test, args, env)?;
         }
-        self.visit_dependency_searches(unit, dependency_set(target, script, test), |value| {
-            args.extend(["-L".into(), value.into()]);
+        self.visit_dependency_links(unit, dependency_set(target, script, test), |directive| {
+            match directive {
+                LinkDirective::Search(value) => args.extend(["-L".into(), value.into()]),
+                LinkDirective::Argument(LinkScope::Cdylib, value)
+                    if !script && LinkScope::Cdylib.applies_to(target, test) =>
+                {
+                    args.extend(["-C".into(), format!("link-arg={value}").into()]);
+                }
+                _ => {}
+            }
         })?;
         Ok(())
     }
@@ -1807,7 +1815,7 @@ impl<'a> Planner<'a> {
                     {
                         args.extend(["-l".into(), value.into()]);
                     }
-                    LinkDirective::Argument(scope, value) if applies(scope, target, test) => {
+                    LinkDirective::Argument(scope, value) if scope.applies_to(target, test) => {
                         args.extend(["-C".into(), format!("link-arg={value}").into()]);
                     }
                     _ => {}
@@ -2190,9 +2198,12 @@ impl<'a> Planner<'a> {
                     "build script completed twice: {}",
                     node.label
                 );
-                let output = completed
+                let mut output = completed
                     .read_stdout(|reader| ScriptOutput::read(reader))
                     .with_context(|| format!("parse completed {}", node.label))?;
+                output
+                    .validate_link_targets(&self.unit_manifest(*unit).targets)
+                    .with_context(|| format!("validate completed {}", node.label))?;
                 result
                     .set(Box::new(output))
                     .map_err(|_| anyhow::anyhow!("build script completed twice: {}", node.label))?;
@@ -2217,18 +2228,6 @@ impl<'a> Planner<'a> {
             (_, PlanCompletion::Finished) => {}
         }
         Ok(())
-    }
-}
-
-fn applies(scope: &LinkScope, target: &Target, test: bool) -> bool {
-    match scope {
-        LinkScope::All => {
-            test || target.kind != TargetKind::Library
-                || target.crate_types.iter().any(|t| t == "cdylib")
-        }
-        LinkScope::Binary(name) => target.kind == TargetKind::Binary && &target.name == name,
-        LinkScope::Kind(kind) => target.kind == *kind,
-        LinkScope::Cdylib => target.crate_types.iter().any(|t| t == "cdylib"),
     }
 }
 
@@ -2661,6 +2660,12 @@ default-run = "shared"
         assert!(planner.script_result(*unit).is_err());
         fs::write(stdout, b"cargo::error=broken\n")?;
         assert!(planner.complete(index, PlanCompletion::Finished).is_err());
+        assert!(planner.complete(index, completion()?).is_err());
+        assert!(planner.script_result(*unit).is_err());
+        fs::write(
+            stdout,
+            b"cargo::rustc-link-arg-bin=nonexistent-target=-lm\n",
+        )?;
         assert!(planner.complete(index, completion()?).is_err());
         assert!(planner.script_result(*unit).is_err());
         fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\ncargo::rustc-env=SCCACHE_EXPERIMENTAL_CANONICAL_RUST=0\ncargo::rustc-env=CARGO_MAKEFLAGS=stale\ncargo::rustc-env=MAKEFLAGS=stale\ncargo::rustc-env=MFLAGS=stale\ncargo::rustc-env=GNUMAKEFLAGS=stale\ncargo::rustc-link-search=native=/a\ncargo::rustc-link-search=native=/b\n")?;
