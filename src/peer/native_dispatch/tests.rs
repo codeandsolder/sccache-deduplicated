@@ -48,7 +48,10 @@ fn worker(
     url: url::Url,
     peer: Arc<sccache_cluster_identity::PeerCredentials>,
 ) -> Result<NativeWorker> {
-    NativeWorker::new(worker_config(root, url), peer)
+    NativeWorker::new(
+        worker_config(root, url),
+        sccache::dist::cluster::PeerTransport::new(peer),
+    )
 }
 
 fn assignment(marker: u8) -> Result<NativeAssignment> {
@@ -213,7 +216,10 @@ fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
             decoder_timeout_secs: 120,
         });
         let queue = Arc::new(ExecutionQueue::new(NonZeroUsize::MIN));
-        let dispatcher = NativeDispatcher::new(NativeWorker::new(config, peer)?, queue)?;
+        let dispatcher = NativeDispatcher::new(
+            NativeWorker::new(config, sccache::dist::cluster::PeerTransport::new(peer))?,
+            queue,
+        )?;
         assert_eq!(dispatcher.snapshot(), NativeQueueSnapshot::storage_only());
         assert!(ServerIncoming::package_service(&dispatcher).is_some());
         let capabilities = dispatcher.capabilities();

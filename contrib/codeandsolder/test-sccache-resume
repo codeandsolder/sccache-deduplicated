@@ -20,6 +20,11 @@ await() {
     echo "Missing $file" >&2
     return 1
 }
+# The local state is authoritative: a malformed marker must never launch a build.
+generation unavailable original
+rc=0
+"$here/sccache-resume" retry "$state" -- touch "$root/invalid-start" 2>"$root/invalid-log" || rc=$?
+[[ $rc == 78 && ! -e "$root/invalid-start" ]]
 generation ready original
 cat > "$root/build" <<'BUILD'
 #!/usr/bin/env bash
@@ -104,6 +109,10 @@ rm -f "$root/attempts" "$root/completed" "$root/resumed" "$root/running" "$root/
 "$here/sccache-resume" interrupt "$state" --scheduler-state "$scheduler" -- "$root/build" "$root" >"$root/scheduler-log" 2>&1 &
 pid=$!
 await "$root/running"
+# An invalid scheduler observation is a transport problem, not an epoch.
+printf 'updating bad-token\n' > "$scheduler.new"; mv -Tf "$scheduler.new" "$scheduler"
+sleep .1
+[[ $(wc -l < "$root/attempts") == 1 && ! -e "$root/resumed" ]]
 printf 'unavailable daemon-one\n' > "$scheduler.new"; mv -Tf "$scheduler.new" "$scheduler"
 sleep .1
 [[ $(wc -l < "$root/attempts") == 1 && ! -e "$root/resumed" ]]

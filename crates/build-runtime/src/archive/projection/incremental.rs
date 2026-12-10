@@ -2,7 +2,7 @@
 //! temporary files during incremental compilation. When publishing an rlib,
 //! normalize those names and their structured rmeta-link references together.
 //! Equal-length edits retain every archive member and symbol-table offset.
-use super::{ProjectionReader, Segment};
+use super::{ProjectionLayout, ProjectionReader, Segment};
 use anyhow::{Context, Result, ensure};
 use object::{
     Object, ObjectKind, ObjectSection,
@@ -217,5 +217,8 @@ pub fn normalized_reader<R: Read + Seek>(
             length: length - position,
         });
     }
-    ProjectionReader::new(source, length, length, Arc::new(segments))
+    ProjectionReader::new(
+        source,
+        Arc::new(ProjectionLayout::new(length, length, segments)?),
+    )
 }

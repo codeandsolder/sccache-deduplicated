@@ -7,12 +7,8 @@ cd "$(dirname "$0")/.."
 destination="$1"
 mkdir -p "$destination"
 destination="$(realpath "$destination")"
-locked_version() {
-    awk -v package="$1" '$0 == "name = \"" package "\"" {getline; gsub(/"/,"",$3); print $3; exit}' Cargo.lock
-}
-wasm_version="$(locked_version wasm-bindgen)"
-css_version="$(locked_version stylance)"
-[[ "$wasm_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$css_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+versions=$(scripts/dashboard-tool-versions)
+read -r wasm_version css_version <<<"$versions"
 if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
     echo "Install wasm-bindgen-cli $wasm_version and stylance-cli $css_version using cargo on this platform." >&2
     exit 1

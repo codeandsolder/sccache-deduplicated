@@ -15,7 +15,8 @@ use crate::config::{CompilerAliases, Config, SharedDaemonConfig};
 use crate::jobserver::Client;
 use crate::mock_command::CommandCreatorSync;
 use crate::protocol::{
-    Compile, CompileFinished, CompileOutput, CompileOutputChunk, CompileResponse, Response,
+    Compile, CompileFinished, CompileIdentity, CompileOutput, CompileOutputChunk, CompileResponse,
+    DeclaredAction, Response,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -64,8 +65,23 @@ struct Credentials {
 struct Job {
     timeouts: sccache_timing::Timeouts,
     activity_id: String,
-    compile: Compile,
+    operation: Operation,
     aliases: CompilerAliases,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum Operation {
+    Compile(Compile),
+    DeclaredAction(DeclaredAction),
+}
+
+impl Operation {
+    fn identity(&self) -> CompileIdentity {
+        match self {
+            Self::Compile(compile) => CompileIdentity::from(compile),
+            Self::DeclaredAction(action) => action.identity.clone(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -318,7 +334,7 @@ impl SharedExecutor {
         self: Arc<Self>,
         service: SccacheService<C>,
         peer: Arc<Peer>,
-        compile: Compile,
+        operation: Operation,
     ) -> SccacheResponse
     where
         C: CommandCreatorSync + Clone + Send + Sync + 'static,
@@ -326,7 +342,7 @@ impl SharedExecutor {
         Message::WithBody(
             Response::Compile(CompileResponse::CompileStarted),
             Box::pin(async move {
-                self.execute(service, peer, compile)
+                self.execute(service, peer, operation)
                     .await
                     .map(Response::CompileFinished)
             }),
@@ -339,14 +355,15 @@ impl SharedExecutor {
         peer: &Peer,
         digest_broker: UnixStream,
     ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        use bincode::Options as _;
+
         let scope = digests::scope(peer)?;
         let memo = Arc::clone(&self.digest_memo);
         let probes = Arc::clone(&self.probe_store);
         let attestations = Arc::clone(&self.attestations);
-        let probe_scope = crate::build_runtime::ContentId::of(&bincode::serialize(&(
-            scope,
-            peer.credentials.umask,
-        ))?);
+        let probe_scope = crate::build_runtime::ContentId::of(
+            &sccache_binary_codec::encoding().serialize(&(scope, peer.credentials.umask))?,
+        );
         Ok(tokio::task::spawn_blocking(move || {
             digests::serve(
                 digest_broker,
@@ -363,7 +380,7 @@ impl SharedExecutor {
         &self,
         service: SccacheService<C>,
         peer: Arc<Peer>,
-        compile: Compile,
+        operation: Operation,
     ) -> Result<CompileFinished>
     where
         C: CommandCreatorSync + Clone + Send + Sync + 'static,
@@ -440,7 +457,7 @@ impl SharedExecutor {
         let job = Job {
             timeouts: sccache_timing::timeouts().clone(),
             activity_id: activity.snapshot().id,
-            compile,
+            operation,
             aliases: self.aliases.clone(),
         };
         input.write_all(&frame(&peer.credentials)?).await?;

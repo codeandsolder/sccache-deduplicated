@@ -125,9 +125,7 @@ impl WorkspaceMapping {
         };
         let suffix = relative(absolute, root)?;
         match (prefix, suffix) {
-            (Some(prefix), Some(suffix)) => Ok(Some(TreePath::new(
-                [prefix.as_bytes(), b"/", suffix.as_bytes()].concat(),
-            )?)),
+            (Some(prefix), Some(suffix)) => Ok(Some(prefix.join(suffix.as_bytes())?)),
             (Some(prefix), None) => Ok(Some(prefix.clone())),
             (None, suffix) => Ok(suffix),
         }

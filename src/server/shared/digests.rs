@@ -7,7 +7,7 @@ use super::{
     read_sync_frame,
 };
 use crate::build_runtime::{
-    BlobRef, ContentId, DescriptorDigestProvider, DescriptorMemo, DescriptorMiss,
+    BlobRef, ContentId, DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, FileVersion,
     MAX_DESCRIPTOR_DIGEST_BATCH, SourceDigestCache,
 };
 use anyhow::{Result, ensure};
@@ -29,22 +29,14 @@ use std::{
 #[derive(PartialEq, Eq)]
 struct CatalogVersion {
     path: PathBuf,
-    device: u64,
-    inode: u64,
-    size: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
+    inode: FileVersion,
 }
 
 impl CatalogVersion {
     fn new(path: PathBuf, metadata: &fs::Metadata) -> Self {
         Self {
             path,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            size: metadata.size(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            inode: FileVersion::from(metadata),
         }
     }
 }
@@ -96,13 +88,18 @@ impl Catalogs {
                 }
             })
             .unzip();
-        if let Some(snapshot) = current.as_ref()
+        // A newly published catalog can still be rewritten within the same
+        // timestamp tick. Never admit such a generation into the persistent
+        // metadata memo, even if a later observation would make it mature.
+        let reusable = versions.iter().all(|version| version.inode.is_mature());
+        if reusable
+            && let Some(snapshot) = current.as_ref()
             && snapshot.versions == versions
         {
             return Ok(Arc::clone(&snapshot.cache));
         }
         let cache = Arc::new(SourceDigestCache::default().with_catalog_files(files));
-        *current = Some(CatalogSnapshot {
+        *current = reusable.then(|| CatalogSnapshot {
             versions,
             cache: Arc::clone(&cache),
         });
@@ -133,21 +130,24 @@ fn open_trusted_catalog(path: &Path) -> Result<(CatalogVersion, File)> {
 }
 
 pub(super) fn scope(peer: &peer::Peer) -> Result<ContentId> {
+    use bincode::Options as _;
     let mount = peer.mount.metadata()?;
     let root = peer.root.metadata()?;
     let pid = peer.pid_namespace.metadata()?;
     let credentials = &peer.credentials;
-    Ok(ContentId::of(&bincode::serialize(&(
-        credentials.uid,
-        credentials.gid,
-        &credentials.groups,
-        mount.dev(),
-        mount.ino(),
-        root.dev(),
-        root.ino(),
-        pid.dev(),
-        pid.ino(),
-    ))?))
+    Ok(ContentId::of(&sccache_binary_codec::encoding().serialize(
+        &(
+            credentials.uid,
+            credentials.gid,
+            &credentials.groups,
+            mount.dev(),
+            mount.ino(),
+            root.dev(),
+            root.ino(),
+            pid.dev(),
+            pid.ino(),
+        ),
+    )?))
 }
 
 fn send_descriptors(stream: &UnixStream, files: &[&File]) -> Result<()> {
@@ -819,6 +819,11 @@ mod tests {
         catalog.write(replacement.as_file())?;
         replacement.persist(&catalog_path)?;
         let first = catalogs.snapshot_with(open)?;
+        let observed = open(&catalog_path)?.0;
+        if !observed.inode.is_mature() {
+            let fresh = catalogs.snapshot_with(open)?;
+            assert!(!Arc::ptr_eq(&first, &fresh), "fresh catalog was memoized");
+        }
         let memo = DescriptorMemo::default();
         let file = File::open(&source)?;
         let (probe, _) = memo.probe(ContentId::of(b"scope"), &file)?;

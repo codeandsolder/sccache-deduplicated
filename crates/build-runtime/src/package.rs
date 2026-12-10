@@ -229,7 +229,7 @@ impl RetainedPackage {
 
 // Validate the topology independently of how the package was acquired.
 fn validate_registry_tree(manifest: &crate::TreeManifest, stem: &str) -> Result<()> {
-    use crate::TreeEntry;
+    use crate::{TreeEntry, TreePath};
     ensure!(
         !stem.is_empty()
             && stem != "."
@@ -240,10 +240,10 @@ fn validate_registry_tree(manifest: &crate::TreeManifest, stem: &str) -> Result<
                     || matches!(byte, b'-' | b'_' | b'.' | b'+')),
         "invalid registry package root"
     );
-    let prefix = format!("{stem}/");
+    let root = TreePath::new(stem.as_bytes().to_vec())?;
     for (path, entry) in &manifest.entries {
         ensure!(
-            path.as_bytes() == stem.as_bytes() || path.as_bytes().starts_with(prefix.as_bytes()),
+            path == &root || path.relative_to(&root).is_some(),
             "archive entry outside package root"
         );
         ensure!(
@@ -252,16 +252,13 @@ fn validate_registry_tree(manifest: &crate::TreeManifest, stem: &str) -> Result<
         );
     }
     ensure!(
-        matches!(
-            manifest.entries.get(stem.as_bytes()),
-            Some(TreeEntry::Directory(_))
-        ),
+        matches!(manifest.entries.get(&root), Some(TreeEntry::Directory(_))),
         "registry package has no root"
     );
-    let manifest_path = format!("{stem}/Cargo.toml");
+    let manifest_path = root.join(b"Cargo.toml")?;
     ensure!(
         matches!(
-            manifest.entries.get(manifest_path.as_bytes()),
+            manifest.entries.get(&manifest_path),
             Some(TreeEntry::File { .. })
         ),
         "registry package has no manifest"

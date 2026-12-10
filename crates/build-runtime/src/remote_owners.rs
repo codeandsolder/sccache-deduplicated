@@ -16,6 +16,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use crate::{
     BlobRef, ContentId, OwnerProjection, PackageIdentity, PeerId, ResultId, ResultManifest,
     RetainedPackage, TreeId, TreeManifest,
+    lease_window::LeaseWindow,
     wire::{LeaseRenewal, OwnerLeaseReply, OwnerLeaseRequest, OwnerObject, Ticket},
 };
 
@@ -50,28 +51,6 @@ impl fmt::Display for OwnerLeaseError {
 
 impl std::error::Error for OwnerLeaseError {}
 
-#[derive(Clone, Copy)]
-struct Window {
-    expires: Instant,
-    renew_at: Instant,
-}
-
-impl Window {
-    fn from_reply(sent: Instant, reply: LeaseRenewal) -> Result<Self> {
-        ensure!(!reply.valid_for.is_zero(), "invalid worker lease lifetime");
-        let expires = sent
-            .checked_add(reply.valid_for)
-            .context("worker lease deadline overflow")?;
-        if expires <= Instant::now() {
-            return Err(OwnerLeaseError::Expired.into());
-        }
-        Ok(Self {
-            expires,
-            renew_at: sent + reply.valid_for / 3,
-        })
-    }
-}
-
 mod sealed {
     pub trait Sealed {}
     impl Sealed for crate::ResultManifest {}
@@ -87,6 +66,8 @@ pub trait OwnerManifest: sealed::Sealed + Clone + Send + Sync + 'static {
     /// Malformed manifest or inconsistent content references.
     fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)>;
     fn object(manifest: Arc<Self>, id: Self::Id) -> OwnerObject;
+    /// Content-affinity key used only for discovery order.
+    fn placement_key(id: Self::Id) -> [u8; 32];
 }
 
 impl OwnerManifest for ResultManifest {
@@ -99,6 +80,10 @@ impl OwnerManifest for ResultManifest {
     fn object(manifest: Arc<Self>, id: Self::Id) -> OwnerObject {
         OwnerObject::Result { id, manifest }
     }
+
+    fn placement_key(id: Self::Id) -> [u8; 32] {
+        id.0
+    }
 }
 
 impl OwnerManifest for TreeManifest {
@@ -110,6 +95,10 @@ impl OwnerManifest for TreeManifest {
 
     fn object(manifest: Arc<Self>, id: Self::Id) -> OwnerObject {
         OwnerObject::Tree { id, manifest }
+    }
+
+    fn placement_key(id: Self::Id) -> [u8; 32] {
+        id.0
     }
 }
 
@@ -124,6 +113,10 @@ impl OwnerManifest for RetainedPackage {
 
     fn object(manifest: Arc<Self>, _id: Self::Id) -> OwnerObject {
         OwnerObject::Package(manifest)
+    }
+
+    fn placement_key(id: Self::Id) -> [u8; 32] {
+        id.sha256
     }
 }
 
@@ -183,7 +176,7 @@ pub struct RemoteOwnerGroup {
     worker: PeerId,
     ticket: Ticket,
     transport: Arc<dyn OwnerLeaseTransport>,
-    window: Mutex<Option<Window>>,
+    window: Mutex<Option<LeaseWindow>>,
     runtime: tokio::runtime::Handle,
     release_on_drop: AtomicBool,
 }
@@ -222,11 +215,12 @@ impl RemoteOwnerGroup {
             .await?
         {
             OwnerLeaseReply::Acquired(renewal) => {
+                let window = LeaseWindow::new(sent, renewal.valid_for)?;
+                ensure!(window.live(Instant::now()), OwnerLeaseError::Expired);
                 *owner
                     .window
                     .lock()
-                    .map_err(|_| anyhow!("worker owner lease poisoned"))? =
-                    Some(Window::from_reply(sent, renewal)?);
+                    .map_err(|_| anyhow!("worker owner lease poisoned"))? = Some(window);
                 owner.runtime.spawn(Self::maintain(Arc::downgrade(&owner)));
                 Ok(Some(RemoteLease { owner, manifest }))
             }
@@ -248,11 +242,11 @@ impl RemoteOwnerGroup {
         self.worker
     }
 
-    fn window(&self) -> Result<Window> {
+    fn window(&self) -> Result<LeaseWindow> {
         self.window
             .lock()
             .map_err(|_| anyhow!("worker owner lease poisoned"))?
-            .filter(|window| window.expires > Instant::now())
+            .filter(|window| window.live(Instant::now()))
             .ok_or_else(|| OwnerLeaseError::Expired.into())
     }
 
@@ -271,17 +265,15 @@ impl RemoteOwnerGroup {
     }
 
     fn observe(&self, sent: Instant, renewal: LeaseRenewal) -> Result<()> {
-        let observed = Window::from_reply(sent, renewal)?;
+        let observed = LeaseWindow::new(sent, renewal.valid_for)?;
         let mut current = self
             .window
             .lock()
             .map_err(|_| anyhow!("worker owner lease poisoned"))?;
-        let window = current.as_mut().ok_or(OwnerLeaseError::Expired)?;
-        // Out-of-order replies must never shorten a more recent proof or
-        // revive a group explicitly invalidated by an expired reply.
-        if observed.expires > window.expires {
-            *window = observed;
-        }
+        ensure!(
+            LeaseWindow::observe(&mut current, observed, Instant::now()).is_some(),
+            OwnerLeaseError::Expired
+        );
         drop(current);
         Ok(())
     }
@@ -620,6 +612,14 @@ impl OwnerDirectory {
         let preferred = preferred
             .and_then(|worker| candidates.iter().position(|&peer| peer == worker))
             .map(|index| candidates.remove(index));
+        // The last known owner remains the hedge leader. Other probes
+        // spread across the fleet according to the same content-affinity
+        // policy used for provisioning.
+        crate::owner_ranking::rank_workers(
+            &mut candidates,
+            &M::placement_key(manifest.id()),
+            |peer| *peer,
+        );
         let mut candidates = VecDeque::from(candidates);
         let mut active = tokio::task::JoinSet::new();
         if let Some(worker) = preferred {

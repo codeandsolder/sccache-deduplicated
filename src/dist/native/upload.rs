@@ -680,8 +680,7 @@ impl NativeCacheClient {
                 // A replay can acknowledge a prior verified stage without
                 // consuming this body. It is not a bandwidth observation.
                 let fresh = if logical_bytes.is_some() {
-                    let reply: TreeUploadReply =
-                        codec().with_limit(16).deserialize(&response.bytes)?;
+                    let reply: TreeUploadReply = sccache_binary_codec::decode(&response.bytes, 16)?;
                     ensure!(
                         reply != TreeUploadReply::Staged || attempt.complete,
                         "native upload acknowledged an incomplete body"

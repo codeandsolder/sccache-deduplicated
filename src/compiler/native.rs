@@ -878,7 +878,7 @@ impl NativeCompilerClient {
         )?;
         let client = NativeCacheClient::new(
             &config.endpoint.to_url(),
-            peer,
+            crate::dist::cluster::PeerTransport::new(peer),
             Duration::from_secs(config.request_timeout_secs),
             config.max_metadata_bytes,
         )?
@@ -944,7 +944,7 @@ impl NativeCompilerClient {
                     current = initial.clone();
                     native.observed = Arc::default();
                 }
-                let capture = link_capture::CapturedInvocation::from_live(&demand.request);
+                let capture = link_capture::CapturedInvocation::from_request(&demand.request)?;
                 let generated = current.generated_paths(&capture)?;
                 let prepared = inputs.prepare_captured(
                     &capture,
@@ -953,8 +953,7 @@ impl NativeCompilerClient {
                     Some(&native),
                     link_inputs::ProjectionRequest::default(),
                 )?;
-                let command =
-                    inputs.live_command(&capture, &current.spec.command, &prepared.environment)?;
+                let command = prepared.live_command(&capture, &current.spec.command)?;
                 let count = current.inputs.len();
                 current.extend_inputs(prepared.trees)?;
                 let mut completed = current.clone();
@@ -1705,7 +1704,7 @@ impl CompilerPlan {
                 .as_ref()
                 .is_some_and(|path| self.spec.working_inputs.contains(path))
         });
-        let immutable = recipe.compose_prepared(&self.inputs)?;
+        let immutable = crate::build_runtime::PreparedPathLookup::new(&recipe, &self.inputs)?;
         let roots = self
             .spec
             .outputs
@@ -1726,19 +1725,21 @@ impl CompilerPlan {
             )
             .chain(std::iter::once(Ok(Path::new("/tmp"))))
             .collect::<Result<Vec<_>>>()?;
-        Ok(invocation
-            .existing_paths
-            .iter()
-            .filter(|(_, resolved)| {
-                roots.iter().any(|root| resolved.starts_with(root))
-                    && resolved.strip_prefix("/").is_ok_and(|relative| {
-                        !immutable
-                            .entries
-                            .contains_key(relative.as_os_str().as_bytes())
-                    })
-            })
-            .flat_map(|(operand, resolved)| [operand.clone(), resolved.clone()])
-            .collect())
+        let mut generated = BTreeSet::new();
+        for (operand, resolved) in &invocation.existing_paths {
+            if !roots.iter().any(|root| resolved.starts_with(root)) {
+                continue;
+            }
+            let relative = resolved.strip_prefix("/")?;
+            if relative.as_os_str().is_empty() {
+                continue;
+            }
+            let relative = TreePath::new(relative.as_os_str().as_bytes().to_vec())?;
+            if !immutable.contains(&relative)? {
+                generated.extend([operand.clone(), resolved.clone()]);
+            }
+        }
+        Ok(generated)
     }
 
     fn complete_link_inputs(
@@ -1764,7 +1765,7 @@ impl CompilerPlan {
                 },
             )?;
             project_metadata &= prepared.metadata_projection;
-            archives.observe(&prepared);
+            archives.observe(&prepared.trees, prepared.archive_projection.as_ref());
             for tree in &prepared.trees {
                 required.extend(tree.manifest().entries.keys().cloned());
             }
@@ -2122,14 +2123,13 @@ fn rust_link_inputs(
         cwd.to_owned(),
         layout.environment.clone(),
         transformer,
-        remote
-            .arguments
-            .iter()
-            .map(std::ffi::OsString::from)
-            .collect(),
-        layout.external_linkers,
     );
-    inputs.resolve_aliases(aliases)?;
+    let arguments = remote
+        .arguments
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+    inputs.prepare_rust_target(&arguments, layout.external_linkers, aliases)?;
     Ok(Arc::new(inputs))
 }
 
@@ -2284,12 +2284,15 @@ fn prepare_relocatable_outputs(
         expected.len() == if split_dwarf { 2 } else { 1 },
         "invalid relocatable output count"
     );
-    ensure!(
-        expected
-            .iter()
-            .any(|output| output.key == "obj" && !output.optional),
-        "invalid relocatable object"
-    );
+    let primary = expected
+        .iter()
+        .find(|output| !output.optional && matches!(output.key.as_str(), "obj" | "link-0"))
+        .context("invalid relocatable primary output")?;
+    let primary_path = match primary.key.as_str() {
+        "obj" => "/out/object.o",
+        "link-0" if !split_dwarf => "/out/link",
+        _ => anyhow::bail!("invalid relocatable output contract"),
+    };
     let mut positions = remote
         .arguments
         .iter()
@@ -2308,12 +2311,12 @@ fn prepare_relocatable_outputs(
         .context("missing -o operand")?;
     // The toolchain already declares /out. The actual command and
     // output contract share this path, independent of delivery.
-    *destination = "/out/object.o".into();
+    *destination = primary_path.into();
     expected
         .into_iter()
         .map(|output| {
             let path = match output.key.as_str() {
-                "obj" => b"/out/object.o".as_slice(),
+                "obj" | "link-0" => primary_path.as_bytes(),
                 "dwo" if split_dwarf => b"/out/object.dwo".as_slice(),
                 _ => anyhow::bail!("unexpected relocatable output"),
             };
@@ -2494,7 +2497,7 @@ async fn prepare_link_action(
             let _scratch = scratch;
             completed.complete_link_inputs(
                 &inputs,
-                capture.read()?,
+                capture.read(preparation.client.policy.max_metadata_bytes)?,
                 &preparation.client.toolchain_digests,
                 Some(&preparation),
             )?;
@@ -2703,7 +2706,7 @@ pub(super) async fn compile(
 ) -> Result<(CompileResult, process::Output)> {
     let client = &invocation.client;
     let start = Instant::now();
-    let physical_replay = compilation.native_physical_replay();
+    let physical_replay = compilation.native_exact_replay();
     let relocate_split_dwarf = compilation.native_relocatable_split_dwarf();
     let gcov_delivery = compilation.native_gcov_delivery();
     let stdin = compilation.native_stdin();
@@ -2718,23 +2721,23 @@ pub(super) async fn compile(
     } else {
         requested_mode
     };
-    let mut split = None;
-    let (mut outputs, layout, packagers) = prepare_dispatch(
-        compilation,
-        &mut remote,
-        transformer,
-        &cwd,
-        &mut split,
-        &client.aliases,
-    )?;
-    let direct_link =
-        packagers.is_direct_link() || matches!(split, Some(RustLinkExecution::Whole(_)));
-    let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
     let native = invocation.clone();
     let directory = cwd.clone();
     let early_metadata = !delivery.1.is_empty();
-    let (mut plan, split, stdout_artifact) = preparation
+    let (mut plan, split, stdout_artifact, direct_link) = preparation
         .scope(super::preparation::blocking(pool, move || {
+            let mut split = None;
+            let (mut outputs, layout, packagers) = prepare_dispatch(
+                compilation,
+                &mut remote,
+                transformer,
+                &directory,
+                &mut split,
+                &native.client.aliases,
+            )?;
+            let direct_link =
+                packagers.is_direct_link() || matches!(split, Some(RustLinkExecution::Whole(_)));
+            let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
             let mut plan = CompilerPlan::prepare(
                 remote,
                 &directory,
@@ -2747,7 +2750,7 @@ pub(super) async fn compile(
             plan.relocate_split_dwarf = relocate_split_dwarf;
             plan.gcov_delivery = gcov_delivery;
             plan.configure_delivery(stdin.as_deref(), early_metadata && split.is_none())?;
-            Ok::<_, anyhow::Error>((plan, split, stdout_artifact))
+            Ok::<_, anyhow::Error>((plan, split, stdout_artifact, direct_link))
         }))
         .await??;
     drop(preparation);
@@ -2763,14 +2766,16 @@ pub(super) async fn compile(
         let result = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
             .await;
-        if let Some(replay) = physical_replay
+        if let Some((replay, original_key)) = physical_replay
             && requires_physical_replay(&result)
         {
-            let key = if relocate_split_dwarf {
-                split_dwarf_replay_key(key, &cwd, replay.as_ref())
-            } else {
-                key
-            };
+            let key = original_key.unwrap_or_else(|| {
+                if relocate_split_dwarf {
+                    split_dwarf_replay_key(key, &cwd, replay.as_ref())
+                } else {
+                    key
+                }
+            });
             let admission = client.acquire_preparation().await?;
             return Box::pin(compile(
                 invocation,
@@ -3232,7 +3237,12 @@ mod tests {
             )?;
             let captured = execute_fixture_plan(&capture_plan, store, cwd)?;
             publish_fixture_trees(&capture_plan, &captured)?;
-            link_plan.complete_link_inputs(&link.inputs, capture.read()?, &cache, None)?;
+            link_plan.complete_link_inputs(
+                &link.inputs,
+                capture.read(64 * 1024 * 1024)?,
+                &cache,
+                None,
+            )?;
         } else {
             link_plan.complete_link_inputs(&link.inputs, Vec::new(), &cache, None)?;
         }

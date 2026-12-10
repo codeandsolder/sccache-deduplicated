@@ -4,7 +4,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -203,12 +202,66 @@ fn rust_linker_selection_respects_cli_flavors_and_target_family() -> Result<()> 
     Ok(())
 }
 
+#[test]
+fn rust_target_and_alias_selection_are_shared_by_relay_and_captured_driver() -> Result<()> {
+    use crate::config::{CompilerAlias, CompilerAliases};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let temp = tempfile::tempdir()?;
+    let cwd = temp.path().canonicalize()?;
+    let compiler = cwd.join("rustc");
+    fs::write(
+        &compiler,
+        br#"#!/bin/sh
+printf x >> queries
+printf '%s' '{"linker-flavor":"gnu-lld","os":"linux","arch":"x86_64"}'
+"#,
+    )?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755))?;
+    let alias = cwd.join("launcher");
+    let linker = cwd.join("ld.lld");
+    let bytes = b"#!/bin/sh\nprintf '%s\\n' 'LLD 23.1.4 (compatible with GNU linkers)'\n";
+    fs::write(&alias, bytes)?;
+    fs::write(&linker, bytes)?;
+    fs::set_permissions(&linker, fs::Permissions::from_mode(0o755))?;
+    let aliases = CompilerAliases(
+        std::iter::once((
+            alias.clone(),
+            CompilerAlias {
+                compiler: linker.clone(),
+                blake3: blake3::hash(bytes).to_hex().to_string(),
+            },
+        ))
+        .collect(),
+    );
+    let transformer = PathTransformer::new();
+    let mut inputs = LinkInputs::new(compiler, cwd.clone(), Vec::new(), &transformer);
+    let mut argument = OsString::from("-Clinker=");
+    argument.push(alias);
+    inputs.prepare_rust_target(&[argument, "-Clinker-flavor=ld.lld".into()], 2, &aliases)?;
+    let capture = super::link_capture::CapturedInvocation {
+        arguments: vec!["-o".into(), "program".into()],
+        cwd: cwd.clone(),
+        environment: BTreeMap::new(),
+        responses: BTreeMap::new(),
+        existing_paths: BTreeMap::new(),
+    };
+    for _ in 0..2 {
+        assert_eq!(inputs.relay()?, Some(("ld.lld".into(), 2)));
+        let plan = driver::DriverPlan::discover(&inputs, &capture, &BTreeSet::new())?;
+        assert_eq!(plan.executable, linker);
+        assert!(plan.tools.contains(&linker));
+    }
+    assert_eq!(fs::read(cwd.join("queries"))?, b"x");
+    Ok(())
+}
+
 pub(super) struct DirectDriverPlan {
     pub tools: pkg::NativeToolchain,
     pub inputs: MappedTree,
     pub outputs: auxiliary::AuxiliaryOutputs,
     pub links: bool,
     pub relative_root: Option<PathBuf>,
+    pub independent_output_arguments: Option<Vec<OsString>>,
     metadata_projection: bool,
     archive_projection: Option<BTreeSet<TreePath>>,
     pub environment: BTreeMap<OsString, OsString>,
@@ -221,6 +274,7 @@ pub(super) struct ProjectionRequest {
 }
 
 pub(super) struct CapturedInputs {
+    executable: crate::build_runtime::BuildPath,
     pub environment: BTreeMap<OsString, OsString>,
     pub trees: Vec<PreparedTree>,
     pub metadata_projection: bool,
@@ -229,14 +283,53 @@ pub(super) struct CapturedInputs {
     pub archive_projection: Option<BTreeSet<TreePath>>,
 }
 
+// Selected once from the invocation's actual Rust target specification.
+// Alias selection is resolved before this immutable plan is published.
+struct RustLinkTarget {
+    name: OsString,
+    flavor: String,
+    native: bool,
+    expected: usize,
+}
+
+impl CapturedInputs {
+    pub(super) fn live_command(
+        &self,
+        capture: &super::link_capture::CapturedInvocation,
+        original: &crate::build_runtime::CommandSpec,
+    ) -> Result<crate::build_runtime::CommandSpec> {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(crate::build_runtime::CommandSpec {
+            executable: self.executable.clone(),
+            arguments: capture
+                .arguments
+                .iter()
+                .map(|arg| arg.as_os_str().as_bytes().to_vec())
+                .collect(),
+            cwd: crate::build_runtime::BuildPath::new(capture.cwd.as_os_str().as_bytes().to_vec())?,
+            environment: self
+                .environment
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.as_os_str().as_bytes().to_vec(),
+                        value.as_os_str().as_bytes().to_vec(),
+                    )
+                })
+                .collect(),
+            stdin: None,
+            umask: original.umask,
+        })
+    }
+}
+
 pub(super) struct LinkInputs {
     compiler: PathBuf,
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
     transformer: PathTransformer,
-    arguments: Vec<OsString>,
     linker_alias: Option<OsString>,
-    external_linkers: usize,
+    rust_target: Option<RustLinkTarget>,
 }
 
 fn combined_driver_outputs(
@@ -318,23 +411,47 @@ fn execution_environment(
     environment
 }
 
+/// A pure ordinary ELF link does not encode the output filename.
+/// Compound codegen (including LTO) and auxiliary reports may do so.
+fn independent_output_arguments(
+    driver: &driver::DriverPlan,
+    closure: &closure::LinkClosure,
+    capture: &super::link_capture::CapturedInvocation,
+    ordinary_inputs: &impl Fn() -> bool,
+) -> Option<Vec<OsString>> {
+    if driver.links
+        && !closure.information_exit
+        && closure.outputs.len() == 1
+        && driver.compilation.tools.is_empty()
+        && driver.compilation.generated.is_empty()
+        && driver.compilation.inputs.is_empty()
+        && driver.compilation.outputs.is_empty()
+        && driver.compilation.auxiliary.files.is_empty()
+        && ordinary_inputs()
+    {
+        closure
+            .outputs
+            .first()
+            .and_then(|output| relocation::independent_output_arguments(capture, output))
+    } else {
+        None
+    }
+}
+
 impl LinkInputs {
     pub(super) fn new(
         compiler: PathBuf,
         cwd: PathBuf,
         environment: Vec<(OsString, OsString)>,
         transformer: &PathTransformer,
-        arguments: Vec<OsString>,
-        external_linkers: usize,
     ) -> Self {
         Self {
             compiler,
             cwd,
             environment,
             transformer: transformer.fork_layout(),
-            arguments,
             linker_alias: None,
-            external_linkers,
+            rust_target: None,
         }
     }
 
@@ -347,38 +464,21 @@ impl LinkInputs {
         command: &mut crate::build_runtime::CommandSpec,
     ) -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
-        for name in [
-            "PATH",
-            "COMPILER_PATH",
-            "LIBRARY_PATH",
-            "LD_LIBRARY_PATH",
-            "LD_RUN_PATH",
-            "GCC_EXEC_PREFIX",
-        ] {
-            let Some((_, value)) = self.environment.iter().rev().find(|(key, _)| key == name)
-            else {
-                if name == "PATH" {
-                    // Linux execvp uses this search path when PATH is absent.
-                    command
-                        .environment
-                        .insert(b"PATH".to_vec(), b"/bin:/usr/bin".to_vec());
-                }
+        // Linux execvp uses this search path when PATH is absent.
+        command
+            .environment
+            .insert(b"PATH".to_vec(), b"/bin:/usr/bin".to_vec());
+        for (name, value) in &self.environment {
+            if !super::super::c_driver_environment::link_caller_variable(name) {
                 continue;
-            };
-            let paths = std::env::split_paths(value)
-                .map(|path| {
-                    if path.is_absolute() {
-                        Ok(PathBuf::from(
-                            self.transformer
-                                .logical_absolute_path(&path)
-                                .context("link search path has no native mapping")?,
-                        ))
-                    } else {
-                        Ok(path)
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let logical = std::env::join_paths(paths)?;
+            }
+            let logical = driver::map_environment_value(name, value, &|path| {
+                Ok(PathBuf::from(
+                    self.transformer
+                        .logical_absolute_path(path)
+                        .context("link search path has no native mapping")?,
+                ))
+            })?;
             command
                 .environment
                 .insert(name.as_bytes().to_vec(), logical.as_bytes().to_vec());
@@ -400,24 +500,6 @@ impl LinkInputs {
         }
     }
 
-    fn query(&self, executable: &Path, args: &[&OsStr]) -> Result<String> {
-        let output = Command::new(executable)
-            .args(args)
-            .current_dir(&self.cwd)
-            .env_clear()
-            .envs(self.environment.iter().cloned())
-            // Target specification introspection only; no source is compiled.
-            .env("RUSTC_BOOTSTRAP", "1")
-            .output()
-            .with_context(|| format!("query linker toolchain {}", executable.display()))?;
-        ensure!(
-            output.status.success(),
-            "linker toolchain query failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(String::from_utf8(output.stdout)?)
-    }
-
     fn physical(&self, logical: &Path) -> Result<PathBuf> {
         if logical.is_absolute() {
             Ok(self
@@ -428,8 +510,10 @@ impl LinkInputs {
         }
     }
 
-    fn target_spec(&self) -> Result<(super::super::rust::NativeLinkDiscovery, serde_json::Value)> {
-        let options = super::super::rust::native_link_discovery(&self.arguments)?;
+    fn target_spec(
+        &self,
+        options: &super::super::rust::NativeLinkDiscovery,
+    ) -> Result<serde_json::Value> {
         let mut query = vec![
             OsString::from("-Z"),
             OsString::from("unstable-options"),
@@ -451,22 +535,64 @@ impl LinkInputs {
                 target.as_os_str().to_owned()
             });
         }
-        let spec: serde_json::Value = serde_json::from_str(&self.query(
+        // This is a print-only metadata query, not source compilation.
+        let mut environment = self.environment.clone();
+        environment.push(("RUSTC_BOOTSTRAP".into(), "1".into()));
+        let output = super::super::rust_query::run_native_sync(
             &self.compiler,
-            &query.iter().map(OsString::as_os_str).collect::<Vec<_>>(),
-        )?)?;
-        Ok((options, spec))
+            &self.cwd,
+            &environment,
+            query,
+        )?;
+        ensure!(
+            output.status.success(),
+            "query linker target {}: {}",
+            self.compiler.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
     }
 
-    pub(super) fn resolve_aliases(
+    pub(super) fn prepare_rust_target(
         &mut self,
+        arguments: &[OsString],
+        expected: usize,
         aliases: &crate::config::CompilerAliases,
     ) -> Result<()> {
-        if aliases.0.is_empty() || self.external_linkers == 0 {
+        if expected == 0 {
             return Ok(());
         }
-        let (options, spec) = self.target_spec()?;
+        let mut options = super::super::rust::native_link_discovery(arguments)?;
+        let spec = self.target_spec(&options)?;
         let (name, _) = selected_linker(&options, &spec)?;
+        if let Some(logical) = self.resolve_alias(name, aliases)? {
+            let mut argument = OsString::from("-Clinker=");
+            argument.push(&logical);
+            self.linker_alias = Some(argument);
+            options.linker = Some(logical);
+        }
+        let (name, flavor) = selected_linker(&options, &spec)?;
+        self.rust_target = Some(RustLinkTarget {
+            name: name.to_owned(),
+            flavor: flavor.to_owned(),
+            native: spec.get("os").and_then(serde_json::Value::as_str) == Some("linux")
+                && spec
+                    .get("arch")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(driver::native_arch),
+            expected,
+        });
+        Ok(())
+    }
+
+    fn resolve_alias(
+        &mut self,
+        name: &OsStr,
+        aliases: &crate::config::CompilerAliases,
+    ) -> Result<Option<OsString>> {
+        if aliases.0.is_empty() {
+            return Ok(None);
+        }
         let path = Path::new(name);
         let selected = if path.is_absolute() {
             self.physical(path)?
@@ -480,82 +606,35 @@ impl LinkInputs {
                 .find(|(key, _)| key == "PATH")
                 .map(|(_, value)| value);
             let Ok(path) = which::which_in(path, path_env, &self.cwd) else {
-                // A rustc-private linker can be found through the sysroot
-                // rather than PATH. It cannot be one of the PATH aliases.
-                return Ok(());
+                // A rustc-private linker may be selected through the sysroot.
+                return Ok(None);
             };
             path
         };
         let resolved = aliases.resolve(selected.clone())?;
-        if selected != resolved {
-            let logical = self
-                .transformer
-                .as_dist_abs(&resolved)
-                .context("resolved linker has no native mapping")?;
-            let mut argument = OsString::from("-Clinker=");
-            argument.push(logical);
-            let position = self
-                .arguments
-                .iter()
-                .position(|arg| arg == "--")
-                .unwrap_or(self.arguments.len());
-            self.arguments.insert(position, argument.clone());
-            self.linker_alias = Some(argument);
+        if selected == resolved {
+            return Ok(None);
         }
-        Ok(())
+        let logical = self
+            .transformer
+            .as_dist_abs(&resolved)
+            .context("resolved linker has no native mapping")?;
+        Ok(Some(OsString::from(logical)))
     }
 
     pub(super) fn relay(&self) -> Result<Option<(OsString, usize)>> {
-        if self.external_linkers == 0 {
-            return Ok(None);
-        }
-        let (options, spec) = self.target_spec()?;
-        let (name, _) = selected_linker(&options, &spec)?;
-        Ok(Some((
-            Path::new(name)
-                .file_name()
-                .context("linker has no basename")?
-                .to_owned(),
-            self.external_linkers,
-        )))
-    }
-
-    pub(super) fn live_command(
-        &self,
-        capture: &super::link_capture::CapturedInvocation,
-        original: &crate::build_runtime::CommandSpec,
-        environment: &BTreeMap<OsString, OsString>,
-    ) -> Result<crate::build_runtime::CommandSpec> {
-        use std::os::unix::ffi::OsStrExt;
-        let (options, spec) = self.target_spec()?;
-        let (name, _) = selected_linker(&options, &spec)?;
-        let cwd = self.physical(&capture.cwd)?;
-        let env = driver::environment(self, capture)?;
-        let path = driver::locate(name, &cwd, &env, self)?;
-        let executable = self
-            .transformer
-            .logical_absolute_path(&path)
-            .context("linker has no logical path")?;
-        Ok(crate::build_runtime::CommandSpec {
-            executable: crate::build_runtime::BuildPath::new(executable.into_bytes())?,
-            arguments: capture
-                .arguments
-                .iter()
-                .map(|arg| arg.as_os_str().as_bytes().to_vec())
-                .collect(),
-            cwd: crate::build_runtime::BuildPath::new(capture.cwd.as_os_str().as_bytes().to_vec())?,
-            environment: environment
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.as_os_str().as_bytes().to_vec(),
-                        value.as_os_str().as_bytes().to_vec(),
-                    )
-                })
-                .collect(),
-            stdin: None,
-            umask: original.umask,
-        })
+        self.rust_target
+            .as_ref()
+            .map(|target| {
+                Ok((
+                    Path::new(&target.name)
+                        .file_name()
+                        .context("linker has no basename")?
+                        .to_owned(),
+                    target.expected,
+                ))
+            })
+            .transpose()
     }
 
     pub(super) fn prepare_captured(
@@ -567,6 +646,12 @@ impl LinkInputs {
         projection: ProjectionRequest,
     ) -> Result<CapturedInputs> {
         let driver = driver::DriverPlan::discover(self, capture, generated_paths)?;
+        let executable = crate::build_runtime::BuildPath::new(
+            self.transformer
+                .logical_absolute_path(&driver.executable)
+                .context("resolved linker executable has no logical path")?
+                .into_bytes(),
+        )?;
         let DirectDriverPlan {
             tools,
             inputs,
@@ -586,6 +671,7 @@ impl LinkInputs {
             tools.mapping.prepare_with_cache(cache, None)?
         };
         Ok(CapturedInputs {
+            executable,
             environment,
             trees: vec![tools, inputs],
             metadata_projection,
@@ -601,6 +687,16 @@ impl LinkInputs {
         let driver = driver::DriverPlan::discover_direct(self, capture, stdin)?;
         let preserve_search = self.preserve_direct_search(&driver, capture)?;
         let relocate = stdin.is_none() && !preserve_search;
+        let normalized_capture;
+        let (driver, capture) = if relocate
+            && let Some((candidate, effective_capture)) =
+                self.canonical_direct_search(&driver, capture)
+        {
+            normalized_capture = effective_capture;
+            (candidate, &normalized_capture)
+        } else {
+            (driver, capture)
+        };
         if relocate
             && driver.native_elf_linker
             && driver.compilation.tools.is_empty()
@@ -629,6 +725,63 @@ impl LinkInputs {
             ProjectionRequest::default(),
         )?;
         Ok((plan, capture.arguments.clone()))
+    }
+
+    /// Reconstruct the executable search path from the actual selected
+    /// driver and linker tools. Do not retain unrelated build-system bins.
+    /// The candidate must select the same tools, linker arguments, files and
+    /// library graph; this is also the PATH used by the worker.
+    fn canonical_direct_search(
+        &self,
+        driver: &driver::DriverPlan,
+        capture: &super::link_capture::CapturedInvocation,
+    ) -> Option<(driver::DriverPlan, super::link_capture::CapturedInvocation)> {
+        if !driver.native_elf_linker
+            || driver.opaque_driver
+            || !driver.compilation.tools.is_empty()
+            || !driver.compilation.inputs.is_empty()
+            || !driver.compilation.generated.is_empty()
+            || !driver.compilation.auxiliary.files.is_empty()
+            || capture
+                .arguments
+                .iter()
+                .any(|arg| arg == "-v" || arg == "--verbose")
+        {
+            return None;
+        }
+        let directories = driver
+            .tools
+            .iter()
+            .map(|tool| tool.parent().filter(|path| path.is_absolute()))
+            .collect::<Option<BTreeSet<_>>>()?;
+        let path = std::env::join_paths(directories).ok()?;
+        if capture.environment.get(OsStr::new("PATH")) == Some(&path) {
+            return None;
+        }
+        let closure = self
+            .discover_link_closure(driver, capture, driver.search.clone(), &|_| false)
+            .ok()?;
+        if closure.information_exit
+            || closure.paths.opaque
+            || !self.ordinary_link_inputs(&closure)
+            || !self.relocatable_plugin_selection(driver, &closure, capture)
+        {
+            return None;
+        }
+        let mut candidate = capture.clone();
+        candidate.environment.insert("PATH".into(), path);
+        let selected = driver::DriverPlan::discover_direct(self, &candidate, None).ok()?;
+        if self.preserve_direct_search(&selected, &candidate).ok()?
+            || !relocation::equivalent_search_selection(driver, &selected)
+        {
+            return None;
+        }
+        let actual = self
+            .discover_link_closure(&selected, &candidate, selected.search.clone(), &|_| false)
+            .ok()?;
+        closure
+            .same_selection(&actual)
+            .then_some((selected, candidate))
     }
 
     fn preserve_direct_search(
@@ -1124,6 +1277,9 @@ impl LinkInputs {
                 self.relative_link_root(&driver, &closure, capture, &environment, &ordinary_inputs)
             })
             .flatten();
+        let independent_output_arguments = relative_root.as_ref().and_then(|_| {
+            independent_output_arguments(&driver, &closure, capture, &ordinary_inputs)
+        });
         // Use the physical-path-aware package builder for both tools and
         // data; system library aliases such as /lib -> /usr/lib must retain
         // the same symlink topology as the compiler toolchain.
@@ -1185,6 +1341,7 @@ impl LinkInputs {
             ),
             links: driver.links,
             relative_root,
+            independent_output_arguments,
             metadata_projection,
             archive_projection,
             environment,

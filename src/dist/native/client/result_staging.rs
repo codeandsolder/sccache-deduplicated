@@ -4,9 +4,9 @@ use super::{
     delivery_tree, generated_file_destination, reset_file, validate_manifest,
 };
 use crate::build_runtime::{
-    Artifact, BlobRef, ContentId, ExecutionSpec, OpenedBlob, ResultManifest, TreeEntry,
+    Artifact, BlobDestinationError, BlobEncoding, BlobRef, ContentId, ExecutionSpec, OpenedBlob,
+    ResultManifest, TreeEntry, transfer_native_blob,
 };
-use crate::dist::native::copy_verified;
 use crate::server::activity::{IntervalKind, TraceInterval};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -345,10 +345,33 @@ fn stage_local_candidate(
     reset_file(destination)?;
     match source {
         OpenedBlob::File(mut source) => {
-            if crate::build_runtime::try_reflink(&source, destination)? {
-                destination.rewind()?;
+            // A clone error may originate at either descriptor. Use the same
+            // source's checked copy to establish which side actually failed.
+            // A successful clone is verified from the private destination.
+            let cloned = match crate::build_runtime::try_reflink(&source, destination) {
+                Ok(cloned) => cloned,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::StorageFull
+                            | io::ErrorKind::ReadOnlyFilesystem
+                            | io::ErrorKind::QuotaExceeded
+                            | io::ErrorKind::FileTooLarge
+                    ) =>
+                {
+                    return Err(anyhow::Error::from(error).context(BlobDestinationError));
+                }
+                Err(error) => {
+                    debug!("native result clone failed; verifying source by copy: {error}");
+                    false
+                }
+            };
+            if cloned {
+                destination.rewind().context(BlobDestinationError)?;
                 ensure!(
-                    crate::build_runtime::hash_descriptor(destination)? == blob,
+                    crate::build_runtime::hash_descriptor(destination)
+                        .context(BlobDestinationError)?
+                        == blob,
                     "cloned native result digest or length mismatch"
                 );
                 return Ok(());
@@ -356,9 +379,11 @@ fn stage_local_candidate(
             // An unsupported clone may have partially modified the file.
             reset_file(destination)?;
             source.rewind()?;
-            copy_verified(source, blob, destination)
+            transfer_native_blob(source, io::sink(), destination, blob, BlobEncoding::Raw)
         }
-        OpenedBlob::Reader(source) => copy_verified(source, blob, destination),
+        OpenedBlob::Reader(source) => {
+            transfer_native_blob(source, io::sink(), destination, blob, BlobEncoding::Raw)
+        }
     }
 }
 
@@ -412,15 +437,19 @@ impl MissingContent {
         let sources = paths
             .iter()
             .filter_map(|path| path.as_deref().and_then(|path| existing_source(path, blob)))
-            .chain(inputs.matching_sources(blob.id));
+            .chain(inputs.matching_sources(blob));
         let mut targets = files.into_iter();
         let primary = targets.next().context("empty content group")?;
         let mut file = primary.open(plan, true)?;
         let aliases: Vec<_> = targets.collect();
         for candidate in sources {
-            if stage_local_candidate(candidate, blob, &mut file).is_ok() {
-                copy_aliases(&mut file, &aliases, plan)?;
-                return Ok(None);
+            match stage_local_candidate(candidate, blob, &mut file) {
+                Ok(()) => {
+                    copy_aliases(&mut file, &aliases, plan)?;
+                    return Ok(None);
+                }
+                Err(error) if error.is::<BlobDestinationError>() => return Err(error),
+                Err(error) => debug!("local result source rejected: {error:#}"),
             }
         }
         reset_file(&file)?;

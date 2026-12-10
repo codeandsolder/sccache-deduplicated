@@ -152,6 +152,25 @@ policy! {
     scheduler_result_hint_lifetime_ms, scheduler_result_hint_lifetime, 1_800_000;
 }
 
+impl Timeouts {
+    /// Connection and response-header budget before the action deadline is applied.
+    /// Both measured estimates and cold-route defaults obey the configured bounds.
+    #[must_use = "the header budget bounds the response setup phase"]
+    pub fn peer_header_budget(&self, measured_setup: Option<Duration>) -> Duration {
+        measured_setup
+            .map_or_else(
+                || self.peer_header_unmeasured(),
+                |setup| {
+                    setup
+                        .saturating_mul(4)
+                        .saturating_add(self.peer_header_margin())
+                },
+            )
+            .max(self.peer_header_min())
+            .min(self.peer_header_max())
+    }
+}
+
 static CONFIGURED: OnceLock<Timeouts> = OnceLock::new();
 static DEFAULTS: Timeouts = Timeouts::DEFAULT;
 
@@ -177,6 +196,38 @@ pub fn timeouts() -> &'static Timeouts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_cold_and_measured_routes_obey_header_budget() {
+        let policy = Timeouts {
+            peer_header_min_ms: 100,
+            peer_header_max_ms: 300,
+            peer_header_margin_ms: 20,
+            peer_header_unmeasured_ms: 2000,
+            ..Timeouts::default()
+        };
+        assert!(policy.validate().is_ok());
+        assert_eq!(policy.peer_header_budget(None), Duration::from_millis(300));
+        assert_eq!(
+            policy.peer_header_budget(Some(Duration::ZERO)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            policy.peer_header_budget(Some(Duration::from_millis(50))),
+            Duration::from_millis(220)
+        );
+        assert_eq!(
+            policy.peer_header_budget(Some(Duration::MAX)),
+            Duration::from_millis(300)
+        );
+        let policy = Timeouts {
+            peer_header_unmeasured_ms: 10,
+            ..policy
+        };
+        assert_eq!(policy.peer_header_budget(None), Duration::from_millis(100));
+        let policy = Timeouts::default();
+        assert_eq!(policy.peer_header_budget(None), Duration::from_secs(2));
+    }
 
     #[test]
     fn rejects_invalid_and_inconsistent_policy() {

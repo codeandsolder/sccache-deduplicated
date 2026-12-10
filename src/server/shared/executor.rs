@@ -1,14 +1,14 @@
 //! The single-threaded trusted entry point drops privileges before decoding
 //! the user's compile request or running any compiler-related code.
 use super::{
-    BROKER_FD, Credentials, ExecutorEvent, Job, MOUNT_FD, PERMIT_FD, PIDNS_FD, ROOT_FD, STDIN_FD,
-    frame, read_sync_frame, retry_interrupted,
+    BROKER_FD, Credentials, ExecutorEvent, Job, MOUNT_FD, Operation, PERMIT_FD, PIDNS_FD, ROOT_FD,
+    STDIN_FD, frame, read_sync_frame, retry_interrupted,
 };
 use crate::client::{ServerConnection, connection_task};
 use crate::jobserver::Client;
 use crate::mock_command::ProcessCommandCreator;
-use crate::protocol::{CompileFinished, CompileIdentity, CompileResponse, Request};
-use crate::server::{SccacheService, WaitUntilZero, activity};
+use crate::protocol::{CompileFinished, CompileResponse, Request};
+use crate::server::{SccacheService, ServiceSettings, WaitUntilZero, activity};
 use crate::session::IpcSession;
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{self, Write};
@@ -185,7 +185,7 @@ fn explicit_rejection_is_a_terminal_result() {
     );
 }
 
-async fn compile(
+async fn execute_job(
     job: Job,
     broker: UnixStream,
     permit: UnixStream,
@@ -193,16 +193,58 @@ async fn compile(
     #[cfg(feature = "dist-client")] preparation: UnixStream,
     #[cfg(feature = "dist-client")] native_descriptors: UnixDatagram,
 ) -> Result<CompileFinished> {
-    let Job {
-        timeouts: _,
-        activity_id: _,
-        mut compile,
-        aliases,
-    } = job;
+    let session = IpcSession::connect(ServerConnection::new(Box::new(broker))?).await?;
+    match job.operation {
+        Operation::Compile(compile_request) => {
+            compile(
+                compile_request,
+                job.aliases,
+                session,
+                permit,
+                #[cfg(feature = "dist-client")]
+                memos,
+                #[cfg(feature = "dist-client")]
+                preparation,
+                #[cfg(feature = "dist-client")]
+                native_descriptors,
+            )
+            .await
+        }
+        Operation::DeclaredAction(action) => {
+            #[cfg(feature = "dist-client")]
+            {
+                crate::action_cli::execute(
+                    action.manifest,
+                    &session,
+                    Some(crate::jobserver::remote::RemoteClient::new(preparation)?),
+                    Some(Arc::new(
+                        crate::dist::native::broker::NativeDescriptors::new(native_descriptors),
+                    )),
+                    &tokio::runtime::Handle::current(),
+                )
+                .await
+            }
+            #[cfg(not(feature = "dist-client"))]
+            {
+                let _ = action;
+                bail!("declared commands require native action support");
+            }
+        }
+    }
+}
+
+async fn compile(
+    mut compile: crate::protocol::Compile,
+    aliases: crate::config::CompilerAliases,
+    session: IpcSession,
+    permit: UnixStream,
+    #[cfg(feature = "dist-client")] memos: super::digests::MemoTransport,
+    #[cfg(feature = "dist-client")] preparation: UnixStream,
+    #[cfg(feature = "dist-client")] native_descriptors: UnixDatagram,
+) -> Result<CompileFinished> {
     // Use the attested real executable for both cacheable work and the
     // daemon-owned compiler query; a strict launcher must not resubmit the job.
     compile.exe = aliases.resolve(compile.exe.into())?.into_os_string();
-    let session = IpcSession::connect(ServerConnection::new(Box::new(broker))?).await?;
     let conn = session.conn();
     #[cfg(feature = "dist-client")]
     let native_client = session.native_client(
@@ -227,7 +269,10 @@ async fn compile(
         tokio::runtime::Handle::current(),
         tx,
         info,
-        aliases,
+        ServiceSettings {
+            compiler_aliases: aliases,
+            ..ServiceSettings::default()
+        },
     );
 
     let (response, finished) = service.compile_direct(compile.clone()).await?;
@@ -309,12 +354,14 @@ pub(super) fn run() -> Result<()> {
     // SAFETY: stdin is a live descriptor duplicated from the authenticated peer.
     checked(unsafe { libc::dup2(stdin.as_raw_fd(), libc::STDIN_FILENO) })?;
     drop(stdin);
-    std::env::set_current_dir(&job.compile.cwd)?;
-    for (key, value) in &job.compile.env_vars {
-        // SAFETY: still single threaded, before constructing the runtime and
-        // after irreversible privilege drop. Compiler discovery observes the
-        // same environment as the requesting user.
-        unsafe { std::env::set_var(key, value) };
+    if let Operation::Compile(compile) = &job.operation {
+        std::env::set_current_dir(&compile.cwd)?;
+        for (key, value) in &compile.env_vars {
+            // SAFETY: still single threaded, before constructing the runtime and
+            // after irreversible privilege drop. Compiler discovery observes the
+            // same environment as the requesting user.
+            unsafe { std::env::set_var(key, value) };
+        }
     }
     let runtime = crate::util::new_client_runtime()?;
     runtime.block_on(report_compile(
@@ -364,12 +411,12 @@ async fn report_compile(
 ) -> Result<()> {
     let activity = Arc::new(activity::Activity::new(
         job.activity_id.clone(),
-        &CompileIdentity::from(&job.compile),
+        &job.operation.identity(),
         activity::CompileOwner::Daemon,
     ));
     let work = activity::scope(
         &activity,
-        compile(
+        execute_job(
             job,
             broker,
             permit,

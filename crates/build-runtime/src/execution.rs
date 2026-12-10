@@ -13,7 +13,7 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt, process::ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::{Child, ExitStatus, Stdio},
+    process::{ExitStatus, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -32,6 +32,7 @@ use crate::{
     NativeStore, OutputKind, ResultManifest, StageBudget, StagedBlob, TreeEntry, TreeId, TreeLease,
     TreeManifest, TreePath,
     checkpoint::CheckedReader,
+    process_capture::RunningChild,
     sandbox::{MountAccess, SandboxInvocation, SandboxPath, SandboxPlan},
     store::CapturedStage,
 };
@@ -765,17 +766,15 @@ fn prepare_stdin(
                 tree.blobs().get(&input.blob.id) == Some(&input.blob.size),
                 "stdin blob is not declared in its input tree"
             );
-            let file = if tree.physical_encoding(input.blob.id)? == BlobEncoding::Raw {
-                tree.open_file(input.blob.id)?
-            } else {
+            let decoded = tree.open_decoded(input.blob.id)?;
+            let file = if decoded.is_encoded() {
                 let mut file = tempfile::tempfile_in(scratch)?;
-                let copied = std::io::copy(
-                    &mut CheckedReader::new(tree.open_decoded(input.blob.id)?, check),
-                    &mut file,
-                )?;
+                let copied = std::io::copy(&mut CheckedReader::new(decoded, check), &mut file)?;
                 ensure!(copied == input.blob.size, "stdin content length mismatch");
                 file.rewind()?;
                 file
+            } else {
+                decoded.into_file()
             };
             Stdio::from(file)
         }
@@ -946,18 +945,6 @@ impl PreparedBuild {
     }
 }
 
-struct RunningChild(Child);
-
-impl Drop for RunningChild {
-    fn drop(&mut self) {
-        // Reap on timeout, callback failure, or any other early return.
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
-
 impl RunningChild {
     fn wait(
         &mut self,
@@ -1077,7 +1064,7 @@ pub fn acquire_execution_inputs(
         .into_iter()
         .map(|id| {
             store
-                .lookup_resident_tree(id)?
+                .lookup_shared_tree(id)?
                 .context("native input tree unavailable")
         })
         .collect()

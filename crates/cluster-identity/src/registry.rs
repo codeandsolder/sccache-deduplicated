@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, RwLock, RwLockReadGuard},
 };
@@ -25,22 +25,14 @@ struct Record {
 type Records = BTreeMap<PeerId, Record>;
 
 fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(REGISTRY_LIMIT)
-        .reject_trailing_bytes()
+    sccache_binary_codec::encoding().with_limit(REGISTRY_LIMIT)
 }
 
 fn publish(path: &Path, records: &RwLock<Records>, updated: Records) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
     let bytes = codec().serialize(&updated)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(&bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
+    sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
+        Ok(file.write_all(&bytes)?)
+    })?;
     // Readers see the previous committed state until the in-memory publication.
     // Once renamed, install the new state even if the directory sync fails.
     let previous = {
@@ -50,8 +42,7 @@ fn publish(path: &Path, records: &RwLock<Records>, updated: Records) -> Result<(
         std::mem::replace(&mut *current, updated)
     };
     drop(previous);
-    #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
+    sccache_atomic_file::sync_parent(path)?;
     Ok(())
 }
 
@@ -97,17 +88,9 @@ impl Registry {
             .context("enrollment registry already in use")?;
         let records = match fs::File::open(path) {
             Ok(file) => {
-                ensure!(
-                    file.metadata()?.len() <= REGISTRY_LIMIT,
-                    "enrollment registry too large"
-                );
-                let mut bytes = Vec::new();
-                file.take(REGISTRY_LIMIT + 1).read_to_end(&mut bytes)?;
-                ensure!(
-                    bytes.len() as u64 <= REGISTRY_LIMIT,
-                    "enrollment registry too large"
-                );
-                RwLock::new(codec().deserialize(&bytes)?)
+                let bytes = sccache_bounded_io::read_file(file, REGISTRY_LIMIT)
+                    .context("read enrollment registry")?;
+                RwLock::new(sccache_binary_codec::decode(&bytes, REGISTRY_LIMIT)?)
             }
             Err(error) if initialize && error.kind() == std::io::ErrorKind::NotFound => {
                 let records = RwLock::new(Records::new());

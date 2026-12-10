@@ -1,4 +1,5 @@
 #![cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+#![recursion_limit = "256"]
 
 extern crate assert_cmd;
 extern crate log;
@@ -796,6 +797,14 @@ impl ServerIncoming for FailingServer {
     ) -> Result<AssignJobResult> {
         anyhow::bail!("synthetic native assignment failure")
     }
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    fn watch_native_job(
+        &self,
+        _id: JobId,
+    ) -> Result<Option<tokio::sync::watch::Receiver<sccache::build_runtime::wire::NativeJobPhase>>>
+    {
+        Ok(None)
+    }
     fn handle_run_native_job(
         &self,
         _job_id: JobId,
@@ -856,12 +865,12 @@ fn failing_server_process() -> Result<()> {
         server_addr,
         Some(server_addr),
         None,
-        sccache::dist::cluster::open_peer(
+        sccache::dist::cluster::PeerTransport::new(sccache::dist::cluster::open_peer(
             cluster,
             &url::Url::parse(&scheduler_url)?,
             sccache_cluster_identity::Role::Worker,
             move || Ok(token.clone()),
-        )?,
+        )?),
         None,
         FailingServer { ingress },
     )

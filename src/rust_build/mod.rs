@@ -293,13 +293,8 @@ fn download(address: &str) -> Result<Vec<u8>> {
             }
             Err(error) => return Err(error.into()),
         };
-        let mut bytes = Vec::new();
-        file.take(INDEX_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= INDEX_LIMIT,
-            "registry index entry exceeds {INDEX_LIMIT} bytes"
-        );
-        return Ok(bytes);
+        return sccache_bounded_io::read_file(file, INDEX_LIMIT as u64)
+            .context("read registry index entry");
     }
     crate::http_client::io_runtime()?.block_on(async {
         let response = crate::http_client::new_http_client_builder()
@@ -782,7 +777,7 @@ fn runtime_request(
         native_request(
             graph,
             selected_plan.active_units(),
-            &settings.environment,
+            settings,
             workspace_root,
         )
     };
@@ -888,15 +883,9 @@ fn write_handoff(
     compiler_version: &str,
     inputs: WorkspaceInputs,
 ) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    ResolutionSnapshot::capture(graph, sources, options, compiler_version, inputs)?
-        .write(&mut file)?;
-    file.persist_noclobber(path)?;
-    Ok(())
+    sccache_atomic_file::create_new(path, sccache_atomic_file::Durability::Atomic, |file| {
+        ResolutionSnapshot::capture(graph, sources, options, compiler_version, inputs)?.write(file)
+    })
 }
 
 fn project_package(

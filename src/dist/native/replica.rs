@@ -8,8 +8,9 @@ use std::{
 
 use super::{NativeCacheClient, PackageTransportTracker};
 use crate::build_runtime::{
-    BlobRef, ContentId, NativeStore, TreeLease, TreeManifest, UploadReservation,
-    wire::{BlobSourcePlan, MAX_BLOB_SOURCES, ReplicaPull, ReplicaReply},
+    BlobAcquisition, BlobDestinationError, BlobRef, ContentId, NativeStore, TreeLease,
+    TreeManifest, UploadReservation,
+    wire::{BlobSourcePlan, ReplicaPull, ReplicaReply},
 };
 use anyhow::{Context, Result, ensure};
 
@@ -112,6 +113,7 @@ impl ReplicaReceiver {
         for blob in reservation.missing() {
             match self.acquire_blob(*blob, &plans[&blob.id], deadline).await {
                 Ok(lease) => acquired.push(lease),
+                Err(error) if error.is::<BlobDestinationError>() => return Err(error),
                 Err(error) => {
                     debug!("opportunistic replica unavailable: {error:#}");
                     return Ok(ReplicaReply::Unavailable);
@@ -132,35 +134,23 @@ impl ReplicaReceiver {
         plan: &BlobSourcePlan,
         deadline: Instant,
     ) -> Result<Arc<TreeLease>> {
-        let manifest = NativeStore::blob_retention_manifest(blob)?;
-        let id = manifest.id()?;
-        let (lease, _) = self
-            .store
-            .acquire_tree_async(id, deadline, std::future::pending(), || async {
-                let reservation = reserve(&self.store, &manifest).await?;
-                let staged = if reservation.missing().is_empty() {
-                    Vec::new()
-                } else {
-                    // Use exactly the same digest-verified transfer path and
-                    // single-flight content root as normal execution inputs.
-                    let slot = self
-                        .transport
-                        .try_raw_slot()
-                        .context("foreground raw transfer slots occupied")?;
-                    let staged = self
-                        .client
-                        .fetch_peer_staged(blob, plan, &self.store, &self.transport, deadline)
-                        .await?
-                        .context("no authorized replica source available")?;
-                    drop(slot);
-                    vec![staged]
-                };
-                self.store
-                    .publish_tree_pinned_async(manifest, staged, reservation)
-                    .await
+        self.store
+            .acquire_blob(blob, deadline, std::future::pending(), || async {
+                // Foreground transfers still own the blocking admission policy;
+                // this speculative producer only takes an immediately free slot.
+                let slot = self
+                    .transport
+                    .try_raw_slot()
+                    .context("foreground raw transfer slots occupied")?;
+                let staged = self
+                    .client
+                    .fetch_peer_staged(blob, plan, &self.store, &self.transport, deadline)
+                    .await?
+                    .context("no authorized replica source available")?;
+                drop(slot);
+                Ok(BlobAcquisition::staged(staged))
             })
-            .await?;
-        Ok(lease)
+            .await
     }
 }
 
@@ -179,11 +169,7 @@ fn validate_offer(offer: &ReplicaPull, max_bytes: u64) -> Result<BTreeMap<Conten
     let mut closure = BTreeMap::new();
     let mut total = 0_u64;
     for plan in &offer.plans {
-        ensure!(
-            plan.sources.len() <= MAX_BLOB_SOURCES
-                && plan.sources.iter().all(|source| source.routes.valid()),
-            "invalid replica source routes"
-        );
+        plan.validate()?;
         ensure!(
             closure.insert(plan.blob.id, plan.blob.size).is_none(),
             "duplicate replica blob"

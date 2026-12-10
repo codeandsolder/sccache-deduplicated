@@ -282,6 +282,74 @@ pub fn record_age_bucket(buckets: &mut Vec<CacheBucket>, age: Option<u64>, weigh
     insert(buckets, upper, weight);
 }
 
+/// Counts completed admission decisions, not compiler completions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub refreshes: u64,
+    pub in_flight: u64,
+    pub missing_inputs: u64,
+    pub busy: u64,
+    pub errors: u64,
+}
+
+impl AdmissionStats {
+    #[must_use = "Counter deltas are unavailable if any counter regressed."]
+    pub fn since(self, baseline: Self) -> Option<Self> {
+        Some(Self {
+            hits: self.hits.checked_sub(baseline.hits)?,
+            misses: self.misses.checked_sub(baseline.misses)?,
+            refreshes: self.refreshes.checked_sub(baseline.refreshes)?,
+            in_flight: self.in_flight.checked_sub(baseline.in_flight)?,
+            missing_inputs: self.missing_inputs.checked_sub(baseline.missing_inputs)?,
+            busy: self.busy.checked_sub(baseline.busy)?,
+            errors: self.errors.checked_sub(baseline.errors)?,
+        })
+    }
+}
+
+/// Registered ticket population. Busy tickets remain counted and their phase
+/// is explicitly unknown, rather than being attributed to a guessed phase.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketStatus {
+    pub registered: usize,
+    pub action: usize,
+    pub tree: usize,
+    pub admitting: usize,
+    pub pending: usize,
+    pub publishing: usize,
+    pub ready: usize,
+    pub failed: usize,
+    pub expired: usize,
+    pub busy: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestStatus {
+    pub entries: usize,
+    pub bytes: usize,
+}
+
+/// Best-effort observations of the scheduler's existing service resources.
+/// An unavailable sub-observation means its lock was contended at sample time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStatus {
+    pub max_sessions: usize,
+    pub manifest_budget_bytes: usize,
+    pub tickets: Option<TicketStatus>,
+    pub manifests: Option<ManifestStatus>,
+}
+
+/// Scheduler metadata allocation is separate from worker CAS residency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultCatalogStats {
+    pub entries: u64,
+    pub metadata_bytes: u64,
+    pub allocated_bytes: u64,
+    pub metadata_limit: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

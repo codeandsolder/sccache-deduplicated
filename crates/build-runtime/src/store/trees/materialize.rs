@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io,
     os::unix::{ffi::OsStrExt, fs::symlink},
     path::{Path, PathBuf},
@@ -123,14 +123,10 @@ impl TreeLease {
             anyhow::bail!("overlay anchor must be a directory");
         };
         fs::create_dir(destination)?;
-        let prefix = [anchor.as_bytes(), b"/"].concat();
         let mut links = Vec::new();
         let mut dirs = Vec::new();
-        for (path, entry) in &self.manifest.entries {
+        for (_, entry, remainder) in anchor.descendants(&self.manifest.entries) {
             check()?;
-            let Some(remainder) = path.as_bytes().strip_prefix(prefix.as_slice()) else {
-                continue;
-            };
             let physical = destination.join(OsStr::from_bytes(remainder));
             match entry {
                 TreeEntry::Directory(_) => {
@@ -147,8 +143,7 @@ impl TreeLease {
                 }
                 TreeEntry::Hardlink(target) => {
                     let referent = target
-                        .as_bytes()
-                        .strip_prefix(prefix.as_slice())
+                        .relative_to(anchor)
                         .context("overlay hardlink target crosses subtree boundary")?;
                     links.push((destination.join(OsStr::from_bytes(referent)), physical));
                 }
@@ -199,12 +194,10 @@ impl TreeLease {
         check: &mut crate::Checkpoint<'_>,
     ) -> Result<()> {
         check()?;
-        let source = File::open(self.inner.blob_path(blob.id))?;
-        let decoded =
-            crate::BlobReader::open(source.try_clone()?, self.inner.blob_encoding(blob.id)?)?;
+        let decoded = self.open_decoded(blob.id)?;
         let mut destination = OpenOptions::new().write(true).create_new(true).open(path)?;
         let cloned = !decoded.is_encoded()
-            && crate::try_reflink(&source, &destination)
+            && crate::try_reflink(decoded.physical_file(), &destination)
                 .context("clone native content into build tree")?;
         if cloned {
             stats.cloned_files = stats
@@ -241,6 +234,7 @@ impl TreeLease {
 mod cleanup_tests {
     use super::*;
     use crate::{NativeStore, TreeEntry, TreePath};
+    use std::fs::File;
 
     #[test]
     fn cancelled_materialization_removes_partially_copied_tree() -> Result<()> {

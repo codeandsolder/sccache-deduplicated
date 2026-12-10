@@ -1,45 +1,11 @@
 //! Read-only projection of the existing CAS and transport measurements.
-use crate::build_runtime::{NativeSessions, NetworkMeter, SessionStatus};
-use sccache_dashboard::{
-    AdmissionCounts, ManifestCache, NativeService, NativeTelemetry, ResultCatalogStatus,
-    TicketCounts,
-};
-
-fn service(status: SessionStatus) -> NativeService {
-    NativeService {
-        max_sessions: status.max_sessions,
-        manifest_budget_bytes: status.manifest_budget_bytes,
-        tickets: status.tickets.map(|tickets| TicketCounts {
-            registered: tickets.registered,
-            action: tickets.action,
-            tree: tickets.tree,
-            admitting: tickets.admitting,
-            pending: tickets.pending,
-            publishing: tickets.publishing,
-            ready: tickets.ready,
-            failed: tickets.failed,
-            expired: tickets.expired,
-            busy: tickets.busy,
-        }),
-        manifests: status.manifests.map(|manifest| ManifestCache {
-            entries: manifest.entries,
-            bytes: manifest.bytes,
-        }),
-    }
-}
+use crate::build_runtime::{NativeSessions, NetworkMeter};
+use sccache_dashboard::NativeTelemetry;
 
 pub(super) fn snapshot(sessions: &NativeSessions, network: &NetworkMeter) -> NativeTelemetry {
     let admissions = sessions.admission_stats();
     let mut snapshot = NativeTelemetry {
-        admission: Some(AdmissionCounts {
-            hits: admissions.hits,
-            misses: admissions.misses,
-            refreshes: admissions.refreshes,
-            in_flight: admissions.in_flight,
-            missing_inputs: admissions.missing_inputs,
-            busy: admissions.busy,
-            errors: admissions.errors,
-        }),
+        admission: Some(admissions),
         live_traces: sessions.live_traces().ok(),
         duplicate_misses: sessions
             .results()
@@ -49,18 +15,12 @@ pub(super) fn snapshot(sessions: &NativeSessions, network: &NetworkMeter) -> Nat
         result_catalog: sessions
             .results()
             .stats()
-            .map(|stats| ResultCatalogStatus {
-                entries: stats.entries,
-                metadata_bytes: stats.metadata_bytes,
-                allocated_bytes: stats.allocated_bytes,
-                metadata_limit: stats.metadata_limit,
-            })
             .map_err(|error| warn!("dashboard result catalog unavailable: {error:#}"))
             .ok(),
         ..Default::default()
     };
     match sessions.telemetry() {
-        Ok(status) => snapshot.service = Some(service(status)),
+        Ok(status) => snapshot.service = Some(status),
         Err(error) => {
             warn!("dashboard native service telemetry unavailable: {error:#}");
             snapshot.service_error = Some("Native service observation unavailable".into());

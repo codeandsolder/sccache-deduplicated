@@ -87,20 +87,8 @@ impl Transfer {
         // Another action can publish the same immutable bytes between begin
         // and commit. Pin those newly resident members before computing the
         // incremental allocation. Do not retain new pins on a busy reply.
-        let candidates = self
-            .missing
-            .values()
-            .map(|blob| (blob.id, blob.size))
-            .collect();
-        let duplicates = store.reserve_blobs(&candidates)?;
-        let unsettled =
-            self.reservation.unsettled_allocations()? || duplicates.unsettled_allocations()?;
-        let existing = self
-            .reservation
-            .allocated_bytes()?
-            .checked_add(duplicates.allocated_bytes()?)
-            .context("pinned allocation overflow")?;
-        let additional = duplicates.missing().iter().try_fold(0_u64, |sum, blob| {
+        let pending = store.prepare_content_admission(&mut self.reservation)?;
+        let additional = pending.missing().iter().try_fold(0_u64, |sum, blob| {
             let allocation = self
                 .staged
                 .get(&blob.id)
@@ -109,19 +97,10 @@ impl Transfer {
             sum.checked_add(allocation)
                 .context("resident admission overflow")
         })?;
-        let admission = self
-            .budget
-            .admit_delta(store, existing, additional, record_pressure);
-        if record_pressure
-            && unsettled
-            && admission
-                .as_ref()
-                .is_err_and(anyhow::Error::is::<crate::StageSpaceTooLarge>)
-        {
-            return Err(NativeServiceBusy.into());
-        }
-        admission?;
-        self.reservation.merge_pins(duplicates)
+        let admission =
+            self.budget
+                .admit_delta(store, pending.allocated(), additional, record_pressure);
+        pending.finish(admission, record_pressure)
     }
 
     pub(crate) fn budget(&self) -> crate::store::StagingReservation {

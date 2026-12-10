@@ -2259,9 +2259,9 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "memoffset"
@@ -3103,6 +3103,9 @@ dependencies = [
  "rayon-core",
  "regex",
  "rustix",
+ "sccache-atomic-file",
+ "sccache-binary-codec",
+ "sccache-bounded-io",
  "sccache-build",
  "sccache-cluster-identity",
  "sccache-dashboard",
@@ -3140,6 +3143,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "sccache-atomic-file"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+]
+
+[[package]]
+name = "sccache-binary-codec"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "serde",
+]
+
+[[package]]
+name = "sccache-bounded-io"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+]
+
+[[package]]
 name = "sccache-build"
 version = "0.1.0"
 dependencies = [
@@ -3151,6 +3178,7 @@ dependencies = [
  "compio-runtime",
  "flate2",
  "fuser",
+ "futures",
  "gpu-coprocessing",
  "gpu-coprocessing-nvcomp",
  "libc",
@@ -3161,6 +3189,9 @@ dependencies = [
  "rand 0.10.4",
  "redb",
  "rustix",
+ "sccache-atomic-file",
+ "sccache-binary-codec",
+ "sccache-bounded-io",
  "sccache-peer-identity",
  "sccache-timing",
  "serde",
@@ -3186,6 +3217,9 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "sccache-atomic-file",
+ "sccache-binary-codec",
+ "sccache-bounded-io",
  "sccache-peer-identity",
  "sccache-timing",
  "serde",
@@ -3212,6 +3246,7 @@ dependencies = [
  "leptos_meta",
  "log",
  "object",
+ "sccache-bounded-io",
  "sccache-build",
  "sccache-timing",
  "send_wrapper",
@@ -3248,6 +3283,9 @@ dependencies = [
  "cargo-util-schemas",
  "glob",
  "jiff 1.1.0",
+ "sccache-atomic-file",
+ "sccache-binary-codec",
+ "sccache-bounded-io",
  "sccache-build",
  "semver",
  "serde",

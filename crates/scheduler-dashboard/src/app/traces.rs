@@ -3,8 +3,8 @@ use leptos::prelude::*;
 use crate::{
     styles,
     traces::{
-        PhaseBreakdown, SpanKind, TraceDetail, TraceOverview, TraceSearch, TraceSpan,
-        phase_breakdowns,
+        NativeActionTrace, PhaseBreakdown, SpanKind, TraceDetail, TraceOverview, TraceSearch,
+        TraceSpan, phase_breakdowns,
     },
 };
 
@@ -104,6 +104,19 @@ impl TraceNavigation {
     }
 }
 
+fn native_action_details(action: NativeActionTrace, error: bool) -> impl IntoView {
+    view! {
+        <div class="trace-native-action" style="overflow-wrap:anywhere">
+            <strong>{action.stage}</strong>" · "{action.mode}" · "{action.outcome}
+            " · "{if error { "failed" } else { "success" }}
+            {(!action.worker.is_empty()).then(|| view!{
+                " · worker "<span title=action.worker_id>{action.worker}</span>
+            })}
+            <div><code>{action.key}</code></div>
+        </div>
+    }
+}
+
 fn span_row(
     span: TraceSpan,
     start: u64,
@@ -138,6 +151,7 @@ fn span_row(
     view! {
         <tr>
             <td>{span.host}" / "{span.name}
+                {span.native_action.map(|action| native_action_details(action, span.error))}
                 {span.producer.map(|id| view!{<a href="#trace-detail" on:click=move |ev| {ev.prevent_default(); navigation.open(id.clone());}>"Producer"</a>})}
             </td>
             <td>{kind}</td>
@@ -305,7 +319,7 @@ fn LiveJobs(data: super::DashboardSource, navigation: TraceNavigation) -> impl I
                     let row=Memo::new(move |_| job_rows.with(|rows| rows.get(&key).cloned()));
                     view!{<tr><td>{id}</td>
                         <td>{move || row.with(|job| job.as_ref().map(|job| job.worker.clone()))}</td>
-                        <td>{move || row.with(|job| job.as_ref().map(|job| job.native_phase.clone().unwrap_or_else(|| job.state.clone())))}</td>
+                        <td>{move || row.with(|job| job.as_ref().map(|job| job.native_phase.map_or_else(|| job.state.clone(), |phase| format!("{phase:?}"))))}</td>
                         <td>{move || row.with(|job| job.as_ref().and_then(|job| job.native_phase_observed_ns).map_or_else(|| "—".into(), ms))}</td>
                         <td>{move || row.with(|job| job.as_ref().and_then(|job| job.trace_id.clone())).map(|id| view!{<a href="#trace-detail" on:click=move |ev| {ev.prevent_default(); navigation.open(id.clone());}>"Inspect"</a>})}</td>
                     </tr>}

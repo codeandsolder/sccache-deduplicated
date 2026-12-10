@@ -38,7 +38,8 @@ running() {
 stopped() {
     local state
     state=$(show "$1" ActiveState) || return 1
-    [[ "$state" == inactive || "$state" == failed ]] && [[ $(show "$1" MainPID) == 0 ]]
+    [[ "$state" == inactive || "$state" == failed ]] || return 1
+    [[ "$1" == *.timer ]] || [[ $(show "$1" MainPID) == 0 ]]
 }
 install_atomic() {
     local from=$1 to=$2 permissions=$3 temp

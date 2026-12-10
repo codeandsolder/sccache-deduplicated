@@ -931,15 +931,7 @@ impl StageBudget {
         let staged =
             self.store
                 .stage_compressed_inner(reader.take(limit), Some(expected.size), child)?;
-        let actual = staged.reference();
-        ensure!(
-            actual.size == expected.size,
-            super::BlobIntegrityError::Length {
-                expected: expected.size,
-                actual: actual.size
-            }
-        );
-        ensure!(actual.id == expected.id, super::BlobIntegrityError::Digest);
+        expected.verify(staged.reference())?;
         Ok(staged)
     }
 
@@ -991,7 +983,7 @@ impl StageBudget {
             crate::encode_native_blob(reader.take(limit), file.as_file_mut(), Some(size))?;
         ensure!(
             reference.size == size,
-            super::BlobIntegrityError::Length {
+            crate::BlobIntegrityError::Length {
                 expected: size,
                 actual: reference.size
             }

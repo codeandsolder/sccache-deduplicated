@@ -5,7 +5,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Read,
     num::NonZeroUsize,
     path::Path,
 };
@@ -110,15 +109,8 @@ struct Inventory {
 }
 
 fn read_metadata(path: &Path) -> Result<String> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .with_context(|| format!("read Rustup metadata {}", path.display()))?
-        .take(MAX_METADATA_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        u64::try_from(bytes.len())? <= MAX_METADATA_BYTES,
-        "Rustup metadata exceeds limit"
-    );
+    let bytes = sccache_bounded_io::read_file(fs::File::open(path)?, MAX_METADATA_BYTES)
+        .with_context(|| format!("read Rustup metadata {}", path.display()))?;
     Ok(String::from_utf8(bytes)?)
 }
 
@@ -342,8 +334,14 @@ pub fn sync(
         Inventory::read(&root, full)? == inventory,
         "Rustup installation changed during provisioning"
     );
-    super::write_installation_metadata(recipe_path, |file| recipe.write(file))?;
-    super::write_installation_metadata(catalog_path, |file| catalog.write(file))?;
+    sccache_atomic_file::replace(recipe_path, sccache_atomic_file::Durability::File, |file| {
+        recipe.write(file.as_file_mut())
+    })?;
+    sccache_atomic_file::replace(
+        catalog_path,
+        sccache_atomic_file::Durability::File,
+        |file| catalog.write(file.as_file_mut()),
+    )?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({

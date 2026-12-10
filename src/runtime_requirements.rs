@@ -1,5 +1,6 @@
 //! Runtime package requirements independent of the build frontend.
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 #[cfg(feature = "dist-client")]
 use std::ffi::{OsStr, OsString};
 use std::{
@@ -52,6 +53,11 @@ pub fn active_packages<K: Ord>(units: impl IntoIterator<Item = (K, bool)>) -> BT
     active
 }
 
+#[derive(Deserialize)]
+pub struct RuntimeConfiguration {
+    packages: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct Requirements {
     paths: BTreeSet<PathBuf>,
@@ -59,6 +65,13 @@ pub struct Requirements {
 }
 
 impl Requirements {
+    pub fn add_configuration(&mut self, config: Option<&RuntimeConfiguration>) -> Result<()> {
+        if let Some(config) = config {
+            self.add_metadata(config.packages.iter().map(|package| Some(package.as_str())))?;
+        }
+        Ok(())
+    }
+
     pub fn add_paths(&mut self, directory: &Path, repository: Option<&Path>) {
         self.paths.insert(directory.join(DECLARATION));
         if let Some(root) = repository {
@@ -141,6 +154,7 @@ fn native_declarations(
     units: impl IntoIterator<Item = usize>,
     environment: &BTreeMap<OsString, OsString>,
     workspace_root: &Path,
+    configuration: Option<&RuntimeConfiguration>,
 ) -> Result<BTreeSet<String>> {
     let active = active_packages(units.into_iter().map(|index| {
         let unit = &graph.units[index];
@@ -148,6 +162,7 @@ fn native_declarations(
     }));
     let force_dlopen = environment.contains_key(OsStr::new("RUST_FONTCONFIG_DLOPEN"));
     let mut requirements = Requirements::default();
+    requirements.add_configuration(configuration)?;
     requirements.add_paths(workspace_root, None);
     for (index, dlopen) in active {
         let manifest = &graph.packages[index];
@@ -186,10 +201,23 @@ fn native_declarations(
 pub fn native_request(
     graph: &sccache_rust_build::Graph,
     units: impl IntoIterator<Item = usize>,
-    environment: &BTreeMap<OsString, OsString>,
+    settings: &sccache_rust_build::Settings,
     workspace_root: &Path,
 ) -> Result<profile::ProfileRequest> {
-    let declarations = native_declarations(graph, units, environment, workspace_root)?;
+    let configuration: Option<RuntimeConfiguration> = settings
+        .document
+        .get("sccache-runtime")
+        .cloned()
+        .map(toml::Value::try_into)
+        .transpose()
+        .context("invalid sccache-runtime configuration")?;
+    let declarations = native_declarations(
+        graph,
+        units,
+        &settings.environment,
+        workspace_root,
+        configuration.as_ref(),
+    )?;
     profile::ProfileRequest::parse(declarations.iter().map(String::as_str))
 }
 
@@ -234,19 +262,24 @@ mod tests {
         };
         let declaration = root.join(DECLARATION);
         fs::write(&declaration, "pkg-config\n")?;
-        let environment = BTreeMap::new();
-        let provisioned = native_request(&graph, [0], &environment, &root)?;
+        let mut settings = sccache_rust_build::Settings::default();
+        settings.document = toml::from_str("[sccache-runtime]\npackages=['qemu-user']")?;
+        let provisioned = native_request(&graph, [0], &settings, &root)?;
         assert_eq!(
             provisioned.declarations().collect::<Vec<_>>(),
-            ["pkg-config"]
+            ["pkg-config", "qemu-user"]
         );
         fs::write(&declaration, "pkg-config\nlibfontconfig-dev\n")?;
-        let actual = native_request(&graph, [0], &environment, &root)?;
+        let actual = native_request(&graph, [0], &settings, &root)?;
         let error = provisioned
             .require(&actual)
             .err()
             .context("changed profile requirement accepted")?;
         assert!(error.to_string().contains("libfontconfig-dev"));
+        fs::write(&declaration, "pkg-config\n")?;
+        settings.document = toml::from_str("[sccache-runtime]\npackages=['qemu-user','ripgrep']")?;
+        let actual = native_request(&graph, [0], &settings, &root)?;
+        assert!(provisioned.require(&actual).is_err());
         Ok(())
     }
 
@@ -321,20 +354,20 @@ mod tests {
             .collect::<BTreeSet<_>>()
         };
         assert_eq!(
-            native_declarations(&graph, [0, 1, 2], &BTreeMap::new(), &root)?,
+            native_declarations(&graph, [0, 1, 2], &BTreeMap::new(), &root, None)?,
             expected("libfontconfig-dev")
         );
         assert_eq!(
-            native_declarations(&graph, [0, 1], &BTreeMap::new(), &root)?,
+            native_declarations(&graph, [0, 1], &BTreeMap::new(), &root, None)?,
             expected("libfontconfig1")
         );
         let env = BTreeMap::from([(OsString::from("RUST_FONTCONFIG_DLOPEN"), OsString::new())]);
         assert_eq!(
-            native_declarations(&graph, [2, 0, 1], &env, &root)?,
+            native_declarations(&graph, [2, 0, 1], &env, &root, None)?,
             expected("libfontconfig1")
         );
-        assert!(native_declarations(&graph, [], &env, &root)?.is_empty());
-        let error = native_declarations(&graph, [3], &env, &root)
+        assert!(native_declarations(&graph, [], &env, &root, None)?.is_empty());
+        let error = native_declarations(&graph, [3], &env, &root, None)
             .err()
             .context("invalid active declaration accepted")?;
         assert!(

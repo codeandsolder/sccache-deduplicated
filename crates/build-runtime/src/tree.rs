@@ -94,6 +94,47 @@ impl TreePath {
         Ok(())
     }
 
+    /// Relative spelling strictly beneath an ancestor; the ancestor itself
+    /// and adjacent names with a common byte prefix are not descendants.
+    pub(crate) fn relative_to<'a>(&'a self, ancestor: &Self) -> Option<&'a [u8]> {
+        self.as_bytes()
+            .strip_prefix(ancestor.as_bytes())?
+            .strip_prefix(b"/")
+    }
+
+    /// The matching contiguous range in a byte-ordered tree map. Return the
+    /// original key, value and path relative to the selected directory.
+    pub(crate) fn descendants<'a, K: Ord + std::borrow::Borrow<[u8]>, V>(
+        &self,
+        entries: &'a BTreeMap<K, V>,
+    ) -> impl Iterator<Item = (&'a K, &'a V, &'a [u8])> {
+        let prefix = [self.as_bytes(), b"/"].concat();
+        entries
+            .range::<[u8], _>((
+                std::ops::Bound::Included(prefix.as_slice()),
+                std::ops::Bound::Unbounded,
+            ))
+            .map_while(move |(path, entry)| {
+                path.borrow()
+                    .strip_prefix(prefix.as_slice())
+                    .map(|relative| (path, entry, relative))
+            })
+    }
+
+    /// Compose two relative paths without changing their byte spelling.
+    pub(crate) fn join(&self, relative: &[u8]) -> Result<Self> {
+        Self::new([self.as_bytes(), b"/", relative].concat())
+    }
+
+    /// Split into the parent (empty bytes for the root) and basename.
+    #[cfg(all(target_os = "linux", feature = "store"))]
+    pub(crate) fn parent_and_name(&self) -> (&[u8], &[u8]) {
+        let bytes = self.as_bytes();
+        self.ancestors().next().map_or((&b""[..], bytes), |parent| {
+            (parent, &bytes[parent.len() + 1..])
+        })
+    }
+
     /// Directory prefixes from the immediate parent to the top-level
     /// directory. A validated path's prefixes are valid paths as well.
     pub(crate) fn ancestors(&self) -> impl Iterator<Item = &[u8]> {
@@ -208,11 +249,15 @@ impl TreeManifest {
     /// Returns an error for invalid paths, missing parents, unsupported
     /// permissions, invalid hardlinks or inconsistent content lengths.
     pub fn validate(&self) -> Result<()> {
-        self.validate_and_blobs()?;
+        self.blobs()?;
         Ok(())
     }
 
-    pub(crate) fn validate_and_blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
+    /// Validate topology and metadata and collect the unique file content closure.
+    ///
+    /// # Errors
+    /// Returns an error for invalid topology, metadata or conflicting content lengths.
+    pub fn blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
         let mut blobs = BTreeMap::new();
         self.collect_validated_blobs(|id, size| {
             if let Some(previous) = blobs.insert(id, size) {
@@ -272,25 +317,13 @@ impl TreeManifest {
         Ok(self.identity_and_blobs()?.0)
     }
 
-    pub(crate) fn identity_and_blobs(&self) -> Result<(TreeId, BTreeMap<ContentId, u64>)> {
-        let blobs = self.validate_and_blobs()?;
-        Ok((TreeId(typed_digest(b"sccache-tree-v1\0", self)?), blobs))
-    }
-
-    /// Unique file contents required by this tree.
+    /// Derive the tree identity and its validated content closure in one operation.
     ///
     /// # Errors
-    /// Returns an error for conflicting lengths for the same content.
-    pub fn blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
-        let mut blobs = BTreeMap::new();
-        for entry in self.entries.values() {
-            if let TreeEntry::File { blob, .. } = entry
-                && let Some(previous) = blobs.insert(blob.id, blob.size)
-            {
-                ensure!(previous == blob.size, "inconsistent tree content length");
-            }
-        }
-        Ok(blobs)
+    /// Returns an error for an invalid tree or serialization failure.
+    pub fn identity_and_blobs(&self) -> Result<(TreeId, BTreeMap<ContentId, u64>)> {
+        let blobs = self.blobs()?;
+        Ok((TreeId(typed_digest(b"sccache-tree-v1\0", self)?), blobs))
     }
 }
 
@@ -330,6 +363,7 @@ mod tests {
                 )]),
             };
             assert!(tree.id().is_err());
+            assert!(tree.blobs().is_err());
         }
         for valid in [b"ordinary/path".as_slice(), b"non-utf8/\xff"] {
             let path = TreePath::new(valid.to_vec())?;
@@ -337,6 +371,46 @@ mod tests {
             assert_eq!(encoded, bincode::serialize(&valid.to_vec())?);
             assert_eq!(bincode::deserialize::<TreePath>(&encoded)?, path);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn subtree_boundaries_preserve_exact_path_bytes() -> Result<()> {
+        let anchor = TreePath::new(b"a".to_vec())?;
+        let child = TreePath::new(b"a/\xff/nested".to_vec())?;
+        let sibling = TreePath::new(b"a-b/nested".to_vec())?;
+        let neighbor = TreePath::new(b"ab/nested".to_vec())?;
+        assert_eq!(child.relative_to(&anchor), Some(b"\xff/nested".as_slice()));
+        assert_eq!(anchor.relative_to(&anchor), None);
+        assert_eq!(sibling.relative_to(&anchor), None);
+        assert_eq!(neighbor.relative_to(&anchor), None);
+        assert_eq!(anchor.join(b"\xff/nested")?, child);
+        assert!(anchor.join(b"../escape").is_err());
+        assert_eq!(
+            child.ancestors().collect::<Vec<_>>(),
+            vec![b"a/\xff".as_slice(), b"a"]
+        );
+        let entries = BTreeMap::from([
+            (anchor.clone(), 1),
+            (sibling, 2),
+            (neighbor, 3),
+            (child.clone(), 4),
+        ]);
+        assert_eq!(
+            anchor.descendants(&entries).collect::<Vec<_>>(),
+            vec![(&child, &4, b"\xff/nested".as_slice())],
+        );
+        let borrowed: BTreeMap<&[u8], _> = entries
+            .iter()
+            .map(|(path, value)| (path.as_bytes(), *value))
+            .collect();
+        assert_eq!(
+            anchor
+                .descendants(&borrowed)
+                .map(|(_, value, path)| (*value, path))
+                .collect::<Vec<_>>(),
+            vec![(4, b"\xff/nested".as_slice())],
+        );
         Ok(())
     }
 
@@ -358,6 +432,7 @@ mod tests {
             ]),
         };
         assert!(tree.id().is_err());
+        assert!(tree.blobs().is_err());
         tree.entries.remove(&child);
         let alias = TreePath::new(b"alias".to_vec())?;
         tree.entries
@@ -366,8 +441,10 @@ mod tests {
         tree.entries
             .insert(a.clone(), TreeEntry::Directory(metadata()));
         assert!(tree.id().is_err());
+        assert!(tree.blobs().is_err());
         tree.entries.insert(a, TreeEntry::Hardlink(alias));
         assert!(tree.id().is_err());
+        assert!(tree.blobs().is_err());
         Ok(())
     }
 }

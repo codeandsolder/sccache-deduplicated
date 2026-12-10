@@ -6,6 +6,7 @@ case "${1:?expected dependencies, prepare, managed or runtime}" in
     dependencies)
         scripts/ci-check-native-dependencies.sh --lockfile-only
         scripts/test-native-dependency-identities
+        scripts/test-dashboard-tool-versions
         ;;
     prepare)
         sudo apt-get update -qq
@@ -32,7 +33,7 @@ case "${1:?expected dependencies, prepare, managed or runtime}" in
         sudo contrib/codeandsolder/fleet/test-activate-node
         sudo contrib/codeandsolder/fleet/test-node-storage-ownership
         shellcheck -x contrib/codeandsolder/runtime/{build-image,verify-image,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-runtime,test-profile,test-profile-service}
-        shellcheck -x scripts/ci-{prepare-linux-tests,check-native-dependencies,linux-test-suite}.sh scripts/repository-rust-toolchain scripts/test-repository-rust-toolchain scripts/test-native-dependency-identities scripts/build-scheduler-dashboard.sh scripts/package-scheduler-dashboard.sh scripts/test-ci-linux-test-suite.sh
+        shellcheck -x scripts/ci-{prepare-linux-tests,check-native-dependencies,linux-test-suite}.sh scripts/repository-rust-toolchain scripts/test-repository-rust-toolchain scripts/test-native-dependency-identities scripts/dashboard-tool-versions scripts/test-dashboard-tool-versions scripts/install-scheduler-dashboard-tools.sh scripts/build-scheduler-dashboard.sh scripts/package-scheduler-dashboard.sh scripts/test-ci-linux-test-suite.sh
         shellcheck -x scripts/ci-native-performance.sh scripts/test-native-performance.sh
         scripts/test-native-performance.sh
         contrib/codeandsolder/runtime/test-run

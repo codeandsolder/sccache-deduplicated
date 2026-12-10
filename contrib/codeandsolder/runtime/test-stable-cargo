@@ -80,6 +80,23 @@ fn main() {
 }
 RUST
     printf 'pub fn value() -> u64 { 705 }\n' > "$workspace/nested/src/lib.rs"
+    cat > "$workspace/primary/runner script.sh" <<'SH'
+set -eu
+test "$PWD" = "$(dirname "$(realpath -- "$0")")"
+test "$1" = 'runner argument'
+test "${RUNNER_WITNESS:-}" = 'caller supplied value'
+shift
+test "$#" -eq 3
+test "$2" = --exact
+test "$3" = generated_and_literal_path
+test -x "$1"
+case $(stat -f -c %T -- "$1") in
+    fuse*) ;;
+    *) exit 1 ;;
+esac
+printf '%s\n' "$1" > runner-observed
+exec "$@"
+SH
     cat > "$workspace/primary/src/lib.rs" <<'RUST'
 include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 pub const OBSERVED_OUT_DIR: &str = env!("OUT_DIR");
@@ -95,10 +112,13 @@ run() {
     local label=$1 workspace=$2
     (
         cd "$workspace/primary"
-        "$here/run" --image "$image" --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" test --locked --offline --lib
+        RUNNER_WITNESS='caller supplied value' "$here/run" --image "$image" --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" \
+            --config 'target."cfg(unix)".runner=["/bin/bash","runner script.sh","runner argument"]' \
+            test --locked --offline --lib -- --exact generated_and_literal_path
     ) > "$root/$label.log" 2>&1 || { tail -60 "$root/$label.log"; return 1; }
     rg -Fq 'test result: ok. 1 passed' "$root/$label.log"
     test -s "$workspace/primary/observed-out-dir"
+    test -s "$workspace/primary/runner-observed"
     test -s "$workspace/nested/observed-out-dir"
     rg 'native_action ' "$root/$label.log" > "$root/$label.actions"
 }

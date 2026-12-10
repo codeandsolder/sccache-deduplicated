@@ -305,6 +305,7 @@ pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     ),
     take_arg!("-dependency-dot", OsString, Separated, TooHard),
     take_arg!("-dependency-file", PathBuf, Separated, DepArgumentPath),
+    flag!("-disable-llvm-passes", PassThroughFlag),
     take_arg!("-dsym-dir", OsString, CanBeSeparated, TooHard),
     take_arg!("-dumpdir", OsString, CanBeSeparated, TooHard),
     flag!("-emit-pch", PassThroughFlag),

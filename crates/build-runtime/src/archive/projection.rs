@@ -5,7 +5,7 @@
 //! remains the authority for Rust metadata and is never modified.
 
 use super::{parse_gnu_archive, serialize_gnu_archive, write_symbol_names};
-use crate::{BlobRef, ContentId};
+use crate::{BlobRef, ContentId, blob_digest::DigestWriter};
 use anyhow::{Context, Result, ensure};
 use object::read::{ReadCache, ReadRef, archive::ArchiveMember};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ mod incremental;
 #[cfg(all(target_os = "linux", feature = "store"))]
 pub use incremental::normalized_reader;
 mod reader;
+use reader::ProjectionLayout;
 pub use reader::ProjectionReader;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,11 +32,43 @@ enum Segment {
 /// Derived bytes and identity of a link archive. The version is part of the
 /// derivation contract, not part of the projected file's content digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ProjectionReceipt")]
 pub struct ArchiveProjection {
     version: u8,
     original: BlobRef,
     projected: BlobRef,
-    segments: Arc<Vec<Segment>>,
+    #[serde(rename = "segments")]
+    layout: Arc<ProjectionLayout>,
+}
+
+#[derive(Deserialize)]
+struct ProjectionReceipt {
+    version: u8,
+    original: BlobRef,
+    projected: BlobRef,
+    segments: Vec<Segment>,
+}
+
+impl TryFrom<ProjectionReceipt> for ArchiveProjection {
+    type Error = anyhow::Error;
+
+    fn try_from(receipt: ProjectionReceipt) -> Result<Self> {
+        ensure!(
+            receipt.version == 1,
+            "unsupported archive projection version"
+        );
+        let layout = ProjectionLayout::new(
+            receipt.original.size,
+            receipt.projected.size,
+            receipt.segments,
+        )?;
+        Ok(Self {
+            version: receipt.version,
+            original: receipt.original,
+            projected: receipt.projected,
+            layout: Arc::new(layout),
+        })
+    }
 }
 
 impl ArchiveProjection {
@@ -74,25 +107,20 @@ impl ArchiveProjection {
         let Some(recipe) = projection_recipe(source)? else {
             return Ok(None);
         };
-        let mut output = io::sink();
-        let mut sink = VerifiedWriter {
-            output: &mut output,
-            digest: blake3::Hasher::new(),
-            remaining: recipe.size,
-        };
-        let segments = Arc::new(recipe.segments);
-        let mut reader =
-            ProjectionReader::new(source, original.size, recipe.size, Arc::clone(&segments))?;
+        let mut sink = DigestWriter::new(io::sink(), recipe.size);
+        let layout = Arc::new(ProjectionLayout::new(
+            original.size,
+            recipe.size,
+            recipe.segments,
+        )?);
+        let mut reader = ProjectionReader::new(source, Arc::clone(&layout))?;
         io::copy(&mut reader, &mut sink)?;
-        ensure!(sink.remaining == 0, "archive projection length mismatch");
+        let projected = sink.finish()?;
         Ok(Some(Self {
             version: 1,
             original,
-            projected: BlobRef {
-                id: ContentId(*sink.digest.finalize().as_bytes()),
-                size: recipe.size,
-            },
-            segments,
+            projected,
+            layout,
         }))
     }
 
@@ -111,21 +139,36 @@ impl ArchiveProjection {
     // Account allocated capacities, not the much smaller serialized recipe.
     #[cfg(all(unix, feature = "store"))]
     pub(crate) fn retained_bytes(&self) -> Result<usize> {
+        let index = self
+            .layout
+            .ends
+            .capacity()
+            .checked_mul(std::mem::size_of::<u64>())
+            .context("archive projection index size overflow")?;
         let header = self
+            .layout
             .segments
             .capacity()
             .checked_mul(std::mem::size_of::<Segment>())
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>() + 512))
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    std::mem::size_of::<Self>() + std::mem::size_of::<ProjectionLayout>() + 512,
+                )
+            })
+            .and_then(|bytes| bytes.checked_add(index))
             .context("archive projection metadata overflow")?;
-        self.segments.iter().try_fold(header, |bytes, segment| {
-            let allocation = match segment {
-                Segment::Bytes(bytes) => bytes.capacity(),
-                Segment::Original { .. } => 0,
-            };
-            bytes
-                .checked_add(allocation)
-                .context("archive projection metadata overflow")
-        })
+        self.layout
+            .segments
+            .iter()
+            .try_fold(header, |bytes, segment| {
+                let allocation = match segment {
+                    Segment::Bytes(bytes) => bytes.capacity(),
+                    Segment::Original { .. } => 0,
+                };
+                bytes
+                    .checked_add(allocation)
+                    .context("archive projection metadata overflow")
+            })
     }
 
     /// Open a seekable projected archive backed by an authenticated original
@@ -139,17 +182,11 @@ impl ArchiveProjection {
         original: BlobRef,
         source: R,
     ) -> Result<ProjectionReader<R>> {
-        ensure!(self.version == 1, "unsupported archive projection version");
         ensure!(
             original == self.original,
             "archive projection original reference mismatch"
         );
-        ProjectionReader::new(
-            source,
-            self.original.size,
-            self.projected.size,
-            Arc::clone(&self.segments),
-        )
+        ProjectionReader::new(source, Arc::clone(&self.layout))
     }
 
     /// Reconstruct and verify the projected bytes into a private staging sink.
@@ -164,18 +201,8 @@ impl ArchiveProjection {
         output: &mut impl Write,
     ) -> Result<()> {
         let mut reader = self.reader(original, source)?;
-        let mut sink = VerifiedWriter {
-            output,
-            digest: blake3::Hasher::new(),
-            remaining: self.projected.size,
-        };
-        io::copy(&mut reader, &mut sink)?;
-        ensure!(
-            sink.remaining == 0
-                && ContentId(*sink.digest.finalize().as_bytes()) == self.projected.id,
-            "archive projection content mismatch"
-        );
-        Ok(())
+        crate::copy_verified(&mut reader, self.projected, output)
+            .context("archive projection content mismatch")
     }
 }
 
@@ -349,28 +376,6 @@ impl Write for RecipeWriter {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
-    }
-}
-
-struct VerifiedWriter<'a, W> {
-    output: &'a mut W,
-    digest: blake3::Hasher,
-    remaining: u64,
-}
-
-impl<W: Write> Write for VerifiedWriter<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let length = u64::try_from(bytes.len()).map_err(io::Error::other)?;
-        if length > self.remaining {
-            return Err(io::Error::other("archive projection exceeds declared size"));
-        }
-        let count = self.output.write(bytes)?;
-        self.digest.update(&bytes[..count]);
-        self.remaining -= u64::try_from(count).map_err(io::Error::other)?;
-        Ok(count)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush()
     }
 }
 

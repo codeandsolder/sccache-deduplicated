@@ -1355,18 +1355,6 @@ pub(crate) fn finished(result: &CompileFinished) {
     });
 }
 
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(crate) fn finished_status(
-    native: &[NativeCompileReport],
-    retcode: Option<i32>,
-    signal: Option<i32>,
-    stderr: &[u8],
-) {
-    if let Some(activity) = current() {
-        activity.finished_status(native, retcode, signal, stderr);
-    }
-}
-
 #[cfg(feature = "dist-client")]
 pub fn wait_for_producer(producer: Option<TraceContext>) {
     let _ = CURRENT.try_with(|current| {

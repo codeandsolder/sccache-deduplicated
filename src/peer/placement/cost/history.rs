@@ -195,7 +195,7 @@ impl CostBook {
             && let Some(oldest) = self
                 .workers
                 .iter()
-                .min_by_key(|(_, costs)| costs.entries.values().map(|sample| sample.seen).max())
+                .min_by_key(|(_, costs)| costs.entries.latest())
                 .map(|(&scope, _)| scope)
         {
             self.workers.remove(&oldest);

@@ -45,10 +45,7 @@ impl NativeSessions {
         demand.request.validate()?;
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
-        self.authorize(&mut state, publisher)?;
-        let Phase::Pending(action) = &mut state.phase else {
-            bail!("link action is no longer pending")
-        };
+        let action = self.pending_worker(&mut state, publisher)?;
         let continuation = action
             .request
             .late_link
@@ -126,6 +123,7 @@ impl NativeSessions {
         };
         action.request = request;
         action.inputs = inputs;
+        action.prepared_placement = None;
         action.inputs_staged = false;
         *previous = Some(supply.resolution);
         drop(state);
@@ -148,10 +146,7 @@ impl NativeSessions {
         self.validate_result_limits(&manifest, &manifest.blobs()?)?;
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
-        self.authorize(&mut state, publisher)?;
-        let Phase::Pending(action) = &mut state.phase else {
-            bail!("link action is no longer pending")
-        };
+        let action = self.pending_worker(&mut state, publisher)?;
         let link = action.link.as_mut().context("missing continuation state")?;
         ensure!(
             action.inputs_staged && link.pending_demand().is_none(),

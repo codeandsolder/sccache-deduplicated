@@ -11,12 +11,12 @@ use axum::{
 use sccache_build::{
     PeerId,
     analytics::CacheDistribution,
-    wire::{LiveTraceRequest, LiveTraceRow, LiveTraceSnapshot, TraceContext},
+    wire::{LiveTraceRequest, LiveTraceRow, LiveTraceSnapshot, NativeJobPhase, TraceContext},
 };
 use sccache_dashboard::{
-    AdmissionCounts, AnalyticsObservation, HostInterface, HostRole, Job, JobDescription,
-    ManifestCache, NativeService, NativeTelemetry, NativeWorker, NetworkGraph, NetworkHost,
-    NetworkLink, NetworkPeer, ResultCatalogStatus, RouteEvidence, Snapshot, TicketCounts, Totals,
+    AdmissionStats, AnalyticsObservation, HostInterface, HostRole, Job, JobDescription,
+    ManifestStatus, NativeTelemetry, NativeWorker, NetworkGraph, NetworkHost, NetworkLink,
+    NetworkPeer, ResultCatalogStats, RouteEvidence, SessionStatus, Snapshot, TicketStatus, Totals,
     Worker,
 };
 use serde::Deserialize;
@@ -75,15 +75,15 @@ const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn job(index: usize, phase: u64) -> Job {
     let status = match (index, phase) {
-        (0, 0) => "Queued",
-        (0, 1) | (1, _) => "Staging",
-        (0, 2) => "Executing",
-        (0, _) => "Terminal",
-        _ => "Executing",
+        (0, 0) => NativeJobPhase::Queued,
+        (0, 1) | (1, _) => NativeJobPhase::Staging,
+        (0, 2) => NativeJobPhase::Executing,
+        (0, _) => NativeJobPhase::Terminal,
+        _ => NativeJobPhase::Executing,
     };
     let remaining = match status {
-        "Queued" => 4096,
-        "Staging" => 2048,
+        NativeJobPhase::Queued => 4096,
+        NativeJobPhase::Staging => 2048,
         _ => 0,
     };
     Job {
@@ -100,7 +100,7 @@ fn job(index: usize, phase: u64) -> Job {
         worker: "fixture-worker".into(),
         worker_id: "worker".into(),
         state: "Ready".into(),
-        native_phase: Some(status.into()),
+        native_phase: Some(status),
         native_phase_observed_ns: Some(1_000_000_000),
         assigned_at_ms: Some(now().saturating_sub(30) * 1000),
         state_since_ms: Some(now().saturating_sub(10) * 1000),
@@ -152,7 +152,7 @@ fn snapshot(phase: u64) -> Snapshot {
             compiler_slots: 8,
             staging_slots: 2,
             publication_slots: 2,
-            phases: vec![("Executing".into(), 1)],
+            phases: vec![(NativeJobPhase::Executing, 1)],
             remaining_input_bytes: 4096,
             timing_revision: phase,
             execution_ns: 1_000_000_000,
@@ -283,7 +283,7 @@ fn telemetry(phase: u64) -> NativeTelemetry {
             active: u64::try_from(rows.len()).unwrap_or_default(),
             rows,
         }),
-        admission: Some(AdmissionCounts {
+        admission: Some(AdmissionStats {
             hits: 80 + phase * 4,
             misses: 20 + phase,
             refreshes: 1,
@@ -291,16 +291,16 @@ fn telemetry(phase: u64) -> NativeTelemetry {
         }),
         duplicate_misses: Some(duplicate_misses(phase)),
         sampled_at: now(),
-        result_catalog: Some(ResultCatalogStatus {
+        result_catalog: Some(ResultCatalogStats {
             entries: 17,
             metadata_bytes: 12288,
             allocated_bytes: 16384,
             metadata_limit: 32 << 20,
         }),
-        service: Some(NativeService {
+        service: Some(SessionStatus {
             max_sessions: 128,
             manifest_budget_bytes: 1 << 20,
-            tickets: Some(TicketCounts {
+            tickets: Some(TicketStatus {
                 registered: 3,
                 action: 2,
                 tree: 1,
@@ -312,7 +312,7 @@ fn telemetry(phase: u64) -> NativeTelemetry {
                 expired: 0,
                 busy: 0,
             }),
-            manifests: Some(ManifestCache {
+            manifests: Some(ManifestStatus {
                 entries: 3,
                 bytes: 4096,
             }),
@@ -427,6 +427,40 @@ fn fixture_span(
     })
 }
 
+fn fixture_native_actions(parent: &str) -> [Value; 2] {
+    let mut command = fixture_span(
+        "cccccccccccccccc",
+        parent,
+        "native_stage",
+        90,
+        8,
+        "interval",
+        false,
+    );
+    command["span_attr:sccache.stage"] = json!("command");
+    command["span_attr:sccache.mode"] = json!("reuse");
+    command["span_attr:sccache.outcome"] = json!("hit");
+    command["span_attr:sccache.action_key"] =
+        json!("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
+    let mut compile = fixture_span(
+        "dddddddddddddddd",
+        parent,
+        "native_stage",
+        30,
+        60,
+        "interval",
+        false,
+    );
+    compile["span_attr:sccache.stage"] = json!("compile");
+    compile["span_attr:sccache.mode"] = json!("refresh");
+    compile["span_attr:sccache.outcome"] = json!("worker");
+    compile["span_attr:sccache.action_key"] =
+        json!("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
+    compile["span_attr:sccache.worker"] = json!("fixture-worker");
+    compile["span_attr:sccache.worker_id"] = json!("fixture-worker-identity");
+    [command, compile]
+}
+
 fn trace_children(context: TraceContext) -> Vec<Value> {
     let mut children = vec![trace_root(context)];
     if context == REQUEST {
@@ -441,6 +475,7 @@ fn trace_children(context: TraceContext) -> Vec<Value> {
             false,
         );
         wait["span_attr:sccache.producer_trace_id"] = json!(PRODUCER.hex_id());
+        children.extend(fixture_native_actions(parent));
         children.extend([
             fixture_span(
                 "5555555555555555",
@@ -520,6 +555,14 @@ fn trace_query(body: Bytes) -> Ready<(StatusCode, String)> {
             json!({"name":"hash_inputs","resource_attr:service.name":"sccache-client","resource_attr:host.name":"fixture-client","resource_attr:service.version":REVISION,"count":"1","bins":r#"[{"vmrange":"27830000...31620000","hits":1}]"#,"minimum":"30000000","maximum":"30000000","total":"30000000"}),
         ]
     } else if query.contains("trace_id:=") {
+        if !query.contains(r#""span_attr:sccache.stage""#)
+            || !query.contains(r#""span_attr:sccache.mode""#)
+        {
+            return ready((
+                StatusCode::BAD_REQUEST,
+                "native action trace fields missing".into(),
+            ));
+        }
         if query.contains(&REQUEST.hex_id()) {
             trace_children(REQUEST)
         } else if query.contains(&PRODUCER.hex_id()) {

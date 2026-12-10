@@ -17,11 +17,8 @@ stylance="${3:-stylance}"
 release_cargo=(env -u RUSTC -u RUSTDOC cargo +"$rust_toolchain")
 target_dir="$("${release_cargo[@]}" metadata --locked --no-deps --format-version 1 | jq -r .target_directory)"
 output_dir="$target_dir/scheduler-dashboard/pkg"
-locked_version() {
-    awk -v package="$1" '$0 == "name = \"" package "\"" {getline; gsub(/"/,"",$3); print $3; exit}' Cargo.lock
-}
-wasm_version="$(locked_version wasm-bindgen)"
-css_version="$(locked_version stylance)"
+versions=$(scripts/dashboard-tool-versions)
+read -r wasm_version css_version <<<"$versions"
 if [[ -z "$wasm_version" ]] || ! command -v "$bindgen" >/dev/null || [[ "$("$bindgen" --version)" != "wasm-bindgen $wasm_version" ]]; then
     printf 'Install the matching hydration tool: cargo install wasm-bindgen-cli --version %s --locked\n' "$wasm_version" >&2
     exit 1

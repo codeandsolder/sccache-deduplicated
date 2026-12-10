@@ -87,10 +87,7 @@ impl VirtualFs {
             if matches!(entry, TreeEntry::Hardlink(_)) {
                 continue;
             }
-            let bytes = path.as_bytes();
-            let cut = bytes.iter().rposition(|&b| b == b'/');
-            let (parent_path, name) =
-                cut.map_or_else(|| (&b""[..], bytes), |n| (&bytes[..n], &bytes[n + 1..]));
+            let (parent_path, name) = path.parent_and_name();
             let parent = *paths
                 .get(parent_path)
                 .context("missing FUSE parent directory")?;
@@ -125,17 +122,14 @@ impl VirtualFs {
                     .checked_add(1)
                     .context("FUSE directory link count overflow")?;
             }
-            paths.insert(bytes.to_vec(), ino);
+            paths.insert(path.as_bytes().to_vec(), ino);
         }
         for (path, entry) in &lease.manifest().entries {
             check()?;
             let TreeEntry::Hardlink(target) = entry else {
                 continue;
             };
-            let bytes = path.as_bytes();
-            let cut = bytes.iter().rposition(|&b| b == b'/');
-            let (parent_path, name) =
-                cut.map_or_else(|| (&b""[..], bytes), |n| (&bytes[..n], &bytes[n + 1..]));
+            let (parent_path, name) = path.parent_and_name();
             let parent = *paths
                 .get(parent_path)
                 .context("missing FUSE hardlink parent")?;
@@ -364,19 +358,7 @@ impl Filesystem for VirtualFs {
             reply.error(Errno::EISDIR);
             return;
         };
-        let path = self.lease.inner.blob_path(blob.id);
-        let opened = self
-            .lease
-            .inner
-            .blob_encoding(blob.id)
-            .and_then(|encoding| {
-                let reader = BlobReader::open(File::open(path)?, encoding)?;
-                ensure!(
-                    reader.len() == blob.size,
-                    "virtual CAS file length mismatch"
-                );
-                Ok(reader)
-            });
+        let opened = self.lease.open_decoded(blob.id);
         match opened {
             Ok(reader) => {
                 let Ok(mut handles) = self.handles.lock() else {
