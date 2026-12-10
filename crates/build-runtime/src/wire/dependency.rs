@@ -115,7 +115,7 @@ impl RuntimeDependencies {
         );
         if self != Self::Static {
             ensure!(
-                !early_outputs && !(semantic_identity && link_continuation),
+                !(early_outputs || semantic_identity && link_continuation),
                 "runtime discovery requires deferred outputs and exact live-link identity"
             );
             ensure!(

@@ -306,6 +306,30 @@ impl ActionRequest {
             self.late_link.is_some(),
             &self.root,
         )?;
+        self.bind_runtime_identity(&mut fingerprint)?;
+        self.dependency_limits()?;
+        self.root.recipe.validate()?;
+        ensure!(
+            self.root
+                .recipe
+                .layers
+                .iter()
+                .all(|layer| self.input_trees.contains(&layer.tree)),
+            "native root recipe references an undeclared input"
+        );
+        if self.result_fingerprint.is_none() {
+            ensure!(
+                fingerprint
+                    .components
+                    .insert("root/tree".into(), ContentId(self.root.id.0))
+                    .is_none(),
+                "reserved root component"
+            );
+        }
+        Ok(fingerprint)
+    }
+
+    fn bind_runtime_identity(&self, fingerprint: &mut ActionFingerprint) -> Result<()> {
         if self.runtime_dependencies != RuntimeDependencies::Static {
             if self.result_fingerprint.is_some() {
                 // A receipt can only establish a closure for the command and
@@ -339,26 +363,7 @@ impl ActionRequest {
                 "reserved runtime dependency component"
             );
         }
-        self.dependency_limits()?;
-        self.root.recipe.validate()?;
-        ensure!(
-            self.root
-                .recipe
-                .layers
-                .iter()
-                .all(|layer| self.input_trees.contains(&layer.tree)),
-            "native root recipe references an undeclared input"
-        );
-        if self.result_fingerprint.is_none() {
-            ensure!(
-                fingerprint
-                    .components
-                    .insert("root/tree".into(), ContentId(self.root.id.0))
-                    .is_none(),
-                "reserved root component"
-            );
-        }
-        Ok(fingerprint)
+        Ok(())
     }
 
     #[must_use = "discovery actions require origin continuation"]

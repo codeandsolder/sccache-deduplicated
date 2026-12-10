@@ -603,6 +603,55 @@ impl ExecutionSpec {
             .then(|| ContentId::of(b"compiler-generated-tree-metadata-v1"))
     }
 
+    fn result_fingerprint(
+        &self,
+        components: &BTreeMap<String, ContentId>,
+        incremental_mode: Option<ContentId>,
+        generated_metadata: Option<ContentId>,
+    ) -> Option<ActionFingerprint> {
+        self.compiler_result.map(|identity| {
+            let mut result_components =
+                BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
+            if let Some(mode) = incremental_mode {
+                result_components.insert("compiler/incremental-mode".into(), mode);
+            }
+            if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
+                // Runtime observations are scoped to this execution platform
+                // and all independently mounted immutable namespaces.
+                result_components.insert("platform".into(), self.platform);
+                result_components.extend(
+                    components
+                        .iter()
+                        .filter(|(name, _)| name.starts_with("mount/"))
+                        .map(|(name, digest)| (name.clone(), *digest)),
+                );
+            }
+            if let Some(scratch) = components.get("output/private-scratch") {
+                result_components.insert("output/private-scratch".into(), *scratch);
+            }
+            if let Some(stdin) = components.get("command/stdin") {
+                result_components.insert("command/stdin".into(), *stdin);
+            }
+            if let Some(metadata) = generated_metadata {
+                result_components.insert("output/generated-metadata".into(), metadata);
+            }
+            // A generated tree is not an independent relocatable file:
+            // rustc's rlink contains logical paths to its generated objects.
+            for (name, output) in &self.outputs {
+                if output.kind == OutputKind::GeneratedTree {
+                    result_components.insert(
+                        format!("output/path/{name}"),
+                        ContentId::of(output.path.as_bytes()),
+                    );
+                }
+            }
+            ActionFingerprint {
+                schema: "native-compiler-result-v2".into(),
+                components: result_components,
+            }
+        })
+    }
+
     /// Derive both exact execution and reusable result identity from the declaration.
     ///
     /// # Errors
@@ -667,47 +716,8 @@ impl ExecutionSpec {
         if let Some(metadata) = generated_metadata {
             components.insert("output/generated-metadata".into(), metadata);
         }
-        let result_fingerprint = self.compiler_result.map(|identity| {
-            let mut result_components =
-                BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
-            if let Some(mode) = incremental_mode {
-                result_components.insert("compiler/incremental-mode".into(), mode);
-            }
-            if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
-                // Runtime observations are scoped to this execution platform
-                // and all independently mounted immutable namespaces.
-                result_components.insert("platform".into(), self.platform);
-                result_components.extend(
-                    components
-                        .iter()
-                        .filter(|(name, _)| name.starts_with("mount/"))
-                        .map(|(name, digest)| (name.clone(), *digest)),
-                );
-            }
-            if let Some(scratch) = components.get("output/private-scratch") {
-                result_components.insert("output/private-scratch".into(), *scratch);
-            }
-            if let Some(stdin) = components.get("command/stdin") {
-                result_components.insert("command/stdin".into(), *stdin);
-            }
-            if let Some(metadata) = generated_metadata {
-                result_components.insert("output/generated-metadata".into(), metadata);
-            }
-            // A generated tree is not an independent relocatable file:
-            // rustc's rlink contains logical paths to its generated objects.
-            for (name, output) in &self.outputs {
-                if output.kind == OutputKind::GeneratedTree {
-                    result_components.insert(
-                        format!("output/path/{name}"),
-                        ContentId::of(output.path.as_bytes()),
-                    );
-                }
-            }
-            ActionFingerprint {
-                schema: "native-compiler-result-v2".into(),
-                components: result_components,
-            }
-        });
+        let result_fingerprint =
+            self.result_fingerprint(&components, incremental_mode, generated_metadata);
         Ok(ActionRequest {
             late_link: self.late_link.clone(),
             runtime_dependencies: self.runtime_dependencies,
