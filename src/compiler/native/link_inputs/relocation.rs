@@ -480,7 +480,7 @@ pub(super) fn discover(
     environment: &BTreeMap<OsString, OsString>,
     relocatable_inputs: &dyn Fn() -> bool,
 ) -> Option<PathBuf> {
-    if !driver.native_elf_linker
+    if !(driver.native_elf_linker || driver.relocatable_coff_linker())
         || driver.opaque_driver
         || !driver.compilation.tools.is_empty()
         || !driver.compilation.generated.is_empty()
@@ -555,13 +555,14 @@ pub(super) fn discover(
     // The selected backend and its complete input closure must support
     // relocation; unknown serialized formats or extension contracts do not.
     if !relocatable_inputs()
-        || closure.files.iter().any(|path| {
-            !closure.paths.scripts.contains(path)
-                && !closure.opaque_files.contains(path)
-                && contains_path(path, &root)
-                && super::elf::DynamicInfo::read(path)
-                    .map_or(true, |info| info.is_some_and(|info| info.soname.is_none()))
-        })
+        || (driver.native_elf_linker
+            && closure.files.iter().any(|path| {
+                !closure.paths.scripts.contains(path)
+                    && !closure.opaque_files.contains(path)
+                    && contains_path(path, &root)
+                    && super::elf::DynamicInfo::read(path)
+                        .map_or(true, |info| info.is_some_and(|info| info.soname.is_none()))
+            }))
     {
         debug!(
             "link relocation rejected: object or dynamic input observes path under {}",

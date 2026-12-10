@@ -29,6 +29,8 @@ struct PdbInputs {
     debug: bool,
     enabled: bool,
     destination: Option<PathBuf>,
+    source_path: Option<OsString>,
+    alternate_path: Option<OsString>,
     natvis: BTreeSet<PathBuf>,
     streams: BTreeMap<OsString, PathBuf>,
 }
@@ -40,6 +42,22 @@ impl PdbInputs {
                 .filter(|path| !path.as_os_str().is_empty())
                 .unwrap_or_else(|| primary.with_extension("pdb"))
         })
+    }
+
+    /// LLD writes the source-path value into the PDB's linker environment
+    /// and uses it to absolutize module names. The PE's default CodeView
+    /// path, independently, is the physical absolute PDB destination.
+    fn invariant_coordinates(&self, primary: &Path) -> bool {
+        !self.enabled
+            || (self
+                .source_path
+                .as_ref()
+                .is_some_and(|path| !path.is_empty())
+                && (self
+                    .alternate_path
+                    .as_ref()
+                    .is_some_and(|path| !path.is_empty())
+                    || self.destination.as_deref().unwrap_or(primary).is_absolute()))
     }
 
     fn sources(&mut self) -> impl Iterator<Item = PathBuf> + use<> {
@@ -65,6 +83,7 @@ struct CoffInputs {
     flags: BTreeSet<Flag>,
     pdb: PdbInputs,
     response_quoting: Option<OsString>,
+    observes_namespace: bool,
 }
 
 fn split_once(bytes: &[u8], separator: u8) -> Option<(&[u8], &[u8])> {
@@ -95,8 +114,8 @@ fn library_path(value: &Path) -> PathBuf {
 const VALUE_OPTIONS: &str = "
 align aligncomm alternatename arm64xsameaddress base debugtype delayload dependentloadflag discard-section entry errorlimit exclude-symbols export failifmismatch filealign functionpadmin guard heap
 ignore include includeglob includeoptional lldemit lldltocachepolicy lldsavetemps machine
-manifestdependency manifestuac mapinfo merge mllvm opt osversion pdbaltpath pdbpagesize
-pdbsourcepath section sectionlayout stack subsystem swaprun threads timestamp version wrap thinlto-object-suffix-replace thinlto-prefix-replace thinlto-distributor-arg thinlto-remote-compiler-arg
+manifestdependency manifestuac mapinfo merge mllvm opt osversion pdbpagesize
+section sectionlayout stack subsystem swaprun threads timestamp version wrap thinlto-object-suffix-replace thinlto-prefix-replace thinlto-distributor-arg thinlto-remote-compiler-arg
 thinlto-remote-compiler-prepend-arg opt-remarks-passes opt-remarks-format opt-remarks-hotness-threshold delay errorreport idlout ilk ltcg assemblydebug ltcgout maxilksize tlbid tlbout verbose
 guardsym
 ";
@@ -174,6 +193,18 @@ impl CoffInputs {
     }
 
     fn joined_option(&mut self, name: &[u8], value: &[u8], argument: &[u8]) -> Result<bool> {
+        self.observes_namespace |= name.starts_with(b"thinlto-")
+            || name.starts_with(b"lldlto")
+            || matches!(
+                name,
+                b"mllvm"
+                    | b"verbose"
+                    | b"lldemit"
+                    | b"lldsavetemps"
+                    | b"lto-sample-profile"
+                    | b"lto-cs-profile-file"
+                    | b"ltcgout"
+            );
         match name {
             b"libpath" => self.search.push(path(value)),
             b"defaultlib" => self.default_libraries.push(library_path(&path(value))),
@@ -210,6 +241,8 @@ impl CoffInputs {
                     .insert(OsStr::from_bytes(name).to_owned(), path(file));
             }
             b"pdb" => self.pdb.destination = Some(path(value)),
+            b"pdbaltpath" => self.pdb.alternate_path = Some(OsStr::from_bytes(value).to_owned()),
+            b"pdbsourcepath" => self.pdb.source_path = Some(OsStr::from_bytes(value).to_owned()),
             // LLD explicitly warns and ignores /pdbstripped. The real
             // invocation still receives it, but it does not produce a file.
             b"pdbstripped" => {}
@@ -291,6 +324,19 @@ impl CoffInputs {
     }
 
     fn flag_option(&mut self, name: &[u8]) -> bool {
+        self.observes_namespace |= name.starts_with(b"thinlto-")
+            || matches!(
+                name,
+                b"verbose"
+                    | b"time"
+                    | b"summary"
+                    | b"print-search-paths"
+                    | b"lldsavetemps"
+                    | b"lto-cs-profile-generate"
+                    | b"lib"
+                    | b"help"
+                    | b"export-all-symbols"
+            );
         match name {
             b"nodefaultlib" => self.set(Flag::NoDefaultLibraries, true),
             b"lldignoreenv" => self.set(Flag::IgnoreEnvironment, true),
@@ -358,9 +404,19 @@ impl CoffInputs {
             .context("COFF linker has no output or positional input")
     }
 
-    fn output_paths(mut self, cwd: &Path) -> Result<BTreeSet<PathBuf>> {
+    fn output_paths(
+        mut self,
+        cwd: &Path,
+        paths: &mut super::LinkPaths,
+    ) -> Result<BTreeSet<PathBuf>> {
         let primary = self.primary_output()?;
         self.outputs.remove("out");
+        paths.opaque |= self.observes_namespace
+            || !self.pdb.invariant_coordinates(&primary)
+            || !self.outputs.is_empty()
+            || !self.default_maps.is_empty()
+            || self.flags.contains(&Flag::Dll)
+            || self.flags.contains(&Flag::Manifest);
         for name in self.default_maps {
             self.outputs.insert(
                 name.clone(),
@@ -381,7 +437,10 @@ impl CoffInputs {
         }
         Ok(std::iter::once(primary)
             .chain(self.outputs.into_values())
-            .map(|file| cwd.join(file))
+            .map(|file| {
+                paths.observe(cwd, &file);
+                cwd.join(file)
+            })
             .collect())
     }
 
@@ -408,10 +467,12 @@ impl CoffInputs {
                 result.response_quoting = words.next();
                 continue;
             }
-            if !result.option(word.as_bytes())?
-                && (word == "-" || !word.as_bytes().starts_with(b"-"))
-            {
-                result.files.push(PathBuf::from(word));
+            if !result.option(word.as_bytes())? {
+                if word == "-" || !word.as_bytes().starts_with(b"-") {
+                    result.files.push(PathBuf::from(word));
+                } else {
+                    result.observes_namespace = true;
+                }
             }
         }
         Ok(result)
@@ -568,6 +629,7 @@ impl Resolver<'_> {
             let physical = (self.physical)(&resolved)?;
             let inputs = dependencies::Dependencies::read(&physical, self.debug, &mut self.budget)?;
             if inputs.opaque {
+                self.closure.paths.opaque = true;
                 self.closure.opaque_files.insert(resolved);
             }
             for library in inputs.libraries {
@@ -613,6 +675,7 @@ pub(super) fn discover(
         budget: ResponseBudget::default(),
     };
     for file in response_files {
+        resolver.closure.paths.opaque = true;
         // The driver already captured the exact response bytes.
         resolver.closure.opaque_files.insert(file.clone());
         resolver.closure.files.insert(file);
@@ -637,7 +700,7 @@ pub(super) fn discover(
         resolver.queue_library(name)?;
     }
     resolver.scan_pending()?;
-    resolver.closure.outputs = plan.output_paths(cwd)?;
+    resolver.closure.outputs = plan.output_paths(cwd, &mut resolver.closure.paths)?;
     Ok(resolver.closure)
 }
 
@@ -661,7 +724,7 @@ mod tests {
         ])?;
         assert!(disabled.pdb.sources().next().is_none());
         assert_eq!(
-            disabled.output_paths(cwd)?,
+            disabled.output_paths(cwd, &mut super::super::LinkPaths::default())?,
             BTreeSet::from([cwd.join("app.exe")])
         );
 
@@ -685,7 +748,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            enabled.output_paths(cwd)?,
+            enabled.output_paths(cwd, &mut super::super::LinkPaths::default())?,
             BTreeSet::from([cwd.join("bin/app.exe"), cwd.join("bin/app.pdb")])
         );
         Ok(())

@@ -916,6 +916,12 @@ pub(super) fn native_arch(arch: &str) -> bool {
 }
 
 impl DriverPlan {
+    /// COFF relocation uses the selected LLD's native object contract.
+    /// Its target architecture need not match the Unix worker's architecture.
+    pub(super) fn relocatable_coff_linker(&self) -> bool {
+        self.search.coff && self.plugin_loader == PluginLoader::Ignored
+    }
+
     pub(super) fn discover(
         input: &LinkInputs,
         capture: &CapturedInvocation,

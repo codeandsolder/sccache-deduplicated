@@ -419,7 +419,8 @@ fn independent_output_arguments(
     capture: &super::link_capture::CapturedInvocation,
     ordinary_inputs: &impl Fn() -> bool,
 ) -> Option<Vec<OsString>> {
-    if driver.links
+    if driver.native_elf_linker
+        && driver.links
         && !closure.information_exit
         && closure.outputs.len() == 1
         && driver.compilation.tools.is_empty()
@@ -1038,6 +1039,12 @@ impl LinkInputs {
             || !self.relocatable_plugin_selection(driver, closure, capture)
         {
             return None;
+        }
+        if driver.relocatable_coff_linker() {
+            // The COFF resolver already examined every native object and
+            // archive member; opaque formats and noninvariant PDB policies
+            // are rejected by the shared path-role proof.
+            return relocation::discover(driver, closure, capture, environment, &|| true);
         }
         let backend = match driver.plugin_loader {
             driver::PluginLoader::Bfd | driver::PluginLoader::Gold

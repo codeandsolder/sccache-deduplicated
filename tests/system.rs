@@ -3785,6 +3785,100 @@ fn verify_coff_input_closure(fixture: &mut WarmDistFixture) -> anyhow::Result<()
     Ok(())
 }
 
+#[test]
+#[serial]
+fn test_system_native_coff_link_relocation() -> anyhow::Result<()> {
+    run_warm_regressions(&[(
+        "COFF link namespace relocation",
+        verify_coff_link_relocation,
+    )])
+}
+
+fn link_coff_coordinates(
+    compiler: &Path,
+    cwd: &Path,
+    explicit: bool,
+    refresh: bool,
+) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    let mut command = sccache_command();
+    command.arg(compiler).current_dir(cwd).args([
+        "--target=x86_64-pc-windows-msvc",
+        "-fuse-ld=lld",
+        "-nostdlib",
+        "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/debug",
+        "-o",
+        "bin/linked.exe",
+        "objects/unit.obj",
+    ]);
+    if explicit {
+        command.args([
+            "-Xlinker",
+            "/pdbsourcepath:/canonical",
+            "-Xlinker",
+            "/pdbaltpath:%_PDB%",
+        ]);
+    }
+    if refresh {
+        command.env("SCCACHE_RECACHE", "1");
+    }
+    command.assert().success();
+    let exe = fs::read(cwd.join("bin/linked.exe"))?;
+    let pdb = cwd.join("bin/linked.pdb");
+    let recorded = if explicit {
+        Path::new("linked.pdb")
+    } else {
+        pdb.as_path()
+    };
+    verify_pe_pdb(&exe, &pdb, recorded)?;
+    let symbols = fs::read(&pdb)?;
+    fs::remove_file(cwd.join("bin/linked.exe"))?;
+    fs::remove_file(pdb)?;
+    Ok((exe, symbols))
+}
+
+fn verify_coff_link_relocation(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which("clang")?;
+    let first = case.root.path().join("checkout");
+    let second = case.root.path().join("another checkout with longer path");
+    for cwd in [&first, &second] {
+        fs::create_dir_all(cwd.join("objects"))?;
+        fs::create_dir_all(cwd.join("bin"))?;
+        fs::write(cwd.join("unit.c"), "int f(void) { return 7; }")?;
+        compile_coff_fixture(&compiler, cwd, "unit.c", "objects/unit.obj");
+    }
+    assert_eq!(
+        fs::read(first.join("objects/unit.obj"))?,
+        fs::read(second.join("objects/unit.obj"))?,
+    );
+    zero_stats();
+    let expected = link_coff_coordinates(&compiler, &first, true, false)?;
+    assert_eq!(
+        expected,
+        link_coff_coordinates(&compiler, &second, true, false)?
+    );
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+    });
+    assert_eq!(
+        expected,
+        link_coff_coordinates(&compiler, &second, true, true)?
+    );
+    // Without explicit path policies the PDB and embedded PE record
+    // retain the caller's actual directory, not the synthetic root.
+    zero_stats();
+    let physical_first = link_coff_coordinates(&compiler, &first, false, false)?;
+    let physical_second = link_coff_coordinates(&compiler, &second, false, false)?;
+    assert_ne!(physical_first.0, physical_second.0);
+    assert_ne!(physical_first.1, physical_second.1);
+    get_stats(|info| {
+        assert_eq!(2, info.stats.cache_misses.all());
+        assert_eq!(0, info.stats.cache_hits.all());
+    });
+    Ok(())
+}
+
 fn verify_native_coff_link_delivery(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     let compiler = which("clang")?;
