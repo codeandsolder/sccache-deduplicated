@@ -106,7 +106,8 @@ pub(super) fn collect_environment(
         if let Some(previous) = environment.insert(name.to_owned(), value.to_owned()) {
             ensure!(
                 previous.as_os_str() == value,
-                "ambiguous compiler driver assignment: {name:?}"
+                "ambiguous compiler driver assignment: {}",
+                name.display()
             );
         }
     }
