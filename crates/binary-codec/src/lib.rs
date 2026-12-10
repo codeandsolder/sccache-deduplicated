@@ -51,30 +51,44 @@ impl Codec {
     /// # Errors
     /// The value cannot be encoded within the configured limit.
     pub fn encode(self, value: &(impl Serialize + ?Sized)) -> Result<Vec<u8>> {
-        let size = self.encoded_size(value)?;
         let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(usize::try_from(size).map_err(|_| Error::SerializeBufferFull)?)
-            .map_err(|_| Error::SerializeBufferFull)?;
-        Self::write_sized(&mut bytes, value, size)?;
+        self.encode_append(&mut bytes, value)?;
         Ok(bytes)
+    }
+
+    /// Append a single bounded encoded value to an existing buffer.
+    /// The limit applies only to the appended bytes, not the existing prefix.
+    ///
+    /// # Errors
+    /// Encoding or allocation failed. The original bytes remain unchanged.
+    pub fn encode_append(
+        self,
+        bytes: &mut Vec<u8>,
+        value: &(impl Serialize + ?Sized),
+    ) -> Result<()> {
+        let start = bytes.len();
+        let limit = usize::try_from(self.limit).unwrap_or(usize::MAX);
+        let max_len = start.saturating_add(limit);
+        let result = postcard::serialize_with_flavor(value, VecWriter { bytes, max_len });
+        if result.is_err() {
+            bytes.truncate(start);
+        }
+        result
     }
 
     /// Encode directly into a writer (including a digest), without staging
     /// the entire payload or allowing writes beyond its byte budget.
     ///
     /// # Errors
-    /// Encoding, the byte budget, or the destination write failed.
+    /// Encoding, the byte budget, or the destination write failed. The
+    /// destination may contain an incomplete prefix on error; callers must
+    /// discard it or publish it only after successful encoding.
     pub fn encode_into(self, writer: impl Write, value: &(impl Serialize + ?Sized)) -> Result<()> {
-        Self::write_sized(writer, value, self.encoded_size(value)?)
-    }
-
-    fn write_sized(writer: impl Write, value: &(impl Serialize + ?Sized), size: u64) -> Result<()> {
         postcard::serialize_with_flavor(
             value,
             BufferedWriter {
                 writer,
-                remaining: size,
+                remaining: self.limit,
                 buffer: [0; 4096],
                 used: 0,
             },
@@ -160,8 +174,60 @@ impl SizeCounter {
     }
 }
 
+/// Grow the destination only as actual encoded bytes arrive. In particular,
+/// do not serialize every value a second time just to estimate capacity.
+struct VecWriter<'a> {
+    bytes: &'a mut Vec<u8>,
+    max_len: usize,
+}
+
+impl VecWriter<'_> {
+    #[inline]
+    fn reserve(&mut self, additional: usize) -> Result<()> {
+        let len = self.bytes.len();
+        let required = len
+            .checked_add(additional)
+            .filter(|&required| required <= self.max_len)
+            .ok_or(Error::SerializeBufferFull)?;
+        if required > self.bytes.capacity() {
+            let capacity = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(64)
+                .max(required)
+                .min(self.max_len);
+            self.bytes
+                .try_reserve_exact(capacity - len)
+                .map_err(|_| Error::SerializeBufferFull)?;
+        }
+        Ok(())
+    }
+}
+
+impl postcard::ser_flavors::Flavor for VecWriter<'_> {
+    type Output = ();
+
+    #[inline]
+    fn try_push(&mut self, byte: u8) -> Result<()> {
+        self.reserve(1)?;
+        self.bytes.push(byte);
+        Ok(())
+    }
+
+    #[inline]
+    fn try_extend(&mut self, bytes: &[u8]) -> Result<()> {
+        self.reserve(bytes.len())?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn finalize(self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Coalesce scalar writes for files and digest sinks without a heap allocation.
-/// The preflight size also prevents partial writes for oversized values.
 struct BufferedWriter<W> {
     writer: W,
     remaining: u64,
@@ -182,8 +248,18 @@ impl<W: Write> BufferedWriter<W> {
 impl<W: Write> postcard::ser_flavors::Flavor for BufferedWriter<W> {
     type Output = ();
 
+    #[inline]
     fn try_push(&mut self, byte: u8) -> Result<()> {
-        self.try_extend(&[byte])
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or(Error::SerializeBufferFull)?;
+        if self.used == self.buffer.len() {
+            self.drain()?;
+        }
+        self.buffer[self.used] = byte;
+        self.used += 1;
+        Ok(())
     }
 
     fn try_extend(&mut self, bytes: &[u8]) -> Result<()> {
@@ -207,9 +283,6 @@ impl<W: Write> postcard::ser_flavors::Flavor for BufferedWriter<W> {
     }
 
     fn finalize(mut self) -> Result<()> {
-        if self.remaining != 0 {
-            return Err(Error::SerializeBufferFull);
-        }
         self.drain()
     }
 }
@@ -297,6 +370,41 @@ mod tests {
     }
 
     #[test]
+    fn append_rolls_back_on_limit_and_streams_only_within_budget() -> Result<()> {
+        let value = vec![42_u8; 10_000];
+        let codec = encoding();
+        let data = codec.encode(&value)?;
+        let size = data.len() as u64;
+        let mut prefixed = b"prefix".to_vec();
+        assert!(
+            codec
+                .with_limit(size - 1)
+                .encode_append(&mut prefixed, &value)
+                .is_err()
+        );
+        assert_eq!(prefixed, b"prefix");
+        codec
+            .with_limit(size)
+            .encode_append(&mut prefixed, &value)?;
+        assert_eq!(&prefixed[..6], b"prefix");
+        assert_eq!(&prefixed[6..], data);
+        let mut streamed = Vec::new();
+        assert!(
+            codec
+                .with_limit(size - 1)
+                .encode_into(&mut streamed, &value)
+                .is_err()
+        );
+        assert!(streamed.len() as u64 <= size - 1);
+        assert!(data.starts_with(&streamed));
+        streamed.clear();
+        codec.with_limit(size).encode_into(&mut streamed, &value)?;
+        assert_eq!(streamed, data);
+        assert_eq!(codec.encoded_size(&value)?, size);
+        Ok(())
+    }
+
+    #[test]
     fn malformed_collection_lengths_and_zero_width_elements_are_bounded() -> Result<()> {
         let claim = encoding().encode(&u64::MAX)?;
         assert!(encoding().decode::<Vec<u8>>(&claim).is_err());
@@ -332,15 +440,29 @@ mod tests {
     }
 
     #[test]
-    fn allocation_amplification_is_bounded_even_for_zero_width_elements() -> Result<()> {
+    fn small_encoded_values_cannot_amplify_collection_allocation_or_work() -> Result<()> {
         let codec = encoding();
-        let valid = vec![[[(); 32]; 32]; 200];
-        let bytes = codec.encode(&valid)?;
+        let zero_width = vec![[[(); 32]; 32]; 200];
+        let bytes = codec.encode(&zero_width)?;
         assert!(codec.decode::<Vec<[[(); 32]; 32]>>(&bytes).is_err());
         let ordinary = vec![(); 20];
         assert_eq!(
             codec.decode::<Vec<()>>(&codec.encode(&ordinary)?)?,
             ordinary
+        );
+
+        // These sequences have identical encoded bytes and traversal cost,
+        // but the second would allocate far more decoded element storage.
+        let small = vec![None::<u8>; 2_000];
+        let large = vec![None::<[u64; 32]>; 2_000];
+        let bytes = codec.encode(&small)?;
+        assert_eq!(codec.encode(&large)?, bytes);
+        assert_eq!(codec.decode::<Vec<Option<u8>>>(&bytes)?, small);
+        assert!(codec.decode::<Vec<Option<[u64; 32]>>>(&bytes).is_err());
+        assert!(
+            codec
+                .decode_from::<Vec<Option<[u64; 32]>>>(bytes.as_slice(), bytes.len() as u64)
+                .is_err()
         );
         Ok(())
     }

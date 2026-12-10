@@ -95,7 +95,7 @@ pub struct LiveTraceSnapshot {
 /// A short-lived, unguessable capability. Never log its bytes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Ticket(pub [u8; 32]);
+pub struct Ticket(#[serde(with = "serde_bytes")] pub [u8; 32]);
 
 impl std::fmt::Debug for Ticket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

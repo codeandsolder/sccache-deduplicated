@@ -2849,7 +2849,7 @@ mod tests {
 
         assert_eq!(writes.0.len(), 1);
         let frame = &writes.0[0];
-        let body = sccache_binary_codec::encoding().encode(&data).unwrap();
+        let body = crate::ipc::encode(&data).unwrap();
         assert_eq!(
             u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize,
             body.len()

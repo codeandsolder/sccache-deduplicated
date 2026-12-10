@@ -3273,22 +3273,29 @@ fn raw_physical_transport_preserves_original_magic_prefixed_bytes() -> Result<()
 
 #[test]
 fn metadata_is_bounded_and_rejects_trailing_bytes() -> Result<()> {
-    let request = Request::fake_http_from(
-        "127.0.0.1:0".parse()?,
-        "POST",
-        "/api/v5/native/client/status",
-        Vec::new(),
-        vec![0; 34],
-    );
-    assert!(metadata::<StatusRequest>(&request, 33).is_err());
-    let request = Request::fake_http_from(
-        "127.0.0.1:0".parse()?,
-        "POST",
-        "/api/v5/native/client/status",
-        Vec::new(),
-        vec![0; 34],
-    );
-    assert!(metadata::<StatusRequest>(&request, 64).is_err());
+    let status = StatusRequest {
+        ticket: crate::build_runtime::wire::Ticket([7; 32]),
+        preview: true,
+    };
+    let bytes = codec().encode(&status)?;
+    let len = bytes.len();
+    let address = "127.0.0.1:0".parse()?;
+    let request = |body| {
+        Request::fake_http_from(
+            address,
+            "POST",
+            "/api/v5/native/client/status",
+            Vec::new(),
+            body,
+        )
+    };
+    let decoded: StatusRequest = metadata(&request(bytes.clone()), len)?;
+    assert_eq!(decoded.ticket, status.ticket);
+    assert_eq!(decoded.preview, status.preview);
+    assert!(metadata::<StatusRequest>(&request(bytes.clone()), len - 1).is_err());
+    let mut trailing = bytes;
+    trailing.push(0);
+    assert!(metadata::<StatusRequest>(&request(trailing), len + 1).is_err());
     let header = UploadHeader {
         ticket: crate::build_runtime::wire::Ticket([7; 32]),
         blob: BlobRef {

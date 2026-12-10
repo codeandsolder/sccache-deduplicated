@@ -335,7 +335,7 @@ mod test {
             None,
             Some(vec![0xff]),
             Some({
-                let mut body = sccache_binary_codec::encoding().encode(&Response::ZeroStats)?;
+                let mut body = crate::ipc::encode(&Response::ZeroStats)?;
                 body.push(0);
                 body
             }),

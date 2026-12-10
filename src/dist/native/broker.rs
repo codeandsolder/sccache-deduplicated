@@ -83,7 +83,7 @@ enum ResultRequest {
 
 fn send<T: Serialize>(stream: &mut impl Write, value: &T, limit: u64) -> Result<()> {
     let mut bytes = vec![0; 8];
-    codec().with_limit(limit).encode_into(&mut bytes, value)?;
+    codec().with_limit(limit).encode_append(&mut bytes, value)?;
     let length = u64::try_from(bytes.len() - 8)?;
     bytes[..8].copy_from_slice(&length.to_le_bytes());
     stream.write_all(&bytes)?;

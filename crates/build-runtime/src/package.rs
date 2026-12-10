@@ -43,6 +43,7 @@ impl std::str::FromStr for PackageCompression {
 /// length is verified at ingestion but is not needed to resolve this identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PackageIdentity {
+    #[serde(with = "serde_bytes")]
     pub sha256: [u8; 32],
     pub compression: PackageCompression,
 }

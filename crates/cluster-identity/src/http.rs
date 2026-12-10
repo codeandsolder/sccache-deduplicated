@@ -46,6 +46,11 @@ pub use client::{ClusterHttpClient, EnrollmentClient};
 
 pub const PATH_HEADER: &str = "x-sccache-network-path";
 
+// All cluster RPCs, including enrollment, share the same metadata format
+// generation. Old clients cannot reach a new endpoint, and new clients
+// never send the new codec to a previous endpoint.
+const CODEC_PREFIX: &str = "/codec/postcard-v1";
+
 const CONTROL_LIMIT: usize = 64 * 1024;
 const HTTP_HEADER_LIMIT: usize = 64 * 1024;
 
@@ -331,9 +336,9 @@ impl ClusterListener {
         )))
     }
 
-    const fn bind_router(&self, router: Router) -> ClusterRouter {
+    fn bind_router(&self, router: Router) -> ClusterRouter {
         ClusterRouter {
-            router,
+            router: Router::new().nest_service(CODEC_PREFIX, router),
             id: self.id,
             role: self.role,
             ca_fingerprint: self.ca_fingerprint,

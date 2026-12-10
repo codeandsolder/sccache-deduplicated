@@ -12,7 +12,7 @@ use crate::{BlobRef, ContentId, identity::typed_digest};
 /// Identity of a complete tree, including its directory and inode metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct TreeId(pub [u8; 32]);
+pub struct TreeId(#[serde(with = "serde_bytes")] pub [u8; 32]);
 
 // Keep construction and wire decoding coupled to the path type's own
 // validation, so neither kind can accidentally derive unchecked decoding.

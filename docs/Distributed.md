@@ -301,6 +301,8 @@ require a bootstrap token. Existing clusters refuse to start without their
 durable enrollment registry; restore it from a consistent backup rather than
 creating an empty registry under an established CA.
 
+Cluster RPCs use the `/codec/postcard-v1` path prefix (applied centrally by the authenticated client and listener); previous unversioned paths are not dispatched. Local IPC frames carry the `SCIPCPC1` format tag before the typed payload.
+
 For the protocol 22 / cache epoch 18 transition, stop the scheduler and
 back up its enrollment registry before invoking the new binary as the
 scheduler service account:
@@ -444,8 +446,8 @@ the marker releases the fence on the next native request or status query.
 Use `sccache --peer cluster-status --client-config PATH --maintenance` or
 `sccache --peer node-status --config PATH --maintenance` to inspect the
 requested/frozen/ready flags and the resource counts. The authenticated
-`GET /api/v1/scheduler/maintenance_status` returns the same state;
-`GET /api/v1/scheduler/drain_status` returns `1` only when the fence is ready,
+`GET /codec/postcard-v1/api/v1/scheduler/maintenance_status` returns the same state;
+`GET /codec/postcard-v1/api/v1/scheduler/drain_status` returns `1` only when the fence is ready,
 not merely when requested. A broken marker path cannot certify readiness.
 Do not infer quiescence from an empty compiler queue: idle build owners can
 still need retained results. The fence is a scheduler-side prerequisite,

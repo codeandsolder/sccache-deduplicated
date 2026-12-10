@@ -15,7 +15,7 @@ use wreq::tls::{
     trust::{CertStore, Identity as HttpIdentity},
 };
 
-use super::{CONTROL_LIMIT, ENROLL_CLIENT, ENROLL_WORKER, RENEW, codec};
+use super::{CODEC_PREFIX, CONTROL_LIMIT, ENROLL_CLIENT, ENROLL_WORKER, RENEW, codec};
 use crate::{EnrollmentRequest, EnrollmentResponse, Identity, PeerId, Role, TlsCredentials};
 
 // A single result batch can have eight independent HTTP/1.1 responses.
@@ -141,7 +141,7 @@ impl ClusterHttpClient {
         let uri = Uri::builder()
             .scheme(Scheme::HTTPS)
             .authority(self.authority.clone())
-            .path_and_query(PathAndQuery::try_from(path)?)
+            .path_and_query(PathAndQuery::try_from(format!("{CODEC_PREFIX}{path}"))?)
             .build()?;
         Ok(self.client.request(method, uri))
     }
@@ -285,7 +285,7 @@ mod tests {
             .build()?;
         assert_eq!(
             request.uri(),
-            "https://cluster.invalid:4226/api/v1/cluster/probe?test=%2F"
+            "https://cluster.invalid:4226/codec/postcard-v1/api/v1/cluster/probe?test=%2F"
         );
         Ok(())
     }
@@ -379,6 +379,46 @@ mod tests {
             task,
             accepted,
         })
+    }
+
+    #[tokio::test]
+    async fn previous_wire_paths_are_not_dispatched() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let server = server(directory.path(), false).await?;
+        let bootstrap = EnrollmentClient::new(&server.ca, server.id, server.address, None)?;
+        let identity = Identity::open(&directory.path().join("old-client.pem"))?;
+        let old_uri = Uri::builder()
+            .scheme(Scheme::HTTPS)
+            .authority(bootstrap.transport.authority.clone())
+            .path_and_query(ENROLL_CLIENT)
+            .build()?;
+        let legacy = bootstrap
+            .transport
+            .client
+            .request(http::Method::POST, old_uri)
+            .bearer_auth("client-token")
+            .body(codec().encode(&EnrollmentRequest::new(&identity)?)?)
+            .send()
+            .await?;
+        assert_eq!(legacy.status(), StatusCode::NOT_FOUND);
+        assert!(
+            !server
+                .enrollment
+                .authority()
+                .registry()
+                .is_active(identity.id()?, Role::Client)?
+        );
+        let credential = bootstrap
+            .enroll(identity, Role::Client, "client-token")
+            .await?;
+        assert!(
+            server
+                .enrollment
+                .authority()
+                .registry()
+                .is_active(credential.id()?, Role::Client)?
+        );
+        Ok(())
     }
 
     #[tokio::test]

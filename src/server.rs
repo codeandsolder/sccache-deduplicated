@@ -2937,10 +2937,9 @@ mod tests {
         else {
             bail!("missing stats");
         };
-        let handshake: NamespaceHandshakeInfo = sccache_binary_codec::encoding()
-            .decode(&sccache_binary_codec::encoding().encode(&handshake)?)?;
-        let info: ServerInfo = sccache_binary_codec::encoding()
-            .decode(&sccache_binary_codec::encoding().encode(&info)?)?;
+        let handshake: NamespaceHandshakeInfo =
+            crate::ipc::decode(&crate::ipc::encode(&handshake)?)?;
+        let info: ServerInfo = crate::ipc::decode(&crate::ipc::encode(&info)?)?;
         assert_eq!(
             handshake.namespace_protocol,
             crate::protocol::NAMESPACE_PROTOCOL_VERSION
@@ -2975,32 +2974,27 @@ mod tests {
         let handler = util::spawn(service.clone().bind(server));
         let mut client = tokio_util::codec::Framed::new(client, LengthDelimitedCodec::new());
         client
-            .send(Bytes::from(
-                sccache_binary_codec::encoding().encode(&Request::ActiveCompiles)?,
-            ))
+            .send(Bytes::from(crate::ipc::encode(&Request::ActiveCompiles)?))
             .await?;
         let frame = time::timeout(Duration::from_secs(2), client.next())
             .await?
             .context("active list closed")??;
-        let Response::ActiveCompiles(active) =
-            sccache_binary_codec::encoding().decode::<Response>(&frame)?
-        else {
+        let Response::ActiveCompiles(active) = crate::ipc::decode::<Response>(&frame)? else {
             bail!("not an activity listing");
         };
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].client_pid, 123);
         assert_eq!(active[0].phase, Phase::WriteCache);
         client
-            .send(Bytes::from(
-                sccache_binary_codec::encoding()
-                    .encode(&Request::CancelCompile(active[0].id.clone()))?,
-            ))
+            .send(Bytes::from(crate::ipc::encode(&Request::CancelCompile(
+                active[0].id.clone(),
+            ))?))
             .await?;
         let frame = time::timeout(Duration::from_secs(2), client.next())
             .await?
             .context("cancel reply missing")??;
         assert!(matches!(
-            sccache_binary_codec::encoding().decode::<Response>(&frame)?,
+            crate::ipc::decode::<Response>(&frame)?,
             Response::CompileCancellationRequested(true)
         ));
         assert!(registration.activity.snapshot().cancellation_requested);
@@ -3087,18 +3081,15 @@ mod tests {
         let handler = util::spawn(service.clone().bind(peer));
         let mut client = tokio_util::codec::Framed::new(socket, LengthDelimitedCodec::new());
         client
-            .send(Bytes::from(
-                sccache_binary_codec::encoding()
-                    .encode(&Request::ObserveCompile(identity.clone()))?,
-            ))
+            .send(Bytes::from(crate::ipc::encode(&Request::ObserveCompile(
+                identity.clone(),
+            ))?))
             .await?;
         let frame = client
             .next()
             .await
             .context("observer registration missing")??;
-        let Response::CompileObserved(id) =
-            sccache_binary_codec::encoding().decode::<Response>(&frame)?
-        else {
+        let Response::CompileObserved(id) = crate::ipc::decode::<Response>(&frame)? else {
             bail!("unexpected observer registration");
         };
         let local =
@@ -3106,14 +3097,13 @@ mod tests {
         local.phase(Phase::RunDistributed);
         time::advance(Duration::from_secs(15)).await;
         client
-            .send(Bytes::from(
-                sccache_binary_codec::encoding()
-                    .encode(&Request::ObservePhase(Box::new(local.snapshot())))?,
-            ))
+            .send(Bytes::from(crate::ipc::encode(&Request::ObservePhase(
+                Box::new(local.snapshot()),
+            ))?))
             .await?;
         let frame = client.next().await.context("observer update missing")??;
         assert!(matches!(
-            sccache_binary_codec::encoding().decode::<Response>(&frame)?,
+            crate::ipc::decode::<Response>(&frame)?,
             Response::ObservationAccepted
         ));
         let snapshot = service
@@ -3127,18 +3117,15 @@ mod tests {
         assert_eq!(snapshot.phase_age_ms, 15000);
         assert!(service.activities.cancel(&id));
         client
-            .send(Bytes::from(
-                sccache_binary_codec::encoding()
-                    .encode(&Request::ObservePhase(Box::new(local.snapshot())))?,
-            ))
+            .send(Bytes::from(crate::ipc::encode(&Request::ObservePhase(
+                Box::new(local.snapshot()),
+            ))?))
             .await?;
         let frame = client
             .next()
             .await
             .context("observer cancel response missing")??;
-        let Response::RequestAborted(reason) =
-            sccache_binary_codec::encoding().decode::<Response>(&frame)?
-        else {
+        let Response::RequestAborted(reason) = crate::ipc::decode::<Response>(&frame)? else {
             bail!("observer cancellation did not abort");
         };
         assert!(reason.contains("cancellation requested"));
@@ -3352,9 +3339,7 @@ mod tests {
         let handler = util::spawn(service.clone().bind(server));
         let mut client = tokio_util::codec::Framed::new(client, LengthDelimitedCodec::new());
         client
-            .send(Bytes::from(
-                sccache_binary_codec::encoding().encode(&Request::CompileStdinEnd)?,
-            ))
+            .send(Bytes::from(crate::ipc::encode(&Request::CompileStdinEnd)?))
             .await?;
         // Keep the client's write half alive while waiting for a reply.
         // Previously the server's reader retained the socket after its writer
@@ -3377,15 +3362,13 @@ mod tests {
         let handler = util::spawn(service.bind(server));
         let mut client = tokio_util::codec::Framed::new(client, LengthDelimitedCodec::new());
         client
-            .send(Bytes::from(
-                sccache_binary_codec::encoding().encode(&Request::ZeroStats)?,
-            ))
+            .send(Bytes::from(crate::ipc::encode(&Request::ZeroStats)?))
             .await?;
         let frame = time::timeout(Duration::from_secs(2), client.next())
             .await?
             .context("healthy connection closed")??;
         assert!(matches!(
-            sccache_binary_codec::encoding().decode::<Response>(&frame)?,
+            crate::ipc::decode::<Response>(&frame)?,
             Response::ZeroStats
         ));
         drop(client);

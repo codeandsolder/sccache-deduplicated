@@ -5,6 +5,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const FRAME_TAG: &[u8] = b"SCIPCPC1";
+const PAYLOAD_LIMIT: u64 = (MAX_FRAME_BYTES - FRAME_TAG.len()) as u64;
 
 use sccache_binary_codec::encoding as codec;
 
@@ -25,19 +27,27 @@ pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
         body.len() <= MAX_FRAME_BYTES,
         "IPC frame exceeds {MAX_FRAME_BYTES} bytes"
     );
-    Ok(sccache_binary_codec::decode(body, MAX_FRAME_BYTES as u64)?)
+    let payload = body
+        .strip_prefix(FRAME_TAG)
+        .context("incompatible IPC metadata format")?;
+    Ok(sccache_binary_codec::decode(payload, PAYLOAD_LIMIT)?)
 }
 
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    Ok(codec().with_limit(MAX_FRAME_BYTES as u64).encode(value)?)
+    let mut body = FRAME_TAG.to_vec();
+    codec()
+        .with_limit(PAYLOAD_LIMIT)
+        .encode_append(&mut body, value)?;
+    Ok(body)
 }
 
 pub fn frame<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let mut bytes = vec![0; 4];
-    // The limit checks encoded size before serializing into the buffer.
+    bytes.extend_from_slice(FRAME_TAG);
+    // The payload and format tag fit within the declared frame limit.
     codec()
-        .with_limit(MAX_FRAME_BYTES as u64)
-        .encode_into(&mut bytes, value)?;
+        .with_limit(PAYLOAD_LIMIT)
+        .encode_append(&mut bytes, value)?;
     let len = u32::try_from(bytes.len() - 4)?;
     bytes[..4].copy_from_slice(&len.to_be_bytes());
     Ok(bytes)
@@ -70,14 +80,14 @@ mod tests {
 
     #[test]
     fn exact_boundary_and_strict_decoding() -> Result<()> {
-        let value = ByteBuf::from(vec![42; MAX_FRAME_BYTES - 4]);
+        let value = ByteBuf::from(vec![42; MAX_FRAME_BYTES - FRAME_TAG.len() - 4]);
         let body = encode(&value)?;
         assert_eq!(body.len(), MAX_FRAME_BYTES);
         assert_eq!(decode::<ByteBuf>(&body)?, value);
         let framed = frame(&value)?;
         assert_eq!(&framed[..4], &u32::try_from(MAX_FRAME_BYTES)?.to_be_bytes());
         assert_eq!(&framed[4..], &body);
-        let too_large = ByteBuf::from(vec![42; MAX_FRAME_BYTES - 3]);
+        let too_large = ByteBuf::from(vec![42; MAX_FRAME_BYTES - FRAME_TAG.len() - 3]);
         assert!(encode(&too_large).is_err());
         assert!(frame(&too_large).is_err());
         assert!(allocate_body(u32::MAX.to_be_bytes()).is_err());
@@ -86,6 +96,11 @@ mod tests {
             MAX_FRAME_BYTES
         );
         let mut encoded = encode(&42u32)?;
+        assert_eq!(decode::<u32>(&encoded)?, 42);
+        assert!(decode::<u32>(&42_u32.to_le_bytes()).is_err());
+        let mut wrong_generation = encoded.clone();
+        wrong_generation[FRAME_TAG.len() - 1] = b'0';
+        assert!(decode::<u32>(&wrong_generation).is_err());
         encoded.push(0);
         assert!(decode::<u32>(&encoded).is_err());
         assert!(decode::<u32>(&encoded[..0]).is_err());
