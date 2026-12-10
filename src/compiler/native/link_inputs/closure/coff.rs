@@ -638,6 +638,12 @@ impl CoffInputs {
     }
 }
 
+pub(super) fn ignores_environment(words: &[OsString]) -> Result<bool> {
+    Ok(CoffInputs::parse(words.to_vec())?
+        .flags
+        .contains(&Flag::IgnoreEnvironment))
+}
+
 pub(super) fn response_quoting(words: &[OsString]) -> Result<Option<OsString>> {
     Ok(CoffInputs::parse(words.to_vec())?.response_quoting)
 }

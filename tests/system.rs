@@ -4204,6 +4204,100 @@ fn verify_native_coff_link_delivery(fixture: &mut WarmDistFixture) -> anyhow::Re
     Ok(())
 }
 
+#[test]
+#[serial]
+fn test_system_native_coff_link_environment() -> anyhow::Result<()> {
+    run_warm_regressions(&[(
+        "COFF environment-injected options",
+        verify_coff_link_environment,
+    )])
+}
+
+fn verify_coff_link_environment(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    use object::Object as _;
+
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    fs::write(cwd.join("unit.c"), "int f(void) { return 7; }\n")?;
+    sccache_command()
+        .arg(&compiler)
+        .current_dir(cwd)
+        .args([
+            "--target=x86_64-pc-windows-msvc",
+            "-g",
+            "-O2",
+            "-c",
+            "unit.c",
+            "-o",
+            "unit.obj",
+        ])
+        .assert()
+        .success();
+
+    let response = cwd.join("ambient options.rsp");
+    let command = |ignore: bool| {
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(cwd)
+            .env("_LINK_", "/pdb:shadowed.pdb")
+            .env("LINK", r#"@"ambient options.rsp""#)
+            .args([
+                "--target=x86_64-pc-windows-msvc",
+                "-fuse-ld=lld",
+                "-nostdlib",
+                "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/brepro",
+                "-o",
+                "unit.exe",
+                "unit.obj",
+            ]);
+        if ignore {
+            command.args(["-Xlinker", "/lldignoreenv"]);
+        }
+        command
+    };
+    let link = |name: &str| -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        command(false).assert().success();
+        let executable = cwd.join("unit.exe");
+        let pdb = cwd.join(name);
+        let exe = fs::read(&executable)?;
+        verify_pe_pdb(&exe, &pdb, Path::new(name))?;
+        let symbols = fs::read(&pdb)?;
+        fs::remove_file(executable)?;
+        fs::remove_file(pdb)?;
+        Ok((exe, symbols))
+    };
+    fs::write(
+        &response,
+        r#"/debug /pdb:"first symbols.pdb" /pdbaltpath:%_PDB% /pdbsourcepath:/canonical"#,
+    )?;
+    zero_stats();
+    let first = link("first symbols.pdb")?;
+    assert_eq!(first, link("first symbols.pdb")?);
+    fs::write(
+        &response,
+        r#"/debug /pdb:"second symbols.pdb" /pdbaltpath:%_PDB% /pdbsourcepath:/canonical /lldignoreenv"#,
+    )?;
+    let second = link("second symbols.pdb")?;
+    assert_ne!(first, second);
+    assert_eq!(second, link("second symbols.pdb")?);
+    get_stats(|info| {
+        assert_eq!(2, info.stats.cache_misses.all());
+        assert_eq!(2, info.stats.cache_hits.all());
+        assert_eq!(0, info.stats.dist_errors);
+    });
+    assert!(!cwd.join("shadowed.pdb").exists());
+
+    // A raw ignore option suppresses even an absent environment response.
+    fs::remove_file(response)?;
+    command(true).assert().success();
+    let exe = fs::read(cwd.join("unit.exe"))?;
+    assert!(object::File::parse(exe.as_slice())?.pdb_info()?.is_none());
+    assert!(!cwd.join("unit.pdb").exists());
+    Ok(())
+}
+
 fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     for name in ["gcc", "clang"] {
