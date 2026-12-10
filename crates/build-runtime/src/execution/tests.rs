@@ -484,7 +484,7 @@ printf '%s:%s:%s:%s:%s' "$left" "$right" "$stable_left" "$stable_right" "$live""
     let execution = LinkExecution {
         build: &build,
         store: &store,
-        late: Default::default(),
+        late: std::cell::RefCell::default(),
         policy: &policy,
         deadline: Instant::now() + policy.timeout,
         diagnostic_limit: 1024,
