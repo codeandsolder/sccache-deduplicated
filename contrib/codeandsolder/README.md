@@ -374,3 +374,29 @@ readiness and commit on every host before reopening origins. Retain the old
 asset link and files only in the rollback generation until acceptance. Restore
 all old binaries and configurations before restarting the old generation on
 failure. Neither wire protocol nor CAS epoch changes solely for this migration.
+
+## Automatic LAN IPv6 firewall (UFW hosts)
+
+For trusted LAN links, install `fleet/lan6-firewall` as
+`/usr/local/libexec/sccache-lan6-firewall` and create
+`/etc/sccache/lan6-firewall.conf` with one trusted interface name per line.
+Do not include arbitrary WAN-facing or overlay interfaces. The helper accepts
+TCP 10501 and 10602 only from direct IPv6 networks containing a valid assigned
+address on that ingress interface, including DHCPv6 /128 addresses with a
+covering on-link route. No address prefix is configured manually.
+
+Declare `:sccache-lan6 - [0:0]` in the filter table of
+`/etc/ufw/before6.rules` and add
+`-A ufw6-before-input -j sccache-lan6` after invalid-packet rejection.
+In the executable `/etc/ufw/after.init` start case, run
+`/usr/local/libexec/sccache-lan6-firewall sync /etc/sccache/lan6-firewall.conf`
+to reapply the rules after UFW loads. Enable a systemd service with
+`ExecStart=/usr/local/libexec/sccache-lan6-firewall watch /etc/sccache/lan6-firewall.conf`,
+`After=ufw.service`, `Restart=on-failure`, and `WantedBy=multi-user.target`.
+The watcher uses kernel link/address/route notifications plus periodic
+reconciliation; it changes only the dedicated chain atomically.
+Existing IPv4, overlay and default firewall policies remain in force.
+
+Requires Bash, iproute2, jq, iptables and util-linux. As root,
+`fleet/test-lan6-firewall` verifies policy and renumbering inside an isolated
+network namespace.

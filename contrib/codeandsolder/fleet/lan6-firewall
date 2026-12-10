@@ -1,0 +1,108 @@
+#!/bin/bash
+# Keep only directly connected IPv6 prefixes containing an assigned address
+# of an explicitly trusted LAN interface. UFW owns the dedicated chain.
+set -euo pipefail
+
+if [[ $# != 2 || ( $1 != sync && $1 != watch ) ]]; then
+    echo "Usage: $0 {sync|watch} TRUSTED_INTERFACE_FILE" >&2
+    exit 2
+fi
+mode=$1
+chain=sccache-lan6
+interfaces=()
+while IFS= read -r iface || [[ -n "$iface" ]]; do
+    [[ -z "$iface" || "$iface" == \#* ]] && continue
+    if [[ ! "$iface" =~ ^[[:alnum:]_.-]{1,15}$ ]]; then
+        echo "Invalid trusted LAN interface name: $iface" >&2
+        exit 2
+    fi
+    interfaces+=("$iface")
+done < "$2"
+
+prefixes_for_interface() {
+    local iface=$1 link addrs addresses address routes
+    link=$(ip -j link show dev "$iface" 2>/dev/null) || return 0
+    jq -e '.[0].flags | index("UP") != null and index("LOWER_UP") != null' <<<"$link" >/dev/null || return 0
+    addrs=$(ip -j -6 addr show dev "$iface" scope global 2>/dev/null) || return 0
+    addresses=$(jq -r '
+        .[].addr_info[] | select(.family == "inet6" and
+            (.tentative != true) and (.dadfailed != true) and .valid_life_time != 0) | .local
+    ' <<<"$addrs")
+    while IFS= read -r address; do
+        [[ -n "$address" ]] || continue
+        # DHCPv6 can assign /128 addresses. The actual covering on-link
+        # route (often learned via RA) supplies the usable network prefix.
+        routes=$(ip -j -6 route show match "$address/128" dev "$iface" 2>/dev/null) || continue
+        jq -r '
+            .[] | select(.gateway == null and .via == null and .nexthops == null and
+                ((.type // "unicast") == "unicast") and
+                ((.flags // []) | index("linkdown") == null)) |
+            .dst | select(type == "string" and
+                test("^(?:[23][0-9a-f]{3}|f[cd][0-9a-f]{2}):[0-9a-f:]*/[0-9]+$")) |
+            select((split("/")[1] | tonumber) as $bits |
+                $bits < 128 and (if startswith("f") then $bits >= 7 else $bits >= 3 end))
+        ' <<<"$routes"
+    done <<<"$addresses"
+}
+
+sync_rules() (
+    flock -x 9
+    # UFW may be stopped or reloading. Never create an unattached chain.
+    current=$(ip6tables -w -S "$chain" 2>/dev/null) || return 0
+    rules=$(
+        for iface in "${interfaces[@]}"; do
+            prefixes=$(prefixes_for_interface "$iface" | sort -u) || exit 1
+            while IFS= read -r prefix; do
+                [[ -n "$prefix" ]] || continue
+                printf -- '-A %s -s %s -i %s -p tcp -m multiport --dports 10501,10602 -j ACCEPT\n' "$chain" "$prefix" "$iface"
+            done <<<"$prefixes"
+        done
+    ) || return 1
+    # Avoid replacing unchanged rules (and resetting their counters) on RA
+    # lifetime refreshes or unrelated address updates.
+    expected="-N $chain"
+    [[ -z "$rules" ]] || expected+=$'\n'"$rules"
+    [[ "$current" != "$expected" ]] || return 0
+    printf '*filter\n-F %s\n%s\nCOMMIT\n' "$chain" "$rules" | ip6tables-restore -w --noflush
+) 9>/run/lock/sccache-lan6-firewall.lock
+
+event_for_trusted_interface() {
+    local field iface
+    local -a fields
+    read -ra fields <<<"$1"
+    for field in "${fields[@]}"; do
+        for iface in "${interfaces[@]}"; do
+            [[ "${field%%[@:]*}" != "$iface" ]] || return 0
+        done
+    done
+    return 1
+}
+
+case "$mode" in
+    sync) sync_rules ;;
+    watch)
+        # Subscribe before the first snapshot. Periodically reconcile even
+        # during an unrelated event storm, in case a notification was lost.
+        coproc MONITOR { exec ip -6 monitor link address route; }
+        fd=${MONITOR[0]}
+        monitor_pid=$MONITOR_PID
+        trap 'kill "$monitor_pid" 2>/dev/null || :; wait "$monitor_pid" 2>/dev/null || :' EXIT
+        sync_rules
+        next_sync=$((SECONDS + 60))
+        while :; do
+            wait_seconds=$((next_sync - SECONDS))
+            (( wait_seconds > 0 )) || wait_seconds=1
+            changed=false
+            if IFS= read -r -t "$wait_seconds" -u "$fd" line; then
+                if event_for_trusted_interface "$line"; then changed=true; fi
+            else
+                status=$?
+                (( status > 128 )) || exit 1
+            fi
+            if [[ "$changed" == true ]] || (( SECONDS >= next_sync )); then
+                sync_rules
+                next_sync=$((SECONDS + 60))
+            fi
+        done
+        ;;
+esac
