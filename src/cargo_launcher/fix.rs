@@ -97,13 +97,12 @@ impl FixInvocation {
             // Cargo fix deliberately ignores -Zavoid-dev-deps when opening
             // the workspace. Its check projection must ignore it as well,
             // including the split and clustered short-option spellings.
-            if let Some(shorts) = arg.to_str().and_then(|v| v.strip_prefix('-'))
-                && !shorts.starts_with('-')
-                && let Some((offset, 'Z')) =
-                    shorts.char_indices().find(|(_, c)| matches!(c, 'C' | 'Z'))
+            if let Some((prefix, option)) = arg
+                .to_str()
+                .and_then(|v| v.strip_prefix('-'))
+                .and_then(|shorts| shorts.split_once('Z'))
+                && prefix.chars().all(|c| matches!(c, 'v' | 'q' | 'r'))
             {
-                let (prefix, option) = shorts.split_at(offset);
-                let option = &option[1..];
                 let separate = option.is_empty();
                 let avoid = if separate {
                     args.peek()
@@ -113,7 +112,7 @@ impl FixInvocation {
                 };
                 if avoid {
                     if separate {
-                        args.next();
+                        let _ = args.next();
                     }
                     if !prefix.is_empty() {
                         graph.push(format!("-{prefix}").into());
