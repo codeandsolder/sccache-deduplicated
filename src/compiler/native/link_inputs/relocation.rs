@@ -162,6 +162,7 @@ fn same_driver_selection(
 ) -> bool {
     original.linker == candidate.linker
         && original.tools == candidate.tools
+        && original.response_files == candidate.response_files
         && normalized_driver_arguments(original_arguments)
             == normalized_driver_arguments(candidate.arguments.clone())
 }
