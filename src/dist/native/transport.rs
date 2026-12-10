@@ -387,7 +387,7 @@ impl NativeCacheClient {
         Ok(request)
     }
 
-    pub(super) fn cache_attempts(&self, transfer: Option<Transfer>) -> RouteAttempts {
+    pub(super) const fn cache_attempts(transfer: Option<Transfer>) -> RouteAttempts {
         RouteAttempts {
             attempted: Vec::new(),
             transfer,
@@ -439,7 +439,7 @@ impl NativeCacheClient {
         deadline
             .run(async {
                 let mut last_error = None;
-                let mut routes = self.cache_attempts(transfer);
+                let mut routes = Self::cache_attempts(transfer);
                 while let Some(address) = routes.next(self, deadline).await? {
                     deadline.remaining()?;
                     let request = self.request_at(operation, address)?;
@@ -1097,9 +1097,12 @@ mod tests {
         // TLS; another authenticated interface remains available throughout.
         let listener = dormant.listen(128)?;
         let _blackhole = crate::util::spawn(async move {
-            let mut sockets = Vec::new();
+            let mut connections = tokio::task::JoinSet::new();
             while let Ok((socket, _)) = listener.accept().await {
-                sockets.push(socket);
+                connections.spawn(async move {
+                    std::future::pending::<()>().await;
+                    drop(socket);
+                });
             }
         });
         client.routes.enable_roster_routes();
