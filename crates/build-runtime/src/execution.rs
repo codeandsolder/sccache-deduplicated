@@ -689,6 +689,7 @@ struct PreparedBuild {
     root: Arc<TreeLease>,
     writable: BTreeSet<BuildPath>,
     incremental: Option<IncrementalWorkspace>,
+    observed: bool,
 }
 
 fn host_path(bytes: &[u8]) -> &Path {
@@ -1094,7 +1095,15 @@ impl PreparedBuild {
         let writable = writable_locations(spec, &leases)?;
         // Reuse immutable compressed FUSE views. Only output parents
         // normally need private scratch.
-        let capacity = overlay_capacity(&invocation, &leases, &writable, incremental.is_some());
+        // An optional bind overlay changes observable mount boundaries and
+        // inode/device relations. These must not depend on resident CAS views
+        // when an execution receipt is replayed against the immutable root.
+        let observed = spec.runtime_dependencies.observes();
+        let capacity = if observed {
+            0
+        } else {
+            overlay_capacity(&invocation, &leases, &writable, incremental.is_some())
+        };
         let mut views =
             mount_input_views(spec, store, scratch, leases, &writable, capacity, check)?;
         for path in &writable {
@@ -1127,6 +1136,7 @@ impl PreparedBuild {
             root,
             writable,
             incremental,
+            observed,
         })
     }
 }

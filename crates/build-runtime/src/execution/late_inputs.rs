@@ -118,12 +118,16 @@ impl PreparedBuild {
         extended_root: Option<Arc<TreeLease>>,
         check: &mut Checkpoint<'_>,
     ) -> Result<(SandboxPlan, BTreeMap<BuildPath, MountedTree>)> {
-        let mut remaining = overlay_capacity(
-            invocation,
-            &self.views,
-            &self.writable,
-            self.incremental.is_some(),
-        );
+        let mut remaining = if self.observed {
+            0
+        } else {
+            overlay_capacity(
+                invocation,
+                &self.views,
+                &self.writable,
+                self.incremental.is_some(),
+            )
+        };
         let root = BuildPath::new(b"/".to_vec())?;
         let mut overrides = BTreeMap::new();
         for (point, view) in &self.views {

@@ -48,6 +48,7 @@ case "$tier" in
       execution::tests::concurrent_namespace_operations_preserve_observation_order
       execution::tests::process_aliases_resolve_through_caller_symlinks_without_importing_procfs
       execution::tests::descriptor_aliases_preserve_unnamed_and_unlinked_inodes
+      execution::tests::distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays
       compiler::native::tests::native_substituted_assembler_observation_replays_and_invalidates
       compiler::native::tests::native_runtime_incremental_external_input_mutation
       compiler::native::tests::native_runtime_incremental_dual_role_input_mutation
@@ -83,7 +84,7 @@ case "$tier" in
     binary="${2:?test target required}"
     filter="${3:?Nextest filter expression required}"
     if [[ "$binary" == lib ]]; then
-      target=(--lib)
+      selection=(--lib)
     else
       [[ "$binary" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ && -f "tests/$binary.rs" ]] || {
         echo "Unknown test target: $binary" >&2; exit 2;
@@ -91,12 +92,12 @@ case "$tier" in
       [[ "$binary" != dashboard_browser ]] || {
         echo 'Dashboard browser qualification requires the verified production bundle; use the release workflow.' >&2; exit 2;
       }
-      target=(--test "$binary")
+      selection=(--test "$binary")
     fi
     # Compile only the selected test target and its actual application
     # subject. A manual selection never changes the ordinary PR/release gates.
     compile_inventory --locked -p sccache --target x86_64-unknown-linux-gnu \
-      --no-default-features --features dist-tests --cargo-profile ci "${target[@]}"
+      --no-default-features --features dist-tests --cargo-profile ci "${selection[@]}"
     run_inventory --run-ignored all --success-output immediate -E "$filter"
     exit
     ;;

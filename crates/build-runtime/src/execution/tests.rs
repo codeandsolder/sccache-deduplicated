@@ -574,7 +574,7 @@ printf '%s:%s:%s:%s:%s' "$left" "$right" "$stable_left" "$stable_right" "$live""
 fn distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let store = NativeStore::open(&temporary.path().join("store"))?;
-    let toolchain = shell_root(&store)?;
+    let toolchain = shell_root_with_tools(&store, &["/bin/sh", "/usr/bin/stat"])?;
     let mut manifest = store
         .lookup_tree(toolchain)?
         .context("test shell tree missing")?
@@ -639,6 +639,44 @@ fn distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays() -> R
             .cloned_files,
         0
     );
+    drop(view);
+
+    verify_observed_mount_identity(&mut spec, &store, &policy)
+}
+
+fn verify_observed_mount_identity(
+    spec: &mut ExecutionSpec,
+    store: &NativeStore,
+    policy: &ExecutionPolicy,
+) -> Result<()> {
+    // A real compiler may compare devices to select an input. Warm and
+    // cold resident views must expose the same mount topology to an observed
+    // action, including its linker continuation.
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    spec.command.arguments[1] = br#"set -e
+source=$(/usr/bin/stat -c %d /src/source)
+header=$(/usr/bin/stat -c %d /src/header-000)
+test -n "$source" && test "$source" = "$header""#
+        .to_vec();
+    let inputs = acquire_execution_inputs(spec, store)?;
+    let build =
+        PreparedBuild::prepare(spec, store, &policy.scratch, &inputs, None, &mut || Ok(()))?;
+    let (continuation, _views) =
+        build.continuation_plan(store, &policy.scratch, &build.invocation, None, &mut || {
+            Ok(())
+        })?;
+    for plan in [&build.plan, &continuation] {
+        let result = run_child(
+            plan,
+            Stdio::null(),
+            &build.invocation,
+            policy,
+            Instant::now() + policy.timeout,
+            &mut || Ok(()),
+            None,
+        )?;
+        assert!(result.status.success(), "observed input devices differ");
+    }
     Ok(())
 }
 
