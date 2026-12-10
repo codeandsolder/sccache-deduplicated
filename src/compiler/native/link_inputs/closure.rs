@@ -19,6 +19,9 @@ use anyhow::{Context, Result, bail, ensure};
 use super::elf::{DynamicInfo, Identity};
 
 mod coff;
+pub(super) fn coff_ignores_environment(words: &[OsString]) -> Result<bool> {
+    coff::ignores_environment(words)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum LibraryMode {
