@@ -10,7 +10,9 @@ use anyhow::{Context, Result, ensure};
 use redb::{ReadOnlyDatabase, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 
-use super::{ACTIONS, ActionRecord, NativeStore, RESULTS, encoding};
+use super::{
+    ACTIONS, ActionRecord, NativeStore, RESULTS, STORE_CODEC_EPOCH, STORE_EPOCH, encoding,
+};
 use crate::{ActionKey, ResultId};
 
 /// Observed evidence for jointly ignoring selected named action components.
@@ -101,9 +103,18 @@ impl NativeIndexAudit {
     /// # Errors
     /// Returns an error if the index cannot be opened safely.
     pub fn open(index: &Path) -> Result<Self> {
-        Ok(Self {
-            db: ReadOnlyDatabase::open(index)?,
-        })
+        let db = ReadOnlyDatabase::open(index)?;
+        {
+            let read = db.begin_read()?;
+            let state = read
+                .open_table(STORE_EPOCH)
+                .context("unversioned native index")?;
+            ensure!(
+                state.get(1)?.map(|value| value.value()) == Some(STORE_CODEC_EPOCH),
+                "unsupported native index metadata format"
+            );
+        }
+        Ok(Self { db })
     }
 
     /// Enumerate schemas and component coverage in one consistent read.
@@ -253,6 +264,64 @@ mod tests {
             stdout: None,
             stderr: None,
         }
+    }
+
+    #[test]
+    fn offline_audit_refuses_unmarked_and_incompatible_indexes_without_resetting_them() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index.redb");
+        let store = NativeStore::open(dir.path())?;
+        let fingerprint = ActionFingerprint {
+            schema: "codec audit".into(),
+            components: BTreeMap::new(),
+        };
+        let blob = store.stage(&b"retained result"[..])?;
+        let manifest = result(blob.reference());
+        let published = store.publish(
+            &fingerprint,
+            &manifest,
+            vec![blob],
+            crate::ActionMode::Reuse,
+        )?;
+        let key = published.action;
+        let expected = manifest.id()?;
+        drop(store);
+        assert_eq!(
+            NativeIndexAudit::open(&path)?.action_result(key)?,
+            Some(expected)
+        );
+
+        for generation in [None, Some(STORE_CODEC_EPOCH + 1)] {
+            {
+                let db = redb::Database::open(&path)?;
+                let write = db.begin_write()?;
+                {
+                    let mut state = write.open_table(STORE_EPOCH)?;
+                    if let Some(generation) = generation {
+                        state.insert(1, generation)?;
+                    } else {
+                        state.remove(1)?;
+                    }
+                }
+                write.commit()?;
+            }
+            assert!(NativeIndexAudit::open(&path).is_err());
+            // The read-only audit must not perform normal startup recovery or
+            // discard the original actions, even when its schema is unknown.
+            let db = ReadOnlyDatabase::open(&path)?;
+            let read = db.begin_read()?;
+            assert_eq!(
+                read.open_table(STORE_EPOCH)?
+                    .get(1)?
+                    .map(|value| value.value()),
+                generation
+            );
+            assert!(read.open_table(ACTIONS)?.get(&key.0)?.is_some());
+        }
+        let store = NativeStore::open(dir.path())?;
+        assert!(store.lookup(key)?.is_none());
+        Ok(())
     }
 
     #[test]

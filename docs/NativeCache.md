@@ -109,7 +109,10 @@ Interrupted cleanup resumes on the next open. The root binding is retained;
 an index associated with a different content directory is rejected rather
 than cleared. Cache epoch transitions require a coordinated fleet restart. The independent
 metadata encoding revision is checked even when an unmanaged store is opened
-or a caller supplies its own cache epoch.
+or a caller supplies its own cache epoch. Offline index audits refuse
+an unmarked or incompatible metadata encoding without modifying the index.
+For rollback or historical analysis, retain a consistent offline snapshot
+before the first start of the new cache generation.
 
 Typed metadata uses postcard's compact, little-endian/varint Serde format.
 The shared codec checks exact frame size, bounds collection traversal,

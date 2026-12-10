@@ -85,11 +85,11 @@ fn decode_registry(bytes: &[u8]) -> Result<Records> {
 // Only the explicit offline upgrade command understands the previous layout.
 // Its fixed record width allows strict length validation before any allocation.
 fn decode_previous_registry(bytes: &[u8]) -> Result<Records> {
+    const WIDTH: usize = 37;
     let (bytes, unified) = match bytes.strip_prefix(PREVIOUS_NODE_MAGIC) {
         Some(body) => (body, true),
         None => (bytes, false),
     };
-    const WIDTH: usize = 37;
     let (count, payload) = bytes
         .split_first_chunk::<8>()
         .context("truncated previous enrollment registry")?;
