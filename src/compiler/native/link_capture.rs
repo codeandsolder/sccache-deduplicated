@@ -371,7 +371,7 @@ fn package_relay(
         "/usr/bin/realpath",
     ];
     if live {
-        utilities.extend(["/usr/bin/mkfifo", "/usr/bin/head"]);
+        utilities.push("/usr/bin/mkfifo");
     }
     for path in utilities {
         // These relay utilities are internal, with no caller-specific

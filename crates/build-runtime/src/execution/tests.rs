@@ -2499,7 +2499,6 @@ fn live_linker_preserves_codegen_and_post_link_processing() -> Result<()> {
             "/usr/bin/mkfifo",
             "/usr/bin/cat",
             "/usr/bin/realpath",
-            "/usr/bin/head",
             "/usr/bin/ln",
         ],
     )?;
@@ -2512,6 +2511,8 @@ printf 'codegen\n' > /tmp/generated
 printf '@"/tmp/inner with space"\n' > /tmp/outer
 printf 'argument with spaces\n' > '/tmp/inner with space'
 /usr/bin/ln -s '/tmp/inner with space' /tmp/alias
+/usr/bin/mkdir /tmp/subdir
+/usr/bin/ln -s /etc/passwd /tmp/outside
 /usr/bin/mkfifo /tmp/not-regular
 /usr/bin/mkdir /other/invocation-0
 cd /other/invocation-0
@@ -2603,6 +2604,11 @@ printf 'post-link\n' >> /out/nested/object
                 b"/tmp/inner with space",
                 b"argument with spaces\n",
             ),
+            (
+                b"/tmp/subdir/../alias",
+                b"/tmp/inner with space",
+                b"argument with spaces\n",
+            ),
         ] {
             let snapshot = execution
                 .snapshot_link_path(&query(path, LinkProbeKind::ResponseFile)?, check)?
@@ -2615,11 +2621,17 @@ printf 'post-link\n' >> /out/nested/object
             .context("missing generated operand identity")?;
         assert_eq!(snapshot.resolved.as_bytes(), b"/tmp/inner with space");
         assert!(snapshot.bytes.is_none());
-        assert!(
-            execution
-                .snapshot_link_path(&query(b"/tmp/missing", LinkProbeKind::ResponseFile)?, check)?
-                .is_none()
-        );
+        for absent in [
+            b"/tmp/missing".as_slice(),
+            b"/tmp/outside",
+            b"/tmp/generated/not-a-directory",
+        ] {
+            assert!(
+                execution
+                    .snapshot_link_path(&query(absent, LinkProbeKind::ResponseFile)?, check)?
+                    .is_none()
+            );
+        }
         assert!(
             execution
                 .snapshot_link_path(

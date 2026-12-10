@@ -130,7 +130,7 @@ impl SeekEnd {
         let expected = i64::try_from(extent)?
             .checked_add(offset.cast_signed())
             .filter(|position| *position >= 0)
-            .unwrap_or(-i64::from(libc::EINVAL));
+            .unwrap_or_else(|| -i64::from(libc::EINVAL));
         // Let the real kernel update the shared open-file-description
         // position. A negative SET offset leaves it unchanged on error.
         let position = if expected < 0 { -1 } else { expected };

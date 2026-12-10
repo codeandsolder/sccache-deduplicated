@@ -40,6 +40,7 @@ use crate::{
 
 mod cgroup;
 mod late_inputs;
+mod link_probe;
 mod link_relay;
 mod response;
 mod rust_link;
@@ -1402,6 +1403,7 @@ fn run_child(
 /// Execute the real linker with the compiler's live writable mounts.
 /// The worker, not the compiler or origin, controls the sandbox and deadline.
 pub struct LinkExecution<'a> {
+    namespace: link_probe::LinkNamespace<'a>,
     build: &'a PreparedBuild,
     store: &'a NativeStore,
     late: std::cell::RefCell<late_inputs::LateInputs>,
@@ -1423,9 +1425,8 @@ impl LinkExecution<'_> {
         &self.build.plan
     }
 
-    /// Read a requested response from the compiler's actual live mount
-    /// namespace. The helper is an ordinary sandboxed process, never an
-    /// open of a compiler-supplied path in the worker's host namespace.
+    /// Inspect a requested operand in the actual paused compiler namespace,
+    /// without launching another sandbox or reopening a supplied host path.
     ///
     /// # Errors
     /// Invalid response, sandbox, budget, cancellation or deadline failure.
@@ -1434,54 +1435,16 @@ impl LinkExecution<'_> {
         probe: &crate::wire::LinkProbe,
         check: &mut Checkpoint<'_>,
     ) -> Result<Option<crate::wire::LinkResponseSnapshot>> {
-        use crate::wire::LinkProbeKind;
-        use std::ffi::OsString;
-        const SCRIPT: &str = r#"
-if [ ! -f "$1" ]; then
-    if [ "$3" = response ] && [ -e "$1" ]; then exit 2; else exit 3; fi
-fi
-/usr/bin/realpath -e -z -- "$1" || exit 2
-if [ "$3" = response ]; then exec /usr/bin/head -c "$2" -- "$1"; fi
-"#;
-        let invocation = SandboxInvocation::new(
-            "/bin/sh".into(),
-            vec![
-                "-c".into(),
-                SCRIPT.into(),
-                "response-snapshot".into(),
-                OsStr::from_bytes(probe.path.as_bytes()).to_owned(),
-                OsString::from(self.diagnostic_limit.saturating_add(1).to_string()),
-                if probe.kind == LinkProbeKind::ResponseFile {
-                    "response"
-                } else {
-                    "regular"
-                }
-                .into(),
-            ],
-            Path::new("/"),
-            [],
-            0o022,
-        )?;
-        let mut result = self.run_process(&self.build.plan, &invocation, check)?;
-        if result.status.code() == Some(3) {
-            return Ok(None);
-        }
-        ensure!(
-            result.status.success(),
-            "worker linker snapshot failed: {probe:?}, {}",
-            result.status
-        );
-        result.stdout.rewind()?;
-        let bytes = sccache_bounded_io::read_file(result.stdout, self.diagnostic_limit)?;
-        let split = bytes
-            .iter()
-            .position(|byte| *byte == 0)
-            .context("response snapshot has no resolved pathname")?;
-        let resolved = BuildPath::new(bytes[..split].to_vec())?;
-        Ok(Some(crate::wire::LinkResponseSnapshot {
-            resolved,
-            bytes: (probe.kind == LinkProbeKind::ResponseFile).then(|| bytes[split + 1..].to_vec()),
-        }))
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let _permit = self
+            .observation
+            .map(|session| session.path_permit())
+            .transpose()?;
+        self.namespace.snapshot(probe, self.diagnostic_limit, check)
     }
 
     /// Run a resolved linker in the original prepared namespace. The
@@ -1639,6 +1602,7 @@ fn run_live_child(
     let mut relay = prepare_link_relay(build, linker)?;
     let mut execution = ChildExecution::start(&build.plan, stdin, invocation, policy, check)?;
     let context = LinkExecution {
+        namespace: link_probe::LinkNamespace::new(&execution.files.sandbox_status),
         build,
         store,
         late: std::cell::RefCell::new(late_inputs::LateInputs::default()),
@@ -1663,9 +1627,8 @@ fn run_live_child(
         Some(&mut relay),
         &mut resolve,
     )?;
-    let result = execution.files.finish(status, check)?;
     context.late.into_inner().finish(check)?;
-    Ok(result)
+    execution.files.finish(status, check)
 }
 
 /// Execution callbacks. Early observation is explicit and requires the
@@ -1890,7 +1853,10 @@ fn run_observed_attempt(
             &BuildPath::new([control.as_bytes(), b"/requests"].concat())?,
             libc::S_IFIFO,
         )?;
+        let ChildLaunch { command, files } =
+            ChildLaunch::new(&build.plan, stdin, &build.invocation, policy, check, true)?;
         let context = LinkExecution {
+            namespace: link_probe::LinkNamespace::new(&files.sandbox_status),
             build,
             store,
             policy,
@@ -1902,30 +1868,23 @@ fn run_observed_attempt(
         let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
             (linker.resolve)(request, &context, check)
         };
-        let result = run_observed_process(
-            &build.plan,
-            stdin,
-            &build.invocation,
-            policy,
-            &session,
-            &mut || {
-                check()?;
-                drain_link_requests(&mut relay, check, &mut resolve, &mut |pending, result| {
-                    let permit = session.path_permit()?;
-                    pending.reply(result, &mut |index, name| {
-                        let suffix = format!("/invocation-{index}/{name}");
-                        session.created_node(
-                            &BuildPath::new([control.as_bytes(), suffix.as_bytes()].concat())?,
-                            libc::S_IFREG,
-                        )
-                    })?;
-                    drop(permit);
-                    Ok(())
-                })
-            },
-        )?;
+        let status = crate::discovery::runtime::observe_command(command, &session, &mut || {
+            check()?;
+            drain_link_requests(&mut relay, check, &mut resolve, &mut |pending, result| {
+                let permit = session.path_permit()?;
+                pending.reply(result, &mut |index, name| {
+                    let suffix = format!("/invocation-{index}/{name}");
+                    session.created_node(
+                        &BuildPath::new([control.as_bytes(), suffix.as_bytes()].concat())?,
+                        libc::S_IFREG,
+                    )
+                })?;
+                drop(permit);
+                Ok(())
+            })
+        })?;
         context.late.into_inner().finish(check)?;
-        result
+        files.finish(status, check)?
     } else {
         run_observed_process(
             &build.plan,

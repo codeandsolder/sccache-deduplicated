@@ -687,6 +687,39 @@ fn descriptor_link_operand(
     }
 }
 
+fn prepare_directory_call(
+    receipt: &Receipt,
+    pid: Pid,
+    args: &SyscallArguments,
+    path: &Result<Option<PathBuf>>,
+    kind: &mut CallKind,
+) -> Result<()> {
+    if let (Ok(Some(path)), CallKind::Directory(call)) = (path, &mut *kind) {
+        call.prepare(receipt, pid, path)?;
+    }
+    if let (Ok(Some(path)), CallKind::DirectorySeek(seek)) = (path, &mut *kind)
+        && args.descriptor(2) == libc::SEEK_END
+        && !crate::runtime_receipt::kernel::mounted(&BuildPath::new(
+            path.as_os_str().as_bytes().to_vec(),
+        )?)
+    {
+        let mut data = receipt
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        let limit = data.remaining;
+        *seek = directory::SeekEnd::prepare(
+            pid,
+            args.descriptor(0),
+            args.0[1],
+            &mut data.directory_snapshot,
+            limit,
+        )?;
+        drop(data);
+    }
+    Ok(())
+}
+
 pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
     let args = SyscallArguments(raw);
     let number = libc::c_long::try_from(number)?;
@@ -757,29 +790,7 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
             address == 0 || read_bytes::<1>(pid, address).is_ok_and(|byte| byte == [0])
         }
     };
-    if let (Ok(Some(path)), CallKind::Directory(call)) = (&path, &mut kind) {
-        call.prepare(receipt, pid, path)?;
-    }
-    if let (Ok(Some(path)), CallKind::DirectorySeek(seek)) = (&path, &mut kind)
-        && args.descriptor(2) == libc::SEEK_END
-        && !crate::runtime_receipt::kernel::mounted(&BuildPath::new(
-            path.as_os_str().as_bytes().to_vec(),
-        )?)
-    {
-        let mut data = receipt
-            .shared
-            .lock()
-            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
-        let limit = data.remaining;
-        *seek = directory::SeekEnd::prepare(
-            pid,
-            args.descriptor(0),
-            args.0[1],
-            &mut data.directory_snapshot,
-            limit,
-        )?;
-        drop(data);
-    }
+    prepare_directory_call(receipt, pid, &args, &path, &mut kind)?;
     let kernel_entries = match (&path, &kind) {
         (Ok(Some(path)), CallKind::Lookup(kind)) if !descriptor_only => {
             kernel_entries(receipt, pid, path, kind)
