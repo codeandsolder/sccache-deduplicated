@@ -237,20 +237,11 @@ struct RouteBudget {
 
 impl RouteBudget {
     fn new(route: DeliveryRoute, remaining: Duration) -> Self {
-        let headers = if route.measured {
-            route
-                .setup
-                .saturating_mul(4)
-                .saturating_add(sccache_timing::timeouts().peer_header_margin())
-                .clamp(
-                    sccache_timing::timeouts().peer_header_min(),
-                    sccache_timing::timeouts().peer_header_max(),
-                )
-        } else {
-            sccache_timing::timeouts().peer_header_unmeasured()
-        }
-        .min(remaining);
-        let total = sccache_timing::timeouts()
+        let policy = sccache_timing::timeouts();
+        let headers = policy
+            .peer_header_budget(route.measured.then_some(route.setup))
+            .min(remaining);
+        let total = policy
             .peer_transfer_margin()
             .saturating_add(Duration::from_nanos(
                 u64::try_from(route.cost.saturating_mul(4)).unwrap_or(u64::MAX),
