@@ -5169,6 +5169,85 @@ define i32 @value() { ret i32 42 }
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, GCC LTO and native distributed test fleet"]
+fn native_runtime_lto_dependency_publication_and_replay() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        let gcc = Path::new("/usr/bin/gcc");
+        // The nonliteral assembler operand is not consumed during initial
+        // compilation to a slim LTO object. It exists only after LTRANS.
+        fs::write(
+            cwd.join("input.c"),
+            r#"
+int main(void) {
+    asm volatile (".pushsection .rodata\\n"
+                  ".incbin \\"payload%c0.bin\\"\\n"
+                  ".popsection" : : "i"(7));
+    return 0;
+}
+"#,
+        )?;
+        let payload = cwd.join("payload7.bin");
+        assert!(!payload.exists());
+        fixture.run(
+            gcc,
+            &[
+                "-O2",
+                "-flto",
+                "-fno-fat-lto-objects",
+                "-c",
+                "input.c",
+                "-o",
+                "input.o",
+            ],
+            None,
+        )?;
+        let args = ["-O2", "-flto", "-fuse-ld=bfd", "input.o", "-o", "linked"];
+        let executable = cwd.join("linked");
+        let run = |expected: &[u8], refresh: bool| -> Result<_> {
+            let output = fixture.run_configured(gcc, &args, None, |command| {
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            })?;
+            let report = action_report(&output)?;
+            let bytes = fs::read(&executable)?;
+            assert!(bytes.windows(expected.len()).any(|part| part == expected));
+            assert!(Command::new(&executable).status()?.success());
+            fs::remove_file(&executable)?;
+            Ok(report)
+        };
+        fs::write(&payload, b"ltrans-selected-original-unique")?;
+        let (key, origin) = run(b"ltrans-selected-original-unique", false)?;
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            run(b"ltrans-selected-original-unique", false)?,
+            (key.clone(), "hit".into())
+        );
+        fs::write(&payload, b"ltrans-selected-modified-unique")?;
+        let (changed, origin) = run(b"ltrans-selected-modified-unique", false)?;
+        assert_ne!(key, changed);
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            run(b"ltrans-selected-modified-unique", false)?,
+            (changed.clone(), "hit".into())
+        );
+        assert_eq!(
+            run(b"ltrans-selected-modified-unique", true)?,
+            (changed.clone(), "worker".into())
+        );
+        fs::remove_file(&payload)?;
+        assert!(!fixture.run_raw(gcc, &args, None, |_| {})?.status.success());
+        fs::write(&payload, b"ltrans-selected-modified-unique")?;
+        assert_eq!(
+            run(b"ltrans-selected-modified-unique", false)?,
+            (changed, "hit".into())
+        );
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC, stable Kbuild Rust toolchain and native distributed test fleet"]
 fn native_runtime_source_archive_selection_with_stable_rust() -> Result<()> {
     direct_compiler_fixture(
