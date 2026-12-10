@@ -2198,22 +2198,34 @@ impl<'a> Planner<'a> {
                     "build script completed twice: {}",
                     node.label
                 );
+                let manifest = self.unit_manifest(*unit);
+                let policy = crate::ScriptPolicy::for_package(
+                    manifest,
+                    &self.toolchain.release,
+                    self.settings.invocation_variable("RUSTC_BOOTSTRAP"),
+                )?;
                 let mut output = completed
-                    .read_stdout(|reader| ScriptOutput::read(reader))
+                    .read_stdout(|reader| ScriptOutput::read(reader, policy))
                     .with_context(|| format!("parse completed {}", node.label))?;
                 output
-                    .validate_link_targets(&self.unit_manifest(*unit).targets)
+                    .validate_link_targets(&manifest.targets)
                     .with_context(|| format!("validate completed {}", node.label))?;
+                let mut failed = false;
+                for diagnostic in &output.diagnostics {
+                    match diagnostic {
+                        crate::ScriptDiagnostic::Warning(message) => {
+                            eprintln!("warning: {}: {message}", node.label)
+                        }
+                        crate::ScriptDiagnostic::Error(message) => {
+                            eprintln!("error: {}: {message}", node.label);
+                            failed = true;
+                        }
+                    }
+                }
+                ensure!(!failed, "build script reported errors: {}", node.label);
                 result
                     .set(Box::new(output))
                     .map_err(|_| anyhow::anyhow!("build script completed twice: {}", node.label))?;
-                for warning in &result
-                    .get()
-                    .context("missing completed build script result")?
-                    .warnings
-                {
-                    eprintln!("warning: {}: {warning}", node.label);
-                }
             }
             (
                 Action::Script {
@@ -2658,7 +2670,7 @@ default-run = "shared"
             ))
         };
         assert!(planner.script_result(*unit).is_err());
-        fs::write(stdout, b"cargo::error=broken\n")?;
+        fs::write(stdout, b"cargo::warning=first\ncargo::error=broken\ncargo::rustc-env=TEST_VALUE=wrong\ncargo::error=another failure\n")?;
         assert!(planner.complete(index, PlanCompletion::Finished).is_err());
         assert!(planner.complete(index, completion()?).is_err());
         assert!(planner.script_result(*unit).is_err());
