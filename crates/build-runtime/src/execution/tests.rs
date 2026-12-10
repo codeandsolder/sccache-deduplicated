@@ -2581,11 +2581,11 @@ printf 'post-link\n' >> /out/nested/object
     let mut resolve = |request: &LinkRequest,
                        execution: &LinkExecution<'_>,
                        check: &mut Checkpoint<'_>| {
-        count += 1;
         use crate::{
             runtime_receipt::ObservedPath,
             wire::{LinkProbe, LinkProbeKind},
         };
+        count += 1;
         let query = |path: &[u8], kind| -> Result<_> {
             Ok(LinkProbe {
                 path: ObservedPath::new(path.to_vec())?,

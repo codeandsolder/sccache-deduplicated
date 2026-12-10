@@ -87,6 +87,7 @@ pub struct DirectoryEntry {
 
 /// Logical entry indices identify pages in canonical directories; kernel
 /// pseudo-filesystem cookies remain opaque.
+///
 /// Task and descriptor identify a stream within this attempt only; they
 /// never participate in persistent action identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

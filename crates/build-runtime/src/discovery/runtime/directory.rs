@@ -22,9 +22,11 @@ struct Entry {
     ino: u64,
 }
 
+type CachedDirectory = ((u64, u64), Arc<Vec<Entry>>);
+
 #[derive(Default)]
 pub(super) struct Snapshot {
-    current: Option<((u64, u64), Arc<Vec<Entry>>)>,
+    current: Option<CachedDirectory>,
 }
 
 impl Snapshot {
@@ -33,8 +35,8 @@ impl Snapshot {
     }
 
     fn entries(&mut self, fd: &OwnedFd, limit: u64) -> Result<Arc<Vec<Entry>>> {
-        let stat = fstat(fd)?;
-        let key = (stat.st_dev, stat.st_ino);
+        let metadata = fstat(fd)?;
+        let key = (metadata.st_dev, metadata.st_ino);
         if let Some((existing, entries)) = &self.current
             && *existing == key
         {

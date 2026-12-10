@@ -264,9 +264,16 @@ impl LinkProbeScope {
 
 /// The shared driver/linker planner needs another pathname from the paused
 /// worker. This is a continuation, not a linker planning failure.
-#[derive(Debug, thiserror::Error)]
-#[error("worker linker probe required: {0:?}")]
+#[derive(Debug)]
 pub(super) struct NeedLinkProbe(pub LinkProbe);
+
+impl std::fmt::Display for NeedLinkProbe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "worker linker probe required: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for NeedLinkProbe {}
 
 fn need_probe(path: &Path, kind: LinkProbeKind) -> Result<NeedLinkProbe> {
     Ok(NeedLinkProbe(LinkProbe {

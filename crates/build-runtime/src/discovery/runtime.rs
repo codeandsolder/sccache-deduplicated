@@ -179,6 +179,7 @@ impl DirectoryCall {
                 limit,
             )?;
         }
+        drop(data);
         Ok(())
     }
 
