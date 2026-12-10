@@ -113,6 +113,15 @@ impl RustCompilation {
         if !whole_link && !self.env_dep_names.contains(OsStr::new("PATH")) {
             self.select_worker_search_path(transformer, &mut environment)?;
         }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if self.observes_runtime && !self.env_dep_names.contains(OsStr::new("TMPDIR")) {
+            for (name, value) in &mut environment {
+                if name == "TMPDIR" && value == "/tmp" {
+                    *value =
+                        crate::compiler::native::runtime_dependencies::TEMP_DIRECTORY.to_owned();
+                }
+            }
+        }
         Ok(environment)
     }
 

@@ -354,7 +354,15 @@ impl MappedTree {
                         }
                         continue;
                     }
-                    prepare_file(source, policy, resolver, observed, &mut sources, check)?
+                    prepare_file(
+                        source.clone(),
+                        policy,
+                        resolver,
+                        observed,
+                        &mut sources,
+                        check,
+                    )
+                    .with_context(|| format!("capture mapped input {}", source.display()))?
                 }
             };
             entries.insert(path, entry);

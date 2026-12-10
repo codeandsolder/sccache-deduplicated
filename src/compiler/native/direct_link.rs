@@ -326,6 +326,11 @@ impl Compilation for LinkCompilation {
                         .clone()
                         .into_string()
                         .map_err(|_| anyhow::anyhow!("non-UTF8 environment value"))?;
+                    let value = if key == "TMPDIR" && value == "/tmp" {
+                        super::runtime_dependencies::TEMP_DIRECTORY.to_owned()
+                    } else {
+                        value
+                    };
                     Ok((key, value))
                 })
                 .collect::<Result<_>>()?,

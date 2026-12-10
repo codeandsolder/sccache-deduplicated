@@ -22,6 +22,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Dedicated worker-owned temporary namespace. Unlike /tmp itself, this
+/// location is deliberately empty at admission and has no caller counterpart.
+pub(in crate::compiler) const TEMP_DIRECTORY: &str = "/tmp/sccache-runtime-temp";
+
+pub(super) fn private_temp(command: &crate::build_runtime::CommandSpec) -> bool {
+    command
+        .environment
+        .get(b"TMPDIR".as_slice())
+        .is_some_and(|value| value == TEMP_DIRECTORY.as_bytes())
+}
+
 pub(super) const fn policy(observe: bool) -> RuntimeDependencies {
     if observe {
         RuntimeDependencies::Observe { max_attempts: 16 }
@@ -150,6 +161,7 @@ impl<'a> Capture<'a> {
                 .outputs
                 .values()
                 .any(|output| output.path == *path && !output.kind.is_tree())
+            || (private_temp(&self.spec.command) && path.within(TEMP_DIRECTORY.as_bytes()))
             || path.within(b"/proc")
             || path.within(b"/dev")
             || path.within(b"/out")
@@ -335,15 +347,41 @@ pub(super) fn resolve(
         )?);
     }
     let validation = reconcile(&namespace, &mut capture, receipt, &private_mounts)?;
+    if validation == Validation::Retry {
+        debug!(
+            "runtime closure additional paths: {:?}",
+            capture
+                .witnesses
+                .iter()
+                .filter_map(|(path, candidate)| match candidate {
+                    Candidate::Present { .. } => Some(path),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        );
+    } else {
+        debug!(
+            "runtime closure negative witnesses: {:?}",
+            capture
+                .witnesses
+                .iter()
+                .filter_map(|(path, candidate)| (*candidate == Candidate::Absent).then_some(path))
+                .collect::<Vec<_>>()
+        );
+    }
     let mapping = std::mem::replace(
         &mut capture.mapping,
         MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
     );
     let tree = if validation == Validation::Retry {
         Some(if let Some(native) = native {
-            native.prepare_mapping(mapping)?
+            native
+                .prepare_mapping(mapping)
+                .context("capture runtime-discovered caller inputs")?
         } else {
-            mapping.prepare()?
+            mapping
+                .prepare()
+                .context("capture runtime-discovered caller inputs")?
         })
     } else {
         None
