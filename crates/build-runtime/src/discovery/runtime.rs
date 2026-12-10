@@ -123,7 +123,7 @@ enum DirectoryFormat {
 
 enum CallKind {
     AnonymousFile,
-    DirectorySeek,
+    DirectorySeek(Option<directory::SeekEnd>),
     Lookup(LookupKind),
     Directory(DirectoryCall),
     Mutation {
@@ -399,7 +399,7 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
             args.fd(0),
             CallKind::Directory(DirectoryCall::new(pid, args, DirectoryFormat::Native64)),
         ),
-        libc::SYS_lseek => (args.fd(0), CallKind::DirectorySeek),
+        libc::SYS_lseek => (args.fd(0), CallKind::DirectorySeek(None)),
         libc::SYS_chdir => lookup(args.named(0), LookupKind::ChangeDirectory),
         libc::SYS_fchdir => lookup(args.fd(0), LookupKind::ChangeDirectory),
         libc::SYS_statfs => lookup(args.named(0), LookupKind::Filesystem),
@@ -760,11 +760,31 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
     if let (Ok(Some(path)), CallKind::Directory(call)) = (&path, &mut kind) {
         call.prepare(receipt, pid, path)?;
     }
+    if let (Ok(Some(path)), CallKind::DirectorySeek(seek)) = (&path, &mut kind)
+        && args.descriptor(2) == libc::SEEK_END
+        && !crate::runtime_receipt::kernel::mounted(&BuildPath::new(
+            path.as_os_str().as_bytes().to_vec(),
+        )?)
+    {
+        let mut data = receipt
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        let limit = data.remaining;
+        *seek = directory::SeekEnd::prepare(
+            pid,
+            args.descriptor(0),
+            args.0[1],
+            &mut data.directory_snapshot,
+            limit,
+        )?;
+        drop(data);
+    }
     let kernel_entries = match (&path, &kind) {
         (Ok(Some(path)), CallKind::Lookup(kind)) if !descriptor_only => {
             kernel_entries(receipt, pid, path, kind)
         }
-        (Ok(Some(path)), CallKind::Directory(_)) => {
+        (Ok(Some(path)), CallKind::Directory(_) | CallKind::DirectorySeek(Some(_))) => {
             kernel_entries(receipt, pid, path, &LookupKind::Enumerate)
         }
         (Ok(Some(path)), CallKind::Mutation { kind, target }) if !descriptor_only => {
@@ -1405,7 +1425,7 @@ impl Receipt {
             .runtime
             .take()
             .context("missing runtime syscall entry")?;
-        if call.descriptor_only || matches!(call.kind, CallKind::DirectorySeek) {
+        if call.descriptor_only || matches!(call.kind, CallKind::DirectorySeek(None)) {
             return Ok(());
         }
         match call.kind {
@@ -1416,8 +1436,19 @@ impl Receipt {
         let Some(path) = Self::syscall_operand(&pending, result, failed)? else {
             return Ok(());
         };
-        if let CallKind::Directory(directory) = call.kind {
-            return directory.observe(self, pid, path, result, call.kernel_entries?);
+        match call.kind {
+            CallKind::Directory(directory) => {
+                return directory.observe(self, pid, path, result, call.kernel_entries?);
+            }
+            CallKind::DirectorySeek(Some(seek)) => {
+                let extent = seek.complete(pid, result)?;
+                return self.record(RuntimeObservation::DirectoryExtent {
+                    path,
+                    extent,
+                    kernel_entries: call.kernel_entries?,
+                });
+            }
+            _ => {}
         }
         let mut outcome = self.outcome(pid, &pending, result, failed)?;
         let slot = call
@@ -1470,7 +1501,7 @@ impl Receipt {
                 })
             }
             CallKind::Directory(_)
-            | CallKind::DirectorySeek
+            | CallKind::DirectorySeek(_)
             | CallKind::AnonymousFile
             | CallKind::Unsupported(_) => {
                 anyhow::bail!("unreachable runtime syscall class")

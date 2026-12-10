@@ -127,6 +127,12 @@ pub enum RuntimeObservation {
         cursor: DirectoryCursor,
         kernel_entries: std::collections::BTreeMap<crate::BuildPath, overlay::PathKind>,
     },
+    /// The logical extent returned by a directory `SEEK_END` operation.
+    DirectoryExtent {
+        path: ObservedPath,
+        extent: u64,
+        kernel_entries: std::collections::BTreeMap<crate::BuildPath, overlay::PathKind>,
+    },
     Mutation {
         path: ObservedPath,
         target: Option<ObservedPath>,
@@ -245,6 +251,17 @@ impl RuntimeReceipt {
                 } => {
                     validate_kernel_entries(kernel_entries, &descriptors)?;
                     validate_directory_page(entries, *cursor, *end)?;
+                }
+                RuntimeObservation::DirectoryExtent {
+                    extent,
+                    kernel_entries,
+                    ..
+                } => {
+                    ensure!(
+                        *extent >= 2 && i64::try_from(*extent).is_ok(),
+                        "invalid directory extent"
+                    );
+                    validate_kernel_entries(kernel_entries, &descriptors)?;
                 }
                 RuntimeObservation::Mutation {
                     kind,

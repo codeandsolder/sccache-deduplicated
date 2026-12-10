@@ -254,6 +254,66 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         Ok(missing)
     }
 
+    fn observe_directory_membership(
+        &mut self,
+        directory: &BuildPath,
+        node: &RuntimeNode,
+    ) -> Result<()> {
+        if let Some(origin) = &node.origin
+            && self.enumerated.insert(origin.clone())
+        {
+            // Enumerating a caller directory establishes its immediate
+            // membership, including candidates the worker could not see.
+            // New files are captured only in this actually read directory.
+            for name in self.caller.children(origin)? {
+                let current = child(directory, &name)?;
+                if let PathState::CallerAbsent(path) = self.overlay.entry(&current)? {
+                    self.discover_member(&path, false)?;
+                }
+            }
+        }
+        // A partial stream still depends on the admitted directory order
+        // and all its immediate members. Do not retain descendant bytes.
+        let revision = self.overlay.revision();
+        if self
+            .observed_directories
+            .get(directory)
+            .is_none_or(|(current, _)| *current != revision)
+        {
+            let mut names = vec![b".".to_vec(), b"..".to_vec()];
+            for name in self.overlay.children(directory)? {
+                if let PathState::Present(node) = self.overlay.entry(&child(directory, &name)?)?
+                    && let Some(origin) = &node.origin
+                {
+                    self.caller.used(origin, false);
+                }
+                names.push(name);
+            }
+            self.observed_directories
+                .insert(directory.clone(), (revision, names));
+        }
+        Ok(())
+    }
+
+    fn directory_extent(&mut self, path: &ObservedPath, extent: u64) -> Result<()> {
+        let (directory, node) = self.present(path, true)?;
+        ensure!(node.kind.is_directory(), "extent of a non-directory");
+        ensure!(
+            !super::kernel::mounted(&directory),
+            "kernel directory extent is not canonical"
+        );
+        self.observe_directory_membership(&directory, &node)?;
+        let (_, names) = self
+            .observed_directories
+            .get(&directory)
+            .context("missing observed directory")?;
+        ensure!(
+            extent == u64::try_from(names.len())?,
+            "canonical directory extent differs from admitted membership"
+        );
+        Ok(())
+    }
+
     fn directory(
         &mut self,
         path: &ObservedPath,
@@ -274,39 +334,7 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
             );
             return Ok(());
         }
-        if let Some(origin) = &node.origin
-            && self.enumerated.insert(origin.clone())
-        {
-            // Enumerating a caller directory establishes its immediate
-            // membership, including candidates the worker could not see.
-            // New files are captured only in this actually read directory.
-            for name in self.caller.children(origin)? {
-                let current = child(&directory, &name)?;
-                if let PathState::CallerAbsent(path) = self.overlay.entry(&current)? {
-                    self.discover_member(&path, false)?;
-                }
-            }
-        }
-        // A partial stream still depends on the admitted directory order
-        // and all its immediate members. Do not retain descendant bytes.
-        let revision = self.overlay.revision();
-        if self
-            .observed_directories
-            .get(&directory)
-            .is_none_or(|(current, _)| *current != revision)
-        {
-            let mut names = vec![b".".to_vec(), b"..".to_vec()];
-            for name in self.overlay.children(&directory)? {
-                if let PathState::Present(node) = self.overlay.entry(&child(&directory, &name)?)?
-                    && let Some(origin) = &node.origin
-                {
-                    self.caller.used(origin, false);
-                }
-                names.push(name);
-            }
-            self.observed_directories
-                .insert(directory.clone(), (revision, names));
-        }
+        self.observe_directory_membership(&directory, &node)?;
         for entry in entries {
             if matches!(entry.name.as_slice(), b"." | b"..") {
                 ensure!(
@@ -677,6 +705,16 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
             } => {
                 self.install_kernel_entries(kernel_entries)?;
                 let result = self.directory(path, entries, *cursor, *end);
+                self.overlay.kernel_entries(&BTreeMap::new());
+                result
+            }
+            RuntimeObservation::DirectoryExtent {
+                path,
+                extent,
+                kernel_entries,
+            } => {
+                self.install_kernel_entries(kernel_entries)?;
+                let result = self.directory_extent(path, *extent);
                 self.overlay.kernel_entries(&BTreeMap::new());
                 result
             }
@@ -1189,6 +1227,38 @@ mod tests {
         ));
         assert_eq!(caller.probed, BTreeSet::from([path(b"/tmp/generated")?]));
         assert!(caller.enumerated.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn directory_seek_end_binds_exact_extent_without_reading_entries() -> Result<()> {
+        let manifest = baseline()?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let observation = |extent| {
+            receipt(vec![RuntimeObservation::DirectoryExtent {
+                path: operand(b"/lib")?,
+                extent,
+                kernel_entries: BTreeMap::new(),
+            }])
+        };
+        let verify = |caller: &mut Caller, extent| {
+            reconcile(
+                &ns,
+                caller,
+                &observation(extent)?,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            )
+        };
+        let mut caller = Caller::default();
+        assert!(matches!(verify(&mut caller, 3)?, Validation::Verified(_)));
+        assert!(caller.enumerated.contains(&path(b"/lib")?));
+        assert!(verify(&mut Caller::default(), 4).is_err());
+        let mut caller = Caller::default();
+        caller.nodes.insert(path(b"/lib/new")?, PathKind::File);
+        assert_eq!(verify(&mut caller, 3)?, Validation::Retry);
+        assert!(!caller.probed.contains(&path(b"/lib/new/child")?));
+        assert!(!caller.materialized.contains(&path(b"/lib/new")?));
         Ok(())
     }
 

@@ -91,18 +91,37 @@ static int check_directory_order(void) {
         directory_entry(dir, "m", 5) &&
         directory_entry(dir, "z", 6) &&
         directory_entry(alias, NULL, 0) &&
+        lseek(alias, -1, SEEK_END) == 5 &&
+        directory_entry(dir, "z", 6) &&
+        lseek(dir, 2, SEEK_END) == 8 &&
+        directory_entry(alias, NULL, 0) &&
+        lseek(alias, -9, SEEK_END) == -1 && errno == EINVAL &&
+        lseek(dir, 0, SEEK_CUR) == 8 &&
         lseek(alias, 3, SEEK_SET) == 3 &&
         directory_entry(dir, "a", 4) &&
         unlinkat(dir, "m", 0) == 0 &&
         directory_entry(alias, "z", 5) &&
+        directory_entry(dir, NULL, 0) &&
+        lseek(alias, 0, SEEK_END) == 5 &&
         directory_entry(dir, NULL, 0) &&
         lseek(dir, 0, SEEK_SET) == 0 &&
         directory_entry(alias, ".", 1);
     close(alias); close(dir);
     return ok;
 }
+static int check_readonly_extent(void) {
+    int fd = open("/extent-fixture", O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 0;
+    int success = lseek(fd, 0, SEEK_END) == 4 &&
+        directory_entry(fd, NULL, 0) &&
+        lseek(fd, -1, SEEK_END) == 3 &&
+        directory_entry(fd, "z", 4);
+    close(fd);
+    return success;
+}
 int main(void) {
     if (!check_directory_order()) return 12;
+    if (!check_readonly_extent()) return 13;
     if (!check_mount_crossings()) return 11;
     int fd = open("/tmp", O_TMPFILE | O_RDWR, 0600);
     if (fd < 0 || write(fd, "anonymous", 9) != 9) return 1;

@@ -89,6 +89,92 @@ fn collect(fd: &OwnedFd, mut limit: u64) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+fn pin_directory(pid: Pid, descriptor: i32) -> Result<Option<OwnedFd>> {
+    let pidfd = pidfd_open(
+        rustix::process::Pid::from_raw(pid.as_raw()).context("invalid tracee PID")?,
+        PidfdFlags::from_bits_retain(libc::PIDFD_THREAD),
+    )?;
+    let fd = match pidfd_getfd(&pidfd, descriptor, PidfdGetfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::BADF) => return Ok(None),
+        Err(error) => return Err(error).context("pin runtime directory description"),
+    };
+    if FileType::from_raw_mode(fstat(&fd)?.st_mode) != FileType::Directory
+        || fcntl_getfl(&fd)?.contains(OFlags::PATH)
+    {
+        return Ok(None);
+    }
+    Ok(Some(fd))
+}
+
+/// `SEEK_END` is relative to the canonical entry stream, not the host
+/// filesystem's opaque directory-cookie maximum or inode size.
+pub(super) struct SeekEnd {
+    extent: u64,
+    expected: i64,
+    offset: u64,
+}
+
+impl SeekEnd {
+    pub(super) fn prepare(
+        pid: Pid,
+        descriptor: i32,
+        offset: u64,
+        cache: &mut Snapshot,
+        limit: u64,
+    ) -> Result<Option<Self>> {
+        let Some(fd) = pin_directory(pid, descriptor)? else {
+            return Ok(None);
+        };
+        let extent = u64::try_from(cache.entries(&fd, limit)?.len())?;
+        let expected = i64::try_from(extent)?
+            .checked_add(offset.cast_signed())
+            .filter(|position| *position >= 0)
+            .unwrap_or(-i64::from(libc::EINVAL));
+        // Let the real kernel update the shared open-file-description
+        // position. A negative SET offset leaves it unchanged on error.
+        let position = if expected < 0 { -1 } else { expected };
+        let mut regs = ptrace::getregs(pid)?;
+        #[cfg(target_arch = "x86_64")]
+        {
+            regs.rsi = position.cast_unsigned();
+            regs.rdx = libc::SEEK_SET as u64;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            regs.regs[1] = position.cast_unsigned();
+            regs.regs[2] = libc::SEEK_SET as u64;
+        }
+        ptrace::setregs(pid, regs)?;
+        Ok(Some(Self {
+            extent,
+            expected,
+            offset,
+        }))
+    }
+
+    pub(super) fn complete(self, pid: Pid, result: i64) -> Result<u64> {
+        ensure!(
+            result == self.expected,
+            "backing directory cannot represent canonical seek: expected {}, got {result}",
+            self.expected
+        );
+        let mut regs = ptrace::getregs(pid)?;
+        #[cfg(target_arch = "x86_64")]
+        {
+            regs.rsi = self.offset;
+            regs.rdx = libc::SEEK_END as u64;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            regs.regs[1] = self.offset;
+            regs.regs[2] = libc::SEEK_END as u64;
+        }
+        ptrace::setregs(pid, regs)?;
+        Ok(self.extent)
+    }
+}
+
 pub(super) struct Read {
     fd: OwnedFd,
     entries: Arc<Vec<Entry>>,
@@ -104,20 +190,9 @@ impl Read {
         cache: &mut Snapshot,
         limit: u64,
     ) -> Result<Option<Self>> {
-        let pidfd = pidfd_open(
-            rustix::process::Pid::from_raw(pid.as_raw()).context("invalid tracee PID")?,
-            PidfdFlags::from_bits_retain(libc::PIDFD_THREAD),
-        )?;
-        let fd = match pidfd_getfd(&pidfd, descriptor, PidfdGetfdFlags::empty()) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::BADF) => return Ok(None),
-            Err(error) => return Err(error).context("pin runtime directory description"),
-        };
-        if FileType::from_raw_mode(fstat(&fd)?.st_mode) != FileType::Directory
-            || fcntl_getfl(&fd)?.contains(OFlags::PATH)
-        {
+        let Some(fd) = pin_directory(pid, descriptor)? else {
             return Ok(None);
-        }
+        };
         let start = seek(&fd, SeekFrom::Current(0))?;
         let entries = cache.entries(&fd, limit)?;
         // Let the original syscall run with a zero-length buffer. It

@@ -2993,6 +2993,19 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
             metadata: metadata(0o644),
         },
     );
+    manifest.entries.insert(
+        TreePath::new(b"extent-fixture".to_vec())?,
+        TreeEntry::Directory(metadata(0o755)),
+    );
+    for name in [b"extent-fixture/a".as_slice(), b"extent-fixture/z"] {
+        manifest.entries.insert(
+            TreePath::new(name.to_vec())?,
+            TreeEntry::File {
+                blob: input.reference(),
+                metadata: metadata(0o644),
+            },
+        );
+    }
     let root = store.publish_tree(&manifest, vec![input])?;
     let (mut spec, policy) = shell_output_fixture(
         dir.path(),
