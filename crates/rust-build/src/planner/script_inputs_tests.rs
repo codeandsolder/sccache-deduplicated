@@ -393,7 +393,7 @@ fn assert_scoped_link_command(
         .map(std::str::from_utf8)
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if script {
-        assert!(args.is_empty());
+        assert_eq!(args, [] as [&str; 0]);
         return Ok(false);
     }
     if package_name(command)? == "native" {

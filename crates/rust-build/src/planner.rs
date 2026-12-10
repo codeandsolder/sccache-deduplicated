@@ -2214,7 +2214,7 @@ impl<'a> Planner<'a> {
                 for diagnostic in &output.diagnostics {
                     match diagnostic {
                         crate::ScriptDiagnostic::Warning(message) => {
-                            eprintln!("warning: {}: {message}", node.label)
+                            eprintln!("warning: {}: {message}", node.label);
                         }
                         crate::ScriptDiagnostic::Error(message) => {
                             eprintln!("error: {}: {message}", node.label);
