@@ -205,10 +205,10 @@ impl Selectors {
                         inline.is_some(),
                     ),
                     SelectorValue::Config => {
-                        push_selector(&mut selected.common, "--config", value, inline.is_some())
+                        push_selector(&mut selected.common, "--config", value, inline.is_some());
                     }
                     SelectorValue::Unstable => {
-                        push_selector(&mut selected.common, "-Z", value, inline.is_some())
+                        push_selector(&mut selected.common, "-Z", value, inline.is_some());
                     }
                     SelectorValue::Other => {}
                 }
