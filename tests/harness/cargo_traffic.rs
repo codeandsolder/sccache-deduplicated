@@ -81,12 +81,15 @@ impl Traffic {
         })
     }
 
+    // This fixture contains one submission-only origin and one execution node.
+    // Executor-side node traffic therefore belongs to the origin, while
+    // any scheduler-side CAS bodies are forbidden relay traffic.
     fn totals(&self) -> [u64; 4] {
         [
-            bytes(&self.scheduler, "Receive", "worker", None),
-            bytes(&self.scheduler, "Send", "client", None),
-            bytes(&self.worker, "Receive", "client", None),
-            bytes(&self.worker, "Send", "client", None),
+            bytes(&self.scheduler, "Receive", "node", None),
+            bytes(&self.scheduler, "Send", "node", None),
+            bytes(&self.worker, "Receive", "node", None),
+            bytes(&self.worker, "Send", "node", None),
         ]
     }
 
@@ -106,14 +109,14 @@ impl Traffic {
 
     fn client_upload_bytes(&self, id: ContentId) -> u64 {
         let id = blake3::Hash::from_bytes(id.0).to_hex();
-        bytes(&self.worker, "Receive", "client", Some(id.as_str()))
-            + bytes(&self.scheduler, "Receive", "client", Some(id.as_str()))
+        bytes(&self.worker, "Receive", "node", Some(id.as_str()))
+            + bytes(&self.scheduler, "Receive", "node", Some(id.as_str()))
     }
 
     fn client_download_bytes(&self, id: ContentId) -> u64 {
         let id = blake3::Hash::from_bytes(id.0).to_hex();
         let id = Some(id.as_str());
-        bytes(&self.scheduler, "Send", "client", id) + bytes(&self.worker, "Send", "client", id)
+        bytes(&self.scheduler, "Send", "node", id) + bytes(&self.worker, "Send", "node", id)
     }
 }
 
@@ -155,7 +158,16 @@ pub fn verify_retained_dependency(
     binary: &Path,
     traffic: &Traffic,
 ) -> Result<()> {
-    let [_, scheduler_to_client, client_to_worker, worker_to_client] = traffic.totals();
+    let [
+        worker_to_scheduler,
+        scheduler_to_client,
+        client_to_worker,
+        worker_to_client,
+    ] = traffic.totals();
+    ensure!(
+        worker_to_scheduler + scheduler_to_client == 0,
+        "unexpected scheduler CAS relay"
+    );
     ensure!(client_to_worker > 0, "missing measured cold input transfer");
     ensure!(
         scheduler_to_client + worker_to_client > 0,
