@@ -49,6 +49,7 @@ async fn full_hedge_window_cannot_hide_a_later_reachable_path() -> Result<()> {
         mesh.exchange((remote, Role::Scheduler), OPEN, b"healthy interface"),
     )
     .await??;
+    drop(mesh);
     assert_eq!(reply, b"healthy interface");
     assert!(stalled.iter().all(|(link, _)| !link.has_pending(1)));
     Ok(())

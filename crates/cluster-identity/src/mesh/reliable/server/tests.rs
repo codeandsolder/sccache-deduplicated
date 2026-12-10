@@ -337,6 +337,7 @@ async fn abandoned_owned_reply_is_rolled_back_but_accepted_reply_is_not() -> Res
         .lookup(owner, session)
         .context("receiver session disappeared")?;
     assert!(receiver.expire_if_idle(Instant::now() + idle_lifetime()));
+    drop(receiver);
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), cleanup.recv()).await?,
         Some(2)
