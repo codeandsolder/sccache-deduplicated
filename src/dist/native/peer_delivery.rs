@@ -138,30 +138,30 @@ impl BlobDeliveryStats {
                 self.peer.attempts,
                 self.peer.unavailable,
             );
-            #[cfg(feature = "dist-client")]
-            if crate::latency_trace::enabled() {
-                use crate::latency_trace::{LatencySpan, TraceContext, nanos, submit};
-                let mut span = LatencySpan {
-                    context: TraceContext::request(&format!("retained-{}", rand::random::<u128>())),
-                    parent: None,
-                    links: Vec::new(),
-                    service: "sccache-client",
-                    name: "retained_blob_delivery",
-                    start,
-                    end: start.saturating_add(nanos(elapsed)),
-                    attributes: Vec::new(),
-                    error: failed,
-                };
-                let wait = self.retained_wait;
-                let shared = self.retained_shared;
-                self.annotate(&mut span, blob);
-                span.attributes.extend([
-                    ("sccache.retained.blob", blob.id.to_hex()),
-                    ("sccache.retained.wait_ns", nanos(wait).to_string()),
-                    ("sccache.retained.shared", shared.to_string()),
-                ]);
-                submit(vec![span]);
-            }
+        }
+        #[cfg(feature = "dist-client")]
+        if (failed || elapsed >= Duration::from_millis(100)) && crate::latency_trace::enabled() {
+            use crate::latency_trace::{LatencySpan, TraceContext, nanos, submit};
+            let mut span = LatencySpan {
+                context: TraceContext::request(&format!("retained-{}", rand::random::<u128>())),
+                parent: None,
+                links: Vec::new(),
+                service: "sccache-client",
+                name: "retained_blob_delivery",
+                start,
+                end: start.saturating_add(nanos(elapsed)),
+                attributes: Vec::new(),
+                error: failed,
+            };
+            let wait = self.retained_wait;
+            let shared = self.retained_shared;
+            self.annotate(&mut span, blob);
+            span.attributes.extend([
+                ("sccache.retained.blob", blob.id.to_hex()),
+                ("sccache.retained.wait_ns", nanos(wait).to_string()),
+                ("sccache.retained.shared", shared.to_string()),
+            ]);
+            submit(vec![span]);
         }
         #[cfg(not(feature = "dist-client"))]
         let _ = start;
