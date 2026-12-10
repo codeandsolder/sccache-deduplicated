@@ -294,7 +294,7 @@ impl ActionRequest {
                     .components
                     .insert(
                         "native/link-discovery".into(),
-                        ContentId(typed_digest(b"native-link-discovery-v2\0", continuation)?),
+                        ContentId(typed_digest(b"native-link-discovery-v3\0", continuation)?),
                     )
                     .is_none(),
                 "reserved linker discovery component"

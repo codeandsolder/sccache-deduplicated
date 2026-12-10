@@ -166,6 +166,16 @@ impl NativeSessions {
             .validate(demand, &action.request.root, link.attempt_root)?;
         let mut request = action.request.clone();
         request.root = supply.resolution.root.clone();
+        ensure!(
+            request.runtime_dependencies.observes()
+                || !request
+                    .root
+                    .recipe
+                    .layers
+                    .iter()
+                    .any(|layer| layer.kind.is_runtime()),
+            "static continuation contains runtime-discovered layers"
+        );
         request.input_trees = link
             .initial_inputs
             .iter()
