@@ -4945,9 +4945,12 @@ pub fn value() -> i32 { unsafe { native_value() } }
                 "-Lnative=.",
                 "probe.rs",
             ];
-            let compile = |member: &[u8]| -> Result<(String, String)> {
+            let compile = |member: &[u8], refresh: bool| -> Result<(String, String)> {
                 let output = fixture.run_configured(&fixture.rustc, &args, None, |command| {
                     command.env_remove("RUSTC_BOOTSTRAP");
+                    if refresh {
+                        command.env("SCCACHE_RECACHE", "1");
+                    }
                 })?;
                 let result = action_report(&output)?;
                 let path = cwd.join("probe.rlib");
@@ -4958,18 +4961,30 @@ pub fn value() -> i32 { unsafe { native_value() } }
             let later = cwd.join("libprobe.a");
             let earlier = cwd.join("first/libprobe.a");
             archive(&later, "original.o")?;
-            let (key, origin) = compile(b"original.o")?;
+            let (key, origin) = compile(b"original.o", false)?;
             assert_eq!(origin, "worker");
-            assert_eq!(compile(b"original.o")?, (key.clone(), "hit".into()));
+            assert_eq!(compile(b"original.o", false)?, (key.clone(), "hit".into()));
             archive(&later, "modified.o")?;
-            let (modified, origin) = compile(b"modified.o")?;
+            let (modified, origin) = compile(b"modified.o", false)?;
             assert_ne!(key, modified);
             assert_eq!(origin, "worker");
             archive(&earlier, "shadow.o")?;
-            let (shadowed, origin) = compile(b"shadow.o")?;
+            let (shadowed, origin) = compile(b"shadow.o", false)?;
             assert_ne!(modified, shadowed);
             assert_eq!(origin, "worker");
-            assert_eq!(compile(b"shadow.o")?, (shadowed, "hit".into()));
+            assert_eq!(
+                compile(b"shadow.o", false)?,
+                (shadowed.clone(), "hit".into())
+            );
+            // The unselected archive is still enumerated by rustc. Its
+            // bytes are not a dependency, and a fresh execution must not
+            // acquire a new key from randomized temporary output names.
+            archive(&later, "unused-mutated.o")?;
+            assert_eq!(
+                compile(b"shadow.o", false)?,
+                (shadowed.clone(), "hit".into())
+            );
+            assert_eq!(compile(b"shadow.o", true)?, (shadowed, "worker".into()));
             Ok(())
         },
     )
@@ -10675,11 +10690,13 @@ fn assembler_fixture_spec(
                 directories: root_tree.manifest().root,
                 layers: vec![
                     TreeLayer {
+                        membership_only: false,
                         tree: root_tree.id(),
                         source: None,
                         destination: None,
                     },
                     TreeLayer {
+                        membership_only: false,
                         tree: source_tree.id(),
                         source: None,
                         destination: Some(TreePath::new(b"src".to_vec())?),

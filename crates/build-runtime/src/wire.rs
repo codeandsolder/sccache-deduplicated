@@ -300,6 +300,16 @@ impl ActionRequest {
                 "reserved linker discovery component"
             );
         }
+        ensure!(
+            self.runtime_dependencies != RuntimeDependencies::Static
+                || !self
+                    .root
+                    .recipe
+                    .layers
+                    .iter()
+                    .any(|layer| layer.membership_only),
+            "static action contains directory membership placeholders"
+        );
         self.runtime_dependencies.validate_contract(
             self.result_fingerprint.is_some(),
             !self.early_outputs.is_empty(),

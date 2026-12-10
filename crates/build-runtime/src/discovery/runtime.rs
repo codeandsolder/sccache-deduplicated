@@ -550,6 +550,9 @@ pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
         (Ok(Some(path)), CallKind::Lookup(kind)) if !descriptor_only => {
             kernel_entries(pid, path, kind)
         }
+        (Ok(Some(path)), CallKind::Directory { .. }) => {
+            kernel_entries(pid, path, &LookupKind::Enumerate)
+        }
         _ => Ok(BTreeMap::new()),
     };
     Ok(Pending {
@@ -802,6 +805,7 @@ impl Receipt {
                     path,
                     entries,
                     end: bytes.is_empty(),
+                    kernel_entries: call.kernel_entries?,
                 })
             }
             CallKind::Directory { .. } => self.record(RuntimeObservation::Lookup {

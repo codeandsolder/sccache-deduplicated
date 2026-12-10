@@ -1460,6 +1460,23 @@ struct CompilerPlan {
 
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
 
+fn prepare_compiler_identity(
+    compiler_result: Option<CompilerResultIdentity>,
+    source_prefix_maps: Option<pkg::SourcePrefixMaps>,
+    key: &ContentId,
+    manifest: &TreeManifest,
+    additional_identity: Option<ContentId>,
+) -> Result<Option<CompilerResultIdentity>> {
+    let compiler_result = match source_prefix_maps {
+        Some(maps) => {
+            let semantic = source_replay_identity(key, manifest, &maps)?;
+            Some(CompilerResultIdentity { semantic })
+        }
+        None => compiler_result,
+    };
+    Ok(compiler_result.map(|identity| extend_compiler_identity(identity, additional_identity)))
+}
+
 fn source_replay_identity(
     key: &ContentId,
     manifest: &TreeManifest,
@@ -1913,6 +1930,29 @@ impl CompilerPlan {
         self.spec.validate()
     }
 
+    /// Append a directory topology layer without importing member bytes.
+    fn extend_membership(&mut self, tree: PreparedTree) -> Result<()> {
+        if tree.manifest().entries.is_empty() {
+            return Ok(());
+        }
+        let root = crate::build_runtime::PreparedComposition::new(
+            self.spec.root.recipe.clone(),
+            &self.inputs,
+        )?;
+        let root = root.append(
+            TreeLayer {
+                tree: tree.id(),
+                membership_only: true,
+                source: None,
+                destination: None,
+            },
+            &tree,
+        )?;
+        self.spec.root = root.finish()?;
+        self.inputs.push(tree);
+        self.spec.validate()
+    }
+
     /// Extend a completed root using its existing snapshot as the authority.
     /// Link closure discovery uses toolchain-package metadata normalization.
     /// Both use the deterministic compiler input metadata contract.
@@ -1935,6 +1975,14 @@ impl CompilerPlan {
                     selected.push(path.clone());
                     continue;
                 };
+                if root.is_membership(path) {
+                    ensure!(
+                        matches!(entry, TreeEntry::File { .. }),
+                        "runtime directory member changed type"
+                    );
+                    selected.push(path.clone());
+                    continue;
+                }
                 let equal = match (existing, entry) {
                     (TreeEntry::Directory(_), TreeEntry::Directory(_)) => true,
                     (
@@ -1964,6 +2012,7 @@ impl CompilerPlan {
             let prepared = prepared.select_paths(selected)?;
             root = root.append(
                 TreeLayer {
+                    membership_only: false,
                     tree: prepared.id(),
                     source: None,
                     destination: None,
@@ -2053,25 +2102,23 @@ impl CompilerPlan {
         let inputs = vec![toolchain, inputs, layout];
         let recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
         let root = ExecutionRoot::resolve_prepared(recipe, &inputs)?;
-        let compiler_result = match source_prefix_maps {
-            Some(maps) => {
-                let semantic = source_replay_identity(key, inputs[1].manifest(), &maps)?;
-                Some(CompilerResultIdentity { semantic })
-            }
-            None => compiler_result,
+        let compiler_result = if observes_runtime {
+            None
+        } else {
+            prepare_compiler_identity(
+                compiler_result,
+                source_prefix_maps,
+                key,
+                inputs[1].manifest(),
+                additional_identity,
+            )?
         };
-        let compiler_result =
-            compiler_result.map(|identity| extend_compiler_identity(identity, additional_identity));
         let spec = ExecutionSpec {
             late_link: None,
             runtime_dependencies: runtime_dependencies::policy(observes_runtime),
             rust_argument_offset,
             early_outputs: std::collections::BTreeSet::new(),
-            compiler_result: if observes_runtime {
-                None
-            } else {
-                compiler_result
-            },
+            compiler_result,
             working_inputs: BTreeSet::new(),
             scratch,
             platform,
@@ -2308,6 +2355,7 @@ impl NativeLink {
             let destination =
                 TreePath::new(logical.strip_prefix("/")?.as_os_str().as_bytes().to_vec())?;
             recipe.layers.push(TreeLayer {
+                membership_only: false,
                 tree: prepared.id(),
                 source: None,
                 destination: Some(destination.clone()),

@@ -1,7 +1,7 @@
 //! Compose already imported package trees by metadata, without reading,
 //! copying, extracting or repacking their file contents.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,10 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeLayer {
     pub tree: TreeId,
+    /// Regular entries in this layer are directory-membership witnesses.
+    /// They carry no caller bytes and can be superseded only by an ordinary
+    /// immutable input layer. Only observed actions may use them.
+    pub membership_only: bool,
     /// None selects the entire tree.
     pub source: Option<TreePath>,
     /// None places the selected directory at the root.
@@ -41,6 +45,7 @@ impl TreeRecipe {
             layers: trees
                 .into_iter()
                 .map(|tree| TreeLayer {
+                    membership_only: false,
                     tree,
                     source: None,
                     destination: None,
@@ -57,6 +62,10 @@ impl TreeRecipe {
         self.directories.validate()?;
         ensure!(!self.layers.is_empty(), "empty build tree recipe");
         for layer in &self.layers {
+            ensure!(
+                !layer.membership_only || (layer.source.is_none() && layer.destination.is_none()),
+                "membership layer must be root-relative"
+            );
             for path in layer.source.iter().chain(&layer.destination) {
                 path.validate()?;
             }
@@ -125,24 +134,51 @@ impl TreeRecipe {
         self.compose_verified(&packages)
     }
 
+    /// Compose locally prepared inputs and identify the remaining
+    /// directory-only regular entries. A successful observed attempt must
+    /// not have looked up any of these entries as actual files.
+    /// # Errors
+    /// Missing inputs, conflicting entries or invalid topology.
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub fn compose_prepared_membership(
+        &self,
+        packages: &[crate::PreparedTree],
+    ) -> Result<(TreeManifest, BTreeSet<TreePath>)> {
+        let packages = packages
+            .iter()
+            .map(|tree| (tree.id(), tree.manifest()))
+            .collect();
+        let (manifest, members) = self.compose_membership(&packages)?;
+        manifest.validate()?;
+        Ok((manifest, members))
+    }
+
     // Only previously verified immutable input identities may enter this path.
     // The caller must validate the composed manifest before accepting it.
     pub(crate) fn compose_verified(
         &self,
         packages: &BTreeMap<TreeId, &TreeManifest>,
     ) -> Result<TreeManifest> {
+        Ok(self.compose_membership(packages)?.0)
+    }
+
+    fn compose_membership(
+        &self,
+        packages: &BTreeMap<TreeId, &TreeManifest>,
+    ) -> Result<(TreeManifest, BTreeSet<TreePath>)> {
         self.validate()?;
         let mut manifest = TreeManifest {
             root: self.directories,
             entries: BTreeMap::new(),
         };
+        let mut members = BTreeSet::new();
         for layer in &self.layers {
             let package = packages
                 .get(&layer.tree)
                 .context("recipe package unavailable")?;
-            self.compose_layer(layer, package, &mut manifest)?;
+            self.compose_layer(layer, package, &mut manifest, &mut members)?;
         }
-        Ok(manifest)
+        Ok((manifest, members))
     }
 
     fn compose_layer(
@@ -150,6 +186,7 @@ impl TreeRecipe {
         layer: &TreeLayer,
         package: &TreeManifest,
         output: &mut TreeManifest,
+        members: &mut BTreeSet<TreePath>,
     ) -> Result<()> {
         if layer.source.is_none() && layer.destination.is_none() {
             for (path, entry) in &package.entries {
@@ -157,6 +194,26 @@ impl TreeRecipe {
                     TreeEntry::Directory(_) => TreeEntry::Directory(output.root),
                     other => other.clone(),
                 };
+                if layer.membership_only && !matches!(entry, TreeEntry::Directory(_)) {
+                    ensure!(
+                        matches!(&entry, TreeEntry::File { blob, metadata } if blob.size == 0 && blob.id == ContentId::of(b"") && metadata.mode == 0),
+                        "invalid directory membership placeholder"
+                    );
+                    if let Some(existing) = output.entries.get(path) {
+                        ensure!(
+                            matches!(existing, TreeEntry::File { .. }),
+                            "membership conflicts with existing inode type"
+                        );
+                        continue;
+                    }
+                    members.insert(path.clone());
+                } else if members.remove(path) {
+                    ensure!(
+                        matches!(entry, TreeEntry::File { .. }),
+                        "materialization changes directory member type"
+                    );
+                    output.entries.remove(path);
+                }
                 insert(&mut output.entries, path.clone(), entry)?;
             }
             return Ok(());
@@ -295,6 +352,7 @@ impl<'a> PreparedPathLookup<'a> {
 pub struct PreparedComposition {
     recipe: TreeRecipe,
     manifest: TreeManifest,
+    members: BTreeSet<TreePath>,
 }
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]
@@ -304,14 +362,28 @@ impl PreparedComposition {
     /// # Errors
     /// Missing inputs, invalid recipe or conflicting entries.
     pub fn new(recipe: TreeRecipe, packages: &[crate::PreparedTree]) -> Result<Self> {
-        let manifest = recipe.compose_prepared_inputs(packages)?;
-        Ok(Self { recipe, manifest })
+        let packages = packages
+            .iter()
+            .map(|tree| (tree.id(), tree.manifest()))
+            .collect();
+        let (manifest, members) = recipe.compose_membership(&packages)?;
+        Ok(Self {
+            recipe,
+            manifest,
+            members,
+        })
     }
 
     /// Inspect a planned entry without claiming a verified root identity.
     #[must_use = "the entry describes the current composition"]
     pub fn entry(&self, path: &TreePath) -> Option<&TreeEntry> {
         self.manifest.entries.get(path)
+    }
+
+    /// A regular directory member has not yet been materialized.
+    #[must_use]
+    pub fn is_membership(&self, path: &TreePath) -> bool {
+        self.members.contains(path)
     }
 
     /// Add another immutable input at its declared placement. Consuming the
@@ -324,8 +396,16 @@ impl PreparedComposition {
         for path in layer.source.iter().chain(&layer.destination) {
             path.validate()?;
         }
-        self.recipe
-            .compose_layer(&layer, package.manifest(), &mut self.manifest)?;
+        ensure!(
+            !layer.membership_only || (layer.source.is_none() && layer.destination.is_none()),
+            "membership layer must be root-relative"
+        );
+        self.recipe.compose_layer(
+            &layer,
+            package.manifest(),
+            &mut self.manifest,
+            &mut self.members,
+        )?;
         self.recipe.layers.push(layer);
         Ok(self)
     }
@@ -442,6 +522,7 @@ mod tests {
                 ..package.root
             },
             layers: vec![TreeLayer {
+                membership_only: false,
                 tree: id,
                 source: Some(path(b"component")?),
                 destination: Some(path(b"toolchain/bin")?),
@@ -478,6 +559,7 @@ mod tests {
         let second = prepared(sample()?)?;
         let initial = TreeRecipe::union(first.manifest().root, [first.id()]);
         let layer = TreeLayer {
+            membership_only: false,
             tree: second.id(),
             source: Some(path(b"component")?),
             destination: Some(path(b"toolchain/bin")?),
@@ -512,6 +594,7 @@ mod tests {
         let recipe = TreeRecipe {
             directories: package.manifest().root,
             layers: vec![TreeLayer {
+                membership_only: false,
                 tree: package.id(),
                 source: Some(path(b"component")?),
                 destination: Some(path(b"toolchain/bin")?),
@@ -563,6 +646,7 @@ mod tests {
             .insert(path(b"component/file")?, TreeEntry::Directory(metadata));
         let second = prepared(second)?;
         let layer = |tree| TreeLayer {
+            membership_only: false,
             tree,
             source: None,
             destination: None,
@@ -675,6 +759,7 @@ mod tests {
         let layers = additional
             .iter()
             .map(|tree| TreeLayer {
+                membership_only: false,
                 tree: tree.id(),
                 source: None,
                 destination: None,
@@ -739,11 +824,13 @@ mod tests {
             directories: first.root,
             layers: vec![
                 TreeLayer {
+                    membership_only: false,
                     tree: first_id,
                     source: None,
                     destination: None,
                 },
                 TreeLayer {
+                    membership_only: false,
                     tree: second_id,
                     source: None,
                     destination: None,
@@ -754,6 +841,59 @@ mod tests {
             recipe
                 .compose(&BTreeMap::from([(first_id, &first), (second_id, &second)]))
                 .is_err()
+        );
+        Ok(())
+    }
+    #[test]
+    fn membership_layers_can_only_be_promoted_not_replace_admitted_bytes() -> Result<()> {
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let name = path(b"member")?;
+        let manifest = |bytes: &[u8], mode| -> Result<TreeManifest> {
+            Ok(TreeManifest {
+                root: metadata,
+                entries: BTreeMap::from([(
+                    name.clone(),
+                    TreeEntry::File {
+                        blob: BlobRef {
+                            id: ContentId::of(bytes),
+                            size: u64::try_from(bytes.len())?,
+                        },
+                        metadata: TreeMetadata { mode, ..metadata },
+                    },
+                )]),
+            })
+        };
+        let membership = manifest(b"", 0)?;
+        let actual = manifest(b"real", 0o644)?;
+        let changed = manifest(b"new!", 0o644)?;
+        let (member_id, actual_id, changed_id) = (membership.id()?, actual.id()?, changed.id()?);
+        let packages = BTreeMap::from([
+            (member_id, &membership),
+            (actual_id, &actual),
+            (changed_id, &changed),
+        ]);
+        let mut recipe = TreeRecipe::union(metadata, [member_id, actual_id]);
+        recipe.layers[0].membership_only = true;
+        assert_eq!(recipe.compose(&packages)?, actual);
+        recipe.layers.push(TreeLayer {
+            tree: member_id,
+            membership_only: true,
+            source: None,
+            destination: None,
+        });
+        assert_eq!(recipe.compose(&packages)?, actual);
+        recipe.layers.push(TreeLayer {
+            tree: changed_id,
+            membership_only: false,
+            source: None,
+            destination: None,
+        });
+        assert!(recipe.compose(&packages).is_err());
+        recipe.layers.pop();
+        recipe.layers[1].membership_only = true;
+        assert!(
+            recipe.compose(&packages).is_err(),
+            "a content-bearing file cannot be a membership marker"
         );
         Ok(())
     }

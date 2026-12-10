@@ -154,6 +154,7 @@ struct Capture<'a> {
     coordinates: Coordinates<'a>,
     spec: &'a ExecutionSpec,
     mapping: MappedTree,
+    members: MappedTree,
     /// Recheck all lookup witnesses after hashing. A path appearing during
     /// preparation cannot silently change the approved action.
     witnesses: BTreeMap<BuildPath, Candidate>,
@@ -200,6 +201,7 @@ impl<'a> Capture<'a> {
             coordinates: Coordinates(&plan.runtime_coordinates),
             spec: &plan.spec,
             mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
+            members: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
             witnesses: BTreeMap::new(),
             directories: BTreeMap::new(),
         }
@@ -340,6 +342,30 @@ impl<'a> Capture<'a> {
         Ok(names.into_iter().collect())
     }
 
+    fn log(&self, validation: Validation) {
+        if validation == Validation::Retry {
+            debug!(
+                "runtime closure additional paths: {:?}",
+                self.witnesses
+                    .iter()
+                    .filter_map(|(path, candidate)| match candidate {
+                        Candidate::Present { .. } => Some(host_path(path)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            );
+        } else {
+            debug!(
+                "runtime closure negative witnesses: {:?}",
+                self.witnesses
+                    .iter()
+                    .filter_map(|(path, candidate)| (*candidate == Candidate::Absent)
+                        .then_some(host_path(path)))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
     fn recheck(&self) -> Result<()> {
         for (path, previous) in &self.witnesses {
             ensure!(
@@ -391,6 +417,31 @@ impl CallerNamespace for Capture<'_> {
         Ok(result)
     }
 
+    fn member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+        let candidate = self.candidate(path)?;
+        if matches!(
+            &candidate,
+            Candidate::Present {
+                kind: PathKind::File,
+                ..
+            }
+        ) {
+            let destination = TreePath::new(path.as_bytes()[1..].to_vec())?;
+            self.members.add_bytes(
+                destination,
+                Vec::new(),
+                TreeMetadata {
+                    mode: 0,
+                    modified: TreeMetadata::COMPILER_DIRECTORY.modified,
+                },
+            )?;
+            self.witnesses.insert(path.clone(), candidate);
+            Ok(CallerEntry::Present(PathKind::File))
+        } else {
+            self.discover(path)
+        }
+    }
+
     fn children(&mut self, path: &BuildPath) -> Result<Vec<Vec<u8>>> {
         let names = self.names(path)?;
         self.directories.insert(path.clone(), names.clone());
@@ -403,7 +454,15 @@ pub(super) fn resolve(
     native: Option<&NativePreparation>,
     receipt: &RuntimeReceipt,
 ) -> Result<DependencyDecision> {
-    let mut root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
+    let (mut root, members) = plan
+        .spec
+        .root
+        .recipe
+        .compose_prepared_membership(&plan.inputs)?;
+    let members = members
+        .into_iter()
+        .map(|path| BuildPath::new([b"/", path.as_bytes()].concat()))
+        .collect::<Result<BTreeSet<_>>>()?;
     plan.spec.root.verify(root.id()?)?;
     if let Some(response) = crate::build_runtime::runtime_response_tree(&plan.spec, &root)? {
         for (path, entry) in response.entries {
@@ -437,60 +496,36 @@ pub(super) fn resolve(
                 .to_vec(),
         )?);
     }
-    let validation = reconcile(&namespace, &mut capture, receipt, &private_mounts)?;
-    if validation == Validation::Retry {
-        debug!(
-            "runtime closure additional paths: {:?}",
-            capture
-                .witnesses
-                .iter()
-                .filter_map(|(path, candidate)| match candidate {
-                    Candidate::Present { .. } => Some(host_path(path)),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        );
-    } else {
-        debug!(
-            "runtime closure negative witnesses: {:?}",
-            capture
-                .witnesses
-                .iter()
-                .filter_map(|(path, candidate)| (*candidate == Candidate::Absent)
-                    .then_some(host_path(path)))
-                .collect::<Vec<_>>()
-        );
+    let validation = reconcile(&namespace, &mut capture, receipt, &private_mounts, &members)?;
+    capture.log(validation);
+    if let Validation::Verified(evidence) = validation {
+        capture.recheck()?;
+        return Ok(DependencyDecision::Verified(evidence));
     }
     let mapping = std::mem::replace(
         &mut capture.mapping,
         MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
     );
-    let tree = if validation == Validation::Retry {
-        Some(if let Some(native) = native {
-            native
-                .prepare_mapping(mapping)
-                .context("capture runtime-discovered caller inputs")?
-        } else {
-            mapping
-                .prepare()
-                .context("capture runtime-discovered caller inputs")?
-        })
+    let members = std::mem::replace(
+        &mut capture.members,
+        MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
+    )
+    .prepare()?;
+    let tree = if let Some(native) = native {
+        native.prepare_mapping(mapping)
     } else {
-        None
-    };
-    capture.recheck()?;
-    match validation {
-        Validation::Retry => {
-            let previous = plan.spec.root.id;
-            plan.extend_inputs(vec![tree.context("missing captured runtime closure")?])?;
-            ensure!(
-                plan.spec.root.id != previous,
-                "runtime input discovery did not extend the root"
-            );
-            Ok(DependencyDecision::Retry)
-        }
-        Validation::Verified(evidence) => Ok(DependencyDecision::Verified(evidence)),
+        mapping.prepare()
     }
+    .context("capture runtime-discovered caller inputs")?;
+    capture.recheck()?;
+    let previous = plan.spec.root.id;
+    plan.extend_membership(members)?;
+    plan.extend_inputs(vec![tree])?;
+    ensure!(
+        plan.spec.root.id != previous,
+        "runtime input discovery did not extend the root"
+    );
+    Ok(DependencyDecision::Retry)
 }
 
 #[cfg(test)]

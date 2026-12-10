@@ -1353,6 +1353,7 @@ mod tests {
         let recipe = TreeRecipe {
             directories: policy().directory,
             layers: vec![TreeLayer {
+                membership_only: false,
                 tree: id,
                 source: Some(TreePath::new(b"component".to_vec())?),
                 destination: Some(TreePath::new(b"toolchain".to_vec())?),

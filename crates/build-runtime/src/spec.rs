@@ -388,6 +388,16 @@ impl ExecutionSpec {
             "early delivery requires a declared required file output"
         );
         self.root.recipe.validate()?;
+        ensure!(
+            self.runtime_dependencies != crate::wire::RuntimeDependencies::Static
+                || !self
+                    .root
+                    .recipe
+                    .layers
+                    .iter()
+                    .any(|layer| layer.membership_only),
+            "static action contains directory membership placeholders"
+        );
         if let Some(continuation) = &self.late_link {
             continuation.validate()?;
             ensure!(
@@ -1233,6 +1243,7 @@ mod tests {
         assert_ne!(first, key(&changed)?);
         changed = original.clone();
         changed.root.recipe.layers.push(crate::TreeLayer {
+            membership_only: false,
             tree: TreeId([4; 32]),
             source: None,
             destination: Some(TreePath::new(b"layer".to_vec())?),

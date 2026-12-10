@@ -66,6 +66,7 @@ mod unix {
         let recipe = TreeRecipe {
             directories: policy.directory,
             layers: vec![TreeLayer {
+                membership_only: false,
                 tree: id,
                 source: None,
                 destination: Some(TreePath::new(b"toolchain".to_vec())?),

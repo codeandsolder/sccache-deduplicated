@@ -117,8 +117,7 @@ impl RustCompilation {
         if self.observes_runtime && !self.env_dep_names.contains(OsStr::new("TMPDIR")) {
             for (name, value) in &mut environment {
                 if name == "TMPDIR" && value == "/tmp" {
-                    *value =
-                        crate::compiler::native::runtime_dependencies::TEMP_DIRECTORY.to_owned();
+                    crate::compiler::native::runtime_dependencies::TEMP_DIRECTORY.clone_into(value);
                 }
             }
         }

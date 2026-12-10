@@ -101,6 +101,7 @@ pub enum RuntimeObservation {
         path: ObservedPath,
         entries: Vec<DirectoryEntry>,
         end: bool,
+        kernel_entries: std::collections::BTreeMap<crate::BuildPath, overlay::PathKind>,
     },
     Mutation {
         path: ObservedPath,
@@ -167,13 +168,7 @@ impl RuntimeReceipt {
                     kernel_entries,
                     ..
                 } => {
-                    for (path, entry) in kernel_entries {
-                        ensure!(
-                            kernel::mounted(path),
-                            "kernel evidence outside mounted pseudo-filesystem"
-                        );
-                        entry.validate_kernel_entry(path)?;
-                    }
+                    validate_kernel_entries(kernel_entries)?;
                     outcome.validate()?;
                     if let LookupOutcome::Success { resolved, link } = outcome {
                         ensure!(
@@ -194,7 +189,13 @@ impl RuntimeReceipt {
                         }
                     }
                 }
-                RuntimeObservation::Directory { entries, end, .. } => {
+                RuntimeObservation::Directory {
+                    entries,
+                    end,
+                    kernel_entries,
+                    ..
+                } => {
+                    validate_kernel_entries(kernel_entries)?;
                     ensure!(*end == entries.is_empty(), "invalid directory end marker");
                     for entry in entries {
                         ensure!(
@@ -246,6 +247,19 @@ impl RuntimeReceipt {
         ensure!(executed, "runtime receipt contains no execution");
         Ok(())
     }
+}
+
+fn validate_kernel_entries(
+    entries: &std::collections::BTreeMap<crate::BuildPath, overlay::PathKind>,
+) -> Result<()> {
+    for (path, entry) in entries {
+        ensure!(
+            kernel::mounted(path),
+            "kernel evidence outside mounted pseudo-filesystem"
+        );
+        entry.validate_kernel_entry(path)?;
+    }
+    Ok(())
 }
 
 impl LookupOutcome {

@@ -261,11 +261,15 @@ impl DependencyResolution {
         for TreeLayer {
             source,
             destination,
+            membership_only,
             ..
         } in &self.root.recipe.layers[previous.recipe.layers.len()..]
         {
             ensure!(
-                source.is_none() && destination.is_none(),
+                source.is_none()
+                    && destination.is_none()
+                    && (!membership_only
+                        || matches!(demand.request, DependencyRequest::Runtime(_))),
                 "late input is not a root extension"
             );
         }

@@ -1258,6 +1258,7 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
     let stage = store.publish_tree(tree, staged)?;
     let mut recipe = codegen.root.recipe.clone();
     recipe.layers.push(TreeLayer {
+        membership_only: false,
         tree: stage,
         source: None,
         destination: Some(TreePath::new(b"out".to_vec())?),
@@ -2188,6 +2189,7 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
                         &mut caller,
                         &receipt,
                         &std::collections::BTreeSet::new(),
+                        &std::collections::BTreeSet::new(),
                     )
                     .with_context(|| format!("actual receipt: {receipt:?}"))?;
                     decision = Some(validated);
@@ -2268,7 +2270,7 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
 
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;
-    let root = shell_root_with_tools(&store, &["/bin/sh", "/usr/bin/readlink"])?;
+    let root = shell_root_with_tools(&store, &["/bin/sh", "/usr/bin/readlink", "/usr/bin/ls"])?;
     let mut manifest = store
         .lookup_tree(root)?
         .context("missing initial tree")?
@@ -2286,7 +2288,7 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
         dir.path(),
         root,
         ContentId::of(b"process alias"),
-        br#"/usr/bin/readlink /proc/self/exe > /dev/null || exit 4; IFS= read -r mapping < /proc/self/maps || exit 5; if test -f alias; then IFS= read -r value < alias; else value=missing; fi; printf '%s' "$value" > /out/nested/object"#,
+        br#"/usr/bin/readlink /proc/self/exe > /dev/null || exit 4; IFS= read -r mapping < /proc/self/maps || exit 5; /usr/bin/ls -1 /proc/self/fd >/dev/null || exit 6; if test -f alias; then IFS= read -r value < alias; else value=missing; fi; printf '%s' "$value" > /out/nested/object"#,
     )?;
     spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     for missing in [true, false] {
@@ -2314,10 +2316,15 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
                         if path.as_bytes() == b"/src/alias" &&
                             kernel_entries.iter().any(|(path, entry)| path.as_bytes().ends_with(b"/cwd") && matches!(entry, PathKind::MagicLink(_)))
                     )));
+                    assert!(receipt.observations.iter().any(|observation| matches!(observation,
+                        RuntimeObservation::Directory { path, kernel_entries, .. }
+                        if path.as_bytes().starts_with(b"/proc/") && path.as_bytes().ends_with(b"/fd") && !kernel_entries.is_empty()
+                    )));
                     let decision = reconcile(
                         &ns,
                         &mut caller,
                         &receipt,
+                        &std::collections::BTreeSet::new(),
                         &std::collections::BTreeSet::new(),
                     )?;
                     assert_eq!(decision == Validation::Retry, missing);
