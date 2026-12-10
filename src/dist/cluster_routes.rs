@@ -43,10 +43,6 @@ impl Route {
             source: None,
         }
     }
-    #[must_use = "the binding identifies the selected source interface"]
-    pub fn binding(self) -> Option<(IpAddr, Option<String>)> {
-        self.source.map(|ip| (ip, interface::binding(ip)))
-    }
 }
 
 fn candidates(routes: &RouteSet) -> Vec<Route> {
