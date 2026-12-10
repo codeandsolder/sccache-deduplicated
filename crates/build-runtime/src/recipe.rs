@@ -593,7 +593,7 @@ impl InodeGroups {
         })
     }
 
-    fn root(parents: &mut [usize], mut index: usize) -> usize {
+    const fn root(parents: &mut [usize], mut index: usize) -> usize {
         while parents[index] != index {
             parents[index] = parents[parents[index]];
             index = parents[index];
