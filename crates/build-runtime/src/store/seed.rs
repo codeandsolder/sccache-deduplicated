@@ -122,8 +122,8 @@ fn link_verified_blob(
     link: &std::path::Path,
     publication: &mut Publication,
 ) -> Result<u64> {
-    let source = seed.inner.blob_path(id);
-    let destination = store.inner.blob_path(id);
+    let source = seed.inner.physical_blob_path(id, expected_encoding);
+    let destination = store.inner.physical_blob_path(id, expected_encoding);
     let directory = destination
         .parent()
         .context("missing seed blob directory")?;
@@ -139,7 +139,7 @@ fn link_verified_blob(
             && metadata.uid() == rustix::process::geteuid().as_raw(),
         "seed blob is not owner-controlled immutable content"
     );
-    fs::create_dir_all(directory)?;
+    store.inner.prepare_blob_directory(directory, publication)?;
     // As with ordinary publication, an unindexed file from an interrupted
     // transaction must be replaceable by verified content.
     fs::hard_link(&source, link)?;
@@ -150,14 +150,10 @@ fn link_verified_blob(
         actual.is_file() && actual.dev() == metadata.dev() && actual.ino() == metadata.ino(),
         "seed blob changed during linking"
     );
+    store.inner.remove_alternate_blob(id, expected_encoding)?;
     fs::rename(link, &destination)?;
-    publication.directories.insert(directory.to_owned());
+    publication.uncommitted.0.push(destination);
     publication.changed.push(id);
     publication.allocations.push((id, None));
-    // Also persist the newly created shard's name at the parent.
-    store
-        .inner
-        .dirty_blob_directory
-        .store(true, std::sync::atomic::Ordering::Relaxed);
     allocation::bytes(&actual)
 }

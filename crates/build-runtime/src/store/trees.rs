@@ -595,18 +595,9 @@ impl TreeLease {
     ///
     /// # Errors
     /// Returns an error for undeclared content, invalid payload or storage failure.
-    pub(crate) fn open_physical(&self, id: ContentId) -> Result<(File, crate::BlobEncoding)> {
+    pub fn open_physical(&self, id: ContentId) -> Result<(File, crate::BlobEncoding)> {
         let (reader, encoding) = self.inner.open_declared(&self.blobs, id)?;
         Ok((reader.into_file(), encoding))
-    }
-
-    /// The immutable physical CAS encoding of a declared tree blob.
-    ///
-    /// # Errors
-    /// Returns an error for undeclared content or missing index metadata.
-    pub fn physical_encoding(&self, id: ContentId) -> Result<crate::BlobEncoding> {
-        ensure!(self.blobs.contains_key(&id), "undeclared tree content");
-        self.inner.blob_encoding(id)
     }
 
     /// Open decoded content as an owned reader. The file descriptor remains
