@@ -321,6 +321,12 @@ for path in /usr/local/libexec/sccache-bin/sccache \
     [[ -e $path ]] || { printf 'Missing managed component: %s\n' "$path" >&2; exit 69; }
     mounts+=(--mount "type=bind,src=$path,dst=$path,readonly")
 done
+# Stock Cargo's fix proxy only invokes its workspace wrapper. These
+# distinct names select the managed rustc/Clippy route from the same
+# installed router inode without a second compiler daemon.
+for path in /usr/local/libexec/sccache-fix-rustc /usr/local/libexec/sccache-fix-clippy; do
+    mounts+=(--mount "type=bind,src=/usr/local/libexec/sccache-client,dst=$path,readonly")
+done
 mounts+=(--mount "type=bind,src=$(dirname "$update_state"),dst=/etc/sccache/update-state,readonly"
          --mount "type=bind,src=/run/sccache-shared,dst=/run/sccache-shared,readonly"
          --mount "type=bind,src=$profile_tool,dst=/usr/local/bin/sccache-runtime-profile,readonly")

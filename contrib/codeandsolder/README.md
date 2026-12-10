@@ -4,7 +4,7 @@ These are the source-of-truth copies of the machine-wide Cargo/sccache wrappers,
 
 ## Contract
 
-- `cargo-wrapper` invokes the native Linux sccache launcher with `--cargo-final` and passes Cargo arguments unchanged. The launcher uses the unmodified upstream Cargo selected by rustup, and leases a unique temporary build directory via Cargo's standard `CARGO_BUILD_BUILD_DIR` workspace template. Final Cargo target-directory semantics remain unchanged. An explicit standard `CARGO_BUILD_BUILD_DIR` is respected instead of creating a per-command lease; the caller owns its lifetime and cleanup (for example, one multi-command CI transaction). Explicit command-line Cargo configuration also takes precedence. Use `sccache --cargo-all -- <Cargo arguments>` for normal persistent intermediate retention and project build-dir configuration. Neither explicit directory selection changes the mandatory remote compiler routing.
+- `cargo-wrapper` invokes the native Linux sccache launcher with `--cargo-final` and preserves Cargo arguments except for the stock fix proxy adapter. The launcher uses the unmodified upstream Cargo selected by rustup, and leases a unique temporary build directory via Cargo's standard `CARGO_BUILD_BUILD_DIR` workspace template. Final Cargo target-directory semantics remain unchanged. An explicit standard `CARGO_BUILD_BUILD_DIR` is respected instead of creating a per-command lease; the caller owns its lifetime and cleanup (for example, one multi-command CI transaction). Explicit command-line Cargo configuration also takes precedence. Use `sccache --cargo-all -- <Cargo arguments>` for normal persistent intermediate retention and project build-dir configuration. Neither explicit directory selection changes the mandatory remote compiler routing. Stock Cargo fix uses a managed workspace router because its primary-unit fix proxy otherwise bypasses the outer RUSTC_WRAPPER. The launcher projects Clippy fix into Cargo fix with its selected Clippy lint arguments; Cargo applies the edits locally, but compiler invocations still use the same managed cache. Runtime dependency discovery uses the equivalent read-only check graph.
 - The scratch lease is held across the Cargo process tree and reclaimed after exit or on a subsequent invocation after an interrupted build. Physical paths need not be deterministic: the distributed compiler maps the actual output tree to canonical paths. External Cargo subcommands inherit the standard build-dir configuration.
 - Configure upstream Cargo's `build.jobs` (site default 16) and managed `rustc-wrapper` in Cargo configuration. The launcher does not alter Cargo's resolver, explicit job settings or inherited jobserver. Remove the fork-only `ephemeral-intermediates` setting when migrating hosts.
 - `rustup-wrapper` routes `rustup run <toolchain> cargo ...` to the site Cargo launcher; non-Cargo commands remain ordinary rustup behavior.
@@ -63,13 +63,15 @@ The live paths are:
 /usr/local/bin/cargo
 /usr/local/bin/rustup
 /usr/local/libexec/sccache-client
+/usr/local/libexec/sccache-fix-rustc -> sccache-client
+/usr/local/libexec/sccache-fix-clippy -> sccache-client
 /usr/local/bin/sccache -> ../libexec/sccache-client
 /usr/local/libexec/sccache-cmake-launcher
 /etc/sccache/wrapper.conf
 /usr/local/libexec/sccache-release-update
 ```
 
-Install atomically as root after validating these repository copies. Install the tracked `wrapper.conf` as the host-specific configuration (change endpoint/service settings explicitly on TCP-only hosts). Do not install the new wrapper until the matching binary supports no-autostart. Keep the prior live files as timestamped backups; binary rollouts are handled by the tracked `sccache-release-update`.
+Install atomically as root after validating these repository copies. The fix workspace aliases select the corresponding router mode; the managed runtime binds the installed router under both names directly. Install the tracked `wrapper.conf` as the host-specific configuration (change endpoint/service settings explicitly on TCP-only hosts). Do not install the new wrapper until the matching binary supports no-autostart. Keep the prior live files as timestamped backups; binary rollouts are handled by the tracked `sccache-release-update`.
 
 ## Generation-aware update provisioning
 

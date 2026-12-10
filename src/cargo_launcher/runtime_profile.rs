@@ -1,7 +1,9 @@
 //! Stock Cargo unit-graph adapter for runtime package discovery.
 mod run;
+#[cfg(test)]
+mod test_support;
 
-use super::cargo_command;
+use super::{cargo_command, command_index, fix::FixInvocation};
 #[cfg(test)]
 use crate::runtime_requirements::DECLARATION;
 use crate::runtime_requirements::{
@@ -104,7 +106,7 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
     let mut common = Vec::new();
     let mut manifest = Vec::new();
     let mut features = Vec::new();
-    let mut command = None;
+    let command = args.get(command_index(args)?)?.to_str()?;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         let value = arg.to_str()?;
@@ -113,7 +115,7 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
         }
         if matches!(
             value,
-            "--help" | "-h" | "--version" | "-V" | "--list" | "--unit-graph"
+            "--help" | "-h" | "--version" | "-V" | "--list" | "--unit-graph" | "--explain"
         ) {
             return None;
         }
@@ -135,11 +137,11 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
             index += 1;
             continue;
         }
-        if matches!(value, "-C" | "--manifest-path" | "--config" | "-Z") {
+        if matches!(value, "-C" | "--manifest-path" | "-m" | "--config" | "-Z") {
             let operand = args.get(index + 1)?;
             if value == "-C" {
                 prefix.extend([arg.clone(), operand.clone()]);
-            } else if value == "--manifest-path" {
+            } else if matches!(value, "--manifest-path" | "-m") {
                 manifest.extend([arg.clone(), operand.clone()]);
             } else {
                 common.extend([arg.clone(), operand.clone()]);
@@ -152,7 +154,7 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
             index += 1;
             continue;
         }
-        if value.starts_with("--manifest-path=") {
+        if value.starts_with("--manifest-path=") || value.starts_with("-m") {
             manifest.push(arg.clone());
             index += 1;
             continue;
@@ -165,12 +167,8 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
             index += 1;
             continue;
         }
-        if command.is_none() && !value.starts_with('-') {
-            command = Some(value);
-        }
         index += 1;
     }
-    let command = command?;
     if !matches!(
         command,
         "build"
@@ -335,7 +333,7 @@ fn resolve_project_directory(directories: &[OsString], manifest: Option<&Path>) 
 /// Run arguments after the first positional operand are application arguments,
 /// even without an explicit `--` delimiter.
 pub(super) fn project_directory(args: &[OsString]) -> Result<i32> {
-    let directory = if let Some(index) = run::command_index(args)
+    let directory = if let Some(index) = command_index(args)
         && matches!(args[index].to_str(), Some("run" | "r"))
     {
         run::project_directory(args, index)?
@@ -378,15 +376,20 @@ pub(super) fn project_directory(args: &[OsString]) -> Result<i32> {
     Ok(0)
 }
 
+fn plan(args: &[OsString], run_index: Option<usize>) -> Result<Option<Discovery>> {
+    if let Some(index) = run_index {
+        run::plan(args, index)
+    } else if let Some(fix) = FixInvocation::parse(args)? {
+        Ok(discovery_args(&fix.graph_args()))
+    } else {
+        Ok(discovery_args(args))
+    }
+}
+
 pub(super) fn run(args: &[OsString]) -> Result<i32> {
     let run_index =
-        run::command_index(args).filter(|&index| matches!(args[index].to_str(), Some("run" | "r")));
-    let discovery = if let Some(index) = run_index {
-        run::plan(args, index)?
-    } else {
-        discovery_args(args)
-    };
-    if let Some(discovery) = discovery {
+        command_index(args).filter(|&index| matches!(args[index].to_str(), Some("run" | "r")));
+    if let Some(discovery) = plan(args, run_index)? {
         let graph: Graph = json(discovery.graph)?;
         if run_index.is_some() {
             ensure!(
@@ -519,6 +522,68 @@ mod tests {
                 .into_iter()
                 .collect::<BTreeSet<_>>()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fix_discovery_preserves_dependencies_without_editing_sources() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        test_support::fixture(root)?;
+        let manifest = root.join("app/Cargo.toml");
+        let body = fs::read_to_string(&manifest)?.replace("2024", "2021");
+        fs::write(&manifest, &body)?;
+        let source = root.join("app/src/main.rs");
+        let original = "fn main() { let mut value = 1; }";
+        fs::write(&source, original)?;
+        for (command, options, expected) in [
+            ("fix", vec!["--bin=app", "--allow-dirty"], vec![]),
+            (
+                "fix",
+                vec!["--edition", "--allow-dirty"],
+                vec!["libdev-dev"],
+            ),
+            ("fix", vec!["--edition", "--bin=app"], vec![]),
+            (
+                "fix",
+                vec!["--all-targets", "-Zavoid-dev-deps"],
+                vec!["libdev-dev"],
+            ),
+            (
+                "clippy",
+                vec![
+                    "--fix",
+                    "--workspace",
+                    "--all-targets",
+                    "--all-features",
+                    "--allow-dirty",
+                    "--no-deps",
+                    "--",
+                    "-Wclippy::let_and_return",
+                ],
+                vec!["libdev-dev", "liboptional-dev"],
+            ),
+        ] {
+            let args = test_support::request(root, command, &options)?;
+            let discovery = plan(&args, None)?.context("expected fix discovery plan")?;
+            let graph: Graph = json(discovery.graph)?;
+            let metadata = inventory(
+                &graph,
+                discovery.metadata,
+                &discovery.features,
+                &host_platform(&args)?,
+            )?;
+            assert_eq!(
+                collect(&graph, &metadata, configuration(discovery.config)?.as_ref())?,
+                expected
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>(),
+                "{command} {options:?}",
+            );
+            assert_eq!(fs::read_to_string(&manifest)?, body);
+            assert_eq!(fs::read_to_string(&source)?, original);
+        }
         Ok(())
     }
 
