@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Materialize the exact standalone source consumed by build and lock maintenance.
+set -euo pipefail
+[[ $# == 2 ]] || { echo 'Usage: prepare-source RUST_SOURCE_CHECKOUT ABSENT_SOURCE_DIRECTORY' >&2; exit 64; }
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+repo=$(cd -- "$here/../../.." && pwd -P)
+rust=$(realpath -e -- "$1")
+source=$(realpath -m -- "$2")
+revision=$("$here/revision")
+[[ $(git -C "$rust" rev-parse HEAD) == "$revision" ]]
+mkdir -- "$source"
+git -C "$rust" archive "$revision" src/tools/clippy | tar -xf - -C "$source"
+(cd "$source"; git apply --check "$here/driver.patch"; git apply "$here/driver.patch")
+source_dir="$source/src/tools/clippy"
+cp -- "$repo/crates/rust-build/src/metadata/clippy_input.rs" "$source_dir/clippy_lints/src/cargo/native_metadata.rs"
+cp -- "$here/Cargo.lock" "$source_dir/Cargo.lock"
