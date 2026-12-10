@@ -36,6 +36,8 @@ mod observation;
 mod package;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 mod peer_delivery;
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+pub use peer_delivery::RetainedFile;
 #[cfg(all(target_os = "linux", feature = "native-store", feature = "dist-server"))]
 mod replica;
 #[cfg(all(target_os = "linux", feature = "native-store", feature = "dist-server"))]
@@ -303,6 +305,8 @@ pub struct NativeCacheClient {
     metadata_limit: u64,
     timeout: Duration,
     action: Option<action::ActionControl>,
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    retained_reads: std::sync::Arc<peer_delivery::RetainedReads>,
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     recovery: Option<std::sync::Arc<recovery::Recovery>>,
 
@@ -338,6 +342,8 @@ impl NativeCacheClient {
             metadata_limit,
             timeout,
             action: None,
+            #[cfg(all(target_os = "linux", feature = "native-store"))]
+            retained_reads: std::sync::Arc::default(),
             #[cfg(all(target_os = "linux", feature = "dist-client"))]
             recovery: None,
 
@@ -1434,8 +1440,8 @@ impl NativeCacheClient {
     /// # Errors
     /// No available owner or invalid content.
     #[cfg(all(target_os = "linux", feature = "native-store"))]
-    pub fn download_retained(&self, group: Ticket, blob: BlobRef) -> Result<File> {
-        self.download_owner("retain_sources", group, blob)
+    pub fn download_retained(&self, group: Ticket, blob: BlobRef) -> Result<RetainedFile> {
+        crate::http_client::io_runtime()?.block_on(self.download_retained_async(group, blob))
     }
 
     /// Report a failed compilation without publishing any shared result.
@@ -1517,9 +1523,9 @@ impl NativeCacheClient {
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
-    fn download_owner(&self, operation: &str, ticket: Ticket, blob: BlobRef) -> Result<File> {
+    fn download_owner(&self, ticket: Ticket, blob: BlobRef) -> Result<File> {
         let file = crate::http_client::io_runtime()?.block_on(self.download_owner_file(
-            operation,
+            peer_delivery::OwnerRead::Result,
             ticket,
             blob,
             None,
@@ -1542,7 +1548,7 @@ impl NativeCacheClient {
         blob: BlobRef,
         mut destination: impl Write,
     ) -> Result<()> {
-        let mut file = self.download_owner("blob_sources", ticket, blob)?;
+        let mut file = self.download_owner(ticket, blob)?;
         io::copy(&mut file, &mut destination)?;
         Ok(())
     }
