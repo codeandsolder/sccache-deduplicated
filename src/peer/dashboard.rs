@@ -12,7 +12,10 @@ use sccache_dashboard::{
 };
 
 use super::{JobDetail, Scheduler, ServerDetails};
-use sccache::dist::{self, JobId, ServerId};
+use sccache::{
+    build_runtime::wire::NativeJobPhase,
+    dist::{self, JobId, ServerId},
+};
 
 // Keep only bounded, human-facing labels. Never retain argv, environment,
 // authorization, or absolute paths in the dashboard's job roster.
