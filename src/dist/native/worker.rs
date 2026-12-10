@@ -5,14 +5,12 @@
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
+use tokio_util::sync::CancellationToken;
 
 mod dependency;
 
@@ -53,14 +51,10 @@ impl TransferSlots {
     }
 
     async fn acquire(&self, check: &LeaseCheck<'_>) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        let mut acquire = std::pin::pin!(Arc::clone(&self.permits).acquire_owned());
-        loop {
-            check()?;
-            tokio::select! {
-                permit = &mut acquire => return Ok(permit?),
-                () = tokio::time::sleep(Duration::from_millis(50)) => {}
-            }
-        }
+        check()?;
+        let permit = Arc::clone(&self.permits).acquire_owned().await?;
+        check()?;
+        Ok(permit)
     }
 }
 
@@ -310,7 +304,7 @@ impl NativeCacheClient {
         use crate::dist::cluster_routes::Transfer;
         use sccache_cluster_identity::Role;
         for (&peer, routes) in &discovery.routes {
-            self.routes.prime(peer, Role::Worker, routes);
+            self.routes.prime(peer, Role::Node, routes);
         }
         let mut best = BTreeMap::new();
         for archive in discovery.catalog.archives() {
@@ -325,7 +319,7 @@ impl NativeCacheClient {
                         .routes
                         .delivery_routes(
                             owner,
-                            Role::Worker,
+                            Role::Node,
                             routes,
                             Transfer::DownloadWire(archive.blob.size),
                         )
@@ -449,12 +443,6 @@ impl NativeCacheClient {
             "invalid native original archive offer"
         );
         let retained = matches!(&offer.route, PackageRoute::Retained(_));
-        let cancelled = async {
-            loop {
-                check()?;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        };
         let length = ArchiveLength::Exact(metadata.source.size);
         let prepared = store
             .await_package(
@@ -462,7 +450,7 @@ impl NativeCacheClient {
                 length,
                 limits,
                 deadline,
-                cancelled,
+                std::future::pending(),
             )
             .await?;
         check()?;
@@ -608,6 +596,7 @@ impl NativeCacheClient {
         let result = super::wait_for_worker_phase(
             (deadline, &|| lease.check()),
             "input staging",
+            lease.interrupted(),
             Box::pin(staging),
         )
         .await;
@@ -682,6 +671,7 @@ impl NativeCacheClient {
             super::wait_for_worker_phase(
                 (deadline, lease_check),
                 "incremental predecessor discovery",
+            lease.interrupted(),
                 Box::pin(self.control_with_timeout_async::<_, Vec<crate::build_runtime::IncrementalPredecessor>>(
                     "incremental_observe", &ticket, budget.min(self.timeout),
                 )),
@@ -689,6 +679,7 @@ impl NativeCacheClient {
             super::wait_for_worker_phase(
                 (deadline, lease_check),
                 "incremental seed delivery",
+            lease.interrupted(),
                 Box::pin(self.prepare_incremental_seed(ticket, identity, store, delivery, (deadline, check))),
             ),
         );
@@ -748,15 +739,11 @@ impl NativeCacheClient {
         if let Some(tree) = cached {
             return Ok((tree, true));
         }
-        let cancelled = async {
-            loop {
-                check()?;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        };
-        Box::pin(store.acquire_tree(id, deadline, cancelled, || {
-            self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
-        }))
+        Box::pin(
+            store.acquire_tree(id, deadline, std::future::pending(), || {
+                self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
+            }),
+        )
         .await
     }
 
@@ -825,8 +812,9 @@ impl NativeCacheClient {
         mut prepared: PreparedExecution,
         measured: MeasuredExecution,
         transport: Option<&PackageTransportTracker>,
-        check: &LeaseCheck<'_>,
+        lease: &WorkerLease,
     ) -> Result<CapturedExecution> {
+        let check = &|| lease.check();
         let ExecutionContext { ticket, .. } = context;
         let MeasuredExecution {
             captured,
@@ -846,6 +834,7 @@ impl NativeCacheClient {
         super::wait_for_worker_phase(
             (deadline, check),
             "result publication",
+            lease.interrupted(),
             Box::pin(async {
                 // Compilation has finished. Publication needs the result descriptors,
                 // not leases over the compiler's input closure.
@@ -936,14 +925,10 @@ async fn pin_worker_inputs(
     transport: &PackageTransportTracker,
     check: &LeaseCheck<'_>,
 ) -> Result<ResidentInputs> {
-    let mut acquire = std::pin::pin!(Arc::clone(&transport.resident_slots).acquire_owned());
-    let permit = loop {
-        check()?;
-        tokio::select! {
-            permit = &mut acquire => break permit?,
-            () = tokio::time::sleep(Duration::from_millis(50)) => {}
-        }
-    };
+    check()?;
+    let permit = Arc::clone(&transport.resident_slots)
+        .acquire_owned()
+        .await?;
     check()?;
     let store = store.clone();
     let trees = request.input_trees.clone();
@@ -1009,7 +994,7 @@ fn compile(
     inputs: &[Arc<TreeLease>],
     check: &LeaseCheck<'_>,
     observer: crate::build_runtime::ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
-    continuation: (&NativeCacheClient, WorkerDelivery<'_>),
+    continuation: (&WorkerLease, WorkerDelivery<'_>),
 ) -> Result<MeasuredExecution> {
     let _permit = queue.map(|queue| queue.acquire(check)).transpose()?;
     let started = Instant::now();
@@ -1053,7 +1038,7 @@ struct WorkerLease {
     client: NativeCacheClient,
     ticket: Ticket,
     renewals: Option<super::renewal::Renewal>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: CancellationToken,
     armed: bool,
 }
 
@@ -1064,7 +1049,7 @@ impl WorkerLease {
         spec: &ExecutionSpec,
         deadline: Instant,
         interval: Duration,
-        cancelled: Arc<AtomicBool>,
+        cancelled: CancellationToken,
     ) -> Result<Self> {
         let mut lease = Self {
             client,
@@ -1076,37 +1061,17 @@ impl WorkerLease {
         // Verification is the delegation barrier: the scheduler cannot
         // authorize this worker until its assignment RPC has returned and
         // the session has installed the delegated publisher.
-        let check = || {
-            ensure!(
-                !lease.cancelled.load(Ordering::Acquire),
-                "native worker assignment cancelled"
-            );
-            Ok(())
-        };
-        let request = super::ExecutionRequest {
-            ticket,
-            spec: spec.clone(),
-        };
-        let result = super::wait_for_worker_phase(
-            (deadline, &check),
-            "assignment authorization",
-            Box::pin(async {
-                super::retry_staging_control(
-                    (deadline, &check),
-                    lease
-                        .client
-                        .timeout
-                        .min(sccache_timing::timeouts().cluster_control()),
-                    |timeout| {
-                        lease
-                            .client
-                            .control_with_timeout_async("verify", &request, timeout)
-                    },
-                )
-                .await?;
-                super::renewal::Renewal::start(lease.client.clone(), ticket, interval)
-            }),
-        )
+        let result = async {
+            tokio::select! {
+                biased;
+                () = lease.cancelled.cancelled() => anyhow::bail!("native worker assignment cancelled"),
+                result = lease.client.await_delegation(ticket, spec, deadline.saturating_duration_since(Instant::now())) => result?,
+            }
+            lease.check_cancellation()?;
+            let renewals = super::renewal::Renewal::start(lease.client.clone(), ticket, interval)?;
+
+            Ok(renewals)
+        }
         .await;
         match result {
             Ok(renewals) => {
@@ -1120,15 +1085,31 @@ impl WorkerLease {
         }
     }
 
-    fn check(&self) -> Result<()> {
+    fn check_cancellation(&self) -> Result<()> {
         ensure!(
-            !self.cancelled.load(Ordering::Acquire),
+            !self.cancelled.is_cancelled(),
             "native worker assignment cancelled"
         );
+        Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
+        self.check_cancellation()?;
         self.renewals
             .as_ref()
             .context("native worker lease already finished")?
             .check()
+    }
+
+    async fn interrupted(&self) -> anyhow::Error {
+        let Some(renewals) = self.renewals.as_ref() else {
+            return anyhow::anyhow!("native worker lease already finished");
+        };
+        tokio::select! {
+            biased;
+            () = self.cancelled.cancelled() => anyhow::anyhow!("native worker assignment cancelled"),
+            error = renewals.interrupted() => error,
+        }
     }
 
     fn start_early_publication(
@@ -1204,7 +1185,7 @@ pub enum WorkerInputProgress<'a> {
 
 /// Cancellation and verified-tree progress for worker-side preparation.
 pub struct WorkerPreparation<'a, A> {
-    pub cancelled: Arc<AtomicBool>,
+    pub cancelled: CancellationToken,
     pub input_blobs: crate::dist::NativeInputBlobs,
     pub on_progress: &'a mut (dyn FnMut(WorkerInputProgress<'_>) + Send),
     pub on_authorized: A,
@@ -1259,7 +1240,7 @@ impl PreparedWorker {
                 phase: on_phase,
                 early,
             },
-            (&self.lease.client, delivery),
+            (&self.lease, delivery),
         );
         // Terminal capture supersedes an unfinished early publication.
         drop(publications);
@@ -1304,9 +1285,7 @@ impl CompletedWorker {
             Ok(captured) => {
                 lease
                     .client
-                    .publish_execution(context, prepared, captured, Some(transport), &|| {
-                        lease.check()
-                    })
+                    .publish_execution(context, prepared, captured, Some(transport), &lease)
                     .await
             }
             Err(error) => Err(error),

@@ -2723,7 +2723,15 @@ where
                 self.compiler.kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
             ))
-        .then(|| effective_debug_compilation_dir(&cwd, &common_and_arch_args))
+        .then(|| {
+            effective_debug_compilation_dir(
+                self.compiler.kind(),
+                self.compiler.version().as_deref(),
+                parsed_args.language,
+                &cwd,
+                &common_and_arch_args,
+            )
+        })
         .flatten()
         .map(|directory| {
             // Cargo's canonical source path identity is realized by injected
@@ -5364,7 +5372,13 @@ fn debug_path_option(arg: &OsStr) -> bool {
     .any(|prefix| bytes.starts_with(prefix))
 }
 
-fn effective_debug_compilation_dir(cwd: &Path, args: &[OsString]) -> Option<Vec<u8>> {
+fn effective_debug_compilation_dir(
+    kind: CCompilerKind,
+    version: Option<&str>,
+    language: Language,
+    cwd: &Path,
+    args: &[OsString],
+) -> Option<Vec<u8>> {
     let mut debug_enabled = false;
     let mut clang_debug_forced = false;
     let mut clang_frontend_next = false;
@@ -5401,12 +5415,11 @@ fn effective_debug_compilation_dir(cwd: &Path, args: &[OsString]) -> Option<Vec<
         }
         for option in [b"-fdebug-prefix-map=".as_slice(), b"-ffile-prefix-map="] {
             if let Some(mapping) = arg.strip_prefix(option)
-                && let Some(separator) = mapping.iter().position(|&byte| byte == b'=')
+                && let Some((from, to)) = super::canonical_native::debug_prefix_map_operands(
+                    kind, version, language, mapping,
+                )
             {
-                maps.push((
-                    mapping[..separator].to_vec(),
-                    mapping[separator + 1..].to_vec(),
-                ));
+                maps.push((from.to_vec(), to.to_vec()));
             }
         }
     }
@@ -6894,7 +6907,15 @@ ASSEMBLE("nop");
     #[test]
     fn debug_compilation_directory_respects_effective_debug_options_and_prefix_maps() {
         let cwd = Path::new("/build/a");
-        let effective = |args: Vec<OsString>| effective_debug_compilation_dir(cwd, &args);
+        let effective = |args: Vec<OsString>| {
+            effective_debug_compilation_dir(
+                CCompilerKind::Clang,
+                Some("23"),
+                Language::C,
+                cwd,
+                &args,
+            )
+        };
         assert_eq!(effective(ovec![]), None);
         assert_eq!(effective(ovec!["-g", "-g0"]), None);
         assert_eq!(effective(ovec!["-ggdb0"]), None);
@@ -6964,7 +6985,15 @@ ASSEMBLE("nop");
     #[test]
     fn debug_compilation_directory_applies_explicit_directory_and_prefix_map_order() {
         let cwd = Path::new("/build/a");
-        let effective = |args: Vec<OsString>| effective_debug_compilation_dir(cwd, &args);
+        let effective = |args: Vec<OsString>| {
+            effective_debug_compilation_dir(
+                CCompilerKind::Clang,
+                Some("23"),
+                Language::C,
+                cwd,
+                &args,
+            )
+        };
         assert_eq!(
             effective(ovec!["-g", "-fdebug-compilation-dir=/stable"]),
             Some(b"/stable".to_vec())
@@ -7001,6 +7030,40 @@ ASSEMBLE("nop");
             ]),
             Some(b"/one/a".to_vec())
         );
+    }
+
+    #[test]
+    fn debug_coordinates_follow_the_actual_compiler_stage_delimiter() {
+        let cwd = Path::new("/build/a=b");
+        let args = ovec!["-g", "-fdebug-prefix-map=/build/a=b=/canonical"];
+        assert_eq!(
+            effective_debug_compilation_dir(
+                CCompilerKind::Gcc,
+                Some("16"),
+                Language::C,
+                cwd,
+                &args
+            ),
+            Some(b"/canonical".to_vec())
+        );
+        assert_eq!(
+            effective_debug_compilation_dir(CCompilerKind::Gcc, Some("7"), Language::C, cwd, &args),
+            Some(b"b=/canonical=b".to_vec())
+        );
+        assert_eq!(
+            effective_debug_compilation_dir(CCompilerKind::Gcc, None, Language::C, cwd, &args),
+            Some(b"/build/a=b".to_vec())
+        );
+        for (kind, language) in [
+            (CCompilerKind::Clang, Language::C),
+            (CCompilerKind::Gcc, Language::AssemblerToPreprocess),
+            (CCompilerKind::Gcc, Language::Assembler),
+        ] {
+            assert_eq!(
+                effective_debug_compilation_dir(kind, Some("16"), language, cwd, &args),
+                Some(b"b=/canonical=b".to_vec())
+            );
+        }
     }
 
     #[test]
@@ -7042,7 +7105,13 @@ ASSEMBLE("nop");
             let mut flags = parsed.common_args;
             flags.extend(parsed.arch_args);
             assert_eq!(
-                effective_debug_compilation_dir(Path::new("/build/a"), &flags),
+                effective_debug_compilation_dir(
+                    kind,
+                    Some("16"),
+                    Language::C,
+                    Path::new("/build/a"),
+                    &flags
+                ),
                 Some(b"/virtual".to_vec()),
             );
         }

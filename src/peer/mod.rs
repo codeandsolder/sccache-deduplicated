@@ -179,7 +179,7 @@ fn package_client(client_config: &Path) -> Result<sccache::dist::native::NativeC
             .scheduler_url
             .context("scheduler endpoint required")?
             .to_url(),
-        sccache_cluster_identity::Role::Client,
+        sccache_cluster_identity::Role::Node,
         move || Ok(token.clone()),
     )?;
     NativeCacheClient::new(
@@ -353,6 +353,7 @@ unsafe fn run(command: Command) -> Result<i32> {
         } => audit_index(&index, schema.as_deref(), &without, action_key.as_deref()),
         Command::ClusterInit { directory } => cluster_init(&directory),
         Command::ClusterId { directory } => cluster_id(&directory),
+        Command::ClusterMigrateRegistry { directory } => migrate_registry(&directory),
         Command::ClusterRevoke { directory, peer } => cluster_revoke(&directory, peer),
         Command::ClusterStatus {
             client_config,
@@ -373,6 +374,16 @@ unsafe fn run(command: Command) -> Result<i32> {
         // SAFETY: fresh executable startup transfers the inherited descriptors.
         Command::Node(command) => unsafe { node::run(command) },
     }
+}
+
+fn migrate_registry(directory: &Path) -> Result<i32> {
+    anyhow::ensure!(
+        directory.is_absolute(),
+        "cluster directory must be absolute"
+    );
+    let migrated = sccache_cluster_identity::Registry::migrate(&directory.join("registry.bin"))?;
+    println!("migrated={migrated}");
+    Ok(0)
 }
 
 fn migrate_config(config: &Path, role: PeerConfigRole) -> Result<i32> {
@@ -727,10 +738,18 @@ fn cluster_status_with_config(
             .scheduler_url
             .context("scheduler endpoint required")?
             .to_url(),
-        Role::Client,
+        Role::Node,
         move || Ok(token.clone()),
     )?;
-    let routes = dist::cluster::ClusterRoutes::for_peer(std::sync::Arc::clone(&peer));
+    cluster_status_with_peer(&peer, maintenance)
+}
+
+fn cluster_status_with_peer(
+    peer: &Arc<sccache_cluster_identity::PeerCredentials>,
+    maintenance: bool,
+) -> Result<i32> {
+    use sccache_cluster_identity::Role;
+    let routes = dist::cluster::ClusterRoutes::for_peer(std::sync::Arc::clone(peer));
     let transport = routes.endpoint(
         peer.scheduler_id(),
         Role::Scheduler,
@@ -791,8 +810,8 @@ unsafe fn start_scheduler(
         cluster_directory,
         dashboard,
         public_addr,
-        client_auth,
-        server_auth,
+        node_token_auth,
+        node_identity_auth,
         maintenance_drain_file,
         native_cache,
         cas_codec,
@@ -800,34 +819,40 @@ unsafe fn start_scheduler(
     } = config;
 
     sccache::config::configure_timeouts(timeouts.as_ref())?;
-    let check_client_auth: Box<dyn dist::http::ClientAuthCheck> = match client_auth {
-        scheduler_config::ClientAuth::Insecure => Box::new(token_check::EqCheck::new(
-            INSECURE_DIST_CLIENT_TOKEN.to_owned(),
-        )),
-        scheduler_config::ClientAuth::Token { token } => Box::new(token_check::EqCheck::new(token)),
-        scheduler_config::ClientAuth::JwtValidate {
-            audience,
-            issuer,
-            jwks_url,
-        } => Box::new(
-            token_check::ValidJWTCheck::new(audience, issuer, &jwks_url)
-                .context("Failed to create a checker for valid JWTs")?,
-        ),
-        scheduler_config::ClientAuth::ProxyToken { url, cache_secs } => {
-            Box::new(token_check::ProxyTokenCheck::new(&url, cache_secs)?)
-        }
-    };
+    let check_client_auth = node_token_auth
+        .map(|auth| -> Result<Box<dyn dist::http::ClientAuthCheck>> {
+            Ok(match auth {
+                scheduler_config::NodeTokenAuth::Insecure => Box::new(token_check::EqCheck::new(
+                    INSECURE_DIST_CLIENT_TOKEN.to_owned(),
+                )),
+                scheduler_config::NodeTokenAuth::Token { token } => {
+                    Box::new(token_check::EqCheck::new(token))
+                }
+                scheduler_config::NodeTokenAuth::JwtValidate {
+                    audience,
+                    issuer,
+                    jwks_url,
+                } => Box::new(
+                    token_check::ValidJWTCheck::new(audience, issuer, &jwks_url)
+                        .context("Failed to create a checker for valid JWTs")?,
+                ),
+                scheduler_config::NodeTokenAuth::ProxyToken { url, cache_secs } => {
+                    Box::new(token_check::ProxyTokenCheck::new(&url, cache_secs)?)
+                }
+            })
+        })
+        .transpose()?;
 
-    let check_server_auth: dist::http::ServerAuthCheck = match server_auth {
-        scheduler_config::ServerAuth::Insecure => {
+    let check_server_auth: dist::http::ServerAuthCheck = match node_identity_auth {
+        scheduler_config::NodeIdentityAuth::Insecure => {
             warn!("Scheduler starting with DANGEROUSLY_INSECURE server authentication");
             let token = INSECURE_DIST_SERVER_TOKEN;
             Box::new(move |server_token| check_server_token(server_token, token))
         }
-        scheduler_config::ServerAuth::Token { token } => {
+        scheduler_config::NodeIdentityAuth::Token { token } => {
             Box::new(move |server_token| check_server_token(server_token, &token))
         }
-        scheduler_config::ServerAuth::JwtHS256 { secret_key } => {
+        scheduler_config::NodeIdentityAuth::JwtHS256 { secret_key } => {
             let secret_key = BASE64_URL_SAFE_ENGINE
                 .decode(secret_key)
                 .context("Secret key base64 invalid")?;
@@ -893,6 +918,21 @@ fn worker_bootstrap_token(
 }
 
 #[cfg(target_os = "linux")]
+fn open_worker_peer(
+    cluster: sccache_cluster_identity::PeerConfig,
+    scheduler_url: &sccache::config::HTTPUrl,
+    scheduler_auth: server_config::SchedulerAuth,
+) -> Result<Arc<sccache_cluster_identity::PeerCredentials>> {
+    let server_id = sccache_cluster_identity::open_identity(&cluster)?.id()?;
+    dist::cluster::open_peer(
+        cluster,
+        &scheduler_url.to_url(),
+        sccache_cluster_identity::Role::Node,
+        move || worker_bootstrap_token(server_id, &scheduler_auth),
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn worker_server(config: server_config::Config) -> Result<dist::http::Server<NativeDispatcher>> {
     let server_config::Config {
         timeouts: _,
@@ -907,20 +947,11 @@ fn worker_server(config: server_config::Config) -> Result<dist::http::Server<Nat
         traces: _,
     } = config;
 
-    let server_id = sccache_cluster_identity::open_identity(&cluster)?.id()?;
-
-    let peer = dist::cluster::open_peer(
-        cluster,
-        &scheduler_url.to_url(),
-        sccache_cluster_identity::Role::Worker,
-        move || worker_bootstrap_token(server_id, &scheduler_auth),
-    )?;
+    let peer = open_worker_peer(cluster, &scheduler_url, scheduler_auth)?;
+    let cores = native_worker.execution_cores();
     let transport = dist::cluster::PeerTransport::new(peer);
     let worker = NativeWorker::new(native_worker, transport.clone())?;
-    let queue = Arc::new(dist::execution_queue::ExecutionQueue::new(
-        std::num::NonZeroUsize::new(sccache::util::num_cpus())
-            .unwrap_or(std::num::NonZeroUsize::MIN),
-    ));
+    let queue = Arc::new(dist::execution_queue::ExecutionQueue::new(cores));
     let server = NativeDispatcher::new(worker, queue)?;
     let worker_name = dist_worker_name()?;
     dist::http::Server::new(
@@ -1066,7 +1097,7 @@ impl CompletedJobAcks {
         use sccache::build_runtime::wire::NativeJobPhase;
         self.prune(now);
         // A known completed reservation may still have a replayable terminal
-        // response on the worker. Preserve occupancy but never charge CPU
+        // response on the worker. Never charge occupancy or CPU
         // work from a snapshot captured before its completion.
         for &(id, server, completed) in &self.recent {
             if server == owner && queue.jobs.contains_key(&id) {
@@ -1100,6 +1131,7 @@ pub struct Scheduler {
     maintenance_drain_file: Option<PathBuf>,
     maintenance_frozen: std::sync::atomic::AtomicBool,
     queue_changed: tokio::sync::Notify,
+    worker_mesh: std::sync::OnceLock<Arc<sccache_cluster_identity::mesh::Mesh>>,
     // Serialize competing reservations, not worker-state updates.
     // Queue contenders asynchronously before taking a forecast snapshot.
     placement_slot: Arc<tokio::sync::Semaphore>,
@@ -1130,6 +1162,7 @@ struct ServerDetails {
     // the state and unclaimed timeout are owned exclusively by JobDetail.
     jobs_assigning: HashMap<JobId, Instant>,
     last_seen: Instant,
+    visibility: Option<(ServerId, Arc<sccache_cluster_identity::mesh::Mesh>)>,
     last_error: Option<Instant>,
     cpu_capacity: f64,
     server_nonce: ServerNonce,
@@ -1140,6 +1173,7 @@ struct ServerDetails {
 }
 
 struct BlobSourceCandidate {
+    local: bool,
     id: ServerId,
     nonce: ServerNonce,
     seen: Instant,
@@ -1217,8 +1251,11 @@ impl ServerDetails {
     }
 
     fn native_headroom(&self) -> usize {
-        // Stop placing new work on a silent peer well before destroying its active jobs.
-        if self.last_seen.elapsed() > sccache_timing::timeouts().cluster_assignment_freshness() {
+        if self.last_seen.elapsed() > sccache_timing::timeouts().cluster_assignment_freshness()
+            || self.visibility.as_ref().is_some_and(|(id, mesh)| {
+                !mesh.peer_visible(*id, sccache_cluster_identity::Role::Node)
+            })
+        {
             return 0;
         }
         // A failed assignment requires a fresh heartbeat and one successful
@@ -1240,17 +1277,6 @@ impl ServerDetails {
             available
         }
     }
-}
-
-fn eligible_blob_source(
-    peer: ServerId,
-    requester: Option<ServerId>,
-    recipient: sccache::build_runtime::wire::BlobRecipient,
-    producer: Option<ServerId>,
-) -> bool {
-    Some(peer) != requester
-        || (producer == Some(peer)
-            && matches!(recipient, sccache::build_runtime::wire::BlobRecipient::Worker(receiver) if receiver == peer))
 }
 
 impl Scheduler {
@@ -1291,6 +1317,7 @@ impl Scheduler {
             maintenance_drain_file,
             maintenance_frozen: std::sync::atomic::AtomicBool::new(false),
             queue_changed: tokio::sync::Notify::new(),
+            worker_mesh: std::sync::OnceLock::new(),
             placement_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             jobs: Mutex::new(BTreeMap::new()),
             servers: Mutex::new(HashMap::new()),
@@ -1300,6 +1327,33 @@ impl Scheduler {
         }
     }
 
+    fn reconcile_worker_report(
+        &self,
+        details: &mut ServerDetails,
+        jobs: &mut BTreeMap<JobId, JobDetail>,
+        server: ServerId,
+        active: &[JobId],
+        now: Instant,
+    ) -> Result<HeartbeatServerResult> {
+        details.apply_milestones(now);
+        self.completed_acks
+            .lock()
+            .map_err(|_| anyhow::anyhow!("completion acknowledgment mutex poisoned"))?
+            .reconcile_native_queue(
+                server,
+                &mut details.capabilities.native_placement.queue,
+                now,
+            );
+        details.recent_residency.reap(now);
+        reconcile_stale_assignments(details, jobs, server, active, now);
+        let mut assigned_job_ids: Vec<_> = details.jobs_assigned.keys().copied().collect();
+        assigned_job_ids.sort_unstable();
+        Ok(HeartbeatServerResult {
+            is_new: false,
+            assigned_job_ids,
+        })
+    }
+
     fn is_draining(&self) -> bool {
         self.maintenance_frozen.load(Ordering::Acquire)
     }
@@ -1307,6 +1361,36 @@ impl Scheduler {
     fn next_job_id(&self) -> JobId {
         let job_count = self.job_count.fetch_add(1, Ordering::Relaxed) as u64;
         JobId(self.job_id_base.wrapping_add(job_count))
+    }
+
+    /// Read the live compute registration and its next possible expiry.
+    /// This is independent of currently free compiler slots.
+    fn incarnation_observation(&self) -> Result<(dist::SchedulerIncarnation, Option<Instant>)> {
+        let now = Instant::now();
+        let expiry = sccache_timing::timeouts().cluster_peer_expiry();
+        let servers = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+        let deadline = servers
+            .values()
+            .filter(|server| {
+                server.reservation_capacity() != 0
+                    && server.visibility.as_ref().is_none_or(|(id, mesh)| {
+                        mesh.peer_visible(*id, sccache_cluster_identity::Role::Node)
+                    })
+            })
+            .filter_map(|server| server.last_seen.checked_add(expiry))
+            .filter(|&deadline| deadline > now)
+            .max();
+        drop(servers);
+        Ok((
+            dist::SchedulerIncarnation {
+                epoch: self.job_id_base,
+                compute_registered: deadline.is_some(),
+            },
+            deadline,
+        ))
     }
 
     fn prune_servers(
@@ -1420,7 +1504,7 @@ fn native_capacity_failure(
 
 struct ForecastCosts {
     learned: BTreeMap<ServerId, placement::ActionCost>,
-    delivery_fractions: BTreeMap<ServerId, u64>,
+    delivery_fractions: BTreeMap<ServerId, placement::DeliveryMix>,
     estimated_result_bytes: Option<u64>,
 }
 
@@ -1513,7 +1597,7 @@ fn collect_candidates(
         let estimate = native_estimate(
             forecast,
             &native.input_blobs,
-            Peer::Worker(server_id),
+            Peer::Node(server_id),
             transfer_plan,
         );
         predictions.insert(server_id, estimate);
@@ -1568,17 +1652,26 @@ impl Scheduler {
         let delivery_fractions = learned
             .keys()
             .map(|&producer| {
+                let local = assignment
+                    .receiver
+                    .as_ref()
+                    .is_some_and(|(requester, rates)| {
+                        *requester == producer && rates.local_cas.is_some()
+                    });
                 let fraction = assignment.recompute.map_or_else(
                     || {
+                        let prior = placement::DeliveryMix::for_candidate(1_000_000, local);
                         assignment
                             .receiver
                             .as_ref()
                             .zip(assignment.delivery_profile)
-                            .map_or(1_000_000, |((requester, _), profile)| {
-                                book.delivery_fraction(*requester, producer, profile, now)
+                            .map_or(prior, |((requester, _), profile)| {
+                                book.delivery_mix(*requester, producer, profile, prior, now)
                             })
                     },
-                    |constraint| constraint.remote_fraction,
+                    |constraint| {
+                        placement::DeliveryMix::for_candidate(constraint.remote_fraction, local)
+                    },
                 );
                 (producer, fraction)
             })
@@ -1768,6 +1861,10 @@ impl Scheduler {
             class: Some(class),
             cost: prediction.map(|estimate| estimate.cost),
             milestone: None,
+            local_write_rate: placement::local_write_rate(
+                assignment.receiver.as_ref(),
+                sccache::build_runtime::Peer::Node(server_id),
+            ),
         };
         server_details.reserve(job_id, assigned);
         drop(servers);
@@ -1859,10 +1956,10 @@ impl Scheduler {
                 )) => {
                     // The admitted session owns the queued request. Do not
                     // reject work merely because the bounded worker queues
-                    // are full. Wake on a released reservation or heartbeat;
-                    // a short timer also observes the maintenance drain.
+                    // are full. Capacity, connectivity and maintenance
+                    // changes all notify this exact waiter.
                     assignment = pending;
-                    let _ = tokio::time::timeout(Duration::from_secs(1), changed).await;
+                    changed.await;
                 }
                 Err((_, NoCapacity { servers: count, .. })) => {
                     return Ok(AllocJobResult::Fail {
@@ -2195,9 +2292,8 @@ impl Scheduler {
         let candidates = servers
             .iter()
             .filter_map(|(&id, details)| {
-                if !eligible_blob_source(id, requester, recipient, producer)
-                    || !details.source_available(id, producer)
-                {
+                let local = matches!(recipient, sccache::build_runtime::wire::BlobRecipient::Node(receiver) if receiver == id);
+                if (Some(id) == requester && !local) || !details.source_available(id, producer) {
                     return None;
                 }
                 let placement = &details.capabilities.native_placement;
@@ -2229,6 +2325,7 @@ impl Scheduler {
                         sccache::build_runtime::wire::BlobRecipient::Scheduler
                     ) && requester.is_none()))
                 .then(|| BlobSourceCandidate {
+                    local,
                     id,
                     nonce: details.server_nonce.clone(),
                     seen: details.last_seen,
@@ -2529,8 +2626,9 @@ impl SchedulerIncoming for Scheduler {
             }
         }
         candidates.sort_unstable_by(|a, b| {
-            b.locality
-                .cmp(&a.locality)
+            b.local
+                .cmp(&a.local)
+                .then_with(|| b.locality.cmp(&a.locality))
                 .then_with(|| a.score.total_cmp(&b.score))
                 .then_with(|| b.rate.cmp(&a.rate))
                 .then_with(|| b.seen.cmp(&a.seen))
@@ -2627,25 +2725,17 @@ impl SchedulerIncoming for Scheduler {
                         .adopt(details.capabilities.native_placement.timing);
                 }
                 details.capabilities = capabilities;
-                details.apply_milestones(now);
-                self.completed_acks
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("completion acknowledgment mutex poisoned"))?
-                    .reconcile_native_queue(
-                        server_id,
-                        &mut details.capabilities.native_placement.queue,
-                        now,
-                    );
-                details.recent_residency.reap(now);
-
-                reconcile_stale_assignments(details, &mut jobs, server_id, active_job_ids, now);
-                let mut assigned_job_ids: Vec<_> = details.jobs_assigned.keys().copied().collect();
-                assigned_job_ids.sort_unstable();
+                let result = self.reconcile_worker_report(
+                    details,
+                    &mut jobs,
+                    server_id,
+                    active_job_ids,
+                    now,
+                )?;
+                drop(servers);
+                drop(jobs);
                 self.queue_changed.notify_waiters();
-                return Ok(HeartbeatServerResult {
-                    is_new: false,
-                    assigned_job_ids,
-                });
+                return Ok(result);
             }
             Some(ref mut details) if details.server_nonce != server_nonce => {
                 for job_id in details.jobs_assigned.keys() {
@@ -2662,6 +2752,10 @@ impl SchedulerIncoming for Scheduler {
             server_id,
             ServerDetails {
                 last_seen: Instant::now(),
+                visibility: self
+                    .worker_mesh
+                    .get()
+                    .map(|mesh| (server_id, Arc::clone(mesh))),
                 last_error: None,
                 jobs_assigned: HashMap::new(),
                 jobs_assigning: HashMap::new(),
@@ -2680,6 +2774,63 @@ impl SchedulerIncoming for Scheduler {
             is_new: true,
             assigned_job_ids: Vec::new(),
         })
+    }
+
+    fn handle_worker_queue(
+        &self,
+        server_id: ServerId,
+        nonce: &ServerNonce,
+        queue: dist::NativeQueueSnapshot,
+    ) -> Result<Option<HeartbeatServerResult>> {
+        #[cfg(feature = "scheduler-dashboard")]
+        let _dashboard_change = DashboardChange(self);
+        anyhow::ensure!(queue.valid(), "invalid worker queue observation");
+        let active = queue
+            .jobs
+            .iter()
+            .filter_map(|(&id, progress)| progress.phase.active().then_some(id))
+            .collect::<Vec<_>>();
+        let mut jobs = self
+            .jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("jobs mutex poisoned"))?;
+        let mut servers = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+        let Some(details) = servers
+            .get_mut(&server_id)
+            .filter(|details| &details.server_nonce == nonce)
+        else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            details.capabilities.native_platform.is_some() == (queue.capacity != 0),
+            "worker queue platform mismatch"
+        );
+        details.capabilities.native_placement.queue = queue;
+        let now = Instant::now();
+        details.last_seen = now;
+        let result = self.reconcile_worker_report(details, &mut jobs, server_id, &active, now)?;
+        drop(servers);
+        drop(jobs);
+        self.queue_changed.notify_waiters();
+        Ok(Some(result))
+    }
+
+    fn install_worker_visibility(
+        &self,
+        mesh: Arc<sccache_cluster_identity::mesh::Mesh>,
+    ) -> Result<()> {
+        self.worker_mesh
+            .set(mesh)
+            .map_err(|_| anyhow::anyhow!("scheduler mesh already installed"))
+    }
+
+    fn handle_topology_changed(&self) {
+        self.queue_changed.notify_waiters();
+        #[cfg(feature = "scheduler-dashboard")]
+        self.dashboard_changed();
     }
 
     fn handle_update_worker_name(
@@ -2850,6 +3001,33 @@ impl SchedulerIncoming for Scheduler {
         dashboard::snapshot(self)
     }
 
+    fn incarnation_state(&self) -> Result<dist::SchedulerIncarnation> {
+        self.incarnation_observation().map(|(state, _)| state)
+    }
+
+    async fn watch_incarnation(
+        &self,
+        known: dist::SchedulerIncarnation,
+    ) -> Result<dist::SchedulerIncarnation> {
+        loop {
+            let changed = self.queue_changed.notified();
+            tokio::pin!(changed);
+            let _ = changed.as_mut().enable();
+            let (current, deadline) = self.incarnation_observation()?;
+            if current != known {
+                return Ok(current);
+            }
+            if let Some(deadline) = deadline {
+                tokio::select! {
+                    () = &mut changed => {},
+                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {},
+                }
+            } else {
+                changed.await;
+            }
+        }
+    }
+
     fn incarnation(&self) -> u64 {
         self.job_id_base
     }
@@ -2917,6 +3095,7 @@ mod scheduler_tests {
                 compiler_slots: 4,
                 staging_slots: 16,
                 publication_slots: 16,
+                receipt_credits: 65536,
                 ..Default::default()
             },
             ..Default::default()
@@ -3091,6 +3270,76 @@ mod scheduler_tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn incarnation_watch_waits_for_compute_registration_and_expiry() -> Result<()> {
+        use std::{
+            future::{Future, poll_fn},
+            task::Poll,
+        };
+        let scheduler = Scheduler::with_job_id_base(41);
+        let empty = scheduler.incarnation_state()?;
+        assert_eq!(
+            empty,
+            dist::SchedulerIncarnation {
+                epoch: 41,
+                compute_registered: false
+            }
+        );
+        let mut pending = Box::pin(scheduler.watch_incarnation(empty));
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let origin = ServerId::from_digest([3; 32]);
+        scheduler.handle_heartbeat_server(
+            origin,
+            ServerNonce::new(),
+            0.0,
+            &[],
+            Box::new(TestJobAuthorizer),
+            dist::WorkerCapabilities {
+                native_platform: None,
+                native_placement: dist::NativePlacement::default(),
+            },
+        )?;
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let compute = ServerId::from_digest([4; 32]);
+        register_test_server(&scheduler, compute, ServerNonce::new());
+        let ready = tokio::time::timeout(Duration::from_secs(2), pending).await??;
+        assert_eq!(
+            ready,
+            dist::SchedulerIncarnation {
+                epoch: 41,
+                compute_registered: true
+            }
+        );
+        let mut pending = Box::pin(scheduler.watch_incarnation(ready));
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        {
+            let mut servers = scheduler.servers.lock().unwrap();
+            servers.get_mut(&compute).unwrap().last_seen = Instant::now()
+                .checked_sub(
+                    sccache_timing::timeouts().cluster_peer_expiry() + Duration::from_secs(1),
+                )
+                .context("fixture monotonic clock")?;
+        }
+        scheduler.handle_topology_changed();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), pending).await??,
+            empty
+        );
+        Ok(())
+    }
+
     fn assert_no_assigned_jobs(scheduler: &Scheduler, server_id: &ServerId) {
         assert!(scheduler.jobs.lock().unwrap().is_empty());
         let servers = scheduler.servers.lock().unwrap();
@@ -3131,7 +3380,7 @@ mod scheduler_tests {
         let empty = HashMap::new();
         let network = NetworkSnapshot::default();
         let plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, None);
-        let peer = Peer::Worker(ServerId::from_digest([1; 32]));
+        let peer = Peer::Node(ServerId::from_digest([1; 32]));
         let eta = |capacity, assigned: &HashMap<_, _>, placement: &dist::NativePlacement| {
             native_estimate(
                 placement::WorkerForecast {
@@ -3163,6 +3412,7 @@ mod scheduler_tests {
                     class: None,
                     cost: None,
                     milestone: None,
+                    local_write_rate: None,
                 },
             ),
             (
@@ -3175,6 +3425,7 @@ mod scheduler_tests {
                     class: None,
                     cost: None,
                     milestone: None,
+                    local_write_rate: None,
                 },
             ),
         ]);
@@ -3246,7 +3497,7 @@ mod scheduler_tests {
         let sources = scheduler.native_blob_sources(
             blob,
             None,
-            sccache::build_runtime::wire::BlobRecipient::Client(recipient),
+            sccache::build_runtime::wire::BlobRecipient::Node(recipient),
             None,
             None,
         )?;
@@ -3391,7 +3642,7 @@ mod scheduler_tests {
         let mut network = NetworkSnapshot::default();
         for (id, rate, remaining) in [(requester, 100 << 20, 100 << 20), (peer, 10 << 20, 0)] {
             network.receive.peers.insert(
-                Peer::Worker(id),
+                Peer::Node(id),
                 sccache::build_runtime::PeerCapacity {
                     observed_bytes_per_second: rate,
                     isolated_bytes_per_second: rate,
@@ -3413,7 +3664,7 @@ mod scheduler_tests {
         let direct = scheduler.native_blob_sources(
             blob,
             None,
-            sccache::build_runtime::wire::BlobRecipient::Client(ServerId::from_digest([4; 32])),
+            sccache::build_runtime::wire::BlobRecipient::Node(ServerId::from_digest([4; 32])),
             Some(empty),
             None,
         )?;
@@ -3422,7 +3673,7 @@ mod scheduler_tests {
         let direct = scheduler.native_blob_sources(
             blob,
             None,
-            sccache::build_runtime::wire::BlobRecipient::Client(ServerId::from_digest([4; 32])),
+            sccache::build_runtime::wire::BlobRecipient::Node(ServerId::from_digest([4; 32])),
             None,
             None,
         )?;
@@ -3441,8 +3692,8 @@ mod scheduler_tests {
         let local = scheduler.native_blob_sources(
             blob,
             Some(requester),
-            sccache::build_runtime::wire::BlobRecipient::Worker(requester),
-            Some(requester),
+            sccache::build_runtime::wire::BlobRecipient::Node(requester),
+            Some(ServerId::from_digest([2; 32])),
             None,
         )?;
         assert_eq!(
@@ -3641,7 +3892,7 @@ mod scheduler_tests {
         assert_eq!(details.compiler_demand(), 0);
         assert_eq!(
             queue.available_reservations(std::iter::empty()),
-            queue.capacity as usize - 1
+            queue.capacity as usize
         );
         drop(servers);
         Ok(())
@@ -3908,15 +4159,24 @@ mod scheduler_tests {
         );
         assert_incompatible_fixture_platform(&scheduler).await?;
         scheduler.handle_update_job_state(job_alloc.job_id, a, JobState::Complete)?;
-        // The terminal result occupies a reservation until the worker acknowledges it.
-        scheduler.handle_heartbeat_server(
-            a,
-            nonce_a,
-            0.0,
-            &[second.job_id],
-            Box::new(TestJobAuthorizer),
-            queue_capabilities,
-        )?;
+        // A queue-only revision can release dispatch capacity without sampling
+        // CPU, storage or network telemetry again.
+        let mut queue = queue_capabilities.native_placement.queue;
+        queue.jobs.insert(
+            second.job_id,
+            dist::NativeJobProgress {
+                phase: sccache::build_runtime::wire::NativeJobPhase::Executing,
+                phase_nanoseconds: 0,
+                remaining_input_bytes: 0,
+                remaining_input_blobs: 0,
+            },
+        );
+        assert!(
+            scheduler
+                .handle_worker_queue(a, &ServerNonce::new(), queue.clone())?
+                .is_none()
+        );
+        assert!(scheduler.handle_worker_queue(a, &nonce_a, queue)?.is_some());
         let AllocJobResult::Success { job_alloc, .. } =
             tokio::time::timeout(Duration::from_secs(5), waiting).await??
         else {
@@ -4000,6 +4260,7 @@ mod scheduler_tests {
                     compiler_slots: 1,
                     staging_slots: 2,
                     publication_slots: 2,
+                    receipt_credits: 65536,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -4089,6 +4350,7 @@ mod scheduler_tests {
                     compiler_slots: 1,
                     staging_slots: 1,
                     publication_slots: 1,
+                    receipt_credits: 65536,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -4353,9 +4615,9 @@ mod scheduler_tests {
         scheduler.handle_update_job_state(job_alloc.job_id, worker, JobState::Complete)?;
         let status = scheduler.handle_status()?;
         assert_eq!(status.in_progress, 0);
-        // Completion releases the scheduler assignment, but the worker still
-        // owns the terminal reply until its next drained queue snapshot.
-        assert_eq!(status.available_jobs, status.max_jobs - 1);
+        // Completed results are retained separately from execution credits,
+        // even before another heartbeat confirms the worker's snapshot.
+        assert_eq!(status.available_jobs, status.max_jobs);
         register_test_server(&scheduler, worker, nonce);
         let status = scheduler.handle_status()?;
         assert_eq!(status.available_jobs, status.max_jobs);

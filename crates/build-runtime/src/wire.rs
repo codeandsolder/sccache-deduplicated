@@ -110,6 +110,68 @@ pub struct LeaseRenewal {
     pub valid_for: std::time::Duration,
 }
 
+/// Keep the four independent lease owners on one authenticated control path.
+pub const MESH_RENEW_LEASE: u16 = 13;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum LeaseRenewalRequest {
+    Action {
+        ticket: Ticket,
+        job: Option<u64>,
+    },
+    Retention {
+        group: Ticket,
+    },
+    Tree {
+        ticket: Ticket,
+    },
+    Input {
+        ticket: Ticket,
+        demand: InputDemand,
+        remote: Ticket,
+    },
+}
+
+/// Small worker-owned lease operations never carry an acquisition manifest.
+pub const MESH_WORKER_OWNER_LEASE: u16 = 14;
+pub const MESH_WORKER_TREE_LEASE: u16 = 15;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum WorkerLeaseControl {
+    Renew(Ticket),
+    Release(Ticket),
+}
+
+/// Only definitive ownership rejection proves loss. Busy or unavailable
+/// services, including interrupted downstream renewals, are retryable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeaseRenewalFailure {
+    Expired,
+    Unauthorized,
+    Busy,
+    Unavailable,
+}
+
+impl LeaseRenewalFailure {
+    #[must_use = "only authoritative rejection proves lease loss"]
+    pub const fn retryable(self) -> bool {
+        matches!(self, Self::Busy | Self::Unavailable)
+    }
+}
+
+impl std::fmt::Display for LeaseRenewalFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Expired => "scheduler no longer owns this lease (expired or restarted); restart the affected build",
+            Self::Unauthorized => "scheduler rejected lease ownership",
+            Self::Busy => "lease renewal service busy",
+            Self::Unavailable => "lease renewal service unavailable",
+        })
+    }
+}
+
+impl std::error::Error for LeaseRenewalFailure {}
+
 /// A manifest and its independently typed exact identity. Result and tree
 /// closures share the same underlying blob pins, but never alias identities.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +303,13 @@ pub struct ActionRequest {
 }
 
 impl ActionRequest {
+    /// Exact declaration identity, distinct from its potentially normalized result key.
+    /// # Errors
+    /// The request could not be serialized.
+    pub fn declaration_digest(&self) -> Result<[u8; 32]> {
+        typed_digest(b"sccache-native-allocation-declaration-v1\0", self)
+    }
+
     /// Include the declared artifact contract in the semantic identity.
     ///
     /// # Errors
@@ -460,6 +529,7 @@ pub enum NativeAdmission {
         manifest: ResultManifest,
     },
     InFlight {
+        generation: Ticket,
         producer: Option<TraceContext>,
     },
     MissingInputs {
@@ -563,7 +633,18 @@ pub struct InputDemand {
     pub blob: BlobRef,
 }
 
-/// Origin polling ends as soon as the executor has pinned every input.
+pub const MESH_WAIT_INPUT: u16 = 5;
+pub const MESH_WAIT_DEPENDENCY: u16 = 18;
+
+/// Observe an already registered, sequence-bound dependency request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DependencyWatch {
+    pub ticket: Ticket,
+    pub job: u64,
+    pub sequence: u32,
+}
+
+/// Input observation ends as soon as the executor has pinned every input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputPoll {
     Waiting,
@@ -580,8 +661,7 @@ pub enum InputPoll {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlobRecipient {
     Scheduler,
-    Client(crate::PeerId),
-    Worker(crate::PeerId),
+    Node(crate::PeerId),
 }
 
 /// A source for one exact content identity. The grant is never logged.
@@ -1032,10 +1112,27 @@ impl InterfaceTraffic {
     }
 }
 
+/// In-process CAS service, never a network path. None means unmeasured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalCasRates {
+    pub read_bytes_per_second: Option<u64>,
+    pub write_bytes_per_second: Option<u64>,
+}
+
+impl LocalCasRates {
+    fn valid(self) -> bool {
+        [self.read_bytes_per_second, self.write_bytes_per_second]
+            .into_iter()
+            .flatten()
+            .all(|rate| (1..=1_000_000_000_000).contains(&rate))
+    }
+}
+
 /// Fresh receiver-side service estimates for result delivery. The client
 /// principal is established by the scheduler's authenticated connection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientDeliveryRates {
+    pub local_cas: Option<LocalCasRates>,
     pub scheduler: Option<CachePathRate>,
     pub peers: Vec<PeerTransferRate>,
     pub uploads: Vec<PeerTransferRate>,
@@ -1050,6 +1147,7 @@ impl ClientDeliveryRates {
             upload: None,
         }
         .valid()
+            && self.local_cas.is_none_or(LocalCasRates::valid)
             && peer_transfer_rates_valid(&self.peers)
             && peer_transfer_rates_valid(&self.uploads)
             && self.interfaces.valid()
@@ -1087,7 +1185,10 @@ impl DeliverySelection {
 pub struct ClientDeliveryObservation {
     /// Unique logical closure selected by the receiver, including local reuse.
     pub selected_bytes: u64,
+    /// Verified logical bytes received over a peer network route.
     pub direct_bytes: u64,
+    /// Verified logical bytes read from the receiver's own CAS.
+    pub local_bytes: u64,
     pub unique_blobs: u64,
     pub staging_nanoseconds: u64,
 }
@@ -1216,6 +1317,54 @@ impl NativeJobPhase {
 pub enum NativeRunRequest {
     Poll,
     Acknowledge,
+}
+
+/// Read-only, resumable worker phase subscription. The job grant is exactly
+/// the same capability used to retrieve the terminal diagnostic receipt.
+pub const MESH_WATCH_JOB: u16 = 1;
+pub const MESH_WATCH_PUBLICATION: u16 = 2;
+pub const MESH_WATCH_RECEIPTS: u16 = 10;
+pub const MESH_WATCH_DELEGATION: u16 = 11;
+pub const MESH_WATCH_ADMISSION: u16 = 12;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct AdmissionWatch {
+    pub ticket: Ticket,
+    pub generation: Ticket,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct DelegationWatch {
+    pub ticket: Ticket,
+    pub job: u64,
+    pub declaration: [u8; 32],
+}
+
+/// Exact allocation whose terminal receipt is retained by its worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ReceiptClaim {
+    pub job: u64,
+    pub ticket: Ticket,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct JobWatch {
+    pub job: u64,
+    pub auth: String,
+    pub after: Option<NativeJobPhase>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct PublicationWatch {
+    pub ticket: Ticket,
+    pub preview: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PublicationState {
+    Negotiated,
+    Ready,
+    Failed,
 }
 
 /// Successful output bytes are available under the result lease. Failed

@@ -290,7 +290,7 @@ impl Sample {
     }
 
     fn estimated_rate(&self, role: Role, transfer: Transfer, now: Instant) -> Option<u64> {
-        let verified = (role == Role::Worker && transfer.is_cas())
+        let verified = (role == Role::Node && transfer.is_cas())
             .then_some(self.verified[transfer.index()])
             .flatten()
             .filter(|rate| rate.expires > now);
@@ -315,7 +315,7 @@ impl Sample {
         let clean_wire = rate
             .filter(|rate| rate.quality == interface::Quality::Clean)
             .map(|rate| rate.bytes_per_second);
-        let encoded = if role == Role::Worker && transfer.is_cas() {
+        let encoded = if role == Role::Node && transfer.is_cas() {
             self.verified[transfer.index()]
                 .filter(|rate| rate.expires > now)
                 .map_or_else(
@@ -577,7 +577,7 @@ impl RouteBook {
         let mut samples = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(sample) = samples.get_mut(&Key {
             peer,
-            role: Role::Worker,
+            role: Role::Node,
             address,
         }) else {
             return;
@@ -607,7 +607,7 @@ impl RouteBook {
             samples
                 .iter()
                 .filter_map(|(key, sample)| {
-                    if key.role != Role::Worker || sample.expires <= now {
+                    if key.role != Role::Node || sample.expires <= now {
                         return None;
                     }
                     let rtt = sample.measured?;
@@ -899,7 +899,7 @@ impl RouteBook {
                     wire_rate,
                     verified: transfer.is_some_and(|transfer| {
                         transfer.is_cas()
-                            && role == Role::Worker
+                            && role == Role::Node
                             && sample.verified[transfer.index()]
                                 .is_some_and(|rate| rate.expires > now)
                     }),
@@ -1175,40 +1175,40 @@ mod tests {
         let other = PeerId::from_digest([2; 32]);
         let book = RouteBook::default();
         assert_eq!(
-            book.ordered(peer, Role::Worker, &routes, None),
+            book.ordered(peer, Role::Node, &routes, None),
             [Route::unbound(primary)]
         );
         assert_eq!(
-            book.reserve(peer, Role::Worker, &routes)
+            book.reserve(peer, Role::Node, &routes)
                 .iter()
                 .map(|probe| probe.address)
                 .collect::<Vec<_>>(),
             [Route::unbound(primary), Route::unbound(lan)]
         );
-        assert!(book.reserve(peer, Role::Worker, &routes).is_empty());
+        assert!(book.reserve(peer, Role::Node, &routes).is_empty());
         book.observe(
             peer,
-            Role::Worker,
+            Role::Node,
             Route::unbound(primary),
             Some(Duration::from_millis(20)),
         );
         book.observe(
             peer,
-            Role::Worker,
+            Role::Node,
             Route::unbound(lan),
             Some(Duration::from_millis(2)),
         );
         assert_eq!(
-            book.ordered(peer, Role::Worker, &routes, None),
+            book.ordered(peer, Role::Node, &routes, None),
             [Route::unbound(lan), Route::unbound(primary)]
         );
         assert_eq!(
-            book.ordered(other, Role::Worker, &routes, None),
+            book.ordered(other, Role::Node, &routes, None),
             [Route::unbound(primary)]
         );
-        book.observe(peer, Role::Worker, Route::unbound(lan), None);
+        book.observe(peer, Role::Node, Route::unbound(lan), None);
         assert_eq!(
-            book.ordered(peer, Role::Worker, &routes, None),
+            book.ordered(peer, Role::Node, &routes, None),
             [Route::unbound(primary)]
         );
         Ok(())
@@ -1238,37 +1238,37 @@ mod tests {
         let other = PeerId::from_digest([4; 32]);
         let book = RouteBook::default();
         let transfer = Transfer::DownloadCas(16 << 20);
-        let plans = || book.delivery_routes(peer, Role::Worker, &routes, transfer);
+        let plans = || book.delivery_routes(peer, Role::Node, &routes, transfer);
         let cold = plans();
         assert_eq!(cold.len(), 2);
         assert!(cold.iter().all(|route| !route.measured));
         assert!(
-            book.estimated_cost(peer, Role::Worker, &routes, transfer)
+            book.estimated_cost(peer, Role::Node, &routes, transfer)
                 .is_none()
         );
-        book.observe(peer, Role::Worker, primary, Some(Duration::from_millis(90)));
-        book.probe_failed(peer, Role::Worker, primary);
+        book.observe(peer, Role::Node, primary, Some(Duration::from_millis(90)));
+        book.probe_failed(peer, Role::Node, primary);
         assert_eq!(plans()[0].address, primary);
         assert!(plans()[0].measured);
         // An actual transport failure suppresses only that concrete peer
         // path, not its alternatives or another identity at the same address.
-        book.observe(peer, Role::Worker, primary, None);
+        book.observe(peer, Role::Node, primary, None);
         // A caller may still have the original ranking in flight.
-        assert!(!book.delivery_allowed(peer, Role::Worker, primary));
-        assert!(book.delivery_allowed(peer, Role::Worker, alternate));
-        assert!(book.delivery_allowed(other, Role::Worker, primary));
+        assert!(!book.delivery_allowed(peer, Role::Node, primary));
+        assert!(book.delivery_allowed(peer, Role::Node, alternate));
+        assert!(book.delivery_allowed(other, Role::Node, primary));
         let remaining = plans();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].address, alternate);
         assert!(!remaining[0].measured);
         assert_eq!(
-            book.delivery_routes(other, Role::Worker, &routes, transfer)
+            book.delivery_routes(other, Role::Node, &routes, transfer)
                 .len(),
             2
         );
-        book.observe(peer, Role::Worker, primary, Some(Duration::from_millis(90)));
+        book.observe(peer, Role::Node, primary, Some(Duration::from_millis(90)));
         assert!(plans()[0].measured);
-        assert!(book.delivery_allowed(peer, Role::Worker, primary));
+        assert!(book.delivery_allowed(peer, Role::Node, primary));
         Ok(())
     }
 
@@ -1279,7 +1279,7 @@ mod tests {
         let routes = RouteSet::new(primary.address, [cold.address]);
         let peer = PeerId::from_digest([3; 32]);
         let book = RouteBook::default();
-        let role = Role::Worker;
+        let role = Role::Node;
         let transfer = Transfer::DownloadCas(16 << 20);
         book.observe(peer, role, primary, Some(Duration::from_millis(5)));
         book.observe(peer, role, cold, None);
@@ -1335,7 +1335,7 @@ mod tests {
                 io::Cursor::new([1_u8, 2, 3, 4]),
                 Arc::clone(&book),
                 peer,
-                Role::Worker,
+                Role::Node,
                 address,
                 (length, 1024 * 1024),
                 ConnectionPath::default(),
@@ -1369,20 +1369,20 @@ mod tests {
         let book = RouteBook::default();
         book.observe(
             peer,
-            Role::Worker,
+            Role::Node,
             Route::unbound(primary),
             Some(Duration::from_millis(1)),
         );
         book.observe(
             peer,
-            Role::Worker,
+            Role::Node,
             Route::unbound(lan),
             Some(Duration::from_millis(10)),
         );
         for (address, upload, download) in [(primary, 2, 100), (lan, 100, 2)] {
             book.transferred(
                 peer,
-                Role::Worker,
+                Role::Node,
                 Route::unbound(address),
                 Transfer::UploadWire(upload << 20),
                 Duration::from_secs(1),
@@ -1390,7 +1390,7 @@ mod tests {
             );
             book.transferred(
                 peer,
-                Role::Worker,
+                Role::Node,
                 Route::unbound(address),
                 Transfer::DownloadWire(download << 20),
                 Duration::from_secs(1),
@@ -1398,13 +1398,13 @@ mod tests {
             );
         }
         assert_eq!(
-            book.ordered(peer, Role::Worker, &routes, None),
+            book.ordered(peer, Role::Node, &routes, None),
             [Route::unbound(primary), Route::unbound(lan)]
         );
         assert_eq!(
             book.ordered(
                 peer,
-                Role::Worker,
+                Role::Node,
                 &routes,
                 Some(Transfer::UploadWire(100 << 20))
             ),
@@ -1413,7 +1413,7 @@ mod tests {
         assert_eq!(
             book.ordered(
                 peer,
-                Role::Worker,
+                Role::Node,
                 &routes,
                 Some(Transfer::DownloadWire(100 << 20))
             ),
@@ -1661,18 +1661,18 @@ mod tests {
         let connection = ConnectionPath::reported(Some("192.0.2.1,192.0.2.2".parse()?));
         let book = RouteBook::default();
         let transfer = Transfer::DownloadCas(16 << 20);
-        let current = || book.delivery_routes(peer, Role::Worker, &routes, transfer);
+        let current = || book.delivery_routes(peer, Role::Node, &routes, transfer);
         assert!(current().iter().all(|route| !route.verified));
         book.observe_path(
             peer,
-            Role::Worker,
+            Role::Node,
             address,
             Some(Duration::from_millis(90)),
             connection,
         );
         book.transferred(
             peer,
-            Role::Worker,
+            Role::Node,
             address,
             Transfer::DownloadWire(8 << 20),
             Duration::from_secs(1),
@@ -1701,7 +1701,7 @@ mod tests {
         };
         book.observe_path(
             peer,
-            Role::Worker,
+            Role::Node,
             address,
             Some(Duration::from_millis(90)),
             moved,
@@ -1720,14 +1720,14 @@ mod tests {
         let book = RouteBook::default();
         book.observe_path(
             peer,
-            Role::Worker,
+            Role::Node,
             address,
             Some(Duration::from_millis(90)),
             connection,
         );
         book.transferred(
             peer,
-            Role::Worker,
+            Role::Node,
             address,
             Transfer::UploadWire(4 << 20),
             Duration::from_secs(2),
@@ -1771,11 +1771,11 @@ mod tests {
             }]
         );
         assert_eq!(
-            book.estimated_cost(peer, Role::Worker, &routes, Transfer::UploadCas(16 << 20)),
+            book.estimated_cost(peer, Role::Node, &routes, Transfer::UploadCas(16 << 20)),
             Some(2_090_000_000)
         );
         assert_eq!(
-            book.estimated_cost(peer, Role::Worker, &routes, Transfer::UploadWire(16 << 20)),
+            book.estimated_cost(peer, Role::Node, &routes, Transfer::UploadWire(16 << 20)),
             Some(8_090_000_000)
         );
         // A probe that follows a different caller-local route invalidates
@@ -1787,7 +1787,7 @@ mod tests {
         };
         book.observe_path(
             peer,
-            Role::Worker,
+            Role::Node,
             address,
             Some(Duration::from_millis(90)),
             moved,
@@ -1813,14 +1813,14 @@ mod tests {
         let book = RouteBook::default();
         book.observe_path(
             peer,
-            Role::Worker,
+            Role::Node,
             address,
             Some(Duration::from_millis(90)),
             connection,
         );
         book.transferred(
             peer,
-            Role::Worker,
+            Role::Node,
             address,
             Transfer::DownloadWire(4 << 20),
             Duration::from_secs(1),
@@ -1837,11 +1837,11 @@ mod tests {
 
         let bytes = 16 << 20;
         assert_eq!(
-            book.estimated_cost(peer, Role::Worker, &routes, Transfer::DownloadCas(bytes)),
+            book.estimated_cost(peer, Role::Node, &routes, Transfer::DownloadCas(bytes)),
             Some(1_090_000_000)
         );
         assert_eq!(
-            book.estimated_cost(peer, Role::Worker, &routes, Transfer::DownloadWire(bytes)),
+            book.estimated_cost(peer, Role::Node, &routes, Transfer::DownloadWire(bytes)),
             Some(4_090_000_000)
         );
         Ok(())
@@ -1856,14 +1856,14 @@ mod tests {
         let book = RouteBook::default();
         book.observe_path(
             peer,
-            Role::Worker,
+            Role::Node,
             Route::unbound(endpoint),
             Some(Duration::from_millis(2)),
             ConnectionPath::reported(Some(path)),
         );
         book.transferred(
             peer,
-            Role::Worker,
+            Role::Node,
             Route::unbound(endpoint),
             Transfer::DownloadWire(4 << 20),
             Duration::from_secs(1),
@@ -1893,7 +1893,7 @@ mod tests {
         );
         book.observe_path(
             peer,
-            Role::Worker,
+            Role::Node,
             Route::unbound(endpoint),
             Some(Duration::from_millis(2)),
             ConnectionPath::reported(Some("192.168.76.1,192.168.76.3".parse()?)),

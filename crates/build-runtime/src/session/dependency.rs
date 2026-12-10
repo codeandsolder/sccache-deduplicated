@@ -156,8 +156,52 @@ impl NativeSessions {
         if !preflight {
             link.request_bytes = request_bytes;
         }
+        state.changes.send_replace(());
         drop(state);
         Ok(None)
+    }
+
+    /// Wait for the origin's resolution of an authenticated worker request.
+    /// # Errors
+    /// Invalid lease, publisher, or request sequence.
+    pub async fn wait_dependency(
+        &self,
+        ticket: Ticket,
+        publisher: Publisher,
+        sequence: u32,
+    ) -> Result<DependencyResolution> {
+        ensure!(
+            matches!(publisher, Publisher::Worker { .. }),
+            "dependency observation requires assigned worker"
+        );
+        loop {
+            let mut changes = {
+                let session = self.get(ticket)?;
+                let mut state = Self::lock(&session)?;
+                self.authorize(&mut state, publisher)?;
+                let Phase::Pending(action) = &state.phase else {
+                    bail!("dependency action is no longer pending")
+                };
+                let link = action
+                    .dependency
+                    .as_ref()
+                    .context("missing continuation state")?;
+                let (_, resolution) = link
+                    .requests
+                    .get(usize::try_from(sequence)?)
+                    .context("unknown dependency request")?;
+                if let Some(resolution) = resolution {
+                    return Ok(resolution.clone());
+                }
+                let changes = state.changes.subscribe();
+                drop(state);
+                changes
+            };
+            changes
+                .changed()
+                .await
+                .map_err(|_| crate::NativeLeaseRejected::Expired)?;
+        }
     }
 
     /// Admit a verified dependency resolution from the assigned origin.
@@ -251,6 +295,7 @@ impl NativeSessions {
             link.attempt_root = action.request.root.id;
         }
         *previous = Some(supply.resolution);
+        state.changes.send_replace(());
         drop(state);
         Ok(())
     }
@@ -296,6 +341,7 @@ impl NativeSessions {
             "final discovery exceeds metadata limit"
         );
         link.discovery = Some(manifest);
+        state.changes.send_replace(());
         drop(state);
         Ok(())
     }

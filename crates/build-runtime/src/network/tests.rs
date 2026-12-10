@@ -1,7 +1,7 @@
 use super::*;
 
 fn worker(port: u16) -> Peer {
-    Peer::Worker(crate::PeerId::from_digest(std::array::from_fn(|index| {
+    Peer::Node(crate::PeerId::from_digest(std::array::from_fn(|index| {
         port.to_le_bytes()[index % 2]
     })))
 }
@@ -384,4 +384,25 @@ fn contaminated_meter_windows_do_not_learn_contention() {
         );
     }
     assert_eq!(meter.snapshot().shared.len(), 1);
+}
+
+#[test]
+fn node_transfer_accounting_aggregates_concurrent_operations_on_same_path() {
+    let meter = NetworkMeter::default();
+    let peer = Peer::Node(crate::PeerId::from_digest([9; 32])).on_path(NetworkPath::new(
+        "192.0.2.1".parse().unwrap(),
+        "192.0.2.2".parse().unwrap(),
+    ));
+    let submission = meter.transfer(Direction::Send, peer, 500, Some(500));
+    let execution = meter.transfer(Direction::Send, peer, 700, Some(700));
+    let snapshot = meter.snapshot();
+    assert_eq!(snapshot.send.peers.len(), 1);
+    assert_eq!(snapshot.send.peers[&peer].active_remaining_bytes, 1200);
+    drop(submission);
+    assert_eq!(
+        meter.snapshot().send.peers[&peer].active_remaining_bytes,
+        700
+    );
+    drop(execution);
+    assert_eq!(meter.snapshot().send.peers[&peer].active_remaining_bytes, 0);
 }

@@ -1080,10 +1080,8 @@ impl NativeCacheClient {
 
         loop {
             self.check_action()?;
-            ensure!(
-                start.elapsed() < policy.timeout,
-                "native admission timed out"
-            );
+            let remaining = policy.timeout.saturating_sub(start.elapsed());
+            ensure!(!remaining.is_zero(), "native admission timed out");
             let admission = reservation.admit(trace, &spec, mode, &declared)?;
             let resumed = !matches!(admission, NativeAdmission::InFlight { .. })
                 && std::mem::replace(&mut waiting, ProducerWait::Idle) != ProducerWait::Idle;
@@ -1134,13 +1132,16 @@ impl NativeCacheClient {
                         manifest,
                     });
                 }
-                NativeAdmission::InFlight { producer } => {
+                NativeAdmission::InFlight {
+                    producer,
+                    generation,
+                } => {
                     self.check_action()?;
                     report_waiting_producer(inputs, trace, &mut waiting, producer)?;
                     // No speculative duplicate compilation.
-                    self.action_sleep(
-                        Duration::from_millis(50)
-                            .min(policy.timeout.saturating_sub(start.elapsed())),
+                    reservation.wait_for_producer(
+                        generation,
+                        policy.timeout.saturating_sub(start.elapsed()),
                     )?;
                 }
                 NativeAdmission::MissingInputs { trees } => {
@@ -1372,14 +1373,15 @@ impl NativeCacheClient {
         let allocation = allocation.clone();
         let ticket = pin.ticket;
         let max_result_bytes = policy.max_result_bytes;
+        let finished = tokio_util::sync::CancellationToken::new();
+        let completion = finished.clone().drop_guard();
         let mut worker = crate::util::spawn_on(runtime, async move {
+            let _completion = completion;
             observer
                 .observe_worker(&allocation, deadline, max_result_bytes, Some(ticket))
                 .await
         });
-        let supply = self.supply_until_ready(ticket, input_trees, inputs, start, policy, || {
-            worker.is_finished()
-        });
+        let supply = self.supply_until_ready(ticket, input_trees, inputs, start, policy, &finished);
         // A cancelled caller must not resume observation or wait for a
         // worker result. Dropping the observer aborts its asynchronous task;
         // the owning Pin releases the ticket exactly once.
@@ -1480,37 +1482,33 @@ impl NativeCacheClient {
         inputs: &mut impl InputProvider,
         start: Instant,
         policy: &NativeBuildPolicy,
-        worker_finished: impl Fn() -> bool,
+        finished: &tokio_util::sync::CancellationToken,
     ) -> Result<()> {
+        let runtime = crate::http_client::io_runtime()?;
         let initial_inputs = input_trees;
         let mut input_trees = initial_inputs.clone();
-        let mut idle = Duration::from_millis(10);
-        while !worker_finished() {
+        while !finished.is_cancelled() {
             self.check_action()?;
-            ensure!(
-                start.elapsed() < policy.timeout,
-                "native worker deadline exceeded"
-            );
-            let poll = match self.poll_input(ticket) {
-                Ok(poll) => poll,
-                Err(error) if retryable_transport_error(&error) => {
-                    debug!("retrying native input demand poll: {error:#}");
-                    self.action_sleep(idle)?;
-                    idle = (idle * 2).min(Duration::from_millis(200));
-                    continue;
+            let deadline = super::transport::RequestDeadline::new(
+                policy.timeout.saturating_sub(start.elapsed()),
+            )?;
+            let result = runtime.block_on(self.action_wait(async {
+                tokio::select! {
+                    biased;
+                    () = finished.cancelled() => Ok(None),
+                    result = self.watch_input(ticket, deadline) => result.map(Some),
                 }
-                Err(error) => return Err(error),
-            };
-            match poll {
-                InputPoll::Complete => {
+            }))?;
+            match result {
+                None => break,
+                Some(InputPoll::Complete) => {
                     inputs.progress(NativeProgress::Phase(Phase::RunDistributed))?;
                     break;
                 }
-                InputPoll::Waiting => {
-                    self.action_sleep(idle)?;
-                    idle = (idle * 2).min(Duration::from_millis(200));
+                Some(InputPoll::Waiting) => {
+                    bail!("mesh input observation returned a nonterminal wait")
                 }
-                InputPoll::Dependency(demand) => {
+                Some(InputPoll::Dependency(demand)) => {
                     let resolution = inputs.resolve_dependency(&demand)?;
                     let active = initial_inputs
                         .iter()
@@ -1533,13 +1531,11 @@ impl NativeCacheClient {
                     };
                     self.replay_control::<_, ()>("dependency_supply", &(ticket, supply))?;
                     input_trees = active;
-                    idle = Duration::from_millis(10);
                 }
-                InputPoll::Demand {
+                Some(InputPoll::Demand {
                     input: demand,
                     offer,
-                } => {
-                    idle = Duration::from_millis(10);
+                }) => {
                     ensure!(
                         input_trees.contains(&demand.tree),
                         "scheduler requested undeclared tree"

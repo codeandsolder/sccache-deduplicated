@@ -28,7 +28,7 @@ pub enum OwnerLookup {
 /// is accessed, even when every worker has lost the previous result.
 pub enum OwnerAdmission {
     Hit(RemoteResult),
-    InFlight(Option<TraceContext>),
+    InFlight(crate::FlightObservation),
     Compile(Box<OwnerCompilePermit>),
 }
 
@@ -118,9 +118,7 @@ impl OwnerCompilePermit {
                     OwnerAdmission::Compile(permit) => {
                         return permit.publish(producer, manifest).await;
                     }
-                    OwnerAdmission::InFlight(_) => {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
+                    OwnerAdmission::InFlight(observation) => observation.released().await,
                 }
             }
         })
@@ -882,11 +880,11 @@ mod tests {
         };
         assert!(
             matches!(results.admit(None, fingerprint.clone(), ActionMode::Reuse).await?,
-            OwnerAdmission::InFlight(Some(producer)) if producer == trace)
+            OwnerAdmission::InFlight(observation) if observation.trace == Some(trace))
         );
         assert!(
             matches!(results.admit(None, fingerprint.clone(), ActionMode::Refresh).await?,
-            OwnerAdmission::InFlight(Some(producer)) if producer == trace)
+            OwnerAdmission::InFlight(observation) if observation.trace == Some(trace))
         );
         assert_eq!(first.reason(), CompileReason::MissingReceipt);
         drop(first);

@@ -109,7 +109,7 @@ fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient
                 crate::dist::cluster::PeerTransport::new(crate::dist::cluster::open_peer(
                     endpoint.rejected_config.clone(),
                     &endpoint.url,
-                    Role::Client,
+                    Role::Node,
                     move || Ok(token.clone()),
                 )?),
                 Duration::from_secs(10),
@@ -159,7 +159,7 @@ impl TestEndpoint {
         sccache_cluster_identity::ClusterHttpClient::new(
             &credential,
             self.worker.current()?.id()?,
-            Role::Worker,
+            Role::Node,
             self.worker_routes.primary,
         )
     }
@@ -181,6 +181,37 @@ struct TestOwnerTransport {
     pause_owner: Arc<OwnerPause>,
 }
 
+impl TestOwnerTransport {
+    fn transport(&self, worker: ServerId) -> Result<sccache_cluster_identity::ClusterHttpClient> {
+        let routes = self
+            .route
+            .lock()
+            .unwrap()
+            .clone()
+            .context("missing worker route")?;
+        sccache_cluster_identity::ClusterHttpClient::new(
+            &self.scheduler,
+            worker,
+            Role::Node,
+            routes.primary,
+        )
+    }
+
+    async fn mesh_lease<R: serde::de::DeserializeOwned>(
+        &self,
+        worker: ServerId,
+        method: u16,
+        request: crate::build_runtime::wire::WorkerLeaseControl,
+    ) -> Result<R> {
+        use crate::build_runtime::wire::LeaseRenewalFailure;
+        use sccache_cluster_identity::mesh::{decode, encode};
+        let transport = self.transport(worker)?;
+        let link = transport.mesh_link().await?;
+        let reply = link.call_control(method, encode(&request)?).await?;
+        decode::<std::result::Result<R, LeaseRenewalFailure>>(&reply)?.map_err(Into::into)
+    }
+}
+
 impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
     fn live_workers(&self) -> Result<Vec<ServerId>> {
         Ok(vec![self.worker])
@@ -191,24 +222,12 @@ impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
         request: crate::build_runtime::wire::OwnerLeaseRequest,
     ) -> crate::build_runtime::OwnerLeaseFuture<'_> {
         Box::pin(async move {
-            use crate::build_runtime::wire::OwnerLeaseRequest;
+            use crate::build_runtime::wire::{
+                MESH_WORKER_OWNER_LEASE, OwnerLeaseRequest, WorkerLeaseControl,
+            };
             ensure!(worker == self.worker, "unknown test worker");
-            if matches!(
-                request,
-                crate::build_runtime::wire::OwnerLeaseRequest::ProjectArchives { .. }
-            ) {
-                let routes = self
-                    .route
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .context("missing worker route")?;
-                let transport = sccache_cluster_identity::ClusterHttpClient::new(
-                    &self.scheduler,
-                    worker,
-                    Role::Worker,
-                    routes.primary,
-                )?;
+            if matches!(request, OwnerLeaseRequest::ProjectArchives { .. }) {
+                let transport = self.transport(worker)?;
                 let response = transport
                     .request(
                         http::Method::POST,
@@ -229,7 +248,25 @@ impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
                 OwnerLeaseRequest::Release { group } => Some(*group),
                 _ => None,
             };
-            let reply = self.leases.handle(request)?;
+            let reply = match request {
+                OwnerLeaseRequest::Renew { group } => {
+                    self.mesh_lease(
+                        worker,
+                        MESH_WORKER_OWNER_LEASE,
+                        WorkerLeaseControl::Renew(group),
+                    )
+                    .await?
+                }
+                OwnerLeaseRequest::Release { group } => {
+                    self.mesh_lease(
+                        worker,
+                        MESH_WORKER_OWNER_LEASE,
+                        WorkerLeaseControl::Release(group),
+                    )
+                    .await?
+                }
+                request => self.leases.handle(request)?,
+            };
             if let Some(group) = acquisition
                 && self
                     .pause_owner
@@ -276,30 +313,34 @@ impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
         request: crate::build_runtime::wire::TreeIngressRequest,
     ) -> crate::build_runtime::TreeIngressFuture<'_> {
         Box::pin(async move {
-            use crate::build_runtime::wire::TreeIngressRequest;
-            ensure!(worker == self.worker, "unknown test ingress worker");
-            let routes = self
-                .route
-                .lock()
-                .unwrap()
-                .clone()
-                .context("missing worker route")?;
-            let transport = sccache_cluster_identity::ClusterHttpClient::new(
-                &self.scheduler,
-                worker,
-                Role::Worker,
-                routes.primary,
-            )?;
-            let path = if matches!(
-                request,
-                TreeIngressRequest::Renew { .. } | TreeIngressRequest::Release { .. }
-            ) {
-                "/api/v1/distserver/tree_lease"
-            } else {
-                "/api/v1/distserver/tree_ingress"
+            use crate::build_runtime::wire::{
+                MESH_WORKER_TREE_LEASE, TreeIngressRequest, WorkerLeaseControl,
             };
+            ensure!(worker == self.worker, "unknown test ingress worker");
+            match request {
+                TreeIngressRequest::Renew { ticket } => {
+                    return self
+                        .mesh_lease(
+                            worker,
+                            MESH_WORKER_TREE_LEASE,
+                            WorkerLeaseControl::Renew(ticket),
+                        )
+                        .await;
+                }
+                TreeIngressRequest::Release { ticket } => {
+                    return self
+                        .mesh_lease(
+                            worker,
+                            MESH_WORKER_TREE_LEASE,
+                            WorkerLeaseControl::Release(ticket),
+                        )
+                        .await;
+                }
+                _ => {}
+            }
+            let transport = self.transport(worker)?;
             let response = transport
-                .request(http::Method::POST, path)?
+                .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
                 .header("Content-Type", "application/octet-stream")
                 .body(codec().serialize(&request)?)
                 .send()
@@ -423,7 +464,6 @@ fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
     let projection_leases = Arc::clone(&state.leases);
     let authorizer = Arc::clone(&state.authorizer);
     let control = Arc::clone(&state.ingress);
-    let lease = Arc::clone(&state.ingress);
     let upload = Arc::clone(&state.ingress);
     routes(
         Router::new()
@@ -469,17 +509,7 @@ fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
                     MethodFilter::POST,
                     AdmissionClass::Metadata,
                     move |_: Arc<()>, request| {
-                        worker_ingress_control(request, Arc::clone(&control), 1024 * 1024, false)
-                    },
-                ),
-            )
-            .route(
-                "/api/v1/distserver/tree_lease",
-                async_route(
-                    MethodFilter::POST,
-                    AdmissionClass::Control,
-                    move |_: Arc<()>, request| {
-                        worker_ingress_control(request, Arc::clone(&lease), 1024 * 1024, true)
+                        worker_ingress_control(request, Arc::clone(&control), 1024 * 1024)
                     },
                 ),
             )
@@ -557,32 +587,6 @@ fn fixture_worker_state(
     ))
 }
 
-fn fixture_worker_listener(
-    worker: &PeerCredentials,
-    scheduler: ServerId,
-    worker_state: &FixtureWorkerState,
-) -> Result<Listener> {
-    let worker_credential = worker.current()?;
-    let revocations = Arc::new(super::super::cluster_http::Revocations::default());
-    revocations.update(Vec::new());
-    Listener::bind(
-        "127.0.0.1:0".parse()?,
-        Arc::new(ClusterListener::new(&worker_credential)?),
-        ListenerRole::Worker {
-            scheduler,
-            revocations,
-        },
-        4,
-        fixture_worker_router(worker_state),
-    )
-}
-
-fn with_native_service(
-    operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
-) -> Result<()> {
-    with_native_service_timeout(sccache_timing::timeouts().scheduler_allocation(), operation)
-}
-
 fn fixture_enrollment(
     authority: EnrollmentAuthority,
     worker: ServerId,
@@ -591,9 +595,9 @@ fn fixture_enrollment(
     Arc::new(SchedulerEnrollment::new(
         authority,
         move |role, id, _, token| match role {
-            Role::Client => token == "client-token",
-            Role::Worker => {
-                (id == worker && token == "worker-token")
+            Role::Node => {
+                token == "client-token"
+                    || (id == worker && token == "worker-token")
                     || (replica_ids.contains(&id) && token == "replica-token")
             }
             Role::Scheduler => false,
@@ -608,6 +612,61 @@ fn fixture_replica_config(worker: &PeerConfig, name: &str) -> Result<(PeerConfig
     };
     let id = sccache_cluster_identity::open_identity(&config)?.id()?;
     Ok((config, id))
+}
+
+struct FixtureWorkerListener {
+    listener: Listener,
+    services: [sccache_cluster_identity::mesh::ServiceRegistration; 2],
+}
+impl FixtureWorkerListener {
+    fn local_addr(&self) -> Result<std::net::SocketAddr> {
+        self.listener.local_addr()
+    }
+    fn run_until(self, stop: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
+        let Self {
+            listener,
+            services: _services,
+        } = self;
+        listener.run_until(stop)
+    }
+}
+
+fn fixture_worker_listener(
+    worker: &PeerCredentials,
+    scheduler: ServerId,
+    worker_state: &FixtureWorkerState,
+) -> Result<FixtureWorkerListener> {
+    let worker_credential = worker.current()?;
+    let tls = Arc::new(ClusterListener::new(&worker_credential)?);
+    let leases = Arc::clone(&worker_state.leases);
+    let services = lease_control::register_worker(
+        tls.mesh(),
+        Arc::clone(&worker_state.ingress),
+        move |request| leases.handle(request),
+    )?;
+    let revocations = Arc::new(super::super::cluster_http::Revocations::default());
+    revocations.update(
+        [0; 16],
+        &tokio_util::sync::CancellationToken::new(),
+        Vec::new(),
+    );
+    let listener = Listener::bind(
+        "127.0.0.1:0".parse()?,
+        tls,
+        ListenerRole::Worker {
+            scheduler,
+            revocations,
+        },
+        4,
+        fixture_worker_router(worker_state),
+    )?;
+    Ok(FixtureWorkerListener { listener, services })
+}
+
+fn with_native_service(
+    operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
+) -> Result<()> {
+    with_native_service_timeout(sccache_timing::timeouts().scheduler_allocation(), operation)
 }
 
 fn with_native_service_timeout(
@@ -628,6 +687,8 @@ fn with_native_service_timeout(
         fixture_replica_config(&worker_config, "replica2")?;
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
+    let lease_observer: Arc<ResultObserver<'static>> = Arc::new(|_, _, _| {});
+    let _watch_registrations = register_native_watches(&tls, &sessions, &lease_observer)?;
     drop(credential);
     let enrollment = fixture_enrollment(authority, worker, [replica_id, second_replica_id]);
     let network = Arc::new(NetworkMeter::default());
@@ -662,10 +723,10 @@ fn with_native_service_timeout(
             directory: client_config.directory.with_file_name("rejected"),
             ..client_config.clone()
         };
-        let client = crate::dist::cluster::open_peer(client_config, &url, Role::Client, || {
+        let client = crate::dist::cluster::open_peer(client_config, &url, Role::Node, || {
             Ok("client-token".into())
         })?;
-        let worker = crate::dist::cluster::open_peer(worker_config, &url, Role::Worker, || {
+        let worker = crate::dist::cluster::open_peer(worker_config, &url, Role::Node, || {
             Ok("worker-token".into())
         })?;
         let peer = fixture_worker_listener(&worker, scheduler, &worker_state)?;
@@ -858,7 +919,7 @@ fn fixture_native_router(
 #[test]
 fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_requests()
 -> Result<()> {
-    use crate::build_runtime::wire::{LeaseRenewal, Ticket};
+    use crate::build_runtime::wire::Ticket;
     with_native_service(|endpoint, _, _, _| {
         let client = make_client(endpoint, "client-token")?;
         let left = client.open_retention()?;
@@ -885,9 +946,10 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
         assert!(pending.requested && !pending.ready && !pending.frozen);
         assert_eq!(pending.build_retention_groups, 2);
         client.close_retention(left)?;
-        let renewed = control("retain_renew", codec().serialize(&right)?)?;
-        assert_eq!(renewed.status(), StatusCode::OK);
-        let _: LeaseRenewal = codec().deserialize(&runtime.block_on(renewed.bytes())?)?;
+        assert_eq!(
+            client.renew_retention(right)?.valid_for,
+            limits().idle_timeout
+        );
         assert_eq!(endpoint.maintenance.status()?.build_retention_groups, 1);
 
         // A still-admitted build can start subsequent native work while
@@ -935,58 +997,73 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
 
 #[test]
 fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Result<()> {
-    use crate::build_runtime::wire::{LeaseRenewal, Ticket};
+    use crate::build_runtime::wire::{LeaseRenewalFailure, Ticket};
     with_native_service(|endpoint, _, _, _| {
         let client = make_client(endpoint, "client-token")?;
+        let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(1));
+        let other_node = make_client(endpoint, "worker-token")?;
+        let own_group = other_node.open_retention()?;
+        assert!(client.renew_retention(own_group).is_err());
+        other_node.renew_retention(own_group)?;
+        other_node.close_retention(own_group)?;
         let group = client.open_retention()?;
-        let transport = endpoint.transport(&endpoint.client)?;
+        assert_eq!(
+            client.renew_retention(group)?.valid_for,
+            limits().idle_timeout
+        );
+        assert_eq!(
+            worker
+                .renew_retention(group)
+                .unwrap_err()
+                .downcast_ref::<LeaseRenewalFailure>(),
+            Some(&LeaseRenewalFailure::Unauthorized)
+        );
+        let peer = endpoint.worker_transport(&endpoint.client)?;
         let runtime = crate::http_client::io_runtime()?;
-        let renew = |operation: &str, ticket: Ticket| -> Result<wreq::Response> {
-            Ok(runtime.block_on(
-                transport
-                    .request(
-                        http::Method::POST,
-                        &format!("/api/v5/native/client/{operation}"),
-                    )?
-                    .header("Content-Type", "application/octet-stream")
-                    .body(codec().serialize(&ticket)?)
-                    .timeout(Duration::from_secs(5))
-                    .send(),
-            )?)
-        };
-        let response = renew("retain_renew", group)?;
-        assert_eq!(response.status(), http::StatusCode::OK);
-        let reply: LeaseRenewal = codec().deserialize(&runtime.block_on(response.bytes())?)?;
-        assert_eq!(reply.valid_for, limits().idle_timeout);
+        runtime.block_on(async {
+            use crate::build_runtime::wire::{
+                MESH_WORKER_OWNER_LEASE, MESH_WORKER_TREE_LEASE, OwnerLeaseReply, TreeIngressReply,
+                WorkerLeaseControl,
+            };
+            use sccache_cluster_identity::mesh::{decode, encode};
+            let link = peer.mesh_link().await?;
+            let payload = encode(&WorkerLeaseControl::Release(group))?;
+            let response = link
+                .call_control(MESH_WORKER_OWNER_LEASE, payload.clone())
+                .await?;
+            assert_eq!(
+                decode::<std::result::Result<OwnerLeaseReply, LeaseRenewalFailure>>(&response)?,
+                Err(LeaseRenewalFailure::Unauthorized)
+            );
+            let response = link.call_control(MESH_WORKER_TREE_LEASE, payload).await?;
+            assert_eq!(
+                decode::<std::result::Result<TreeIngressReply, LeaseRenewalFailure>>(&response)?,
+                Err(LeaseRenewalFailure::Unauthorized)
+            );
+            Ok::<_, anyhow::Error>(())
+        })?;
         client.close_retention(group)?;
         assert_eq!(
-            renew("retain_renew", group)?.status(),
-            http::StatusCode::GONE
+            client
+                .renew_retention(group)
+                .unwrap_err()
+                .downcast_ref::<LeaseRenewalFailure>(),
+            Some(&LeaseRenewalFailure::Expired)
         );
         assert_eq!(
-            renew("renew", Ticket([0; 32]))?.status(),
-            http::StatusCode::GONE
+            client
+                .renew(Ticket([0; 32]))
+                .unwrap_err()
+                .downcast_ref::<LeaseRenewalFailure>(),
+            Some(&LeaseRenewalFailure::Expired)
         );
         Ok(())
-    })?;
-    assert_eq!(
-        native_response("renew", Err(NativeLeaseRejected::Unauthorized.into())).status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        native_response("renew", Err(NativeServiceBusy.into())).status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        native_response("retain_renew", Err(anyhow::anyhow!("internal failure"))).status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    Ok(())
+    })
 }
 
 #[test]
 fn metadata_refusals_preserve_status_through_native_response() {
-    for operation in ["renew", "retain_renew", "admit", "tree_renew"] {
+    for operation in ["close", "retain_close", "admit", "tree_close"] {
         for (error, expected) in [
             (BoundedReadError::TooLarge, StatusCode::PAYLOAD_TOO_LARGE),
             (
@@ -1136,7 +1213,7 @@ fn with_peer_sources(
         endpoint,
         (
             &[Arc::clone(&endpoint.worker)],
-            BlobRecipient::Client(endpoint.client.current()?.id()?),
+            BlobRecipient::Node(endpoint.client.current()?.id()?),
         ),
         blobs,
         width,
@@ -1166,7 +1243,11 @@ fn with_peer_sources_for(
             .map(|&blob| Ok((blob.id, authorizer.generate_blob_token(blob, recipient)?)))
             .collect::<Result<Vec<_>>>()?;
         let revocations = Arc::new(super::super::cluster_http::Revocations::default());
-        revocations.update(Vec::new());
+        revocations.update(
+            [0; 16],
+            &tokio_util::sync::CancellationToken::new(),
+            Vec::new(),
+        );
         let open = Arc::clone(&open);
         let router = routes(
             Router::new().route(
@@ -1231,7 +1312,7 @@ fn with_peer_sources_for(
 
 fn fixture_replica_owners(endpoint: &TestEndpoint) -> Result<[Arc<PeerCredentials>; 2]> {
     let open = |config: &PeerConfig| {
-        crate::dist::cluster::open_peer(config.clone(), &endpoint.url, Role::Worker, || {
+        crate::dist::cluster::open_peer(config.clone(), &endpoint.url, Role::Node, || {
             Ok("replica-token".into())
         })
     };
@@ -1308,7 +1389,7 @@ fn failed_result_destination_does_not_retry_other_verified_owners() -> Result<()
         fixture.worker_client.commit(ticket, Duration::ZERO, None)?;
         drop(fixture);
         let owners = fixture_replica_owners(endpoint)?;
-        let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
+        let recipient = BlobRecipient::Node(endpoint.client.current()?.id()?);
         let attempts = Arc::new(Mutex::new(Vec::new()));
         with_peer_sources_for(
             endpoint,
@@ -1384,7 +1465,7 @@ fn prepare_peer_input_fixture(
     };
     let transport =
         PackageTransportTracker::new(crate::build_runtime::wire::WorkerTiming::default())?;
-    let queue = crate::dist::execution_queue::ExecutionQueue::new(std::num::NonZeroUsize::MIN);
+    let queue = crate::dist::execution_queue::ExecutionQueue::new(1);
     let grace = ArtifactGrace::new(Duration::from_secs(60), 1024 * 1024)?;
     let delivery = WorkerDelivery {
         renewal_interval: Duration::from_secs(1),
@@ -1405,7 +1486,7 @@ fn prepare_peer_input_fixture(
                 &policy,
                 delivery,
                 WorkerPreparation {
-                    cancelled: Arc::default(),
+                    cancelled: tokio_util::sync::CancellationToken::new(),
                     input_blobs: blobs.into_iter().map(|blob| (blob.id, blob.size)).collect(),
                     on_progress: &mut |_| {},
                     on_authorized: || std::future::ready(Ok(())),
@@ -1425,7 +1506,7 @@ fn failed_worker_staging_never_retries_owners_or_requests_origin() -> Result<()>
         let client = make_client(endpoint, "client-token")?;
         let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
         let owners = fixture_replica_owners(endpoint)?;
-        let recipient = BlobRecipient::Worker(endpoint.worker.current()?.id()?);
+        let recipient = BlobRecipient::Node(endpoint.worker.current()?.id()?);
         let store = &endpoint.worker_store;
         let resident_bytes = b"already resident";
         let resident = BlobRef {
@@ -1870,7 +1951,7 @@ fn verify_local_projected_input(
     };
     let transport =
         PackageTransportTracker::new(crate::build_runtime::wire::WorkerTiming::default())?;
-    let queue = crate::dist::execution_queue::ExecutionQueue::new(std::num::NonZeroUsize::MIN);
+    let queue = crate::dist::execution_queue::ExecutionQueue::new(1);
     let grace = ArtifactGrace::new(Duration::from_secs(60), 1024 * 1024)?;
     let delivery = WorkerDelivery {
         renewal_interval: Duration::from_secs(1),
@@ -1888,7 +1969,7 @@ fn verify_local_projected_input(
         &policy,
         delivery,
         WorkerPreparation {
-            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancelled: tokio_util::sync::CancellationToken::new(),
             input_blobs: BTreeMap::from([
                 (original.id, original.size),
                 (projected.id, projected.size),
@@ -2238,7 +2319,7 @@ fn cancellation_during_peer_delivery_preserves_destination() -> Result<()> {
         let peer_entered = Arc::clone(&entered);
         let peer_released = Arc::clone(&released);
         let owners = fixture_replica_owners(endpoint)?;
-        let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
+        let recipient = BlobRecipient::Node(endpoint.client.current()?.id()?);
         with_peer_sources_for(
             endpoint,
             (&owners, recipient),
@@ -2507,7 +2588,7 @@ impl DirectUploadFixture<'_> {
         else {
             anyhow::bail!("expected compilation");
         };
-        assert_eq!(
+        assert!(matches!(
             client.admit(
                 Some(waiter),
                 &spec,
@@ -2515,32 +2596,38 @@ impl DirectUploadFixture<'_> {
                 &BTreeMap::new()
             )?,
             NativeAdmission::InFlight {
-                producer: Some(producer)
-            }
-        );
+                producer: Some(observed), ..
+            } if observed == producer
+        ));
         let mut wrong_spec = spec.clone();
         wrong_spec.command.arguments.push(b"changed".to_vec());
         assert!(client.schedule(ticket, wrong_spec).is_err());
         let allocation = client.schedule(ticket, spec.clone())?;
         assert!(matches!(allocation, ScheduleReply::Assigned(_)));
         assert_eq!(client.schedule(ticket, spec.clone())?, allocation);
+        // Execution and submission share the certificate type, but the
+        // assigned executor cannot impersonate the origin of this action.
+        let executor_as_origin = make_client(url, "worker-token")?;
+        assert!(executor_as_origin.status(ticket).is_err());
+        assert!(executor_as_origin.close(ticket).is_err());
+        assert!(executor_as_origin.renew(ticket).is_err());
+        assert!(executor_as_origin.schedule(ticket, spec.clone()).is_err());
+        client.status(ticket)?;
         assert_eq!(
             worker_client.renew(ticket)?.valid_for,
             limits().idle_timeout
         );
-        worker_client.verify_execution(ticket, spec.clone())?;
+        worker_client.verify_execution(ticket, &spec)?;
         let mut wrong = spec.clone();
         wrong.command.arguments.push(b"changed".to_vec());
-        assert!(worker_client.verify_execution(ticket, wrong).is_err());
-        assert!(wrong_job.verify_execution(ticket, spec.clone()).is_err());
+        assert!(worker_client.verify_execution(ticket, &wrong).is_err());
+        assert!(wrong_job.verify_execution(ticket, &spec).is_err());
         client.close_tree(offer.ticket)?;
         for rejected in [client.renew(ticket), wrong_job.renew(ticket)] {
             let error = rejected.unwrap_err();
             assert_eq!(
-                error
-                    .downcast_ref::<wreq::Error>()
-                    .and_then(wreq::Error::status),
-                Some(http::StatusCode::FORBIDDEN)
+                error.downcast_ref::<crate::build_runtime::wire::LeaseRenewalFailure>(),
+                Some(&crate::build_runtime::wire::LeaseRenewalFailure::Unauthorized)
             );
         }
 
@@ -3482,8 +3569,7 @@ fn execute_shell_fixture(
     let transport = crate::dist::native::PackageTransportTracker::new(
         crate::build_runtime::wire::WorkerTiming::default(),
     )?;
-    let execution_queue =
-        crate::dist::execution_queue::ExecutionQueue::new(std::num::NonZeroUsize::MIN);
+    let execution_queue = crate::dist::execution_queue::ExecutionQueue::new(1);
     let delivery = crate::dist::native::WorkerDelivery {
         renewal_interval: Duration::from_secs(1),
         package_import: None,
@@ -3505,7 +3591,7 @@ fn execute_shell_fixture(
         &policy,
         delivery,
         crate::dist::native::WorkerPreparation {
-            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancelled: tokio_util::sync::CancellationToken::new(),
             input_blobs,
             on_progress: &mut |_| {},
             on_authorized: || std::future::ready(Ok(())),
@@ -3608,7 +3694,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         ));
         let read = worker.open_tree(ticket, id)?;
         verify_pending_prefetch(url, read.ticket, missing)?;
-        let InputPoll::Demand { input, offer } = client.poll_input(ticket)? else {
+        let InputPoll::Demand { input, offer } = client.wait_input_for_test(ticket)? else {
             anyhow::bail!("missing routed origin input");
         };
         assert_eq!(
@@ -3666,7 +3752,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
                 (owner, JobId(42), Observation::Staged),
             ]
         );
-        assert_eq!(client.poll_input(ticket)?, InputPoll::Complete);
+        assert_eq!(client.wait_input_for_test(ticket)?, InputPoll::Complete);
         worker.fail(ticket)?;
         client.close(ticket)?;
         Ok(())
@@ -3792,7 +3878,7 @@ fn replica_client(
     let replica = crate::dist::cluster::open_peer(
         endpoint.replica_config.clone(),
         &endpoint.url,
-        Role::Worker,
+        Role::Node,
         || Ok("replica-token".into()),
     )?;
     let recipient = replica.current()?.id()?;
@@ -3851,10 +3937,8 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
                         sources: vec![BlobSource {
                             peer: producer,
                             routes: endpoint.worker_routes.clone(),
-                            token: authorizer.generate_blob_token(
-                                payloads[1].0,
-                                BlobRecipient::Worker(target),
-                            )?,
+                            token: authorizer
+                                .generate_blob_token(payloads[1].0, BlobRecipient::Node(target))?,
                         }],
                     },
                 ],

@@ -2,7 +2,8 @@ use super::*;
 use sccache::{
     build_runtime::{
         BuildPath, CommandSpec, ContentId, ExecutionRoot, ExecutionSpec, SpacePolicy, TreeId,
-        TreeMetadata, TreeRecipe, TreeTimestamp, wire::Ticket,
+        TreeMetadata, TreeRecipe, TreeTimestamp,
+        wire::{ReceiptClaim, Ticket},
     },
     config::{HTTPUrl, server::NativeWorkerConfig},
 };
@@ -23,6 +24,7 @@ fn worker_config(root: &std::path::Path, url: url::Url) -> NativeWorkerConfig {
         },
         request_timeout_secs: 5,
         max_metadata_bytes: 1 << 20,
+        execution_cores: None,
         execution: Some(sccache::config::server::NativeExecutionConfig {
             scratch: root.join("scratch"),
             bubblewrap: "/usr/bin/bwrap".into(),
@@ -103,10 +105,26 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
 
 struct RecordingRequester {
     states: mpsc::Sender<(JobId, JobState)>,
+    releases: tokio::sync::watch::Receiver<HashSet<JobId>>,
 }
 
 #[async_trait::async_trait]
 impl ServerOutgoing for RecordingRequester {
+    async fn watch_receipt_release(&self, claims: Vec<ReceiptClaim>) -> Result<Vec<ReceiptClaim>> {
+        let mut changes = self.releases.clone();
+        loop {
+            let released: Vec<_> = claims
+                .iter()
+                .copied()
+                .filter(|claim| changes.borrow().contains(&JobId(claim.job)))
+                .collect();
+            if !released.is_empty() {
+                return Ok(released);
+            }
+            changes.changed().await?;
+        }
+    }
+
     async fn do_update_job_state(
         &self,
         id: JobId,
@@ -143,7 +161,7 @@ fn terminal(dispatcher: &NativeDispatcher, id: JobId) -> Result<NativeRunResult>
 
 #[test]
 fn asynchronous_stage_pool_bounds_active_tasks_and_drains_on_close() -> Result<()> {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let runtime = sccache::http_client::io_runtime()?;
     let (sender, receiver) = tokio::sync::mpsc::channel(8);
     let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
@@ -204,7 +222,7 @@ fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
     } = delegation_fixture(directory.path())?;
     let result = (|| -> Result<()> {
         let mut config = worker_config(directory.path(), url);
-        config.execution = None;
+        config.execution_cores = Some(0);
         config.package_import = Some(sccache::build_runtime::PackageImportLimits {
             retain_original: true,
             max_concurrent_imports: 2,
@@ -216,7 +234,7 @@ fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
             decoder_memory_bytes: 512 << 20,
             decoder_timeout_secs: 120,
         });
-        let queue = Arc::new(ExecutionQueue::new(NonZeroUsize::MIN));
+        let queue = Arc::new(ExecutionQueue::new(config.execution_cores()));
         let dispatcher = NativeDispatcher::new(
             NativeWorker::new(config, sccache::dist::cluster::PeerTransport::new(peer))?,
             queue,
@@ -238,7 +256,8 @@ fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
         );
         assert!(!directory.path().join("scratch").exists());
         let (states, _) = mpsc::channel();
-        let requester: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester { states });
+        let (_release, releases) = tokio::sync::watch::channel(HashSet::new());
+        let requester: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester { states, releases });
         assert!(
             dispatcher
                 .handle_assign_native_job(requester, JobId(1), assignment(1)?)
@@ -266,11 +285,15 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
         handle,
     } = delegation_fixture(directory.path())?;
     let result = (|| -> Result<()> {
-        let queue = Arc::new(ExecutionQueue::new(NonZeroUsize::MIN));
+        let queue = Arc::new(ExecutionQueue::new(1));
         let dispatcher =
             NativeDispatcher::new(worker(directory.path(), url, peer)?, Arc::clone(&queue))?;
         let (state_tx, states) = mpsc::channel();
-        let requester: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester { states: state_tx });
+        let (release, releases) = tokio::sync::watch::channel(HashSet::new());
+        let requester: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester {
+            states: state_tx,
+            releases,
+        });
         let first = JobId(1);
         let second = JobId(2);
         let third = JobId(3);
@@ -340,12 +363,13 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
         )?;
         verify_stale_heartbeat_delegation(
             &dispatcher,
-            &requester,
             &verification_rx,
             &states,
             &mut delegation_tx,
             &queue,
+            &release,
         )?;
+        verify_scheduler_replacement(&dispatcher, &requester, &verification_rx, &states)?;
         Ok(())
     })();
     let _ = stop.send(());
@@ -400,13 +424,15 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
     )?;
     let tls = Arc::new(ClusterListener::new(&credentials)?);
     let enrollment = Arc::new(SchedulerEnrollment::new(authority, |role, _, _, token| {
-        role == Role::Worker && token == "test"
+        role == Role::Node && token == "test"
     }));
     let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
     socket.set_nonblocking(true)?;
     let url = url::Url::parse(&format!("https://{}/", socket.local_addr()?))?;
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
-    let router = delegation_router(verification_tx, delegation_rx);
+    let verification = register_delegation_fixture(&tls, verification_tx, delegation_rx)?;
+    let renewal = register_renewal_fixture(&tls)?;
+    let router = delegation_router();
     let router = tls.scheduler_router(enrollment, router)?;
     let handle = thread::spawn(move || -> Result<()> {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -414,6 +440,7 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
             .enable_all()
             .build()?;
         rt.block_on(async move {
+            let _verification = (verification, renewal);
             let socket = tokio::net::TcpListener::from_std(socket)?;
             loop {
                 let (connection, _) = tokio::select! {
@@ -435,7 +462,7 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
             scheduler_id,
         },
         &url,
-        Role::Worker,
+        Role::Node,
         || Ok("test".into()),
     )?;
     Ok(DelegationFixture {
@@ -448,61 +475,80 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
     })
 }
 
-fn delegation_router(
+fn register_renewal_fixture(
+    tls: &sccache_cluster_identity::ClusterListener,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use sccache_cluster_identity::Role;
+    tls.mesh().register_control(
+        sccache::build_runtime::wire::MESH_RENEW_LEASE,
+        |peer, body| async move {
+            use sccache::build_runtime::wire::{
+                LeaseRenewal, LeaseRenewalFailure, LeaseRenewalRequest,
+            };
+            let request: LeaseRenewalRequest = sccache_cluster_identity::mesh::decode(&body)?;
+            let result = if peer.role == Role::Node
+                && matches!(request, LeaseRenewalRequest::Action { job: Some(_), .. })
+            {
+                Ok(LeaseRenewal {
+                    valid_for: Duration::from_secs(60),
+                })
+            } else {
+                Err(LeaseRenewalFailure::Unauthorized)
+            };
+            sccache_cluster_identity::mesh::encode(&result)
+        },
+    )
+}
+
+fn register_delegation_fixture(
+    tls: &sccache_cluster_identity::ClusterListener,
     verification_tx: mpsc::Sender<JobId>,
     delegation_rx: Mutex<HashMap<JobId, tokio::sync::oneshot::Receiver<u16>>>,
-) -> axum::Router {
-    use axum::{
-        Router,
-        extract::Extension,
-        http::{HeaderMap, StatusCode},
-        routing::post,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use sccache::build_runtime::wire::{
+        DelegationWatch, LeaseRenewalFailure, MESH_WATCH_DELEGATION,
     };
-    use sccache_cluster_identity::{AuthenticatedPeer, Role};
+    use sccache_cluster_identity::{
+        Role,
+        mesh::{decode, encode},
+    };
     let delegation_rx = Arc::new(delegation_rx);
+    tls.mesh()
+        .register(MESH_WATCH_DELEGATION, move |peer, body| {
+            let verification_tx = verification_tx.clone();
+            let delegation_rx = Arc::clone(&delegation_rx);
+            async move {
+                ensure!(peer.role == Role::Node, "worker required");
+                let watch: DelegationWatch = decode(&body)?;
+                let id = JobId(watch.job);
+                verification_tx.send(id)?;
+                let receive = delegation_rx
+                    .lock()
+                    .unwrap()
+                    .remove(&id)
+                    .context("unknown delegation")?;
+                let status = receive.await?;
+                let result = match status {
+                    200 => Ok(()),
+                    410 => Err(LeaseRenewalFailure::Expired),
+                    _ => Err(LeaseRenewalFailure::Unauthorized),
+                };
+                encode(&result)
+            }
+        })
+}
+
+fn delegation_router() -> axum::Router {
+    use axum::{Router, extract::Extension, http::StatusCode, routing::post};
+    use sccache_cluster_identity::{AuthenticatedPeer, Role};
     let worker_status = |Extension(peer): Extension<AuthenticatedPeer>| async move {
-        if peer.role() == Role::Worker {
+        if peer.role() == Role::Node {
             StatusCode::OK
         } else {
             StatusCode::UNAUTHORIZED
         }
     };
     Router::new()
-        .route(
-            "/api/v5/native/worker/verify",
-            post(
-                move |Extension(peer): Extension<AuthenticatedPeer>, headers: HeaderMap| {
-                    let verification_tx = verification_tx.clone();
-                    let delegation_rx = Arc::clone(&delegation_rx);
-                    async move {
-                        if peer.role() != Role::Worker {
-                            return StatusCode::UNAUTHORIZED;
-                        }
-                        let Some(id) = headers
-                            .get("x-sccache-native-job")
-                            .and_then(|value| value.to_str().ok())
-                            .and_then(|job| job.parse::<u64>().ok())
-                        else {
-                            return StatusCode::BAD_REQUEST;
-                        };
-                        if verification_tx.send(JobId(id)).is_err() {
-                            return StatusCode::BAD_REQUEST;
-                        }
-                        let receive = delegation_rx.lock().unwrap().remove(&JobId(id));
-                        let Some(receive) = receive else {
-                            return StatusCode::CONFLICT;
-                        };
-                        let status = tokio::time::timeout(Duration::from_secs(5), receive)
-                            .await
-                            .ok()
-                            .and_then(std::result::Result::ok)
-                            .unwrap_or(503);
-                        StatusCode::from_u16(status).unwrap()
-                    }
-                },
-            ),
-        )
-        .route("/api/v5/native/worker/renew", post(worker_status))
         .route("/api/v5/native/worker/fail", post(worker_status))
         .fallback(|| async { StatusCode::CONFLICT })
 }
@@ -515,30 +561,25 @@ fn verify_cancelled_delegation(
     delegation_tx: &mut HashMap<JobId, tokio::sync::oneshot::Sender<u16>>,
 ) -> Result<()> {
     let (first, second, third) = (JobId(1), JobId(2), JobId(3));
-    // A cancelled staging job keeps its reservation until the
-    // outstanding authorization drains, and never starts a compiler.
+    // Cancellation must unwind an outstanding authorization without waiting
+    // for the scheduler's blocked assignment transaction to respond.
     assert_eq!(
         dispatcher.reconcile(41, &HashSet::from([first]), Instant::now()),
         1
     );
     assert_eq!(
-        dispatcher.reconcile(41, &HashSet::from([first]), Instant::now()),
-        0
-    );
-    assert!(
-        dispatcher
-            .assign(third, assignment(3)?, Arc::clone(requester))
-            .is_err()
-    );
-    delegation_tx
-        .remove(&second)
-        .context("second authorization")?
-        .send(409)
-        .map_err(|_| anyhow::anyhow!("second authorization lost"))?;
-    assert_eq!(
         states.recv_timeout(Duration::from_secs(5))?,
         (second, JobState::Complete)
     );
+    assert_eq!(
+        dispatcher.reconcile(41, &HashSet::from([first]), Instant::now()),
+        0
+    );
+    // The late result cannot start the cancelled compiler.
+    let _ = delegation_tx
+        .remove(&second)
+        .context("second authorization")?
+        .send(409);
     delegation_tx
         .remove(&first)
         .context("first authorization")?
@@ -564,42 +605,48 @@ fn verify_cancelled_delegation(
         assert_eq!(dispatcher.poll(id, NativeRunRequest::Poll)?, failure);
     }
     assert_eq!(active_jobs(dispatcher), [] as [sccache::dist::JobId; 0]);
-    assert!(
-        dispatcher
-            .assign(third, assignment(3)?, Arc::clone(requester))
-            .is_err()
-    );
+    // Lost client ACKs cannot consume execution credits. A replay of the
+    // original assignment is still idempotent while its receipt is retained.
+    let cutoff = Instant::now();
+    dispatcher.assign(third, assignment(3)?, Arc::clone(requester))?;
+    assert_eq!(dispatcher.reconcile(41, &HashSet::new(), cutoff), 0);
+    dispatcher.assign(first, assignment(1)?, Arc::clone(requester))?;
+    assert_eq!(verification_rx.recv_timeout(Duration::from_secs(5))?, third);
+    assert!(verification_rx.try_recv().is_err());
+    assert!(matches!(
+        dispatcher.poll(first, NativeRunRequest::Poll)?,
+        NativeRunResult::InfrastructureFailure { .. }
+    ));
     for _ in 0..2 {
         assert_eq!(
             dispatcher.poll(first, NativeRunRequest::Acknowledge)?,
             NativeRunResult::Acknowledged
         );
     }
+    dispatcher.assign(first, assignment(1)?, Arc::clone(requester))?;
     assert_eq!(
         dispatcher.poll(first, NativeRunRequest::Poll)?,
         NativeRunResult::JobNotFound
     );
+    assert!(verification_rx.try_recv().is_err());
 
     Ok(())
 }
 
 fn verify_stale_heartbeat_delegation(
     dispatcher: &NativeDispatcher,
-    requester: &Arc<dyn ServerOutgoing>,
     verification_rx: &mpsc::Receiver<JobId>,
     states: &mpsc::Receiver<(JobId, JobState)>,
     delegation_tx: &mut HashMap<JobId, tokio::sync::oneshot::Sender<u16>>,
     queue: &ExecutionQueue,
+    release: &tokio::sync::watch::Sender<HashSet<JobId>>,
 ) -> Result<()> {
     let (second, third) = (JobId(2), JobId(3));
     // An older heartbeat cannot cancel a new assignment. A scheduler
     // that declines delegation must never observe Started.
-    let cutoff = Instant::now();
-    dispatcher.assign(third, assignment(3)?, Arc::clone(requester))?;
-    assert_eq!(verification_rx.recv_timeout(Duration::from_secs(5))?, third);
-    assert_eq!(dispatcher.reconcile(41, &HashSet::new(), cutoff), 0);
+    assert!(verification_rx.try_recv().is_err());
     assert!(states.try_recv().is_err());
-    verify_terminal_expiry(dispatcher, second, third)?;
+    verify_terminal_ownership(dispatcher, second, third, release)?;
     delegation_tx
         .remove(&third)
         .context("third authorization")?
@@ -618,16 +665,43 @@ fn verify_stale_heartbeat_delegation(
         dispatcher.poll(second, NativeRunRequest::Poll)?,
         NativeRunResult::JobNotFound
     );
-    dispatcher.poll(third, NativeRunRequest::Acknowledge)?;
     Ok(())
 }
 
-// Age real reservations without sleeping through the five-minute retention
-// interval. The transport fixture still owns the active job's authorization.
-fn verify_terminal_expiry(
+fn verify_scheduler_replacement(
+    dispatcher: &NativeDispatcher,
+    requester: &Arc<dyn ServerOutgoing>,
+    verification_rx: &mpsc::Receiver<JobId>,
+    states: &mpsc::Receiver<(JobId, JobState)>,
+) -> Result<()> {
+    assert!(matches!(
+        dispatcher.poll(JobId(3), NativeRunRequest::Poll)?,
+        NativeRunResult::InfrastructureFailure { .. }
+    ));
+    let active = JobId(4);
+    dispatcher.assign(active, assignment(4)?, Arc::clone(requester))?;
+    assert_eq!(
+        verification_rx.recv_timeout(Duration::from_secs(5))?,
+        active
+    );
+    let cutoff = Instant::now();
+    assert!(dispatcher.reconcile(42, &HashSet::new(), cutoff) > 0);
+    assert_eq!(terminal(dispatcher, active)?, NativeRunResult::JobNotFound);
+    assert_eq!(
+        dispatcher.poll(JobId(3), NativeRunRequest::Poll)?,
+        NativeRunResult::JobNotFound
+    );
+    assert!(states.try_recv().is_err());
+    assert_eq!(dispatcher.reconcile(42, &HashSet::new(), Instant::now()), 0);
+    Ok(())
+}
+
+// An arbitrarily old receipt remains readable until its exact owner releases it.
+fn verify_terminal_ownership(
     dispatcher: &NativeDispatcher,
     completed: JobId,
     active: JobId,
+    release: &tokio::sync::watch::Sender<HashSet<JobId>>,
 ) -> Result<()> {
     let failure = terminal(dispatcher, completed)?;
     assert!(
@@ -638,20 +712,37 @@ fn verify_terminal_expiry(
         .context("retention timestamp")?;
     {
         let mut reservations = dispatcher.shared.reservations.lock().unwrap();
-        let finished = reservations
-            .get_mut(&completed)
-            .context("missing completed job")?;
-        let State::Terminal { completed_at, .. } = &mut finished.state else {
-            anyhow::bail!("completed job is not terminal");
-        };
-        *completed_at = old;
         let running = reservations
+            .active
             .get_mut(&active)
             .context("missing active job")?;
         running.accepted_at = old;
         running.phase_since = old;
+        reservations
+            .receipts
+            .get_mut(&completed)
+            .context("missing terminal receipt")?
+            .completed_at = old;
         drop(reservations);
     }
+    assert_eq!(dispatcher.poll(completed, NativeRunRequest::Poll)?, failure);
+    release.send_modify(|released| {
+        released.insert(completed);
+    });
+    sccache::http_client::io_runtime()?.block_on(async {
+        let mut changes = dispatcher.shared.queue_changed.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if dispatcher.poll(completed, NativeRunRequest::Poll)?
+                    == NativeRunResult::JobNotFound
+                {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                changes.changed().await?;
+            }
+        })
+        .await?
+    })?;
     assert_eq!(
         dispatcher.poll(completed, NativeRunRequest::Poll)?,
         NativeRunResult::JobNotFound

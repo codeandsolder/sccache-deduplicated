@@ -29,6 +29,7 @@ fn publication_start(
                 .archive_download_bytes_per_second,
             wire_per_mille: 1000,
             contention,
+            local: None,
         },
         None,
     )
@@ -43,6 +44,7 @@ fn placement() -> NativePlacement {
             compiler_active: 0,
             staging_slots: 2,
             publication_slots: 2,
+            receipt_credits: 65536,
             jobs: std::collections::BTreeMap::new(),
         },
         timing: sccache::build_runtime::wire::WorkerTiming {
@@ -98,6 +100,7 @@ fn phase_assignments(
                     class: None,
                     cost: None,
                     milestone: None,
+                    local_write_rate: None,
                 },
             )
         })
@@ -116,6 +119,7 @@ fn native_pipeline_releases_package_catalog_after_staging() {
         class: None,
         cost: None,
         milestone: None,
+        local_write_rate: None,
     };
     assigned.release_staging_catalog(NativeJobPhase::Staging);
     assert!(weak.upgrade().is_some());
@@ -166,6 +170,7 @@ fn native_pipeline_waits_for_staging_slots_and_reuses_future_content() {
             class: None,
             cost: None,
             milestone: None,
+            local_write_rate: None,
         },
     )]);
     placement.queue.jobs.insert(
@@ -229,9 +234,14 @@ fn native_pipeline_capacity_counts_local_and_unobserved_reservations_once() {
     assert!(placement.queue.valid());
     assert!(placement.queue.has_capacity(std::iter::once(JobId(1))));
     assert!(
-        !placement
+        placement
             .queue
             .has_capacity([JobId(1), JobId(3)].into_iter())
+    );
+    assert!(
+        !placement
+            .queue
+            .has_capacity([JobId(1), JobId(3), JobId(4)].into_iter())
     );
     placement
         .queue
@@ -314,6 +324,7 @@ fn native_pipeline_uses_each_reservations_learned_service_time() {
             class: None,
             cost: Some(large),
             milestone: None,
+            local_write_rate: None,
         },
     )]);
     placement.queue.jobs.insert(
@@ -371,6 +382,7 @@ fn native_pipeline_charges_warm_preparation_and_publication_without_uploads() {
             class: None,
             cost: Some(action),
             milestone: None,
+            local_write_rate: None,
         },
     )]);
     let recent = RecentResidency::default();
@@ -390,6 +402,7 @@ fn native_pipeline_charges_warm_preparation_and_publication_without_uploads() {
             archive: 100,
             wire_per_mille: 1000,
             contention: 1.0,
+            local: None,
         },
         None,
     );
@@ -421,6 +434,7 @@ fn direct_input_is_not_charged_to_scheduler_shared_link() {
         archive: 1000,
         wire_per_mille: 1000,
         contention: 2.0,
+        local: None,
     };
     let direct = DirectInputs::from([(direct_id, 10_000)]);
     let result = publication_forecast(forecast, &requested, None, rates, Some(&direct));
@@ -431,4 +445,82 @@ fn direct_input_is_not_charged_to_scheduler_shared_link() {
     let baseline = publication_forecast(forecast, &requested, None, rates, None);
     assert_eq!(baseline.traffic.wire_bytes, 2000);
     assert!(result.inputs_ready_at < baseline.inputs_ready_at);
+}
+
+#[test]
+fn local_origin_staging_does_not_consume_network_capacity() {
+    let placement = placement();
+    let assigned = Assignments::default();
+    let recent = RecentResidency::default();
+    let requested = NativeInputBlobs::from([(ContentId::of(b"cold input"), 1000)]);
+    let forecast = super::super::WorkerForecast {
+        capacity: 4.0,
+        assigned: &assigned,
+        placement: &placement,
+        recent: &recent,
+        cost: ActionCost::baseline(&placement),
+    };
+    let rates = DeliveryRates {
+        raw: 100,
+        archive: 100,
+        wire_per_mille: 1000,
+        contention: 3.0,
+        local: Some(1000),
+    };
+    let local = publication_forecast(forecast, &requested, None, rates, None);
+    assert_eq!(local.traffic.local_bytes, 1000);
+    assert_eq!(local.traffic.local_time, Duration::from_secs(1));
+    assert_eq!(local.traffic.wire_bytes, 0);
+    let remote = publication_forecast(
+        forecast,
+        &requested,
+        None,
+        DeliveryRates {
+            local: None,
+            ..rates
+        },
+        None,
+    );
+    assert_eq!(remote.traffic.wire_bytes, 1000);
+    assert_eq!(remote.traffic.local_bytes, 0);
+    assert!(local.inputs_ready_at < remote.inputs_ready_at);
+}
+
+#[test]
+fn queued_local_inputs_keep_local_cost_for_remote_candidates() {
+    let placement = placement();
+    let local_inputs = NativeInputBlobs::from([(ContentId::of(b"queued local"), 1000)]);
+    let remote_inputs = NativeInputBlobs::from([(ContentId::of(b"new remote"), 500)]);
+    let assigned = Assignments::from([(
+        JobId(1),
+        AssignedNative {
+            #[cfg(feature = "scheduler-dashboard")]
+            dashboard: None,
+            packages: None,
+            inputs: local_inputs.into(),
+            class: None,
+            cost: None,
+            milestone: None,
+            local_write_rate: Some(1000),
+        },
+    )]);
+    let forecast = super::super::WorkerForecast {
+        capacity: 4.0,
+        assigned: &assigned,
+        placement: &placement,
+        recent: &RecentResidency::default(),
+        cost: ActionCost::baseline(&placement),
+    };
+    let rates = DeliveryRates {
+        raw: 100,
+        archive: 100,
+        wire_per_mille: 1000,
+        contention: 1.0,
+        local: None,
+    };
+    let result = publication_forecast(forecast, &remote_inputs, None, rates, None);
+    assert_eq!(result.traffic.local_bytes, 1000);
+    assert_eq!(result.traffic.local_time, Duration::from_secs(1));
+    assert_eq!(result.traffic.wire_bytes, 500);
+    assert_eq!(result.traffic.wire_time, Duration::from_secs(5));
 }

@@ -208,6 +208,12 @@ impl PeerCredentials {
         self.config.scheduler_id
     }
 
+    /// The enrolled application role.
+    #[must_use = "the role determines mesh participation"]
+    pub const fn role(&self) -> Role {
+        self.role
+    }
+
     /// The configured reliable scheduler control endpoint.
     #[must_use = "the endpoint is required to contact the scheduler"]
     pub const fn scheduler_address(&self) -> SocketAddr {

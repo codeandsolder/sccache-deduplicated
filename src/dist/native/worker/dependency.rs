@@ -1,5 +1,7 @@
 //! Shared worker continuation for actual compiler and linker dependencies.
-use super::{ExecutionContext, LeaseCheck, NativeCacheClient, WorkerDelivery, trace_tree_access};
+use super::{
+    ExecutionContext, LeaseCheck, NativeCacheClient, WorkerDelivery, WorkerLease, trace_tree_access,
+};
 use crate::build_runtime::{
     CapturedExecution, Checkpoint, ExecutionObserver, ExecutionPhase, ExecutionRoot, ExecutionSpec,
     LinkExecution, LinkExit, LinkReply, LiveLinker, TreeId, TreeLease, execute_with_linker,
@@ -10,17 +12,14 @@ use crate::build_runtime::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use std::{
-    collections::BTreeSet,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 pub(super) type CompletedDiscovery = (ActionRequest, DependencyDiscovery);
 
 pub(super) struct DependencyExecution<'a> {
     context: ExecutionContext<'a>,
     client: &'a NativeCacheClient,
+    lease: &'a WorkerLease,
     delivery: WorkerDelivery<'a>,
     check: &'a LeaseCheck<'a>,
     deadline: Instant,
@@ -34,14 +33,15 @@ pub(super) struct DependencyExecution<'a> {
 impl<'a> DependencyExecution<'a> {
     pub(super) fn new(
         context: ExecutionContext<'a>,
-        (client, delivery): (&'a NativeCacheClient, WorkerDelivery<'a>),
+        (lease, delivery): (&'a WorkerLease, WorkerDelivery<'a>),
         inputs: &[Arc<TreeLease>],
         check: &'a LeaseCheck<'a>,
         started: Instant,
     ) -> Result<Self> {
         Ok(Self {
             context,
-            client,
+            client: &lease.client,
+            lease,
             delivery,
             check,
             deadline: started
@@ -60,7 +60,13 @@ impl<'a> DependencyExecution<'a> {
             sequence: u32::try_from(self.requests.len())?,
             request,
         };
-        let resolution = crate::http_client::io_runtime()?.block_on(self.request(&demand))?;
+        let resolution =
+            crate::http_client::io_runtime()?.block_on(super::super::wait_for_worker_phase(
+                (self.deadline, self.check),
+                "runtime dependency resolution",
+                self.lease.interrupted(),
+                Box::pin(self.request(&demand)),
+            ))?;
         self.root = resolution.root;
         if matches!(
             resolution.decision,
@@ -82,29 +88,27 @@ impl<'a> DependencyExecution<'a> {
     }
 
     async fn wait_resolution(&self, demand: &DependencyDemand) -> Result<DependencyResolution> {
-        loop {
-            (self.check)()?;
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
-            ensure!(
-                !remaining.is_zero(),
-                "dependency resolution deadline exceeded"
-            );
-            match self
-                .client
-                .control_with_timeout_async::<_, Option<DependencyResolution>>(
-                    "dependency_request",
-                    &(self.context.ticket, demand),
-                    self.client.timeout.min(remaining),
-                )
-                .await
-            {
-                Ok(Some(resolution)) => return Ok(resolution),
-                Ok(None) => (),
-                Err(error) if super::super::retryable_transport_error(&error) => (),
-                Err(error) => return Err(error),
-            }
-            tokio::time::sleep(Duration::from_millis(20).min(remaining)).await;
-        }
+        // Register once (replaying only transport failures), then subscribe
+        // to the exact authenticated request sequence. The receipt is never
+        // repeatedly uploaded while waiting for origin validation.
+        super::super::retry_staging_control(
+            (self.deadline, self.check),
+            self.client.timeout,
+            |timeout| async move {
+                self.client
+                    .control_with_timeout_async::<_, Option<DependencyResolution>>(
+                        "dependency_request",
+                        &(self.context.ticket, demand),
+                        timeout,
+                    )
+                    .await
+                    .map(|_| ())
+            },
+        )
+        .await?;
+        self.client
+            .await_dependency(self.context.ticket, demand.sequence, self.deadline)
+            .await
     }
 
     async fn stage_extension(&mut self, root: &ExecutionRoot) -> Result<()> {
