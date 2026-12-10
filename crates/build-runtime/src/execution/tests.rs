@@ -549,7 +549,9 @@ printf '%s:%s:%s:%s:%s' "$left" "$right" "$stable_left" "$stable_right" "$live""
         root.writable_path(Path::new("out/nested"))?.join("live"),
         b"codegen\n",
     )?;
+    let status = tempfile::tempfile_in(directory.path())?;
     let execution = LinkExecution {
+        namespace: link_probe::LinkNamespace::new(&status),
         build: &build,
         store: &store,
         late: std::cell::RefCell::default(),
