@@ -2524,6 +2524,49 @@ fn test_system_native_escaped_prefix_maps() -> anyhow::Result<()> {
     })])
 }
 
+#[test]
+#[serial]
+fn test_system_native_multiline_driver_arguments() -> anyhow::Result<()> {
+    run_warm_regressions(&[("quoted multiline driver arguments", |fixture| {
+        let case = fixture.case()?;
+        for name in ["gcc", "clang"] {
+            let compiler = which(name)?;
+            let cwd = case.root.path().join(name).join("checkout\n fake-stage");
+            fs::create_dir_all(&cwd)?;
+            let source = cwd.join("unit.c");
+            fs::write(
+                &source,
+                "const char *name = __FILE__; const char *builtin = __builtin_FILE(); int f(void) { return 7; }\n",
+            )?;
+            zero_stats();
+            let compile = || {
+                let mut command = sccache_command();
+                command
+                    .arg(&compiler)
+                    .current_dir(&cwd)
+                    .arg(format!("-fmacro-prefix-map={}=/canonical", cwd.display()))
+                    .arg(format!("-fdebug-prefix-map={}=/canonical", cwd.display()))
+                    .args(["-g", "-c"])
+                    .arg(&source)
+                    .args(["-o", "unit.o"]);
+                command.assert().success();
+            };
+            compile();
+            let first = fs::read(cwd.join("unit.o"))?;
+            let expected = b"/canonical/unit.c";
+            assert!(first.windows(expected.len()).any(|bytes| bytes == expected));
+            fs::remove_file(cwd.join("unit.o"))?;
+            compile();
+            assert_eq!(first, fs::read(cwd.join("unit.o"))?);
+            get_stats(|info| {
+                assert_eq!(1, info.stats.cache_misses.all());
+                assert_eq!(1, info.stats.cache_hits.all());
+            });
+        }
+        Ok(())
+    })])
+}
+
 fn verify_unmapped_builtin_file(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     for compiler in ["gcc", "clang"] {
