@@ -14,6 +14,7 @@ use std::{
 pub struct Traffic {
     scheduler: Vec<Transfer>,
     worker: Vec<Transfer>,
+    origin: Vec<Transfer>,
 }
 
 struct Transfer {
@@ -78,19 +79,28 @@ impl Traffic {
         Ok(Self {
             scheduler: read_log(&root.join("scheduler.log"))?,
             worker: read_log(&root.join("server.log"))?,
+            origin: read_log(&root.join("node.log"))?,
         })
     }
 
-    // This fixture contains one submission-only origin and one execution node.
-    // Executor-side node traffic therefore belongs to the origin, while
-    // any scheduler-side CAS bodies are forbidden relay traffic.
+    // Exactly one origin and one executor. Body observations are recorded
+    // on the serving endpoint: a push is recorded by the receiver and a
+    // pull by the sender. Include both endpoints without double counting.
     fn totals(&self) -> [u64; 4] {
         [
             bytes(&self.scheduler, "Receive", "node", None),
             bytes(&self.scheduler, "Send", "node", None),
-            bytes(&self.worker, "Receive", "node", None),
-            bytes(&self.worker, "Send", "node", None),
+            self.origin_to_worker(None),
+            self.worker_to_origin(None),
         ]
+    }
+
+    fn origin_to_worker(&self, blob: Option<&str>) -> u64 {
+        bytes(&self.worker, "Receive", "node", blob) + bytes(&self.origin, "Send", "node", blob)
+    }
+
+    fn worker_to_origin(&self, blob: Option<&str>) -> u64 {
+        bytes(&self.worker, "Send", "node", blob) + bytes(&self.origin, "Receive", "node", blob)
     }
 
     pub fn report(&self, phase: &str, previous: &Self) {
@@ -109,14 +119,14 @@ impl Traffic {
 
     fn client_upload_bytes(&self, id: ContentId) -> u64 {
         let id = blake3::Hash::from_bytes(id.0).to_hex();
-        bytes(&self.worker, "Receive", "node", Some(id.as_str()))
+        self.origin_to_worker(Some(id.as_str()))
             + bytes(&self.scheduler, "Receive", "node", Some(id.as_str()))
     }
 
     fn client_download_bytes(&self, id: ContentId) -> u64 {
         let id = blake3::Hash::from_bytes(id.0).to_hex();
         let id = Some(id.as_str());
-        bytes(&self.scheduler, "Send", "node", id) + bytes(&self.worker, "Send", "node", id)
+        bytes(&self.scheduler, "Send", "node", id) + self.worker_to_origin(id)
     }
 }
 

@@ -371,7 +371,7 @@ impl NativeCompilerClient {
             Duration::from_secs(endpoint.config.request_timeout_secs),
             endpoint.config.max_metadata_bytes,
         )?
-        .with_local_content(Some(content));
+        .with_local_content(content)?;
         endpoint.client = Some(client);
         Ok(self)
     }

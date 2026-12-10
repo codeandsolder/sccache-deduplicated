@@ -350,9 +350,13 @@ impl NativeCacheClient {
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
-    pub(crate) fn with_local_content(mut self, content: Option<LocalContent>) -> Self {
-        self.local_content = content;
-        self
+    pub(crate) fn with_local_content(mut self, content: LocalContent) -> Result<Self> {
+        ensure!(
+            content.peer() == self.identity,
+            "local CAS service belongs to a different node"
+        );
+        self.local_content = Some(content);
+        Ok(self)
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]

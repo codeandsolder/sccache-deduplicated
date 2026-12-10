@@ -1494,9 +1494,8 @@ mod tests {
         let expected = verified.receipt();
         let service =
             Arc::new(PackageService::new(store, &config)?.context("missing package service")?);
-        let worker = crate::build_runtime::PeerId::from_digest([7; 32]);
         let local = super::super::LocalContent::new(
-            worker,
+            sender,
             |_, _, _| Ok(None),
             None,
             Some(Box::new(move |client| {
@@ -1512,7 +1511,7 @@ mod tests {
             Duration::from_secs(2),
             1 << 20,
         )?
-        .with_local_content(Some(local));
+        .with_local_content(local)?;
         let result = client
             .lookup_package(identity)
             .await?
@@ -1583,11 +1582,13 @@ mod tests {
         use std::{io::Write, os::unix::fs::FileExt, sync::Arc};
         let (_root, _unavailable, address, peer, client_id) = local_delivery_identity().await?;
         let peer_id = client_id;
-        let contents = b"exact worker-owned result bytes";
+        let contents = b"exact worker-owned result bytes".repeat(1 << 16);
+        let payload: Arc<[u8]> = contents.into();
         let blob = BlobRef {
-            id: ContentId::of(contents),
-            size: u64::try_from(contents.len())?,
+            id: ContentId::of(payload.as_ref()),
+            size: u64::try_from(payload.len())?,
         };
+        let source = Arc::clone(&payload);
         let local = LocalContent::new(
             peer_id,
             move |requested, recipient, grant| {
@@ -1597,12 +1598,12 @@ mod tests {
                 match grant {
                     "physical" => {
                         let mut file = tempfile::tempfile()?;
-                        file.write_all(contents)?;
+                        file.write_all(source.as_ref())?;
                         std::io::Seek::rewind(&mut file)?;
                         Ok(Some(WorkerBlobSource::Physical(file, BlobEncoding::Raw)))
                     }
                     "projected" => Ok(Some(WorkerBlobSource::Logical(Box::new(
-                        std::io::Cursor::new(contents),
+                        std::io::Cursor::new(Arc::clone(&source)),
                     )))),
                     "corrupt" => Ok(Some(WorkerBlobSource::Logical(Box::new(
                         std::io::Cursor::new(b"wrong"),
@@ -1621,7 +1622,7 @@ mod tests {
             Duration::from_secs(2),
             1024,
         )?
-        .with_local_content(Some(local.clone()));
+        .with_local_content(local.clone())?;
         let plan = |token: &str| BlobSourcePlan {
             blob,
             sources: vec![BlobSource {
@@ -1642,12 +1643,15 @@ mod tests {
                 )
                 .await?;
             assert!(result.is_some(), "authorized local content did not resolve");
-            let mut bytes = vec![0; contents.len()];
+            let mut bytes = vec![0; payload.len()];
             destination.read_exact_at(&mut bytes, 0)?;
-            assert_eq!(bytes, contents);
+            assert_eq!(bytes.as_slice(), payload.as_ref());
             assert_eq!(stats.local_bytes, blob.size);
             assert_eq!(stats.attempts, 0);
         }
+        let rates = local.rates();
+        assert!(rates.read_bytes_per_second.is_some_and(|rate| rate > 0));
+        assert!(rates.write_bytes_per_second.is_none());
         assert_local_destination_terminal(&client, plan("physical"), address).await?;
         for grant in ["missing", "corrupt"] {
             destination = Arc::new(tempfile::tempfile()?);
@@ -1662,6 +1666,11 @@ mod tests {
                     .is_none()
             );
         }
+        assert_eq!(
+            local.rates(),
+            rates,
+            "failed reads must not affect service estimates"
+        );
         local.close();
         assert!(
             client
@@ -1717,9 +1726,7 @@ mod tests {
                     client == sender && allocation.job == 42 && allocation.auth == "grant",
                     "invalid allocation"
                 );
-                Ok(Box::pin(async {
-                    Some(crate::build_runtime::wire::NativeJobPhase::Terminal)
-                }))
+                Ok(Box::pin(async { Some(NativeJobPhase::Terminal) }))
             })),
         );
         let client = NativeCacheClient::new(
@@ -1728,7 +1735,7 @@ mod tests {
             Duration::from_secs(2),
             1024,
         )?
-        .with_local_content(Some(local));
+        .with_local_content(local)?;
         let mut allocation = WorkerAllocation {
             peer: worker,
             worker_name: None,
@@ -1810,7 +1817,7 @@ mod tests {
             Duration::from_secs(2),
             64 * 1024,
         )?
-        .with_local_content(Some(local.clone()));
+        .with_local_content(local.clone())?;
         let offer = |bytes: &[u8], owner| -> Result<(RoutedTreeOffer, BlobRef)> {
             let blob = BlobRef {
                 id: ContentId::of(bytes),
@@ -1838,10 +1845,10 @@ mod tests {
             assert_eq!(read, expected);
             Ok(())
         };
-        let contents = b"input read directly into the worker CAS";
-        let (routed, blob) = offer(contents, sender)?;
+        let contents = b"input read directly into the worker CAS".repeat(1 << 16);
+        let (routed, blob) = offer(&contents, sender)?;
         let other = crate::build_runtime::PeerId::from_digest([8; 32]);
-        let (wrong_sender, _) = offer(contents, other)?;
+        let (wrong_sender, _) = offer(&contents, other)?;
         assert!(
             client
                 .upload_origin_input(&wrong_sender, blob, &contents[..])
@@ -1854,11 +1861,20 @@ mod tests {
                 .unwrap_err()
                 .is::<NativeInputRejected>()
         );
+        assert!(local.rates().write_bytes_per_second.is_none());
         client.upload_origin_input(&routed, blob, &contents[..])?;
+        let rates = local.rates();
+        assert!(rates.write_bytes_per_second.is_some_and(|rate| rate > 0));
+        assert!(rates.read_bytes_per_second.is_none());
         // A replay can finish before consuming any bytes, including after commit.
         client.upload_origin_input(&routed, blob, std::io::empty())?;
         assert_eq!(ingress.commit(routed.ticket).await?, routed.id);
-        verify(blob, contents)?;
+        verify(blob, &contents)?;
+        assert_eq!(
+            local.rates(),
+            rates,
+            "replayed uploads must not affect service estimates"
+        );
         let stored = b"raw file descriptor ingress";
         let (routed, blob) = offer(stored, sender)?;
         let mut file = tempfile::tempfile()?;

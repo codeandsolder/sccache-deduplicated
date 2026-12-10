@@ -622,7 +622,10 @@ execution. The offline migration retains the existing worker key, CAS and
 index and retires the former independent submission identity. Co-resident
 operations use in-process sender-bound tree ingress, exact-grant CAS reads,
 package acquisition and token-authorized job subscriptions and acknowledgement.
-Remote peers retain the authenticated network protocol.
+Remote peers retain the authenticated network protocol. Local CAS service
+is priced independently of network links using verified read and newly staged
+write throughput, with a 128 MiB/s prior when no measurement exists. Replayed
+uploads do not count as new service.
 The primary service reactor drives both listeners, outbound networking and
 worker dispatch. Shutdown stops listeners, waits for admitted HTTP operations,
 revokes local content admission, and drains worker dispatch and maintenance
