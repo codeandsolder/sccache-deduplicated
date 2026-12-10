@@ -5814,6 +5814,67 @@ fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Res
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_runtime_lto_generated_assembly_dependency() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        let gcc = Path::new("/usr/bin/gcc");
+        // The source is compiled into IR before the payload exists.
+        // Only LTRANS generates assembly and actually selects the file.
+        fs::write(
+            cwd.join("main.c"),
+            r#"
+int main(void) {
+    asm volatile (".pushsection .rodata\n.incbin \"lto-payload%c0.bin\"\n.popsection" : : "i"(7));
+    return 0;
+}
+"#,
+        )?;
+        fixture.run(
+            gcc,
+            &[
+                "-O2",
+                "-flto",
+                "-fno-fat-lto-objects",
+                "-c",
+                "main.c",
+                "-o",
+                "main.o",
+            ],
+            None,
+        )?;
+        let payload = cwd.join("lto-payload7.bin");
+        let executable = cwd.join("linked");
+        let args = ["-fuse-ld=bfd", "-flto", "main.o", "-o", "linked"];
+        let run = |bytes: &[u8]| -> Result<(String, String)> {
+            let report = action_report(&fixture.run(gcc, &args, None)?)?;
+            let actual = fs::read(&executable)?;
+            assert!(actual.windows(bytes.len()).any(|part| part == bytes));
+            assert!(Command::new(&executable).status()?.success());
+            fs::remove_file(&executable)?;
+            Ok(report)
+        };
+        fs::write(&payload, b"late-lto-selected-original")?;
+        let (key, origin) = run(b"late-lto-selected-original")?;
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            run(b"late-lto-selected-original")?,
+            (key.clone(), "hit".into())
+        );
+        fs::write(&payload, b"late-lto-selected-changed")?;
+        let (changed, origin) = run(b"late-lto-selected-changed")?;
+        assert_ne!(key, changed);
+        assert_eq!(origin, "worker");
+        assert_eq!(run(b"late-lto-selected-changed")?, (changed, "hit".into()));
+        fs::remove_file(payload)?;
+        let failure = fixture.run_raw(gcc, &args, None, |_| {})?;
+        assert!(!failure.status.success());
+        assert!(!executable.exists());
+        Ok(())
+    })
+}
+
 /// The remote-only compiler contract must cover real build-script probes
 /// and driver link actions; silently treating them as local queries is invalid.
 /// Kbuild supplies explicit, independent output destinations and deliberately

@@ -1474,7 +1474,8 @@ impl NativeCacheClient {
         policy: &NativeBuildPolicy,
         worker_finished: impl Fn() -> bool,
     ) -> Result<()> {
-        let mut input_trees = input_trees.clone();
+        let initial_inputs = input_trees;
+        let mut input_trees = initial_inputs.clone();
         let mut idle = Duration::from_millis(10);
         while !worker_finished() {
             self.check_action()?;
@@ -1503,16 +1504,13 @@ impl NativeCacheClient {
                 }
                 InputPoll::Dependency(demand) => {
                     let resolution = inputs.resolve_dependency(&demand)?;
-                    let added = resolution
-                        .root
-                        .recipe
-                        .layers
+                    let active = initial_inputs
                         .iter()
-                        .map(|layer| layer.tree)
-                        .filter(|id| !input_trees.contains(id))
+                        .copied()
+                        .chain(resolution.root.recipe.layers.iter().map(|layer| layer.tree))
                         .collect::<BTreeSet<_>>();
                     let mut manifests = BTreeMap::new();
-                    for id in &added {
+                    for id in active.difference(&input_trees) {
                         let manifest = inputs.manifest(*id)?;
                         ensure!(
                             manifest.id()? == *id,
@@ -1526,7 +1524,7 @@ impl NativeCacheClient {
                         manifests,
                     };
                     self.replay_control::<_, ()>("dependency_supply", &(ticket, supply))?;
-                    input_trees.extend(added);
+                    input_trees = active;
                     idle = Duration::from_millis(10);
                 }
                 InputPoll::Demand {

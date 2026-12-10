@@ -333,6 +333,7 @@ impl DependencyResolution {
 pub const DEPENDENCY_DISCOVERY_OUTPUT: &str = "dependency-discovery";
 
 /// The retained runtime input coordinates from the approved execution.
+///
 /// Paths, not content digests or caller inode numbers, are replayed against
 /// the current origin. Ancestor directories are implied by selected leaves.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,8 +381,9 @@ impl RuntimeSeed {
     }
 }
 
-/// Only the approved attempt is used for runtime replay. Link invocations
-/// retain their separately admitted immutable dependencies and coordinate
+/// Only the approved attempt is used for runtime replay.
+///
+/// Link invocations retain their separately admitted immutable dependencies and coordinate
 /// mappings; discarded runtime attempts are not part of cache lookup.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeReplay {

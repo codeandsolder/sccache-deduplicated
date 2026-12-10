@@ -13,15 +13,17 @@ use bincode::Options as _;
 
 pub(super) struct DependencyState {
     attempt_root: TreeId,
+    initial_inputs: std::collections::BTreeSet<TreeId>,
     requests: Vec<(DependencyDemand, Option<DependencyResolution>)>,
     pub(super) discovery: Option<ResultManifest>,
     request_bytes: u64,
 }
 
 impl DependencyState {
-    pub(super) const fn new(root: TreeId) -> Self {
+    pub(super) fn new(request: &crate::wire::ActionRequest) -> Self {
         Self {
-            attempt_root: root,
+            attempt_root: request.root.id,
+            initial_inputs: request.input_trees.clone(),
             requests: Vec::new(),
             discovery: None,
             request_bytes: 0,
@@ -164,9 +166,12 @@ impl NativeSessions {
             .validate(demand, &action.request.root, link.attempt_root)?;
         let mut request = action.request.clone();
         request.root = supply.resolution.root.clone();
-        request
-            .input_trees
-            .extend(request.root.recipe.layers.iter().map(|layer| layer.tree));
+        request.input_trees = link
+            .initial_inputs
+            .iter()
+            .copied()
+            .chain(request.root.recipe.layers.iter().map(|layer| layer.tree))
+            .collect();
         let Ok(inputs) = self.resolve_action_inputs(&request, supply.manifests)? else {
             bail!("missing dependency input manifest")
         };

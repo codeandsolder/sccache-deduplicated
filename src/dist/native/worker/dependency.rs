@@ -106,14 +106,14 @@ impl<'a> DependencyExecution<'a> {
             .iter()
             .map(|lease| lease.id())
             .collect::<BTreeSet<_>>();
-        let added = root
-            .recipe
-            .layers
-            .iter()
-            .map(|layer| layer.tree)
-            .filter(|id| !existing.contains(id))
+        let active = self
+            .context
+            .spec
+            .input_trees()
+            .into_iter()
+            .chain(root.recipe.layers.iter().map(|layer| layer.tree))
             .collect::<BTreeSet<_>>();
-        for id in added {
+        for &id in active.difference(&existing) {
             let cached = self.context.store.lookup_shared_tree(id)?;
             let (lease, hit) = self
                 .client
@@ -132,6 +132,9 @@ impl<'a> DependencyExecution<'a> {
         self.client
             .announce_worker_inputs(self.context.ticket, self.deadline, self.check)
             .await?;
+        // An executing attempt owns its own leases. After refinement, no
+        // obsolete speculative tree remains pinned by continuation state.
+        self.leases.retain(|lease| active.contains(&lease.id()));
         Ok(())
     }
 
