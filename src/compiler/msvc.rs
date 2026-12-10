@@ -595,11 +595,12 @@ fn cl_environment_arguments(
             .iter()
             .position(|&byte| byte == b'#')
         {
-            let argument_str = argument.as_os_str();
-            let mut replaced = argument_str.slice_encoded_bytes(..index).to_owned();
-            replaced.push("=");
-            replaced.push(argument_str.slice_encoded_bytes(index + 1..));
-            *argument = replaced;
+            let mut encoded = std::mem::take(argument).into_encoded_bytes();
+            encoded[index] = b'=';
+            // SAFETY: the bytes originate from this platform's OsString.
+            // Replacing an ASCII '#' with ASCII '=' preserves every
+            // surrounding encoded sequence and all encoding boundaries.
+            *argument = unsafe { OsString::from_encoded_bytes_unchecked(encoded) };
         }
     }
     Ok(arguments)
