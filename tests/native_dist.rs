@@ -7086,15 +7086,37 @@ fn native_rust_opaque_lease_relocation_contract(fixture: &DirectCompilerFixture<
         fs::write(directory.join("CACHEDIR.TAG"), b"")?;
     }
     build_opaque_lease_dependencies(fixture, &first)?;
-    for name in ["libleaf.rmeta", "libmiddle.rmeta", "libidentity.so"] {
+    // Equivalent leases need the same observable directory membership.
+    // The macro shares rustc's process: an arbitrary extension can consume
+    // names returned by getdents even when it opens none of their files.
+    for name in [
+        "libleaf.rmeta",
+        "libleaf.rlib",
+        "libmiddle.rmeta",
+        "libidentity.so",
+    ] {
         fs::copy(first.join(name), second.join(name))?;
     }
+    fs::write(first.join("unrelated"), b"original")?;
+    fs::write(second.join("unrelated"), b"modified")?;
     let ((first_key, source), first_bytes) = compile_opaque_lease_consumer(fixture, &first)?;
     assert_eq!(source, "worker");
     let ((second_key, source), second_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
     assert_eq!(source, "hit");
     assert_eq!(first_key, second_key);
     assert_eq!(first_bytes, second_bytes);
+
+    // This directory is actually enumerated by a process that includes
+    // arbitrary extension code. A disappeared name invalidates the old
+    // receipt even if this particular extension returns the same tokens.
+    fs::remove_file(second.join("libleaf.rlib"))?;
+    let ((changed_key, origin), unchanged_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
+    assert_eq!(origin, "worker");
+    assert_ne!(first_key, changed_key);
+    assert_eq!(first_bytes, unchanged_bytes);
+    let ((replayed_key, origin), replayed_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
+    assert_eq!((replayed_key, origin), (changed_key, "hit".into()));
+    assert_eq!(first_bytes, replayed_bytes);
     Ok(())
 }
 
