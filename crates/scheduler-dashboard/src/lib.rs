@@ -67,7 +67,7 @@ pub struct NativeWorker {
     pub compiler_slots: u32,
     pub staging_slots: u32,
     pub publication_slots: u32,
-    pub phases: Vec<(String, usize)>,
+    pub phases: Vec<(sccache_build::wire::NativeJobPhase, usize)>,
     pub remaining_input_bytes: u64,
     pub timing_revision: u64,
     pub execution_ns: u64,
@@ -95,7 +95,7 @@ pub struct Job {
     pub worker: String,
     pub worker_id: String,
     pub state: String,
-    pub native_phase: Option<String>,
+    pub native_phase: Option<sccache_build::wire::NativeJobPhase>,
     pub native_phase_observed_ns: Option<u64>,
     pub assigned_at_ms: Option<u64>,
     pub state_since_ms: Option<u64>,
@@ -194,79 +194,20 @@ pub struct Snapshot {
     pub topology: NetworkGraph,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TicketCounts {
-    pub registered: usize,
-    pub action: usize,
-    pub tree: usize,
-    pub admitting: usize,
-    pub pending: usize,
-    pub publishing: usize,
-    pub ready: usize,
-    pub failed: usize,
-    pub expired: usize,
-    pub busy: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManifestCache {
-    pub entries: usize,
-    pub bytes: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResultCatalogStatus {
-    pub entries: u64,
-    pub metadata_bytes: u64,
-    pub allocated_bytes: u64,
-    pub metadata_limit: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NativeService {
-    pub max_sessions: usize,
-    pub manifest_budget_bytes: usize,
-    pub tickets: Option<TicketCounts>,
-    pub manifests: Option<ManifestCache>,
-}
-
 pub use sccache_build::analytics::CacheAnalyticsSample as AnalyticsObservation;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdmissionCounts {
-    pub hits: u64,
-    pub misses: u64,
-    pub refreshes: u64,
-    pub in_flight: u64,
-    pub missing_inputs: u64,
-    pub busy: u64,
-    pub errors: u64,
-}
-
-impl AdmissionCounts {
-    #[must_use = "Counter deltas are unavailable if any counter regressed."]
-    pub fn since(self, baseline: Self) -> Option<Self> {
-        Some(Self {
-            hits: self.hits.checked_sub(baseline.hits)?,
-            misses: self.misses.checked_sub(baseline.misses)?,
-            refreshes: self.refreshes.checked_sub(baseline.refreshes)?,
-            in_flight: self.in_flight.checked_sub(baseline.in_flight)?,
-            missing_inputs: self.missing_inputs.checked_sub(baseline.missing_inputs)?,
-            busy: self.busy.checked_sub(baseline.busy)?,
-            errors: self.errors.checked_sub(baseline.errors)?,
-        })
-    }
-}
+pub use sccache_build::{
+    AdmissionStats, ManifestStatus, ResultCatalogStats, SessionStatus, TicketStatus,
+};
 
 /// Independent, periodically collected CAS and network observations.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NativeTelemetry {
     pub live_traces: Option<sccache_build::wire::LiveTraceSnapshot>,
-    pub admission: Option<AdmissionCounts>,
+    pub admission: Option<AdmissionStats>,
     pub duplicate_misses: Option<sccache_build::analytics::DuplicateMisses>,
-    pub result_catalog: Option<ResultCatalogStatus>,
+    pub result_catalog: Option<ResultCatalogStats>,
     pub sampled_at: u64,
-    pub service: Option<NativeService>,
+    pub service: Option<SessionStatus>,
     pub service_error: Option<String>,
     pub network: Vec<NetworkPeer>,
     pub shared_capacity: Vec<NetworkGroup>,
@@ -275,7 +216,7 @@ pub struct NativeTelemetry {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sample {
-    pub admission: Option<AdmissionCounts>,
+    pub admission: Option<AdmissionStats>,
     pub unix_secs: u64,
     pub totals: Option<Totals>,
 }

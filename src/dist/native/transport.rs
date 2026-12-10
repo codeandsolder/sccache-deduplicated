@@ -642,7 +642,7 @@ impl NativeCacheClient {
         deadline.remaining()?;
         let data = codec().with_limit(self.metadata_limit).serialize(value)?;
         let bytes = self.control_bytes(operation, data.into(), deadline).await?;
-        Ok(codec().with_limit(bytes.len() as u64).deserialize(&bytes)?)
+        Ok(sccache_binary_codec::decode(&bytes, self.metadata_limit)?)
     }
 
     // Erase the transport future once, independently of request and response types.
@@ -738,7 +738,7 @@ impl NativeCacheClient {
                 let bytes = self
                     .control_bytes(operation, data.clone(), deadline)
                     .await?;
-                Ok(codec().with_limit(bytes.len() as u64).deserialize(&bytes)?)
+                Ok(sccache_binary_codec::decode(&bytes, self.metadata_limit)?)
             },
             retryable,
         ))
@@ -929,7 +929,7 @@ mod tests {
         .await?;
         let client = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{missing}/"))?,
-            Arc::new(peer),
+            crate::dist::cluster::PeerTransport::new(Arc::new(peer)),
             Duration::from_secs(5),
             1024,
         )?;
@@ -971,7 +971,7 @@ mod tests {
             discovery_fixture(directory.path(), release, axum::Router::new()).await?;
         let executor = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{}/", advertised.primary))?,
-            std::sync::Arc::clone(&origin.peer),
+            crate::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&origin.peer)),
             Duration::from_secs(5),
             1024,
         )?;

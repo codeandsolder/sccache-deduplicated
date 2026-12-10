@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, RwLock, RwLockReadGuard},
 };
@@ -26,10 +26,7 @@ struct Record {
 type Records = BTreeMap<PeerId, Record>;
 
 fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(REGISTRY_LIMIT)
-        .reject_trailing_bytes()
+    sccache_binary_codec::encoding().with_limit(REGISTRY_LIMIT)
 }
 
 fn publish(
@@ -38,20 +35,15 @@ fn publish(
     updated: Records,
     revocations: Option<&tokio::sync::watch::Sender<u64>>,
 ) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
     let bytes = codec().serialize(&updated)?;
     ensure!(
         bytes.len() as u64 <= REGISTRY_LIMIT - FORMAT.len() as u64,
         "enrollment registry too large"
     );
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(FORMAT)?;
-    file.write_all(&bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
+    sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
+        file.write_all(FORMAT)?;
+        Ok(file.write_all(&bytes)?)
+    })?;
     // Readers see the previous committed state until the in-memory publication.
     // Once renamed, install the new state even if the directory sync fails.
     let previous = {
@@ -64,8 +56,7 @@ fn publish(
     if let Some(revisions) = revocations {
         revisions.send_modify(|revision| *revision = revision.wrapping_add(1));
     }
-    #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
+    sccache_atomic_file::sync_parent(path)?;
     Ok(())
 }
 
@@ -114,17 +105,7 @@ impl Registry {
     }
 
     fn read(file: fs::File) -> Result<Vec<u8>> {
-        ensure!(
-            file.metadata()?.len() <= REGISTRY_LIMIT,
-            "enrollment registry too large"
-        );
-        let mut bytes = Vec::new();
-        file.take(REGISTRY_LIMIT + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 <= REGISTRY_LIMIT,
-            "enrollment registry too large"
-        );
-        Ok(bytes)
+        sccache_bounded_io::read_file(file, REGISTRY_LIMIT).context("read enrollment registry")
     }
 
     fn decode(bytes: &[u8]) -> Result<Records> {

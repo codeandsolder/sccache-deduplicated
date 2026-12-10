@@ -28,6 +28,13 @@ const CAPTURE_HINT_AGE: Duration = Duration::from_secs(3);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ProbeKey([u8; 32]);
 
+/// The two ways a compiler probe consumes synthetic source. Both participate
+/// in identity, but the file operand and standard input are not equivalent.
+pub(super) enum ProbeInput {
+    SourceFile(Vec<u8>),
+    Stdin(Vec<u8>),
+}
+
 /// Only the actual probe operands participate in identity. The private
 /// source has a fixed basename and content; its random scratch root is not
 /// an operand of the compiler-identification contract.
@@ -36,7 +43,8 @@ pub(super) struct Invocation {
     cwd: PathBuf,
     environment: BTreeMap<OsString, OsString>,
     arguments: Vec<OsString>,
-    source: Option<Vec<u8>>,
+    input: Option<ProbeInput>,
+    host_sensitive: bool,
 }
 
 impl Invocation {
@@ -45,14 +53,14 @@ impl Invocation {
         cwd: &Path,
         environment: &[(OsString, OsString)],
         arguments: Vec<OsString>,
-        source: Option<Vec<u8>>,
+        input: Option<ProbeInput>,
     ) -> Self {
         Self::from_environment(
             executable,
             cwd,
             environment.iter().cloned().collect(),
             arguments,
-            source,
+            input,
         )
     }
 
@@ -61,15 +69,22 @@ impl Invocation {
         cwd: &Path,
         environment: BTreeMap<OsString, OsString>,
         arguments: Vec<OsString>,
-        source: Option<Vec<u8>>,
+        input: Option<ProbeInput>,
     ) -> Self {
         Self {
             executable: executable.to_owned(),
             cwd: cwd.to_owned(),
             environment,
             arguments,
-            source,
+            input,
+            host_sensitive: false,
         }
+    }
+
+    /// Hardware queries observe CPU state outside the filesystem witness.
+    pub(super) const fn host_sensitive(mut self, host_sensitive: bool) -> Self {
+        self.host_sensitive = host_sensitive;
+        self
     }
 
     fn key(&self) -> ProbeKey {
@@ -103,11 +118,18 @@ impl Invocation {
             field(&mut hash, name.as_encoded_bytes());
             field(&mut hash, value.as_encoded_bytes());
         }
-        if let Some(source) = &self.source {
-            hash.update(&[1]);
-            field(&mut hash, source);
-        } else {
-            hash.update(&[0]);
+        match &self.input {
+            Some(ProbeInput::SourceFile(source)) => {
+                hash.update(&[1]);
+                field(&mut hash, source);
+            }
+            Some(ProbeInput::Stdin(source)) => {
+                hash.update(&[2]);
+                field(&mut hash, source);
+            }
+            None => {
+                hash.update(&[0]);
+            }
         }
         ProbeKey(*hash.finalize().as_bytes())
     }
@@ -128,13 +150,18 @@ impl Invocation {
             .env_clear()
             .envs(&self.environment)
             .args(&self.arguments);
-        if let Some(source) = &self.source {
-            let path = private.path().join("testfile.c");
-            fs_err::write(&path, source)?;
-            command.arg(path);
-        }
+        let stdin = match &self.input {
+            Some(ProbeInput::SourceFile(source)) => {
+                let path = private.path().join("testfile.c");
+                fs_err::write(&path, source)?;
+                command.arg(path);
+                None
+            }
+            Some(ProbeInput::Stdin(source)) => Some(source.as_slice()),
+            None => None,
+        };
         let (output, observed) =
-            super::probe::run(command, private.path(), &BTreeSet::new(), None, mode)?;
+            super::probe::run(command, private.path(), &BTreeSet::new(), stdin, mode)?;
         Ok((output, observed.probe_witness))
     }
 }
@@ -248,9 +275,10 @@ impl ProbeMemo {
     /// preparation use exactly the same verified transaction as detection.
     pub(super) fn run_sync(&self, invocation: &Invocation) -> Result<Output> {
         // An initial PATH search occurs before the tracer attaches.
-        // Opaque scripts may also reenter the managed daemon. Neither
+        // Opaque scripts may also reenter the managed daemon. Host-sensitive
+        // queries depend on state a filesystem witness cannot verify. None
         // can hold a reusable query slot while executing.
-        if !invocation.witnessable() {
+        if invocation.host_sensitive || !invocation.witnessable() {
             return invocation
                 .execute(DiscoveryMode::CaptureOnly)
                 .map(|(output, _)| output);
@@ -297,7 +325,7 @@ impl ProbeMemo {
         invocation: &Invocation,
         candidate: Option<Record>,
     ) -> Result<(Output, Update)> {
-        let (_, _, cancellation) = super::preparation::discovery_limits();
+        let cancellation = super::preparation::cancellation_token();
         ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
         match candidate {
             Some(Record::Observed(previous)) if previous.is_current(&invocation.cwd) => {
@@ -476,7 +504,7 @@ int main(int argc, char **argv) {
             Invocation::new(
             Path::new("/usr/bin/gcc"), root, &environment,
             vec!["-E".into(), "-I".into(), include.clone().into_os_string()],
-            Some(b"#if __has_include(\"optional.h\")\n#include \"optional.h\"\n#else\nMISSING_HEADER\n#endif\n".to_vec()),
+            Some(ProbeInput::SourceFile(b"#if __has_include(\"optional.h\")\n#include \"optional.h\"\n#else\nMISSING_HEADER\n#endif\n".to_vec())),
         )
         };
         let store = Arc::new(ProbeStore::default());
@@ -546,7 +574,9 @@ int main(int argc, char **argv) {
                 &cwd,
                 &environment,
                 vec!["-E".into(), "-I.".into()],
-                Some(b"#include \"selected.h\"\n".to_vec()),
+                Some(ProbeInput::SourceFile(
+                    b"#include \"selected.h\"\n".to_vec(),
+                )),
             )
         };
         let (first, update) = ProbeMemo::query(&invocation(), None)?;
@@ -718,7 +748,9 @@ int main(int argc, char **argv) {
                 cwd,
                 &environment,
                 vec!["-E".into(), "-I.".into()],
-                Some(b"#include \"selected.h\"\n".to_vec()),
+                Some(ProbeInput::SourceFile(
+                    b"#include \"selected.h\"\n".to_vec(),
+                )),
             )
         };
         let a = selection.join("a");
@@ -840,7 +872,7 @@ int main(int argc, char **argv) {
                     root,
                     &environment,
                     args.clone(),
-                    source.clone(),
+                    source.clone().map(ProbeInput::SourceFile),
                 )
             };
             let mut timings = Vec::new();
@@ -867,6 +899,32 @@ int main(int argc, char **argv) {
     }
 
     #[test]
+    fn stdin_probe_uses_exact_input_and_host_sensitive_queries_execute() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let memo = ProbeMemo::default();
+        for bytes in [b"first".as_slice(), b"second".as_slice()] {
+            let input = Invocation::new(
+                Path::new("/usr/bin/cat"),
+                directory.path(),
+                &[],
+                Vec::new(),
+                Some(ProbeInput::Stdin(bytes.to_vec())),
+            )
+            .host_sensitive(true);
+            assert_eq!(memo.run_sync(&input)?.stdout, bytes);
+            let file = Invocation::new(
+                Path::new("/usr/bin/cat"),
+                directory.path(),
+                &[],
+                Vec::new(),
+                Some(ProbeInput::SourceFile(bytes.to_vec())),
+            );
+            assert_ne!(input.key(), file.key());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn exact_effective_context_and_private_source_identity() {
         let executable = Path::new("/usr/bin/gcc");
         let cwd = Path::new("/project");
@@ -880,7 +938,7 @@ int main(int argc, char **argv) {
                 cwd,
                 env,
                 args.iter().map(OsString::from).collect(),
-                Some(source.to_vec()),
+                Some(ProbeInput::SourceFile(source.to_vec())),
             )
             .key()
         };

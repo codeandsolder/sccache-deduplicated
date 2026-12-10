@@ -3,23 +3,21 @@
 //! the shared durable transaction finishes, even if a waiter disappears.
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
     sync::{Arc, Mutex, PoisonError},
 };
 
-use anyhow::{Context, Result, ensure};
-use bincode::Options;
-use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
+use anyhow::{Context, Result};
+use redb::{ReadTransaction, ReadableDatabase, WriteTransaction};
 use tokio::sync::{Semaphore, oneshot};
 
 use super::{
-    Attachment, BLOB_LAYOUTS, BLOBS, BlobIndex, NativeStore, PENDING_DELETIONS, Publication,
-    ResultLease, StagedBlob, TREES, encoding,
+    NativeStore, Publication, ResultLease, StagedBlob,
     results::{PreparedResult, ResultPlan},
+    trees::PreparedTree,
 };
 use crate::{
-    ActionFingerprint, ActionKey, ActionMode, Artifact, ContentId, ResultManifest, TreeId,
-    TreeLease, TreeManifest,
+    ActionFingerprint, ActionKey, ActionMode, Artifact, ResultManifest, TreeLease, TreeManifest,
 };
 
 const QUEUE_CAPACITY: usize = 256;
@@ -110,7 +108,7 @@ impl Request {
                 manifest,
                 staged,
                 completion,
-            } => match PreparedTree::new(store, manifest, staged) {
+            } => match PreparedTree::new(store, Cow::Owned(manifest), staged) {
                 Ok(tree) => Some(Prepared::Tree(tree, completion)),
                 Err(error) => {
                     completion.send(Err(error));
@@ -151,7 +149,7 @@ impl Request {
 }
 
 enum Prepared {
-    Tree(PreparedTree, Completion<TreeLease>),
+    Tree(PreparedTree<'static>, Completion<TreeLease>),
     Result(PreparedResult<'static>, Completion<ResultLease>),
 }
 
@@ -192,7 +190,7 @@ impl Prepared {
 }
 
 enum Validated {
-    Tree(PreparedTree, Completion<TreeLease>),
+    Tree(PreparedTree<'static>, Completion<TreeLease>),
     Result(
         Box<PreparedResult<'static>>,
         ResultPlan,
@@ -215,14 +213,7 @@ impl Validated {
         publication: &mut Publication,
     ) -> Result<()> {
         match self {
-            Self::Tree(tree, _) => store.attach_tree(
-                write,
-                tree.id,
-                &tree.manifest,
-                &tree.blobs,
-                std::mem::take(&mut tree.staged),
-                publication,
-            ),
+            Self::Tree(tree, _) => tree.attach(store, write, publication),
             Self::Result(result, plan, _) => result.attach(store, write, publication, plan),
         }
     }
@@ -480,69 +471,5 @@ impl Drop for Drain {
                 request.fail(anyhow::anyhow!("native CAS publication drain stopped"));
             }
         }
-    }
-}
-
-struct PreparedTree {
-    id: TreeId,
-    manifest: TreeManifest,
-    blobs: BTreeMap<ContentId, u64>,
-    staged: BTreeMap<ContentId, StagedBlob>,
-}
-
-impl PreparedTree {
-    fn new(store: &NativeStore, manifest: TreeManifest, staged: Vec<StagedBlob>) -> Result<Self> {
-        let id = manifest.id()?;
-        let blobs = manifest.blobs()?;
-        let staged = store.prepare_staging(&blobs, staged)?;
-        for (&id, blob) in &staged {
-            ensure!(
-                blobs.get(&id) == Some(&blob.reference().size),
-                "staged content length mismatch"
-            );
-            blob.validate_metadata(&std::fs::symlink_metadata(&blob.path)?)?;
-        }
-        Ok(Self {
-            id,
-            manifest,
-            blobs,
-            staged,
-        })
-    }
-
-    // Reject malformed/incomplete requests before mutating the shared
-    // transaction. A valid request must independently supply missing bytes;
-    // another queued request is not its implicit source of content.
-    fn preflight(&self, store: &NativeStore, read: &ReadTransaction) -> Result<bool> {
-        let trees = read.open_table(TREES)?;
-        let exists = if let Some(record) = trees.get(&self.id.0)? {
-            let stored: TreeManifest = encoding().deserialize(record.value())?;
-            ensure!(stored == self.manifest, "conflicting native tree");
-            true
-        } else {
-            false
-        };
-        let live = read.open_table(BLOBS)?;
-        let pending = read.open_table(PENDING_DELETIONS)?;
-        let layouts = read.open_table(BLOB_LAYOUTS)?;
-        let index = BlobIndex {
-            live: &live,
-            pending: &pending,
-            layouts: &layouts,
-        };
-        let mut complete = true;
-        for (&id, &size) in &self.blobs {
-            complete &= index.inspect(
-                &store.inner,
-                crate::BlobRef { id, size },
-                exists,
-                self.staged.get(&id),
-            )? == Attachment::Live;
-        }
-        Ok(exists && complete)
-    }
-
-    fn lease(self, store: &NativeStore) -> Result<TreeLease> {
-        store.lease_prepared_tree(self.id, self.manifest, self.blobs)
     }
 }

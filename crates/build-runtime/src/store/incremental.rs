@@ -3,8 +3,8 @@
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use redb::{
-    Database, MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
-    TableDefinition, WriteTransaction,
+    Database, MultimapTable, MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable,
+    ReadableTable, Table, TableDefinition, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::atomic::Ordering};
@@ -48,6 +48,111 @@ impl Head {
     }
 }
 
+type HeadRecords<'txn> = Table<'txn, &'static [u8; 32], &'static [u8]>;
+
+fn current_head(
+    families: &impl ReadableTable<&'static [u8; 32], &'static [u8]>,
+    family: ContentId,
+) -> Result<Option<Head>> {
+    Ok(families
+        .get(&family.0)?
+        .map(|record| encoding().deserialize(record.value()))
+        .transpose()?)
+}
+
+/// One write-transaction owner for the family relation, retirement markers,
+/// generation watermarks and publication notices. Never mutate one of these
+/// tables without applying the corresponding index transition.
+struct HeadIndex<'txn> {
+    families: HeadRecords<'txn>,
+    reverse: MultimapTable<'txn, &'static [u8; 32], &'static [u8; 32]>,
+    retired: Table<'txn, &'static [u8; 32], ()>,
+    watermarks: Table<'txn, &'static [u8; 32], u64>,
+    outbox: HeadRecords<'txn>,
+}
+
+impl<'txn> HeadIndex<'txn> {
+    fn open(write: &'txn WriteTransaction) -> Result<Self> {
+        Ok(Self {
+            families: write.open_table(FAMILIES)?,
+            reverse: write.open_multimap_table(TREE_FAMILIES)?,
+            retired: write.open_table(RETIRED)?,
+            watermarks: write.open_table(WATERMARKS)?,
+            outbox: write.open_table(OUTBOX)?,
+        })
+    }
+
+    fn current(&self, family: ContentId) -> Result<Option<Head>> {
+        current_head(&self.families, family)
+    }
+
+    fn watermark(&self, family: ContentId) -> Result<Option<u64>> {
+        Ok(self.watermarks.get(&family.0)?.map(|record| record.value()))
+    }
+
+    // The previous head was read in this same exclusive write transaction.
+    // Replacing a head preserves its undelivered observations until the new
+    // notice is assembled; deleting it discards those observations.
+    fn transition(
+        &mut self,
+        family: ContentId,
+        previous: Option<Head>,
+        next: Option<Head>,
+    ) -> Result<()> {
+        let generation = next
+            .or(previous)
+            .context("empty incremental transition")?
+            .generation;
+        ensure!(
+            self.watermark(family)?
+                .is_none_or(|watermark| watermark <= generation),
+            "incremental generation watermark regressed"
+        );
+        if let Some(previous) = previous {
+            ensure!(
+                self.reverse.remove(&previous.tree.0, &family.0)?,
+                "missing incremental reverse reference"
+            );
+        }
+        self.watermarks.insert(&family.0, generation)?;
+        if let Some(next) = next {
+            self.families
+                .insert(&family.0, encoding().serialize(&next)?.as_slice())?;
+            self.reverse.insert(&next.tree.0, &family.0)?;
+            self.retired.remove(&next.tree.0)?;
+        } else {
+            self.families.remove(&family.0)?;
+            self.outbox.remove(&family.0)?;
+        }
+        Ok(())
+    }
+
+    fn retire_unreferenced(&mut self, tree: TreeId) -> Result<Option<TreeId>> {
+        if self.reverse.get(&tree.0)?.is_empty() {
+            self.retired.insert(&tree.0, ())?;
+            Ok(Some(tree))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn forget_tree(&mut self, tree: TreeId) -> Result<()> {
+        // Snapshot the keys, since a transition mutates the reverse table.
+        let families = self
+            .reverse
+            .get(&tree.0)?
+            .map(|family| Ok(ContentId(*family?.value())))
+            .collect::<Result<Vec<_>>>()?;
+        for family in families {
+            let head = self.current(family)?.context("missing incremental head")?;
+            ensure!(head.tree == tree, "inconsistent incremental head index");
+            self.transition(family, Some(head), None)?;
+        }
+        self.retired.remove(&tree.0)?;
+        Ok(())
+    }
+}
+
 pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
     write.open_table(FAMILIES)?;
     write.open_multimap_table(TREE_FAMILIES)?;
@@ -77,12 +182,11 @@ pub(super) fn has_announcements(db: &Database) -> Result<bool> {
 }
 
 fn replace_announcement(
-    write: &WriteTransaction,
+    outbox: &mut HeadRecords<'_>,
     identity: IncrementalIdentity,
     successor: IncrementalHead,
     predecessors: Option<Vec<IncrementalPredecessor>>,
 ) -> Result<IncrementalSupersession> {
-    let mut outbox = write.open_table(OUTBOX)?;
     // A replica is advertised for future retirement but does not itself
     // supersede a remote head. A new compilation inherits undelivered
     // observations, with its own observations taking precedence.
@@ -148,24 +252,7 @@ pub(super) fn has_retired(db: &Database) -> Result<bool> {
 }
 
 pub(super) fn forget_tree(write: &WriteTransaction, tree: TreeId) -> Result<()> {
-    let mut reverse = write.open_multimap_table(TREE_FAMILIES)?;
-    let mut families = write.open_table(FAMILIES)?;
-    for family in reverse.remove_all(&tree.0)? {
-        let family = *family?.value();
-        let head: Head = encoding().deserialize(
-            families
-                .get(&family)?
-                .context("missing incremental head")?
-                .value(),
-        )?;
-        ensure!(head.tree == tree, "inconsistent incremental head index");
-        let mut watermarks = write.open_table(WATERMARKS)?;
-        watermarks.insert(&family, head.generation)?;
-        families.remove(&family)?;
-        write.open_table(OUTBOX)?.remove(&family)?;
-    }
-    write.open_table(RETIRED)?.remove(&tree.0)?;
-    Ok(())
+    HeadIndex::open(write)?.forget_tree(tree)
 }
 
 // The check is inside the tree eviction transaction, so a concurrent head
@@ -211,10 +298,9 @@ impl NativeStore {
         let pins = self.inner.lock_pins()?;
         let read = self.inner.db.begin_read()?;
         let families = read.open_table(FAMILIES)?;
-        let Some(value) = families.get(&identity.family.0)? else {
+        let Some(head) = current_head(&families, identity.family)? else {
             return Ok(None);
         };
-        let head: Head = encoding().deserialize(value.value())?;
         if head.disambiguator != identity.disambiguator {
             // rustc cannot load a different StableCrateId or toolchain.
             // Avoid restoring an incompatible directory into its successor.
@@ -273,15 +359,9 @@ impl NativeStore {
         // The reverse relation permits identical snapshots in several families.
         let mut announcement = None;
         let superseded = {
-            let mut families = write.open_table(FAMILIES)?;
-            let mut reverse = write.open_multimap_table(TREE_FAMILIES)?;
-            let mut retired = write.open_table(RETIRED)?;
-            let current = families
-                .get(&family.0)?
-                .map(|value| encoding().deserialize::<Head>(value.value()))
-                .transpose()?;
-            let mut watermarks = write.open_table(WATERMARKS)?;
-            let previous_generation = watermarks.get(&family.0)?.map(|value| value.value());
+            let mut index = HeadIndex::open(&write)?;
+            let current = index.current(family)?;
+            let previous_generation = index.watermark(family)?;
             let obsolete = if previous_generation.is_some_and(|previous| previous >= generation)
                 || current.is_some_and(|head| head.generation >= generation)
             {
@@ -289,44 +369,21 @@ impl NativeStore {
                 // private snapshot is not the active head.
                 id
             } else {
-                let previous = current.map(|head| head.tree);
-                if let Some(previous) = previous {
-                    ensure!(
-                        reverse.remove(&previous.0, &family.0)?,
-                        "missing incremental reverse reference"
-                    );
-                }
-                watermarks.insert(&family.0, generation)?;
-                families.insert(
-                    &family.0,
-                    encoding()
-                        .serialize(&Head {
-                            tree: id,
-                            disambiguator: identity.disambiguator,
-                            generation,
-                        })?
-                        .as_slice(),
-                )?;
+                let head = Head {
+                    tree: id,
+                    disambiguator: identity.disambiguator,
+                    generation,
+                };
+                index.transition(family, current, Some(head))?;
                 announcement = Some(replace_announcement(
-                    &write,
+                    &mut index.outbox,
                     identity,
-                    IncrementalHead {
-                        incarnation: self.inner.incremental_incarnation,
-                        tree: id,
-                        generation,
-                    },
+                    head.stamp(self.inner.incremental_incarnation),
                     predecessors,
                 )?);
-                reverse.insert(&id.0, &family.0)?;
-                retired.remove(&id.0)?;
-                previous.unwrap_or(id)
+                current.map_or(id, |previous| previous.tree)
             };
-            if reverse.get(&obsolete.0)?.is_empty() {
-                retired.insert(&obsolete.0, ())?;
-                Some(obsolete)
-            } else {
-                None
-            }
+            index.retire_unreferenced(obsolete)?
         };
         {
             let mut generations = write.open_table(GENERATION)?;
@@ -418,10 +475,7 @@ impl NativeStore {
     pub fn incremental_head(&self, family: ContentId) -> Result<Option<IncrementalHead>> {
         let read = self.inner.db.begin_read()?;
         let families = read.open_table(FAMILIES)?;
-        Ok(families
-            .get(&family.0)?
-            .map(|value| encoding().deserialize::<Head>(value.value()))
-            .transpose()?
+        Ok(current_head(&families, family)?
             .map(|head| head.stamp(self.inner.incremental_incarnation)))
     }
 
@@ -434,30 +488,15 @@ impl NativeStore {
         let mutation = self.inner.lock_mutations()?;
         let write = self.inner.db.begin_write()?;
         let obsolete = {
-            let mut families = write.open_table(FAMILIES)?;
-            let current = families
-                .get(&family.0)?
-                .map(|value| encoding().deserialize::<Head>(value.value()))
-                .transpose()?;
-            if current.map(|head| head.stamp(self.inner.incremental_incarnation)) != Some(expected)
-            {
+            let mut index = HeadIndex::open(&write)?;
+            let Some(current) = index.current(family)? else {
+                return Ok(false);
+            };
+            if current.stamp(self.inner.incremental_incarnation) != expected {
                 return Ok(false);
             }
-            families.remove(&family.0)?;
-            write.open_table(OUTBOX)?.remove(&family.0)?;
-            let mut watermarks = write.open_table(WATERMARKS)?;
-            watermarks.insert(&family.0, expected.generation)?;
-            let mut reverse = write.open_multimap_table(TREE_FAMILIES)?;
-            ensure!(
-                reverse.remove(&expected.tree.0, &family.0)?,
-                "missing incremental reverse reference"
-            );
-            if reverse.get(&expected.tree.0)?.is_empty() {
-                write.open_table(RETIRED)?.insert(&expected.tree.0, ())?;
-                Some(expected.tree)
-            } else {
-                None
-            }
+            index.transition(family, Some(current), None)?;
+            index.retire_unreferenced(current.tree)?
         };
         write.commit()?;
         drop(mutation);
@@ -744,6 +783,59 @@ mod tests {
         assert_eq!(
             reopened.incremental_head(identity.family)?,
             Some(second.successor)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tree_eviction_retires_every_family_and_preserves_generation_watermarks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("session");
+        fs::create_dir(&root)?;
+        let location = temp.path().join("cas");
+        let store = NativeStore::open(&location)?;
+        let identity = |family: &[u8]| IncrementalIdentity {
+            family: ContentId::of(family),
+            disambiguator: ContentId::of(b"compiler"),
+        };
+        let a = identity(b"a");
+        let b = identity(b"b");
+        let other = identity(b"other");
+        let stale_a = store.begin_incremental()?;
+        let stale_b = store.begin_incremental()?;
+        let shared = snapshot(&store, &root, "shared")?;
+        let id = shared.id();
+        store.remember_incremental(a, store.begin_incremental()?, shared)?;
+        store.remember_incremental(
+            b,
+            store.begin_incremental()?,
+            store.lookup_tree(id)?.context("missing shared tree")?,
+        )?;
+        let remaining = store
+            .publish_incremental(
+                other,
+                store.begin_incremental()?,
+                snapshot(&store, &root, "other")?,
+                vec![],
+            )?
+            .context("missing unrelated notice")?;
+        assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+        assert!(store.incremental_head(a.family)?.is_none());
+        assert!(store.incremental_head(b.family)?.is_none());
+        assert_eq!(store.incremental_announcement()?, Some(remaining.clone()));
+        drop(store);
+        let store = NativeStore::open(&location)?;
+        for (family, generation, content) in [(a, stale_a, "stale-a"), (b, stale_b, "stale-b")] {
+            let stale = snapshot(&store, &root, content)?;
+            let id = stale.id();
+            store.remember_incremental(family, generation, stale)?;
+            assert!(store.incremental_head(family.family)?.is_none());
+            assert!(store.lookup_tree(id)?.is_none());
+        }
+        assert_eq!(store.incremental_announcement()?, Some(remaining.clone()));
+        assert_eq!(
+            store.incremental_head(other.family)?,
+            Some(remaining.successor)
         );
         Ok(())
     }

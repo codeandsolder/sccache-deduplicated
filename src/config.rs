@@ -944,12 +944,10 @@ impl CredentialCache {
         } else {
             toml::to_string(&config)?
         };
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(serialized.as_bytes())?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist(&self.path)
-            .context("replace credential cache")?;
+        sccache_atomic_file::replace(&self.path, sccache_atomic_file::Durability::File, |file| {
+            Ok(file.write_all(serialized.as_bytes())?)
+        })
+        .context("replace credential cache")?;
         // A reader sees either complete version. The lock remains on its
         // separate inode across replacement, preventing lost writer updates.
         lock.unlock().context("unlock credential cache")?;
@@ -2088,7 +2086,7 @@ fn explicit_forwarded_route_configuration() -> Result<()> {
 }
 
 #[cfg(all(test, feature = "dist-server"))]
-const WORKER_CONFIG_FIXTURE: &str = r#"
+pub(crate) const WORKER_CONFIG_FIXTURE: &str = r#"
 public_addr = "192.168.1.1:10501"
 bind_address = "0.0.0.0:10501"
 advertised_routes = ["[fd7a:115c:a1e0::1]:10502"]

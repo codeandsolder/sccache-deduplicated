@@ -243,49 +243,86 @@ pub(super) fn link_environment(
     // AS, LD, AR, NM and RANLIB select commands in build systems, not
     // in the ordinary GCC/Clang driver. Its actual selected tools and
     // search inputs are discovered independently. Retain MAKE for GCC LTO.
-    let result = environment
+    environment
         .into_iter()
-        .filter(|(name, _)| {
-            let Some(name) = name.to_str() else {
-                return false;
-            };
-            name.starts_with("LD_")
-                || name.starts_with("GCC_")
-                || name.starts_with("COLLECT_")
-                || name.starts_with("COMPILER_")
-                || name.starts_with("CLANG_")
-                || name.starts_with("RC_")
-                || name.starts_with("LTO_")
-                || DARWIN_ENVIRONMENT.contains(&name)
-                || matches!(
-                    name,
-                    "PATH"
-                        | "GLIBC_TUNABLES"
-                        | "LIBRARY_PATH"
-                        | "CPATH"
-                        | "C_INCLUDE_PATH"
-                        | "CPLUS_INCLUDE_PATH"
-                        | "OBJC_INCLUDE_PATH"
-                        | "CCC_OVERRIDE_OPTIONS"
-                        | "SOURCE_DATE_EPOCH"
-                        | "LANG"
-                        | "LC_ALL"
-                        | "TZ"
-                        | "TMPDIR"
-                        | "HOME"
-                        | "XDG_CONFIG_HOME"
-                        | "XDG_DATA_HOME"
-                        | "DEPENDENCIES_OUTPUT"
-                        | "SUNPRO_DEPENDENCIES"
-                        | "GNUTARGET"
-                        | "LDEMULATION"
-                        | "MAKE"
-                        | "COMPILER_RT_PATH"
-                        | "STAGING_DIR"
-                )
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
-    result.into_iter().collect()
+        .filter(|(name, _)| link_variable(name))
+        .collect()
+}
+
+/// Inputs shared by native C driver execution and Rust's external linker.
+/// Deterministic clock, locale and scratch assignments are handled separately.
+fn link_variable(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    if matches!(
+        name,
+        "LD_DEBUG"
+            | "LD_DEBUG_OUTPUT"
+            | "LD_PROFILE"
+            | "LD_PROFILE_OUTPUT"
+            | "LD_SHOW_AUXV"
+            | "LD_TRACE_LOADED_OBJECTS"
+    ) {
+        return false;
+    }
+    name.starts_with("LD_")
+        || name.starts_with("GCC_")
+        || name.starts_with("COLLECT_")
+        || name.starts_with("COMPILER_")
+        || name.starts_with("CLANG_")
+        || name.starts_with("RC_")
+        || name.starts_with("LTO_")
+        || DARWIN_ENVIRONMENT.contains(&name)
+        || matches!(
+            name,
+            "PATH"
+                | "GLIBC_TUNABLES"
+                | "LIBRARY_PATH"
+                | "CPATH"
+                | "C_INCLUDE_PATH"
+                | "CPLUS_INCLUDE_PATH"
+                | "OBJC_INCLUDE_PATH"
+                | "CCC_OVERRIDE_OPTIONS"
+                | "SOURCE_DATE_EPOCH"
+                | "LANG"
+                | "LC_ALL"
+                | "TZ"
+                | "TMPDIR"
+                | "HOME"
+                | "XDG_CONFIG_HOME"
+                | "XDG_DATA_HOME"
+                | "DEPENDENCIES_OUTPUT"
+                | "SUNPRO_DEPENDENCIES"
+                | "GNUTARGET"
+                | "LDEMULATION"
+                | "MAKE"
+                | "COMPILER_RT_PATH"
+                | "STAGING_DIR"
+                | "LIB"
+        )
+}
+
+/// The Rust frontend already owns the normalized compiler clock, locale
+/// and scratch environment. Forward the remaining driver inputs only to
+/// actions that can actually invoke an external linker.
+pub(super) fn link_caller_variable(name: &OsStr) -> bool {
+    link_variable(name)
+        && !matches!(
+            name.to_str(),
+            Some(
+                "SOURCE_DATE_EPOCH"
+                    | "LANG"
+                    | "LC_ALL"
+                    | "TZ"
+                    | "TMPDIR"
+                    | "HOME"
+                    | "LD_PRELOAD"
+                    | "LD_AUDIT"
+                    | "DEPENDENCIES_OUTPUT"
+                    | "SUNPRO_DEPENDENCIES"
+            )
+        )
 }
 
 #[cfg(test)]

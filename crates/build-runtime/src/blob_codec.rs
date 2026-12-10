@@ -11,12 +11,31 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use crate::{BlobRef, ContentId};
+#[cfg(test)]
+use crate::ContentId;
+use crate::{
+    BlobRef,
+    blob_digest::{BlobDigest, read_blocks},
+    physical_io::{seek_target, transfer_at},
+};
 
 const MAGIC: [u8; 16] = *b"SC-CAS-ZSTD-0002";
 const CHUNK: usize = 256 * 1024;
 const HEADER: u64 = 32;
 const RAW_CHUNK: u32 = 1 << 31;
+
+/// A receiver-side write, staging or execution failure. Changing the content
+/// source cannot repair this failure. The original error remains in the chain.
+#[derive(Debug, Clone, Copy)]
+pub struct BlobDestinationError;
+
+impl std::fmt::Display for BlobDestinationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native CAS destination failed")
+    }
+}
+
+impl std::error::Error for BlobDestinationError {}
 
 /// A CAS entry's physical format, recorded in the index independently of its content hash.
 /// Original upstream package archives are raw even if they begin with the encoded-file magic.
@@ -64,9 +83,31 @@ impl TryFrom<u8> for BlobEncoding {
 #[derive(Clone, Copy)]
 struct Part {
     offset: u64,
-    stored: usize,
-    plain: usize,
-    compressed: bool,
+    widths: ChunkWidths,
+}
+
+#[derive(Default)]
+struct FrameCache {
+    index: Option<usize>,
+    physical: Vec<u8>,
+    decoder: FrameDecoder,
+}
+
+impl FrameCache {
+    fn load(&mut self, file: &File, index: usize, part: Part) -> io::Result<&[u8]> {
+        if self.index != Some(index) {
+            // Invalidate before changing either reusable buffer. A failed
+            // read or decode cannot expose bytes from the previous frame.
+            self.index = None;
+            self.physical.resize(part.widths.stored, 0);
+            read_at(file, &mut self.physical, part.offset)?;
+            self.decoder
+                .decode(&self.physical, part.widths)
+                .map_err(io::Error::other)?;
+            self.index = Some(index);
+        }
+        Ok(self.decoder.decoded(&self.physical, part.widths))
+    }
 }
 
 /// An individually addressable raw-content blob; compressed parts are independent
@@ -77,31 +118,8 @@ pub struct BlobReader {
     plain_len: u64,
     encoded: bool,
     position: u64,
-    current: Option<(usize, Vec<u8>)>,
+    current: Option<Box<FrameCache>>,
     deferred_error: Option<io::Error>,
-}
-
-fn transfer_at(
-    length: usize,
-    mut offset: u64,
-    short: io::ErrorKind,
-    mut transfer: impl FnMut(usize, u64) -> io::Result<usize>,
-) -> io::Result<()> {
-    let mut done = 0;
-    while done < length {
-        match transfer(done, offset) {
-            Ok(0) => return Err(short.into()),
-            Ok(n) => {
-                done += n;
-                offset = offset
-                    .checked_add(n as u64)
-                    .ok_or(io::ErrorKind::InvalidInput)?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
 }
 
 fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
@@ -179,58 +197,34 @@ impl BlobReader {
             });
         }
         ensure!(stored_len >= HEADER, "truncated encoded CAS header");
-        let mut marker = [0u8; 16];
-        read_at(&file, &mut marker, 0)?;
-        ensure!(marker == MAGIC, "invalid encoded CAS marker");
-        let mut header = [0u8; 16];
-        read_at(&file, &mut header, 16)?;
-        let plain_len = u64::from_le_bytes(header[..8].try_into()?);
-        let chunk_size = u32::from_le_bytes(header[8..12].try_into()?);
-        let count = u32::from_le_bytes(header[12..].try_into()?);
+        let mut header = [0_u8; 32];
+        read_at(&file, &mut header, 0)?;
+        let (plain_len, count) = parse_header(&header)?;
         ensure!(
-            stored_len >= HEADER && u64::from(count) <= (stored_len - HEADER) / 9,
+            u64::from(count) <= (stored_len - HEADER) / 9,
             "CAS chunk index exceeds physical payload bounds"
         );
-        ensure!(chunk_size as usize == CHUNK, "CAS chunk size mismatch");
-        ensure!(
-            u64::from(count) == plain_len.div_ceil(CHUNK as u64),
-            "CAS chunk count mismatch"
-        );
         let mut offset = HEADER;
-        let mut parts = Vec::with_capacity(usize::try_from(count)?);
+        // An untrusted sparse file must not allocate its full claimed index
+        // before any frame has actually been checked.
+        let mut parts = Vec::with_capacity(usize::try_from(count.min(1024))?);
         let mut decoded = 0_u64;
         for _ in 0..count {
-            let mut widths = [0_u8; 8];
-            read_at(&file, &mut widths, offset)?;
-            let word = u32::from_le_bytes(widths[..4].try_into()?);
-            let stored = usize::try_from(word & !RAW_CHUNK)?;
-            let plain = usize::try_from(u32::from_le_bytes(widths[4..].try_into()?))?;
-            let compressed = word & RAW_CHUNK == 0;
-            // Logical seeking divides by CHUNK; every chunk except the last
-            // must therefore cover exactly CHUNK decoded bytes.
+            let mut raw = [0_u8; 8];
+            read_at(&file, &mut raw, offset)?;
             let remaining = plain_len
                 .checked_sub(decoded)
                 .context("CAS chunk position exceeds content")?;
-            ensure!(
-                plain == usize::try_from(remaining.min(CHUNK as u64))?,
-                "noncanonical CAS chunk position"
-            );
-            ensure!(
-                valid_widths(stored, plain, !compressed),
-                "invalid CAS chunk lengths"
-            );
+            let widths = parse_widths(raw, remaining)?;
             offset = offset.checked_add(8).context("CAS chunk offset overflow")?;
-            parts.push(Part {
-                offset,
-                stored,
-                plain,
-                compressed,
-            });
-            offset = offset
-                .checked_add(u64::try_from(stored)?)
+            let end = offset
+                .checked_add(u64::try_from(widths.stored)?)
                 .context("CAS chunk size overflow")?;
+            ensure!(end <= stored_len, "CAS frame exceeds physical file");
+            parts.push(Part { offset, widths });
+            offset = end;
             decoded = decoded
-                .checked_add(u64::try_from(plain)?)
+                .checked_add(u64::try_from(widths.plain)?)
                 .context("CAS content size overflow")?;
         }
         ensure!(
@@ -269,32 +263,13 @@ impl BlobReader {
     }
 
     fn chunk(&mut self, idx: usize) -> io::Result<&[u8]> {
-        if self
-            .current
-            .as_ref()
-            .is_none_or(|(current, _)| *current != idx)
-        {
-            let part = self
-                .parts
-                .get(idx)
-                .ok_or_else(|| io::Error::other("invalid chunk index"))?;
-            let mut physical = vec![0; part.stored];
-            read_at(&self.file, &mut physical, part.offset)?;
-            let bytes = if part.compressed {
-                zstd::bulk::decompress(&physical, part.plain).map_err(io::Error::other)?
-            } else {
-                physical
-            };
-            if bytes.len() != part.plain {
-                return Err(io::Error::other("CAS decoded chunk length mismatch"));
-            }
-            self.current = Some((idx, bytes));
-        }
-        Ok(&self
-            .current
-            .as_ref()
-            .ok_or_else(|| io::Error::other("missing decoded chunk"))?
-            .1)
+        let part = *self
+            .parts
+            .get(idx)
+            .ok_or_else(|| io::Error::other("invalid chunk index"))?;
+        self.current
+            .get_or_insert_with(Box::default)
+            .load(&self.file, idx, part)
     }
 
     // Do not advance the logical cursor until this part was successfully
@@ -354,13 +329,7 @@ impl Read for BlobReader {
 
 impl Seek for BlobReader {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let target = match pos {
-            SeekFrom::Start(n) => i128::from(n),
-            SeekFrom::End(n) => i128::from(self.plain_len) + i128::from(n),
-            SeekFrom::Current(n) => i128::from(self.position) + i128::from(n),
-        };
-        let target = u64::try_from(target)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid CAS offset"))?;
+        let target = seek_target(self.position, self.plain_len, pos)?;
         if target != self.position {
             self.deferred_error = None;
             self.position = target;
@@ -374,32 +343,14 @@ impl Seek for BlobReader {
 ///
 /// # Errors
 /// Returns an error if the stream fails or exceeds the stated bound.
-pub fn encode_raw(mut reader: impl Read, target: &mut File, bound: Option<u64>) -> Result<BlobRef> {
-    let mut digest = blake3::Hasher::new();
-    let mut size = 0_u64;
-    let mut buffer = vec![0_u8; 64 * 1024];
-    loop {
-        let count = match reader.read(&mut buffer) {
-            Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if count == 0 {
-            break;
-        }
-        size = size
-            .checked_add(u64::try_from(count)?)
-            .context("raw CAS size overflow")?;
-        if let Some(bound) = bound {
-            ensure!(size <= bound, "raw CAS input exceeds declared size");
-        }
-        target.write_all(&buffer[..count])?;
-        digest.update(&buffer[..count]);
-    }
-    Ok(BlobRef {
-        id: ContentId(*digest.finalize().as_bytes()),
-        size,
-    })
+pub fn encode_raw(reader: impl Read, target: &mut File, bound: Option<u64>) -> Result<BlobRef> {
+    let mut digest = BlobDigest::new(bound);
+    read_blocks(reader, |bytes| {
+        digest.update(bytes)?;
+        target.write_all(bytes)?;
+        Ok(())
+    })?;
+    Ok(digest.finish())
 }
 
 fn write_physical_frame(
@@ -413,14 +364,16 @@ fn write_physical_frame(
         "invalid encoded CAS frame"
     );
     let stored = u32::try_from(physical.len())?;
-    file.write_all(&(stored | if raw { RAW_CHUNK } else { 0 }).to_le_bytes())?;
-    file.write_all(&u32::try_from(plain)?.to_le_bytes())?;
-    file.write_all(physical)?;
+    file.write_all(&(stored | if raw { RAW_CHUNK } else { 0 }).to_le_bytes())
+        .context(BlobDestinationError)?;
+    file.write_all(&u32::try_from(plain)?.to_le_bytes())
+        .context(BlobDestinationError)?;
+    file.write_all(physical).context(BlobDestinationError)?;
     Ok(())
 }
 
 fn write_encoded_chunk(file: &mut impl Write, bytes: &[u8]) -> Result<()> {
-    let encoded = zstd::bulk::compress(bytes, 1)?;
+    let encoded = zstd::bulk::compress(bytes, 1).context(BlobDestinationError)?;
     if encoded.len() < bytes.len() {
         write_physical_frame(file, bytes.len(), &encoded, false)
     } else {
@@ -486,25 +439,33 @@ impl BlobWireEncoder {
 }
 
 fn write_encoded_header(file: &File, size: u64, chunks: u32) -> Result<()> {
-    write_at(file, &size.to_le_bytes(), 16)?;
-    write_at(file, &u32::try_from(CHUNK)?.to_le_bytes(), 24)?;
-    write_at(file, &chunks.to_le_bytes(), 28)?;
+    let header = transport_header(size)?;
+    ensure!(
+        u32::from_le_bytes(header[28..].try_into()?) == chunks,
+        "noncanonical encoded CAS frame count"
+    );
+    // All three final fields are contiguous and already encoded.
+    write_at(file, &header[16..], 16)?;
     Ok(())
 }
 
-fn validate_transport_header(header: &[u8; 32], expected: BlobRef) -> Result<u32> {
-    ensure!(
-        header[..16] == MAGIC,
-        "native content stream is not the compressed CAS format"
-    );
+fn parse_header(header: &[u8; 32]) -> Result<(u64, u32)> {
+    ensure!(header[..16] == MAGIC, "invalid encoded CAS marker");
     let size = u64::from_le_bytes(header[16..24].try_into()?);
     let chunk = u32::from_le_bytes(header[24..28].try_into()?);
     let count = u32::from_le_bytes(header[28..].try_into()?);
     ensure!(
-        size == expected.size
-            && chunk as usize == CHUNK
-            && u64::from(count) == size.div_ceil(CHUNK as u64),
-        "invalid native content stream declaration"
+        chunk as usize == CHUNK && u64::from(count) == size.div_ceil(CHUNK as u64),
+        "invalid encoded CAS declaration"
+    );
+    Ok((size, count))
+}
+
+fn validate_transport_header(header: &[u8; 32], expected: BlobRef) -> Result<u32> {
+    let (size, count) = parse_header(header)?;
+    ensure!(
+        size == expected.size,
+        "invalid native content stream length"
     );
     Ok(count)
 }
@@ -534,18 +495,18 @@ const fn valid_widths(stored: usize, plain: usize, raw: bool) -> bool {
     plain > 0 && plain <= CHUNK && stored > 0 && if raw { stored == plain } else { stored < plain }
 }
 
-fn validate_transport_widths(widths: [u8; 8], remaining: u64) -> Result<ChunkWidths> {
+fn parse_widths(widths: [u8; 8], remaining: u64) -> Result<ChunkWidths> {
     let word = u32::from_le_bytes(widths[..4].try_into()?);
     let stored = usize::try_from(word & !RAW_CHUNK)?;
     let plain = usize::try_from(u32::from_le_bytes(widths[4..].try_into()?))?;
     let raw = word & RAW_CHUNK != 0;
     ensure!(
         plain == usize::try_from(remaining.min(CHUNK as u64))?,
-        "noncanonical transported CAS chunk position"
+        "noncanonical CAS chunk position"
     );
     ensure!(
         valid_widths(stored, plain, raw),
-        "native CAS chunk exceeds bounds"
+        "invalid CAS chunk lengths"
     );
     Ok(ChunkWidths { stored, plain, raw })
 }
@@ -560,6 +521,14 @@ struct FrameDecoder {
 }
 
 impl FrameDecoder {
+    fn decoded<'a>(&'a self, data: &'a [u8], widths: ChunkWidths) -> &'a [u8] {
+        if widths.raw {
+            data
+        } else {
+            &self.plaintext[..widths.plain]
+        }
+    }
+
     fn decode<'a>(&'a mut self, data: &'a [u8], widths: ChunkWidths) -> Result<&'a [u8]> {
         ensure!(data.len() == widths.stored, "invalid native stored chunk");
         if widths.raw {
@@ -568,7 +537,9 @@ impl FrameDecoder {
         }
         let context = match &mut self.context {
             Some(context) => context,
-            slot @ None => slot.insert(zstd::bulk::Decompressor::new()?),
+            slot @ None => {
+                slot.insert(zstd::bulk::Decompressor::new().context(BlobDestinationError)?)
+            }
         };
         // Reuse initialized space, including after a short final frame.
         // Limiting the slice, not merely the allocation, enforces the
@@ -626,10 +597,8 @@ fn encode_with(
     bound: Option<u64>,
     sink: &mut impl FrameSink,
 ) -> Result<BlobRef> {
-    file.write_all(&MAGIC)?;
-    file.write_all(&[0_u8; 16])?;
-    let mut hash = blake3::Hasher::new();
-    let mut size = 0_u64;
+    file.write_all(&transport_header(0)?)?;
+    let mut digest = BlobDigest::new(bound);
     let mut chunks = 0_u32;
     let mut buffer = Vec::new();
     loop {
@@ -646,23 +615,15 @@ fn encode_with(
         if used == 0 {
             break;
         }
-        size = size
-            .checked_add(u64::try_from(used)?)
-            .context("CAS size overflow")?;
-        if let Some(limit) = bound {
-            ensure!(size <= limit, "CAS input exceeds declared size");
-        }
         buffer.truncate(used);
-        hash.update(&buffer);
+        digest.update(&buffer)?;
         chunks = chunks.checked_add(1).context("too many CAS chunks")?;
         buffer = sink.frame(file, buffer)?;
     }
     sink.finish(file)?;
-    write_encoded_header(file, size, chunks)?;
-    Ok(BlobRef {
-        id: ContentId(*hash.finalize().as_bytes()),
-        size,
-    })
+    let reference = digest.finish();
+    write_encoded_header(file, reference.size, chunks)?;
+    Ok(reference)
 }
 
 /// Read and validate a transported physical CAS payload.
@@ -679,95 +640,13 @@ pub fn transfer(
     expected: BlobRef,
     encoding: BlobEncoding,
 ) -> Result<()> {
-    match encoding {
-        BlobEncoding::Raw => transfer_raw(reader, physical, plaintext, expected),
-        BlobEncoding::ZstdChunks => transfer_zstd_chunks(reader, physical, plaintext, expected),
-    }
-}
-
-fn transfer_raw(
-    mut reader: impl Read,
-    mut physical: impl Write,
-    mut plaintext: impl Write,
-    expected: BlobRef,
-) -> Result<()> {
-    let mut digest = blake3::Hasher::new();
-    let mut decoded = 0_u64;
-    let mut block = vec![0_u8; 64 * 1024];
-    loop {
-        let n = match reader.read(&mut block) {
-            Ok(n) => n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if n == 0 {
-            break;
-        }
-        decoded = decoded
-            .checked_add(u64::try_from(n)?)
-            .context("raw CAS length overflow")?;
-        ensure!(
-            decoded <= expected.size,
-            "raw CAS exceeds advertised length"
-        );
-        let contents = &block[..n];
-        digest.update(contents);
-        physical.write_all(contents)?;
-        plaintext.write_all(contents)?;
-    }
-    ensure!(
-        decoded == expected.size && ContentId(*digest.finalize().as_bytes()) == expected.id,
-        "raw CAS digest or length mismatch"
-    );
-    Ok(())
-}
-
-fn transfer_zstd_chunks(
-    mut reader: impl Read,
-    mut physical: impl Write,
-    mut plaintext: impl Write,
-    expected: BlobRef,
-) -> Result<()> {
-    let mut header = [0_u8; 32];
-    reader.read_exact(&mut header)?;
-    let count = validate_transport_header(&header, expected)?;
-    physical.write_all(&header)?;
-    let size = expected.size;
-    let mut decoded = 0_u64;
-    let mut hash = blake3::Hasher::new();
-    let mut frame_codec = FrameDecoder::default();
-    let mut data = Vec::new();
-    for _ in 0..count {
-        let mut widths = [0_u8; 8];
-        reader.read_exact(&mut widths)?;
-        let remaining = size
-            .checked_sub(decoded)
-            .context("CAS transfer chunk position overflow")?;
-        let parsed = validate_transport_widths(widths, remaining)?;
-        decoded = decoded
-            .checked_add(u64::try_from(parsed.plain)?)
-            .context("decoded length overflow")?;
-        if data.len() < parsed.stored {
-            data.resize(parsed.stored, 0);
-        }
-        let data = &mut data[..parsed.stored];
-        reader.read_exact(data)?;
-        let bytes = frame_codec.decode(data, parsed)?;
-        hash.update(bytes);
-        plaintext.write_all(bytes)?;
-        physical.write_all(&widths)?;
-        physical.write_all(data)?;
-    }
-    ensure!(
-        decoded == size && ContentId(*hash.finalize().as_bytes()) == expected.id,
-        "native CAS decoded digest/size mismatch"
-    );
-    let mut trailing = [0_u8; 1];
-    ensure!(
-        reader.read(&mut trailing)? == 0,
-        "trailing native CAS content"
-    );
-    Ok(())
+    let mut physical = physical;
+    let mut plaintext = plaintext;
+    let mut ingest = BlobIngest::new(&mut physical, expected, encoding, encoding)?;
+    read_blocks(reader, |bytes| {
+        ingest.feed(&mut physical, bytes, &mut plaintext)
+    })?;
+    ingest.finish(&mut physical)
 }
 
 #[cfg(test)]
@@ -781,14 +660,164 @@ pub fn corrupt_second_frame_fixture() -> Result<(BlobReader, Vec<u8>)> {
         .parts
         .get(1)
         .context("missing second fixture frame")?;
-    ensure!(second.compressed, "fixture second frame is not compressed");
-    write_at(&file, &vec![0; second.stored], second.offset)?;
+    ensure!(!second.widths.raw, "fixture second frame is not compressed");
+    write_at(&file, &vec![0; second.widths.stored], second.offset)?;
     Ok((reader, input))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_distinguishes_reader_and_destination_io_errors() -> Result<()> {
+        struct BrokenIo(i32);
+        impl Read for BrokenIo {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(self.0))
+            }
+        }
+        impl Write for BrokenIo {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(self.0))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let bytes = b"native CAS error provenance";
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let mut encoded = tempfile::tempfile()?;
+        assert_eq!(encode(&bytes[..], &mut encoded, None)?, blob);
+        encoded.rewind()?;
+        let mut framed = Vec::new();
+        encoded.read_to_end(&mut framed)?;
+        for (wire, encoding) in [
+            (bytes.as_slice(), BlobEncoding::Raw),
+            (framed.as_slice(), BlobEncoding::ZstdChunks),
+        ] {
+            // Errno alone cannot classify a failure: readers can report the
+            // same errors as writers (including EIO from a local CAS file).
+            for errno in [5, 28, 30] {
+                let read =
+                    transfer(BrokenIo(errno), io::sink(), io::sink(), blob, encoding).unwrap_err();
+                assert!(!read.is::<BlobDestinationError>(), "{read:#}");
+                for error in [
+                    transfer(wire, BrokenIo(errno), io::sink(), blob, encoding).unwrap_err(),
+                    transfer(wire, io::sink(), BrokenIo(errno), blob, encoding).unwrap_err(),
+                ] {
+                    assert!(error.is::<BlobDestinationError>(), "{error:#}");
+                    assert_eq!(
+                        error
+                            .downcast_ref::<io::Error>()
+                            .and_then(io::Error::raw_os_error),
+                        Some(errno)
+                    );
+                }
+            }
+            let wrong = BlobRef {
+                id: ContentId::of(b"wrong digest"),
+                ..blob
+            };
+            let error = transfer(wire, io::sink(), io::sink(), wrong, encoding).unwrap_err();
+            assert!(!error.is::<BlobDestinationError>(), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stream_verification_preserves_both_representations_and_rejects_bad_content() -> Result<()> {
+        struct ShortReads<'a> {
+            remaining: &'a [u8],
+            interrupted: bool,
+        }
+
+        impl Read for ShortReads<'_> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                self.interrupted = !self.interrupted;
+                if self.interrupted {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let count = output.len().min(19_919);
+                self.remaining.read(&mut output[..count])
+            }
+        }
+
+        for size in [0, 1, CHUNK - 1, CHUNK, CHUNK + 23] {
+            let mut input = vec![0; size];
+            blake3::Hasher::new()
+                .finalize_xof()
+                .fill(&mut input[..size / 2]);
+            let mut raw = tempfile::tempfile()?;
+            let reference = encode_raw(input.as_slice(), &mut raw, Some(u64::try_from(size)?))?;
+            assert_eq!(reference.id, ContentId::of(&input));
+            assert_eq!(reference.size, u64::try_from(size)?);
+            let mut compressed = tempfile::tempfile()?;
+            assert_eq!(encode(input.as_slice(), &mut compressed, None)?, reference);
+            compressed.rewind()?;
+            let mut framed = Vec::new();
+            compressed.read_to_end(&mut framed)?;
+            for (wire, encoding) in [
+                (input.as_slice(), BlobEncoding::Raw),
+                (framed.as_slice(), BlobEncoding::ZstdChunks),
+            ] {
+                let mut physical = Vec::new();
+                let mut plain = Vec::new();
+                transfer(
+                    ShortReads {
+                        remaining: wire,
+                        interrupted: false,
+                    },
+                    &mut physical,
+                    &mut plain,
+                    reference,
+                    encoding,
+                )?;
+                assert_eq!(physical, wire);
+                assert_eq!(plain, input);
+
+                let incorrect = BlobRef {
+                    id: ContentId::of(b"not the content"),
+                    ..reference
+                };
+                let error = transfer(wire, io::sink(), io::sink(), incorrect, encoding)
+                    .err()
+                    .context("wrong logical identity accepted")?;
+                assert!(matches!(
+                    error.downcast_ref::<crate::BlobIntegrityError>(),
+                    Some(crate::BlobIntegrityError::Digest)
+                ));
+                let mut trailing = wire.to_vec();
+                trailing.push(1);
+                assert!(
+                    transfer(
+                        trailing.as_slice(),
+                        io::sink(),
+                        io::sink(),
+                        reference,
+                        encoding
+                    )
+                    .is_err()
+                );
+                if !wire.is_empty() {
+                    assert!(
+                        transfer(
+                            &wire[..wire.len() - 1],
+                            io::sink(),
+                            io::sink(),
+                            reference,
+                            encoding
+                        )
+                        .is_err()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn canonical_container_bound_covers_all_frame_boundaries() -> Result<()> {
@@ -859,7 +888,7 @@ mod tests {
         for target in [BlobEncoding::Raw, BlobEncoding::ZstdChunks] {
             let mut out = Vec::new();
             let mut ingest = BlobIngest::new(&mut out, expected, BlobEncoding::ZstdChunks, target)?;
-            assert!(ingest.feed(&mut out, &wire).is_err());
+            assert!(ingest.feed(&mut out, &wire, &mut io::sink()).is_err());
             assert!(out.len() as u64 <= HEADER);
         }
         Ok(())
@@ -936,17 +965,32 @@ mod tests {
     fn verified_random_access_and_raw_blocks() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let p = tmp.path().join("blob");
-        let input = (0..620_000u32).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+        // Compressed, incompressible, and short compressed frames exercise
+        // repeated changes of physical encoding and decoded buffer width.
+        let mut input = vec![0x42; 2 * CHUNK + 4096];
+        blake3::Hasher::new()
+            .finalize_xof()
+            .fill(&mut input[CHUNK..2 * CHUNK]);
+        input[2 * CHUNK..].fill(0x76);
         let mut f = File::create(&p)?;
         let reference = encode(input.as_slice(), &mut f, None)?;
         assert_eq!(reference.id, ContentId::of(&input));
         drop(f);
         let mut decoded = BlobReader::open(File::open(&p)?, BlobEncoding::ZstdChunks)?;
         assert_eq!(decoded.len(), input.len() as u64);
-        decoded.seek(SeekFrom::Start(250_000))?;
-        let mut subset = vec![0_u8; 50_000];
-        decoded.read_exact(&mut subset)?;
-        assert_eq!(&subset, &input[250_000..300_000]);
+        for (start, length) in [
+            (250_000, 50_000),
+            (2 * CHUNK - 1024, 4096),
+            (0, 100),
+            (2 * CHUNK + 17, 1000),
+            (CHUNK + 93, 512),
+            (2 * CHUNK - 5, 15),
+        ] {
+            decoded.seek(SeekFrom::Start(u64::try_from(start)?))?;
+            let mut subset = vec![0_u8; length];
+            decoded.read_exact(&mut subset)?;
+            assert_eq!(&subset, &input[start..start + length]);
+        }
         decoded.seek(SeekFrom::Start(0))?;
         let mut output = Vec::new();
         decoded.read_to_end(&mut output)?;

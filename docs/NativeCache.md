@@ -1860,7 +1860,11 @@ because an empty translation unit produced the same artifact.
 ## Explicit reproducible command actions
 
 On a Linux client connected to the managed native daemon, run
-`sccache --native-action path/to/action.json`. This is an exact action, not a
+`sccache --native-action path/to/action.json`. Shared daemons dispatch this
+request through their credential-isolated executor: the requester owns input
+capture and output/receipt delivery, and only the daemon's private broker
+holds scheduler credentials. The public socket does not expose the privileged
+native transfer or observation RPCs. This is an exact action, not a
 compiler-semantic fingerprint or an automatic shell cache. For example:
 
 ```json

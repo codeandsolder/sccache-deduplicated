@@ -570,6 +570,27 @@ impl sccache::build_runtime::intermediate_fs::IntermediateContent for PrivateFus
     }
 }
 
+fn shared_command_fixture(
+    root: &Path,
+    collector: &TraceCollector,
+) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let declared = root.join("declared-action");
+    fs::create_dir(&declared)?;
+    let (_, manifest) = declared_command_manifest(&declared)?;
+    let manifest_path = declared.join("action.json");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    let trace_path = root.join("shared-traces.json");
+    fs::write(
+        &trace_path,
+        serde_json::to_vec(&trace_config(
+            root,
+            &collector.endpoint,
+            "shared-command-client",
+        ))?,
+    )?;
+    Ok((declared, manifest_path, trace_path))
+}
+
 /// This explicit root test is run only in the disposable hosted CI lane.
 #[test]
 #[ignore = "requires sudo and Linux host namespace capabilities on a disposable CI runner"]
@@ -579,7 +600,16 @@ fn shared_daemon_credential_isolation() -> Result<()> {
     let wrapper = b"#!/bin/sh\nexec \"$(dirname -- \"$0\")/sccache\" /usr/bin/gcc \"$@\"\n";
     let digest = blake3::hash(wrapper).to_hex().to_string();
     let temporary = tempfile::tempdir()?;
-    let fleet = Fleet::start(temporary.path(), BTreeMap::new())?;
+    let collector = TraceCollector::start()?;
+    let fleet = Fleet::start_with_trace(
+        temporary.path(),
+        BTreeMap::new(),
+        sccache::build_runtime::PackageTransferCost::default(),
+        Some(&collector.endpoint),
+        120,
+    )?;
+    let (declared, manifest_path, trace_path) =
+        shared_command_fixture(temporary.path(), &collector)?;
     let config = sccache::config::DistConfig {
         cluster: Some(fleet.cluster.clone()),
         scheduler_url: Some(HTTPUrl::from_url(fleet.scheduler_url.clone())),
@@ -629,12 +659,25 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         .arg(&digest)
         .arg(compiler()?)
         .arg(&mount)
+        .arg(&manifest_path)
+        .arg(&trace_path)
         .status()?;
     drop(filesystem);
     ensure!(
         distributed.success(),
         "shared native daemon regression failed: {distributed}"
     );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(declared.join("first.json"))?)?;
+    verify_declared_command_traces(
+        &collector,
+        receipt["action"]
+            .as_str()
+            .context("missing shared action receipt")?,
+        &fixture_worker_name(temporary.path())?,
+        fleet.worker_id,
+    )?;
+    verify_failed_command_trace(&collector)?;
     let (scheduler, worker) = fleet.finish()?;
     ensure!(
         scheduler.entries > 0 && worker.actions > 0,
@@ -940,7 +983,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     };
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(30),
         1024 * 1024,
     )?;
@@ -949,12 +992,12 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     let worker_id = fleet.worker_id;
     let worker = NativeCacheClient::new(
         &fleet.cache_url,
-        sccache::dist::cluster::open_peer(
+        sccache::dist::cluster::PeerTransport::new(sccache::dist::cluster::open_peer(
             fleet.worker_cluster.clone(),
             &fleet.scheduler_url,
             sccache_cluster_identity::Role::Node,
             move || Ok(format!("{worker_id} {WORKER_TOKEN}")),
-        )?,
+        )?),
         Duration::from_secs(5),
         1024 * 1024,
     )?
@@ -1084,7 +1127,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
     )?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(30),
         1024 * 1024,
     )?;
@@ -1161,7 +1204,7 @@ fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<(
     verify_system_sync(&config)?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(60),
         1024 * 1024,
     )?;
@@ -1379,7 +1422,7 @@ fn native_final_binary_smoke() -> Result<()> {
     let fleet = Fleet::start(root, BTreeMap::new())?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
         1024 * 1024,
     )?;
@@ -1417,7 +1460,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     let cache_url = fleet.cache_url.clone();
     let client = NativeCacheClient::new(
         &cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
         1024 * 1024,
     )?;
@@ -1529,7 +1572,7 @@ fn scheduler_only_restart_replays_active_managed_build_and_retains_committed_res
     let worker_pid = fleet.worker.as_ref().context("missing worker")?.child.id();
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
         1024 * 1024,
     )?;
@@ -1815,7 +1858,7 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
         };
         let client = NativeCacheClient::new(
             &fleet.cache_url,
-            std::sync::Arc::clone(&fleet.peer),
+            sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
             Duration::from_secs(10),
             1024 * 1024,
         )?;
@@ -4884,6 +4927,10 @@ fn native_staged_linker_runtime() -> Result<()> {
             "GCC LTO subprocess closure",
             native_gcc_lto_subprocess_closure,
         ),
+        (
+            "Rust SDK driver search environment",
+            native_rust_sdk_driver_search_environment,
+        ),
     ])
 }
 
@@ -5873,7 +5920,7 @@ fn relocated_null_probe_contract(
     fs::create_dir_all(cwd.join("second/deeper/.tmp_456"))?;
     let first_dir = cwd.join("first");
     let second_dir = cwd.join("second/deeper");
-    let mut probe_keys = Vec::new();
+    let mut previous_key = None;
     for flag in ["-fstack-protector-strong", "-Wimplicit-fallthrough"] {
         let probe = |directory: &Path, output: &str| {
             fixture.run_configured(
@@ -5885,18 +5932,27 @@ fn relocated_null_probe_contract(
                 },
             )
         };
+        let before = fixture.service.stats()?;
         let first = probe(&first_dir, ".tmp_123/tmp")?;
         let (key, origin) = action_report(&first)?;
-        assert_eq!(origin, "worker");
+        if let Some(previous) = &previous_key {
+            assert_eq!(&key, previous);
+            assert_eq!(origin, "hit");
+            let after = fixture.service.stats()?;
+            assert_eq!(after.dist_compiles, before.dist_compiles);
+            assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        } else {
+            assert_eq!(origin, "worker");
+        }
         let bytes = fs::read(first_dir.join(".tmp_123/tmp"))?;
         assert!(bytes.starts_with(b"\x7fELF"));
         let relocated = probe(&second_dir, ".tmp_456/tmp")?;
         assert_eq!(action_report(&relocated)?, (key.clone(), "hit".into()));
         assert_eq!(fs::read(second_dir.join(".tmp_456/tmp"))?, bytes);
-        probe_keys.push(key);
+        previous_key = Some(key);
     }
-    // Equal empty objects do not prove equal compiler capabilities.
-    assert_ne!(probe_keys[0], probe_keys[1]);
+    // Unsupported options are checked independently by the capability
+    // probe below, even when a reusable empty object already exists.
     Ok(())
 }
 
@@ -7700,6 +7756,86 @@ fn preprocessing_query_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
     Ok(())
 }
 
+/// GCC's SDK specs select libraries through the caller environment, not
+/// through explicit Rust -L arguments. The selected archive must remain a
+/// link input in both modes, while split codegen remains reusable.
+fn native_rust_sdk_driver_search_environment(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let gcc = Path::new("/usr/bin/gcc");
+    fs::create_dir(cwd.join("first"))?;
+    let defaults = Command::new("ld").arg("--verbose").output()?;
+    ensure!(defaults.status.success(), "query BFD output format");
+    let other_format = if String::from_utf8_lossy(&defaults.stdout).contains("elf64-x86-64") {
+        "elf64-littleaarch64"
+    } else {
+        "elf64-x86-64"
+    };
+    fs::write(
+        cwd.join("first/libstageprobe.so"),
+        format!("OUTPUT_FORMAT({other_format})\nGROUP ( nonexistent-child.so )\n"),
+    )?;
+    fs::write(cwd.join("sdk.specs"),
+        b"%rename link original_link\n*link:\n%(original_link) -Lfirst -L%:getenv(STAGING_DIR /usr/lib)\n")?;
+    fs::write(cwd.join("main.rs"),
+        b"unsafe extern \"C\" { fn sdk_value() -> i32; }\nfn main() { println!(\"{}\", unsafe { sdk_value() }); }\n")?;
+    for (stage, value) in [("sdk-a", 23), ("sdk-b", 71)] {
+        let lib = cwd.join(stage).join("usr/lib");
+        fs::create_dir_all(&lib)?;
+        fs::write(
+            cwd.join("value.c"),
+            format!("int sdk_value(void) {{ return {value}; }}\n"),
+        )?;
+        fixture.run(gcc, &["-c", "value.c", "-o", "value.o"], None)?;
+        let archive = Command::new("ar")
+            .current_dir(cwd)
+            .arg("crs")
+            .arg(lib.join("libstageprobe.a"))
+            .arg("value.o")
+            .output()?;
+        ensure!(archive.status.success(), "create SDK archive");
+    }
+    for bootstrap in ["-1", "1"] {
+        let args = [
+            "--crate-name",
+            "sdk_probe",
+            "--edition=2021",
+            "--emit=link",
+            "-Clinker=/usr/bin/gcc",
+            "-Clink-arg=-fuse-ld=bfd",
+            "-Clink-arg=-specs=sdk.specs",
+            "-Clink-arg=-lstageprobe",
+            "main.rs",
+            "-o",
+            "sdk-probe",
+        ];
+        let binary = cwd.join("sdk-probe");
+        for (stage, expected) in [("sdk-a", "23"), ("sdk-b", "71")] {
+            let run = || {
+                fixture.run_configured(&fixture.rustc, &args, None, |command| {
+                    command
+                        .env("RUSTC_BOOTSTRAP", bootstrap)
+                        .env("STAGING_DIR", cwd.join(stage));
+                })
+            };
+            run()?;
+            let first = fs::read(&binary)?;
+            let output = Command::new(&binary).output()?;
+            ensure!(output.status.success(), "run SDK-linked Rust executable");
+            assert_eq!(String::from_utf8(output.stdout)?.trim(), expected);
+            let cold = fixture.service.stats()?;
+            fs::remove_file(&binary)?;
+            run()?;
+            assert_eq!(fs::read(&binary)?, first);
+            let warm = fixture.service.stats()?;
+            assert!(warm.cache_hits.all() > cold.cache_hits.all());
+            assert_eq!(warm.dist_compiles, cold.dist_compiles);
+            assert_eq!(warm.dist_errors, 0);
+            fs::remove_file(&binary)?;
+        }
+    }
+    Ok(())
+}
+
 fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;
     let service = fixture.service;
@@ -7827,6 +7963,457 @@ fn verify_linker_path_spelling(
         assert!(Command::new(roots[1].join("program")).status()?.success());
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_elf_output_destination_reuses_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/gcc");
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("main.c"), b"int main(void) { return 0; }\n")?;
+        fixture.run(cc, &["-c", "main.c", "-o", "main.o"], None)?;
+        let first = fixture.run(cc, &["main.o", "-o", "first-program"], None)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let artifact = fs::read(cwd.join("first-program"))?;
+        let before = fixture.service.stats()?;
+        let second = fixture.run(cc, &["main.o", "-osecond-program"], None)?;
+        assert_eq!(action_report(&second)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("second-program"))?, artifact);
+        assert!(Command::new(cwd.join("second-program")).status()?.success());
+        let after = fixture.service.stats()?;
+        assert_eq!(before.dist_compiles, after.dist_compiles);
+        assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        // A real linker input change must still execute the worker.
+        fs::write(cwd.join("main.c"), b"int main(void) { return 7; }\n")?;
+        fixture.run(cc, &["-c", "main.c", "-o", "main.o"], None)?;
+        let changed = fixture.run(cc, &["main.o", "-o", "second-program"], None)?;
+        assert_eq!(action_report(&changed)?.1, "worker");
+        assert_eq!(
+            Command::new(cwd.join("second-program")).status()?.code(),
+            Some(7)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
+fn native_clang_ir_stage_reuses_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/clang");
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("config.h"), b"void unused(void);\n")?;
+        fs::write(
+            cwd.join("main.c"),
+            b"#include \"config.h\"\nint main(void) { return 7; }\n",
+        )?;
+        let emit = [
+            "-O2",
+            "-emit-llvm",
+            "-Xclang",
+            "-disable-llvm-passes",
+            "-c",
+            "main.c",
+            "-o",
+            "main.bc",
+        ];
+        let front = fixture.run(cc, &emit, None)?;
+        assert_eq!(action_report(&front)?.1, "worker");
+        let ir = fs::read(cwd.join("main.bc"))?;
+        assert_eq!(&ir[..4], b"BC\xc0\xde");
+        let back = ["-O2", "-x", "ir", "-c", "main.bc", "-o", "main.o"];
+        let first = fixture.run(cc, &back, None)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let object = fs::read(cwd.join("main.o"))?;
+        fs::remove_file(cwd.join("main.o"))?;
+        let before = fixture.service.stats()?;
+        let second = fixture.run(cc, &back, None)?;
+        assert_eq!(action_report(&second)?, (key.clone(), "hit".into()));
+        assert_eq!(fs::read(cwd.join("main.o"))?, object);
+        let after = fixture.service.stats()?;
+        assert_eq!(before.dist_compiles, after.dist_compiles);
+        assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        fixture.run(cc, &["main.o", "-o", "program"], None)?;
+        assert_eq!(Command::new(cwd.join("program")).status()?.code(), Some(7));
+        // Different source closures can still emit the same backend input.
+        // This is the kernel config case: an unused function changes from an
+        // external declaration to a static inline stub.
+        fs::write(
+            cwd.join("config.h"),
+            b"static inline void unused(void) {}\n",
+        )?;
+        let modified_front = fixture.run(cc, &emit, None)?;
+        assert_eq!(action_report(&modified_front)?.1, "worker");
+        assert_eq!(fs::read(cwd.join("main.bc"))?, ir);
+        let before = fixture.service.stats()?;
+        let reused_backend = fixture.run(cc, &back, None)?;
+        assert_eq!(action_report(&reused_backend)?, (key.clone(), "hit".into()));
+        let after = fixture.service.stats()?;
+        assert_eq!(before.dist_compiles, after.dist_compiles);
+        assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        assert_eq!(fs::read(cwd.join("main.o"))?, object);
+        // Implicit IR input selection must be accepted as well.
+        fixture.run(cc, &["-O2", "-c", "main.bc", "-o", "implicit.o"], None)?;
+        assert_eq!(fs::read(cwd.join("implicit.o"))?, object);
+        fs::write(cwd.join("main.c"), b"int main(void) { return 9; }\n")?;
+        fixture.run(cc, &emit, None)?;
+        let changed = fixture.run(cc, &back, None)?;
+        let (changed_key, origin) = action_report(&changed)?;
+        assert_eq!(origin, "worker");
+        assert_ne!(changed_key, key);
+        fixture.run(cc, &["main.o", "-o", "program"], None)?;
+        assert_eq!(Command::new(cwd.join("program")).status()?.code(), Some(9));
+        Ok(())
+    })
+}
+
+fn gcc_default_cpu_option(cc: &Path, name: &str) -> Result<String> {
+    let output = Command::new(cc).args(["-Q", "--help=target"]).output()?;
+    assert!(output.status.success());
+    let table = String::from_utf8(output.stdout)?;
+    let value = table
+        .lines()
+        .find_map(|line| {
+            let line = line.trim();
+            line.strip_prefix(name)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .context("GCC did not report its default CPU selector")?;
+    Ok(format!("{name}{value}"))
+}
+
+fn verify_gcc_effective_cpu_defaults(
+    fixture: &DirectCompilerFixture<'_>,
+    cc: &Path,
+    source: &str,
+) -> Result<()> {
+    let default_arch = gcc_default_cpu_option(cc, "-march=")?;
+    let default_tune = gcc_default_cpu_option(cc, "-mtune=")?;
+    let different_arch = if default_arch == "-march=x86-64" {
+        "-march=x86-64-v3"
+    } else {
+        "-march=x86-64"
+    };
+    fs::write(fixture.cwd.join(source), b"#if defined(__AVX2__)\n#define ISA 3\n#elif defined(__SSE4_2__)\n#define ISA 2\n#else\n#define ISA 1\n#endif\nint cpu_contract(void) { return ISA + sizeof(void *); }\n")?;
+    let run = |options: &[&str], refresh| {
+        let mut args = vec!["-c", source, "-O2", "-fPIC", "-o", "cpu.o"];
+        args.extend_from_slice(options);
+        fixture.run_configured(cc, &args, None, |command| {
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })
+    };
+    let (key, origin) = action_report(&run(&[], false)?)?;
+    assert_eq!(origin, "worker");
+    let bytes = fs::read(fixture.cwd.join("cpu.o"))?;
+    let before = fixture.service.stats()?;
+    for options in [
+        &[default_arch.as_str()][..],
+        &[default_arch.as_str(), default_tune.as_str()][..],
+    ] {
+        assert_eq!(
+            action_report(&run(options, false)?)?,
+            (key.clone(), "hit".into())
+        );
+        assert_eq!(fs::read(fixture.cwd.join("cpu.o"))?, bytes);
+    }
+    let after = fixture.service.stats()?;
+    assert_eq!(after.dist_compiles, before.dist_compiles);
+    assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 2);
+    assert_eq!(
+        action_report(&run(&[&default_arch], true)?)?,
+        (key.clone(), "worker".into())
+    );
+    assert_eq!(fs::read(fixture.cwd.join("cpu.o"))?, bytes);
+    let (different_key, origin) = action_report(&run(&[different_arch], false)?)?;
+    assert_eq!(origin, "worker");
+    assert_ne!(different_key, key);
+    assert_ne!(fs::read(fixture.cwd.join("cpu.o"))?, bytes);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_gcc_effective_cpu_defaults_reuse_result() -> Result<()> {
+    if !cfg!(target_arch = "x86_64") {
+        return Ok(());
+    }
+    direct_compiler_fixture(None, |fixture| {
+        verify_gcc_effective_cpu_defaults(fixture, Path::new("/usr/bin/gcc"), "cpu.c")?;
+        verify_gcc_effective_cpu_defaults(fixture, Path::new("/usr/bin/g++"), "cpu.cc")
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_empty_translation_unit_reuses_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/clang");
+        let cwd = fixture.cwd;
+        let first = fixture.run(
+            cc,
+            &[
+                "-Werror",
+                "-Wall",
+                "-Wno-unused-command-line-argument",
+                "-fno-strict-overflow",
+                "-fstack-protector-strong",
+                "-fno-builtin-wcslen",
+                "-fmacro-prefix-map=/first=/logical",
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                "first.o",
+            ],
+            None,
+        )?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let artifact = fs::read(cwd.join("first.o"))?;
+        let before = fixture.service.stats()?;
+        let second = fixture.run(
+            cc,
+            &[
+                "-Werror",
+                "-Wextra",
+                "-Wno-unused-command-line-argument",
+                "-fno-stack-protector",
+                "-fstrict-overflow",
+                "-fmacro-prefix-map=/second=/logical",
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                "second.o",
+            ],
+            None,
+        )?;
+        assert_eq!(action_report(&second)?, (key, "hit".into()));
+        assert_eq!(artifact, fs::read(cwd.join("second.o"))?);
+        let after = fixture.service.stats()?;
+        assert_eq!(before.dist_compiles, after.dist_compiles);
+        assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        for (warning, output) in [
+            ("-Werror=empty-translation-unit", "rejected-empty.o"),
+            ("-Wunknown-cache-probe-test", "rejected-flag.o"),
+        ] {
+            let result = fixture.run_raw(
+                cc,
+                &[
+                    "-Werror",
+                    warning,
+                    "-c",
+                    "-x",
+                    "c",
+                    "/dev/null",
+                    "-o",
+                    output,
+                ],
+                None,
+                |_| {},
+            )?;
+            assert!(!result.status.success());
+            assert!(!cwd.join(output).exists());
+        }
+        let after_rejection = fixture.service.stats()?;
+        assert_eq!(after_rejection.cache_hits.all(), after.cache_hits.all());
+        verify_tokenless_source_boundary(fixture, cc)
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_gcc_empty_translation_unit_reuses_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/gcc");
+        verify_gcc_tokenless_probe(fixture, cc, &[])?;
+        verify_tokenless_source_boundary(fixture, cc)
+    })
+}
+
+fn verify_gcc_tokenless_probe(
+    fixture: &DirectCompilerFixture<'_>,
+    cc: &Path,
+    target_flags: &[&str],
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    let compile = |flags: &[&str], output: &str| {
+        let arguments = target_flags
+            .iter()
+            .copied()
+            .chain(["-Werror", "-c", "-x", "c", "/dev/null", "-o", output])
+            .chain(flags.iter().copied())
+            .collect::<Vec<_>>();
+        fixture.run(cc, &arguments, None)
+    };
+    let first = compile(
+        &[
+            "-Wall",
+            "-fstack-protector-strong",
+            "-fno-strict-overflow",
+            "-fno-builtin-wcslen",
+            "-fmacro-prefix-map=/first=/logical",
+            "-fpatchable-function-entry=4,2",
+            "-fconserve-stack",
+            "-Wframe-larger-than=2048",
+        ],
+        "first.o",
+    )?;
+    let (key, origin) = action_report(&first)?;
+    assert_eq!(origin, "worker");
+    let before = fixture.service.stats()?;
+    let second = compile(
+        &[
+            "-Wextra",
+            "-fno-stack-protector",
+            "-fstrict-overflow",
+            "-fmacro-prefix-map=/second=/logical",
+            "-Wvla-larger-than=1",
+        ],
+        "second.o",
+    )?;
+    assert_eq!(action_report(&second)?, (key, "hit".into()));
+    assert_eq!(
+        fs::read(cwd.join("first.o"))?,
+        fs::read(cwd.join("second.o"))?
+    );
+    let after = fixture.service.stats()?;
+    assert_eq!(before.dist_compiles, after.dist_compiles);
+    assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+    for flag in [
+        "-Wpedantic",
+        "-Wbad-warning-audit",
+        "-fpatchable-function-entry=1,2",
+    ] {
+        let args = target_flags
+            .iter()
+            .copied()
+            .chain([
+                "-Werror",
+                flag,
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                "rejected.o",
+            ])
+            .collect::<Vec<_>>();
+        let output = fixture.run_raw(cc, &args, None, |_| {})?;
+        assert!(!output.status.success(), "{flag} unexpectedly succeeded");
+        assert!(!cwd.join("rejected.o").exists());
+    }
+    assert_eq!(
+        fixture.service.stats()?.cache_hits.all(),
+        after.cache_hits.all()
+    );
+    Ok(())
+}
+
+fn verify_tokenless_source_boundary(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    // The same proof applies to regular tokenless source, not only
+    // /dev/null. A forced include that emits code must remain distinct.
+    fs::write(cwd.join("empty.c"), b"/* no tokens */\n")?;
+    let mut empty_key = None;
+    for (flag, name) in [
+        ("-fstack-protector-strong", "empty-first.o"),
+        ("-fno-stack-protector", "empty-second.o"),
+    ] {
+        let result = fixture.run(cc, &["-Werror", flag, "-c", "empty.c", "-o", name], None)?;
+        let (action, origin) = action_report(&result)?;
+        if let Some(first) = &empty_key {
+            assert_eq!(&action, first);
+            assert_eq!(origin, "hit");
+        } else {
+            assert_eq!(origin, "worker");
+            empty_key = Some(action);
+        }
+    }
+    assert_eq!(
+        fs::read(cwd.join("empty-first.o"))?,
+        fs::read(cwd.join("empty-second.o"))?,
+    );
+    fs::write(
+        cwd.join("forced.h"),
+        b"int probe(int i) { volatile char buffer[64]; buffer[0] = i; return buffer[0]; }\n",
+    )?;
+    for (flag, name) in [
+        ("-fstack-protector-strong", "code-first.o"),
+        ("-fno-stack-protector", "code-second.o"),
+    ] {
+        let result = fixture.run(
+            cc,
+            &[
+                "-Werror",
+                flag,
+                "-include",
+                "forced.h",
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                name,
+            ],
+            None,
+        )?;
+        assert_eq!(action_report(&result)?.1, "worker");
+    }
+    assert_ne!(
+        fs::read(cwd.join("code-first.o"))?,
+        fs::read(cwd.join("code-second.o"))?,
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_elf_unused_search_directories_reuse_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/gcc");
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("main.c"), b"int main(void) { return 13; }\n")?;
+        fixture.run(cc, &["-c", "main.c", "-o", "main.o"], None)?;
+        let roots = [cwd.join("first-checkout"), cwd.join("second-checkout")];
+        for root in &roots {
+            fs::create_dir_all(root.join("unused-tools"))?;
+            fs::copy(cwd.join("main.o"), root.join("main.o"))?;
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let link = |root: &Path, output: &str| {
+            let search = std::env::join_paths(
+                std::iter::once(root.join("unused-tools")).chain(std::env::split_paths(&path)),
+            )?;
+            fixture.run_configured(cc, &["main.o", "-o", output], None, |command| {
+                command.current_dir(root).env("PATH", search);
+            })
+        };
+        let first = link(&roots[0], "first-program")?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let before = fixture.service.stats()?;
+        let second = link(&roots[1], "second-program")?;
+        assert_eq!(action_report(&second)?, (key, "hit".into()));
+        let binary = roots[1].join("second-program");
+        assert_eq!(
+            fs::read(roots[0].join("first-program"))?,
+            fs::read(&binary)?
+        );
+        assert_eq!(Command::new(binary).status()?.code(), Some(13));
+        let after = fixture.service.stats()?;
+        assert_eq!(before.dist_compiles, after.dist_compiles);
+        assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        Ok(())
+    })
 }
 
 fn verify_linker_literal_runtime_path(
@@ -11025,7 +11612,7 @@ fn native_action_result_contracts() -> Result<()> {
     )?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
         1024 * 1024,
     )?;

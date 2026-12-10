@@ -15,6 +15,8 @@ use compio_buf::{BufResult, IntoInner, IoBuf};
 use compio_driver::op::{ReadAt, Sync, WriteAt};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
+use crate::physical_io::ExactTransfer;
+
 const MAX_IN_FLIGHT: usize = 256;
 type Command = Box<dyn FnOnce() + Send>;
 
@@ -98,12 +100,6 @@ pub async fn run<T: Send + 'static, F: Future<Output = Result<T>> + 'static>(
     receive.await.context("CAS disk operation lost")?
 }
 
-fn checked_offset(offset: u64, done: usize) -> io::Result<u64> {
-    offset
-        .checked_add(u64::try_from(done).map_err(io::Error::other)?)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "CAS file offset overflow"))
-}
-
 // Call only from the completion runtime. A bounded initialized Vec avoids
 // exposing uninitialized memory, and sliced ownership supports short I/O.
 #[expect(
@@ -111,10 +107,9 @@ fn checked_offset(offset: u64, done: usize) -> io::Result<u64> {
     reason = "runs only on the thread-local Compio completion driver"
 )]
 async fn read_exact(file: Arc<File>, offset: u64, count: usize) -> io::Result<Vec<u8>> {
+    let mut progress = ExactTransfer::new(offset, count, io::ErrorKind::UnexpectedEof)?;
     let mut buffer = vec![0; count];
-    let mut done = 0;
-    while done < count {
-        let position = checked_offset(offset, done)?;
+    while let Some((done, position)) = progress.next() {
         let BufResult(result, slice) = compio_runtime::submit(ReadAt::new(
             Arc::clone(&file),
             position,
@@ -123,12 +118,7 @@ async fn read_exact(file: Arc<File>, offset: u64, count: usize) -> io::Result<Ve
         .await
         .into_inner();
         buffer = slice.into_inner();
-        match result {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(read) => done += read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
+        progress.complete(result)?;
     }
     Ok(buffer)
 }
@@ -164,11 +154,23 @@ pub async fn read_file_window<T: Send + 'static>(
     retained: T,
 ) -> Result<(Vec<Vec<u8>>, T)> {
     run(move || async move {
-        let mut frames = Vec::with_capacity(widths.len());
+        // Validate the full window before submitting any operations. The
+        // codec has already reserved one credit per frame. Join *all*
+        // completions even on error so those credits and the retained
+        // admission guard remain held until the underlying I/O completes.
+        let mut ranges = Vec::with_capacity(widths.len());
         for width in widths {
-            frames.push(read_exact(Arc::clone(&file), offset, width).await?);
-            offset = checked_offset(offset, width)?;
+            ranges.push((offset, width));
+            offset = ExactTransfer::end(offset, width)?;
         }
+        let frames = futures::future::join_all(
+            ranges
+                .into_iter()
+                .map(|(offset, width)| read_exact(Arc::clone(&file), offset, width)),
+        )
+        .await
+        .into_iter()
+        .collect::<io::Result<Vec<_>>>()?;
         Ok((frames, retained))
     })
     .await
@@ -179,9 +181,8 @@ pub async fn read_file_window<T: Send + 'static>(
     reason = "runs only on the thread-local Compio completion driver"
 )]
 pub async fn write_all(file: Arc<File>, offset: u64, mut buffer: Vec<u8>) -> io::Result<Vec<u8>> {
-    let mut done = 0;
-    while done < buffer.len() {
-        let position = checked_offset(offset, done)?;
+    let mut progress = ExactTransfer::new(offset, buffer.len(), io::ErrorKind::WriteZero)?;
+    while let Some((done, position)) = progress.next() {
         let BufResult(result, slice) = compio_runtime::submit(WriteAt::new(
             Arc::clone(&file),
             position,
@@ -190,12 +191,7 @@ pub async fn write_all(file: Arc<File>, offset: u64, mut buffer: Vec<u8>) -> io:
         .await
         .into_inner();
         buffer = slice.into_inner();
-        match result {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(written) => done += written,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
+        progress.complete(result)?;
     }
     Ok(buffer)
 }
@@ -255,6 +251,37 @@ mod tests {
         assert_eq!(actual, expected);
         assert!(
             read_file_at(file, 17, expected.len() + 1, ())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adjacent_window_preserves_order_and_rejects_truncation() -> Result<()> {
+        use std::io::Write as _;
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"prefixABCDEFGHIJ")?;
+        let file = Arc::new(file);
+        let (frames, retained) =
+            read_file_window(Arc::clone(&file), 6, vec![2, 0, 5, 3], 42).await?;
+        assert_eq!(retained, 42);
+        assert_eq!(
+            frames,
+            [
+                b"AB".to_vec(),
+                Vec::new(),
+                b"CDEFG".to_vec(),
+                b"HIJ".to_vec()
+            ]
+        );
+        assert!(
+            read_file_window(Arc::clone(&file), 6, vec![2, 20], ())
+                .await
+                .is_err()
+        );
+        assert!(
+            read_file_window(file, u64::MAX - 1, vec![1, 1], ())
                 .await
                 .is_err()
         );

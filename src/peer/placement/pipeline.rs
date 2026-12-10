@@ -16,6 +16,7 @@ use std::{
 use super::{
     ActionCost, AssignedNative, RecentResidency,
     delivery::{Delivery, DeliveryRates, DirectInputs, InputTraffic},
+    duration,
 };
 
 pub(super) type Assignments = HashMap<JobId, AssignedNative>;
@@ -68,10 +69,6 @@ impl<'a> WorkerResidency<'a> {
                 .as_ref()
                 .is_some_and(|filter| filter.may_contain(id))
     }
-}
-
-fn duration(seconds: f64) -> Duration {
-    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
 }
 
 struct Slots(BinaryHeap<Reverse<Duration>>);

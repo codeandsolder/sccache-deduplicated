@@ -153,7 +153,7 @@ fn projection_preserves_wrapper_properties_and_index_for_both_classes_and_endian
             );
             assert_eq!(
                 encoded,
-                bincode::serialize(&(a.version, a.original, a.projected, a.segments.as_ref()))?
+                bincode::serialize(&(a.version, a.original, a.projected, &a.layout.segments))?
             );
             let decoded: ArchiveProjection = bincode::deserialize(&encoded)?;
             assert_eq!(a, decoded);
@@ -227,13 +227,15 @@ fn recipe_rejects_wrong_source_and_corrupted_ranges() -> Result<()> {
             .materialize(incorrect, &mut Cursor::new(&source), &mut io::sink())
             .is_err()
     );
-    let mut bad = projection.clone();
-    bad.version += 1;
-    assert!(
-        bad.materialize(original, &mut Cursor::new(&source), &mut io::sink())
-            .is_err()
-    );
+    let invalid_version = bincode::serialize(&(
+        2_u8,
+        original,
+        projection.projected(),
+        &projection.layout.segments,
+    ))?;
+    assert!(bincode::deserialize::<ArchiveProjection>(&invalid_version).is_err());
     let Segment::Original { offset, .. } = projection
+        .layout
         .segments
         .iter()
         .find(|segment| matches!(segment, Segment::Original { .. }))
@@ -248,15 +250,13 @@ fn recipe_rejects_wrong_source_and_corrupted_ranges() -> Result<()> {
             .is_err()
     );
     assert!(ArchiveProjection::derive(original, &source).is_err());
-    let mut bad = projection;
-    Arc::make_mut(&mut bad.segments).push(Segment::Original {
+    let mut invalid_segments = projection.layout.segments.clone();
+    invalid_segments.push(Segment::Original {
         offset: u64::MAX,
         length: 1,
     });
-    assert!(
-        bad.materialize(original, &mut Cursor::new(&source), &mut io::sink())
-            .is_err()
-    );
+    let encoded = bincode::serialize(&(1_u8, original, projection.projected(), invalid_segments))?;
+    assert!(bincode::deserialize::<ArchiveProjection>(&encoded).is_err());
     Ok(())
 }
 
@@ -302,7 +302,7 @@ fn seekable_projection_reads_across_every_segment_boundary() -> Result<()> {
     recipe.materialize(recipe.original(), &mut Cursor::new(&source), &mut expected)?;
     let mut reader = recipe.reader(recipe.original(), Cursor::new(&source))?;
     let mut boundary = 0u64;
-    for segment in recipe.segments.iter() {
+    for segment in &recipe.layout.segments {
         boundary += u64::try_from(segment.len()?)?;
         let start = boundary.saturating_sub(3);
         let end = (boundary + 3).min(recipe.projected().size);
@@ -320,6 +320,11 @@ fn seekable_projection_reads_across_every_segment_boundary() -> Result<()> {
     let mut last = [0; 2];
     reader.read_exact(&mut last)?;
     assert_eq!(last, expected[expected.len() - 2..]);
+    let mut second = recipe.reader(recipe.original(), Cursor::new(&source))?;
+    drop(recipe);
+    second.read_exact(&mut last)?;
+    assert_eq!(last, expected[..2]);
+    assert_eq!(reader.stream_position()?, u64::try_from(expected.len())?);
     assert!(reader.seek(SeekFrom::Current(i64::MIN)).is_err());
     Ok(())
 }
@@ -635,7 +640,7 @@ fn large_symbol_name_stream_is_an_original_range() -> Result<()> {
         .sum::<usize>();
     let names_offset = u64::try_from(68 + 4 * (symbols.len() + 1))?;
     let range_length = u64::try_from(names_len)?;
-    assert!(recipe.segments.iter().any(|segment| matches!(
+    assert!(recipe.layout.segments.iter().any(|segment| matches!(
         segment, Segment::Original { offset, length } if
             *offset == names_offset && *length == range_length
     )));
@@ -691,7 +696,7 @@ fn gnu64_symbol_names_reuse_original_range_after_index_narrowing() -> Result<()>
     assert_eq!(actual.projected(), expected.projected());
     let name_offset = u64::try_from(68 + 8 * words)?;
     let name_len = u64::try_from(old_len - 4 * words)?;
-    assert!(actual.segments.iter().any(|segment| matches!(
+    assert!(actual.layout.segments.iter().any(|segment| matches!(
         segment, Segment::Original { offset, length } if *offset == name_offset && *length == name_len
     )));
     actual.materialize(actual.original(), &mut Cursor::new(&wide), &mut io::sink())?;

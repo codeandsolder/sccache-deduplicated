@@ -3,7 +3,6 @@
 //! Control-plane replies have bounded memory and strict request deadlines.
 //! Build artifacts travel through the native content store.
 use crate::errors::{Context, Result};
-use bincode::Options;
 #[cfg(any(feature = "dist-server", test))]
 use std::time::Duration;
 
@@ -18,16 +17,9 @@ const fn response_limit(success: bool) -> usize {
     }
 }
 
-/// Decode bincode with the same fixed-width wire encoding as the original
-/// protocol, but restrict the deserializer to bytes actually received. This
-/// prevents length prefixes from claiming unbounded allocation independently
-/// of the HTTP body budget.
+/// Decode exactly one complete control-plane reply or request.
 pub(super) fn decode_bincode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> bincode::Result<T> {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .allow_trailing_bytes()
-        .with_limit(bytes.len() as u64)
-        .deserialize(bytes)
+    sccache_binary_codec::decode(bytes, bytes.len() as u64)
 }
 
 /// Preserve the distinction between an exhausted request, an interrupted
@@ -384,5 +376,8 @@ mod tests {
             decode_bincode::<Vec<u8>>(&encoded).expect("valid bincode"),
             vec![1, 2, 3]
         );
+        let mut trailing = encoded;
+        trailing.push(0);
+        assert!(decode_bincode::<Vec<u8>>(&trailing).is_err());
     }
 }

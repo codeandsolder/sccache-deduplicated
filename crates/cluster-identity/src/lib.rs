@@ -96,21 +96,9 @@ fn load_or_create(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    create(file.as_file_mut())?;
-    file.as_file().sync_all()?;
-    match file.persist_noclobber(path) {
-        Ok(_) => {
-            #[cfg(unix)]
-            fs::File::open(parent)?.sync_all()?;
-        }
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
+    sccache_atomic_file::create_if_absent(path, sccache_atomic_file::Durability::Full, |file| {
+        create(file.as_file_mut())
+    })?;
     read_secret(&mut fs::File::open(path)?)
 }
 

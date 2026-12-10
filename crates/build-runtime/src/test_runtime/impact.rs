@@ -121,7 +121,9 @@ impl TestInputs {
     fn kind(&self, path: &TreePath) -> Option<InputKind> {
         let direct = self.paths.get(path).copied();
         if direct == Some(InputKind::Whole)
-            || ancestors(path).any(|parent| self.paths.get(parent) == Some(&InputKind::Whole))
+            || path
+                .ancestors()
+                .any(|parent| self.paths.get(parent) == Some(&InputKind::Whole))
         {
             return Some(InputKind::Whole);
         }
@@ -130,35 +132,11 @@ impl TestInputs {
         }
         // Directory metadata/topology is observable by every dependency
         // below it, even when only the individual files were recorded.
-        let prefix = child_prefix(path);
-        if self
-            .paths
-            .range::<[u8], _>((
-                std::ops::Bound::Included(prefix.as_slice()),
-                std::ops::Bound::Unbounded,
-            ))
-            .next()
-            .is_some_and(|(candidate, _)| candidate.as_bytes().starts_with(&prefix))
-        {
+        if path.descendants(self.paths.as_ref()).next().is_some() {
             return Some(InputKind::Whole);
         }
         direct
     }
-}
-
-fn ancestors(path: &TreePath) -> impl Iterator<Item = &[u8]> {
-    fn parent(path: &[u8]) -> Option<&[u8]> {
-        path.iter()
-            .rposition(|byte| *byte == b'/')
-            .map(|end| &path[..end])
-    }
-    std::iter::successors(parent(path.as_bytes()), |path| parent(path))
-}
-
-fn child_prefix(path: &TreePath) -> Vec<u8> {
-    let mut prefix = path.as_bytes().to_vec();
-    prefix.push(b'/');
-    prefix
 }
 
 /// A successful test's coverage evidence tied to a native receipt and source
@@ -442,16 +420,13 @@ impl ShadowBaseline {
         }
         for path in delta.changes.keys() {
             if known.contains_key(path.as_bytes())
-                || ancestors(path).any(|parent| known.get(parent) == Some(&InputKind::Whole))
+                || path
+                    .ancestors()
+                    .any(|parent| known.get(parent) == Some(&InputKind::Whole))
             {
                 continue;
             }
-            let prefix = child_prefix(path);
-            if known
-                .range(prefix.as_slice()..)
-                .next()
-                .is_some_and(|(child, _)| child.starts_with(&prefix))
-            {
+            if path.descendants(&known).next().is_some() {
                 continue;
             }
             return Some(ImpactReason::UnclassifiedChange);

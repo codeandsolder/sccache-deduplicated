@@ -1,21 +1,15 @@
 //! Resolve the target tuple and selected custom specification, never the
 //! contents of all directories searched by rustc.
-use crate::build_runtime::ContentId;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
 
 use super::canonical_paths::{CanonicalRustPaths, physical_operand};
+use super::rust_query::RustQuery;
 use crate::errors::{Context, Result};
-use crate::mock_command::{CommandCreatorSync, RunCommand};
-use crate::util::run_input_output;
+use crate::mock_command::CommandCreatorSync;
 
 const TARGET_PATH: &str = "RUST_TARGET_PATH";
-type TargetListKey = (PathBuf, Vec<ContentId>);
-type TargetListCache = HashMap<TargetListKey, Arc<BTreeSet<String>>>;
-static TARGET_LISTS: LazyLock<Mutex<TargetListCache>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(super) fn tuple_from_path(path: &Path) -> Result<String> {
     path.file_stem()
@@ -53,11 +47,8 @@ fn search_path_spec(
 
 pub(super) struct TargetQuery<'a, T> {
     pub creator: &'a T,
-    pub executable: &'a Path,
+    pub query: RustQuery<'a>,
     pub target: &'a str,
-    pub compiler_digests: &'a [ContentId],
-    pub cwd: &'a Path,
-    pub environment: &'a [(OsString, OsString)],
     pub sysroot: Option<&'a Path>,
     pub crate_name: &'a str,
     pub unstable_options: bool,
@@ -65,39 +56,25 @@ pub(super) struct TargetQuery<'a, T> {
 
 impl<T: CommandCreatorSync> TargetQuery<'_, T> {
     async fn print(&self, arguments: &[&str]) -> Result<String> {
-        let mut command = self.creator.clone().new_command_sync(self.executable);
-        command
-            .args(arguments)
-            .env_clear()
-            .envs(self.environment.to_vec())
-            .current_dir(self.cwd);
+        let mut arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
         if let Some(sysroot) = self.sysroot {
-            command.arg("--sysroot").arg(sysroot);
+            arguments.extend(["--sysroot".into(), sysroot.as_os_str().to_owned()]);
         }
         if !self.crate_name.is_empty() {
-            command.arg("--crate-name").arg(self.crate_name);
+            arguments.extend(["--crate-name".into(), self.crate_name.into()]);
         }
-        let output = run_input_output(command, None).await?;
+        let output = self
+            .query
+            .run(self.creator.clone(), arguments, None, false)
+            .await?;
         String::from_utf8(output.stdout).context("invalid rustc target discovery output")
     }
 
-    async fn builtin_targets(&self) -> Result<Arc<BTreeSet<String>>> {
-        let key = (self.executable.to_owned(), self.compiler_digests.to_vec());
-        let cached = TARGET_LISTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned();
-        if let Some(cached) = cached {
-            return Ok(cached);
-        }
+    async fn builtin_targets(&self) -> Result<BTreeSet<String>> {
         let output = self.print(&["--print", "target-list"]).await?;
-        let targets = Arc::new(output.lines().map(str::to_owned).collect::<BTreeSet<_>>());
+        let targets = output.lines().map(str::to_owned).collect::<BTreeSet<_>>();
         anyhow::ensure!(!targets.is_empty(), "rustc reported no built-in targets");
-        let mut cache = TARGET_LISTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(cache.entry(key).or_insert(targets).clone())
+        Ok(targets)
     }
 
     /// Built-in names take precedence even over an existing same-named JSON
@@ -107,7 +84,7 @@ impl<T: CommandCreatorSync> TargetQuery<'_, T> {
         if self.builtin_targets().await?.contains(self.target) {
             return Ok(None);
         }
-        if let Some(spec) = search_path_spec(self.target, self.cwd, self.environment) {
+        if let Some(spec) = search_path_spec(self.target, self.query.cwd, self.query.environment) {
             return Ok(Some(spec));
         }
         let mut arguments = vec!["--print", "target-libdir", "--target", self.target];
@@ -115,7 +92,7 @@ impl<T: CommandCreatorSync> TargetQuery<'_, T> {
             arguments.push("-Zunstable-options");
         }
         let output = self.print(&arguments).await?;
-        let libdir = self.cwd.join(output.trim_end());
+        let libdir = self.query.cwd.join(output.trim_end());
         let path = libdir
             .parent()
             .context("rustc target libdir has no parent")?
@@ -194,6 +171,44 @@ impl NamedTargetSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_discovery_observes_changed_compiler_answers() -> Result<()> {
+        use crate::mock_command::{MockChild, exit_status};
+        use crate::test::utils::{new_creator, next_command, single_threaded_runtime};
+
+        let creator = new_creator();
+        let runtime = single_threaded_runtime();
+        let temp = tempfile::tempdir()?;
+        fs_err::write(temp.path().join("custom.json"), "{}")?;
+        let discover = || {
+            TargetQuery {
+                creator: &creator,
+                query: RustQuery {
+                    executable: Path::new("rustc"),
+                    cwd: temp.path(),
+                    environment: &[],
+                    pool: runtime.handle(),
+                },
+                target: "custom",
+                sysroot: None,
+                crate_name: "test",
+                unstable_options: false,
+            }
+            .discover()
+        };
+        next_command(&creator, Ok(MockChild::new(exit_status(0), "custom\n", "")));
+        assert!(runtime.block_on(discover())?.is_none());
+        next_command(
+            &creator,
+            Ok(MockChild::new(exit_status(0), "another\n", "")),
+        );
+        let spec = runtime
+            .block_on(discover())?
+            .context("custom target was not discovered")?;
+        assert_eq!(spec.path, temp.path().join("custom.json"));
+        Ok(())
+    }
 
     #[test]
     fn named_target_search_uses_invocation_cwd_and_order() -> Result<()> {

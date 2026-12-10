@@ -152,7 +152,7 @@ impl PackageService {
         let mut input = StreamReader::new(Box::pin(stream));
         let mut header = [0; 44];
         input.read_exact(&mut header).await?;
-        let source: PackageSource = codec().with_limit(44).deserialize(&header)?;
+        let source: PackageSource = sccache_binary_codec::decode(&header, 44)?;
         self.import_source(source, &mut input, Some(peer)).await
     }
 
@@ -342,9 +342,7 @@ pub(super) async fn package_response(
                 .read_bounded(limit)
                 .await
                 .context("package locator body")?;
-            let locator = codec()
-                .with_limit(u64::try_from(limit)?)
-                .deserialize(&bytes)?;
+            let locator = sccache_binary_codec::decode(&bytes, u64::try_from(limit)?)?;
             service.acquire(locator).await?
         } else {
             service.import(&mut request).await?
@@ -1393,7 +1391,7 @@ pub(super) async fn worker_ingress_upload(
         let mut input = StreamReader::new(Box::pin(stream));
         let mut header = [0; 73];
         input.read_exact(&mut header).await?;
-        let header: UploadHeader = codec().with_limit(73).deserialize(&header)?;
+        let header: UploadHeader = sccache_binary_codec::decode(&header, 73)?;
         let encoding = BlobEncoding::try_from(header.encoding)?;
         let (claim, stager) = tokio::task::spawn_blocking(move || {
             service.prepare_upload(header.ticket, sender, header.blob, encoding)
@@ -1963,7 +1961,7 @@ where
             .read_bounded(limit)
             .await
             .context("native schedule body")?;
-        let schedule: ScheduleRequest = codec().with_limit(limit as u64).deserialize(&bytes)?;
+        let schedule: ScheduleRequest = sccache_binary_codec::decode(&bytes, limit as u64)?;
         sessions.check_action_origin(schedule.ticket, requester)?;
         ensure!(
             schedule
@@ -2295,9 +2293,7 @@ pub(super) fn metadata<T: DeserializeOwned>(request: &Request, limit: usize) -> 
 }
 
 fn decode_metadata<T: DeserializeOwned>(data: &[u8], limit: usize) -> Result<T> {
-    Ok(codec()
-        .with_limit(u64::try_from(limit)?)
-        .deserialize(data)?)
+    Ok(sccache_binary_codec::decode(data, u64::try_from(limit)?)?)
 }
 
 fn encode<T: Serialize>(value: &T, limit: usize) -> Result<Response> {

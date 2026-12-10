@@ -1,5 +1,6 @@
 //! Read-only projection of the scheduler's authoritative state.
 use std::{
+    collections::BTreeMap,
     sync::{Mutex, MutexGuard, TryLockError, atomic::Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -11,7 +12,6 @@ use sccache_dashboard::{
 };
 
 use super::{JobDetail, Scheduler, ServerDetails};
-use sccache::build_runtime::wire::NativeJobPhase;
 use sccache::dist::{self, JobId, ServerId};
 
 // Keep only bounded, human-facing labels. Never retain argv, environment,
@@ -97,30 +97,10 @@ fn worker(id: ServerId, details: &ServerDetails, draining: bool) -> Worker {
     let native = {
         let placement = &details.capabilities.native_placement;
         let queue = &placement.queue;
-        let phases = [
-            NativeJobPhase::Assigned,
-            NativeJobPhase::Queued,
-            NativeJobPhase::Staging,
-            NativeJobPhase::Ready,
-            NativeJobPhase::Executing,
-            NativeJobPhase::AwaitingPublication,
-            NativeJobPhase::Publishing,
-            NativeJobPhase::Terminal,
-        ];
-        let mut counts = [0_usize; 8];
+        let mut counts = BTreeMap::new();
         let mut remaining = 0_u64;
         for progress in queue.jobs.values() {
-            let index = match progress.phase {
-                NativeJobPhase::Assigned => 0,
-                NativeJobPhase::Queued => 1,
-                NativeJobPhase::Staging => 2,
-                NativeJobPhase::Ready => 3,
-                NativeJobPhase::Executing => 4,
-                NativeJobPhase::AwaitingPublication => 5,
-                NativeJobPhase::Publishing => 6,
-                NativeJobPhase::Terminal => 7,
-            };
-            counts[index] += 1;
+            *counts.entry(progress.phase).or_insert(0) += 1;
             remaining = remaining.saturating_add(progress.remaining_input_bytes);
         }
         NativeWorker {
@@ -134,12 +114,7 @@ fn worker(id: ServerId, details: &ServerDetails, draining: bool) -> Worker {
             compiler_slots: queue.compiler_slots,
             staging_slots: queue.staging_slots,
             publication_slots: queue.publication_slots,
-            phases: phases
-                .into_iter()
-                .zip(counts)
-                .filter(|(_, count)| *count != 0)
-                .map(|(phase, count)| (format!("{phase:?}"), count))
-                .collect(),
+            phases: counts.into_iter().collect(),
             remaining_input_bytes: remaining,
             timing_revision: placement.timing.revision,
             execution_ns: placement.timing.execution_nanoseconds,
@@ -289,7 +264,7 @@ fn project_job(
         worker: worker.name.clone(),
         worker_id: worker.id.clone(),
         state,
-        native_phase: progress.map(|progress| format!("{:?}", progress.phase)),
+        native_phase: progress.map(|progress| progress.phase),
         native_phase_observed_ns: progress.map(|progress| progress.phase_nanoseconds),
         assigned_at_ms: assigned_at.map(timestamp_ms),
         state_since_ms: state_since.map(timestamp_ms),

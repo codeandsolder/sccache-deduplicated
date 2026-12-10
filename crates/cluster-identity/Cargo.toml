@@ -9,6 +9,9 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+sccache-binary-codec = { path = "../binary-codec" }
+sccache-bounded-io = { path = "../bounded-io", features = ["async"] }
+sccache-atomic-file = { path = "../atomic-file" }
 sccache-peer-identity = { path = "../peer-identity" }
 sccache-timing = { path = "../timing" }
 anyhow = "1"
@@ -18,7 +21,7 @@ btls = { workspace = true }
 tokio-btls = { workspace = true }
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
-bincode = "1"
+bincode.workspace = true
 bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }

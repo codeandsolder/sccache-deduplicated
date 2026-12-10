@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use btls::x509::X509;
-use futures::StreamExt;
+use futures::TryStreamExt as _;
 use http::{
     HeaderMap, StatusCode, Uri, Version, header,
     uri::{Authority, PathAndQuery, Scheme},
@@ -396,17 +396,14 @@ impl EnrollmentClient {
             .send()
             .await?
             .error_for_status()?;
-        let mut bytes = Vec::new();
-        let mut stream = std::pin::pin!(reply.bytes_stream());
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            ensure!(
-                chunk.len() <= CONTROL_LIMIT.saturating_sub(bytes.len()),
-                "certificate response exceeds limit"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
-        let issued: EnrollmentResponse = codec().deserialize(&bytes)?;
+        let bytes = sccache_bounded_io::collect(
+            reply.bytes_stream().map_err(anyhow::Error::from),
+            CONTROL_LIMIT,
+            || anyhow::anyhow!("certificate response exceeds limit"),
+        )
+        .await?;
+        let issued: EnrollmentResponse =
+            sccache_binary_codec::decode(&bytes, CONTROL_LIMIT as u64)?;
         let (leaf, assigned_role) = issued.into_certificate()?;
         ensure!(assigned_role == role, "unexpected issued role");
         TlsCredentials::new(identity, leaf, self.ca.clone(), role)

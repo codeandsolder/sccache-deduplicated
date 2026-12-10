@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use sccache_peer_identity::RouteSet;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(all(unix, feature = "native-store"))]
 use {crate::build_runtime::PackageSource, std::fs::File};
 
@@ -194,18 +194,7 @@ impl NativeCacheClient {
     async fn package_workers(&self, identity: PackageIdentity) -> Result<Vec<PackageWorker>> {
         let workers: BTreeMap<PeerId, RouteSet> =
             self.admission_control_async("package_workers", &()).await?;
-        let mut workers: Vec<_> = workers
-            .into_iter()
-            .filter(|(_, routes)| routes.valid())
-            .collect();
-        // Rendezvous ordering assigns the same cold package to the same worker
-        // for independent clients while allowing membership changes.
-        workers.sort_unstable_by_key(|(peer, _)| {
-            let mut hash = blake3::Hasher::new();
-            hash.update(&identity.sha256);
-            hash.update(peer.to_string().as_bytes());
-            *hash.finalize().as_bytes()
-        });
+        let workers = crate::build_runtime::ranked_worker_routes(workers, &identity.sha256);
         ensure!(
             !workers.is_empty(),
             "no worker available for package provisioning"
@@ -254,43 +243,95 @@ impl NativeCacheClient {
         .await
     }
 
-    async fn package_lookup<R: PackageView>(
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    async fn local_package_lookup<R: PackageView>(
         &self,
-        worker: &PackageWorker,
+        worker: PeerId,
         identity: PackageIdentity,
     ) -> Result<Option<R>> {
-        #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
-        if let Some((local, sender)) = self.local_worker(worker.0)? {
-            let service = local.package(sender)?;
-            return tokio::task::spawn_blocking(move || {
-                service
-                    .lookup(identity)?
-                    .as_ref()
-                    .map(|package| R::project(&service, package))
-                    .transpose()
-            })
-            .await?;
-        }
-        self.package_control(worker, R::LOOKUP, &identity).await
+        let (local, sender) = self.local_worker(worker)?.context("missing local worker")?;
+        let service = local.package(sender)?;
+        tokio::task::spawn_blocking(move || {
+            service
+                .lookup(identity)?
+                .as_ref()
+                .map(|package| R::project(&service, package))
+                .transpose()
+        })
+        .await?
     }
 
-    async fn package_lookup_on_workers<R: PackageView>(
+    async fn find_original<R: PackageView>(
         &self,
-        workers: &[PackageWorker],
         identity: PackageIdentity,
     ) -> Result<(Option<R>, Vec<PackageWorker>)> {
-        let mut available = Vec::new();
+        // A verified local hit does not need scheduler roster discovery or
+        // earlier remote probes. A cold import still uses the cluster roster
+        // and rendezvous order, not an unconditional local preference.
+        #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+        let local = self.local_content.as_ref().map(super::LocalContent::peer);
+        #[cfg(not(all(target_os = "linux", feature = "dist-client", feature = "dist-server")))]
+        let local: Option<PeerId> = None;
+        let mut available = BTreeSet::new();
         let mut last = None;
-        for worker in workers {
-            match self.package_lookup::<R>(worker, identity).await {
-                Ok(Some(value)) => return Ok((Some(value), available)),
-                Ok(None) => available.push(worker.clone()),
+        #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+        if let Some(peer) = local {
+            match self.local_package_lookup::<R>(peer, identity).await {
+                Ok(Some(value)) => return Ok((Some(value), Vec::new())),
+                Ok(None) => {
+                    available.insert(peer);
+                }
+                Err(error) => {
+                    debug!("local package lookup unavailable: {error:#}");
+                    last = Some(error);
+                }
+            }
+        }
+        let workers = self.package_workers(identity).await?;
+        // Remote probes are independent; an unreachable owner cannot delay
+        // every other lookup by a full request timeout. Keep a bounded fanout
+        // and cancel outstanding queries as soon as a verified hit returns.
+        let mut remaining = workers
+            .iter()
+            .filter(|(peer, _)| Some(*peer) != local)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut pending = tokio::task::JoinSet::new();
+        loop {
+            while pending.len() < 4 {
+                let Some(worker) = remaining.next() else {
+                    break;
+                };
+                let client = self.clone();
+                pending.spawn(async move {
+                    (
+                        worker.0,
+                        client
+                            .package_control::<_, Option<R>>(&worker, R::LOOKUP, &identity)
+                            .await,
+                    )
+                });
+            }
+            let Some(result) = pending.join_next().await else {
+                break;
+            };
+            let (peer, result) = result?;
+            match result {
+                Ok(Some(value)) => return Ok((Some(value), Vec::new())),
+                Ok(None) => {
+                    available.insert(peer);
+                }
                 Err(error) => {
                     debug!("package worker lookup unavailable: {error:#}");
                     last = Some(error);
                 }
             }
         }
+        let available: Vec<_> = workers
+            .into_iter()
+            .filter(|(peer, _)| available.contains(peer))
+            .collect();
         if available.is_empty() {
             return Err(last.unwrap_or_else(|| anyhow::anyhow!("no package worker available")));
         }
@@ -301,10 +342,7 @@ impl NativeCacheClient {
         &self,
         locator: &PackageLocator,
     ) -> Result<PackageAcquisition<R>> {
-        let workers = self.package_workers(locator.identity).await?;
-        let (cached, available) = self
-            .package_lookup_on_workers(&workers, locator.identity)
-            .await?;
+        let (cached, available) = self.find_original(locator.identity).await?;
         if let Some(package) = cached {
             return Ok(PackageAcquisition {
                 package,
@@ -331,8 +369,7 @@ impl NativeCacheClient {
         &self,
         identity: PackageIdentity,
     ) -> Result<Option<R>> {
-        let workers = self.package_workers(identity).await?;
-        self.package_lookup_on_workers(&workers, identity)
+        self.find_original(identity)
             .await
             .map(|(package, _)| package)
     }
@@ -486,10 +523,7 @@ impl NativeCacheClient {
         source: PackageSource,
         archive: File,
     ) -> Result<R> {
-        let workers = self.package_workers(source.identity).await?;
-        let (cached, available) = self
-            .package_lookup_on_workers(&workers, source.identity)
-            .await?;
+        let (cached, available) = self.find_original(source.identity).await?;
         if let Some(package) = cached {
             return Ok(package);
         }
@@ -515,9 +549,10 @@ impl NativeCacheClient {
         let response = self
             .send_package_file((worker.0, &worker.1), &path, source, archive)
             .await?;
-        Ok(codec()
-            .with_limit(self.metadata_limit)
-            .deserialize(&response)?)
+        Ok(sccache_binary_codec::decode(
+            &response,
+            self.metadata_limit,
+        )?)
     }
 }
 

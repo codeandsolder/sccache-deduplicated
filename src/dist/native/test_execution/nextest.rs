@@ -167,14 +167,8 @@ fn run_cli(args: &[OsString]) -> Result<i32> {
         !destination.exists(),
         "Nextest report already exists; use a fresh path"
     );
-    let mut bytes = Vec::new();
-    File::open(listing)?
-        .take(u64::try_from(budget)? + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= budget,
-        "Nextest listing exceeds metadata budget"
-    );
+    let bytes = sccache_bounded_io::read_file(File::open(listing)?, u64::try_from(budget)?)
+        .context("read Nextest listing")?;
     let mut command = Command::new("cargo");
     command
         .args([
@@ -199,19 +193,17 @@ fn run_cli(args: &[OsString]) -> Result<i32> {
 }
 
 fn save_report(destination: &Path, report: &NextestRun) -> Result<()> {
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    {
-        let mut writer = BufWriter::new(temporary.as_file_mut());
-        serde_json::to_writer(&mut writer, report)?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-    }
-    temporary.persist_noclobber(destination)?;
-    Ok(())
+    sccache_atomic_file::create_new(
+        destination,
+        sccache_atomic_file::Durability::Atomic,
+        |file| {
+            let mut writer = BufWriter::new(file.as_file_mut());
+            serde_json::to_writer(&mut writer, report)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]

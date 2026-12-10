@@ -5,6 +5,14 @@ use std::{
 
 use super::*;
 
+fn control() -> QueryControl<'static> {
+    QueryControl {
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+        output_limit: 1 << 20,
+        cancelled: &|| false,
+    }
+}
+
 fn invocation(env: Vec<(OsString, OsString)>) -> Result<SandboxInvocation> {
     SandboxInvocation::new(
         "/usr/bin/env".into(),
@@ -35,6 +43,71 @@ fn environment_hashing_preserves_bytes_and_empty_values() -> Result<()> {
     assert!(invocation(vec![("A".into(), "".into()), ("A".into(), "b".into())]).is_err());
     assert!(invocation(vec![("A=B".into(), "".into())]).is_err());
     assert!(invocation(vec![("A".into(), OsString::from_vec(vec![0]))]).is_err());
+    Ok(())
+}
+
+#[test]
+fn observed_and_executed_commands_agree_on_native_byte_inputs() -> Result<()> {
+    use crate::LinkRequest;
+    let valid = CommandSpec {
+        umask: 0o022,
+        executable: BuildPath::new(b"/bin/tool".to_vec())?,
+        cwd: BuildPath::new(b"/src".to_vec())?,
+        arguments: vec![Vec::new(), vec![0xff]],
+        environment: BTreeMap::from([(vec![0xfe], Vec::new()), (b"VALUE".to_vec(), vec![0xff])]),
+        stdin: None,
+    };
+    let observed = |spec: &CommandSpec| LinkRequest {
+        arguments: spec.arguments.clone(),
+        cwd: spec.cwd.clone(),
+        environment: spec.environment.clone(),
+        responses: BTreeMap::new(),
+        existing_paths: BTreeMap::new(),
+    };
+    let direct = |spec: &CommandSpec| {
+        SandboxInvocation::new(
+            OsString::from_vec(spec.executable.as_bytes().to_vec()),
+            spec.arguments
+                .iter()
+                .cloned()
+                .map(OsString::from_vec)
+                .collect(),
+            Path::new(OsStr::from_bytes(spec.cwd.as_bytes())),
+            spec.environment.iter().map(|(key, value)| {
+                (
+                    OsString::from_vec(key.clone()),
+                    OsString::from_vec(value.clone()),
+                )
+            }),
+            spec.umask,
+        )
+    };
+    observed(&valid).validate()?;
+    assert_eq!(SandboxInvocation::from_spec(&valid)?, direct(&valid)?);
+    assert_eq!(
+        SandboxInvocation::from_spec(&valid)?.input_components()?,
+        valid.input_components()?
+    );
+    let mut invalid = Vec::new();
+    let mut arg = valid.clone();
+    arg.arguments.push(vec![b'x', 0]);
+    invalid.push(arg);
+    for (name, value) in [
+        (vec![], vec![]),
+        (vec![0], vec![]),
+        (b"A=B".to_vec(), vec![]),
+        (b"A".to_vec(), vec![0]),
+    ] {
+        let mut spec = valid.clone();
+        spec.environment.insert(name, value);
+        invalid.push(spec);
+    }
+    for spec in invalid {
+        assert!(spec.validate().is_err());
+        assert!(observed(&spec).validate().is_err());
+        assert!(SandboxInvocation::from_spec(&spec).is_err());
+        assert!(direct(&spec).is_err());
+    }
     Ok(())
 }
 
@@ -193,7 +266,6 @@ fn executes_isolated_process_with_readonly_inputs_and_private_outputs() -> Resul
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn discovery_executes_without_procfs_and_denies_nested_namespaces() -> Result<()> {
-    use std::io::Seek;
     let (_root, _output, plan) = isolated_fixture()?;
     let discovery = SandboxInvocation::new(
         "/bin/sh".into(),
@@ -202,19 +274,26 @@ fn discovery_executes_without_procfs_and_denies_nested_namespaces() -> Result<()
         Vec::new(),
         0o077,
     )?;
-    let mut status = tempfile::tempfile()?;
-    let result = plan
-        .discovery_command(Path::new("/usr/bin/bwrap"), &discovery, status.try_clone()?)?
-        .output()?;
-    ensure!(
-        result.status.success(),
-        "discovery sandbox failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    status.rewind()?;
-    verify_status(status, result.status)?;
+    let result = plan.discovery_output(Path::new("/usr/bin/bwrap"), &discovery, &control())?;
     assert_eq!(result.stdout, b"original");
     assert!(String::from_utf8_lossy(&result.stderr).contains("Operation not permitted"));
+    Ok(())
+}
+
+#[test]
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn discovery_rejects_successful_launcher_without_child_status() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let plan = SandboxPlan::new(root.path(), MountAccess::ReadOnly)?;
+    let invocation = invocation(Vec::new())?;
+    let error = plan
+        .discovery_output(Path::new("/bin/true"), &invocation, &control())
+        .err()
+        .context("missing child status accepted")?;
+    assert!(format!("{error:#}").contains("missing Bubblewrap start record"));
     Ok(())
 }
 

@@ -34,11 +34,13 @@ inherits = "release"
 lto = "off"
 
 [dependencies]
+sccache-binary-codec = { path = "crates/binary-codec" }
+sccache-bounded-io = { path = "crates/bounded-io", features = ["async"] }
 anyhow = { version = "1.0", features = ["backtrace"] }
 async-trait = "0.1"
 axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "tokio", "json"] }
 base64 = "0.23"
-bincode = "1"
+bincode.workspace = true
 blake3 = "1"
 bytes = "1"
 clap = { version = "4.5.13", features = ["derive", "env", "wrap_help"] }
@@ -74,6 +76,7 @@ percent-encoding = "2.3"
 semver = "1.0"
 sccache-peer-identity = { path = "crates/peer-identity" }
 sccache-timing = { path = "crates/timing" }
+sccache-atomic-file = { path = "crates/atomic-file" }
 sccache-cluster-identity = { path = "crates/cluster-identity", optional = true }
 sccache-build = { path = "crates/build-runtime", default-features = false, features = ["archive"] }
 sccache-dashboard = { path = "crates/scheduler-dashboard", optional = true, features = ["ssr"] }
@@ -205,7 +208,7 @@ dist-tests = ["dist-client", "dist-server"]
 
 [workspace]
 exclude = ["tests/test-crate"]
-members = ["crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/timing", "crates/scheduler-dashboard", "tools/cpu-target-profile"]
+members = ["crates/atomic-file", "crates/binary-codec", "crates/bounded-io", "crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/timing", "crates/scheduler-dashboard", "tools/cpu-target-profile"]
 
 [workspace.package]
 edition = "2024"
@@ -216,6 +219,7 @@ repository = "https://github.com/codeandsolder/sccache-deduplicated"
 publish = false
 
 [workspace.dependencies]
+bincode = "1"
 lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "6420856651357877ae73adffea554abdb06adb08" }
 jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "61d6a91f6e8031568a7e44f1bf51ae71456ee9d3" }
 btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "61d6a91f6e8031568a7e44f1bf51ae71456ee9d3" }

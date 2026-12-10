@@ -610,6 +610,9 @@ mod target {
             return None;
         }
         if kind == super::CCompilerKind::Gcc {
+            if !assembler {
+                return gcc_cpu_plan(output);
+            }
             let diagnostics = assembler_plan(&output)?
                 .into_iter()
                 .map(<[u8]>::to_vec)
@@ -709,7 +712,7 @@ mod target {
                         cwd: self.cwd,
                         env_vars: self.environment,
                         native_resolution: None,
-                        native_source: self.source,
+                        native_source: self.source && self.args.language.needs_c_preprocessing(),
                     },
                     self.kind,
                     super::Language::to_gcc_arg,
@@ -784,18 +787,6 @@ mod target {
         if families.is_empty() {
             return None;
         }
-        let without = |removed: &BTreeSet<Vec<u8>>| {
-            groups
-                .iter()
-                .filter(|argument| {
-                    argument
-                        .family
-                        .as_ref()
-                        .is_none_or(|family| !removed.contains(family))
-                })
-                .flat_map(|argument| argument.tokens.iter().cloned())
-                .collect::<Vec<_>>()
-        };
         let query = TargetQuery {
             creator,
             executable,
@@ -830,6 +821,418 @@ mod target {
                 true
             }
         };
+        reduce_target_groups(&groups, families, matches).await
+    }
+
+    /// Diagnostic controls do not contribute to an empty frontend's code.
+    /// Value-bearing backend diagnostics (e.g. frame-size limits) remain in
+    /// the actual cc1 stage and must still match. Forwarded flags are never
+    /// mistaken for direct diagnostic options.
+    fn warning_policy(kind: super::CCompilerKind, flag: &[u8]) -> bool {
+        flag.starts_with(b"-W")
+            && flag.len() > 2
+            && !matches!(flag, b"-Wa" | b"-Wp" | b"-Wl")
+            && !flag.contains(&b',')
+            && (!flag.contains(&b'=')
+                || flag.starts_with(b"-Werror=")
+                || flag.starts_with(b"-Wno-error=")
+                || (kind == super::CCompilerKind::Gcc
+                    && [
+                        b"-Wframe-larger-than=".as_slice(),
+                        b"-Wvla-larger-than=",
+                        b"-Walloc-size-larger-than=",
+                        b"-Wimplicit-fallthrough=",
+                        b"-Warray-bounds=",
+                        b"-Wstringop-overflow=",
+                        b"-Wformat-overflow=",
+                        b"-Wformat-truncation=",
+                    ]
+                    .iter()
+                    .any(|prefix| flag.starts_with(prefix))))
+    }
+
+    /// These driver families affect declarations, expressions, functions or
+    /// macro expansions, not the native object of a tokenless translation
+    /// unit. This is only a candidate: the compiler's actual cc1 expansion
+    /// must also agree on every module-level option before it can be used.
+    fn empty_driver_option(kind: super::CCompilerKind, flag: &[u8]) -> bool {
+        if warning_policy(kind, flag) {
+            return true;
+        }
+        let Some(flag) = flag.strip_prefix(b"-f") else {
+            return false;
+        };
+        let flag = flag.strip_prefix(b"no-").unwrap_or(flag);
+        let family = flag.split(|byte| *byte == b'=').next().unwrap_or(flag);
+        matches!(
+            family,
+            b"stack-protector"
+                | b"stack-protector-all"
+                | b"stack-protector-strong"
+                | b"stack-protector-explicit"
+                | b"stack-check"
+                | b"stack-clash-protection"
+                | b"strict-overflow"
+                | b"wrapv"
+                | b"wrapv-pointer"
+                | b"strict-aliasing"
+                | b"delete-null-pointer-checks"
+                | b"optimize-sibling-calls"
+                | b"omit-frame-pointer"
+                | b"align-functions"
+                | b"align-loops"
+                | b"trivial-auto-var-init"
+                | b"strict-flex-arrays"
+                | b"builtin"
+                | b"macro-prefix-map"
+                | b"ms-anonymous-structs"
+        ) || family.starts_with(b"builtin-")
+            || (kind == super::CCompilerKind::Gcc
+                && matches!(
+                    family,
+                    b"min-function-alignment" | b"patchable-function-entry" | b"conserve-stack"
+                ))
+    }
+
+    pub(in crate::compiler) fn empty_translation_unit_arguments(
+        kind: super::CCompilerKind,
+        arguments: &[OsString],
+    ) -> Option<Vec<OsString>> {
+        use super::super::args::{ArgsIter, Argument};
+        use super::super::{clang, gcc};
+        let mut result = Vec::new();
+        for arg in
+            ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes()
+        {
+            let arg = arg.ok()?;
+            if !matches!(arg, Argument::Raw(_))
+                && empty_driver_option(kind, arg.flag_or_raw().as_encoded_bytes())
+            {
+                continue;
+            }
+            result.extend(arg.iter_os_strings());
+        }
+        // A successful canonical backend action is valid for any of the
+        // validated request warning policies. If the strict backend rejects
+        // anything, execute the original action under its original key.
+        match kind {
+            super::CCompilerKind::Clang => result.extend([
+                "-Weverything".into(),
+                "-Werror".into(),
+                "-Wno-empty-translation-unit".into(),
+            ]),
+            super::CCompilerKind::Gcc => {
+                result.extend(["-Wall".into(), "-Wextra".into(), "-Werror".into()]);
+            }
+            _ => return None,
+        }
+        (result != arguments).then_some(result)
+    }
+
+    /// Instrumentation and module extensions can synthesize functions even
+    /// when the preprocessor produces no source tokens.
+    fn empty_stage_observes_module(flag: &[u8]) -> bool {
+        [
+            b"-fsanitize".as_slice(),
+            b"-fprofile",
+            b"-fcoverage-mapping",
+            b"-fcoverage-mcdc",
+            b"-fembed-bitcode",
+            b"-finstrument",
+            b"-fxray",
+            b"-fopenmp",
+            b"-fmodules-cache-path",
+            b"-fmodules-codegen",
+            b"-fmodules-debuginfo",
+            b"-fobjc",
+            b"-mllvm",
+            b"-fpass-plugin",
+        ]
+        .iter()
+        .any(|prefix| flag.starts_with(prefix))
+            || matches!(
+                flag,
+                b"-pg"
+                    | b"-mfentry"
+                    | b"-mcount"
+                    | b"-fmodules"
+                    | b"-fcxx-modules"
+                    | b"-fimplicit-modules"
+            )
+    }
+
+    /// Remove only compiler-expanded fields proved inactive by tokenless
+    /// source. The rest of the real cc1 command, including target, module
+    /// metadata, backend options, assembler and output policy, is exact.
+    fn empty_cc1_identity(
+        kind: super::CCompilerKind,
+        arguments: &[OsString],
+    ) -> Option<Vec<OsString>> {
+        let mut result = Vec::new();
+        let mut iter = arguments.iter();
+        while let Some(arg) = iter.next() {
+            let flag = arg.as_encoded_bytes();
+            if empty_stage_observes_module(flag) {
+                return None;
+            }
+            if kind == super::CCompilerKind::Gcc {
+                // GCC's frontend accepts the same direct options as the driver.
+                // Keep values of its path- and input-bearing stage operands.
+                if matches!(
+                    flag,
+                    b"-iprefix"
+                        | b"-isystem"
+                        | b"-idirafter"
+                        | b"-iquote"
+                        | b"-I"
+                        | b"-include"
+                        | b"-imacros"
+                        | b"-isysroot"
+                        | b"-dumpbase"
+                        | b"-dumpbase-ext"
+                        | b"-dumpdir"
+                        | b"-auxbase"
+                        | b"-auxbase-strip"
+                        | b"-o"
+                        | b"-D"
+                        | b"-U"
+                        | b"--param"
+                ) {
+                    result.push(arg.clone());
+                    result.push(iter.next()?.clone());
+                    continue;
+                }
+                if empty_driver_option(kind, flag) {
+                    continue;
+                }
+                result.push(arg.clone());
+                continue;
+            }
+            if matches!(flag, b"-stack-protector" | b"-function-alignment") {
+                iter.next()?;
+                continue;
+            }
+            if warning_policy(kind, flag)
+                || matches!(
+                    flag,
+                    b"-fwrapv"
+                        | b"-fwrapv-pointer"
+                        | b"-fstack-clash-protection"
+                        | b"-fno-delete-null-pointer-checks"
+                        | b"-fno-optimize-sibling-calls"
+                        | b"-relaxed-aliasing"
+                        | b"-fms-anonymous-structs"
+                        | b"-fno-builtin"
+                )
+                || [
+                    b"-ftrivial-auto-var-init=".as_slice(),
+                    b"-fstrict-flex-arrays=",
+                    b"-falign-loops=",
+                    b"-mframe-pointer=",
+                    b"-fno-builtin-",
+                    b"-fmacro-prefix-map=",
+                ]
+                .iter()
+                .any(|prefix| flag.starts_with(prefix))
+            {
+                continue;
+            }
+            result.push(arg.clone());
+        }
+        Some(result)
+    }
+
+    type DriverCommand = super::super::driver_plan::DriverCommand;
+
+    pub(in crate::compiler) struct EmptyTranslationUnitQuery<'a, T> {
+        pub kind: super::CCompilerKind,
+        pub creator: &'a T,
+        pub executable: &'a Path,
+        pub original: &'a ParsedArguments,
+        pub candidate: &'a ParsedArguments,
+        pub cwd: &'a Path,
+        pub environment: &'a [(OsString, OsString)],
+        pub pool: &'a tokio::runtime::Handle,
+    }
+
+    impl<T: CommandCreatorSync> EmptyTranslationUnitQuery<'_, T> {
+        fn command(&self, args: &ParsedArguments) -> Option<Vec<OsString>> {
+            let mut probe = args.clone();
+            probe.outputs.get_mut("obj")?.path = "/out/object.o".into();
+            let command = super::super::gcc::generate_native_command(
+                super::super::c::CCompileContext {
+                    path_transformer: &mut crate::dist::PathTransformer::new(),
+                    executable: self.executable,
+                    parsed_args: &probe,
+                    cwd: self.cwd,
+                    env_vars: self.environment,
+                    native_resolution: None,
+                    native_source: true,
+                },
+                self.kind,
+                super::Language::to_gcc_arg,
+            )
+            .ok()?;
+            Some(command.arguments.into_iter().map(OsString::from).collect())
+        }
+
+        async fn stages(&self, args: &ParsedArguments) -> Option<Vec<DriverCommand>> {
+            let arguments = std::iter::once(OsString::from("-###"))
+                .chain(self.command(args)?)
+                .collect();
+            let output = run_query(
+                self.creator,
+                self.executable,
+                self.cwd,
+                self.environment,
+                arguments,
+                self.pool,
+            )
+            .await
+            .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let (None, mut stages) =
+                super::super::driver_plan::dry_commands(&output.stderr).ok()?
+            else {
+                return None;
+            };
+            if self.kind == super::CCompilerKind::Gcc {
+                if stages.len() != 2 {
+                    return None;
+                }
+                return super::super::driver_plan::gcc_codegen_stages(
+                    stages,
+                    std::ffi::OsStr::new("/out/object.o"),
+                );
+            }
+            if stages.len() != 1 {
+                return None;
+            }
+            let stage = stages.pop()?;
+            if stage.1.first().is_none_or(|arg| arg != "-cc1")
+                || stage.1.iter().filter(|arg| *arg == "-emit-obj").count() != 1
+                || stage.1.iter().filter(|arg| *arg == "-o").count() != 1
+                || !stage
+                    .1
+                    .windows(2)
+                    .any(|pair| pair[0] == "-o" && pair[1] == "/out/object.o")
+            {
+                return None;
+            }
+            Some(vec![stage])
+        }
+
+        async fn gcc_syntax(&self, args: &ParsedArguments) -> Option<std::process::Output> {
+            // Validate through the driver as it can reject options that
+            // never reach cc1, including target-specific driver settings.
+            let mut syntax = self.command(args)?;
+            let action = syntax.iter_mut().find(|arg| *arg == "-c")?;
+            *action = "-fsyntax-only".into();
+            let output = run_query(
+                self.creator,
+                self.executable,
+                self.cwd,
+                self.environment,
+                syntax,
+                self.pool,
+            )
+            .await
+            .ok()?;
+            (output.status.success() && output.stdout.is_empty()).then_some(output)
+        }
+
+        async fn validate_gcc(&self) -> Option<Vec<u8>> {
+            let (original, candidate) = tokio::join!(
+                self.gcc_syntax(self.original),
+                self.gcc_syntax(self.candidate),
+            );
+            let (original, candidate) = (original?, candidate?);
+            // The independently proven codegen/assembler identity is above.
+            // Here the *delivery contract* must also agree: GCC driver
+            // warnings (e.g. missing STAGING_DIR in OpenWrt) are already
+            // returned by the shared worker action. Do not duplicate them
+            // or silently substitute different request-specific diagnostics.
+            (original.stderr == candidate.stderr).then(Vec::new)
+        }
+
+        /// The actual frontend validates the request's options and warning
+        /// policy without generating an object. The dry-run stage is parsed
+        /// structurally; neither diagnostic wording nor equality of stderr
+        /// strings is an artifact identity test.
+        pub async fn validate(&self) -> Option<Vec<u8>> {
+            let (original, candidate) =
+                tokio::join!(self.stages(self.original), self.stages(self.candidate),);
+            let (original, candidate) = (original?, candidate?);
+            let ((program, original), other_stages) = original.split_first()?;
+            let ((candidate_program, candidate), candidate_stages) = candidate.split_first()?;
+            let original_identity = empty_cc1_identity(self.kind, original)?;
+            let candidate_identity = empty_cc1_identity(self.kind, candidate)?;
+            if program != candidate_program
+                || original_identity != candidate_identity
+                || other_stages != candidate_stages
+            {
+                log::debug!(
+                    "Tokenless compiler module-level arguments differ: original={original_identity:?}; candidate={candidate_identity:?}"
+                );
+                return None;
+            }
+            if self.kind == super::CCompilerKind::Gcc {
+                return self.validate_gcc().await;
+            }
+            let mut syntax = Vec::new();
+            let mut iter = original.iter().cloned();
+            while let Some(arg) = iter.next() {
+                if arg == "-o" {
+                    iter.next()?;
+                } else if arg == "-emit-obj" {
+                    syntax.push("-fsyntax-only".into());
+                } else {
+                    syntax.push(arg);
+                }
+            }
+            let output = run_query(
+                self.creator,
+                program,
+                self.cwd,
+                self.environment,
+                syntax,
+                self.pool,
+            )
+            .await
+            .ok()?;
+            (output.status.success() && output.stdout.is_empty()).then_some(output.stderr)
+        }
+    }
+
+    fn gcc_cpu_family(family: &[u8]) -> bool {
+        matches!(family, b"arch" | b"cpu" | b"tune")
+    }
+
+    /// Find a maximal set of redundant target families, always comparing
+    /// the complete candidate to the original witnessed semantics.
+    async fn reduce_target_groups<F, Fut>(
+        groups: &[TargetArgument],
+        families: std::collections::BTreeSet<Vec<u8>>,
+        matches: F,
+    ) -> Option<Vec<OsString>>
+    where
+        F: Fn(Vec<OsString>) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let without = |removed: &std::collections::BTreeSet<Vec<u8>>| {
+            groups
+                .iter()
+                .filter(|argument| {
+                    argument
+                        .family
+                        .as_ref()
+                        .is_none_or(|family| !removed.contains(family))
+                })
+                .flat_map(|argument| argument.tokens.iter().cloned())
+                .collect::<Vec<_>>()
+        };
         let reduced = without(&families);
         if matches(reduced.clone()).await {
             return Some(reduced);
@@ -837,7 +1240,7 @@ mod target {
         if families.len() == 1 {
             return None;
         }
-        let mut removed = BTreeSet::new();
+        let mut removed = std::collections::BTreeSet::new();
         for family in families {
             removed.insert(family.clone());
             if !matches(without(&removed)).await {
@@ -847,19 +1250,118 @@ mod target {
         (!removed.is_empty()).then(|| without(&removed))
     }
 
-    /// The compiler's own effective target/parameter table is the authority
-    /// on whether an explicit tuning request is redundant. A configured
-    /// default varies with target, ABI, architecture, and compiler build.
-    /// Keep target/ISA switches (including native selection) intact.
-    pub(in crate::compiler) async fn normalize_tuning<T: CommandCreatorSync>(
-        creator: &T,
-        executable: &Path,
-        args: &mut ParsedArguments,
-        cwd: &Path,
-        environment: &[(OsString, OsString)],
-        pool: &tokio::runtime::Handle,
-    ) {
-        if super::super::canonical_native::observes_invocation(args)
+    fn gcc_cpu_plan(output: std::process::Output) -> Option<TargetPlan> {
+        if !output.status.success() || !output.stdout.is_empty() {
+            return None;
+        }
+        let (None, stages) = super::super::driver_plan::dry_commands(&output.stderr).ok()? else {
+            return None;
+        };
+        let mut stages = super::super::driver_plan::gcc_codegen_stages(
+            stages,
+            std::ffi::OsStr::new("/out/object.o"),
+        )?;
+        let frontend = stages.first_mut()?;
+        frontend.1 = target_groups(&frontend.1)?
+            .into_iter()
+            .filter(|argument| {
+                argument
+                    .family
+                    .as_deref()
+                    .is_none_or(|family| !gcc_cpu_family(family))
+            })
+            .flat_map(|argument| argument.tokens)
+            .collect();
+        // Keep driver-level diagnostics and the actual tool search results.
+        // COLLECT_GCC_OPTIONS is just the textual description of the query.
+        let diagnostics = output
+            .stderr
+            .split(|byte| *byte == b'\n')
+            .filter(|line| {
+                !line.first().is_some_and(u8::is_ascii_whitespace)
+                    && !line.starts_with(b"COLLECT_GCC_OPTIONS=")
+            })
+            .map(<[u8]>::to_vec)
+            .collect();
+        Some(TargetPlan {
+            stdout: output.stdout,
+            stages,
+            diagnostics,
+        })
+    }
+
+    impl<T: CommandCreatorSync> TargetQuery<'_, T> {
+        async fn query(&self, arguments: Vec<OsString>) -> Option<std::process::Output> {
+            let output = run_query(
+                self.creator,
+                self.executable,
+                self.cwd,
+                self.environment,
+                arguments,
+                self.pool,
+            )
+            .await
+            .ok()?;
+            output.status.success().then_some(output)
+        }
+
+        fn options(&self, common: &[OsString], extra: &[&str]) -> Vec<OsString> {
+            common
+                .iter()
+                .chain(&self.args.arch_args)
+                .cloned()
+                .chain(extra.iter().map(OsString::from))
+                .collect()
+        }
+
+        async fn table(&self, common: &[OsString]) -> Option<std::process::Output> {
+            let output = self
+                .query(self.options(
+                    common,
+                    &[
+                        "-Q",
+                        "--help=target",
+                        "--help=params",
+                        "--help=optimizers",
+                        "-x",
+                        super::super::c::native_probe_language(self.args.language),
+                        "/dev/null",
+                        "-S",
+                        "-o",
+                        "/dev/null",
+                    ],
+                ))
+                .await?;
+            // A successful driver information query is not necessarily a
+            // frontend option table (e.g. --version). Require CPU fields.
+            output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .any(|line| {
+                    [b"-march=".as_slice(), b"-mcpu=", b"-mtune="]
+                        .iter()
+                        .any(|name| line.trim_ascii_start().starts_with(name))
+                })
+                .then_some(output)
+        }
+
+        async fn macros(&self, common: &[OsString]) -> Option<std::process::Output> {
+            self.query(self.options(
+                common,
+                &[
+                    "-dM",
+                    "-E",
+                    "-x",
+                    super::super::c::native_probe_language(self.args.language),
+                    "/dev/null",
+                ],
+            ))
+            .await
+        }
+    }
+
+    fn gcc_cpu_eligible(args: &ParsedArguments, environment: &[(OsString, OsString)]) -> bool {
+        !(super::super::canonical_native::observes_invocation(args)
             || args
                 .common_args
                 .iter()
@@ -867,76 +1369,108 @@ mod target {
             || environment.iter().any(|(name, value)| {
                 matches!(
                     name.to_str(),
-                    Some("LD_PRELOAD" | "LD_AUDIT" | "CCC_OVERRIDE_OPTIONS")
+                    Some(
+                        "LD_PRELOAD"
+                            | "LD_AUDIT"
+                            | "CCC_OVERRIDE_OPTIONS"
+                            | "GCC_EXEC_PREFIX"
+                            | "COMPILER_PATH"
+                    )
                 ) && !value.is_empty()
             })
-            || !args
-                .common_args
-                .iter()
-                .any(|arg| arg.as_encoded_bytes().starts_with(b"-mtune="))
+            || !args.common_args.iter().any(|arg| {
+                [b"-march=".as_slice(), b"-mcpu=", b"-mtune="]
+                    .iter()
+                    .any(|prefix| arg.as_encoded_bytes().starts_with(prefix))
+            })
             || args.language.is_c_like_header()
             || matches!(
                 args.language,
                 super::Language::Assembler | super::Language::AssemblerToPreprocess
             )
-        {
+            || !matches!(args.compilation_flag.to_str(), Some("-c" | "-S")))
+    }
+
+    /// Compare compiler-observed state rather than a hard-coded architecture
+    /// name. An explicit selector can suppress a driver-injected default
+    /// (e.g. -mtune=generic) while leaving the actual target state unchanged.
+    /// Require equivalent frontend options, macros, selected stages, and
+    /// diagnostics before executing and hashing the reduced invocation.
+    pub(in crate::compiler) async fn normalize_gcc_cpu<T: CommandCreatorSync>(
+        creator: &T,
+        executable: &Path,
+        args: &mut ParsedArguments,
+        cwd: &Path,
+        environment: &[(OsString, OsString)],
+        pool: &tokio::runtime::Handle,
+    ) {
+        use std::collections::BTreeSet;
+        if !gcc_cpu_eligible(args, environment) {
             return;
         }
         let Some(groups) = target_groups(&args.common_args) else {
             return;
         };
-        let without = groups
-            .into_iter()
-            .filter(|argument| argument.family.as_deref() != Some(b"tune"))
-            .flat_map(|argument| argument.tokens)
-            .collect::<Vec<_>>();
-        if without == args.common_args {
+        let families = groups
+            .iter()
+            .filter_map(|argument| argument.family.as_ref())
+            .filter(|family| gcc_cpu_family(family))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if families.is_empty() {
             return;
         }
-        let language = args.language;
-        let arch_args = &args.arch_args;
-        let query = |common: &[OsString]| {
-            let arguments = common
-                .iter()
-                .chain(arch_args)
-                .cloned()
-                .chain(
-                    [
-                        "-Q",
-                        "--help=target",
-                        "--help=params",
-                        "-x",
-                        super::super::c::native_probe_language(language),
-                        "/dev/null",
-                        "-S",
-                        "-o",
-                        "/dev/null",
-                    ]
-                    .into_iter()
-                    .map(OsString::from),
-                )
-                .collect::<Vec<_>>();
-            run_query(creator, executable, cwd, environment, arguments, pool)
+        let query = TargetQuery {
+            creator,
+            executable,
+            kind: super::CCompilerKind::Gcc,
+            args,
+            cwd,
+            environment,
+            pool,
+            source: true,
         };
-        let Ok(original) = query(&args.common_args).await else {
+        let Some(original) = query.table(&args.common_args).await else {
             return;
         };
-        let Ok(implicit) = query(&without).await else {
-            return;
+        let original_macros = tokio::sync::OnceCell::new();
+        let original_plan = tokio::sync::OnceCell::new();
+        let matches = |common: Vec<OsString>| {
+            let (query, original, original_macros, original_plan) =
+                (&query, &original, &original_macros, &original_plan);
+            async move {
+                let Some(table) = query.table(&common).await else {
+                    return false;
+                };
+                if table.stdout != original.stdout || table.stderr != original.stderr {
+                    return false;
+                }
+                // Compare built-in preprocessor state and the actual selected
+                // frontend/assembler graph only after the option tables agree.
+                let (macros, plan, candidate_macros, candidate_plan) = tokio::join!(
+                    original_macros.get_or_init(|| query.macros(&query.args.common_args)),
+                    original_plan.get_or_init(|| query.plan(query.args.common_args.clone(), false)),
+                    query.macros(&common),
+                    query.plan(common.clone(), false),
+                );
+                let (Some(macros), Some(plan), Some(candidate_macros), Some(candidate_plan)) =
+                    (macros, plan, candidate_macros, candidate_plan)
+                else {
+                    return false;
+                };
+                macros.stdout == candidate_macros.stdout
+                    && macros.stderr == candidate_macros.stderr
+                    && *plan == candidate_plan
+            }
         };
-        if original.status.success()
-            && implicit.status.success()
-            && original.stdout == implicit.stdout
-            && original.stderr == implicit.stderr
-            && original
-                .stdout
-                .windows(b"-mtune=".len())
-                .any(|bytes| bytes == b"-mtune=")
-        {
-            args.common_args = without;
+        if let Some(reduced) = reduce_target_groups(&groups, families, matches).await {
+            args.common_args = reduced;
         }
     }
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) use target::{normalize_driver_target, normalize_tuning};
+pub(super) use target::{
+    EmptyTranslationUnitQuery, empty_translation_unit_arguments, normalize_driver_target,
+    normalize_gcc_cpu,
+};

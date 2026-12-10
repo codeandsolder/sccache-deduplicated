@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -93,7 +93,7 @@ pub struct NativeWorker {
 impl NativeWorker {
     pub(super) fn new(
         config: NativeWorkerConfig,
-        peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
+        transport: sccache::dist::cluster::PeerTransport,
     ) -> Result<Self> {
         config.validate_execution()?;
         let compute = config.execution_cores() > 0;
@@ -132,16 +132,6 @@ impl NativeWorker {
                 .transpose()?,
         )
         .with_replica_retention(config.replication.max_replica_bytes.is_some());
-        let parallelism = usize::try_from(config.package_transfer.raw_parallelism)?;
-        let tree_ingress = Arc::new(TreeIngress::new(
-            store.clone(),
-            TreeIngressLimits {
-                idle_timeout: Duration::from_secs(config.request_timeout_secs),
-                metadata_bytes: usize::try_from(config.max_metadata_bytes)?,
-                concurrent_uploads: parallelism,
-                uploads_per_tree: parallelism,
-            },
-        )?);
         let platform_contract = config
             .execution
             .as_ref()
@@ -160,9 +150,20 @@ impl NativeWorker {
         );
         placement.analytics = Some(store.analytics_sampler()?);
         let package_transfer = PackageTransportTracker::new(timing)?;
+        let parallelism = package_transfer.parallelism().get();
+        let tree_ingress = Arc::new(TreeIngress::with_upload_slots(
+            store.clone(),
+            TreeIngressLimits {
+                idle_timeout: Duration::from_secs(config.request_timeout_secs),
+                metadata_bytes: usize::try_from(config.max_metadata_bytes)?,
+                concurrent_uploads: parallelism,
+                uploads_per_tree: parallelism,
+            },
+            package_transfer.upload_slots(),
+        )?);
         let client = NativeCacheClient::new(
             &config.cache_url.to_url(),
-            peer,
+            transport,
             Duration::from_secs(config.request_timeout_secs),
             config.max_metadata_bytes,
         )?;
@@ -406,6 +407,8 @@ impl NativeWorker {
     }
 }
 
+const TIMING_CHECKPOINT_LIMIT: u64 = 64 * 1024;
+
 #[derive(Serialize, Deserialize)]
 struct SavedTiming {
     scope: ContentId,
@@ -497,7 +500,10 @@ impl PlacementCache {
             ..Default::default()
         };
         match std::fs::File::open(&path) {
-            Ok(file) => match serde_json::from_reader::<_, SavedTiming>(file) {
+            Ok(file) => match sccache_bounded_io::read_file(file, TIMING_CHECKPOINT_LIMIT)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| Ok(serde_json::from_slice::<SavedTiming>(&bytes)?))
+            {
                 Ok(saved)
                     if saved.scope == scope
                         && unix_seconds()
@@ -570,19 +576,21 @@ impl PlacementCache {
     }
 
     fn save(&self, timing: WorkerTiming) -> Result<()> {
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(
-            &mut temporary,
-            &SavedTiming {
-                scope: self.scope,
-                observed_at: unix_seconds(),
-                timing,
-            },
-        )?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(&self.path)?;
-        Ok(())
+        sccache_atomic_file::replace(&self.path, sccache_atomic_file::Durability::File, |file| {
+            serde_json::to_writer(
+                &mut *file,
+                &SavedTiming {
+                    scope: self.scope,
+                    observed_at: unix_seconds(),
+                    timing,
+                },
+            )?;
+            ensure!(
+                file.as_file().metadata()?.len() <= TIMING_CHECKPOINT_LIMIT,
+                "worker timing checkpoint exceeds limit"
+            );
+            Ok(())
+        })
     }
 }
 

@@ -1,8 +1,8 @@
 //! Resolve implicit crate types using the compiler's root parser. This
 //! includes injected crate attributes, unlike the file-names print request.
 use super::{
-    ArgData, ArgUnstable, Argument, CommandCreatorSync, Context, CrateTypes, OsString, Path,
-    Result, RunCommand, run_input_output,
+    ArgData, ArgOption, Argument, CommandCreatorSync, Context, CrateTypes, OsString, Path, Result,
+    RunCommand, run_input_output,
 };
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::collections::BTreeSet;
@@ -142,7 +142,7 @@ pub(super) async fn discover<T: CommandCreatorSync>(
         ];
         query.extend(arguments.iter().filter(|arg| {
             !matches!(arg.get_data(), Some(ArgData::Emit(_) | ArgData::OutDir(_) | ArgData::OutputFile(_)))
-                && !matches!(arg.get_data(), Some(ArgData::Unstable(ArgUnstable { opt, .. })) if matches!(opt.as_str(), "unpretty" | "parse-crate-root-only"))
+                && !matches!(arg.get_data(), Some(ArgData::Unstable(ArgOption { opt, .. })) if matches!(opt.as_str(), "unpretty" | "parse-crate-root-only"))
         }).flat_map(Argument::iter_os_strings));
         root_crate_types(
             &query_compiler(creator, executable, cwd, environment, &query, stdin).await?,

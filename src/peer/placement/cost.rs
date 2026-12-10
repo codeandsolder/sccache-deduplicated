@@ -5,11 +5,9 @@ use sccache::{
     build_runtime::{ContentId, ExecutionSpec, wire::ActionObservation},
     dist::NativePlacement,
 };
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
+mod bounded;
 mod checkpoint;
 mod receiver;
 pub use checkpoint::start as start_checkpoint;
@@ -89,10 +87,16 @@ struct Sample {
     observations: u64,
 }
 
+impl bounded::Observation for Sample {
+    fn seen(&self) -> Instant {
+        self.seen
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ActionCosts {
     overhead: OverheadHistory,
-    entries: BTreeMap<ActionClass, Sample>,
+    entries: bounded::History<ActionClass, Sample, MAX_CLASSES>,
 }
 
 const fn smooth(old: u64, new: u64) -> u64 {
@@ -118,9 +122,7 @@ impl ActionCosts {
     }
 
     fn fresh(&self, class: ActionClass, now: Instant) -> Option<&Sample> {
-        self.entries
-            .get(&class)
-            .filter(|sample| now.saturating_duration_since(sample.seen) < MAX_AGE)
+        self.entries.fresh(class, now, MAX_AGE)
     }
 
     fn predict_from_prior(
@@ -162,47 +164,28 @@ impl ActionCosts {
             execution_nanoseconds: observed.execution_nanoseconds,
             result_bytes,
         };
-        if let Some(sample) = self.entries.get_mut(&class) {
-            if now.saturating_duration_since(sample.seen) >= MAX_AGE {
-                *sample = Sample {
-                    cost,
-                    result_peak_bytes: result_bytes,
-                    seen: now,
-                    observations: 1,
-                };
-                return;
-            }
-            sample.cost = ActionCost {
-                phase: PhaseCost::default(),
-                execution_nanoseconds: smooth(
-                    sample.cost.execution_nanoseconds,
-                    cost.execution_nanoseconds,
-                ),
-                result_bytes: smooth(sample.cost.result_bytes, cost.result_bytes),
-            };
-            sample.result_peak_bytes = sample.result_peak_bytes.max(result_bytes);
-            sample.seen = now;
-            sample.observations = sample.observations.saturating_add(1);
-            return;
-        }
-        if self.entries.len() >= MAX_CLASSES
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, sample)| sample.seen)
-                .map(|(&class, _)| class)
-        {
-            self.entries.remove(&oldest);
-        }
-        self.entries.insert(
-            class,
+        let sample = self.fresh(class, now).map_or(
             Sample {
                 cost,
                 result_peak_bytes: result_bytes,
                 seen: now,
                 observations: 1,
             },
+            |sample| Sample {
+                cost: ActionCost {
+                    phase: PhaseCost::default(),
+                    execution_nanoseconds: smooth(
+                        sample.cost.execution_nanoseconds,
+                        cost.execution_nanoseconds,
+                    ),
+                    result_bytes: smooth(sample.cost.result_bytes, cost.result_bytes),
+                },
+                result_peak_bytes: sample.result_peak_bytes.max(result_bytes),
+                seen: now,
+                observations: sample.observations.saturating_add(1),
+            },
         );
+        self.entries.insert(class, sample);
     }
 }
 

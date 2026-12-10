@@ -68,22 +68,7 @@ where
                 Err(error) => return Err(error),
             }
         };
-        ensure!(
-            !matches!(
-                result,
-                NativeRunResult::Pending(_) | NativeRunResult::Acknowledged
-            ),
-            "worker did not return terminal receipt"
-        );
-        let acknowledgement = deadline.capped(ACK_RPC_LIMIT);
-        if !matches!(result, NativeRunResult::JobNotFound)
-            && let Ok(budget) = acknowledgement.remaining()
-        {
-            let _ = acknowledgement
-                .run(rpc(NativeRunRequest::Acknowledge, budget))
-                .await;
-        }
-        Ok(ControlFlow::Continue(result))
+        acknowledge_terminal(deadline, result, &mut rpc).await
     };
     tokio::pin!(worker);
     tokio::select! {
@@ -94,6 +79,34 @@ where
             _ => worker.await,
         },
     }
+}
+
+async fn acknowledge_terminal<R, RF>(
+    deadline: RequestDeadline,
+    result: NativeRunResult,
+    rpc: &mut R,
+) -> Result<Observation>
+where
+    R: FnMut(NativeRunRequest, Duration) -> RF + Send,
+    RF: Future<Output = Result<NativeRunResult>> + Send,
+{
+    ensure!(
+        !matches!(
+            result,
+            NativeRunResult::Pending(_) | NativeRunResult::Acknowledged
+        ),
+        "worker returned a nonterminal receipt"
+    );
+    // A failed/lost acknowledgement cannot invalidate a known terminal result.
+    let acknowledgement = deadline.capped(ACK_RPC_LIMIT);
+    if !matches!(result, NativeRunResult::JobNotFound)
+        && let Ok(budget) = acknowledgement.remaining()
+    {
+        let _ = acknowledgement
+            .run(rpc(NativeRunRequest::Acknowledge, budget))
+            .await;
+    }
+    Ok(ControlFlow::Continue(result))
 }
 
 impl NativeCacheClient {
@@ -142,8 +155,6 @@ impl NativeCacheClient {
             .checked_add(64)
             .context("native response limit overflow")?;
         RequestDeadline::at(deadline).remaining()?;
-        // Observation is a small control RPC. Start advisory probes without
-        // delaying the first poll or spending the terminal ACK's budget.
         #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
         let local = self.has_local_worker(allocation.peer);
         #[cfg(not(all(target_os = "linux", feature = "dist-client", feature = "dist-server")))]
@@ -266,6 +277,69 @@ impl NativeCacheClient {
 mod tests {
     use super::*;
     use std::future::{pending, ready};
+
+    async fn watch_phase(
+        mut receiver: tokio::sync::watch::Receiver<NativeJobPhase>,
+        after: Option<NativeJobPhase>,
+    ) -> Result<Option<NativeJobPhase>> {
+        loop {
+            let current = *receiver.borrow_and_update();
+            if Some(current) != after {
+                return Ok(Some(current));
+            }
+            if receiver.changed().await.is_err() {
+                return Ok(None);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    #[tokio::test(start_paused = true)]
+    async fn local_observer_waits_for_phase_changes_without_polling() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (sender, receiver) = tokio::sync::watch::channel(NativeJobPhase::Executing);
+        let calls = AtomicUsize::new(0);
+        let observe = observe_until_terminal(
+            Instant::now() + Duration::from_secs(60),
+            |after, _| watch_phase(receiver.clone(), after),
+            |operation, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                ready(Ok(match operation {
+                    NativeRunRequest::Poll => NativeRunResult::Stored,
+                    NativeRunRequest::Acknowledge => NativeRunResult::Acknowledged,
+                }))
+            },
+            pending(),
+        );
+        let drive = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            sender.send_replace(NativeJobPhase::AwaitingPublication);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            sender.send_replace(NativeJobPhase::Terminal);
+        };
+        let (result, ()) = tokio::join!(observe, drive);
+        assert_eq!(result?, ControlFlow::Continue(NativeRunResult::Stored));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    #[tokio::test(start_paused = true)]
+    async fn local_observer_detects_removed_job() -> Result<()> {
+        let (sender, receiver) = tokio::sync::watch::channel(NativeJobPhase::Executing);
+        drop(sender);
+        let result = observe_until_terminal(
+            Instant::now() + Duration::from_secs(60),
+            |after, _| watch_phase(receiver.clone(), after),
+            |_, _| ready(Err(anyhow::anyhow!("unexpected worker RPC"))),
+            pending(),
+        )
+        .await?;
+        assert_eq!(result, ControlFlow::Continue(NativeRunResult::JobNotFound));
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn pending_subscription_obeys_action_deadline() {

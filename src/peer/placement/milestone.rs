@@ -13,19 +13,6 @@ pub struct Milestone {
     reached: Instant,
 }
 
-const fn rank(phase: NativeJobPhase) -> u8 {
-    match phase {
-        NativeJobPhase::Assigned => 0,
-        NativeJobPhase::Queued => 1,
-        NativeJobPhase::Staging => 2,
-        NativeJobPhase::Ready => 3,
-        NativeJobPhase::Executing => 4,
-        NativeJobPhase::AwaitingPublication => 5,
-        NativeJobPhase::Publishing => 6,
-        NativeJobPhase::Terminal => 7,
-    }
-}
-
 impl Milestone {
     pub(crate) const fn reached(phase: NativeJobPhase, now: Instant) -> Self {
         Self {
@@ -35,14 +22,14 @@ impl Milestone {
     }
 
     pub(crate) fn advance(slot: &mut Option<Self>, phase: NativeJobPhase, now: Instant) {
-        if slot.is_none_or(|previous| rank(phase) > rank(previous.phase)) {
+        if slot.is_none_or(|previous| phase > previous.phase) {
             *slot = Some(Self::reached(phase, now));
         }
     }
 
     pub(crate) fn apply(self, queue: &mut NativeQueueSnapshot, id: JobId, now: Instant) {
         if let Some(progress) = queue.jobs.get(&id) {
-            if rank(progress.phase) >= rank(self.phase) {
+            if progress.phase >= self.phase {
                 return;
             }
             if progress.phase == NativeJobPhase::Executing {

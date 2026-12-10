@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Resolve the exact, unambiguous Cargo.lock versions of the browser tools.
+set -euo pipefail
+[[ $# -le 1 ]] || { echo "usage: $0 [Cargo.lock]" >&2; exit 2; }
+jq -Rs -f scripts/cargo-lock-packages.jq "${1:-Cargo.lock}" |
+    jq -er '
+        def version($name):
+            [.packages[] | select(.name == $name) | .version]
+            | if length == 1 and (.[0] | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+              then .[0] else error("missing, ambiguous or unsupported dashboard tool version: " + $name)
+              end;
+        [version("wasm-bindgen"), version("stylance")] | join(" ")
+    '

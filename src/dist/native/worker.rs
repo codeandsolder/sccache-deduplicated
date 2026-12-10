@@ -78,6 +78,12 @@ impl PackageTransportTracker {
         self.slots.limit
     }
 
+    /// The same admission budget used by incoming tree body streams.
+    #[must_use = "ingress must share the worker staging budget"]
+    pub fn upload_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.slots.permits)
+    }
+
     /// Acquire one raw HTTP-and-staging slot, checking cancellation while
     /// waiting. A slot is released on every return path, including failures.
     /// # Errors
@@ -728,27 +734,15 @@ impl NativeCacheClient {
         (deadline, check): (Instant, &LeaseCheck<'_>),
         on_tree: &mut (dyn FnMut(&TreeLease) + Send),
     ) -> Result<(Arc<TreeLease>, bool)> {
-        let already_resident = cached.is_some();
-        let (tree, hit) = if let Some(tree) = cached {
-            (tree, true)
-        } else {
-            Box::pin(
-                store.acquire_tree_async(id, deadline, std::future::pending(), || {
-                    self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
-                }),
-            )
-            .await?
+        if let Some(tree) = cached {
+            return Ok((tree, true));
         };
-        // Cold acquisition may race assignment/admission on another
-        // job. Join the same verified resident lease without blocking
-        // the async transport executor on a cold per-tree lookup.
-        let tree = if already_resident {
-            tree
-        } else {
-            let store = store.clone();
-            tokio::task::spawn_blocking(move || store.remember_resident_tree(tree)).await??
-        };
-        Ok((tree, hit))
+        Box::pin(
+            store.acquire_tree(id, deadline, std::future::pending(), || {
+                self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
+            }),
+        )
+        .await
     }
 
     async fn announce_worker_inputs(

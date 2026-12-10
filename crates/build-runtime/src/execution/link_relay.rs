@@ -64,11 +64,9 @@ fn read_optional(dir: &File, name: &str, remaining: &mut u64) -> Result<Option<V
     let Some(file) = regular_file(dir, name)? else {
         return Ok(None);
     };
-    let mut bytes = Vec::new();
-    file.take(remaining.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    let bytes =
+        sccache_bounded_io::read_file(file, *remaining).context("read link capture metadata")?;
     let length = u64::try_from(bytes.len())?;
-    ensure!(length <= *remaining, "link capture exceeds metadata budget");
     *remaining -= length;
     Ok(Some(bytes))
 }
@@ -86,6 +84,10 @@ impl LinkRequest {
     pub fn read(dir: &File, limit: u64) -> Result<Self> {
         let mut budget = limit;
         let remaining = &mut budget;
+        ensure!(
+            regular_file(dir, "duplicate")?.is_none(),
+            "ambiguous linker capture"
+        );
         let marker = read_required(dir, "complete", remaining)?;
         ensure!(marker.is_empty(), "invalid completion marker");
         let raw = read_required(dir, "argv", remaining)?;
@@ -145,13 +147,15 @@ impl LinkRequest {
                 );
             }
         }
-        Ok(Self {
+        let request = Self {
             arguments,
             cwd,
             environment,
             responses,
             existing_paths,
-        })
+        };
+        request.validate()?;
+        Ok(request)
     }
 }
 

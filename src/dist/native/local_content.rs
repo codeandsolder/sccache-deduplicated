@@ -69,6 +69,10 @@ impl LocalContent {
         self.owns_peer(source.peer)
     }
 
+    pub(super) const fn peer(&self) -> PeerId {
+        self.peer
+    }
+
     pub(super) fn owns_peer(&self, peer: PeerId) -> bool {
         self.peer == peer
     }

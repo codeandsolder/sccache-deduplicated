@@ -40,7 +40,6 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::io::{self, Write};
@@ -336,6 +335,25 @@ where
     )
 }
 
+// All submission listeners use the same service policy. Transport-specific
+// binding and shared-executor authorization are handled separately.
+#[derive(Default)]
+pub(crate) struct ServiceSettings {
+    compiler_aliases: CompilerAliases,
+    compile_limits: CompileLimits,
+    connection_limits: ConnectionLimits,
+}
+
+impl ServiceSettings {
+    pub(crate) fn from_config(config: &Config) -> Self {
+        Self {
+            compiler_aliases: config.compiler_aliases.clone(),
+            compile_limits: config.compile_limits,
+            connection_limits: config.connection_limits,
+        }
+    }
+}
+
 fn bind_server(
     addr: &crate::net::SocketAddr,
     runtime: &Runtime,
@@ -345,8 +363,7 @@ fn bind_server(
     config: &Config,
     idle_timeout: Duration,
 ) -> io::Result<(crate::net::SocketAddr, StartupRunner)> {
-    let compiler_aliases = config.compiler_aliases.clone();
-    let compile_limits = config.compile_limits;
+    let settings = ServiceSettings::from_config(config);
     #[cfg(target_os = "linux")]
     let shared = shared::for_listener(config, client, addr)?;
 
@@ -360,11 +377,9 @@ fn bind_server(
                 client,
                 native_client,
                 session,
-                compiler_aliases,
-                compile_limits,
-            )
-            .with_connection_limits(config.connection_limits, client.capacity())
-            .with_idle_timeout(idle_timeout);
+                settings,
+                idle_timeout,
+            );
             let bound_addr = server.try_local_addr()?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
@@ -394,18 +409,18 @@ fn bind_server(
                 client,
                 native_client,
                 session,
-                compiler_aliases,
-                compile_limits,
-            )
-            .with_connection_limits(config.connection_limits, client.capacity())
-            .with_idle_timeout(idle_timeout);
+                settings,
+                idle_timeout,
+            );
             #[cfg(target_os = "linux")]
             let server = {
                 let mut server = server;
                 if let Some(executor) = shared {
                     shared::secure_listener(path, &executor.policy)?;
-                    server.connection_capacity =
-                        config.connection_limits.capacity(executor.capacity());
+                    server.connection_capacity = server
+                        .service
+                        .connection_limits
+                        .capacity(executor.capacity());
                     server.shared = Some(executor);
                 }
                 server
@@ -434,11 +449,9 @@ fn bind_server(
                 client,
                 native_client,
                 session,
-                compiler_aliases,
-                compile_limits,
-            )
-            .with_connection_limits(config.connection_limits, client.capacity())
-            .with_idle_timeout(idle_timeout);
+                settings,
+                idle_timeout,
+            );
             let bound_addr = server
                 .try_local_addr()?
                 .unwrap_or_else(|| crate::net::SocketAddr::UnixAbstract(path.clone()));
@@ -634,59 +647,42 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
             client,
             native_client,
             session,
-            compiler_aliases,
-            compile_limits,
+            ServiceSettings {
+                compiler_aliases,
+                compile_limits,
+                ..ServiceSettings::default()
+            },
+            get_idle_timeout(),
         ))
     }
 }
 
 impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
-    pub fn with_listener(
+    fn with_listener(
         listener: A,
         pool: Handle,
         client: &Client,
         native_client: NativeClient,
         session: Arc<CompilationSession>,
-        compiler_aliases: CompilerAliases,
-        compile_limits: CompileLimits,
+        settings: ServiceSettings,
+        idle_timeout: Duration,
     ) -> Self {
-        // Prepare the service which we'll use to service all incoming TCP
-        // connections.
+        // The policy is installed before accepting any connections.
         let (tx, rx) = mpsc::channel(1);
         let (wait, info) = WaitUntilZero::new();
-        let mut service = SccacheService::new(
-            native_client,
-            session,
-            client,
-            pool,
-            tx,
-            info,
-            compiler_aliases,
-        );
+        let connection_capacity = settings.connection_limits.capacity(client.capacity());
+        let service = SccacheService::new(native_client, session, client, pool, tx, info, settings);
 
-        service.compile_limits = compile_limits;
         Self {
             listener,
             rx,
             service,
-            timeout: get_idle_timeout(),
+            timeout: idle_timeout,
             wait,
-            connection_capacity: ConnectionLimits::default().capacity(client.capacity()),
+            connection_capacity,
             #[cfg(target_os = "linux")]
             shared: None,
         }
-    }
-
-    #[must_use = "the returned server uses the configured connection limits"]
-    fn with_connection_limits(mut self, limits: ConnectionLimits, job_capacity: usize) -> Self {
-        self.service.connection_limits = limits;
-        self.connection_capacity = limits.capacity(job_capacity);
-        self
-    }
-
-    const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.set_idle_timeout(timeout);
-        self
     }
 
     /// Configures how long this server will be idle before shutting down.
@@ -1033,6 +1029,8 @@ impl ConnectionRole {
             #[cfg(target_os = "linux")]
             Self::SharedPublic { peer, .. } => match request {
                 Request::Compile(_) | Request::GetStats | Request::DistStatus => true,
+                #[cfg(feature = "dist-client")]
+                Request::DeclaredAction(_) => true,
                 Request::Transfer(request) if request.is_intermediate() => true,
                 Request::ZeroStats
                 | Request::Shutdown
@@ -1072,7 +1070,10 @@ where
         trace!("handle_client");
         drop(self.tx.clone().start_send(ServerMessage::Request));
         match req.into_inner() {
-            Request::Compile(_) | Request::CompileStdinChunk(_) | Request::CompileStdinEnd => {
+            Request::Compile(_)
+            | Request::DeclaredAction(_)
+            | Request::CompileStdinChunk(_)
+            | Request::CompileStdinEnd => {
                 bail!("compiler request outside its dedicated connection lifecycle")
             }
             Request::GetStats => {
@@ -1145,26 +1146,26 @@ where
     C: CommandCreatorSync + Clone + Send + Sync + 'static,
 {
     #[must_use = "the constructed service owns the compilation session"]
-    pub fn new(
+    pub(crate) fn new(
         native_client: NativeClient,
         session: Arc<CompilationSession>,
         client: &Client,
         rt: tokio::runtime::Handle,
         tx: mpsc::Sender<ServerMessage>,
         info: ActiveInfo,
-        compiler_aliases: CompilerAliases,
+        settings: ServiceSettings,
     ) -> Self {
         Self {
             activities: Arc::default(),
-            compile_limits: CompileLimits::default(),
-            connection_limits: ConnectionLimits::default(),
+            compile_limits: settings.compile_limits,
+            connection_limits: settings.connection_limits,
             connection_shutdown: tokio_util::sync::CancellationToken::new(),
             request_activity: connection::RequestActivity::default(),
             stats: Arc::default(),
             cache_control: CacheControl::Default,
             native_client,
             session,
-            compiler_aliases: Arc::new(compiler_aliases),
+            compiler_aliases: Arc::new(settings.compiler_aliases),
             rt,
             creator: C::new(client),
             tx,
@@ -1177,23 +1178,15 @@ where
         let (tx, _) = mpsc::channel(1);
         let (_, info) = WaitUntilZero::new();
         let client = Client::new_num(1);
-        let native_client = NativeClient::default();
-        Self {
-            activities: Arc::default(),
-            compile_limits: CompileLimits::default(),
-            connection_limits: ConnectionLimits::default(),
-            connection_shutdown: tokio_util::sync::CancellationToken::new(),
-            request_activity: connection::RequestActivity::default(),
-            stats: Arc::default(),
-            cache_control: CacheControl::Default,
-            native_client,
+        Self::new(
+            NativeClient::default(),
             session,
-            compiler_aliases: Arc::default(),
+            &client,
             rt,
-            creator: C::new(&client),
             tx,
-            _info: info,
-        }
+            info,
+            ServiceSettings::default(),
+        )
     }
 
     async fn bind<T>(self, socket: T) -> Result<()>
@@ -1220,86 +1213,14 @@ where
 
         let (reqs_tx, mut reqs_rx) = tokio::sync::mpsc::channel(1);
 
-        let me = Arc::new(self);
-
         // Both halves own the framed socket. Observe the response task as
         // well as the reader: an errored or panicked writer must close the
         // connection even when the peer is still waiting for its response.
         // Conversely, a disconnected reader drops the abort-on-drop writer
         // and all of its pending compiler futures.
         let mut handler = util::spawn(async move {
-            let mut next = match role
-                .receive_request(
-                    &mut reqs_rx,
-                    me.connection_limits,
-                    &me.connection_shutdown,
-                    false,
-                )
-                .await?
-            {
-                Some(Message::WithoutBody(Request::ObserveCompile(identity)))
-                    if matches!(role, ConnectionRole::Ordinary) =>
-                {
-                    let _active = me.request_activity.begin();
-                    return me.serve_observer(identity, &mut reqs_rx, &mut sink).await;
-                }
-                first => first,
-            };
-            // Keep the daemon-wide idle clock stopped for as long as the
-            // connection owns a live build lease, including between RPCs.
-            let mut retained_activity = None;
-            let mut transfers = TransferSession::new(chunk_bytes, &me.native_client, &role);
-            while let Some(mut req) = next {
-                let active = me.request_activity.begin();
-                let Message::WithoutBody(request) = &mut req else {
-                    bail!("unexpected body in request");
-                };
-                anyhow::ensure!(
-                    role.permits(request),
-                    "request forbidden on shared daemon connection"
-                );
-                if let Request::Compile(compile) = request {
-                    role.authenticate_compile(compile);
-                    let registration = me.activities.begin(compile);
-                    let Message::WithoutBody(Request::Compile(compile)) = req else {
-                        unreachable!()
-                    };
-                    let work = me.prepare_connection_compile(&role, compile);
-                    me.serve_compile(
-                        &registration.activity,
-                        work,
-                        &mut sink,
-                        &mut reqs_rx,
-                        chunk_bytes,
-                    )
-                    .await?;
-                } else {
-                    let budget = me.compile_limits.budget(Phase::IdentifyToolchain);
-                    let Message::WithoutBody(message) =
-                        Self::monitor_control(&mut sink, me.dispatch(req, &mut transfers), budget)
-                            .await?
-                    else {
-                        bail!("unexpected compiler body outside a compile request");
-                    };
-                    send_ipc_frame(&mut sink, Frame::Message { message }).await?;
-                }
-                if transfers.owns_intermediate() && retained_activity.is_none() {
-                    retained_activity = Some(active);
-                } else {
-                    drop(active);
-                }
-                next = role
-                    .receive_request(
-                        &mut reqs_rx,
-                        me.connection_limits,
-                        &me.connection_shutdown,
-                        retained_activity.is_some(),
-                    )
-                    .await?;
-            }
-
-            drop(transfers);
-            Ok::<_, Error>(())
+            self.serve_connection(&role, &mut reqs_rx, &mut sink, chunk_bytes)
+                .await
         });
 
         let reader = async {
@@ -1315,6 +1236,144 @@ where
             biased;
             result = &mut handler => result.context("response handler task failed")?,
             result = reader => result,
+        }
+    }
+
+    async fn serve_connection<S>(
+        &self,
+        role: &ConnectionRole,
+        requests: &mut tokio::sync::mpsc::Receiver<SccacheRequest>,
+        sink: &mut S,
+        chunk_bytes: usize,
+    ) -> Result<()>
+    where
+        S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
+    {
+        let mut next = match role
+            .receive_request(
+                requests,
+                self.connection_limits,
+                &self.connection_shutdown,
+                false,
+            )
+            .await?
+        {
+            Some(Message::WithoutBody(Request::ObserveCompile(identity)))
+                if matches!(role, ConnectionRole::Ordinary) =>
+            {
+                let _active = self.request_activity.begin();
+                return self.serve_observer(identity, requests, sink).await;
+            }
+            first => first,
+        };
+        // Keep the daemon-wide idle clock stopped for as long as the
+        // connection owns a live build lease, including between RPCs.
+        let mut retained_activity = None;
+        let mut transfers = TransferSession::new(chunk_bytes, &self.native_client, role);
+        while let Some(mut req) = next {
+            let active = self.request_activity.begin();
+            let Message::WithoutBody(request) = &mut req else {
+                bail!("unexpected body in request");
+            };
+            anyhow::ensure!(
+                role.permits(request),
+                "request forbidden on shared daemon connection"
+            );
+            if matches!(request, Request::DeclaredAction(_)) {
+                #[cfg(all(target_os = "linux", feature = "dist-client"))]
+                {
+                    let Message::WithoutBody(Request::DeclaredAction(action)) = req else {
+                        unreachable!()
+                    };
+                    self.serve_declared_action(role, action, sink, requests, chunk_bytes)
+                        .await?;
+                }
+                #[cfg(not(all(target_os = "linux", feature = "dist-client")))]
+                bail!("declared commands require Linux native action support");
+            } else if let Request::Compile(compile) = request {
+                role.authenticate_compile(compile);
+                let registration = self.activities.begin(compile);
+                let Message::WithoutBody(Request::Compile(compile)) = req else {
+                    unreachable!()
+                };
+                let work = self.prepare_connection_compile(role, compile);
+                self.serve_compile(&registration.activity, work, sink, requests, chunk_bytes)
+                    .await?;
+            } else {
+                let budget = self.compile_limits.budget(Phase::IdentifyToolchain);
+                let Message::WithoutBody(message) =
+                    Self::monitor_control(sink, self.dispatch(req, &mut transfers), budget).await?
+                else {
+                    bail!("unexpected compiler body outside a compile request");
+                };
+                send_ipc_frame(sink, Frame::Message { message }).await?;
+            }
+            if transfers.owns_intermediate() && retained_activity.is_none() {
+                retained_activity = Some(active);
+            } else {
+                drop(active);
+            }
+            next = role
+                .receive_request(
+                    requests,
+                    self.connection_limits,
+                    &self.connection_shutdown,
+                    retained_activity.is_some(),
+                )
+                .await?;
+        }
+
+        drop(transfers);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    async fn serve_declared_action<S>(
+        &self,
+        role: &ConnectionRole,
+        mut action: crate::protocol::DeclaredAction,
+        sink: &mut S,
+        requests: &mut tokio::sync::mpsc::Receiver<SccacheRequest>,
+        chunk_bytes: usize,
+    ) -> Result<()>
+    where
+        S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
+    {
+        anyhow::ensure!(
+            action.manifest.is_absolute(),
+            "declared command manifest must be absolute"
+        );
+        match role {
+            ConnectionRole::SharedPublic { executor, peer } => {
+                drop(self.tx.clone().start_send(ServerMessage::Request));
+                action.identity.client_pid = peer.pid();
+                let registration = self
+                    .activities
+                    .register(&action.identity, activity::CompileOwner::Daemon);
+                let prepared = PreparedCompile::Ready(Box::new(Arc::clone(executor).response(
+                    self.clone(),
+                    Arc::clone(peer),
+                    shared::Operation::DeclaredAction(action),
+                )));
+                self.serve_compile(
+                    &registration.activity,
+                    async { Ok(prepared) },
+                    sink,
+                    requests,
+                    chunk_bytes,
+                )
+                .await
+            }
+            ConnectionRole::Ordinary => {
+                send_ipc_frame(
+                    sink,
+                    Frame::Message {
+                        message: Response::DeclaredActionClient,
+                    },
+                )
+                .await
+            }
+            ConnectionRole::PrivateExecutor { .. } => bail!("invalid declared action connection"),
         }
     }
 
@@ -1393,7 +1452,11 @@ where
         #[cfg(target_os = "linux")]
         if let ConnectionRole::SharedPublic { executor, peer } = role {
             return Ok(PreparedCompile::Ready(Box::new(
-                Arc::clone(executor).response(self.clone(), Arc::clone(peer), compile),
+                Arc::clone(executor).response(
+                    self.clone(),
+                    Arc::clone(peer),
+                    shared::Operation::Compile(compile),
+                ),
             )));
         }
         let _ = role;
@@ -2751,10 +2814,8 @@ fn consume_cache_control(env: &mut Vec<(OsString, OsString)>) -> CacheControl {
 }
 
 fn fatal_error_message(err: &anyhow::Error) -> String {
-    let mut message = format!("sccache: encountered fatal error\nsccache: error: {err}\n");
-    for cause in err.chain().skip(1) {
-        let _ = writeln!(message, "sccache: caused by: {cause}");
-    }
+    let mut message = String::from("sccache: encountered fatal error\n");
+    message.push_str(&crate::frontend::error_message("sccache", "error: ", err));
     message
 }
 
@@ -2823,11 +2884,24 @@ mod tests {
     async fn public_idle_and_partial_frames_expire_without_peer_disconnect() -> Result<()> {
         use tokio::io::AsyncWriteExt;
         for partial in [false, true] {
-            let mut service = SccacheService::<ProcessCommandCreator>::mock_with_session(
-                CompilationSession::for_test(),
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let client = Client::new_num(1);
+            let server = SccacheServer::<_, ProcessCommandCreator>::with_listener(
+                listener,
                 tokio::runtime::Handle::current(),
+                &client,
+                NativeClient::default(),
+                CompilationSession::for_test(),
+                ServiceSettings::from_config(&Config {
+                    connection_limits: ConnectionLimits {
+                        idle_request_timeout_secs: std::num::NonZeroU64::MIN,
+                        ..ConnectionLimits::default()
+                    },
+                    ..Config::default()
+                }),
+                Duration::ZERO,
             );
-            service.connection_limits.idle_request_timeout_secs = std::num::NonZeroU64::MIN;
+            let service = server.service;
             let (mut client, socket) = tokio::io::duplex(4096);
             let task = util::spawn(service.bind(socket));
             if partial {

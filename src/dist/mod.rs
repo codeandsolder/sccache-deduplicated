@@ -49,20 +49,10 @@ pub use self::path_transform::PathTransformer;
 #[cfg(feature = "dist-client")]
 pub mod pkg;
 
-/// A literal placement shadows a relocated ancestor, including an equal
-/// prefix. More-specific independent mappings retain their own coordinates.
-pub(crate) fn literal_placement_wins<'a>(
-    path: &std::path::Path,
-    mapped_depth: Option<usize>,
-    literal_roots: impl IntoIterator<Item = &'a std::path::Path>,
-) -> bool {
-    literal_roots.into_iter().any(|root| {
-        path.starts_with(root)
-            && mapped_depth.is_none_or(|depth| root.components().count() >= depth)
-    })
-}
+pub(crate) mod roots;
 
 mod path_transform {
+    use super::roots::RootTable;
     #[cfg(windows)]
     use std::path::{Component, Components, Prefix, PrefixComponent};
     use std::path::{Path, PathBuf};
@@ -104,7 +94,7 @@ mod path_transform {
     /// Exact invocation observations are intentionally not part of this layout.
     #[derive(Clone, Debug, Default)]
     pub struct PathLayout {
-        roots: Arc<Vec<(PathBuf, String)>>,
+        roots: Arc<RootTable<String>>,
         literal_roots: Arc<Vec<PathBuf>>,
     }
 
@@ -269,11 +259,7 @@ mod path_transform {
             debug_assert!(logical.starts_with('/'));
             let root = logical.trim_end_matches('/');
             let root = if root.is_empty() { "/" } else { root };
-            let depth = local.components().count();
-            let roots = Arc::make_mut(&mut self.roots);
-            // Longest prefix wins. Preserve declaration order for equal depth.
-            let position = roots.partition_point(|(path, _)| path.components().count() >= depth);
-            roots.insert(position, (local, root.to_owned()));
+            Arc::make_mut(&mut self.roots).insert(local, root.to_owned());
         }
 
         #[cfg(all(feature = "dist-client", unix))]
@@ -291,15 +277,9 @@ mod path_transform {
         }
 
         fn relocated_prefix<'a>(&'a self, path: &'a Path) -> Option<(&'a String, &'a Path)> {
-            let (local, logical) = self.roots.iter().find(|(root, _)| path.starts_with(root))?;
-            if super::literal_placement_wins(
-                path,
-                Some(local.components().count()),
-                self.literal_roots.iter().map(PathBuf::as_path),
-            ) {
-                return None;
-            }
-            Some((logical, path.strip_prefix(local).ok()?))
+            self.roots
+                .find(path, self.literal_roots.iter().map(PathBuf::as_path))
+                .map(|(_, logical, suffix)| (logical, suffix))
         }
 
         fn logical_path(&self, p: &Path) -> Option<String> {
@@ -1207,6 +1187,8 @@ pub trait ServerIncoming: Send + Sync {
         job_id: JobId,
         assignment: NativeAssignment,
     ) -> ExtResult<AssignJobResult, Error>;
+    /// Subscribe to a single local assignment's phase without polling its reservation.
+    /// # Errors
     /// Observe an already dispatched native action without blocking for compilation.
     ///
     /// # Errors

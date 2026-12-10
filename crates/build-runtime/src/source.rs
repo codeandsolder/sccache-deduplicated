@@ -59,6 +59,32 @@ pub fn unchanged(before: &Stat, after: &Stat) -> Result<()> {
     Ok(())
 }
 
+/// Hash the complete regular inode using positional reads. A shared descriptor
+/// may have been read or seeked by its owner; neither its offset nor its path
+/// is part of the content identity.
+pub fn hash_file(file: &File, stat: &Stat, check: &mut crate::Checkpoint<'_>) -> Result<BlobRef> {
+    use std::io::{self, Read};
+    use std::os::unix::fs::FileExt;
+
+    struct Positional<'a> {
+        file: &'a File,
+        offset: u64,
+    }
+    impl Read for Positional<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let count = self.file.read_at(bytes, self.offset)?;
+            self.offset += u64::try_from(count).map_err(io::Error::other)?;
+            Ok(count)
+        }
+    }
+    let size = u64::try_from(stat.st_size)?;
+    let reader = Positional { file, offset: 0 };
+    let blob =
+        crate::blob_digest::hash_exact(crate::checkpoint::CheckedReader::new(reader, check), size)?;
+    unchanged(stat, &fstat(file)?)?;
+    Ok(blob)
+}
+
 /// Reopen the data of a pinned regular inode, not its original pathname.
 pub fn open_pinned_data(file: &File, stat: &Stat) -> Result<File> {
     ensure!(

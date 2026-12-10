@@ -256,6 +256,16 @@ fn package_relay(
     Ok(relay)
 }
 
+fn insert_relay_argument(arguments: &mut Vec<Vec<u8>>, relay: &Path) {
+    let mut linker = b"-Clinker=".to_vec();
+    linker.extend_from_slice(relay.as_os_str().as_bytes());
+    let index = arguments
+        .iter()
+        .position(|arg| arg == b"--")
+        .unwrap_or(arguments.len());
+    arguments.insert(index, linker);
+}
+
 pub(super) fn configure_live(
     plan: &mut CompilerPlan,
     basename: &OsStr,
@@ -270,13 +280,7 @@ pub(super) fn configure_live(
     let control = BuildPath::new(CAPTURE_OUTPUT.as_bytes().to_vec())?;
     plan.spec.scratch.insert(control.clone());
     let mut relay_arguments = plan.spec.command.arguments.clone();
-    let mut linker = b"-Clinker=".to_vec();
-    linker.extend_from_slice(relay.as_os_str().as_bytes());
-    let index = relay_arguments
-        .iter()
-        .position(|arg| arg == b"--")
-        .unwrap_or(relay_arguments.len());
-    relay_arguments.insert(index, linker);
+    insert_relay_argument(&mut relay_arguments, &relay);
     plan.spec.late_link = Some(crate::build_runtime::wire::LinkContinuation {
         control,
         relay_arguments,
@@ -301,13 +305,7 @@ impl LinkCapture {
         let relay = package_relay(&mut plan, basename, cache, false)?;
         let compiler = plan.spec.command.executable.as_bytes().to_vec();
         let mut compiler_arguments = std::mem::take(&mut plan.spec.command.arguments);
-        let mut linker = b"-Clinker=".to_vec();
-        linker.extend_from_slice(relay.as_os_str().as_bytes());
-        let index = compiler_arguments
-            .iter()
-            .position(|arg| arg == b"--")
-            .unwrap_or(compiler_arguments.len());
-        compiler_arguments.insert(index, linker);
+        insert_relay_argument(&mut compiler_arguments, &relay);
         let mut arguments = vec![
             b"-c".to_vec(),
             WRAPPER.as_bytes().to_vec(),
@@ -354,57 +352,40 @@ impl LinkCapture {
         ))
     }
 
-    pub(super) fn read(&self) -> Result<Vec<CapturedInvocation>> {
+    pub(super) fn read(&self, limit: u64) -> Result<Vec<CapturedInvocation>> {
         ensure!(
             std::fs::read_dir(&self.destination)?.count() == self.expected,
             "link capture invocation count mismatch"
         );
         (0..self.expected)
             .map(|index| {
-                CapturedInvocation::read(&self.destination.join(format!("invocation-{index}")))
+                CapturedInvocation::read(
+                    &self.destination.join(format!("invocation-{index}")),
+                    limit,
+                )
             })
             .collect()
     }
 }
 
-fn nul_fields(bytes: &[u8]) -> Result<Vec<&[u8]>> {
-    ensure!(bytes.last() == Some(&0), "incomplete linker capture");
-    Ok(bytes[..bytes.len() - 1].split(|byte| *byte == 0).collect())
-}
-
-fn resolved_paths(cwd: &Path, raw: &[u8], resolved: &[u8]) -> Result<BTreeMap<PathBuf, PathBuf>> {
-    if raw.is_empty() && resolved.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let raw = nul_fields(raw)?;
-    let resolved = nul_fields(resolved)?;
-    ensure!(
-        raw.len() == resolved.len(),
-        "linker path resolution count mismatch"
-    );
-    let mut paths = BTreeMap::new();
-    for (name, target) in raw.into_iter().zip(resolved) {
-        let target = PathBuf::from(OsStr::from_bytes(target));
-        ensure!(
-            target.is_absolute()
-                && target
-                    .components()
-                    .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
-            "invalid resolved linker path"
-        );
-        let previous = paths.insert(cwd.join(OsStr::from_bytes(name)), target.clone());
-        ensure!(
-            previous.is_none_or(|previous| previous == target),
-            "linker path resolution changed during capture"
-        );
-    }
-    Ok(paths)
-}
-
 impl CapturedInvocation {
-    pub(super) fn from_live(request: &crate::build_runtime::wire::LinkRequest) -> Self {
+    pub(super) fn from_request(request: &crate::build_runtime::LinkRequest) -> Result<Self> {
+        request.validate()?;
         let cwd = PathBuf::from(OsStr::from_bytes(request.cwd.as_bytes()));
-        Self {
+        // Different operand spellings can name the same path relative to
+        // the captured cwd. Never silently replace a conflicting resolution.
+        let mut existing_paths = BTreeMap::new();
+        for (name, target) in &request.existing_paths {
+            let path = cwd.join(OsStr::from_bytes(name));
+            let target = PathBuf::from(OsStr::from_bytes(target.as_bytes()));
+            if let Some(previous) = existing_paths.insert(path, target.clone()) {
+                ensure!(
+                    previous == target,
+                    "linker path resolution changed during capture"
+                );
+            }
+        }
+        Ok(Self {
             arguments: request
                 .arguments
                 .iter()
@@ -421,81 +402,19 @@ impl CapturedInvocation {
                 })
                 .collect(),
             responses: request.responses.clone(),
-            existing_paths: request
-                .existing_paths
-                .iter()
-                .map(|(name, target)| {
-                    (
-                        cwd.join(OsStr::from_bytes(name)),
-                        PathBuf::from(OsStr::from_bytes(target.as_bytes())),
-                    )
-                })
-                .collect(),
+            existing_paths,
             cwd,
-        }
+        })
     }
 
-    fn read(path: &Path) -> Result<Self> {
-        ensure!(
-            path.join("complete").is_file() && !path.join("duplicate").exists(),
-            "linker capture is incomplete or ambiguous"
-        );
-        let raw = std::fs::read(path.join("argv"))?;
-        let fields = nul_fields(&raw)?;
-        let (count, arguments) = fields
-            .split_first()
-            .context("missing linker argument count")?;
-        let count = std::str::from_utf8(count)?.parse::<usize>()?;
-        ensure!(count == arguments.len(), "linker argument count mismatch");
-        let arguments = arguments
-            .iter()
-            .map(|arg| OsString::from_vec(arg.to_vec()))
-            .collect::<Vec<_>>();
-        let mut cwd = std::fs::read(path.join("cwd"))?;
-        ensure!(cwd.pop() == Some(b'\n'), "incomplete linker cwd");
-        let cwd = PathBuf::from(OsString::from_vec(cwd));
-        ensure!(cwd.is_absolute(), "linker cwd is not absolute");
-        let raw = std::fs::read(path.join("environment"))?;
-        let mut environment = BTreeMap::new();
-        if !raw.is_empty() {
-            for field in nul_fields(&raw)? {
-                let split = field
-                    .iter()
-                    .position(|byte| *byte == b'=')
-                    .context("invalid linker environment")?;
-                let key = OsString::from_vec(field[..split].to_vec());
-                ensure!(
-                    !key.is_empty()
-                        && environment
-                            .insert(key, OsString::from_vec(field[split + 1..].to_vec()))
-                            .is_none(),
-                    "duplicate or empty linker environment name"
-                );
-            }
-        }
-        let mut responses = BTreeMap::new();
-        for (index, arg) in arguments.iter().enumerate() {
-            if !arg.as_bytes().starts_with(b"@") {
-                continue;
-            }
-            match std::fs::read(path.join(format!("response-{index}"))) {
-                Ok(bytes) => {
-                    responses.insert(index, bytes);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let raw = std::fs::read(path.join("existing-paths"))?;
-        let resolved = std::fs::read(path.join("resolved-paths"))?;
-        let existing_paths = resolved_paths(&cwd, &raw, &resolved)?;
-        Ok(Self {
-            arguments,
-            cwd,
-            environment,
-            responses,
-            existing_paths,
-        })
+    fn read(path: &Path, limit: u64) -> Result<Self> {
+        use rustix::fs::{Mode, OFlags, open};
+        let directory = std::fs::File::from(open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?);
+        Self::from_request(&crate::build_runtime::LinkRequest::read(&directory, limit)?)
     }
 }
 
@@ -535,7 +454,7 @@ mod tests {
             ])
             .status()?;
         assert!(status.success());
-        let captured = CapturedInvocation::read(&output.join("invocation-0"))?;
+        let captured = CapturedInvocation::read(&output.join("invocation-0"), 64 * 1024 * 1024)?;
         assert_eq!(
             captured.existing_paths,
             [
@@ -575,7 +494,7 @@ mod tests {
             ])
             .status()?;
         assert!(status.success());
-        let capture = CapturedInvocation::read(&output.join("invocation-0"))?;
+        let capture = CapturedInvocation::read(&output.join("invocation-0"), 64 * 1024 * 1024)?;
         let resolved = root.join("generated/list\n");
         assert_eq!(
             capture.existing_paths,
@@ -601,7 +520,7 @@ mod tests {
             path.join("resolved-paths"),
             b"/work/relative.o\0/absolute.o\0",
         )?;
-        let capture = CapturedInvocation::read(path)?;
+        let capture = CapturedInvocation::read(path, 4096)?;
         assert_eq!(
             capture.arguments,
             ["-L", "/path with spaces", "", "@foo.rsp"]
@@ -621,8 +540,30 @@ mod tests {
             .into_iter()
             .collect()
         );
+        assert!(CapturedInvocation::read(path, 8).is_err());
+        let request = crate::build_runtime::LinkRequest::read(&std::fs::File::open(path)?, 4096)?;
+        let mut conflicting = request;
+        conflicting.existing_paths.insert(
+            b"/work/relative.o".to_vec(),
+            BuildPath::new(b"/different.o".to_vec())?,
+        );
+        assert!(CapturedInvocation::from_request(&conflicting).is_err());
+        std::fs::write(
+            path.join("existing-paths"),
+            b"relative.o\0/work/relative.o\0",
+        )?;
+        std::fs::write(
+            path.join("resolved-paths"),
+            b"/work/relative.o\0/different.o\0",
+        )?;
+        assert!(CapturedInvocation::read(path, 4096).is_err());
+        std::fs::write(
+            path.join("resolved-paths"),
+            b"/work/relative.o\0/work/relative.o\0",
+        )?;
+        assert!(CapturedInvocation::read(path, 4096).is_ok());
         std::fs::write(path.join("duplicate"), b"")?;
-        assert!(CapturedInvocation::read(path).is_err());
+        assert!(CapturedInvocation::read(path, 4096).is_err());
         Ok(())
     }
 }

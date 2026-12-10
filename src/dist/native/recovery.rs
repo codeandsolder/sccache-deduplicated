@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
 use super::{super::SchedulerIncarnation, NativeCacheClient};
 
@@ -49,13 +49,6 @@ impl Recovery {
     }
 
     fn publish(&self, observation: &Observation) -> Result<()> {
-        let directory = self
-            .path
-            .parent()
-            .context("missing recovery state directory")?;
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        file.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
         let phase = if observation.available {
             "ready"
         } else {
@@ -64,10 +57,17 @@ impl Recovery {
         let epoch = observation
             .epoch
             .map_or_else(|| "unknown".to_owned(), |id| format!("{id:016x}"));
-        writeln!(file, "{phase} {:016x}-{epoch}", self.local)?;
         // A runtime sees the directory, never a bind mount of the old inode.
-        file.persist(&self.path)?;
-        Ok(())
+        sccache_atomic_file::replace(
+            &self.path,
+            sccache_atomic_file::Durability::Atomic,
+            |file| {
+                file.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+                writeln!(file, "{phase} {:016x}-{epoch}", self.local)?;
+                Ok(())
+            },
+        )
     }
 
     fn start(&self) -> u64 {

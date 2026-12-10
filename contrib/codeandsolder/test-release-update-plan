@@ -21,7 +21,13 @@ case "${*: -1}" in
             ok) printf '[{"draft":false,"prerelease":false,"tag_name":"%s","published_at":"2026-01-01T00:00:00Z","assets":[{"name":"sccache-linux-x86_64-v2"},{"name":"SHA256SUMS"},{"name":"build.txt"}]}]\n' "$MOCK_RELEASE_TAG";;
         esac
         ;;
-    */compare/*) printf '{"status":"ahead"}\n';;
+    */compare/3333333333333333333333333333333333333333...*) printf '{"status":"%s"}\n' "${MOCK_MERGED_RELATION:-ahead}";;
+    */compare/*) printf '{"status":"%s"}\n' "${MOCK_RELATION:-ahead}";;
+    */commits/1111111111111111111111111111111111111111/pulls)
+        jq -n --arg repo "${MOCK_PR_REPO:-codeandsolder/sccache-deduplicated}" --arg head "${MOCK_PR_HEAD:-1111111111111111111111111111111111111111}" --arg merged "${MOCK_MERGED_AT:-2026-01-01}" '[{merged_at:$merged,head:{sha:$head},base:{ref:"main",repo:{full_name:$repo}},merge_commit_sha:"3333333333333333333333333333333333333333"}]'
+        ;;
+    */commits/1111111111111111111111111111111111111111) printf '{"sha":"1111111111111111111111111111111111111111","commit":{"tree":{"sha":"4444444444444444444444444444444444444444"}}}\n';;
+    */commits/3333333333333333333333333333333333333333) printf '{"sha":"3333333333333333333333333333333333333333","commit":{"tree":{"sha":"%s"}}}\n' "${MOCK_MERGED_TREE:-4444444444444444444444444444444444444444}";;
     *) echo "Unexpected request: $*" >&2; exit 1;;
 esac
 MOCK
@@ -82,7 +88,7 @@ export SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH=4
 export SCCACHE_AUTOUPDATE_EXPECTED_RUST_TOOLCHAIN=nightly-2026-11-20
 export SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE=1
 export SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT=""
-updater=$(dirname -- "$0")/sccache-release-update
+updater=$(realpath "$(dirname -- "$0")/sccache-release-update")
 cp "$root/live" "$root/original-live"
 cp "$root/state/release.json" "$root/original-state"
 result=$("$updater" --plan-only)
@@ -90,6 +96,77 @@ result=$("$updater" --plan-only)
 cmp "$root/live" "$root/original-live"
 cmp "$root/state/release.json" "$root/original-state"
 echo 'Same-protocol plan succeeds without consulting scheduler activity or local connections'
+
+# An offline deployed head can advance through its source-identical squash
+# merge, without altering the installed binary or its receipt.
+(
+    cp "$release/sccache-linux-x86_64-v2" "$root/lineage-binary"
+    sed -i "s/echo sccache-test/echo 'sccache-test ($new_sha)'/g" "$release/sccache-linux-x86_64-v2"
+    checksum
+    jq '.build = "qualification=operator-authorized-offline\n"' "$root/original-state" > "$root/state/release.json"
+    cp "$root/state/release.json" "$root/lineage-state"
+    export MOCK_RELATION=diverged
+    result=$("$updater" --plan-only)
+    [[ "$result" == *"plan update_required=1"* ]]
+    for failure in         MOCK_MERGED_RELATION=behind         MOCK_MERGED_TREE=5555555555555555555555555555555555555555         MOCK_PR_HEAD=5555555555555555555555555555555555555555         MOCK_PR_REPO=other/repo; do
+        if env "$failure" "$updater" --plan-only; then
+            echo "Invalid lineage accepted: $failure" >&2
+            exit 1
+        fi
+    done
+    cmp "$root/live" "$root/original-live"
+    cmp "$root/state/release.json" "$root/lineage-state"
+    cp "$root/original-state" "$root/state/release.json"
+    if "$updater" --plan-only; then
+        echo 'Non-offline divergent predecessor accepted' >&2
+        exit 1
+    fi
+    mv "$root/lineage-binary" "$release/sccache-linux-x86_64-v2"
+    checksum
+)
+echo 'Squash-equivalent offline lineage accepted; unrelated and backward releases rejected'
+
+# Locally staged offline releases never contact GitHub. Map the test user's
+# files to root in an isolated user namespace; do not touch live settings.
+(
+    cp "$release/sccache-linux-x86_64-v2" "$release/original-binary"
+    cp "$release/build.txt" "$release/original-build"
+    sed -i "s/echo sccache-test/echo 'sccache-test ($new_sha)'/g" "$release/sccache-linux-x86_64-v2"
+    printf 'qualification=operator-authorized-offline\n' >> "$release/build.txt"
+    checksum
+    manifest=$(sha256sum "$release/SHA256SUMS" | cut -d' ' -f1)
+    jq -n --arg source "$new_sha" --arg previous "$old_sha" --arg manifest "$manifest" \
+        '{schema:1,source_sha:$source,previous_source_sha:$previous,manifest_sha256:$manifest,approved_at:"2026-01-01T00:00:00Z"}' > "$release/offline-approval.json"
+    mkdir -p "$root/offline-etc"
+    offline_check() {
+        if (( EUID == 0 )); then
+            "$updater" --check-offline "$tag"
+        else
+            bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent \
+                --ro-bind / / --bind "$root" "$root" --ro-bind "$root/offline-etc" /etc --proc /proc --dev /dev \
+                "$updater" --check-offline "$tag"
+        fi
+    }
+    : > "$root/curl.log"
+    offline_check
+    [[ ! -s "$root/curl.log" ]]
+    cp "$release/offline-approval.json" "$release/original-approval"
+    jq '.previous_source_sha = .source_sha' "$release/original-approval" > "$release/offline-approval.json"
+    if offline_check; then exit 1; fi
+    mv "$release/original-approval" "$release/offline-approval.json"
+    chmod 0666 "$release/offline-approval.json"
+    if offline_check; then exit 1; fi
+    chmod 0644 "$release/offline-approval.json"
+    mv "$release/build.txt" "$release/missing-build"
+    if offline_check; then exit 1; fi
+    mv "$release/missing-build" "$release/build.txt"
+    [[ ! -s "$root/curl.log" ]]
+    mv "$release/original-binary" "$release/sccache-linux-x86_64-v2"
+    mv "$release/original-build" "$release/build.txt"
+    rm "$release/offline-approval.json"
+    checksum
+)
+echo 'Offline approval binds the exact bundle and predecessor without network requests'
 
 printf 'github_request_seconds=7\n' > "$root/update-timeouts.conf"
 : > "$root/curl.log"

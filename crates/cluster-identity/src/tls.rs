@@ -187,17 +187,9 @@ impl TlsCredentials {
     /// Returns an error if certificate encoding or durable publication fails.
     pub fn persist(&self, path: &std::path::Path) -> Result<()> {
         use std::io::Write;
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(&self.certificate.to_der()?)?;
-        file.as_file().sync_all()?;
-        file.persist(path).map_err(|error| error.error)?;
-        #[cfg(unix)]
-        std::fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        sccache_atomic_file::replace(path, sccache_atomic_file::Durability::Full, |file| {
+            Ok(file.write_all(&self.certificate.to_der()?)?)
+        })
     }
 
     /// Return the stable enrolled identity.

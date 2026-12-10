@@ -240,6 +240,33 @@ from its executing ELF. The generation manifest is validated before service
 interruption and HTTP readiness checks compare all served resource digests.
 Rollback restores the executable and configuration as one generation.
 
+## Explicit offline fleet deployment
+
+An operator may stage an exact locally built portable bundle in the
+root-owned release cache directory for its full source tag. This is not a
+GitHub publication: build.txt must identify the local qualification as
+`qualification=operator-authorized-offline`. Verify source ancestry against
+each installed predecessor, the binary's embedded revision and dashboard
+generation, the supported native ABI, and both bundle checksums first.
+Create root-owned, non-group/world-writable `offline-approval.json` in the
+same protected directory:
+
+```json
+{"schema":1,"source_sha":"FULL_CANDIDATE_SHA","previous_source_sha":"FULL_INSTALLED_SHA","manifest_sha256":"SHA256_OF_SHA256SUMS","approved_at":"YYYY-MM-DDTHH:MM:SSZ"}
+```
+
+The cache directory contains exactly the normal three release assets and
+the explicit local approval (the updater may create its normal symlink
+and checksum helper). Check each host with
+`sccache-release-update --check-offline sccache-ci-FULL_CANDIDATE_SHA`.
+Only an explicitly selected exact tag can use the offline approval; automatic
+discovery still uses GitHub. The approval is tied to the installed receipt
+and actual live binary hash. No release discovery, download, or ancestry API
+call is made for an approved local bundle. The local approval timestamp is
+the local publication time in the installed receipt, and the build metadata
+distinguishes it from a qualified public release. The standard fleet
+transaction still enforces the protocol transition and rollback barriers.
+
 ## Coordinated wire protocol transition
 
 For an incompatible wire-only release, provision the matching updater,

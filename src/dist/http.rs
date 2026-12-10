@@ -349,7 +349,9 @@ mod server {
     where
         T: serde::Serialize,
     {
-        let data = bincode::serialize(content).context("Failed to serialize response body");
+        let data = sccache_binary_codec::encoding()
+            .serialize(content)
+            .context("Failed to serialize response body");
         let data = try_or_500_log!("bincode body serialization", data);
 
         binary(data)
@@ -2113,7 +2115,7 @@ mod server {
         public_addr: SocketAddr,
         bind_address: Option<SocketAddr>,
         advertised_routes: Option<sccache_peer_identity::RouteSet>,
-        peer: Arc<PeerCredentials>,
+        transport: crate::dist::cluster::PeerTransport,
         jwt_key: Vec<u8>,
         nonce: ServerNonce,
         worker_name: Option<String>,
@@ -2129,7 +2131,7 @@ mod server {
             public_addr: SocketAddr,
             bind_address: Option<SocketAddr>,
             advertised_routes: Option<&[SocketAddr]>,
-            peer: Arc<PeerCredentials>,
+            transport: crate::dist::cluster::PeerTransport,
             worker_name: Option<String>,
             handler: S,
         ) -> Result<Self> {
@@ -2144,7 +2146,7 @@ mod server {
                 public_addr,
                 bind_address,
                 advertised_routes: crate::config::explicit_routes(public_addr, advertised_routes)?,
-                peer,
+                transport,
                 jwt_key,
                 nonce: server_nonce,
                 worker_name,
@@ -2170,12 +2172,13 @@ mod server {
                 public_addr,
                 bind_address,
                 advertised_routes,
-                peer,
+                transport,
                 jwt_key,
                 nonce: server_nonce,
                 worker_name,
                 handler,
             } = self;
+            let (peer, routes) = transport.into_parts();
             let socket = match socket {
                 Some(socket) => socket,
                 None => cluster_http::bind_data_socket(public_addr, bind_address)?,
@@ -2189,7 +2192,7 @@ mod server {
             let worker_leases = register_worker_leases(tls.mesh(), &handler)?;
             let scheduler_id = peer.scheduler_id();
             let requester = Arc::new(ServerRequester {
-                routes: ClusterRoutes::for_peer(Arc::clone(&peer)),
+                routes,
                 peer: Arc::clone(&peer),
             });
             requester.routes.enable_roster_routes();

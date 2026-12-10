@@ -1,9 +1,6 @@
 //! Combine compiler-selected binary dependency roles with the exact captured
 //! final-link graph. Derive from exact prepared originals, never frontend inputs.
-use super::{
-    BlobRef, ContentId, IntermediateReference, PreparedTree, Ticket, TreeEntry, TreePath,
-    link_inputs::CapturedInputs,
-};
+use super::{BlobRef, ContentId, IntermediateReference, PreparedTree, Ticket, TreeEntry, TreePath};
 use crate::build_runtime::{
     OwnerProjection, ReferenceBlobProvider, ReferenceReplacement, wire::MAX_SOURCE_BATCH,
 };
@@ -29,16 +26,20 @@ impl ArchiveRoles {
         self.enabled
     }
 
-    pub(super) fn observe(&mut self, capture: &CapturedInputs) {
+    pub(super) fn observe(
+        &mut self,
+        trees: &[PreparedTree],
+        archive_projection: Option<&BTreeSet<TreePath>>,
+    ) {
         if !self.enabled {
             return;
         }
-        let Some(archives) = &capture.archive_projection else {
+        let Some(archives) = archive_projection else {
             self.enabled = false;
             return;
         };
         self.selected.extend(archives.iter().cloned());
-        for (index, tree) in capture.trees.iter().enumerate() {
+        for (index, tree) in trees.iter().enumerate() {
             for (path, entry) in &tree.manifest().entries {
                 // The data tree, not the toolchain layer, owns the proof.
                 if matches!(entry, TreeEntry::File { .. } | TreeEntry::Hardlink(_))
@@ -264,25 +265,22 @@ mod tests {
             .into_iter()
             .map(path)
             .collect::<Result<BTreeSet<_>>>()?;
-        let capture = |names: &[&str], archives: &[&str]| -> Result<CapturedInputs> {
-            Ok(CapturedInputs {
-                environment: BTreeMap::new(),
-                trees: vec![tree(&[], None)?, tree(names, None)?],
-                metadata_projection: true,
-                archive_projection: Some(
-                    archives
-                        .iter()
-                        .map(|name| path(name))
-                        .collect::<Result<_>>()?,
-                ),
-            })
+        let observe = |roles: &mut ArchiveRoles, names: &[&str], archives: &[&str]| -> Result<()> {
+            let trees = [tree(&[], None)?, tree(names, None)?];
+            let archives = archives
+                .iter()
+                .map(|name| path(name))
+                .collect::<Result<BTreeSet<_>>>()?;
+            roles.observe(&trees, Some(&archives));
+            Ok(())
         };
         let mut roles = ArchiveRoles::new(true);
-        roles.observe(&capture(
+        observe(
+            &mut roles,
             &["selected", "independent", "native_archive", "overlap"],
             &["selected", "independent", "native_archive", "overlap"],
-        )?);
-        roles.observe(&capture(&["independent"], &[])?);
+        )?;
+        observe(&mut roles, &["independent"], &[])?;
         let selected = roles.selected(&compiler, &inputs);
         assert_eq!(selected, BTreeSet::from([path("selected")?]));
         let mut calls = 0;
@@ -323,12 +321,7 @@ mod tests {
                 matches!(projected.manifest().entries[&path(name)?], TreeEntry::File { blob, .. } if blob == expected)
             );
         }
-        roles.observe(&CapturedInputs {
-            environment: BTreeMap::new(),
-            trees: vec![],
-            metadata_projection: false,
-            archive_projection: None,
-        });
+        roles.observe(&[], None);
         assert!(roles.selected(&compiler, &inputs).is_empty());
         Ok(())
     }

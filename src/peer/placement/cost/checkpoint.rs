@@ -6,13 +6,11 @@ use super::{
     history::MAX_WORKERS,
     overhead::{OverheadHistory, TimedMean},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
-    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -20,7 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 const LIMIT: u64 = 16 << 20;
 const INTERVAL: Duration = Duration::from_secs(60);
 
@@ -115,10 +113,7 @@ fn unix_millis() -> Result<u64> {
 }
 
 fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(LIMIT)
-        .reject_trailing_bytes()
+    sccache_binary_codec::encoding().with_limit(LIMIT)
 }
 
 impl Snapshot {
@@ -197,7 +192,7 @@ impl Snapshot {
                 worker.samples.len() <= MAX_CLASSES,
                 "too many action classes"
             );
-            let mut entries = BTreeMap::new();
+            let mut entries = super::bounded::History::default();
             for sample in worker.samples {
                 let age = Duration::from_millis(elapsed.saturating_add(sample.age_millis));
                 if age >= MAX_AGE
@@ -277,27 +272,16 @@ fn load(path: &Path, listener: SocketAddr, now: Instant, wall: u64) -> Result<Co
         }
         Err(error) => return Err(error.into()),
     };
-    ensure!(
-        file.metadata()?.len() <= LIMIT,
-        "action cost checkpoint exceeds limit"
-    );
-    let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        u64::try_from(bytes.len())? <= LIMIT,
-        "action cost checkpoint exceeds limit"
-    );
-    let snapshot: Snapshot = codec().deserialize(&bytes)?;
+    let bytes =
+        sccache_bounded_io::read_file(file, LIMIT).context("read action cost checkpoint")?;
+    let snapshot: Snapshot = sccache_binary_codec::decode(&bytes, LIMIT)?;
     snapshot.restore(listener, now, wall)
 }
 
 fn save(path: &Path, snapshot: &Snapshot) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    codec().serialize_into(&mut file, snapshot)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
+    sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
+        Ok(codec().serialize_into(file, snapshot)?)
+    })
 }
 
 pub fn start(book: &Arc<Mutex<CostBook>>, path: PathBuf, listener: SocketAddr) -> Result<()> {
@@ -375,8 +359,8 @@ mod tests {
             expected.result_reservation(scope.platform, class, at)
         );
         assert_eq!(
-            actual.delivery_fraction(scope.peer, profile, at),
-            expected.delivery_fraction(scope.peer, profile, at)
+            actual.delivery_fraction(scope.peer, scope.peer, profile, at),
+            expected.delivery_fraction(scope.peer, scope.peer, profile, at)
         );
     }
 
@@ -431,7 +415,7 @@ mod tests {
         let baseline = ActionCost::baseline(&placement);
         let predicted = book.predict(scope, class, &placement, now);
         let reserved = book.result_reservation(scope.platform, class, now);
-        let delivery = book.delivery_fraction(scope.peer, profile, now);
+        let delivery = book.delivery_fraction(scope.peer, scope.peer, profile, now);
         assert_ne!(predicted, baseline);
         assert!(reserved.is_some_and(|bytes| bytes >= 752));
         assert!(delivery < super::super::receiver::SCALE);
@@ -465,7 +449,7 @@ mod tests {
             predicted
         );
         assert_eq!(
-            restored.delivery_fraction(scope.peer, profile, after_delivery),
+            restored.delivery_fraction(scope.peer, scope.peer, profile, after_delivery),
             super::super::receiver::SCALE
         );
         let expired_wall = wall + u64::try_from(MAX_AGE.as_millis())?;

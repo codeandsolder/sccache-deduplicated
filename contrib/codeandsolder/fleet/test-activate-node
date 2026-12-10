@@ -50,7 +50,7 @@ case "$1" in
     show)
         unit=$5
         case "$3" in
-            MainPID) if [[ -f "$state/active-$unit" ]]; then echo 123; else echo 0; fi ;;
+            MainPID) if [[ "$unit" == *.timer ]]; then :; elif [[ -f "$state/active-$unit" ]]; then echo 123; else echo 0; fi ;;
             ActiveState) if [[ -f "$state/active-$unit" ]]; then echo active; else echo inactive; fi ;;
             User|Group) if [[ "$unit" == "$worker" && -f "$state/nonroot" ]]; then echo 65534; else echo root; fi ;;
             ExecStart)

@@ -555,6 +555,63 @@ async fn mixed_result_and_tree_publications_share_one_durable_transaction() -> R
 }
 
 #[tokio::test]
+async fn resident_roots_reject_modified_staging_in_every_publication_path() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let first = store.stage(b"resident".as_slice())?;
+    let reference = first.reference();
+    let manifest = result(reference);
+    let fingerprint = action("resident");
+    let tree = NativeStore::blob_retention_manifest(reference)?;
+    store.publish(&fingerprint, &manifest, vec![first], ActionMode::Reuse)?;
+    store.publish_tree(&tree, Vec::new())?;
+
+    let changed = || -> Result<StagedBlob> {
+        let stage = store.stage(b"resident".as_slice())?;
+        fs::set_permissions(&stage.path, fs::Permissions::from_mode(0o600))?;
+        fs::write(&stage.path, b"modified")?;
+        Ok(stage)
+    };
+    assert!(store.publish_tree(&tree, vec![changed()?]).is_err());
+    assert!(
+        store
+            .publish(&fingerprint, &manifest, vec![changed()?], ActionMode::Reuse)
+            .is_err()
+    );
+    let (bad_tree, bad_result, valid) = tokio::join!(
+        store.publish_tree_pinned_async(tree.clone(), vec![changed()?], ()),
+        store.publish_pinned_async(
+            fingerprint.clone(),
+            manifest.clone(),
+            vec![changed()?],
+            ActionMode::Reuse,
+            ()
+        ),
+        store.publish_pinned_async(
+            action("alias"),
+            manifest.clone(),
+            Vec::new(),
+            ActionMode::Reuse,
+            ()
+        ),
+    );
+    assert!(bad_tree.is_err());
+    assert!(bad_result.is_err());
+    let valid = valid?;
+    let mut bytes = Vec::new();
+    valid.open_blob(reference.id)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"resident");
+    assert_eq!(
+        store
+            .lookup_tree(tree.id()?)?
+            .context("resident tree missing")?
+            .manifest(),
+        &tree
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn result_batch_resurrects_alias_retired_by_earlier_refresh() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;
@@ -1099,6 +1156,50 @@ fn garbage_candidates_are_rechecked_after_resurrection_and_new_reservations() ->
     assert!(store.lookup(key)?.is_some());
     assert!(matches!(store.evict(key)?, Eviction::Removed { .. }));
     assert_eq!(store.collect_garbage(8)?.blobs, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refreshed_upload_keeps_old_and_new_content_pinned_until_publication() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let foreign = NativeStore::open(&dir.path().join("foreign"))?;
+    let mut keys = Vec::new();
+    let mut refs = Vec::new();
+    for bytes in [b"old".as_slice(), b"new", b"later"] {
+        refs.push(BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        });
+    }
+    let publish = |name, blob: BlobRef, bytes: &[u8]| -> Result<ActionKey> {
+        Ok(store
+            .publish(
+                &action(name),
+                &result(blob),
+                vec![store.stage_expected(blob, bytes)?],
+                ActionMode::Reuse,
+            )?
+            .action)
+    };
+    keys.push(publish("old", refs[0], b"old")?);
+    let closure = refs.iter().map(|blob| (blob.id, blob.size)).collect();
+    let reservation = store.reserve_blobs(&closure)?;
+    assert_eq!(reservation.missing().len(), 2);
+    assert!(matches!(store.evict(keys[0])?, Eviction::Removed { .. }));
+    keys.push(publish("new", refs[1], b"new")?);
+    let reservation = store.refresh_upload(reservation).await?;
+    assert_eq!(reservation.missing(), &[refs[2]]);
+    assert!(matches!(store.evict(keys[1])?, Eviction::Removed { .. }));
+    assert_eq!(store.collect_garbage(8)?.blobs, 0);
+    keys.push(publish("later", refs[2], b"later")?);
+    let reservation = store.refresh_upload(reservation).await?;
+    assert_eq!(reservation.missing(), []);
+    assert!(matches!(store.evict(keys[2])?, Eviction::Removed { .. }));
+    let reservation = store.refresh_upload(reservation).await?;
+    assert_eq!(store.collect_garbage(8)?.blobs, 0);
+    assert!(foreign.refresh_upload(reservation).await.is_err());
+    assert_eq!(store.collect_garbage(8)?.blobs, 3);
     Ok(())
 }
 
