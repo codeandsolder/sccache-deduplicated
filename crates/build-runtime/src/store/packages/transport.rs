@@ -479,6 +479,47 @@ mod tests {
         let mut restored = Vec::new();
         offers[0].open_file()?.read_to_end(&mut restored)?;
         assert_eq!(restored, original);
+        let before = store.stats()?;
+
+        // The archive and ordinary tree share one logical CAS blob.
+        // Re-import after the encoded file is lost; archive verification
+        // now supplies the original raw representation.
+        let encoded_path = store
+            .inner
+            .physical_blob_path(reference.id, crate::BlobEncoding::ZstdChunks);
+        let raw_path = store
+            .inner
+            .physical_blob_path(reference.id, crate::BlobEncoding::Raw);
+        std::fs::remove_file(&encoded_path)?;
+        store.import_package(
+            source.identity,
+            ArchiveLength::Exact(source.size),
+            policy,
+            original.as_slice(),
+            PackageDecoder::InProcess,
+        )?;
+        assert!(raw_path.is_file());
+        assert!(!encoded_path.exists());
+        restored.clear();
+        lease.open_blob(reference.id)?.read_to_end(&mut restored)?;
+        assert_eq!(restored, original);
+        restored.clear();
+        offers[0].open_file()?.read_to_end(&mut restored)?;
+        assert_eq!(restored, original);
+
+        // Repair in the other direction while the archive lease is live.
+        std::fs::remove_file(&raw_path)?;
+        let staged = store.stage_expected(reference, original.as_slice())?;
+        store.publish_tree(&tree, vec![staged])?;
+        assert!(encoded_path.is_file());
+        assert!(!raw_path.exists());
+        restored.clear();
+        offers[0].open_file()?.read_to_end(&mut restored)?;
+        assert_eq!(restored, original);
+        let after = store.stats()?;
+        assert_eq!(after.blobs, before.blobs);
+        assert_eq!(after.logical_bytes, before.logical_bytes);
+        assert_eq!(after.trees, before.trees);
         Ok(())
     }
 

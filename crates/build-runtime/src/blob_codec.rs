@@ -103,7 +103,16 @@ impl FrameCache {
             read_at(file, &mut self.physical, part.offset)?;
             self.decoder
                 .decode(&self.physical, part.widths)
-                .map_err(io::Error::other)?;
+                .map_err(|error| {
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(is_invalid_blob_payload)
+                    {
+                        invalid_blob_data(error)
+                    } else {
+                        io::Error::other(error)
+                    }
+                })?;
             self.index = Some(index);
         }
         Ok(self.decoder.decoded(&self.physical, part.widths))
@@ -172,6 +181,45 @@ fn write_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
 
 fn invalid_blob_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+pub fn is_invalid_blob_payload(error: &io::Error) -> bool {
+    error.raw_os_error().is_none()
+        && matches!(
+            error.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+        )
+}
+
+// The zstd API exposes typed error codes. Only errors attributable to the
+// input frame or its declared output bound describe corrupt content.
+fn classify_frame_error(error: io::Error) -> io::Error {
+    use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode as Code;
+    let invalid = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<zstd::Error>())
+        .is_some_and(|source| {
+            [
+                Code::ZSTD_error_prefix_unknown,
+                Code::ZSTD_error_version_unsupported,
+                Code::ZSTD_error_frameParameter_unsupported,
+                Code::ZSTD_error_frameParameter_windowTooLarge,
+                Code::ZSTD_error_corruption_detected,
+                Code::ZSTD_error_checksum_wrong,
+                Code::ZSTD_error_literals_headerWrong,
+                Code::ZSTD_error_dictionary_corrupted,
+                Code::ZSTD_error_dictionary_wrong,
+                Code::ZSTD_error_dstSize_tooSmall,
+                Code::ZSTD_error_srcSize_wrong,
+            ]
+            .into_iter()
+            .any(|kind| source.is(kind))
+        });
+    if invalid {
+        invalid_blob_data(error)
+    } else {
+        error
+    }
 }
 
 impl BlobReader {
@@ -255,7 +303,7 @@ impl BlobReader {
         })
     }
 
-    #[cfg(all(unix, feature = "store"))]
+    #[cfg(all(target_os = "linux", feature = "store"))]
     pub(crate) const fn physical_file(&self) -> &File {
         &self.file
     }
@@ -363,11 +411,15 @@ impl Seek for BlobReader {
 /// Returns an error if the stream fails or exceeds the stated bound.
 pub fn encode_raw(reader: impl Read, target: &mut File, bound: Option<u64>) -> Result<BlobRef> {
     let mut digest = BlobDigest::new(bound);
-    read_blocks(reader, |bytes| {
-        digest.update(bytes)?;
-        target.write_all(bytes)?;
-        Ok(())
-    })?;
+    read_blocks(
+        reader,
+        |bytes| {
+            digest.update(bytes)?;
+            target.write_all(bytes)?;
+            Ok(())
+        },
+        anyhow::Error::from,
+    )?;
     Ok(digest.finish())
 }
 
@@ -548,9 +600,15 @@ impl FrameDecoder {
     }
 
     fn decode<'a>(&'a mut self, data: &'a [u8], widths: ChunkWidths) -> Result<&'a [u8]> {
-        ensure!(data.len() == widths.stored, "invalid native stored chunk");
+        ensure!(
+            data.len() == widths.stored,
+            invalid_blob_data("invalid native stored chunk")
+        );
         if widths.raw {
-            ensure!(data.len() == widths.plain, "invalid native raw chunk");
+            ensure!(
+                data.len() == widths.plain,
+                invalid_blob_data("invalid native raw chunk")
+            );
             return Ok(data);
         }
         let context = match &mut self.context {
@@ -566,8 +624,13 @@ impl FrameDecoder {
             self.plaintext.resize(widths.plain, 0);
         }
         let output = &mut self.plaintext[..widths.plain];
-        let count = context.decompress_to_buffer(data, output)?;
-        ensure!(count == widths.plain, "invalid native decoded chunk");
+        let count = context
+            .decompress_to_buffer(data, output)
+            .map_err(classify_frame_error)?;
+        ensure!(
+            count == widths.plain,
+            invalid_blob_data("invalid native decoded chunk")
+        );
         Ok(output)
     }
 }
@@ -661,9 +724,11 @@ pub fn transfer(
     let mut physical = physical;
     let mut plaintext = plaintext;
     let mut ingest = BlobIngest::new(&mut physical, expected, encoding, encoding)?;
-    read_blocks(reader, |bytes| {
-        ingest.feed(&mut physical, bytes, &mut plaintext)
-    })?;
+    read_blocks(
+        reader,
+        |bytes| ingest.feed(&mut physical, bytes, &mut plaintext),
+        anyhow::Error::from,
+    )?;
     ingest.finish(&mut physical)
 }
 

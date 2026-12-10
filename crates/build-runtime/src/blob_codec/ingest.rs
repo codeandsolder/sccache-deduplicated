@@ -182,7 +182,10 @@ impl BlobIngest {
     pub(crate) fn finish(self, file: &mut impl Write) -> Result<()> {
         ensure!(
             matches!(self.state, InputState::Raw | InputState::Complete),
-            "truncated native CAS content"
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated native CAS content"
+            )
         );
         self.expected.verify(self.digest.finish())?;
         if matches!(self.state, InputState::Raw)

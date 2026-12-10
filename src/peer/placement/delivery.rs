@@ -99,21 +99,20 @@ impl Delivery {
         cost: PackageTransferCost,
         rates: DeliveryRates,
     ) -> Self {
-        let traffic = if let Some(rate) = rates.local {
-            InputTraffic {
-                local_bytes: bytes,
-                local_time: duration(transfer_seconds(bytes, rate)),
-                ..InputTraffic::default()
-            }
-        } else {
-            InputTraffic {
+        let traffic = rates.local.map_or_else(
+            || InputTraffic {
                 wire_bytes: bytes
                     .saturating_mul(u128::from(rates.wire_per_mille))
                     .div_ceil(1000),
                 wire_time: duration(transfer_seconds(bytes, rates.raw)),
                 ..InputTraffic::default()
-            }
-        };
+            },
+            |rate| InputTraffic {
+                local_bytes: bytes,
+                local_time: duration(transfer_seconds(bytes, rate)),
+                ..InputTraffic::default()
+            },
+        );
         Self {
             traffic,
             processing: Duration::from_nanos(

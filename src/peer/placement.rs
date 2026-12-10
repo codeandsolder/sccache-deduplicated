@@ -2,7 +2,7 @@
 //! directional shared-link observations.
 use super::ServerDetails;
 mod cost;
-pub(crate) use cost::DeliveryMix;
+pub use cost::DeliveryMix;
 mod delivery;
 use delivery::{DeliveryRates, DirectInputs, InputTraffic};
 mod exploration;

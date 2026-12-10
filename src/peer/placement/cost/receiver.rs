@@ -14,7 +14,7 @@ pub(super) type Key = (ServerId, ServerId, ContentId);
 
 /// Fractions of the full logical output that require each service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DeliveryMix {
+pub struct DeliveryMix {
     pub remote: u64,
     pub local: u64,
 }

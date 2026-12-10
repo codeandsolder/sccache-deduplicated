@@ -123,6 +123,7 @@ impl NativeStore {
     pub fn cache_distribution(&self) -> Result<CacheDistribution> {
         let read = self.inner.db.begin_read()?;
         let blobs = read.open_table(super::super::BLOBS)?;
+        let layouts = read.open_table(super::super::BLOB_LAYOUTS)?;
         let allocations = super::super::allocation::allocated(&read)?;
         let owners = read.open_multimap_table(BLOB_ROOTS)?;
         let results = read.open_table(RESULTS)?;
@@ -181,7 +182,8 @@ impl NativeStore {
                 .get(&id.0)?
                 .context("missing indexed allocation")?
                 .value();
-            let physical = std::fs::metadata(self.inner.blob_path(id))
+            let encoding = super::super::Inner::indexed_encoding(&layouts, id)?;
+            let physical = std::fs::symlink_metadata(self.inner.physical_blob_path(id, encoding))
                 .ok()
                 .filter(std::fs::Metadata::is_file)
                 .map(|metadata| (metadata.len(), allocated));

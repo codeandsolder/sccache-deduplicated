@@ -384,14 +384,10 @@ impl TreeIngress {
             Err(error) if error.is::<NativeUploadAlreadyStaged>() => return Ok(false),
             Err(error) => return Err(error),
         };
-        stage
-            .read_from(reader)
-            .map_err(crate::NativeInputRejected::classify)?;
-        claim.finish(
-            stage
-                .finish()
-                .map_err(crate::NativeInputRejected::classify)?,
-        )?;
+        let classify =
+            |error| crate::NativeInputRejected::classify(error, crate::NativeInputSource::Local);
+        stage.read_from(reader).map_err(classify)?;
+        claim.finish(stage.finish().map_err(classify)?)?;
         Ok(true)
     }
 
@@ -742,6 +738,67 @@ mod tests {
         drop((claim, stage));
         assert_eq!(service.active_uploads(), 0);
         let _staging = slots.try_acquire_many(2)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_ingress_broken_source_releases_claim_without_retrying() -> Result<()> {
+        struct BrokenSource(usize);
+        impl std::io::Read for BrokenSource {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Err(std::io::Error::from_raw_os_error(libc::EPIPE))
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let service = Arc::new(TreeIngress::new(NativeStore::open(dir.path())?, limits())?);
+        let owner = PeerId::from_digest([1; 32]);
+        let ticket = Ticket(rand::random());
+        let tree = manifest(&[("a", b"alpha")])?;
+        let offer = service.offer(ticket, owner, tree.clone())?;
+        let mut source = BrokenSource(0);
+        let error = service
+            .upload_reader(
+                ticket,
+                owner,
+                offer.missing[0],
+                BlobEncoding::Raw,
+                &mut source,
+            )
+            .expect_err("broken caller must not be interpreted as busy");
+        assert!(error.is::<crate::LocalUploadError>());
+        assert!(!error.is::<NativeServiceBusy>());
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            Some(libc::EPIPE)
+        );
+        assert_eq!(source.0, 1);
+        let error = service
+            .upload_reader(
+                ticket,
+                owner,
+                offer.missing[0],
+                BlobEncoding::Raw,
+                &b"alph"[..],
+            )
+            .expect_err("short caller must not be interpreted as a transport failure");
+        assert!(error.is::<crate::LocalUploadError>());
+        assert!(!error.is::<NativeServiceBusy>());
+        assert_eq!(service.active_uploads(), 0);
+        assert_eq!(
+            service.offer(ticket, owner, tree.clone())?.missing,
+            offer.missing
+        );
+        service.upload_reader(
+            ticket,
+            owner,
+            offer.missing[0],
+            BlobEncoding::Raw,
+            &b"alpha"[..],
+        )?;
+        assert_eq!(service.commit(ticket).await?, tree.id()?);
         Ok(())
     }
 

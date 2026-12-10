@@ -166,6 +166,19 @@ pub fn validate_blob_subset(
     Ok(())
 }
 
+/// A caller-owned upload source failed locally. Reopening or changing the
+/// transport cannot repair a broken immutable input or an IPC producer.
+#[derive(Debug)]
+pub struct LocalUploadError;
+
+impl std::fmt::Display for LocalUploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native local upload source failed")
+    }
+}
+
+impl std::error::Error for LocalUploadError {}
+
 /// Distinguish invalid immutable bytes from interrupted streams and storage errors.
 #[derive(Debug)]
 pub enum BlobIntegrityError {

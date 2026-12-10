@@ -501,7 +501,8 @@ fn benchmark_compressed_views_across_filesystems() -> Result<()> {
         for iteration in 0..6 {
             let lease = store.lookup_tree(id)?.context("benchmark tree missing")?;
             let start = Instant::now();
-            let view = store.mount_tree_protected(lease, parent, &[], &mut || Ok(()))?;
+            let view =
+                store.mount_tree_protected(usize::MAX, lease, parent, &[], &mut || Ok(()))?;
             let setup = start.elapsed().as_micros();
             let start = Instant::now();
             let mut total = 0_u64;
@@ -1053,7 +1054,7 @@ fn indexed_tree_repairs_only_physically_missing_content() -> Result<()> {
     );
     let id = store.publish_tree(&manifest, vec![good, bad])?;
     let before = store.stats()?;
-    std::fs::remove_file(store.inner.blob_path(bad_ref.id))?;
+    std::fs::remove_file(store.inner.encoded_blob_path(bad_ref.id))?;
     assert!(store.lookup_tree(id)?.is_none());
     assert!(!store.inner.lock_pins()?.trees.contains_key(&id));
     let reserve = store.reserve_tree_upload(&manifest)?;

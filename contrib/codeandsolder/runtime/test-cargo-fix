@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Real managed Cargo fix acceptance, using both the Rust and Clippy proxies.
+set -euo pipefail
+
+[[ $# == 2 && $1 =~ ^sha256:[0-9a-f]{64}$ && ! -e $2 ]] || {
+    echo 'Usage: test-cargo-fix IMAGE_ID ABSENT_OUTPUT_DIRECTORY' >&2
+    exit 64
+}
+image=$1
+here=$(dirname -- "$(realpath -- "$0")")
+toolchain=$(cd "$here"; rustup show active-toolchain)
+toolchain=${toolchain%% *}
+mkdir -p "$2"
+root=$(realpath -- "$2")
+workspace=$(mktemp -d "$root/fixture.XXXXXXXX")
+trap 'rm -rf -- "$workspace"' EXIT
+mkdir -p "$workspace"/{app,bridge,leaf}/src
+cat > "$workspace/Cargo.toml" <<'EOF'
+[workspace]
+members = ["app", "bridge"]
+exclude = ["leaf"]
+resolver = "3"
+EOF
+for package in app bridge leaf; do
+    printf '[package]\nname="fix-oracle-%s"\nversion="0.1.0"\nedition="2024"\n' "$package" > "$workspace/$package/Cargo.toml"
+done
+printf '[dependencies]\nfix-oracle-bridge={path="../bridge"}\n' >> "$workspace/app/Cargo.toml"
+printf '[dependencies]\nfix-oracle-leaf={path="../leaf"}\n' >> "$workspace/bridge/Cargo.toml"
+printf 'pub fn leaf() -> u32 { 72 }\n' > "$workspace/leaf/src/lib.rs"
+printf 'pub fn bridge() -> u32 { fix_oracle_leaf::leaf() }\n' > "$workspace/bridge/src/lib.rs"
+cat > "$workspace/Cargo.lock" <<'EOF'
+version = 4
+
+[[package]]
+name = "fix-oracle-app"
+version = "0.1.0"
+dependencies = ["fix-oracle-bridge"]
+
+[[package]]
+name = "fix-oracle-bridge"
+version = "0.1.0"
+dependencies = ["fix-oracle-leaf"]
+
+[[package]]
+name = "fix-oracle-leaf"
+version = "0.1.0"
+EOF
+run() {
+    local label=$1
+    shift
+    (
+        cd "$workspace"
+        "$here/run" --image "$image" --project-dir "$workspace" --host-toolchain \
+            --leased-intermediates --report-actions -- cargo "+$toolchain" "$@"
+    ) > "$root/$label.log" 2>&1 || { cat "$root/$label.log" >&2; return 1; }
+    # The primary fix proxy emits its final compiler diagnostics after it
+    # applies suggestions. A dependency-only receipt cannot satisfy this.
+    awk '/Fixed app\/src\/lib.rs/ { fixed=1 }
+        fixed && /\] native_action / && $(NF-1)=="Compile" && $NF=="success" { compiled=1; print }
+        END { if (!compiled) exit 1 }' "$root/$label.log" > "$root/$label.actions"
+}
+source="$workspace/app/src/lib.rs"
+printf 'pub fn example() -> u32 { let mut value = fix_oracle_bridge::bridge(); value }\n' > "$source"
+run rust fix --locked --offline --allow-no-vcs -p fix-oracle-app --lib
+rg -q 'let value = fix_oracle_bridge::bridge\(\);' "$source"
+if rg -q 'let mut' "$source"; then exit 1; fi
+run clippy clippy --fix --locked --offline --allow-no-vcs -p fix-oracle-app --lib -- -Wclippy::let_and_return
+if rg -q 'let value' "$source"; then exit 1; fi
+rg -q 'fix_oracle_bridge::bridge\(\)' "$source"
+cp "$source" "$root/fixed.rs"
+echo 'Rust and Clippy fix applied source edits through managed native compiler actions.'

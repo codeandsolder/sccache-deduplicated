@@ -24,11 +24,11 @@ use super::{super::transport::BoundedReadError, role_error};
 use crate::{
     build_runtime::{
         ActionMode, AdmissionOwnerEvidence, ArchiveLength, BlobEncoding, BlobRef, Direction,
-        ExecutionSpec, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
-        NativeStore, NativeUploadAlreadyStaged, NetworkMeter, NetworkSnapshot, PackageCatalog,
-        PackageIdentity, PackageImportLimits, PackagePreparation, PackageSource, Peer,
-        RecomputePreparation, SchedulePreparation, ScheduleReservation, TreeId, TreeManifest,
-        VerifiedPackage,
+        ExecutionSpec, NativeInputRejected, NativeInputSource, NativeLeaseRejected,
+        NativeServiceBusy, NativeSessions, NativeStore, NativeUploadAlreadyStaged, NetworkMeter,
+        NetworkSnapshot, PackageCatalog, PackageIdentity, PackageImportLimits, PackagePreparation,
+        PackageSource, Peer, RecomputePreparation, SchedulePreparation, ScheduleReservation,
+        TreeId, TreeManifest, VerifiedPackage,
         wire::{
             BlobRecipient, BlobSource, BlobSourcePlan, Publisher, RecomputeQuote,
             RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveRequest, RecomputeWitness,
@@ -1402,11 +1402,15 @@ pub(super) async fn worker_ingress_upload(
                 .transfer(Direction::Receive, peer, header.blob.size, None)
                 .with_blob(header.blob.id)
         });
-        let stager = receive_blob(stager, &mut input, meter, anyhow::Error::from)
-            .await
-            .map_err(NativeInputRejected::classify)?;
+        let stager = receive_blob(stager, &mut input, meter, |error| {
+            anyhow::Error::new(error).context(NativeServiceBusy)
+        })
+        .await
+        .map_err(|error| NativeInputRejected::classify(error, NativeInputSource::Transport))?;
         tokio::task::spawn_blocking(move || {
-            claim.finish(stager.finish().map_err(NativeInputRejected::classify)?)
+            claim.finish(stager.finish().map_err(|error| {
+                NativeInputRejected::classify(error, NativeInputSource::Transport)
+            })?)
         })
         .await??;
         encode(&crate::build_runtime::wire::TreeUploadReply::Staged, 16)
@@ -2087,6 +2091,14 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
         Err(error) if error.is::<NativeServiceBusy>() => {
             (StatusCode::SERVICE_UNAVAILABLE, "native service busy").into_response()
         }
+        Err(error) if error.is::<crate::build_runtime::BlobDestinationError>() => {
+            error!("Native cache {operation} destination failed: {error:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "native cache destination failed",
+            )
+                .into_response()
+        }
         Err(error) if error.is::<NativeLeaseRejected>() => {
             match error.downcast_ref::<NativeLeaseRejected>() {
                 Some(NativeLeaseRejected::Expired) => {
@@ -2104,6 +2116,14 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
                         .into_response()
                 }
             }
+        }
+        Err(error) if operation == "tree_upload" => {
+            error!("Native cache {operation} failed: {error:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "native tree upload failed",
+            )
+                .into_response()
         }
         Err(error) => {
             // Do not return host paths, auth tokens or raw internal metadata
