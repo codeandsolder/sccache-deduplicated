@@ -32,7 +32,7 @@ pub(super) enum CPackagingPolicy {
     ProjectedSourceReplay(Box<crate::build_runtime::CommandSpec>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RustResultPolicy {
     Semantic,
     Exact,

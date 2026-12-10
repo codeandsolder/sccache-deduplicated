@@ -234,6 +234,7 @@ pub struct ParsedArguments {
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 #[derive(Debug, Clone, Default)]
 struct RustDelivery {
+    dep_info: Option<PathBuf>,
     discovery: Vec<u8>,
     success: Vec<u8>,
 }
@@ -1868,7 +1869,13 @@ fn omit_dep_info_target(arguments: &[Argument<ArgData>]) -> bool {
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 impl RustDelivery {
     fn new(parsed: &ParsedArguments, outputs: &[String], artifacts: bool) -> Result<Self> {
-        let mut delivery = Self::default();
+        let mut delivery = Self {
+            dep_info: parsed
+                .dep_info
+                .as_ref()
+                .map(|name| parsed.output_dir.join(name)),
+            ..Self::default()
+        };
         if !artifacts {
             return Ok(delivery);
         }
@@ -5539,6 +5546,11 @@ impl Compilation for RustCompilation {
                 .as_dist_abs(&self.cwd)
                 .context("Rust compiler cwd has no worker mapping")?,
         })
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_caller_outputs(&self) -> Vec<PathBuf> {
+        self.delivery.dep_info.iter().cloned().collect()
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]

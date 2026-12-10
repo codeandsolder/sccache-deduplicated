@@ -1808,6 +1808,25 @@ impl CompilerPlan {
         Ok(generated)
     }
 
+    fn declare_caller_outputs(&mut self, cwd: &Path, outputs: Vec<PathBuf>) -> Result<()> {
+        let coordinates = self
+            .runtime_coordinates
+            .first()
+            .context("missing caller coordinates")?;
+        for path in outputs {
+            let path = cwd.join(path);
+            let parent = path
+                .parent()
+                .context("missing caller output parent")?
+                .canonicalize()?;
+            let name = path.file_name().context("missing caller output name")?;
+            let logical = coordinates.runtime_logical_path(&parent.join(name));
+            self.runtime_private_outputs
+                .insert(BuildPath::new(logical.as_os_str().as_bytes().to_vec())?);
+        }
+        Ok(())
+    }
+
     /// The actual linker command supplies output roles, including implicit
     /// sidecars not reported by rustc's file-names query. These outputs are
     /// newly produced in the worker view, not dependencies on prior delivery.
@@ -2966,6 +2985,7 @@ pub(super) async fn compile(
     let gcov_delivery = compilation.native_gcov_delivery();
     let stdin = compilation.native_stdin();
     let scratch_directories = compilation.native_scratch_directories();
+    let caller_outputs = compilation.native_caller_outputs();
     let delivery = compilation.native_delivery_messages();
     let (requested_mode, &key) = identity;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
@@ -3002,6 +3022,7 @@ pub(super) async fn compile(
                 (native.client.policy.platform, &key),
                 (&native.client.toolchain_digests, Some(&native)),
             )?;
+            plan.declare_caller_outputs(&directory, caller_outputs)?;
             plan.relocate_split_dwarf = relocate_split_dwarf;
             plan.gcov_delivery = gcov_delivery;
             plan.configure_delivery(stdin.as_deref(), early_metadata && split.is_none())?;
@@ -3450,6 +3471,7 @@ mod tests {
         }
         let layout = transformer.fork_layout();
         let platform = ContentId::of(b"test");
+        let caller_outputs = compilation.native_caller_outputs();
         let mut plan = CompilerPlan::prepare(
             remote,
             cwd,
@@ -3459,6 +3481,7 @@ mod tests {
             (platform, &hashed.key),
             (digests, None),
         )?;
+        plan.declare_caller_outputs(cwd, caller_outputs)?;
         if let Some(link) = &replay {
             plan.runtime_private_outputs
                 .extend(link.private_outputs.iter().cloned());

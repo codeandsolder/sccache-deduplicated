@@ -576,6 +576,16 @@ pub trait Compilation: Send {
         Vec::new()
     }
 
+    /// Artifacts delivered by the origin before worker execution, not
+    /// part of the worker input namespace or output collection.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_caller_outputs(&self) -> Vec<PathBuf> {
+        self.outputs()
+            .filter(|output| output.key == "d")
+            .map(|output| output.path)
+            .collect()
+    }
+
     /// Compiler-generated deltas appended to an existing regular file.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_append_files(&self) -> std::collections::BTreeSet<PathBuf> {
