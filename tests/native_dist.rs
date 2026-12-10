@@ -4792,6 +4792,69 @@ fn native_assembler_dependency_contracts() -> Result<()> {
 
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_runtime_dependency_publication_and_replay() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        let compiler = Path::new("/usr/bin/gcc");
+        fs::create_dir(cwd.join("first"))?;
+        fs::create_dir(cwd.join("second"))?;
+        let source = r#"
+void payload(void) {
+    asm volatile (".pushsection .rodata\n.incbin \"blob%c0.bin\"\n.popsection" : : "i"(7));
+}
+"#;
+        fs::write(cwd.join("input.c"), source)?;
+        let args = ["-c", "input.c", "-o", "input.o", "-Wa,-I,first,-I,second"];
+        let object = cwd.join("input.o");
+        let later = cwd.join("second/blob7.bin");
+        let earlier = cwd.join("first/blob7.bin");
+        let run = |payload: &[u8]| -> Result<(String, String)> {
+            let report = action_report(&fixture.run(compiler, &args, None)?)?;
+            let bytes = fs::read(&object)?;
+            assert!(bytes.windows(payload.len()).any(|part| part == payload));
+            fs::remove_file(&object)?;
+            Ok(report)
+        };
+        fs::write(&later, b"later-original-payload")?;
+        let (initial, origin) = run(b"later-original-payload")?;
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            run(b"later-original-payload")?,
+            (initial.clone(), "hit".into())
+        );
+        fs::write(&later, b"later-changed-payload")?;
+        let (modified, origin) = run(b"later-changed-payload")?;
+        assert_ne!(initial, modified);
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            run(b"later-changed-payload")?,
+            (modified.clone(), "hit".into())
+        );
+
+        // Introducing an earlier search candidate must invalidate the receipt
+        // even though the previously selected file's contents have not changed.
+        fs::write(&earlier, b"earlier-shadowing-payload")?;
+        let (shadowed, origin) = run(b"earlier-shadowing-payload")?;
+        assert_ne!(modified, shadowed);
+        assert_eq!(origin, "worker");
+        assert_eq!(run(b"earlier-shadowing-payload")?, (shadowed, "hit".into()));
+
+        fs::remove_file(earlier)?;
+        fs::remove_file(later)?;
+        let missing = fixture.run_raw(compiler, &args, None, |_| {})?;
+        assert_eq!(
+            missing.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&missing.stderr)
+        );
+        assert!(!object.exists());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_driver_wrapper_contracts() -> Result<()> {
     direct_compiler_stages(&[
         (
@@ -6212,8 +6275,11 @@ fn verify_conditional_assembly(fixture: &DirectCompilerFixture<'_>, compiler: &P
         String::from_utf8_lossy(&missing.stderr)
     );
     fs::write(&payload, b"conditional-file-payload")?;
-    let present = action_report(&fixture.run(compiler, &inactive, None)?)?.0;
-    assert_ne!(absent, present);
+    assert_eq!(
+        action_report(&fixture.run(compiler, &inactive, None)?)?,
+        (absent, "hit".into()),
+        "a file in an unexecuted assembler branch is not an input"
+    );
     fs::remove_file(cwd.join("conditional.o"))?;
     fixture.run(compiler, &active, None)?;
     assert!(

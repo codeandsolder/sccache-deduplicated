@@ -3581,8 +3581,8 @@ fn contains_inline_assembler_file_directive(bytes: &[u8]) -> bool {
 /// Literal inline assembler files use the same recursive include graph as
 /// standalone assembly. Unsupported nonliteral templates are explicit errors,
 /// never successful cache entries with an incomplete dependency declaration.
-#[cfg(any(test, all(feature = "dist-client", target_os = "linux")))]
-pub(super) fn inline_assembler_file_dependencies(
+#[cfg(test)]
+fn inline_assembler_file_dependencies(
     bytes: &[u8],
     cwd: &Path,
     include_dirs: &[PathBuf],
@@ -3774,7 +3774,7 @@ fn driver_assembler_include_dirs(
 }
 
 /// Extract the actual assembler's search order from its argument tokens.
-/// Used by both the single-object and compound driver planners.
+/// Used by the legacy single-object planner.
 pub(super) fn assembler_stage_include_dirs<'a>(
     mut args: impl Iterator<Item = &'a [u8]>,
     cwd: &Path,
