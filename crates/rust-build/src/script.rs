@@ -83,9 +83,11 @@ impl ScriptOutput {
         let mut output = Self::default();
         let mut line = Vec::new();
         while let Some(modern) = read_directive(&mut reader, &mut line)? {
-            let line = line.strip_suffix(b"\n").unwrap_or(&line);
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            output.directive(line, modern)?;
+            // Cargo ignores the entire line when its UTF-8 is invalid,
+            // including lines that otherwise look like directives.
+            if let Ok(line) = std::str::from_utf8(&line) {
+                output.directive(line.trim_end(), modern)?;
+            }
         }
         Ok(output)
     }
@@ -165,11 +167,17 @@ impl ScriptOutput {
         Ok(())
     }
 
-    fn directive(&mut self, line: &[u8], modern: bool) -> Result<()> {
-        let line = std::str::from_utf8(line).context("invalid UTF-8 build script directive")?;
+    fn directive(&mut self, line: &str, modern: bool) -> Result<()> {
         let (key, value) = line
             .split_once('=')
             .context("build script directive lacks '='")?;
+        // Cargo reserves only the legacy directives that existed before
+        // cargo::KEY=VALUE. The newer metadata and error names in cargo:
+        // syntax are ordinary dependency metadata, not instructions.
+        if !modern && matches!(key, "metadata" | "error") {
+            self.metadata.insert(key.into(), value.into());
+            return Ok(());
+        }
         if let Some(scope) = LinkScope::directive(key) {
             self.links
                 .push(LinkDirective::Argument(scope, value.into()));
@@ -217,10 +225,65 @@ impl ScriptOutput {
     }
 }
 
+// Cargo trims Unicode whitespace before recognizing a directive. Scan
+// padding in place and decode only one non-ASCII scalar at a time, so even
+// an arbitrarily long ordinary diagnostic or whitespace-only line requires
+// no line-sized allocation.
+fn seek_directive_start(reader: &mut impl BufRead) -> Result<bool> {
+    loop {
+        let bytes = reader.fill_buf()?;
+        let Some(&first) = bytes.first() else {
+            return Ok(false);
+        };
+        let padding = bytes
+            .iter()
+            .take_while(|&&byte| byte.is_ascii() && char::from(byte).is_whitespace())
+            .count();
+        if padding != 0 {
+            reader.consume(padding);
+            continue;
+        }
+        if first.is_ascii() {
+            return Ok(true);
+        }
+        if !consume_unicode_padding(reader, first)? {
+            // A non-whitespace scalar or invalid UTF-8 before the prefix
+            // makes this an ordinary line. Do not retain it.
+            reader.skip_until(b'\n')?;
+        }
+    }
+}
+
+fn consume_unicode_padding(reader: &mut impl BufRead, first: u8) -> Result<bool> {
+    let width = match first {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return Ok(false),
+    };
+    let mut encoded = [0; 4];
+    encoded[0] = first;
+    reader.consume(1);
+    for slot in &mut encoded[1..width] {
+        let Some(&byte) = reader.fill_buf()?.first() else {
+            return Ok(false);
+        };
+        if byte & 0xc0 != 0x80 {
+            // Leave an invalid continuation (particularly LF) unread, so
+            // skipping this line cannot consume the next valid directive.
+            return Ok(false);
+        }
+        *slot = byte;
+        reader.consume(1);
+    }
+    Ok(std::str::from_utf8(&encoded[..width])
+        .is_ok_and(|text| text.chars().all(char::is_whitespace)))
+}
+
 // The only retained line is a directive. Ordinary diagnostics can be very
 // large, even without line breaks; skip them directly from the reader buffer.
 fn read_directive(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Option<bool>> {
-    loop {
+    while seek_directive_start(reader)? {
         let mut prefix = b"cargo:".as_slice();
         while !prefix.is_empty() {
             let bytes = reader.fill_buf()?;
@@ -246,6 +309,7 @@ fn read_directive(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Optio
         reader.read_until(b'\n', line)?;
         return Ok(Some(modern));
     }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -346,7 +410,36 @@ token = "metadata"
                 matches!(result.links.as_slice(), [LinkDirective::Library(a), LinkDirective::Search(b), LinkDirective::Library(c)] if a == "foo" && b == "native=/a" && c == "bar")
             );
         }
-        assert!(ScriptOutput::parse(b"cargo::rustc-env=TOKEN=\xff").is_err());
+        assert!(
+            ScriptOutput::parse(b"cargo::rustc-env=TOKEN=\xff")?
+                .env
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn directive_syntax_matches_cargo_trimming_and_legacy_metadata() -> Result<()> {
+        // Cargo 1.102.0 (39eba940b) trims each UTF-8 line, ignores
+        // malformed UTF-8, and reserves error/metadata only in cargo::.
+        let mut bytes = "\t\u{2003}\u{a0}cargo::rustc-env=TOKEN=  keep leading \u{2002}\r\n"
+            .as_bytes()
+            .to_vec();
+        bytes.extend_from_slice(b"cargo:metadata=legacy=value\ncargo:error=ordinary metadata\n");
+        bytes.extend_from_slice(b"cargo::metadata=modern=a=b\n");
+        bytes.extend_from_slice(b"cargo::rustc-env=BAD=\xff\n\xe2\ncargo::rustc-env=AFTER=ok\n");
+        for capacity in 1..=16 {
+            let result =
+                ScriptOutput::parse_reader(BufReader::with_capacity(capacity, bytes.as_slice()))?;
+            assert_eq!(result.env["TOKEN"], "  keep leading");
+            assert_eq!(result.env["AFTER"], "ok");
+            assert!(!result.env.contains_key("BAD"));
+            assert_eq!(result.metadata["metadata"], "legacy=value");
+            assert_eq!(result.metadata["error"], "ordinary metadata");
+            assert_eq!(result.metadata["modern"], "a=b");
+        }
+        assert!(ScriptOutput::parse(b"cargo::error=broken").is_err());
+        assert!(ScriptOutput::parse(b"cargo::unknown=broken").is_err());
         Ok(())
     }
 
