@@ -3998,7 +3998,10 @@ fn verify_native_absolute_dwo_relocation(fixture: &mut WarmDistFixture) -> anyho
             for compression in ["none", "zlib"] {
                 let compression_option = format!("-gz={compression}");
                 zero_stats();
-                for root in ["first", "second"] {
+                for (root, object_directory) in [
+                    ("first", "build/objects/first"),
+                    ("second", "different/deep/objects/second"),
+                ] {
                     let cwd = case
                         .root
                         .path()
@@ -4006,12 +4009,13 @@ fn verify_native_absolute_dwo_relocation(fixture: &mut WarmDistFixture) -> anyho
                         .join(version)
                         .join(&compression_option)
                         .join(root);
-                    fs::create_dir_all(&cwd)?;
+                    fs::create_dir_all(cwd.join(object_directory))?;
+                    fs::create_dir_all(cwd.join("delivery/bin"))?;
                     fs::write(
                         cwd.join("unit.c"),
-                        "struct payload { int value; }; int main(void) { struct payload item = {42}; return item.value != 42; }\n",
+                        "struct payload { int value; };\nint main(void) {\n    struct payload item = {42};\n    return item.value != 42;\n}\n",
                     )?;
-                    let output = cwd.join("unit.o");
+                    let output = cwd.join(object_directory).join("unit.o");
                     let dwo = output.with_extension("dwo");
                     sccache_command()
                         .arg(&compiler)
@@ -4029,7 +4033,7 @@ fn verify_native_absolute_dwo_relocation(fixture: &mut WarmDistFixture) -> anyho
                         .arg(&output)
                         .assert()
                         .success();
-                    let executable = cwd.join("unit");
+                    let executable = cwd.join("delivery/bin/unit");
                     Command::new(&compiler)
                         .arg(&output)
                         .arg("-o")
@@ -4056,13 +4060,25 @@ fn verify_native_absolute_dwo_relocation(fixture: &mut WarmDistFixture) -> anyho
                         .current_dir(case.root.path())
                         .args(["-nx", "-batch"])
                         .arg(&executable)
-                        .args(["-ex", "ptype struct payload"])
+                        .args([
+                            "-ex",
+                            "set disable-randomization off",
+                            "-ex",
+                            "start",
+                            "-ex",
+                            "next",
+                            "-ex",
+                            "ptype item",
+                            "-ex",
+                            "print item.value",
+                        ])
                         .output()?;
                     assert!(
                         debugger.status.success()
                             && String::from_utf8_lossy(&debugger.stdout).contains("struct payload")
-                            && String::from_utf8_lossy(&debugger.stdout).contains("int value;"),
-                        "missing split debug type for {compiler:?} {version} {compression} {root}: {}\n{}",
+                            && String::from_utf8_lossy(&debugger.stdout).contains("int value;")
+                            && String::from_utf8_lossy(&debugger.stdout).contains("$1 = 42"),
+                        "missing split debug local variable for {compiler:?} {version} {compression} {root}: {}\n{}",
                         String::from_utf8_lossy(&debugger.stdout),
                         String::from_utf8_lossy(&debugger.stderr)
                     );
