@@ -1,8 +1,11 @@
 //! COFF linker grammar is independent of GNU ld, even on a Unix host.
 use super::{LinkClosure, LinkerSearch};
+use crate::compiler::response_files::ResponseBudget;
+
+mod dependencies;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::{OsStr, OsString},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -23,6 +26,7 @@ enum Flag {
 /// itself request a symbol database.
 #[derive(Default)]
 struct PdbInputs {
+    debug: bool,
     enabled: bool,
     destination: Option<PathBuf>,
     natvis: BTreeSet<PathBuf>,
@@ -66,6 +70,13 @@ struct CoffInputs {
 fn split_once(bytes: &[u8], separator: u8) -> Option<(&[u8], &[u8])> {
     let index = bytes.iter().position(|byte| *byte == separator)?;
     Some((&bytes[..index], &bytes[index + 1..]))
+}
+
+fn joined_option_parts(argument: &[u8]) -> Option<(&[u8], &[u8])> {
+    let option = argument
+        .strip_prefix(b"/")
+        .or_else(|| argument.strip_prefix(b"-"))?;
+    split_once(option.strip_prefix(b"?").unwrap_or(option), b':')
 }
 
 fn path(value: &[u8]) -> PathBuf {
@@ -265,12 +276,16 @@ impl CoffInputs {
     fn debug_modes(&mut self, value: &[u8]) {
         for mode in value.split(|byte| *byte == b',') {
             if mode.eq_ignore_ascii_case(b"none") {
+                self.pdb.debug = false;
                 self.pdb.enabled = false;
             } else if [b"full".as_slice(), b"ghash", b"noghash", b"fastlink"]
                 .iter()
                 .any(|kind| mode.eq_ignore_ascii_case(kind))
             {
+                self.pdb.debug = true;
                 self.pdb.enabled = true;
+            } else if mode.eq_ignore_ascii_case(b"dwarf") {
+                self.pdb.debug = true;
             }
         }
     }
@@ -282,7 +297,7 @@ impl CoffInputs {
             b"lldmingw" => self.set(Flag::Mingw, true),
             b"dll" => self.set(Flag::Dll, true),
             b"driver" => self.set(Flag::Driver, true),
-            b"debug" => self.pdb.enabled = true,
+            b"debug" => self.debug_modes(b"full"),
             b"manifest" => self.set(Flag::Manifest, true),
             b"map" | b"lldmap" => {
                 let name = String::from_utf8_lossy(name).into_owned();
@@ -303,34 +318,28 @@ impl CoffInputs {
         physical: &dyn Fn(&Path) -> Result<PathBuf>,
         closure: &mut LinkClosure,
     ) -> Result<Vec<PathBuf>> {
-        let mut search = vec![cwd.to_owned()];
-        search.extend(self.search.iter().map(|directory| cwd.join(directory)));
-        search.extend(
-            configuration
-                .default_paths
-                .iter()
-                .map(|directory| cwd.join(directory)),
-        );
-        if !self.flags.contains(&Flag::IgnoreEnvironment) && !self.flags.contains(&Flag::Mingw) {
-            search.extend(
-                configuration
-                    .coff_library_path
-                    .iter()
-                    .map(|directory| cwd.join(directory)),
-            );
+        let mut search = vec![PathBuf::new()];
+        search.extend(self.search.iter().cloned());
+        if !self.flags.contains(&Flag::Mingw) {
+            search.extend(configuration.default_paths.iter().cloned());
+            if !self.flags.contains(&Flag::IgnoreEnvironment) {
+                search.extend(configuration.coff_library_path.iter().cloned());
+            }
         }
         for directory in search.iter().skip(1) {
-            if physical(directory)?.is_dir() {
-                closure.directories.insert(directory.clone());
+            closure.paths.observe(cwd, directory);
+            let resolved = cwd.join(directory);
+            if physical(&resolved)?.is_dir() {
+                closure.directories.insert(resolved);
             }
         }
         Ok(search)
     }
 
-    fn output_paths(mut self, cwd: &Path) -> Result<BTreeSet<PathBuf>> {
-        let primary = self
-            .outputs
-            .remove("out")
+    fn primary_output(&self) -> Result<PathBuf> {
+        self.outputs
+            .get("out")
+            .cloned()
             .filter(|path| !path.as_os_str().is_empty())
             .or_else(|| {
                 self.files
@@ -346,7 +355,12 @@ impl CoffInputs {
                         })
                     })
             })
-            .context("COFF linker has no output or positional input")?;
+            .context("COFF linker has no output or positional input")
+    }
+
+    fn output_paths(mut self, cwd: &Path) -> Result<BTreeSet<PathBuf>> {
+        let primary = self.primary_output()?;
+        self.outputs.remove("out");
         for name in self.default_maps {
             self.outputs.insert(
                 name.clone(),
@@ -412,21 +426,33 @@ fn boolean_flag(name: &[u8]) -> bool {
     contains_name(BOOLEAN_OPTIONS, name)
 }
 
-pub(super) fn discover(
-    words: Vec<OsString>,
-    cwd: &Path,
-    configuration: &LinkerSearch,
-    response_files: BTreeSet<PathBuf>,
-    physical: &dyn Fn(&Path) -> Result<PathBuf>,
-    virtual_file: &dyn Fn(&Path) -> bool,
-) -> Result<LinkClosure> {
-    let mut plan = CoffInputs::parse(words)?;
-    let mut closure = LinkClosure::default();
-    let exists = |path: &Path| -> Result<bool> {
-        if virtual_file(path) {
+/// A library selected by a lazy archive member may never actually be
+/// loaded. Capture all present candidate inputs without making an absent
+/// inactive member a discovery error. The real linker remains the authority
+/// for extraction order, symbol resolution, and missing-library diagnostics.
+struct Resolver<'a> {
+    cwd: &'a Path,
+    physical: &'a dyn Fn(&Path) -> Result<PathBuf>,
+    virtual_file: &'a dyn Fn(&Path) -> bool,
+    search: Vec<PathBuf>,
+    excluded: BTreeSet<Vec<u8>>,
+    no_default_libraries: bool,
+    mingw: bool,
+    debug: bool,
+    primary: PathBuf,
+    closure: LinkClosure,
+    pending: VecDeque<(PathBuf, bool)>,
+    visited: BTreeSet<PathBuf>,
+    budget: ResponseBudget,
+}
+
+impl Resolver<'_> {
+    fn exists(&self, path: &Path) -> Result<bool> {
+        let path = self.cwd.join(path);
+        if (self.virtual_file)(&path) {
             return Ok(true);
         }
-        match physical(path)?.metadata() {
+        match (self.physical)(&path)?.metadata() {
             Ok(metadata) => Ok(metadata.is_file()),
             Err(error)
                 if matches!(
@@ -438,81 +464,181 @@ pub(super) fn discover(
             }
             Err(error) => Err(error.into()),
         }
-    };
-    let search = plan.search_paths(cwd, configuration, physical, &mut closure)?;
-    // COFF searches each directory for both the exact name and the implied
-    // .obj spelling before considering the next directory.
-    let find = |name: &Path| -> Result<PathBuf> {
+    }
+
+    // LLD tries the exact name and the implied .obj spelling in each
+    // search directory, including the empty (relative cwd) entry.
+    fn find(&self, name: &Path) -> Result<PathBuf> {
         if name.is_absolute() {
             return Ok(name.to_owned());
         }
-        for directory in &search {
+        for directory in &self.search {
             let candidate = directory.join(name);
-            if exists(&candidate)? {
+            if self.exists(&candidate)? {
                 return Ok(candidate);
             }
             if !name.as_os_str().as_bytes().contains(&b'.') {
                 let candidate = candidate.with_extension("obj");
-                if exists(&candidate)? {
+                if self.exists(&candidate)? {
                     return Ok(candidate);
                 }
             }
         }
-        Ok(cwd.join(name))
-    };
-    let find_library = |name: &Path| -> Result<PathBuf> {
-        let candidate = find(name)?;
-        if plan.flags.contains(&Flag::Mingw)
+        Ok(name.to_owned())
+    }
+
+    fn find_library(&self, name: &Path) -> Result<PathBuf> {
+        let candidate = self.find(name)?;
+        if self.mingw
+            && candidate == name
             && !name.as_os_str().as_bytes().contains(&b'/')
             && !name.as_os_str().as_bytes().contains(&b'\\')
-            && !exists(&candidate)?
         {
             let mut alternate = OsString::from("lib");
             alternate.push(name.with_extension("a"));
-            return find(Path::new(&alternate));
+            return self.find(Path::new(&alternate));
         }
         Ok(candidate)
-    };
-    let record = |closure: &mut LinkClosure, file: PathBuf| -> Result<()> {
-        if !virtual_file(&file) {
-            ensure!(exists(&file)?, "missing linker input {}", file.display());
-            closure.files.insert(file.clone());
-            // COFF resources, .def files, and archives are opaque bytes, not
-            // GNU linker scripts. Preserve their original serialization.
-            closure.opaque_files.insert(file);
-        }
-        Ok(())
-    };
-    for file in response_files
-        .into_iter()
-        .chain(std::mem::take(&mut plan.direct_files))
-        .chain(plan.pdb.sources())
-    {
-        record(&mut closure, cwd.join(file))?;
     }
-    for file in &plan.files {
-        record(&mut closure, find(file)?)?;
-    }
-    if !plan.flags.contains(&Flag::NoDefaultLibraries) {
-        let excluded = plan
-            .excluded_libraries
-            .iter()
-            .map(|name| {
-                Ok(find_library(name)?
-                    .as_os_str()
-                    .as_bytes()
-                    .to_ascii_lowercase())
-            })
-            .collect::<Result<BTreeSet<_>>>()?;
-        for name in &plan.default_libraries {
-            let file = find_library(name)?;
-            if !excluded.contains(&file.as_os_str().as_bytes().to_ascii_lowercase()) {
-                record(&mut closure, file)?;
+
+    fn queue_library(&mut self, name: &Path) -> Result<()> {
+        if !self.no_default_libraries {
+            let file = self.find_library(name)?;
+            if !self
+                .excluded
+                .contains(&file.as_os_str().as_bytes().to_ascii_lowercase())
+            {
+                self.pending.push_back((file, false));
             }
         }
+        Ok(())
     }
-    closure.outputs = plan.output_paths(cwd)?;
-    Ok(closure)
+
+    fn record(&mut self, path: &Path, required: bool) -> Result<Option<PathBuf>> {
+        self.closure.paths.observe(self.cwd, path);
+        let resolved = self.cwd.join(path);
+        if (self.virtual_file)(&resolved) {
+            self.closure.paths.opaque = true;
+            return Ok(None);
+        }
+        if !self.exists(path)? {
+            ensure!(!required, "missing linker input {}", resolved.display());
+            return Ok(None);
+        }
+        self.closure.files.insert(resolved.clone());
+        Ok(Some(resolved))
+    }
+
+    fn record_opaque(&mut self, path: &Path, required: bool) -> Result<()> {
+        if let Some(resolved) = self.record(path, required)? {
+            self.closure.opaque_files.insert(resolved);
+        }
+        Ok(())
+    }
+
+    /// The original type-server path is tried first, then its Windows
+    /// basename beside the dependent object/archive, then beside the PE.
+    /// A missing type server is a linker diagnostic, not a discovery error.
+    fn type_server(&mut self, path: &Path, dependent: &Path) -> Result<()> {
+        let name = path
+            .as_os_str()
+            .as_bytes()
+            .rsplit(|byte| matches!(byte, b'/' | b'\\'))
+            .next()
+            .context("missing PDB name")?;
+        let name = OsStr::from_bytes(name);
+        let beside = |file: &Path| file.parent().unwrap_or_else(|| Path::new("")).join(name);
+        for candidate in [path.to_owned(), beside(dependent), beside(&self.primary)] {
+            if self.record(&candidate, false)?.is_some() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_pending(&mut self) -> Result<()> {
+        while let Some((path, required)) = self.pending.pop_front() {
+            let Some(resolved) = self.record(&path, required)? else {
+                continue;
+            };
+            if !self.visited.insert(resolved.clone()) {
+                continue;
+            }
+            self.budget.charge_argument(resolved.as_os_str())?;
+            let physical = (self.physical)(&resolved)?;
+            let inputs = dependencies::Dependencies::read(&physical, self.debug, &mut self.budget)?;
+            if inputs.opaque {
+                self.closure.opaque_files.insert(resolved);
+            }
+            for library in inputs.libraries {
+                self.queue_library(&library)?;
+            }
+            for server in inputs.type_servers {
+                self.type_server(&server, &path)?;
+            }
+            if let Some(parent) = path.parent() {
+                for member in inputs.thin_members {
+                    self.pending.push_back((parent.join(member), false));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn discover(
+    words: Vec<OsString>,
+    cwd: &Path,
+    configuration: &LinkerSearch,
+    response_files: BTreeSet<PathBuf>,
+    physical: &dyn Fn(&Path) -> Result<PathBuf>,
+    virtual_file: &dyn Fn(&Path) -> bool,
+) -> Result<LinkClosure> {
+    let mut plan = CoffInputs::parse(words)?;
+    let mut closure = LinkClosure::default();
+    let search = plan.search_paths(cwd, configuration, physical, &mut closure)?;
+    let mut resolver = Resolver {
+        cwd,
+        physical,
+        virtual_file,
+        search,
+        excluded: BTreeSet::new(),
+        no_default_libraries: plan.flags.contains(&Flag::NoDefaultLibraries),
+        mingw: plan.flags.contains(&Flag::Mingw),
+        debug: plan.pdb.debug,
+        primary: plan.primary_output()?,
+        closure,
+        pending: VecDeque::new(),
+        visited: BTreeSet::new(),
+        budget: ResponseBudget::default(),
+    };
+    for file in response_files {
+        // The driver already captured the exact response bytes.
+        resolver.closure.opaque_files.insert(file.clone());
+        resolver.closure.files.insert(file);
+    }
+    for file in std::mem::take(&mut plan.direct_files) {
+        resolver.record_opaque(&file, true)?;
+    }
+    for file in plan.pdb.sources() {
+        // LLD warns and continues when an injected PDB source is absent.
+        resolver.record(&file, false)?;
+    }
+    for name in &plan.excluded_libraries {
+        let file = resolver.find_library(name)?;
+        resolver
+            .excluded
+            .insert(file.as_os_str().as_bytes().to_ascii_lowercase());
+    }
+    for file in &plan.files {
+        resolver.pending.push_back((resolver.find(file)?, true));
+    }
+    for name in &plan.default_libraries {
+        resolver.queue_library(name)?;
+    }
+    resolver.scan_pending()?;
+    resolver.closure.outputs = plan.output_paths(cwd)?;
+    Ok(resolver.closure)
 }
 
 #[cfg(test)]

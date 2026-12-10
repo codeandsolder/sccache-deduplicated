@@ -3663,6 +3663,128 @@ fn verify_coff_debug_disabled(compiler: &Path, cwd: &Path) -> anyhow::Result<()>
     Ok(())
 }
 
+#[test]
+#[serial]
+fn test_system_native_coff_input_closure() -> anyhow::Result<()> {
+    run_warm_regressions(&[("COFF transitive inputs", verify_coff_input_closure)])
+}
+
+fn compile_coff_fixture(compiler: &Path, cwd: &Path, source: &str, output: &str) {
+    sccache_command()
+        .arg(compiler)
+        .current_dir(cwd)
+        .args([
+            "--target=x86_64-pc-windows-msvc",
+            "-g",
+            "-O2",
+            "-c",
+            source,
+            "-o",
+            output,
+        ])
+        .assert()
+        .success();
+}
+
+fn coff_closure_link(compiler: &Path, cwd: &Path) -> Command {
+    let mut command = sccache_command();
+    command
+        .arg(compiler)
+        .current_dir(cwd)
+        .env("LIB", "libraries")
+        .args([
+            "--target=x86_64-pc-windows-msvc",
+            "-fuse-ld=lld",
+            "-nostdlib",
+            "-Wl,/entry:f,/subsystem:console,/debug,/pdbaltpath:%_PDB%,/pdbsourcepath:/canonical",
+            "-Xlinker",
+            "/libpath:libraries",
+            "-o",
+            "unit.exe",
+            "objects/entry.lib",
+        ]);
+    command
+}
+
+fn verify_coff_input_closure(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    let ar = which("llvm-ar")?;
+    fs::create_dir_all(cwd.join("objects"))?;
+    fs::create_dir_all(cwd.join("libraries"))?;
+    for (name, source) in [
+        (
+            "entry",
+            "#pragma comment(lib, \"support one.lib\")\nextern int dep(void); int f(void) { return dep(); }",
+        ),
+        (
+            "dep",
+            "#pragma comment(lib, \"tail\")\nextern int tail(void); int dep(void) { return tail(); }",
+        ),
+        (
+            "unused",
+            "#pragma comment(lib, \"absent\")\nint unused(void) { return 13; }",
+        ),
+        ("tail", "int tail(void) { return 7; }"),
+    ] {
+        let input = format!("{name}.c");
+        fs::write(cwd.join(&input), source)?;
+        compile_coff_fixture(&compiler, cwd, &input, &format!("objects/{name}.obj"));
+    }
+    Command::new(&ar)
+        .current_dir(cwd)
+        .args(["crT", "objects/entry.lib", "objects/entry.obj"])
+        .assert()
+        .success();
+    Command::new(&ar)
+        .current_dir(cwd)
+        .args([
+            "cr",
+            "libraries/support one.lib",
+            "objects/dep.obj",
+            "objects/unused.obj",
+        ])
+        .assert()
+        .success();
+    Command::new(&ar)
+        .current_dir(cwd)
+        .args(["cr", "libraries/tail.lib", "objects/tail.obj"])
+        .assert()
+        .success();
+    zero_stats();
+    coff_closure_link(&compiler, cwd).assert().success();
+    let original = fs::read(cwd.join("unit.exe"))?;
+    verify_pe_pdb(&original, &cwd.join("unit.pdb"), Path::new("unit.pdb"))?;
+    fs::remove_file(cwd.join("unit.exe"))?;
+    fs::remove_file(cwd.join("unit.pdb"))?;
+    coff_closure_link(&compiler, cwd).assert().success();
+    assert_eq!(original, fs::read(cwd.join("unit.exe"))?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+    });
+    fs::write(cwd.join("tail.c"), "int tail(void) { return 9; }")?;
+    compile_coff_fixture(&compiler, cwd, "tail.c", "objects/tail.obj");
+    Command::new(&ar)
+        .current_dir(cwd)
+        .args(["cr", "libraries/tail.lib", "objects/tail.obj"])
+        .assert()
+        .success();
+    zero_stats();
+    coff_closure_link(&compiler, cwd).assert().success();
+    let changed = fs::read(cwd.join("unit.exe"))?;
+    assert_ne!(original, changed);
+    verify_pe_pdb(&changed, &cwd.join("unit.pdb"), Path::new("unit.pdb"))?;
+    get_stats(|info| assert_eq!(1, info.stats.cache_misses.all()));
+    fs::remove_file(cwd.join("libraries/tail.lib"))?;
+    coff_closure_link(&compiler, cwd)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("tail.lib"));
+    Ok(())
+}
+
 fn verify_native_coff_link_delivery(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     let compiler = which("clang")?;
