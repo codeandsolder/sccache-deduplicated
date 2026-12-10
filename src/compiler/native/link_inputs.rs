@@ -860,7 +860,7 @@ impl LinkInputs {
         };
         let independent = driver
             .response_files
-            .iter()
+            .keys()
             .chain(&driver.compilation.inputs)
             .chain(&driver.discovery.opened_files)
             .chain(&driver.discovery.executed_files)
@@ -959,10 +959,11 @@ impl LinkInputs {
         generated: &dyn Fn(&Path) -> bool,
     ) -> Result<closure::LinkClosure> {
         if driver.links {
-            closure::LinkClosure::discover(
+            closure::LinkClosure::discover_prepared(
                 driver.arguments.clone(),
                 &capture.cwd,
                 search,
+                driver.response_files.keys().cloned().collect(),
                 &|path| self.physical(path),
                 generated,
             )
@@ -1306,10 +1307,17 @@ impl LinkInputs {
                 inputs.add_dir(&physical)?;
             }
         }
-        for file in closure
-            .files
+        let mut files = closure.files;
+        for (file, bytes) in driver.response_files {
+            files.remove(&file);
+            if !generated(&file) && !closure.outputs.contains(&file) {
+                // Package the exact response bytes used to discover inputs,
+                // not a later read of the same pathname.
+                inputs.add_file_bytes(&self.physical(&file)?, bytes)?;
+            }
+        }
+        for file in files
             .into_iter()
-            .chain(driver.response_files)
             .chain(driver.compilation.inputs)
             .chain(driver.discovery.files)
             .chain(driver.discovery.executed_files)
