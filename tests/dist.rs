@@ -1,4 +1,5 @@
 #![cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+#![recursion_limit = "256"]
 
 extern crate assert_cmd;
 extern crate log;
