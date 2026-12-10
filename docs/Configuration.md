@@ -100,6 +100,8 @@ The defaults favor rapid failure detection without expiring owned work:
   seconds. Lease renewal is independent of this freshness test.
 - Advisory routing/package probes are subsecond or low-single-digit seconds.
   Actual transfers have progress-based idle timers and cost-dependent budgets.
+  Both measured and unmeasured peer response-header budgets obey
+  `peer_header_min_ms` and `peer_header_max_ms`, subject to the remaining action deadline.
 - Native action lifetime defaults to 3600 seconds; worker execution defaults to
   2700 seconds. Worker authorization, staging and publication have separate
   30-second, 15-minute and five-minute caps. A client action can expire earlier.
