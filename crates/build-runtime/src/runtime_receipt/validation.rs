@@ -435,13 +435,8 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         outcome: &LookupOutcome,
     ) -> Result<()> {
         let policy = lookup_policy(kind)?;
-        let creation = matches!(
-            outcome,
-            LookupOutcome::Success {
-                resolved: Some(_),
-                ..
-            }
-        ) && matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0);
+        let creation =
+            matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0);
         let observed = self.lookup_with_creation(path, policy, creation)?;
         // An open may supply file bytes (including via a later mmap).
         // O_PATH and metadata/access probes can only consume inode
@@ -504,6 +499,56 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         }
     }
 
+    fn failed_mutation(
+        &mut self,
+        path: &ObservedPath,
+        target: Option<&ObservedPath>,
+        kind: &MutationKind,
+        errno: i32,
+    ) -> Result<()> {
+        let creates_path = matches!(
+            kind,
+            MutationKind::CreateDirectory
+                | MutationKind::CreateNode { .. }
+                | MutationKind::Symlink { .. }
+        );
+        let lookup = self.lookup_with_creation(
+            path,
+            ResolutionPolicy::ordinary(mutation_follows(kind)),
+            creates_path,
+        )?;
+        if let Some(target) = target {
+            // A failed output allocation still checks the caller for
+            // shadowing, but its final destination name is not an
+            // independent negative search. In particular a cross-mount
+            // hardlink can fail before the compiler copies the same
+            // bytes to a freshly allocated output.
+            let creates_target = match kind {
+                MutationKind::Hardlink { .. } => true,
+                MutationKind::Rename { flags } => flags & u64::from(libc::RENAME_EXCHANGE) == 0,
+                _ => false,
+            };
+            self.lookup_with_creation(target, ResolutionPolicy::ordinary(false), creates_target)?;
+        }
+        // Mutation errors may depend on both operands and write policy;
+        // the immutable root, recorded predecessors and operation
+        // semantics establish those outcomes. Check source absence
+        // where the kernel must resolve it.
+        if errno == libc::ENOENT && target.is_none() && !creates_path {
+            ensure!(
+                matches!(
+                    lookup,
+                    NamespaceLookup::Failed {
+                        reason: LookupFailure::Absent,
+                        ..
+                    }
+                ),
+                "mutation ENOENT contradicts admitted topology"
+            );
+        }
+        Ok(())
+    }
+
     fn mutation(
         &mut self,
         path: &ObservedPath,
@@ -512,59 +557,7 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         outcome: &LookupOutcome,
     ) -> Result<()> {
         if let LookupOutcome::Error(errno) = outcome {
-            let creates_path = matches!(
-                kind,
-                MutationKind::CreateDirectory
-                    | MutationKind::CreateNode { .. }
-                    | MutationKind::Symlink { .. }
-            );
-            let lookup = self.lookup_with_creation(
-                path,
-                ResolutionPolicy::ordinary(mutation_follows(kind)),
-                creates_path,
-            )?;
-            if let Some(target) = target {
-                // A failed output allocation still checks the caller for
-                // shadowing, but its final destination name is not an
-                // independent negative search. In particular a cross-mount
-                // hardlink can fail before the compiler copies the same
-                // bytes to a freshly allocated output.
-                let creates_target = match kind {
-                    MutationKind::Hardlink { .. } => true,
-                    MutationKind::Rename { flags } => flags & u64::from(libc::RENAME_EXCHANGE) == 0,
-                    _ => false,
-                };
-                self.lookup_with_creation(
-                    target,
-                    ResolutionPolicy::ordinary(false),
-                    creates_target,
-                )?;
-            }
-            // Mutation errors may depend on both operands and write policy;
-            // the immutable root, recorded predecessors and operation
-            // semantics establish those outcomes. Check source absence
-            // where the kernel must resolve it.
-            if *errno == libc::ENOENT
-                && target.is_none()
-                && !matches!(
-                    kind,
-                    MutationKind::CreateDirectory
-                        | MutationKind::CreateNode { .. }
-                        | MutationKind::Symlink { .. }
-                )
-            {
-                ensure!(
-                    matches!(
-                        lookup,
-                        NamespaceLookup::Failed {
-                            reason: LookupFailure::Absent,
-                            ..
-                        }
-                    ),
-                    "mutation ENOENT contradicts admitted topology"
-                );
-            }
-            return Ok(());
+            return self.failed_mutation(path, target, kind, *errno);
         }
         match kind {
             MutationKind::CreateDirectory => {
@@ -1455,6 +1448,72 @@ mod tests {
         assert_eq!(verify(&mut caller, &first)?, Validation::Retry);
         Ok(())
     }
+    #[test]
+    fn failed_allocations_preserve_required_source_and_parent_absence() -> Result<()> {
+        let manifest = baseline()?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let verify = |observation| {
+            reconcile(
+                &ns,
+                &mut Caller::default(),
+                &receipt(vec![observation])?,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            )
+        };
+        let open_output = |name| {
+            open(
+                name,
+                libc::O_CREAT | libc::O_WRONLY,
+                LookupOutcome::Error(libc::EACCES),
+            )
+        };
+        assert_eq!(
+            verify(open_output(b"/src/output-a")?)?,
+            verify(open_output(b"/src/output-b")?)?,
+        );
+        let mutate = |source, target, kind, errno| -> Result<_> {
+            Ok(RuntimeObservation::Mutation {
+                path: operand(source)?,
+                target: Some(operand(target)?),
+                kind,
+                outcome: LookupOutcome::Error(errno),
+                kernel_entries: BTreeMap::new(),
+            })
+        };
+        let link = |source, target| {
+            mutate(
+                source,
+                target,
+                MutationKind::Hardlink { flags: 0 },
+                libc::ENOENT,
+            )
+        };
+        assert_ne!(
+            verify(link(b"/lib/selected", b"/src/missing-a/output")?)?,
+            verify(link(b"/lib/selected", b"/src/missing-b/output")?)?,
+        );
+        assert_ne!(
+            verify(link(b"/lib/missing-a", b"/src/output")?)?,
+            verify(link(b"/lib/missing-b", b"/src/output")?)?,
+        );
+        let exchange = |target| {
+            mutate(
+                b"/lib/selected",
+                target,
+                MutationKind::Rename {
+                    flags: u64::from(libc::RENAME_EXCHANGE),
+                },
+                libc::ENOENT,
+            )
+        };
+        assert_ne!(
+            verify(exchange(b"/src/missing-a")?)?,
+            verify(exchange(b"/src/missing-b")?)?,
+        );
+        Ok(())
+    }
+
     #[test]
     fn failed_cross_mount_allocation_rechecks_destination_without_keying_its_name() -> Result<()> {
         let manifest = baseline()?;
