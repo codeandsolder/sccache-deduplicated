@@ -1,9 +1,10 @@
-use std::io;
-use std::process::Command;
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    io,
+    process::Command,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
-use futures::StreamExt;
-use futures::channel::mpsc;
 use futures::channel::oneshot;
 
 use crate::errors::{Context, Result, anyhow};
@@ -33,11 +34,92 @@ use crate::errors::{Context, Result, anyhow};
 // every inherited descriptor when the server detaches; see
 // `util::close_inherited_fds`.
 
+type TokenResult = io::Result<jobserver::Acquired>;
+type TokenReceiver = oneshot::Receiver<TokenResult>;
+
+#[derive(Default)]
+struct PendingState {
+    next_id: u64,
+    outstanding: usize,
+    waiters: BTreeMap<u64, oneshot::Sender<TokenResult>>,
+}
+
+#[derive(Default)]
+struct Pending(Mutex<PendingState>);
+
+impl Pending {
+    fn lock(&self) -> MutexGuard<'_, PendingState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn register(
+        &self,
+        helper: &jobserver::HelperThread,
+    ) -> Result<(Registration<'_>, TokenReceiver)> {
+        let (sender, receiver) = oneshot::channel();
+        let (id, request) = {
+            let mut state = self.lock();
+            let id = state.next_id;
+            state.next_id = id
+                .checked_add(1)
+                .context("jobserver request identity exhausted")?;
+            state.waiters.insert(id, sender);
+            // The upstream helper cannot retract a blocking token request.
+            // Reuse already outstanding work whenever a waiter cancelled,
+            // rather than adding one request for every abandoned future.
+            let request = state.outstanding < state.waiters.len();
+            if request {
+                state.outstanding += 1;
+            }
+            (id, request)
+        };
+        if request {
+            helper.request_token();
+        }
+        Ok((Registration { pending: self, id }, receiver))
+    }
+
+    fn deliver(&self, mut token: TokenResult) {
+        let mut next = {
+            let mut state = self.lock();
+            let Some(outstanding) = state.outstanding.checked_sub(1) else {
+                log::error!("jobserver delivered an unrequested token");
+                return;
+            };
+            state.outstanding = outstanding;
+            state.waiters.pop_first()
+        };
+        while let Some((_, waiter)) = next {
+            // Do not invoke a caller's waker while holding the queue lock.
+            // If cancellation wins the delivery race, give the SAME token
+            // to the next live waiter instead of releasing and reacquiring.
+            token = match waiter.send(token) {
+                Ok(()) => return,
+                Err(token) => token,
+            };
+            next = self.lock().waiters.pop_first();
+        }
+        // No live request owns this grant. Its RAII guard returns it.
+    }
+}
+
+struct Registration<'a> {
+    pending: &'a Pending,
+    id: u64,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let removed = self.pending.lock().waiters.remove(&self.id);
+        drop(removed);
+    }
+}
+
 #[derive(Clone)]
 enum ClientState {
     Ready {
         helper: Arc<jobserver::HelperThread>,
-        tx: mpsc::UnboundedSender<oneshot::Sender<io::Result<jobserver::Acquired>>>,
+        pending: Arc<Pending>,
         inner: jobserver::Client,
     },
     Failed(Arc<str>),
@@ -101,19 +183,16 @@ impl Client {
             }
         };
 
-        let (tx, mut rx) = mpsc::unbounded::<oneshot::Sender<_>>();
-        let helper = inner.clone().into_helper_thread(move |token| {
-            futures::executor::block_on(async {
-                if let Some(sender) = rx.next().await {
-                    let _ = sender.send(token);
-                }
-            });
-        });
+        let pending = Arc::new(Pending::default());
+        let delivery = Arc::clone(&pending);
+        let helper = inner
+            .clone()
+            .into_helper_thread(move |token| delivery.deliver(token));
 
         let state = match helper {
             Ok(helper) => ClientState::Ready {
                 helper: Arc::new(helper),
-                tx,
+                pending,
                 inner,
             },
             Err(error) => ClientState::Failed(Arc::from(format!(
@@ -160,20 +239,19 @@ impl Client {
     /// Returns an error if the jobserver failed to initialize, the helper
     /// request channel is closed, or token acquisition fails.
     pub async fn acquire(&self) -> Result<Acquired> {
-        let (helper, tx) = match &self.state {
-            ClientState::Ready { helper, tx, .. } => (helper, tx),
+        let (helper, pending) = match &self.state {
+            ClientState::Ready {
+                helper, pending, ..
+            } => (helper, pending),
             ClientState::Failed(error) => return Err(anyhow!("{error}")),
         };
 
-        let (mytx, myrx) = oneshot::channel();
-        helper.request_token();
-        tx.unbounded_send(mytx)
-            .map_err(|_| anyhow!("jobserver helper request channel closed"))?;
-
-        let acquired = myrx
+        let (registration, receiver) = pending.register(helper)?;
+        let acquired = receiver
             .await
             .context("jobserver helper panicked")?
             .context("failed to acquire jobserver token")?;
+        drop(registration);
 
         #[cfg(target_os = "linux")]
         let remote = match &self.remote {
@@ -194,6 +272,24 @@ pub mod remote;
 #[cfg(test)]
 mod tests {
     use super::effective_jobs;
+
+    #[tokio::test]
+    async fn repeated_cancelled_acquisitions_do_not_delay_a_live_waiter()
+    -> crate::errors::Result<()> {
+        let client = super::Client::new_num(1);
+        let held = client.acquire().await?;
+        for _ in 0..1024 {
+            let mut cancelled = Box::pin(client.acquire());
+            assert!(futures::poll!(&mut cancelled).is_pending());
+        }
+        let mut live = Box::pin(client.acquire());
+        assert!(futures::poll!(&mut live).is_pending());
+        drop(held);
+        let grant = tokio::time::timeout(std::time::Duration::from_secs(5), live).await??;
+        drop(grant);
+        drop(tokio::time::timeout(std::time::Duration::from_secs(5), client.acquire()).await??);
+        Ok(())
+    }
 
     #[test]
     fn minimum_job_capacity() -> crate::errors::Result<()> {
