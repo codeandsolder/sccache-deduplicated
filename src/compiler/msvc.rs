@@ -3125,7 +3125,7 @@ mod test {
     }
 
     #[test]
-    fn clang_cl_environment_uses_llvm_windows_quoting() -> Result<()> {
+    fn clang_cl_environment_uses_llvm_windows_quoting() {
         // Observed with Clang 23.1.5 --driver-mode=cl -###. Adjacent
         // quotes inside a quoted token represent a literal quote, unlike
         // the stock MSVC response parser.
@@ -3149,7 +3149,6 @@ mod test {
             parsed,
             super::parse_arguments(&expected, f.tempdir.path(), true, &[])
         );
-        Ok(())
     }
 
     #[test]
