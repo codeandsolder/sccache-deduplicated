@@ -5,7 +5,9 @@ use anyhow::{Context, Result};
 use sccache_cluster_identity::Role;
 use std::{
     collections::BTreeMap,
+    fs::File,
     future::Future,
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -116,6 +118,54 @@ pub(super) struct BlobDeliveryStats {
     #[cfg(feature = "dist-client")]
     publication_wait: Duration,
     decode: DecodeTiming,
+    retained_wait: Duration,
+    retained_shared: bool,
+}
+
+impl BlobDeliveryStats {
+    fn report_retained(self, blob: BlobRef, start: u64, elapsed: Duration, failed: bool) {
+        if failed || elapsed >= Duration::from_secs(2) {
+            log::warn!(
+                "retained read: blob={} bytes={} elapsed={elapsed:?} owner_lookup={:?} shared_wait={:?} shared={} headers={:?} body={:?} retry_sleep={:?} attempts={} unavailable={} failed={failed}",
+                blob.id.to_hex(),
+                blob.size,
+                self.owner_lookup,
+                self.retained_wait,
+                self.retained_shared,
+                self.peer.headers,
+                self.peer.body,
+                self.retry_sleep,
+                self.peer.attempts,
+                self.peer.unavailable,
+            );
+        }
+        #[cfg(feature = "dist-client")]
+        if (failed || elapsed >= Duration::from_millis(100)) && crate::latency_trace::enabled() {
+            use crate::latency_trace::{LatencySpan, TraceContext, nanos, submit};
+            let mut span = LatencySpan {
+                context: TraceContext::request(&format!("retained-{}", rand::random::<u128>())),
+                parent: None,
+                links: Vec::new(),
+                service: "sccache-client",
+                name: "retained_blob_delivery",
+                start,
+                end: start.saturating_add(nanos(elapsed)),
+                attributes: Vec::new(),
+                error: failed,
+            };
+            let wait = self.retained_wait;
+            let shared = self.retained_shared;
+            self.annotate(&mut span, blob);
+            span.attributes.extend([
+                ("sccache.retained.blob", blob.id.to_hex()),
+                ("sccache.retained.wait_ns", nanos(wait).to_string()),
+                ("sccache.retained.shared", shared.to_string()),
+            ]);
+            submit(vec![span]);
+        }
+        #[cfg(not(feature = "dist-client"))]
+        let _ = start;
+    }
 }
 
 #[cfg(feature = "dist-client")]
@@ -137,6 +187,12 @@ impl BlobDeliveryStats {
             start.saturating_add(nanos(elapsed)),
         );
         span.error = failed;
+        self.annotate(&mut span, blob);
+        submit(vec![span]);
+    }
+
+    fn annotate(self, span: &mut crate::latency_trace::LatencySpan, blob: BlobRef) {
+        use crate::latency_trace::nanos;
         span.attributes = vec![
             ("sccache.result.logical_bytes", blob.size.to_string()),
             (
@@ -222,7 +278,6 @@ impl BlobDeliveryStats {
             span.attributes
                 .push(("sccache.result.encoded_bytes", bytes.to_string()));
         }
-        submit(vec![span]);
     }
 }
 
@@ -480,7 +535,7 @@ impl NativeCacheClient {
         file: std::fs::File,
     ) -> Result<std::fs::File> {
         let file = crate::http_client::io_runtime()?.block_on(self.download_owner_file(
-            "blob_sources",
+            OwnerRead::Result,
             ticket,
             blob,
             Some(std::sync::Arc::new(file)),
@@ -1117,7 +1172,178 @@ fn local_verified_content(
     Ok(file)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnerRead {
+    Result,
+    Retained,
+}
+
+impl OwnerRead {
+    const fn rpc(self) -> &'static str {
+        match self {
+            Self::Result => "blob_sources",
+            Self::Retained => "retain_sources",
+        }
+    }
+}
+
+type VerifiedFile = (DecodeTiming, Arc<File>);
+type RetainedSlot = tokio::sync::Mutex<Option<Arc<File>>>;
+
+/// Only in-flight transfers and active readers share a verified descriptor.
+/// No second persistent client CAS and no cached failure.
+#[derive(Default)]
+pub(super) struct RetainedReads {
+    slots: Mutex<BTreeMap<(ContentId, u64), RetainedEntry>>,
+}
+
+#[derive(Default)]
+struct RetainedEntry {
+    pending: Weak<RetainedSlot>,
+    verified: Weak<File>,
+}
+
+struct RetainedRead {
+    result: Result<Option<VerifiedFile>>,
+    wait: Duration,
+    shared: bool,
+}
+
+impl RetainedReads {
+    fn slot(&self, blob: BlobRef) -> Result<Arc<RetainedSlot>> {
+        let mut slots = self
+            .slots
+            .lock()
+            .map_err(|_| anyhow::anyhow!("retained read registry poisoned"))?;
+        slots.retain(|_, entry| {
+            entry.pending.strong_count() != 0 || entry.verified.strong_count() != 0
+        });
+        let entry = slots.entry((blob.id, blob.size)).or_default();
+        if let Some(slot) = entry.pending.upgrade() {
+            return Ok(slot);
+        }
+        let slot = Arc::new(RetainedSlot::new(entry.verified.upgrade()));
+        entry.pending = Arc::downgrade(&slot);
+        drop(slots);
+        Ok(slot)
+    }
+
+    async fn retrieve<F, Fut>(&self, blob: BlobRef, deadline: Instant, fetch: F) -> RetainedRead
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Option<VerifiedFile>>>,
+    {
+        let mut wait = Duration::ZERO;
+        let mut shared = false;
+        let result = async {
+            let slot = self.slot(blob)?;
+            let started = Instant::now();
+            let acquired = tokio::time::timeout_at(deadline.into(), slot.lock()).await;
+            wait = started.elapsed();
+            let mut guard = acquired.context("waiting for retained content transfer")?;
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "native worker-owned content unavailable"
+            );
+            if let Some(file) = guard.as_ref() {
+                shared = true;
+                return Ok(Some((DecodeTiming::default(), Arc::clone(file))));
+            }
+            let result = fetch().await?;
+            let Some((_, file)) = &result else {
+                return Ok(result);
+            };
+            *guard = Some(Arc::clone(file));
+            drop(guard);
+            // The slot remains pinned here, so newly arriving readers can
+            // use it before the weak active-consumer entry is published.
+            self.slots
+                .lock()
+                .map_err(|_| anyhow::anyhow!("retained read registry poisoned"))?
+                .get_mut(&(blob.id, blob.size))
+                .context("missing live retained read entry")?
+                .verified = Arc::downgrade(file);
+            Ok(result)
+        }
+        .await;
+        RetainedRead {
+            result,
+            wait,
+            shared,
+        }
+    }
+}
+
+/// A duplicated descriptor would share the file offset with every consumer.
+/// Reopen the pinned inode read-only to give each reader an independent
+/// cursor without copying the verified payload or exposing writable content.
+fn retained_reader(file: &File) -> Result<File> {
+    use std::os::fd::AsRawFd;
+    File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .context("open independent retained content reader")
+}
+
+/// An independently positioned read-only descriptor for verified retained
+/// bytes. The shared backing file remains pinned only for active consumers.
+pub struct RetainedFile {
+    reader: File,
+    verified: Arc<File>,
+}
+
+impl RetainedFile {
+    fn new(verified: Arc<File>) -> Result<Self> {
+        Ok(Self {
+            reader: retained_reader(&verified)?,
+            verified,
+        })
+    }
+
+    /// The metadata of the pinned verified inode.
+    /// # Errors
+    /// The descriptor cannot be inspected.
+    pub fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.verified.metadata()
+    }
+
+    #[cfg(feature = "dist-client")]
+    pub(crate) fn into_parts(self) -> (File, Arc<File>) {
+        (self.reader, self.verified)
+    }
+}
+
+impl std::io::Read for RetainedFile {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        std::io::Read::read(&mut self.reader, bytes)
+    }
+}
+
 impl NativeCacheClient {
+    /// Retrieve a retained artifact using the existing async owner path.
+    /// No synchronous runtime re-entry or occupied blocking thread during
+    /// scheduler/peer waits.
+    pub(crate) async fn download_retained_async(
+        &self,
+        group: Ticket,
+        blob: BlobRef,
+    ) -> Result<RetainedFile> {
+        let started = Instant::now();
+        let wall = crate::latency_trace::unix_nanos();
+        let mut stats = BlobDeliveryStats::default();
+        let result = self
+            .download_owner_file(
+                OwnerRead::Retained,
+                group,
+                blob,
+                None,
+                started + self.timeout,
+                Some(&mut stats),
+            )
+            .await
+            .and_then(RetainedFile::new);
+        stats.report_retained(blob, wall, started.elapsed(), result.is_err());
+        result
+    }
+
     #[cfg(all(feature = "dist-client", feature = "dist-server"))]
     async fn try_local_content(
         &self,
@@ -1210,7 +1436,7 @@ impl NativeCacheClient {
     /// scheduler. Verification writes into the caller's private descriptor.
     pub(super) async fn download_owner_file(
         &self,
-        operation: &str,
+        operation: OwnerRead,
         ticket: Ticket,
         blob: BlobRef,
         destination: Option<std::sync::Arc<std::fs::File>>,
@@ -1228,7 +1454,7 @@ impl NativeCacheClient {
             let started = Instant::now();
             let reply: Result<Vec<BlobSourcePlan>> = self
                 .control_with_timeout_async(
-                    operation,
+                    operation.rpc(),
                     &BlobSourceRequest {
                         ticket,
                         blobs: vec![blob],
@@ -1243,15 +1469,36 @@ impl NativeCacheClient {
                 Ok(plans) => {
                     BlobSourcePlan::validate_reply(&[blob], &plans)?;
                     let plan = &plans[0];
-                    if let Some((timing, file)) = self
-                        .try_result_file(
+                    // Each reader negotiates its own exact authorization before
+                    // sharing an in-flight verified transfer. An empty plan
+                    // cannot borrow another request's owner grant.
+                    let result = if operation == OwnerRead::Retained
+                        && destination.is_none()
+                        && !plan.sources.is_empty()
+                    {
+                        let peer_stats = stats.as_deref_mut().map(|stats| &mut stats.peer);
+                        let read = self
+                            .retained_reads
+                            .retrieve(blob, deadline, move || {
+                                self.try_result_file(plan, deadline, None, peer_stats)
+                            })
+                            .await;
+                        if let Some(stats) = stats.as_deref_mut() {
+                            stats.retained_wait += read.wait;
+                            stats.retained_shared = read.shared;
+                        }
+                        read.result?
+                    } else {
+                        self.try_result_file(
                             plan,
                             deadline,
                             destination.clone(),
                             stats.as_deref_mut().map(|stats| &mut stats.peer),
                         )
                         .await?
-                    {
+                    };
+                    if let Some((timing, file)) = result {
+                        self.check_action()?;
                         if let Some(stats) = stats.as_deref_mut() {
                             stats.decode = timing;
                         }
@@ -1316,7 +1563,7 @@ async fn download_file(
     stats.publication_wait += started.elapsed();
     client
         .download_owner_file(
-            "blob_sources",
+            OwnerRead::Result,
             ticket,
             blob,
             Some(destination),
@@ -1331,6 +1578,122 @@ async fn download_file(
 mod tests {
     use super::*;
     use std::ops::Bound;
+
+    fn retained_fixture(bytes: &[u8]) -> Result<VerifiedFile> {
+        use std::io::Write;
+        let mut file = tempfile::tempfile()?;
+        file.write_all(bytes)?;
+        Ok((DecodeTiming::default(), Arc::new(file)))
+    }
+
+    #[tokio::test]
+    async fn concurrent_retained_reads_share_bytes_but_not_cursors() -> Result<()> {
+        use std::io::Read;
+        let reads = RetainedReads::default();
+        let data = b"verified artifact";
+        let blob = BlobRef {
+            id: ContentId::of(data),
+            size: data.len() as u64,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let mut first = Box::pin(reads.retrieve(blob, deadline, || async {
+            gate.await?;
+            Ok(Some(retained_fixture(data)?))
+        }));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let mut second = Box::pin(reads.retrieve(blob, deadline, || async {
+            anyhow::bail!("duplicate concurrent content transfer")
+        }));
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        // Unrelated content remains available while this transfer is pending.
+        let other_data = b"other";
+        let other = BlobRef {
+            id: ContentId::of(other_data),
+            size: other_data.len() as u64,
+        };
+        let unrelated = reads
+            .retrieve(other, deadline, || async {
+                Ok(Some(retained_fixture(other_data)?))
+            })
+            .await
+            .result?
+            .context("unrelated content missing")?
+            .1;
+        let mut bytes = Vec::new();
+        retained_reader(&unrelated)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, other_data);
+        release
+            .send(())
+            .map_err(|()| anyhow::anyhow!("leader dropped"))?;
+        let (first, second) = tokio::join!(first, second);
+        let first = first.result?.context("first content missing")?.1;
+        let second = second.result?.context("second content missing")?.1;
+        let mut left = RetainedFile::new(first)?;
+        let mut right = RetainedFile::new(second)?;
+        // A new consumer joining after the network transfer completed
+        // still shares the verified bytes while these readers are alive.
+        let late = reads
+            .retrieve(blob, deadline, || async {
+                anyhow::bail!("duplicate transfer during an active read")
+            })
+            .await
+            .result?
+            .context("late reader missing content")?
+            .1;
+        let mut late = RetainedFile::new(late)?;
+        let mut prefix = [0; 4];
+        left.read_exact(&mut prefix)?;
+        assert_eq!(&prefix, b"veri");
+        bytes.clear();
+        right.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, data);
+        bytes.clear();
+        left.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, &data[4..]);
+        bytes.clear();
+        late.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, data);
+        drop((left, right, late));
+        let missing = reads.retrieve(blob, deadline, || async { Ok(None) }).await;
+        assert!(
+            missing.result?.is_none(),
+            "historical payload remained pinned"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_retained_transfer_does_not_poison_other_readers() -> Result<()> {
+        use std::io::Read;
+        let reads = RetainedReads::default();
+        let data = b"second attempt";
+        let blob = BlobRef {
+            id: ContentId::of(data),
+            size: data.len() as u64,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut first = Box::pin(reads.retrieve(blob, deadline, std::future::pending));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let mut second = Box::pin(reads.retrieve(blob, deadline, || async {
+            Ok(Some(retained_fixture(data)?))
+        }));
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        drop(first);
+        let file = second
+            .await
+            .result?
+            .context("cancelled leader blocked waiter")?
+            .1;
+        let mut bytes = Vec::new();
+        RetainedFile::new(file)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, data);
+        // No resident payload cache: a later independent request revalidates
+        // delivery instead of pinning every historical intermediate.
+        let missing = reads.retrieve(blob, deadline, || async { Ok(None) }).await;
+        assert!(missing.result?.is_none());
+        Ok(())
+    }
 
     #[cfg(feature = "dist-server")]
     async fn local_delivery_identity() -> Result<(

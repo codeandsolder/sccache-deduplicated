@@ -1867,6 +1867,20 @@ read through an mmap. Identity-only descriptor probes do not open file data.
 Mutable operations detach from the immutable content, preserving hardlinks
 and ordinary file metadata; truncation need not read the old bytes. Multiple
 local reads share one verified private anonymous spool per content identity.
+Cold retrieval is dispatched separately from local inode operations. Network
+waits do not hold inode mutation locks; content is revalidated against the
+current reference before the operation completes. Local metadata, ordinary
+files and already verified data remain accessible while content workers wait.
+Cold aliases of the same immutable identity wait outside the blocking pool,
+leaving worker capacity for independent content. The flight remains owned by
+the actual retrieval until verification completes, even if its initiating
+request is cancelled. Remote admission is bounded before queueing blocking
+jobs, so queued transfers cannot consume the worker reserved for completion
+of already retrieved content.
+The daemon coalesces verified exact-content retrievals across independently
+authorized retention sessions, including overlapping IPC readers. The shared
+backing descriptor is held only by live transfers and consumers, not by an
+idle secondary client CAS.
 Data handles (including kernel-retained mmap handles) and in-progress retrieval
 pin the spool; idle spools can be evicted in least-recently-used order.
 The mount budgets uncompressed allocation charges (rounded to filesystem
