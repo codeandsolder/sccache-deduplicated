@@ -1633,7 +1633,7 @@ mod server {
             use sccache_cluster_identity::mesh::{decode, encode};
             let hints = self.addresses(worker).ok();
             let timeout = sccache_timing::timeouts().cluster_assignment();
-            let result = async {
+            let result: Result<R> = async {
                 let bytes = self
                     .routes
                     .reliable_control(
