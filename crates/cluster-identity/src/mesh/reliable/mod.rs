@@ -1,0 +1,138 @@
+//! Reliable unary RPCs are peer-scoped, not connection-scoped. The receiver
+//! grants a replay session; a bounded sequence window makes late duplicates
+//! harmless even after their cached results have been acknowledged.
+mod client;
+mod server;
+
+use super::{Lane, MAX_MESSAGE, Mesh, RemotePeer, Service, decode, encode};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{sync::Arc, time::Duration};
+
+const OPEN: u16 = u16::MAX - 2;
+const INVOKE: u16 = u16::MAX - 1;
+const RETIRE: u16 = u16::MAX;
+const WINDOW: u64 = 256;
+const MAX_SESSIONS: usize = 512;
+const MAX_PAYLOAD: usize = MAX_MESSAGE - 4096;
+
+type Nonce = [u8; 16];
+
+fn nonce() -> Result<Nonce> {
+    let mut value = [0; 16];
+    btls::rand::rand_bytes(&mut value)?;
+    Ok(value)
+}
+
+fn idle_lifetime() -> Duration {
+    sccache_timing::timeouts().cluster_peer_expiry()
+}
+
+/// Limits for a logical unary RPC. A result is retained until acknowledged
+/// or the receiver-issued session expires. Connection-local watches must
+/// continue using ordinary mesh registration.
+#[derive(Clone, Copy, Debug)]
+pub struct ReliablePolicy {
+    pub timeout: Duration,
+    pub max_request: usize,
+    pub max_reply: usize,
+}
+
+impl ReliablePolicy {
+    pub(super) fn validate(self) -> Result<()> {
+        ensure!(
+            !self.timeout.is_zero()
+                && self.timeout <= idle_lifetime()
+                && self.max_request <= MAX_PAYLOAD
+                && self.max_reply <= MAX_PAYLOAD,
+            "invalid reliable RPC policy"
+        );
+        Ok(())
+    }
+}
+
+/// The receiver no longer knows this session. Repeating an unresolved
+/// mutation with a new session would not be safe.
+#[derive(Debug)]
+pub struct ReliableSessionLost;
+
+impl std::fmt::Display for ReliableSessionLost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("reliable RPC receiver session was lost")
+    }
+}
+
+impl std::error::Error for ReliableSessionLost {}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Session {
+    client: Nonce,
+    receiver: Nonce,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Sequence {
+    session: Session,
+    number: u64,
+    acknowledge_before: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Invoke {
+    sequence: Sequence,
+    method: u16,
+    body: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum ExchangeReply {
+    Complete(Vec<u8>),
+    ApplicationBusy,
+    Rejected(String),
+    Capacity,
+    SessionLost,
+    Retired,
+    Indeterminate,
+}
+
+#[derive(Default)]
+pub(super) struct Reliable {
+    client: client::Client,
+    server: server::Server,
+}
+
+pub(super) const fn reserved(method: u16) -> bool {
+    method >= OPEN
+}
+
+pub(super) fn service(mesh: &Arc<Mesh>, method: u16) -> Service {
+    let owner = Arc::downgrade(mesh);
+    Service {
+        handler: Arc::new(move |peer: RemotePeer, body| {
+            let owner = owner.clone();
+            Box::pin(async move {
+                let mesh = owner.upgrade().ok_or(ReliableSessionLost)?;
+                match method {
+                    OPEN => encode(&mesh.reliable.server.open(&mesh, peer, decode(&body)?)?),
+                    INVOKE => {
+                        mesh.reliable
+                            .server
+                            .invoke(&mesh, peer, decode(&body)?)
+                            .await
+                    }
+                    RETIRE => {
+                        mesh.reliable.server.retire(peer, decode(&body)?);
+                        encode(&())
+                    }
+                    _ => anyhow::bail!("unknown reliable RPC transport method"),
+                }
+            })
+        }),
+        lane: if method == INVOKE {
+            Lane::Ordinary
+        } else {
+            Lane::Control
+        },
+        reliable: None,
+    }
+}

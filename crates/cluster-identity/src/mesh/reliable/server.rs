@@ -1,0 +1,375 @@
+use super::{
+    ExchangeReply, Invoke, MAX_SESSIONS, Nonce, Sequence, Session, WINDOW, encode, idle_lifetime,
+    nonce,
+};
+use crate::{
+    PeerId, Role,
+    mesh::{Mesh, RemotePeer, Service},
+};
+use anyhow::{Result, ensure};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+    sync::{Arc, Mutex, PoisonError},
+};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+const MAX_EXCHANGES: usize = 4096;
+const MAX_BYTES: usize = 128 * 1024 * 1024;
+type Principal = (PeerId, Role, Nonce);
+type Outcome = watch::Receiver<Option<Arc<ExchangeReply>>>;
+
+struct Budget {
+    _slot: OwnedSemaphorePermit,
+    _bytes: OwnedSemaphorePermit,
+}
+
+struct Live {
+    method: u16,
+    digest: [u8; 32],
+    outcome: Outcome,
+    cancel: CancellationToken,
+    // Retain the reservation while either execution or replay owns the bytes.
+    _budget: Arc<Budget>,
+}
+
+enum Entry {
+    Live(Live),
+    Retired,
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        if let Self::Live(live) = self {
+            live.cancel.cancel();
+        }
+    }
+}
+
+struct Window {
+    touched: Instant,
+    floor: u64,
+    entries: BTreeMap<u64, Entry>,
+}
+
+impl Window {
+    fn new(now: Instant) -> Self {
+        Self {
+            touched: now,
+            floor: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn accepts(&mut self, sequence: Sequence) -> bool {
+        if sequence.acknowledge_before > sequence.number {
+            return false;
+        }
+        // A delayed packet may advertise an old acknowledgement. It may
+        // never move the receiver's retirement boundary backwards.
+        self.floor = self.floor.max(sequence.acknowledge_before);
+        self.entries.retain(|number, _| *number >= self.floor);
+        sequence.number >= self.floor && sequence.number - self.floor < WINDOW
+    }
+}
+
+struct ReceiverSession {
+    token: Nonce,
+    window: Mutex<Window>,
+}
+
+impl ReceiverSession {
+    fn alive(&self, now: Instant) -> bool {
+        let window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        let alive = now.saturating_duration_since(window.touched) < idle_lifetime();
+        drop(window);
+        alive
+    }
+
+    fn touch(&self, now: Instant) {
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        window.touched = now;
+    }
+}
+
+pub(super) struct Server {
+    sessions: Mutex<HashMap<Principal, Arc<ReceiverSession>>>,
+    slots: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+}
+
+impl Default for Server {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::default(),
+            slots: Arc::new(Semaphore::new(MAX_EXCHANGES)),
+            bytes: Arc::new(Semaphore::new(MAX_BYTES)),
+        }
+    }
+}
+
+fn busy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "reliable RPC receiver capacity exhausted",
+    )
+}
+
+impl Server {
+    pub(super) fn open(
+        &self,
+        mesh: &Arc<Mesh>,
+        peer: RemotePeer,
+        client: Nonce,
+    ) -> Result<Session> {
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.retain(|_, session| session.alive(now));
+        let key = (peer.id, peer.role, client);
+        if let Some(session) = sessions.get(&key) {
+            session.touch(now);
+            return Ok(Session {
+                client,
+                receiver: session.token,
+            });
+        }
+        ensure!(sessions.len() < MAX_SESSIONS, busy());
+        let receiver = nonce()?;
+        let session = Arc::new(ReceiverSession {
+            token: receiver,
+            window: Mutex::new(Window::new(now)),
+        });
+        sessions.insert(key, Arc::clone(&session));
+        drop(sessions);
+        let owner = Arc::downgrade(mesh);
+        let session = Arc::downgrade(&session);
+        tokio::spawn(async move {
+            loop {
+                let Some(current) = session.upgrade() else {
+                    break;
+                };
+                let deadline = {
+                    let window = current
+                        .window
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    window.touched + idle_lifetime()
+                };
+                drop(current);
+                tokio::time::sleep_until(deadline).await;
+                let Some(mesh) = owner.upgrade() else {
+                    break;
+                };
+                if mesh.reliable.server.expire(key, receiver) {
+                    break;
+                }
+            }
+        });
+        Ok(Session { client, receiver })
+    }
+
+    fn expire(&self, key: Principal, token: Nonce) -> bool {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(current) = sessions.get(&key) else {
+            return true;
+        };
+        if current.token != token {
+            return true;
+        }
+        if current.alive(Instant::now()) {
+            return false;
+        }
+        let expired = sessions.remove(&key);
+        drop(sessions);
+        drop(expired);
+        true
+    }
+
+    fn lookup(&self, peer: RemotePeer, session: Session) -> Option<Arc<ReceiverSession>> {
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (peer.id, peer.role, session.client);
+        let current = sessions.get(&key)?;
+        if !current.alive(now) {
+            sessions.remove(&key);
+            return None;
+        }
+        if current.token != session.receiver {
+            return None;
+        }
+        current.touch(now);
+        let result = Arc::clone(current);
+        drop(sessions);
+        Some(result)
+    }
+
+    fn reserve(&self, request: usize, reply: usize) -> Option<Arc<Budget>> {
+        let amount = u32::try_from(request.checked_add(reply)?.checked_add(1024)?).ok()?;
+        Some(Arc::new(Budget {
+            _slot: Arc::clone(&self.slots).try_acquire_owned().ok()?,
+            _bytes: Arc::clone(&self.bytes)
+                .try_acquire_many_owned(amount)
+                .ok()?,
+        }))
+    }
+
+    pub(super) fn retire(&self, peer: RemotePeer, sequence: Sequence) {
+        if let Some(session) = self.lookup(peer, sequence.session) {
+            let mut window = session
+                .window
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if window.accepts(sequence) {
+                window.entries.insert(sequence.number, Entry::Retired);
+            }
+        }
+    }
+
+    pub(super) async fn invoke(
+        &self,
+        mesh: &Arc<Mesh>,
+        peer: RemotePeer,
+        request: Invoke,
+    ) -> Result<Vec<u8>> {
+        let Some(session) = self.lookup(peer, request.sequence.session) else {
+            return encode(&ExchangeReply::SessionLost);
+        };
+        let outcome = match self.claim(mesh, peer, &session, request) {
+            Ok(outcome) => outcome,
+            Err(reply) => return encode(&reply),
+        };
+        wait(outcome).await
+    }
+
+    fn claim(
+        &self,
+        mesh: &Arc<Mesh>,
+        peer: RemotePeer,
+        session: &ReceiverSession,
+        request: Invoke,
+    ) -> std::result::Result<Outcome, ExchangeReply> {
+        let digest = btls::sha::sha256(&request.body);
+        let mut window = session
+            .window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let number = request.sequence.number;
+        if !window.accepts(request.sequence) {
+            return Err(ExchangeReply::Retired);
+        }
+        if let Some(entry) = window.entries.get(&number) {
+            return match entry {
+                Entry::Live(live) if live.method == request.method && live.digest == digest => {
+                    Ok(live.outcome.clone())
+                }
+                Entry::Live(_) => Err(ExchangeReply::Rejected(
+                    "conflicting logical RPC identity".into(),
+                )),
+                Entry::Retired => Err(ExchangeReply::Retired),
+            };
+        }
+        let Some(service) = mesh.reliable_handler(request.method) else {
+            window.entries.insert(number, Entry::Retired);
+            return Err(ExchangeReply::Rejected(
+                "unknown reliable RPC method".into(),
+            ));
+        };
+        let Some(policy) = service.reliable else {
+            window.entries.insert(number, Entry::Retired);
+            return Err(ExchangeReply::Rejected(
+                "method is not a reliable RPC".into(),
+            ));
+        };
+        if request.body.len() > policy.max_request {
+            window.entries.insert(number, Entry::Retired);
+            return Err(ExchangeReply::Rejected(
+                "reliable RPC request exceeds limit".into(),
+            ));
+        }
+        let Some(budget) = self.reserve(request.body.len(), policy.max_reply) else {
+            return Err(ExchangeReply::Capacity);
+        };
+        let (send, outcome) = watch::channel(None);
+        let cancel = CancellationToken::new();
+        window.entries.insert(
+            number,
+            Entry::Live(Live {
+                method: request.method,
+                digest,
+                outcome: outcome.clone(),
+                cancel: cancel.clone(),
+                _budget: Arc::clone(&budget),
+            }),
+        );
+        drop(window);
+        // No await between publishing the claim and spawning its unique
+        // execution. Dropping the physical RPC waiter cannot cancel it.
+        let owner = Arc::downgrade(mesh);
+        let mut authorization = mesh.subscribe();
+        tokio::spawn(async move {
+            let revoked = async {
+                loop {
+                    if owner
+                        .upgrade()
+                        .is_none_or(|mesh| !mesh.authorized(peer.id, peer.role))
+                    {
+                        break;
+                    }
+                    if authorization.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let reply = tokio::select! {
+                biased;
+                () = cancel.cancelled() => ExchangeReply::Retired,
+                () = revoked => ExchangeReply::Rejected("reliable RPC authorization revoked".into()),
+                result = tokio::time::timeout(policy.timeout, execute(service, peer, request.body)) => {
+                    result.unwrap_or(ExchangeReply::Indeterminate)
+                }
+            };
+            send.send_replace(Some(Arc::new(reply)));
+            drop(budget);
+        });
+        Ok(outcome)
+    }
+}
+
+async fn execute(service: Service, peer: RemotePeer, body: Vec<u8>) -> ExchangeReply {
+    let Some(policy) = service.reliable else {
+        return ExchangeReply::Rejected("method is not a reliable RPC".into());
+    };
+    match (service.handler)(peer, body).await {
+        Ok(bytes) if bytes.len() <= policy.max_reply => ExchangeReply::Complete(bytes),
+        Ok(_) => ExchangeReply::Rejected("reliable RPC reply exceeds limit".into()),
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock) =>
+        {
+            ExchangeReply::ApplicationBusy
+        }
+        Err(error) => {
+            let mut message = format!("{error:#}");
+            message.truncate(message.floor_char_boundary(2048));
+            ExchangeReply::Rejected(message)
+        }
+    }
+}
+
+async fn wait(mut outcome: Outcome) -> Result<Vec<u8>> {
+    loop {
+        let current = outcome.borrow_and_update().clone();
+        if let Some(reply) = current {
+            return encode(reply.as_ref());
+        }
+        if outcome.changed().await.is_err() {
+            // A panicked or stopped executor never grants a second execution.
+            return encode(&ExchangeReply::Indeterminate);
+        }
+    }
+}
