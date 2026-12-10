@@ -895,7 +895,7 @@ mod tests {
             artifacts: Vec::new(),
             files: BTreeMap::new(),
             library_dirs: BTreeSet::new(),
-            rust_libdir: root,
+            rust_libdir: root.clone(),
         };
         serde_json::to_writer(File::create(root.join(MANIFEST))?, &bundle)?;
         assert!(load(&root).is_err());
