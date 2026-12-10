@@ -1101,22 +1101,20 @@ impl Inner {
         {
             return Ok(None);
         }
-        let mut reader = match BlobReader::open_with_length(file, encoding, metadata.len()) {
+        let mut reader = match BlobReader::open_indexed(file, encoding, metadata.len(), size) {
             Ok(reader) => reader,
             // A malformed or truncated container needs verified replacement,
             // not a transport retry. Preserve real OS and index errors.
             Err(error) if blob_codec::is_invalid_blob_payload(&error) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        if reader.len() != size
-            || !self.integrity.verify(
-                &self.db,
-                &mut reader,
-                BlobRef { id, size },
-                encoding,
-                crate::FileVersion::from(&metadata),
-            )?
-        {
+        if !self.integrity.verify(
+            &self.db,
+            &mut reader,
+            BlobRef { id, size },
+            encoding,
+            crate::FileVersion::from(&metadata),
+        )? {
             return Ok(None);
         }
         // Batch new mature observations outside publication exclusion.
