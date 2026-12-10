@@ -7,7 +7,21 @@ set -euo pipefail
 cargo_wrapper_main() {
     local binary="$1" runtime="$2" marker="$3"
     shift 3
-    local project profile requested missing
+    local project profile requested missing destination=
+    local -a prefix=() runtime_args=()
+    if [[ ${1:-} == +* ]]; then
+        prefix=("$1")
+        shift
+    fi
+    if [[ ${1:-} == --destination-artifacts ]]; then
+        [[ $# -ge 3 && -n $2 && ! -e $marker ]] || {
+            printf 'Destination artifacts require a new directory and an outer managed Cargo invocation\n' >&2
+            return 64
+        }
+        destination=$2
+        shift 2
+    fi
+    set -- "${prefix[@]}" "$@"
     project=$("$binary" --cargo-project-directory -- "$@") || return
     profile=$(dirname -- "$runtime")/sccache-runtime-profile
     if [[ -e $marker ]]; then
@@ -38,7 +52,12 @@ cargo_wrapper_main() {
     # Resolve exactly the toolchain the caller selected, without replacing
     # it with the image's bundled toolchain.
     rustup which --toolchain "$selection" rustc >/dev/null
-    exec "$runtime" --project-dir "$project" --host-toolchain --leased-intermediates -- cargo "+$selection" "$@"
+    if [[ -n $destination ]]; then
+        runtime_args=(--destination-artifacts "$destination")
+    else
+        runtime_args=(--leased-intermediates)
+    fi
+    exec "$runtime" --project-dir "$project" --host-toolchain "${runtime_args[@]}" -- cargo "+$selection" "$@"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

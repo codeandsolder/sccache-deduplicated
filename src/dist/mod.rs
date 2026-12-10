@@ -619,7 +619,7 @@ impl FromStr for JobId {
     }
 }
 pub use sccache_peer_identity::PeerId as ServerId;
-#[derive(Eq, PartialEq, Clone, Debug, Serialize, Deserialize)]
+#[derive(Eq, PartialEq, Hash, Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerNonce(u64);
 impl ServerNonce {
@@ -711,7 +711,7 @@ pub struct SchedulerStatusResult {
 }
 
 /// Authenticated process identity and minimum compute registration state.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SchedulerIncarnation {
     pub epoch: u64,
@@ -779,6 +779,13 @@ pub trait SchedulerOutgoing: Send + Sync {
 #[cfg(feature = "dist-server")]
 #[async_trait]
 pub trait ServerOutgoing: Send + Sync {
+    /// Wait for one or more exact terminal receipt owners to be released.
+    /// # Errors
+    /// The subscription could not establish authoritative release evidence.
+    async fn watch_receipt_release(
+        &self,
+        claims: Vec<crate::build_runtime::wire::ReceiptClaim>,
+    ) -> Result<Vec<crate::build_runtime::wire::ReceiptClaim>>;
     // To Scheduler
     /// # Errors
     /// The scheduler could not accept or acknowledge the state update.
@@ -838,7 +845,7 @@ pub struct NativeJobProgress {
 }
 
 /// Bounded snapshot of the worker-owned pipeline, including terminal
-/// responses still occupying reservation capacity.
+/// receipts pending scheduler reconciliation.
 #[cfg(feature = "dist-server")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeQueueSnapshot {
@@ -847,6 +854,8 @@ pub struct NativeQueueSnapshot {
     pub compiler_active: u32,
     pub staging_slots: u32,
     pub publication_slots: u32,
+    /// Independent terminal-receipt budget remaining after local reservations.
+    pub receipt_credits: u32,
     pub jobs: std::collections::BTreeMap<JobId, NativeJobProgress>,
 }
 
@@ -863,6 +872,7 @@ impl NativeQueueSnapshot {
             compiler_active: 0,
             staging_slots: 0,
             publication_slots: 0,
+            receipt_credits: 0,
             jobs: std::collections::BTreeMap::new(),
         }
     }
@@ -877,7 +887,14 @@ impl NativeQueueSnapshot {
             && self.compiler_active <= self.compiler_slots
             && (1..=self.capacity).contains(&self.staging_slots)
             && (1..=self.capacity).contains(&self.publication_slots)
-            && self.jobs.len() <= self.capacity as usize
+            && self.receipt_credits <= Self::MAX_CAPACITY
+            && self.jobs.len() <= Self::MAX_CAPACITY as usize
+            && self
+                .jobs
+                .values()
+                .filter(|job| job.phase != crate::build_runtime::wire::NativeJobPhase::Terminal)
+                .count()
+                <= self.capacity as usize
             && self.jobs.values().all(|job| {
                 !job.phase.inputs_ready()
                     || (job.remaining_input_bytes == 0 && job.remaining_input_blobs == 0)
@@ -889,10 +906,18 @@ impl NativeQueueSnapshot {
         self.available_reservations(assigned) != 0
     }
 
-    #[must_use = "unobserved reservations and terminal replies also consume local capacity"]
+    #[must_use = "unobserved reservations consume local capacity independently of terminal receipts"]
     pub fn available_reservations(&self, assigned: impl Iterator<Item = JobId>) -> usize {
         let unobserved = assigned.filter(|id| !self.jobs.contains_key(id)).count();
-        (self.capacity as usize).saturating_sub(self.jobs.len().saturating_add(unobserved))
+        let active = self
+            .jobs
+            .values()
+            .filter(|job| job.phase != crate::build_runtime::wire::NativeJobPhase::Terminal)
+            .count();
+        (self.capacity as usize)
+            .saturating_sub(active)
+            .min(self.receipt_credits as usize)
+            .saturating_sub(unobserved)
     }
 
     #[must_use = "compiler admission excludes publication-only reservations"]
@@ -1020,6 +1045,27 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         job_authorizer: Box<dyn JobAuthorizer>,
         capabilities: WorkerCapabilities,
     ) -> ExtResult<HeartbeatServerResult, Error>;
+    /// Apply a complete worker queue observation without replacing sampled
+    /// storage and throughput telemetry.
+    /// # Errors
+    /// Invalid queue or unavailable scheduler state.
+    fn handle_worker_queue(
+        &self,
+        server_id: ServerId,
+        nonce: &ServerNonce,
+        queue: NativeQueueSnapshot,
+    ) -> ExtResult<Option<HeartbeatServerResult>, Error>;
+    /// Install the process-owned live transport before accepting registrations.
+    /// # Errors
+    /// The scheduler already owns another transport.
+    fn install_worker_visibility(
+        &self,
+        _mesh: std::sync::Arc<sccache_cluster_identity::mesh::Mesh>,
+    ) -> ExtResult<(), Error> {
+        Ok(())
+    }
+    /// Notify observers that verified peer connectivity changed.
+    fn handle_topology_changed(&self) {}
     // From Server, best-effort observability metadata.
     /// # Errors
     /// Worker metadata could not be updated.
@@ -1050,6 +1096,17 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
     /// # Errors
     /// Scheduler state could not be read.
     fn handle_status(&self) -> ExtResult<SchedulerStatusResult, Error>;
+    /// Snapshot of the incarnation and registered compute reachability.
+    /// # Errors
+    /// Scheduler state is unavailable.
+    fn incarnation_state(&self) -> ExtResult<SchedulerIncarnation, Error>;
+    /// Observe the next change, with no recurring RPC while the state is stable.
+    /// # Errors
+    /// Scheduler state is unavailable.
+    async fn watch_incarnation(
+        &self,
+        known: SchedulerIncarnation,
+    ) -> ExtResult<SchedulerIncarnation, Error>;
     /// Opaque identifier of this scheduler process, not its persistent identity.
     fn incarnation(&self) -> u64;
 
@@ -1083,6 +1140,13 @@ pub trait ServerIncoming: Send + Sync {
     /// Compiler slots in use, excluding jobs waiting for input or a slot.
     fn executing_jobs(&self) -> usize;
     fn capabilities(&self) -> WorkerCapabilities;
+    /// Queue changes are independent of slower external load and CAS samples.
+    fn native_queue(&self) -> NativeQueueSnapshot {
+        self.capabilities().native_placement.queue
+    }
+    fn subscribe_worker_queue(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
+    }
     /// Maximum native metadata request size, for both compute and storage peers.
     fn native_metadata_limit(&self) -> usize;
     /// Open an exact local CAS blob for an authenticated scheduler request.
@@ -1125,15 +1189,6 @@ pub trait ServerIncoming: Send + Sync {
     ) -> ExtResult<AssignJobResult, Error>;
     /// Subscribe to a single local assignment's phase without polling its reservation.
     /// # Errors
-    /// Worker reservation state is unavailable.
-    #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    fn watch_native_job(
-        &self,
-        id: JobId,
-    ) -> ExtResult<
-        Option<tokio::sync::watch::Receiver<crate::build_runtime::wire::NativeJobPhase>>,
-        Error,
-    >;
     /// Observe an already dispatched native action without blocking for compilation.
     ///
     /// # Errors
@@ -1143,6 +1198,13 @@ pub trait ServerIncoming: Send + Sync {
         job_id: JobId,
         request: crate::build_runtime::wire::NativeRunRequest,
     ) -> ExtResult<crate::build_runtime::wire::NativeRunResult, Error>;
+    /// Wait for a job phase different from the last observed phase, or its
+    /// absence. Cancellation only drops the observer, never the assignment.
+    fn watch_native_job(
+        &self,
+        job_id: JobId,
+        after: Option<crate::build_runtime::wire::NativeJobPhase>,
+    ) -> impl std::future::Future<Output = Option<crate::build_runtime::wire::NativeJobPhase>> + Send;
     // Reconcile scheduler-side reservations against local unclaimed jobs.
     // The cutoff predates the heartbeat request; later assignments must survive.
     /// # Errors

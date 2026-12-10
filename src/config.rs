@@ -156,20 +156,6 @@ redacted_auth_debug!(
 
 #[cfg(feature = "dist-client")]
 impl DistAuth {
-    /// Resolve the current enrollment credential, including refreshed OAuth
-    /// credentials persisted by the explicit authentication command.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn enrollment_token(&self) -> Result<String> {
-        match self {
-            Self::Token { token } => Ok(token.clone()),
-            Self::Oauth2CodeGrantPKCE { auth_url, .. } | Self::Oauth2Implicit { auth_url, .. } => {
-                CredentialCache::configured()
-                    .and_then(|cache| cache.token(auth_url))
-                    .context("could not load enrollment token, run |sccache --dist-auth|")
-            }
-        }
-    }
-
     pub(crate) fn save_enrollment_token(&self, token: String) -> Result<()> {
         let auth_url = match self {
             Self::Oauth2CodeGrantPKCE { auth_url, .. } | Self::Oauth2Implicit { auth_url, .. } => {
@@ -920,7 +906,7 @@ impl CredentialCache {
         Ok(try_read_config_file(&self.path)?.unwrap_or_default())
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     fn token(&self, auth_url: &str) -> Result<String> {
         self.read()?
             .dist
@@ -975,6 +961,7 @@ impl CredentialCache {
 fn migrate_peer_config<T: DeserializeOwned>(
     path: &Path,
     retired: &[&[&str]],
+    renamed: &[(&str, &str)],
     validate: impl FnOnce(&T) -> Result<()>,
     check_retired: impl Fn(serde_json::Value) -> Result<()>,
 ) -> Result<Option<String>> {
@@ -982,6 +969,19 @@ fn migrate_peer_config<T: DeserializeOwned>(
     if path.extension().is_some_and(|ext| ext == "json") {
         let mut value: serde_json::Value =
             try_read_config_file(path)?.context("peer configuration unavailable")?;
+        let object = value
+            .as_object_mut()
+            .context("peer configuration must be an object")?;
+        for &(old, new) in renamed {
+            if let Some(value) = object.remove(old) {
+                anyhow::ensure!(
+                    !object.contains_key(new),
+                    "conflicting settings {old} and {new}"
+                );
+                object.insert(new.to_owned(), value);
+                changed = true;
+            }
+        }
         for fields in retired {
             let (key, parents) = fields.split_last().context("empty retired setting path")?;
             if let Some(removed) = parents
@@ -1004,6 +1004,16 @@ fn migrate_peer_config<T: DeserializeOwned>(
     }
     let mut table: toml::Table =
         try_read_config_file(path)?.context("peer configuration unavailable")?;
+    for &(old, new) in renamed {
+        if let Some(value) = table.remove(old) {
+            anyhow::ensure!(
+                !table.contains_key(new),
+                "conflicting settings {old} and {new}"
+            );
+            table.insert(new.to_owned(), value);
+            changed = true;
+        }
+    }
     for fields in retired {
         let (key, parents) = fields.split_last().context("empty retired setting path")?;
         if let Some(removed) = parents
@@ -1055,7 +1065,7 @@ pub mod scheduler {
     #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
-    pub enum ClientAuth {
+    pub enum NodeTokenAuth {
         #[serde(rename = "DANGEROUSLY_INSECURE")]
         Insecure,
         #[serde(rename = "token")]
@@ -1074,7 +1084,7 @@ pub mod scheduler {
     }
 
     redacted_auth_debug!(
-        ClientAuth,
+        NodeTokenAuth,
         Insecure,
         Token { .. },
         JwtValidate { .. },
@@ -1084,7 +1094,7 @@ pub mod scheduler {
     #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
-    pub enum ServerAuth {
+    pub enum NodeIdentityAuth {
         #[serde(rename = "DANGEROUSLY_INSECURE")]
         Insecure,
         #[serde(rename = "jwt_hs256")]
@@ -1093,7 +1103,7 @@ pub mod scheduler {
         Token { token: String },
     }
 
-    redacted_auth_debug!(ServerAuth, Insecure, JwtHS256 { .. }, Token { .. });
+    redacted_auth_debug!(NodeIdentityAuth, Insecure, JwtHS256 { .. }, Token { .. });
 
     /// Required native metadata listener and its explicit resource limits.
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1177,8 +1187,8 @@ pub mod scheduler {
         pub cluster_directory: PathBuf,
         pub dashboard: Option<DashboardConfig>,
         pub public_addr: SocketAddr,
-        pub client_auth: ClientAuth,
-        pub server_auth: ServerAuth,
+        pub node_token_auth: Option<NodeTokenAuth>,
+        pub node_identity_auth: NodeIdentityAuth,
         #[serde(default)]
         pub maintenance_drain_file: Option<PathBuf>,
         pub native_cache: NativeCacheConfig,
@@ -1239,7 +1249,8 @@ pub mod scheduler {
     pub fn migrate(path: &Path) -> Result<Option<String>> {
         super::migrate_peer_config(
             path,
-            &[&["job_slack"], &["dashboard", "assets"]],
+            &[&["job_slack"], &["dashboard", "assets"], &["client_auth"]],
+            &[("server_auth", "node_identity_auth")],
             validate,
             |_| Ok(()),
         )
@@ -1252,9 +1263,9 @@ pub mod scheduler {
         pub const BASE: &str = r#"
 public_addr = "127.0.0.1:10600"
 cluster_directory = "/tmp/test-cluster"
-[client_auth]
+[node_token_auth]
 type = "DANGEROUSLY_INSECURE"
-[server_auth]
+[node_identity_auth]
 type = "DANGEROUSLY_INSECURE"
 [native_cache]
 public_addr = "127.0.0.1:10602"
@@ -1293,6 +1304,28 @@ max_metadata_bytes = 67108864
                 format!("maintenance_drain_file = \"relative\"\n{legacy}"),
             )?;
             assert!(migrate(&path).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn unified_enrollment_migration_does_not_promote_old_submission_tokens() -> Result<()> {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("scheduler.toml");
+            let legacy = BASE
+                .replace("[node_token_auth]", "[client_auth]")
+                .replace("[node_identity_auth]", "[server_auth]");
+            std::fs::write(&path, &legacy)?;
+            assert!(from_path(&path).is_err());
+            let replacement = migrate(&path)?.context("missing enrollment migration")?;
+            assert_eq!(std::fs::read_to_string(&path)?, legacy);
+            std::fs::write(&path, replacement)?;
+            let config = from_path(&path)?.context("missing scheduler")?;
+            assert!(config.node_token_auth.is_none());
+            assert!(matches!(
+                config.node_identity_auth,
+                NodeIdentityAuth::Insecure
+            ));
+            assert!(migrate(&path)?.is_none());
             Ok(())
         }
 
@@ -1526,6 +1559,9 @@ pub mod server {
         pub directory: PathBuf,
         pub index_directory: PathBuf,
         pub space: crate::build_runtime::SpacePolicy,
+        /// Maximum compiler concurrency; zero disables execution but not the node.
+        /// Omission uses the detected logical CPU count when an execution contract exists.
+        pub execution_cores: Option<usize>,
         pub execution: Option<NativeExecutionConfig>,
         #[serde(default = "super::default_native_request_timeout_secs")]
         pub request_timeout_secs: u64,
@@ -1540,11 +1576,27 @@ pub mod server {
     }
 
     impl NativeWorkerConfig {
+        /// The configured execution capacity is independent of other node services.
+        #[must_use = "execution capacity controls whether the node runs jobs"]
+        pub fn execution_cores(&self) -> usize {
+            self.execution_cores.unwrap_or_else(|| {
+                self.execution
+                    .as_ref()
+                    .map_or(0, |_| crate::util::num_cpus())
+            })
+        }
+
         /// Check the optional execution contract independently of store ownership.
         /// # Errors
         /// Returns an error when the peer has an invalid execution capability.
         pub fn validate_execution(&self) -> Result<()> {
             anyhow::ensure!(self.replication.valid(), "invalid replica retention policy");
+            let cores = self.execution_cores();
+            anyhow::ensure!(
+                cores <= crate::dist::NativeQueueSnapshot::MAX_CAPACITY as usize
+                    && (cores == 0 || self.execution.is_some()),
+                "positive execution_cores requires a valid execution contract within the queue limit"
+            );
             if let Some(execution) = &self.execution
                 && (!execution.scratch.is_absolute()
                     || !execution.bubblewrap.is_absolute()
@@ -1617,6 +1669,7 @@ pub mod server {
         super::migrate_peer_config(
             path,
             &[&["builder"]],
+            &[],
             Config::validate_native_store,
             |builder| {
                 anyhow::ensure!(
@@ -2482,10 +2535,10 @@ fn auth_diagnostics_redact_credential_values() {
     assert!(!format!("{cache:?}").contains(&sentinel));
     #[cfg(feature = "dist-server")]
     {
-        let client = scheduler::ClientAuth::Token {
+        let client = scheduler::NodeTokenAuth::Token {
             token: sentinel.clone(),
         };
-        let server = scheduler::ServerAuth::JwtHS256 {
+        let server = scheduler::NodeIdentityAuth::JwtHS256 {
             secret_key: sentinel.clone(),
         };
         let scheduler = server::SchedulerAuth::JwtToken {

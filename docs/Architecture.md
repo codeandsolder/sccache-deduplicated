@@ -1,7 +1,9 @@
 # Native compilation architecture
 
 The scheduler owns the action receipt catalog, placement and lease metadata.
-Workers own the content-addressed stores for input and result payloads.
+Every node owns one cluster identity and a content-addressed store for input
+and result payloads. Submission and execution are operations of the same
+node, with execution concurrency configured independently (including zero).
 Compiler jobs never fall back to local compilation. Client discovery may run
 compiler metadata queries and preprocessors; actual compilation and linking
 are scheduled worker actions in an isolated runtime.
