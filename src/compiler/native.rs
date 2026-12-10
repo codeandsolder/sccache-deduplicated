@@ -1838,15 +1838,9 @@ impl CompilerPlan {
         outputs: &link_inputs::auxiliary::AuxiliaryOutputs,
         cwd: &Path,
     ) -> Result<()> {
-        for (path, output) in &outputs.files {
-            if !output.append {
-                let path = cwd.join(path);
-                self.runtime_private_outputs
-                    .insert(BuildPath::new(path.as_os_str().as_bytes().to_vec())?);
-            }
-        }
-        // Generated directories are writable deltas, not wholly private:
-        // actual runtime discovery must still be able to select inputs there.
+        let paths = runtime_dependencies::link_output_destinations(self, outputs, cwd)?;
+        self.runtime_private_outputs.extend(paths);
+        // Generated directories are writable deltas, not wholly private.
         Ok(())
     }
 

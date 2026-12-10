@@ -151,6 +151,86 @@ impl Coordinates<'_> {
     }
 }
 
+/// Resolve an output role against the same directory topology as the
+/// actual worker. The filename may not exist yet, and its parent's
+/// spelling can contain symlinks or parent traversal.
+fn output_destination(
+    namespace: &ManifestNamespace<'_>,
+    coordinates: &Coordinates<'_>,
+    path: &Path,
+) -> Result<Option<BuildPath>> {
+    use crate::build_runtime::runtime_receipt::{ObservedPath, namespace::NamespaceLookup};
+    let parent = path.parent().context("missing linker output parent")?;
+    let name = path.file_name().context("missing linker output name")?;
+    let observed = ObservedPath::new(parent.as_os_str().as_bytes().to_vec())?;
+    if let NamespaceLookup::Present { path, object } = namespace.resolve(&observed, true)? {
+        ensure!(
+            object.is_directory(),
+            "linker output parent is not a directory"
+        );
+        return Ok(Some(BuildPath::new(
+            host_path(&path).join(name).as_os_str().as_bytes().to_vec(),
+        )?));
+    }
+    // A live linker can name an output directory that the current root
+    // has not captured yet. Resolve the real caller parent if available,
+    // preserving symlink traversal rather than lexically deleting '..'.
+    let mut resolved = BTreeSet::new();
+    for physical in coordinates.candidates(parent) {
+        match physical.canonicalize() {
+            Ok(parent) => {
+                ensure!(
+                    parent.is_dir(),
+                    "caller linker output parent is not a directory"
+                );
+                let logical = coordinates.logical(&parent)?.join(name);
+                resolved.insert(BuildPath::new(logical.as_os_str().as_bytes().to_vec())?);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("resolve caller linker output parent"),
+        }
+    }
+    ensure!(resolved.len() <= 1, "ambiguous linker output coordinate");
+    if let Some(path) = resolved.into_iter().next() {
+        return Ok(Some(path));
+    }
+    // A not-yet-created parent has no old caller output to exclude.
+    // Canonically spelled generated names can still be declared now.
+    Ok(BuildPath::new(path.as_os_str().as_bytes().to_vec()).ok())
+}
+
+pub(super) fn link_output_destinations(
+    plan: &CompilerPlan,
+    outputs: &super::link_inputs::auxiliary::AuxiliaryOutputs,
+    cwd: &Path,
+) -> Result<BTreeSet<BuildPath>> {
+    let root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
+    let mounts = plan
+        .spec
+        .mounts
+        .iter()
+        .map(|(path, id)| {
+            let tree = plan
+                .inputs
+                .iter()
+                .find(|tree| tree.id() == *id)
+                .context("missing linker output mount")?;
+            Ok((path.clone(), tree.manifest()))
+        })
+        .collect::<Result<_>>()?;
+    let namespace = ManifestNamespace::new(&root, mounts)?;
+    let coordinates = Coordinates(&plan.runtime_coordinates);
+    let mut paths = BTreeSet::new();
+    for (path, output) in &outputs.files {
+        if !output.append
+            && let Some(path) = output_destination(&namespace, &coordinates, &cwd.join(path))?
+        {
+            paths.insert(path);
+        }
+    }
+    Ok(paths)
+}
+
 struct Capture<'a> {
     coordinates: Coordinates<'a>,
     spec: &'a ExecutionSpec,
@@ -896,6 +976,46 @@ mod tests {
             entry(b"selected changed"),
         );
         assert_ne!(before, key(&root, negative)?);
+        Ok(())
+    }
+
+    #[test]
+    fn linker_output_parent_follows_actual_namespace_traversal() -> Result<()> {
+        let mut root = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::new(),
+        };
+        for name in [
+            b"work".as_slice(),
+            b"work/sub",
+            b"elsewhere",
+            b"elsewhere/deep",
+            b"elsewhere/out",
+            b"work/out",
+        ] {
+            root.entries.insert(
+                TreePath::new(name.to_vec())?,
+                TreeEntry::Directory(root.root),
+            );
+        }
+        root.entries.insert(
+            TreePath::new(b"work/alias".to_vec())?,
+            TreeEntry::Symlink {
+                target: b"/elsewhere/deep".to_vec(),
+                modified: root.root.modified,
+            },
+        );
+        root.validate()?;
+        let namespace = ManifestNamespace::new(&root, BTreeMap::new())?;
+        let coordinates = Coordinates(&[]);
+        for (operand, expected) in [
+            ("/work/sub/../out/probe", "/work/out/probe"),
+            ("/work/alias/../out/probe", "/elsewhere/out/probe"),
+        ] {
+            let path = output_destination(&namespace, &coordinates, Path::new(operand))?
+                .context("missing resolved output")?;
+            assert_eq!(path.as_bytes(), expected.as_bytes());
+        }
         Ok(())
     }
 
