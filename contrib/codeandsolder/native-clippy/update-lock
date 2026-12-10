@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Resolve the standalone Clippy lock against the same source used by build.
+set -euo pipefail
+[[ $# -ge 2 ]] || { echo 'Usage: update-lock RUST_SOURCE_CHECKOUT SCRATCH_DIRECTORY [CARGO_UPDATE_ARGUMENTS...]' >&2; exit 64; }
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+rust=$(realpath -e -- "$1")
+scratch=$(realpath -e -- "$2")
+shift 2
+toolchain=$("$here/../../../scripts/repository-rust-toolchain" "$here")
+tmp=$(mktemp -d "$scratch/native-clippy-lock.XXXXXXXX")
+replacement=
+trap 'rm -rf -- "$tmp"; if [[ -n $replacement ]]; then rm -f -- "$replacement"; fi' EXIT
+"$here/prepare-source" "$rust" "$tmp/source"
+source_dir="$tmp/source/src/tools/clippy"
+(
+    cd "$source_dir"
+    cargo +"$toolchain" update "$@"
+    cargo +"$toolchain" metadata --locked --format-version 1 > /dev/null
+)
+if ! cmp -s -- "$source_dir/Cargo.lock" "$here/Cargo.lock"; then
+    replacement=$(mktemp "$here/.Cargo.lock.XXXXXXXX")
+    install -m 0644 -- "$source_dir/Cargo.lock" "$replacement"
+    mv -T -- "$replacement" "$here/Cargo.lock"
+fi
