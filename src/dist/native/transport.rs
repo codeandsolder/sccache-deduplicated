@@ -507,7 +507,18 @@ impl NativeCacheClient {
         self.action_wait(deadline.run(async {
             let mut backoff = Duration::from_millis(100);
             loop {
-                match self.routes.mesh_link(peer, role, routes).await {
+                // A long-running watch must follow a new scheduler advertisement
+                // after renumbering, not redial the snapshot it started with.
+                let current_routes;
+                let hints = if role == sccache_cluster_identity::Role::Scheduler
+                    && peer == self.peer.scheduler_id()
+                {
+                    current_routes = self.cache_routes();
+                    &current_routes
+                } else {
+                    routes
+                };
+                match self.routes.mesh_link(peer, role, hints).await {
                     Ok(link) => match link.call(method, body.clone()).await {
                         Ok(reply) => {
                             return Ok(codec()

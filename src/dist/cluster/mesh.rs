@@ -68,34 +68,28 @@ struct Candidate {
     route: Route,
 }
 
-fn local_addresses() -> Vec<IpAddr> {
-    #[cfg(unix)]
-    {
-        use nix::{ifaddrs::getifaddrs, net::if_::InterfaceFlags};
-        let mut addresses = getifaddrs()
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| {
-                if !entry
-                    .flags
-                    .contains(InterfaceFlags::IFF_UP | InterfaceFlags::IFF_RUNNING)
-                {
-                    return None;
-                }
-                let address = entry.address?;
-                address
-                    .as_sockaddr_in()
-                    .map(|addr| IpAddr::V4(addr.ip()))
-                    .or_else(|| address.as_sockaddr_in6().map(|addr| IpAddr::V6(addr.ip())))
-            })
-            .filter(|&ip| RouteSet::eligible(SocketAddr::new(ip, 1)))
-            .collect::<Vec<_>>();
-        addresses.sort_unstable();
-        addresses.dedup();
-        addresses
-    }
-    #[cfg(not(unix))]
-    Vec::new()
+#[cfg(unix)]
+fn local_addresses() -> Result<Vec<IpAddr>> {
+    use nix::{ifaddrs::getifaddrs, net::if_::InterfaceFlags};
+    let mut addresses = getifaddrs()?
+        .filter_map(|entry| {
+            if !entry
+                .flags
+                .contains(InterfaceFlags::IFF_UP | InterfaceFlags::IFF_RUNNING)
+            {
+                return None;
+            }
+            let address = entry.address?;
+            address
+                .as_sockaddr_in()
+                .map(|addr| IpAddr::V4(addr.ip()))
+                .or_else(|| address.as_sockaddr_in6().map(|addr| IpAddr::V6(addr.ip())))
+        })
+        .filter(|&ip| RouteSet::eligible(SocketAddr::new(ip, 1)))
+        .collect::<Vec<_>>();
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(addresses)
 }
 
 fn candidates(local: PeerId, peers: &[Advertisement], sources: &[IpAddr]) -> HashSet<Candidate> {
@@ -199,13 +193,34 @@ async fn maintain(
 ) -> Result<()> {
     let credential = (routes.current)()?;
     // Keep ownership even when the LRU has no active HTTP client slots.
-    let _mesh = credential.mesh()?;
+    let mesh = credential.mesh()?;
+    #[cfg(not(unix))]
+    let _mesh = mesh;
     let local = credential.id()?;
     let mut tasks: HashMap<Candidate, PathTask> = HashMap::new();
     let mut interfaces = InterfaceEvents::new();
     let (interface_changes, _) = watch::channel(());
+    #[cfg(unix)]
+    let mut sources = Vec::new();
+    #[cfg(not(unix))]
+    let sources = Vec::new();
     loop {
-        let desired = candidates(local, &roster.borrow_and_update(), &local_addresses());
+        #[cfg(unix)]
+        let refresh_failed = match local_addresses() {
+            Ok(snapshot) => {
+                mesh.reconcile_local_addresses(&snapshot);
+                sources = snapshot;
+                false
+            }
+            Err(error) => {
+                // Enumeration failure is not proof that all interfaces vanished.
+                debug!("mesh local topology enumeration interrupted: {error:#}");
+                true
+            }
+        };
+        #[cfg(not(unix))]
+        let refresh_failed = false;
+        let desired = candidates(local, &roster.borrow_and_update(), &sources);
         tasks.retain(|candidate, task| desired.contains(candidate) && !task.0.is_finished());
         for candidate in desired {
             tasks.entry(candidate).or_insert_with(|| {
@@ -219,6 +234,7 @@ async fn maintain(
         tokio::select! {
             result = roster.changed() => result?,
             () = interfaces.changed() => { interface_changes.send_replace(()); }
+            () = tokio::time::sleep(Duration::from_secs(1)), if refresh_failed => {}
         }
     }
 }

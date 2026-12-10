@@ -500,7 +500,10 @@ impl NativeCacheClient {
             Role,
             mesh::{decode, encode},
         };
-        let hints = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);
+        let hints = sccache_peer_identity::RouteSet::new(
+            self.peer.scheduler_address(),
+            self.cache_routes().iter(),
+        );
         let link = self
             .routes
             .mesh_link(self.peer.scheduler_id(), Role::Scheduler, &hints)
