@@ -183,7 +183,7 @@ fn invalid_blob_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>)
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
-pub(super) fn is_invalid_blob_payload(error: &io::Error) -> bool {
+pub fn is_invalid_blob_payload(error: &io::Error) -> bool {
     error.raw_os_error().is_none()
         && matches!(
             error.kind(),
