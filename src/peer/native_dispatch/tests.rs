@@ -431,6 +431,7 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
     let verification = register_delegation_fixture(&tls, verification_tx, delegation_rx)?;
     let renewal = register_renewal_fixture(&tls)?;
+    let lifecycle = register_lifecycle_fixture(&tls)?;
     let router = delegation_router();
     let router = tls.scheduler_router(enrollment, router)?;
     let handle = thread::spawn(move || -> Result<()> {
@@ -439,7 +440,7 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
             .enable_all()
             .build()?;
         rt.block_on(async move {
-            let _verification = (verification, renewal);
+            let _verification = (verification, renewal, lifecycle);
             let socket = tokio::net::TcpListener::from_std(socket)?;
             loop {
                 let (connection, _) = tokio::select! {
@@ -538,19 +539,36 @@ fn register_delegation_fixture(
         })
 }
 
-fn delegation_router() -> axum::Router {
-    use axum::{Router, extract::Extension, http::StatusCode, routing::post};
-    use sccache_cluster_identity::{AuthenticatedPeer, Role};
-    let worker_status = |Extension(peer): Extension<AuthenticatedPeer>| async move {
-        if peer.role() == Role::Node {
-            StatusCode::OK
-        } else {
-            StatusCode::UNAUTHORIZED
-        }
+fn register_lifecycle_fixture(
+    tls: &sccache_cluster_identity::ClusterListener,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use sccache::build_runtime::wire::{
+        ActionLifecycle, ActionLifecycleRequest, LeaseRenewalFailure, MESH_ACTION_LIFECYCLE,
     };
-    Router::new()
-        .route("/api/v5/native/worker/fail", post(worker_status))
-        .fallback(|| async { StatusCode::CONFLICT })
+    use sccache_cluster_identity::{
+        Role,
+        mesh::{ReliablePolicy, decode, encode},
+    };
+    tls.mesh().register_reliable(
+        MESH_ACTION_LIFECYCLE,
+        ReliablePolicy::control(),
+        |peer, body| async move {
+            let request: ActionLifecycleRequest = decode(&body)?;
+            let result = if peer.role == Role::Node
+                && request.job.is_some()
+                && matches!(request.operation, ActionLifecycle::Fail(_))
+            {
+                Ok(())
+            } else {
+                Err(LeaseRenewalFailure::Unauthorized)
+            };
+            encode(&result)
+        },
+    )
+}
+
+fn delegation_router() -> axum::Router {
+    axum::Router::new().fallback(|| async { axum::http::StatusCode::CONFLICT })
 }
 
 fn verify_cancelled_delegation(

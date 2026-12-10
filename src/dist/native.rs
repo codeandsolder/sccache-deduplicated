@@ -14,8 +14,8 @@ use crate::build_runtime::{
     ActionMode, BlobEncoding, BlobRef, ContentId, ExecutionSpec, ResultManifest, TreeId,
     TreeManifest, copy_verified,
     wire::{
-        InputDemand, InputPoll, NativeAdmission, NativeStatus, RoutedTreeOffer, ScheduleReply,
-        Ticket, TreeRead,
+        ActionLifecycle, InputDemand, InputPoll, NativeAdmission, NativeStatus, RoutedTreeOffer,
+        ScheduleReply, Ticket, TreeRead,
     },
 };
 use crate::dist::JobId;
@@ -70,13 +70,10 @@ impl Drop for TreeReadGuard {
         if let Ok(runtime) = crate::http_client::io_runtime() {
             runtime.spawn(async move {
                 if let Err(error) = client
-                    .cleanup_control_async::<_, ()>(
-                        "close",
-                        &CloseRequest {
-                            ticket,
-                            delivery: None,
-                        },
-                    )
+                    .cleanup_lifecycle_async(ActionLifecycle::Close {
+                        ticket,
+                        delivery: None,
+                    })
                     .await
                 {
                     debug!("native tree ticket cleanup failed: {error:#}");
@@ -237,12 +234,6 @@ pub(super) struct RetainRequest {
     pub group: Ticket,
     pub action: Ticket,
     pub result: crate::build_runtime::ResultId,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct CloseRequest {
-    pub ticket: Ticket,
-    pub delivery: Option<crate::build_runtime::wire::ClientDeliveryObservation>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -447,31 +438,26 @@ impl NativeCacheClient {
         }
     }
 
-    fn cleanup_control<T: Serialize + Sync, R: DeserializeOwned>(
-        &self,
-        operation: &str,
-        value: &T,
-    ) -> Result<R> {
+    fn lifecycle(&self, operation: ActionLifecycle) -> Result<()> {
+        crate::http_client::io_runtime()?.block_on(self.lifecycle_control(operation, self.timeout))
+    }
+
+    fn cleanup_lifecycle(&self, operation: ActionLifecycle) -> Result<()> {
         let timeout = if self.action.is_some() {
             self.timeout
                 .min(sccache_timing::timeouts().native_cleanup())
         } else {
             self.timeout
         };
-        self.unscoped()
-            .control_with_timeout(operation, value, timeout)
+        crate::http_client::io_runtime()?
+            .block_on(self.unscoped().lifecycle_control(operation, timeout))
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
-    async fn cleanup_control_async<T: Serialize + Sync, R: DeserializeOwned>(
-        &self,
-        operation: &str,
-        value: &T,
-    ) -> Result<R> {
+    async fn cleanup_lifecycle_async(&self, operation: ActionLifecycle) -> Result<()> {
         self.unscoped()
-            .control_with_timeout_async(
+            .lifecycle_control(
                 operation,
-                value,
                 self.timeout
                     .min(sccache_timing::timeouts().native_cleanup()),
             )
@@ -625,11 +611,11 @@ impl NativeCacheClient {
 
     #[cfg(all(test, feature = "dist-server"))]
     pub(super) fn inputs_staged(&self, ticket: Ticket) -> Result<()> {
-        self.control("inputs_staged", &ticket)
+        self.lifecycle(ActionLifecycle::InputsStaged(ticket))
     }
 
     fn input_unavailable(&self, ticket: Ticket, demand: InputDemand) -> Result<()> {
-        self.control("input_unavailable", &(ticket, demand))
+        self.lifecycle(ActionLifecycle::InputUnavailable { ticket, demand })
     }
 
     pub(super) fn complete_input(
@@ -1229,9 +1215,8 @@ impl NativeCacheClient {
             .await?;
         // The returned lease pins content even if the worker followed an
         // existing acquisition instead of producing it itself.
-        let receipt = (ticket, blob);
         retry_input_prefetch(staging, self.timeout, |timeout| {
-            self.control_with_timeout_async::<_, ()>("input_received", &receipt, timeout)
+            self.lifecycle_control(ActionLifecycle::InputReceived { ticket, blob }, timeout)
         })
         .await?;
         Ok(lease)
@@ -1477,7 +1462,7 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error for expired or unauthorized tickets.
     pub fn fail(&self, ticket: Ticket) -> Result<()> {
-        self.control("fail", &ticket)
+        self.lifecycle(ActionLifecycle::Fail(ticket))
     }
 
     fn with_renewal<T>(
@@ -1526,13 +1511,10 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error if the ticket cannot be closed.
     pub fn close(&self, ticket: Ticket) -> Result<()> {
-        self.cleanup_control(
-            "close",
-            &CloseRequest {
-                ticket,
-                delivery: None,
-            },
-        )
+        self.cleanup_lifecycle(ActionLifecycle::Close {
+            ticket,
+            delivery: None,
+        })
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
@@ -1541,13 +1523,10 @@ impl NativeCacheClient {
         ticket: Ticket,
         delivery: crate::build_runtime::wire::ClientDeliveryObservation,
     ) -> Result<()> {
-        self.cleanup_control(
-            "close",
-            &CloseRequest {
-                ticket,
-                delivery: Some(delivery),
-            },
-        )
+        self.cleanup_lifecycle(ActionLifecycle::Close {
+            ticket,
+            delivery: Some(delivery),
+        })
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -1694,7 +1673,11 @@ where
             });
         match attempt {
             Ok(()) => return Ok(warm),
-            Err(error) if retryable_transport_error(&error) => {
+            Err(error)
+                if retryable_transport_error(&error)
+                    || error.downcast_ref::<crate::build_runtime::wire::LeaseRenewalFailure>()
+                        == Some(&crate::build_runtime::wire::LeaseRenewalFailure::Busy) =>
+            {
                 warm = false;
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {

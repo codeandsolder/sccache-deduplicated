@@ -143,6 +143,34 @@ pub enum ReservationControl {
     CloseRetention(Ticket),
 }
 
+/// Small action mutations use the authenticated caller's identity and an
+/// optional assigned job. The transport retains the exact completion.
+pub const MESH_ACTION_LIFECYCLE: u16 = 20;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ActionLifecycleRequest {
+    pub job: Option<u64>,
+    pub operation: ActionLifecycle,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ActionLifecycle {
+    Fail(Ticket),
+    Close {
+        ticket: Ticket,
+        delivery: Option<ClientDeliveryObservation>,
+    },
+    InputsStaged(Ticket),
+    InputReceived {
+        ticket: Ticket,
+        blob: BlobRef,
+    },
+    InputUnavailable {
+        ticket: Ticket,
+        demand: InputDemand,
+    },
+}
+
 /// Small worker-owned lease operations never carry an acquisition manifest.
 pub const MESH_WORKER_OWNER_LEASE: u16 = 14;
 pub const MESH_WORKER_TREE_LEASE: u16 = 15;

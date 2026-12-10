@@ -697,7 +697,6 @@ fn with_native_service_timeout(
         fixture_replica_config(&worker_config, "replica2")?;
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
-    let lease_observer: Arc<ResultObserver<'static>> = Arc::new(|_, _, _| {});
     drop(credential);
     let enrollment = fixture_enrollment(authority, worker, [replica_id, second_replica_id]);
     let network = Arc::new(NetworkMeter::default());
@@ -710,8 +709,8 @@ fn with_native_service_timeout(
         || Ok(0),
         |_| {},
     );
-    let _watch_registrations =
-        register_native_watches(&tls, &sessions, &lease_observer, &maintenance)?;
+    let observer = fixture_result_observer(Arc::clone(&observations));
+    let _watch_registrations = register_native_watches(&tls, &sessions, &observer, &maintenance)?;
     let server = Listener::bind(
         "127.0.0.1:0".parse()?,
         tls,
@@ -1095,7 +1094,7 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
 
 #[test]
 fn metadata_refusals_preserve_status_through_native_response() {
-    for operation in ["close", "retain_close", "admit", "tree_close"] {
+    for operation in ["admit", "tree_close"] {
         for (error, expected) in [
             (BoundedReadError::TooLarge, StatusCode::PAYLOAD_TOO_LARGE),
             (
@@ -3779,10 +3778,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         let owner = url.worker.current()?.id()?;
         assert_eq!(
             *observations.lock().unwrap(),
-            vec![
-                (owner, JobId(42), Observation::Staged),
-                (owner, JobId(42), Observation::Staged),
-            ]
+            vec![(owner, JobId(42), Observation::Staged)]
         );
         assert_eq!(client.wait_input_for_test(ticket)?, InputPoll::Complete);
         worker.fail(ticket)?;

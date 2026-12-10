@@ -1,7 +1,8 @@
 # Peer-scoped reliable unary RPC (wire 24)
 
 Native admission and retention reservation creation/retirement, action and tree
-lease renewal, worker state changes and scheduler incarnation observation use
+lease renewal, worker state changes, action failure/close, input receipts and
+scheduler incarnation observation use
 the authenticated mesh's reliable exchange protocol. The envelope contains
 receiver-issued replay-session identity, lane, monotonically increasing
 sequence, and bounded acknowledgements. Physical reconnect does not authorize

@@ -701,6 +701,28 @@ impl NativeCacheClient {
         })
     }
 
+    pub(super) async fn lifecycle_control(
+        &self,
+        operation: crate::build_runtime::wire::ActionLifecycle,
+        timeout: Duration,
+    ) -> Result<()> {
+        use crate::build_runtime::wire::{
+            ActionLifecycleRequest, LeaseRenewalFailure, MESH_ACTION_LIFECYCLE,
+        };
+        let job = match self.role {
+            ActionRole::Client => None,
+            ActionRole::Worker(job) => Some(job.0),
+        };
+        let request = ActionLifecycleRequest { job, operation };
+        self.reliable_scheduler_control::<_, std::result::Result<(), LeaseRenewalFailure>>(
+            MESH_ACTION_LIFECYCLE,
+            &request,
+            timeout,
+        )
+        .await?
+        .map_err(Into::into)
+    }
+
     pub(super) const fn action_renewal_request(
         &self,
         ticket: crate::build_runtime::wire::Ticket,
@@ -964,6 +986,24 @@ mod tests {
         tokio_util::task::AbortOnDropHandle<()>,
         tokio::net::TcpSocket,
     )> {
+        discovery_fixture_with_services(root, release, extra, |_| Ok(Vec::new())).await
+    }
+
+    #[cfg(feature = "dist-server")]
+    async fn discovery_fixture_with_services(
+        root: &std::path::Path,
+        release: std::sync::Arc<tokio::sync::Notify>,
+        extra: axum::Router,
+        register: impl FnOnce(
+            &std::sync::Arc<sccache_cluster_identity::mesh::Mesh>,
+        )
+            -> Result<Vec<sccache_cluster_identity::mesh::ServiceRegistration>>,
+    ) -> Result<(
+        NativeCacheClient,
+        RouteSet,
+        tokio_util::task::AbortOnDropHandle<()>,
+        tokio::net::TcpSocket,
+    )> {
         use sccache_cluster_identity::{
             ClusterCa, ClusterListener, EnrollmentAuthority, Identity, PeerConfig, PeerCredentials,
             Registry, Role, SchedulerEnrollment, TlsCredentials,
@@ -1028,8 +1068,9 @@ mod tests {
                 sccache_cluster_identity::mesh::encode(&7_u8)
             },
         )?;
+        let services = register(tls.mesh())?;
         let server = crate::util::spawn(async move {
-            let _reliable = reliable;
+            let _reliable = (reliable, services);
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
@@ -1287,18 +1328,34 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
         let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let routes = axum::Router::new().route(
-            "/api/v5/native/client/close",
-            axum::routing::post(move |body: bytes::Bytes| {
-                let sent = sent.clone();
-                async move {
-                    let _ = sent.send(body);
-                    Vec::<u8>::new()
-                }
-            }),
-        );
-        let (client, _, _server, _unavailable) =
-            discovery_fixture(directory.path(), release.clone(), routes).await?;
+        use crate::build_runtime::wire::{
+            ActionLifecycle, ActionLifecycleRequest, LeaseRenewalFailure, MESH_ACTION_LIFECYCLE,
+        };
+        use sccache_cluster_identity::mesh::{ReliablePolicy, decode, encode};
+        let (client, _, _server, _unavailable) = discovery_fixture_with_services(
+            directory.path(),
+            release.clone(),
+            axum::Router::new(),
+            |mesh| {
+                Ok(vec![mesh.register_reliable(
+                    MESH_ACTION_LIFECYCLE,
+                    ReliablePolicy::control(),
+                    move |peer, body| {
+                        let sent = sent.clone();
+                        async move {
+                            let request: ActionLifecycleRequest = decode(&body)?;
+                            ensure!(
+                                peer.role == sccache_cluster_identity::Role::Node,
+                                "node required"
+                            );
+                            sent.send(request)?;
+                            encode(&Ok::<(), LeaseRenewalFailure>(()))
+                        }
+                    },
+                )?])
+            },
+        )
+        .await?;
         release.notify_one();
         client
             .control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5))
@@ -1312,9 +1369,10 @@ mod tests {
         let body = tokio::time::timeout(Duration::from_secs(5), seen.recv())
             .await?
             .context("cancelled tree ticket was not closed")?;
-        let request: super::super::CloseRequest = codec().deserialize(&body)?;
-        assert_eq!(request.ticket, ticket);
-        assert!(request.delivery.is_none());
+        assert_eq!(body.job, None);
+        assert!(
+            matches!(body.operation, ActionLifecycle::Close { ticket: closed, delivery: None } if closed == ticket)
+        );
         Ok(())
     }
 

@@ -2279,13 +2279,17 @@ impl NativeSessions {
     /// The executor has pinned all input trees and no longer needs origin
     /// transfers. Release unconsumed claims before entering the CPU queue.
     ///
+    /// Returns true only for the first successful transition, so a replay
+    /// cannot double-report the scheduler observation.
+    ///
     /// # Errors
     /// Returns an error for an invalid or unauthorized action ticket.
-    pub fn inputs_staged(&self, ticket: Ticket, publisher: Publisher) -> Result<()> {
+    pub fn inputs_staged(&self, ticket: Ticket, publisher: Publisher) -> Result<bool> {
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         let action = self.pending_worker(&mut state, publisher)?;
-        if !action.inputs_staged {
+        let changed = !action.inputs_staged;
+        if changed {
             // A flight can remain live through another action even when
             // this action no longer needs it. Release only our own claim.
             for (_, flight) in action.demands.values() {
@@ -2305,7 +2309,7 @@ impl NativeSessions {
             state.changes.send_replace(());
         }
         drop(state);
-        Ok(())
+        Ok(changed)
     }
 
     fn authorize_origin(&self, state: &mut Session, sender: crate::PeerId) -> Result<()> {
