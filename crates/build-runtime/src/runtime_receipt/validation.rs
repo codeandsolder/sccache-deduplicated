@@ -65,7 +65,7 @@ struct Reconciliation<'a, C> {
     caller: &'a mut C,
     discovered: BTreeMap<BuildPath, CallerEntry>,
     members: &'a BTreeSet<BuildPath>,
-    discovered_members: BTreeSet<BuildPath>,
+    discovered_members: BTreeMap<BuildPath, CallerEntry>,
     absence: BTreeSet<BuildPath>,
     enumerated: BTreeSet<BuildPath>,
     streams: BTreeMap<(i32, i32), DirectoryStream>,
@@ -89,11 +89,23 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         Ok(entry)
     }
 
-    fn discover_member(&mut self, path: &BuildPath) -> Result<()> {
-        if !self.discovered.contains_key(path) && self.discovered_members.insert(path.clone()) {
-            self.extended |= matches!(self.caller.member(path)?, CallerEntry::Present(_));
+    fn discover_member(&mut self, path: &BuildPath, record_absence: bool) -> Result<CallerEntry> {
+        let entry = if let Some(entry) = self
+            .discovered
+            .get(path)
+            .or_else(|| self.discovered_members.get(path))
+        {
+            entry.clone()
+        } else {
+            let entry = self.caller.member(path)?;
+            self.extended |= matches!(entry, CallerEntry::Present(_));
+            self.discovered_members.insert(path.clone(), entry.clone());
+            entry
+        };
+        if record_absence && entry == CallerEntry::Absent {
+            self.absence.insert(path.clone());
         }
-        Ok(())
+        Ok(entry)
     }
 
     fn lookup(
@@ -154,6 +166,10 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 None
             };
             // Keep hypothetical traversal separate from actual overlay.
+            // Admit missing regular names before their contents: an earlier
+            // candidate can change control flow and make a later failed
+            // lookup irrelevant. Only an attempt that actually saw the
+            // member may promote it to a full input.
             resolve_path(path, policy, |path| {
                 Ok(match self.overlay.entry(path)? {
                     PathState::Present(node) => {
@@ -162,7 +178,9 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                     }
                     PathState::PrivateAbsent => None,
                     PathState::CallerAbsent(origin) => {
-                        match self.discover(&origin, created_origin.as_ref() != Some(&origin))? {
+                        match self
+                            .discover_member(&origin, created_origin.as_ref() != Some(&origin))?
+                        {
                             CallerEntry::Present(kind) => Some(kind),
                             CallerEntry::Absent | CallerEntry::Private => None,
                         }
@@ -236,7 +254,7 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
             for name in self.caller.children(origin)? {
                 let current = child(&directory, &name)?;
                 if let PathState::CallerAbsent(path) = self.overlay.entry(&current)? {
-                    self.discover_member(&path)?;
+                    self.discover_member(&path, false)?;
                 }
             }
         }
@@ -760,7 +778,7 @@ pub fn reconcile<'a>(
         caller,
         discovered: BTreeMap::new(),
         members,
-        discovered_members: BTreeSet::new(),
+        discovered_members: BTreeMap::new(),
         absence: BTreeSet::new(),
         enumerated: BTreeSet::new(),
         streams: BTreeMap::new(),

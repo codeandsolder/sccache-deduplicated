@@ -628,7 +628,7 @@ impl ObservationSession {
 
     /// Record a successful worker-owned creation before releasing the
     /// waiting compiler. Such mutations are outside the traced process tree.
-    pub(crate) fn created_node(&self, path: BuildPath, mode: u32) -> Result<()> {
+    pub(crate) fn created_node(&self, path: &BuildPath, mode: u32) -> Result<()> {
         Receipt::new(self).record(RuntimeObservation::Mutation {
             path: ObservedPath::new(path.as_bytes().to_vec())?,
             target: None,

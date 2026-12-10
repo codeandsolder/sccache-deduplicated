@@ -1687,7 +1687,7 @@ fn run_observed_attempt(
         let mut relay = prepare_link_relay(build, linker)?;
         let control = linker.control.clone();
         session.created_node(
-            BuildPath::new([control.as_bytes(), b"/requests"].concat())?,
+            &BuildPath::new([control.as_bytes(), b"/requests"].concat())?,
             libc::S_IFIFO,
         )?;
         let context = LinkExecution {
@@ -1713,7 +1713,7 @@ fn run_observed_attempt(
                 drain_link_requests(&mut relay, check, &mut resolve, &mut |index, name| {
                     let suffix = format!("/invocation-{index}/{name}");
                     session.created_node(
-                        BuildPath::new([control.as_bytes(), suffix.as_bytes()].concat())?,
+                        &BuildPath::new([control.as_bytes(), suffix.as_bytes()].concat())?,
                         libc::S_IFREG,
                     )
                 })

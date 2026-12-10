@@ -158,6 +158,7 @@ struct Capture<'a> {
     /// Recheck all lookup witnesses after hashing. A path appearing during
     /// preparation cannot silently change the approved action.
     witnesses: BTreeMap<BuildPath, Candidate>,
+    content_paths: BTreeSet<BuildPath>,
     directories: BTreeMap<BuildPath, Vec<Vec<u8>>>,
 }
 
@@ -203,6 +204,7 @@ impl<'a> Capture<'a> {
             mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
             members: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
             witnesses: BTreeMap::new(),
+            content_paths: BTreeSet::new(),
             directories: BTreeMap::new(),
         }
     }
@@ -354,6 +356,10 @@ impl<'a> Capture<'a> {
                     })
                     .collect::<Vec<_>>()
             );
+            debug!(
+                "runtime closure materialized paths: {:?}",
+                self.content_paths.iter().map(host_path).collect::<Vec<_>>()
+            );
         } else {
             debug!(
                 "runtime closure negative witnesses: {:?}",
@@ -390,6 +396,7 @@ impl CallerNamespace for Capture<'_> {
             Candidate::Private => CallerEntry::Private,
             Candidate::Absent => CallerEntry::Absent,
             Candidate::Present { physical, kind, .. } => {
+                self.content_paths.insert(path.clone());
                 let destination = TreePath::new(path.as_bytes()[1..].to_vec())?;
                 match kind {
                     PathKind::Directory => self.mapping.add_directory(destination)?,
