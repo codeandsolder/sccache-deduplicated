@@ -932,13 +932,14 @@ impl NativeCompilerClient {
 
                         DependencyRequest::Link(request) => {
                             ensure!(pending_link.is_none(), "previous linker snapshot still outstanding");
-                            current.resolve_live_link_round(&native, (**request).clone(), &mut pending_link)?
+                            let scope = Arc::new(link_capture::LinkProbeScope::new(&current)?);
+                            current.resolve_live_link_round(&native, (**request).clone(), scope, &mut pending_link)?
                         }
                         DependencyRequest::LinkResponse(response) => {
-                            let (mut request, expected) = pending_link.take().context("unexpected linker response snapshot")?;
-                            ensure!(expected == response.path, "linker response does not match pending path");
+                            let (mut request, expected, scope) = pending_link.take().context("unexpected linker response snapshot")?;
+                            ensure!(expected == response.probe, "linker response does not match pending path");
                             request.append_response((**response).clone())?;
-                            current.resolve_live_link_round(&native, request, &mut pending_link)?
+                            current.resolve_live_link_round(&native, request, scope, &mut pending_link)?
                         }
                         DependencyRequest::Runtime(receipt) => {
                             let decision = if current.spec.root.id == attempt_root {
@@ -1417,6 +1418,12 @@ fn additional_driver_code_binds_exact_prepared_bytes() -> Result<()> {
     assert!(additional_stage_identity(a.manifest(), &[PathBuf::from("/absent")]).is_err());
     Ok(())
 }
+
+type PendingLiveLink = (
+    crate::build_runtime::wire::LinkRequest,
+    crate::build_runtime::wire::LinkProbe,
+    Arc<link_capture::LinkProbeScope>,
+);
 
 #[derive(Clone)]
 struct CompilerPlan {
@@ -2029,25 +2036,23 @@ impl CompilerPlan {
         &mut self,
         native: &NativePreparation,
         request: crate::build_runtime::wire::LinkRequest,
-        pending: &mut Option<(
-            crate::build_runtime::wire::LinkRequest,
-            crate::build_runtime::runtime_receipt::ObservedPath,
-        )>,
+        scope: Arc<link_capture::LinkProbeScope>,
+        pending: &mut Option<PendingLiveLink>,
     ) -> Result<crate::build_runtime::wire::DependencyDecision> {
         use crate::build_runtime::wire::DependencyDecision;
-        match self.resolve_live_link(native, &request) {
+        match self.resolve_live_link(native, &request, Arc::clone(&scope)) {
             Ok(command) => Ok(DependencyDecision::Link(Box::new(command))),
             Err(error) => {
-                let Some(need) = error.downcast_ref::<link_capture::NeedLinkResponse>() else {
+                let Some(need) = error.downcast_ref::<link_capture::NeedLinkProbe>() else {
                     return Err(error);
                 };
                 ensure!(
                     !request.snapshots.contains_key(&need.0),
                     "repeated linker response demand"
                 );
-                let path = need.0.clone();
-                *pending = Some((request, path.clone()));
-                Ok(DependencyDecision::LinkSnapshot(path))
+                let probe = need.0.clone();
+                *pending = Some((request, probe.clone(), scope));
+                Ok(DependencyDecision::LinkSnapshot(probe))
             }
         }
     }
@@ -2056,14 +2061,16 @@ impl CompilerPlan {
         &mut self,
         native: &NativePreparation,
         request: &crate::build_runtime::wire::LinkRequest,
+        scope: Arc<link_capture::LinkProbeScope>,
     ) -> Result<CommandSpec> {
         let inputs = Arc::clone(
             self.live_link_inputs
                 .as_ref()
                 .context("missing live linker inputs")?,
         );
-        let capture = link_capture::CapturedInvocation::from_request(request)?;
+        let mut capture = link_capture::CapturedInvocation::from_request(request)?;
         let generated = self.generated_paths(&capture)?;
+        capture.configure_live_scope(generated.clone(), scope)?;
         let prepared = inputs.prepare_captured(
             &capture,
             &generated,
@@ -2151,6 +2158,7 @@ impl CompilerPlan {
             self.resolve_live_link(
                 native.context("missing linker preparation for replay")?,
                 request,
+                Arc::new(link_capture::LinkProbeScope::new(self)?),
             )?;
         }
         runtime_dependencies::restore_seed(self, native, &replay.seed)?;

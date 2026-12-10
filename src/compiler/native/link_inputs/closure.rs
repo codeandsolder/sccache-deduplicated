@@ -1024,7 +1024,7 @@ struct NeededResolution {
 struct Resolver<'a> {
     cwd: &'a Path,
     physical: &'a dyn Fn(&Path) -> Result<PathBuf>,
-    virtual_file: &'a dyn Fn(&Path) -> bool,
+    virtual_file: &'a dyn Fn(&Path) -> Result<bool>,
     search: Vec<PathBuf>,
     sysroot: Option<PathBuf>,
     closure: LinkClosure,
@@ -1072,7 +1072,7 @@ impl LinkClosure {
             configuration,
             response_files.into_keys().collect(),
             physical,
-            virtual_file,
+            &|path| Ok(virtual_file(path)),
         )
     }
 
@@ -1085,7 +1085,7 @@ impl LinkClosure {
         configuration: LinkerSearch,
         response_paths: BTreeSet<PathBuf>,
         physical: &dyn Fn(&Path) -> Result<PathBuf>,
-        virtual_file: &dyn Fn(&Path) -> bool,
+        virtual_file: &dyn Fn(&Path) -> Result<bool>,
     ) -> Result<Self> {
         ensure!(cwd.is_absolute(), "linker cwd must be absolute");
         if configuration.coff {
@@ -1115,7 +1115,7 @@ impl LinkClosure {
         configuration: LinkerSearch,
         response_files: BTreeSet<PathBuf>,
         physical: &dyn Fn(&Path) -> Result<PathBuf>,
-        virtual_file: &dyn Fn(&Path) -> bool,
+        virtual_file: &dyn Fn(&Path) -> Result<bool>,
     ) -> Result<Self> {
         let command = CommandInputs::parse(expanded, configuration.information)?;
         let paths = command.link_paths(cwd);
@@ -1220,9 +1220,21 @@ impl Resolver<'_> {
         // explicit object or archive rather than the worker architecture.
         if self.bfd {
             for operand in operands {
-                if let Operand::File(path) = operand
-                    && let Ok(path) = self.find(path, None)
-                    && !(self.virtual_file)(&path)
+                let Operand::File(path) = operand else {
+                    continue;
+                };
+                let path = match self.find(path, None) {
+                    Ok(path) => path,
+                    Err(error)
+                        if error
+                            .downcast_ref::<super::super::link_capture::NeedLinkProbe>()
+                            .is_some() =>
+                    {
+                        return Err(error);
+                    }
+                    Err(_) => continue,
+                };
+                if !(self.virtual_file)(&path)?
                     && let Some(identity) = Identity::read(&(self.physical)(&path)?)?
                 {
                     self.target = Some(identity);
@@ -1261,7 +1273,7 @@ impl Resolver<'_> {
     }
 
     fn exists(&self, path: &Path) -> Result<bool> {
-        if (self.virtual_file)(path) {
+        if (self.virtual_file)(path)? {
             return Ok(true);
         }
         match fs::metadata((self.physical)(path)?) {
@@ -1303,7 +1315,7 @@ impl Resolver<'_> {
     }
 
     fn skip_incompatible(&mut self, candidate: &Path, mode: LibraryMode) -> Result<bool> {
-        if !self.bfd || (self.virtual_file)(candidate) {
+        if !self.bfd || (self.virtual_file)(candidate)? {
             return Ok(false);
         }
         let physical = (self.physical)(candidate)?;
@@ -1432,7 +1444,7 @@ impl Resolver<'_> {
                         continue;
                     }
                     candidates.push(path.clone());
-                    if (self.virtual_file)(&path) {
+                    if (self.virtual_file)(&path)? {
                         candidate = Some(path);
                         break;
                     }
@@ -1472,7 +1484,7 @@ impl Resolver<'_> {
     }
 
     fn record(&mut self, path: &Path) -> Result<()> {
-        if !(self.virtual_file)(path) {
+        if !(self.virtual_file)(path)? {
             ensure!(
                 self.exists(path)?,
                 "missing linker input {}",
@@ -1485,7 +1497,7 @@ impl Resolver<'_> {
 
     fn record_opaque(&mut self, path: &Path) -> Result<()> {
         self.record(path)?;
-        if !(self.virtual_file)(path) {
+        if !(self.virtual_file)(path)? {
             self.closure.opaque_files.insert(path.to_owned());
         }
         Ok(())
@@ -1502,7 +1514,7 @@ impl Resolver<'_> {
             Some(script) if !force_script => self.script_file(path, script, mode)?,
             _ => self.find(path, script)?,
         };
-        if (self.virtual_file)(&path) {
+        if (self.virtual_file)(&path)? {
             return Ok(());
         }
         let physical = (self.physical)(&path)?;
@@ -2402,7 +2414,7 @@ mod tests {
             LinkerSearch::default(),
             snapshot.into_keys().collect(),
             &|path| Ok(path.to_owned()),
-            &|_| false,
+            &|_| Ok(false),
         )?;
         assert_eq!(closure.outputs, BTreeSet::from([root.join("result")]));
         assert!(closure.files.contains(&script));

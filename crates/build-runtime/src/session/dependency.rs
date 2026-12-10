@@ -40,7 +40,7 @@ impl DependencyState {
         match (self.requests.last(), request) {
             (Some((previous, Some(resolution))), DependencyRequest::LinkResponse(response)) => {
                 ensure!(
-                    matches!(&resolution.decision, DependencyDecision::LinkSnapshot(path) if path == &response.path)
+                    matches!(&resolution.decision, DependencyDecision::LinkSnapshot(probe) if probe == &response.probe)
                         && previous.request.link_invocation()? == Some(response.invocation),
                     "unrequested linker response snapshot"
                 );

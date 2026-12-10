@@ -1429,18 +1429,19 @@ impl LinkExecution<'_> {
     ///
     /// # Errors
     /// Invalid response, sandbox, budget, cancellation or deadline failure.
-    pub fn snapshot_response(
+    pub fn snapshot_link_path(
         &self,
-        path: &crate::runtime_receipt::ObservedPath,
+        probe: &crate::wire::LinkProbe,
         check: &mut Checkpoint<'_>,
     ) -> Result<Option<crate::wire::LinkResponseSnapshot>> {
+        use crate::wire::LinkProbeKind;
         use std::ffi::OsString;
         const SCRIPT: &str = r#"
 if [ ! -f "$1" ]; then
-    if [ -e "$1" ]; then exit 2; else exit 3; fi
+    if [ "$3" = response ] && [ -e "$1" ]; then exit 2; else exit 3; fi
 fi
 /usr/bin/realpath -e -z -- "$1" || exit 2
-exec /usr/bin/head -c "$2" -- "$1"
+if [ "$3" = response ]; then exec /usr/bin/head -c "$2" -- "$1"; fi
 "#;
         let invocation = SandboxInvocation::new(
             "/bin/sh".into(),
@@ -1448,8 +1449,14 @@ exec /usr/bin/head -c "$2" -- "$1"
                 "-c".into(),
                 SCRIPT.into(),
                 "response-snapshot".into(),
-                OsStr::from_bytes(path.as_bytes()).to_owned(),
+                OsStr::from_bytes(probe.path.as_bytes()).to_owned(),
                 OsString::from(self.diagnostic_limit.saturating_add(1).to_string()),
+                if probe.kind == LinkProbeKind::ResponseFile {
+                    "response"
+                } else {
+                    "regular"
+                }
+                .into(),
             ],
             Path::new("/"),
             [],
@@ -1461,7 +1468,7 @@ exec /usr/bin/head -c "$2" -- "$1"
         }
         ensure!(
             result.status.success(),
-            "worker linker response snapshot failed: {path:?}, {}",
+            "worker linker snapshot failed: {probe:?}, {}",
             result.status
         );
         result.stdout.rewind()?;
@@ -1473,7 +1480,7 @@ exec /usr/bin/head -c "$2" -- "$1"
         let resolved = BuildPath::new(bytes[..split].to_vec())?;
         Ok(Some(crate::wire::LinkResponseSnapshot {
             resolved,
-            bytes: bytes[split + 1..].to_vec(),
+            bytes: (probe.kind == LinkProbeKind::ResponseFile).then(|| bytes[split + 1..].to_vec()),
         }))
     }
 

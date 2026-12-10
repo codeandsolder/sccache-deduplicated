@@ -162,13 +162,13 @@ impl<'a> DependencyExecution<'a> {
         let command = loop {
             match decision {
                 DependencyDecision::Link(command) => break command,
-                DependencyDecision::LinkSnapshot(path) => {
+                DependencyDecision::LinkSnapshot(probe) => {
                     checkpoint()?;
-                    let snapshot = execution.snapshot_response(&path, checkpoint)?;
+                    let snapshot = execution.snapshot_link_path(&probe, checkpoint)?;
                     decision =
                         self.resolve(DependencyRequest::LinkResponse(Box::new(LinkResponse {
                             invocation,
-                            path,
+                            probe,
                             snapshot,
                         })))?;
                 }

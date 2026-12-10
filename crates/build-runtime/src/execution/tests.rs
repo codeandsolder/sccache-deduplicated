@@ -2582,7 +2582,16 @@ printf 'post-link\n' >> /out/nested/object
                        execution: &LinkExecution<'_>,
                        check: &mut Checkpoint<'_>| {
         count += 1;
-        use crate::runtime_receipt::ObservedPath;
+        use crate::{
+            runtime_receipt::ObservedPath,
+            wire::{LinkProbe, LinkProbeKind},
+        };
+        let query = |path: &[u8], kind| -> Result<_> {
+            Ok(LinkProbe {
+                path: ObservedPath::new(path.to_vec())?,
+                kind,
+            })
+        };
         for (path, resolved, contents) in [
             (
                 b"/tmp/outer".as_slice(),
@@ -2596,20 +2605,36 @@ printf 'post-link\n' >> /out/nested/object
             ),
         ] {
             let snapshot = execution
-                .snapshot_response(&ObservedPath::new(path.to_vec())?, check)?
+                .snapshot_link_path(&query(path, LinkProbeKind::ResponseFile)?, check)?
                 .context("missing live response snapshot")?;
             assert_eq!(snapshot.resolved.as_bytes(), resolved);
-            assert_eq!(snapshot.bytes, contents);
+            assert_eq!(snapshot.bytes.as_deref(), Some(contents));
         }
+        let snapshot = execution
+            .snapshot_link_path(&query(b"/tmp/alias", LinkProbeKind::RegularFile)?, check)?
+            .context("missing generated operand identity")?;
+        assert_eq!(snapshot.resolved.as_bytes(), b"/tmp/inner with space");
+        assert!(snapshot.bytes.is_none());
         assert!(
             execution
-                .snapshot_response(&ObservedPath::new(b"/tmp/missing".to_vec())?, check)?
+                .snapshot_link_path(&query(b"/tmp/missing", LinkProbeKind::ResponseFile)?, check)?
                 .is_none()
         );
         assert!(
             execution
-                .snapshot_response(&ObservedPath::new(b"/tmp/not-regular".to_vec())?, check)
+                .snapshot_link_path(
+                    &query(b"/tmp/not-regular", LinkProbeKind::ResponseFile)?,
+                    check
+                )
                 .is_err()
+        );
+        assert!(
+            execution
+                .snapshot_link_path(
+                    &query(b"/tmp/not-regular", LinkProbeKind::RegularFile)?,
+                    check
+                )?
+                .is_none()
         );
         assert_eq!(
             request.arguments,

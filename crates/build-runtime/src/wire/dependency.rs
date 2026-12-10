@@ -44,34 +44,62 @@ pub struct LinkRequest {
     pub cwd: BuildPath,
     pub environment: BTreeMap<Vec<u8>, Vec<u8>>,
     pub responses: BTreeMap<usize, Vec<u8>>,
-    pub snapshots: BTreeMap<ObservedPath, Option<LinkResponseSnapshot>>,
+    pub snapshots: BTreeMap<LinkProbe, Option<LinkResponseSnapshot>>,
     pub existing_paths: BTreeMap<Vec<u8>, BuildPath>,
 }
 
-/// Bytes and actual resolved pathname of a response file in the paused
+/// A query selected by origin-side driver/linker planning. Ordinary
+/// generated operands require identity, not a transfer of their contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum LinkProbeKind {
+    ResponseFile,
+    RegularFile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LinkProbe {
+    pub path: ObservedPath,
+    pub kind: LinkProbeKind,
+}
+
+impl LinkProbe {
+    fn validate(&self) -> Result<()> {
+        self.path.validate()
+    }
+
+    fn validate_snapshot(&self, snapshot: Option<&LinkResponseSnapshot>) -> Result<()> {
+        self.validate()?;
+        if let Some(snapshot) = snapshot {
+            snapshot.resolved.validate()?;
+            ensure!(
+                snapshot.bytes.is_some() == (self.kind == LinkProbeKind::ResponseFile),
+                "linker probe returned unexpected contents"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Actual resolved pathname and optional bytes of a file in the paused
 /// compiler namespace. An absent snapshot is not a caller absence witness:
 /// the origin may still admit a previously unshipped input.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkResponseSnapshot {
     pub resolved: BuildPath,
-    pub bytes: Vec<u8>,
+    pub bytes: Option<Vec<u8>>,
 }
 
 /// One answer to an origin-selected response-file probe.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkResponse {
     pub invocation: ContentId,
-    pub path: ObservedPath,
+    pub probe: LinkProbe,
     pub snapshot: Option<LinkResponseSnapshot>,
 }
 
 impl LinkResponse {
     fn validate(&self) -> Result<()> {
-        self.path.validate()?;
-        if let Some(snapshot) = &self.snapshot {
-            snapshot.resolved.validate()?;
-        }
-        Ok(())
+        self.probe.validate_snapshot(self.snapshot.as_ref())
     }
 }
 
@@ -103,10 +131,10 @@ impl LinkRequest {
             "response belongs to another linker invocation"
         );
         ensure!(
-            !self.snapshots.contains_key(&response.path),
+            !self.snapshots.contains_key(&response.probe),
             "repeated linker response snapshot"
         );
-        self.snapshots.insert(response.path, response.snapshot);
+        self.snapshots.insert(response.probe, response.snapshot);
         Ok(())
     }
 
@@ -126,11 +154,8 @@ impl LinkRequest {
                 .is_some_and(|arg| arg.starts_with(b"@"))),
             "invalid linker response-file index"
         );
-        for (path, snapshot) in &self.snapshots {
-            path.validate()?;
-            if let Some(snapshot) = snapshot {
-                snapshot.resolved.validate()?;
-            }
+        for (probe, snapshot) in &self.snapshots {
+            probe.validate_snapshot(snapshot.as_ref())?;
         }
         for (path, resolved) in &self.existing_paths {
             ensure!(
@@ -372,7 +397,7 @@ pub enum DependencyDecision {
     },
     Link(Box<CommandSpec>),
     /// Request the next response file selected by the real linker dialect.
-    LinkSnapshot(ObservedPath),
+    LinkSnapshot(LinkProbe),
     Retry,
     /// The observed compiler reused an incremental session whose prior
     /// external dependency proof no longer matches this execution.
@@ -431,9 +456,9 @@ impl DependencyResolution {
             }
             (
                 DependencyRequest::Link(_) | DependencyRequest::LinkResponse(_),
-                DependencyDecision::LinkSnapshot(path),
+                DependencyDecision::LinkSnapshot(probe),
             ) => {
-                path.validate()?;
+                probe.validate()?;
                 ensure!(
                     &self.root == previous,
                     "response snapshot changes immutable root"

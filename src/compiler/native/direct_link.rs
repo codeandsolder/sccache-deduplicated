@@ -150,7 +150,7 @@ impl LinkCompilation {
             cwd: cwd.clone(),
             environment: environment.iter().cloned().collect(),
             responses: BTreeMap::new(),
-            response_snapshots: None,
+            live: None,
             existing_paths: BTreeMap::new(),
         };
         let (

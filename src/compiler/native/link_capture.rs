@@ -6,13 +6,20 @@ use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, ensure};
 
 use crate::{
     build_runtime::{
-        BuildPath, MappedTree, OutputKind, OutputSpec, SourceDigestCache, TreeMetadata, TreePath,
+        BuildPath, MappedTree, OutputKind, OutputSpec, PreparedTree, SourceDigestCache,
+        TreeManifest, TreeMetadata, TreePath,
+        runtime_receipt::{
+            ObservedPath,
+            namespace::{ManifestNamespace, NamespaceLookup},
+        },
+        wire::{LinkProbe, LinkProbeKind},
     },
     dist::pkg,
 };
@@ -64,7 +71,7 @@ record_operand() {
 for arg do
     case "$arg" in
         @*) file=${arg#@}
-            if [ -f "$file" ]; then
+            if [ "${live_capture:-0}" = 0 ] && [ -f "$file" ]; then
                 /usr/bin/cat -- "$file" > "$out/response-$i"
             fi ;;
         -Wl,*) # Driver commas delimit linker arguments, including attached paths.
@@ -151,17 +158,109 @@ pub(super) struct CapturedInvocation {
     pub cwd: PathBuf,
     pub environment: BTreeMap<OsString, OsString>,
     pub responses: BTreeMap<usize, Vec<u8>>,
-    pub response_snapshots: Option<BTreeMap<PathBuf, Option<Vec<u8>>>>,
+    pub live: Option<LiveLinkSnapshots>,
     pub existing_paths: BTreeMap<PathBuf, PathBuf>,
 }
 
-/// The shared response parser needs another pathname from the paused
+#[derive(Clone, Default)]
+pub(super) struct LiveLinkSnapshots {
+    responses: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    probed: BTreeSet<PathBuf>,
+    pub(super) generated: BTreeSet<PathBuf>,
+    scope: Option<Arc<LinkProbeScope>>,
+}
+
+/// Reuse the admitted namespace throughout all probes for one invocation.
+/// Only possible writable paths need identity queries; ordinary immutable
+/// toolchain and caller files are still planned against the origin.
+pub(super) struct LinkProbeScope {
+    root: TreeManifest,
+    mounts: BTreeMap<BuildPath, PreparedTree>,
+    writable: BTreeSet<BuildPath>,
+}
+
+impl LinkProbeScope {
+    pub(super) fn new(plan: &CompilerPlan) -> Result<Self> {
+        let root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
+        let mounts = plan
+            .spec
+            .mounts
+            .iter()
+            .map(|(path, id)| {
+                let tree = plan
+                    .inputs
+                    .iter()
+                    .find(|tree| tree.id() == *id)
+                    .context("missing live linker mount")?;
+                Ok((path.clone(), tree.clone()))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let namespace = ManifestNamespace::new(
+            &root,
+            mounts
+                .iter()
+                .map(|(path, tree)| (path.clone(), tree.manifest()))
+                .collect(),
+        )?;
+        let writable = namespace.writable_locations(&plan.spec)?;
+        Ok(Self {
+            root,
+            mounts,
+            writable,
+        })
+    }
+
+    fn may_be_writable(&self, path: &Path) -> Result<bool> {
+        let within = |path: &BuildPath| {
+            self.writable
+                .iter()
+                .any(|root| path.within(root.as_bytes()))
+        };
+        if self
+            .writable
+            .iter()
+            .any(|root| path.starts_with(Path::new(OsStr::from_bytes(root.as_bytes()))))
+        {
+            return Ok(true);
+        }
+        let namespace = ManifestNamespace::new(
+            &self.root,
+            self.mounts
+                .iter()
+                .map(|(path, tree)| (path.clone(), tree.manifest()))
+                .collect(),
+        )?;
+        // A readonly symlink may enter a writable subtree. Inspect the
+        // actual admitted ancestor traversal rather than guessing by spelling.
+        for ancestor in path.ancestors().take_while(|path| *path != Path::new("/")) {
+            let observed = ObservedPath::new(ancestor.as_os_str().as_bytes().to_vec())?;
+            let resolved = match namespace.resolve(&observed, true)? {
+                NamespaceLookup::Present { path, .. } | NamespaceLookup::Failed { path, .. } => {
+                    path
+                }
+            };
+            if within(&resolved) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The shared driver/linker planner needs another pathname from the paused
 /// worker. This is a continuation, not a linker planning failure.
 #[derive(Debug, thiserror::Error)]
-#[error("worker response snapshot required: {0:?}")]
-pub(super) struct NeedLinkResponse(pub crate::build_runtime::runtime_receipt::ObservedPath);
+#[error("worker linker probe required: {0:?}")]
+pub(super) struct NeedLinkProbe(pub LinkProbe);
 
-fn relay_script(plan: &CompilerPlan) -> Result<Vec<u8>> {
+fn need_probe(path: &Path, kind: LinkProbeKind) -> Result<NeedLinkProbe> {
+    Ok(NeedLinkProbe(LinkProbe {
+        path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
+        kind,
+    }))
+}
+
+fn relay_script(plan: &CompilerPlan, live: bool) -> Result<Vec<u8>> {
     // A search root can only be enumerated if it is inside a private
     // generated output or scratch tree. The shell patterns quote all
     // path bytes; only the trailing descendant wildcard is active.
@@ -204,6 +303,9 @@ fn relay_script(plan: &CompilerPlan) -> Result<Vec<u8>> {
         script.extend_from_slice(b"/*) return 0 ;;\n");
     }
     script.extend_from_slice(b"    esac\n    return 1\n}\n");
+    if live {
+        script.extend_from_slice(b"live_capture=1\n");
+    }
     script.extend_from_slice(RELAY.as_bytes());
     Ok(script)
 }
@@ -225,7 +327,7 @@ fn package_relay(
         |path: &Path| TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec());
     let mut mapping = MappedTree::new(directories);
     mapping.add_directory(relative(Path::new(CAPTURE_OUTPUT))?)?;
-    let mut script = relay_script(plan)?;
+    let mut script = relay_script(plan, live)?;
     if live {
         script.extend_from_slice(LIVE_WAIT.as_bytes());
     }
@@ -395,22 +497,27 @@ impl CapturedInvocation {
                 );
             }
         }
-        let mut response_snapshots = BTreeMap::new();
-        for (name, snapshot) in &request.snapshots {
-            let path = PathBuf::from(OsStr::from_bytes(name.as_bytes()));
+        let mut live = LiveLinkSnapshots::default();
+        for (probe, snapshot) in &request.snapshots {
+            let path = PathBuf::from(OsStr::from_bytes(probe.path.as_bytes()));
             if let Some(snapshot) = snapshot {
                 let target = PathBuf::from(OsStr::from_bytes(snapshot.resolved.as_bytes()));
                 if let Some(previous) = existing_paths.insert(path.clone(), target.clone()) {
                     ensure!(
                         previous == target,
-                        "linker response resolution changed during capture"
+                        "linker path resolution changed during capture"
                     );
                 }
             }
-            response_snapshots.insert(
-                path,
-                snapshot.as_ref().map(|snapshot| snapshot.bytes.clone()),
-            );
+            if probe.kind == LinkProbeKind::ResponseFile {
+                live.responses.insert(
+                    path.clone(),
+                    snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.bytes.clone()),
+                );
+            }
+            live.probed.insert(path);
         }
         Ok(Self {
             arguments: request
@@ -429,25 +536,56 @@ impl CapturedInvocation {
                 })
                 .collect(),
             responses: request.responses.clone(),
-            response_snapshots: Some(response_snapshots),
+            live: Some(live),
             existing_paths,
             cwd,
         })
     }
 
+    pub(super) fn configure_live_scope(
+        &mut self,
+        generated: BTreeSet<PathBuf>,
+        scope: Arc<LinkProbeScope>,
+    ) -> Result<()> {
+        let live = self.live.as_mut().context("missing live linker capture")?;
+        live.generated = generated;
+        live.scope = Some(scope);
+        Ok(())
+    }
+
+    /// Generated response bytes belong to this invocation. Caller-owned
+    /// response files must instead be opened in the current origin view,
+    /// including when replaying an older approved discovery.
+    pub(super) fn use_captured_response(&self, path: &Path) -> bool {
+        self.live
+            .as_ref()
+            .is_none_or(|live| live.generated.contains(path))
+    }
+
     pub(super) fn response_snapshot(&self, path: &Path) -> Result<Option<&[u8]>> {
-        let Some(snapshots) = &self.response_snapshots else {
+        let Some(live) = &self.live else {
             return Ok(None);
         };
-        match snapshots.get(path) {
-            Some(snapshot) => Ok(snapshot.as_deref()),
-            None => Err(NeedLinkResponse(
-                crate::build_runtime::runtime_receipt::ObservedPath::new(
-                    path.as_os_str().as_bytes().to_vec(),
-                )?,
-            )
-            .into()),
+        match live.responses.get(path) {
+            Some(snapshot) if self.use_captured_response(path) => Ok(snapshot.as_deref()),
+            Some(_) => Ok(None),
+            None => Err(need_probe(path, LinkProbeKind::ResponseFile)?.into()),
         }
+    }
+
+    pub(super) fn ensure_file_known(&self, path: &Path) -> Result<()> {
+        let Some(live) = &self.live else {
+            return Ok(());
+        };
+        if !self.existing_paths.contains_key(path)
+            && !live.generated.contains(path)
+            && !live.probed.contains(path)
+            && let Some(scope) = &live.scope
+            && scope.may_be_writable(path)?
+        {
+            return Err(need_probe(path, LinkProbeKind::RegularFile)?.into());
+        }
+        Ok(())
     }
 
     fn read(path: &Path, limit: u64) -> Result<Self> {
@@ -460,7 +598,7 @@ impl CapturedInvocation {
         let mut capture =
             Self::from_request(&crate::build_runtime::LinkRequest::read(&directory, limit)?)?;
         // A completed offline capture cannot perform a live continuation.
-        capture.response_snapshots = None;
+        capture.live = None;
         Ok(capture)
     }
 }
@@ -468,6 +606,78 @@ impl CapturedInvocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readonly_alias_into_private_mount_demands_generated_file_identity() -> Result<()> {
+        use crate::build_runtime::{
+            TreeEntry, TreeTimestamp,
+            wire::{LinkRequest, LinkResponse, LinkResponseSnapshot},
+        };
+        let root = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([
+                (
+                    TreePath::new(b"project".to_vec())?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+                (
+                    TreePath::new(b"tmp".to_vec())?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+                (
+                    TreePath::new(b"project/generated".to_vec())?,
+                    TreeEntry::Symlink {
+                        target: b"/tmp".to_vec(),
+                        modified: TreeTimestamp::COMPILER,
+                    },
+                ),
+            ]),
+        };
+        root.validate()?;
+        let scope = Arc::new(LinkProbeScope {
+            root,
+            mounts: BTreeMap::new(),
+            writable: BTreeSet::from([BuildPath::new(b"/tmp".to_vec())?]),
+        });
+        let mut request = LinkRequest {
+            arguments: vec![b"@link.rsp".to_vec()],
+            cwd: BuildPath::new(b"/project".to_vec())?,
+            environment: BTreeMap::new(),
+            responses: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
+            existing_paths: BTreeMap::new(),
+        };
+        let path = Path::new("/project/generated/libgenerated.a");
+        let mut capture = CapturedInvocation::from_request(&request)?;
+        capture.configure_live_scope(BTreeSet::new(), Arc::clone(&scope))?;
+        capture.ensure_file_known(Path::new("/project/ordinary.a"))?;
+        let error = capture
+            .ensure_file_known(path)
+            .expect_err("missing generated file probe");
+        let probe = error
+            .downcast_ref::<NeedLinkProbe>()
+            .context("wrong probe")?
+            .0
+            .clone();
+        assert_eq!(probe.kind, LinkProbeKind::RegularFile);
+        assert_eq!(probe.path.as_bytes(), path.as_os_str().as_bytes());
+        request.append_response(LinkResponse {
+            invocation: request.invocation_id()?,
+            probe,
+            snapshot: Some(LinkResponseSnapshot {
+                resolved: BuildPath::new(b"/tmp/libgenerated.a".to_vec())?,
+                bytes: None,
+            }),
+        })?;
+        let mut capture = CapturedInvocation::from_request(&request)?;
+        capture.configure_live_scope(BTreeSet::from([path.to_owned()]), scope)?;
+        capture.ensure_file_known(path)?;
+        assert_eq!(
+            capture.existing_paths[path],
+            Path::new("/tmp/libgenerated.a")
+        );
+        Ok(())
+    }
 
     #[test]
     fn relay_records_driver_wrapped_generated_file_operands() -> Result<()> {

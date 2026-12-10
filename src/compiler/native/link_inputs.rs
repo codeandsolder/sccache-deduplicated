@@ -243,7 +243,7 @@ printf '%s' '{"linker-flavor":"gnu-lld","os":"linux","arch":"x86_64"}'
         cwd: cwd.clone(),
         environment: BTreeMap::new(),
         responses: BTreeMap::new(),
-        response_snapshots: None,
+        live: None,
         existing_paths: BTreeMap::new(),
     };
     for _ in 0..2 {
@@ -972,7 +972,13 @@ impl LinkInputs {
                 search,
                 driver.response_files.keys().cloned().collect(),
                 &|path| self.physical(path),
-                generated,
+                &|path| {
+                    if generated(path) {
+                        return Ok(true);
+                    }
+                    capture.ensure_file_known(path)?;
+                    Ok(false)
+                },
             )
         } else {
             Ok(closure::LinkClosure::default())

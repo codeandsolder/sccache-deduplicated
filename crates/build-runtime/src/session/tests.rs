@@ -4562,7 +4562,8 @@ fn dependency_publication(observed: bool) -> Result<()> {
         BuildPath, CommandSpec,
         wire::{
             DependencyDemand, DependencyDiscovery, DependencyResolution, DependencySupply,
-            LinkContinuation, LinkRequest, LinkResponse, LinkResponseSnapshot,
+            LinkContinuation, LinkProbe, LinkProbeKind, LinkRequest, LinkResponse,
+            LinkResponseSnapshot,
         },
     };
     let dir = tempfile::tempdir()?;
@@ -4629,7 +4630,10 @@ fn dependency_publication(observed: bool) -> Result<()> {
     let response_path = crate::runtime_receipt::ObservedPath::new(b"/tmp/nested.rsp".to_vec())?;
     let snapshot_decision = DependencyResolution {
         root: initial.root.clone(),
-        decision: DependencyDecision::LinkSnapshot(response_path.clone()),
+        decision: DependencyDecision::LinkSnapshot(LinkProbe {
+            path: response_path.clone(),
+            kind: LinkProbeKind::ResponseFile,
+        }),
     };
     service.dependency_supply(
         ticket,
@@ -4646,10 +4650,13 @@ fn dependency_publication(observed: bool) -> Result<()> {
     );
     let mut answer = LinkResponse {
         invocation: request.invocation_id()?,
-        path: crate::runtime_receipt::ObservedPath::new(b"/tmp/unrequested".to_vec())?,
+        probe: LinkProbe {
+            path: crate::runtime_receipt::ObservedPath::new(b"/tmp/unrequested".to_vec())?,
+            kind: LinkProbeKind::ResponseFile,
+        },
         snapshot: Some(LinkResponseSnapshot {
             resolved: BuildPath::new(b"/tmp/nested.rsp".to_vec())?,
-            bytes: b"-lselected".to_vec(),
+            bytes: Some(b"-lselected".to_vec()),
         }),
     };
     let next = |answer: LinkResponse| DependencyDemand {
@@ -4673,7 +4680,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
             )
             .is_err()
     );
-    answer.path = response_path;
+    answer.probe.path = response_path;
     let answer_demand = next(answer);
     assert_eq!(
         service.dependency_request(ticket, worker, answer_demand.clone())?,

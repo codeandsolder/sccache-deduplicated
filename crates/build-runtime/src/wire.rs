@@ -17,8 +17,8 @@ mod dependency;
 pub use dependency::{
     DEPENDENCY_DISCOVERY_OUTPUT, DependencyDecision, DependencyDemand, DependencyDiscovery,
     DependencyLimits, DependencyRequest, DependencyResolution, DependencySupply, IncrementalProof,
-    LinkContinuation, LinkRequest, LinkResponse, LinkResponseSnapshot, RuntimeDependencies,
-    RuntimeReplay, RuntimeSeed,
+    LinkContinuation, LinkProbe, LinkProbeKind, LinkRequest, LinkResponse, LinkResponseSnapshot,
+    RuntimeDependencies, RuntimeReplay, RuntimeSeed,
 };
 
 /// Correlation only; never included in an action fingerprint or execution spec.

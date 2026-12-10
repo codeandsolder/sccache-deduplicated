@@ -418,12 +418,12 @@ pub(super) fn discover(
     configuration: &LinkerSearch,
     response_files: BTreeSet<PathBuf>,
     physical: &dyn Fn(&Path) -> Result<PathBuf>,
-    virtual_file: &dyn Fn(&Path) -> bool,
+    virtual_file: &dyn Fn(&Path) -> Result<bool>,
 ) -> Result<LinkClosure> {
     let mut plan = CoffInputs::parse(words)?;
     let mut closure = LinkClosure::default();
     let exists = |path: &Path| -> Result<bool> {
-        if virtual_file(path) {
+        if virtual_file(path)? {
             return Ok(true);
         }
         match physical(path)?.metadata() {
@@ -474,7 +474,7 @@ pub(super) fn discover(
         Ok(candidate)
     };
     let record = |closure: &mut LinkClosure, file: PathBuf| -> Result<()> {
-        if !virtual_file(&file) {
+        if !virtual_file(&file)? {
             ensure!(exists(&file)?, "missing linker input {}", file.display());
             closure.files.insert(file.clone());
             // COFF resources, .def files, and archives are opaque bytes, not
