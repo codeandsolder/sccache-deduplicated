@@ -208,7 +208,7 @@ impl ResponseSyntax {
         Ok(Self::Dialect(dialect))
     }
 
-    fn max_response_files(self) -> usize {
+    const fn max_response_files(self) -> usize {
         match self {
             Self::Dialect(dialect) => dialect.max_response_files(),
             _ => usize::MAX,
@@ -535,6 +535,10 @@ impl CommandInputs {
                 return Ok(());
             }
         }
+        Self::consume_nonfile_option(arg, pending)
+    }
+
+    fn consume_nonfile_option(arg: &[u8], pending: &mut LinkWords<'_>) -> Result<()> {
         // A separate short-option operand can itself spell an information
         // option. Do not match short prefixes against longer linker options.
         if matches!(arg, b"-A" | b"-P" | b"-F" | b"-f" | b"-y") {
@@ -1051,20 +1055,17 @@ impl LinkClosure {
 
     #[cfg(test)]
     pub(super) fn discover(
-        words: Vec<OsString>,
+        words: &[OsString],
         cwd: &Path,
         configuration: LinkerSearch,
         physical: &dyn Fn(&Path) -> Result<PathBuf>,
         virtual_file: &dyn Fn(&Path) -> bool,
     ) -> Result<Self> {
-        let syntax = ResponseSyntax::for_linker(configuration.coff, &words)?;
-        let (expanded, response_files) = expand_response(
-            &words,
-            cwd,
-            syntax,
-            &mut ResponseBudget::default(),
-            |path| Ok(ResponseSource::File(physical(path)?)),
-        )?;
+        let syntax = ResponseSyntax::for_linker(configuration.coff, words)?;
+        let (expanded, response_files) =
+            expand_response(words, cwd, syntax, &mut ResponseBudget::default(), |path| {
+                Ok(ResponseSource::File(physical(path)?))
+            })?;
         Self::discover_prepared(
             expanded,
             cwd,
@@ -1756,7 +1757,7 @@ mod tests {
         };
         let discover = |args: Vec<OsString>| {
             LinkClosure::discover(
-                args,
+                &args,
                 root,
                 search.clone(),
                 &|path| Ok(path.to_owned()),
@@ -1823,7 +1824,7 @@ mod tests {
         fs::write(root.join("existing"), b"old output")?;
         let discover = || {
             LinkClosure::discover(
-                words(&["@args.rsp"]),
+                &words(&["@args.rsp"]),
                 root,
                 LinkerSearch::default(),
                 &|p| Ok(p.to_owned()),
@@ -1857,7 +1858,7 @@ mod tests {
     fn plugin_operands_are_ordered_host_loader_requests() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let closure = LinkClosure::discover(
-            words(&[
+            &words(&[
                 "-Ltarget",
                 "--plugin=libhost.so",
                 "-plugin",
@@ -1883,7 +1884,7 @@ mod tests {
         fs::write(&archive, b"!<arch>\n")?;
         let discover = |args: &[&str]| {
             LinkClosure::discover(
-                words(args),
+                &words(args),
                 root,
                 LinkerSearch::default(),
                 &|p| Ok(p.to_owned()),
@@ -2054,7 +2055,7 @@ mod tests {
         ]);
         args.push("--dependency-file=dependencies".into());
         let closure = LinkClosure::discover(
-            args.clone(),
+            &args,
             root,
             LinkerSearch::default(),
             &|path| Ok(path.to_owned()),
@@ -2095,7 +2096,7 @@ mod tests {
             .output()?;
         ensure!(archive.status.success(), "create thin archive");
         let closure = LinkClosure::discover(
-            words(&["libthin.a"]),
+            &words(&["libthin.a"]),
             root,
             LinkerSearch::default(),
             &|p| Ok(p.to_owned()),
@@ -2152,7 +2153,7 @@ mod tests {
             "--dependency-file=dependencies",
         ]);
         let closure = LinkClosure::discover(
-            args.clone(),
+            &args,
             root,
             LinkerSearch {
                 bfd: true,
@@ -2213,7 +2214,7 @@ mod tests {
             "--dependency-file=dependencies",
         ]);
         let closure = LinkClosure::discover(
-            args.clone(),
+            &args,
             root,
             LinkerSearch {
                 bfd: true,
@@ -2309,7 +2310,7 @@ mod tests {
                 "--dependency-file=dependencies",
             ]);
             let closure = LinkClosure::discover(
-                args.clone(),
+                &args,
                 root,
                 LinkerSearch {
                     bfd,
@@ -2350,7 +2351,7 @@ mod tests {
             b"GROUP ( libversioned.so.1 )",
         )?;
         let closure = LinkClosure::discover(
-            words(&["-Lhost", "-Ltarget", "probe.o", "-lversioned"]),
+            &words(&["-Lhost", "-Ltarget", "probe.o", "-lversioned"]),
             root,
             LinkerSearch {
                 bfd: true,
@@ -2603,7 +2604,7 @@ mod tests {
         fs::write(dir.path().join("b"), b"@a")?;
         assert!(
             LinkClosure::discover(
-                words(&["@a"]),
+                &words(&["@a"]),
                 dir.path(),
                 LinkerSearch::default(),
                 &|p| Ok(p.to_owned()),

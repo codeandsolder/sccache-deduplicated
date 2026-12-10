@@ -107,7 +107,7 @@ fn linker_response_dialect_tracks_actual_selected_tool_version() -> Result<()> {
             Path::new("/captured"),
             syntax,
             &mut ResponseBudget::default(),
-            |_| Ok(closure::ResponseSource::Captured(br#"'--nonexistent-c\d'"#)),
+            |_| Ok(closure::ResponseSource::Captured(br"'--nonexistent-c\d'")),
         )?;
         assert_eq!(expanded, [OsString::from(expected)]);
     }
