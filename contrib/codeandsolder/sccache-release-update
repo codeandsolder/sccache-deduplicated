@@ -51,7 +51,8 @@ offline_required=0
 offline_approval=
 NATIVE_BUNDLE_ROOT="${SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT:-}"
 EXPECTED_RUST_TOOLCHAIN="${SCCACHE_AUTOUPDATE_EXPECTED_RUST_TOOLCHAIN:-nightly-2026-11-20}"
-EXPECTED_ROLLOUT_EPOCH="${SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH:-7}"
+# The existing root-owned setting is now only the initial enrollment generation.
+EXPECTED_ROLLOUT_EPOCH="${SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH:-}"
 SMOKE_RUSTC="${SCCACHE_AUTOUPDATE_SMOKE_RUSTC:-/opt/toolchains/rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/bin/rustc}"
 VERIFY_DIST_SMOKE="${SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE:-0}"
 REQUIRED_CAPABILITIES="${SCCACHE_AUTOUPDATE_REQUIRED_CAPABILITIES:-peer,direct-metrics}"
@@ -284,7 +285,7 @@ case "${1:-}" in
         [[ -z "$selected_tag" || "$selected_tag" =~ ^[a-zA-Z0-9._-]+$ ]] || exit 2
         protocol_transition=${5:-}
         if [[ -n "$protocol_transition" ]]; then
-            [[ "$selected_tag" =~ ^sccache-ci-[a-f0-9]{40}$ && "$protocol_transition" =~ ^[1-9][0-9]*:[1-9][0-9]*$ && "${protocol_transition%:*}" != "${protocol_transition#*:}" ]] || exit 2
+            [[ "$selected_tag" =~ ^sccache-ci-[a-f0-9]{40}$ && "$protocol_transition" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || exit 2
         fi
         # Reserve stdout for the transaction protocol; diagnostics go to stderr.
         exec 3>&1 1>&2
@@ -379,11 +380,11 @@ participant_prepare() {
     fi
     local watchdog_active=0
     if systemctl is-active --quiet sccache-dist-worker-watchdog.timer; then watchdog_active=1; fi
-    jq -n --arg protocol_transition "$protocol_transition" --argjson watchdog_active "$watchdog_active" --arg snapshot "$snapshot" --arg candidate "$candidate_sha" --arg original "$live_sha" \
+    jq -n --arg protocol_transition "$protocol_transition" --arg old_epoch "$old_epoch" --arg rollout_epoch "$rollout_epoch" --arg old_contract "$old_contract" --arg migration_contract "$migration_contract" --argjson watchdog_active "$watchdog_active" --arg snapshot "$snapshot" --arg candidate "$candidate_sha" --arg original "$live_sha" \
         --arg target "$source_sha" --arg active "$(printf '%s\n' "${active[@]}")" \
         --arg configs "$configs" --arg staged "$staged" --argjson changed "$changed" \
         --argjson node "$node_mode" --argjson topology "$topology" \
-        '{protocol_transition:$protocol_transition,watchdog_active:$watchdog_active,snapshot:$snapshot,candidate:$candidate,original:$original,target:$target,changed:$changed,node:$node,topology:$topology,
+        '{protocol_transition:$protocol_transition,old_epoch:$old_epoch,rollout_epoch:$rollout_epoch,old_contract:$old_contract,migration_contract:$migration_contract,watchdog_active:$watchdog_active,snapshot:$snapshot,candidate:$candidate,original:$original,target:$target,changed:$changed,node:$node,topology:$topology,
           active:($active|split("\n")|map(select(length>0))),configs:($configs|split("\n")|map(select(length>0))),
           staged:($staged|split("\n")|map(select(length>0)))}' | durable_text "$participant_dir/plan.json"
     participant_phase prepared
@@ -436,7 +437,7 @@ participant_join() {
        "$(stat -c '%u:%a' "$UPDATE_STATE")" == 0:644 &&
        $(<"$UPDATE_STATE") =~ ^ready\ [a-zA-Z0-9._-]+$ &&
        ! -e "$DRAIN" ]] || return 75
-    phase_send "READY $source_sha $update"
+    phase_send "READY $source_sha $update $old_epoch $rollout_epoch $old_contract $migration_contract"
     phase_expect CLOSE 900 || return 75
     if ! acquire_client_drain; then phase_send REFUSED; return 75; fi
     participant_locked=1
@@ -785,7 +786,8 @@ recover_participant() {
         [[ "$phase" == activated || "$phase" == committed ]] || return 1
         expected=$(jq -er .candidate "$plan")
         receipt=$(jq -er .target "$plan")
-        [[ $(state_read source_sha) == "$receipt" && $(state_read binary_sha256) == "$expected" ]] || return 1
+        [[ $(state_read source_sha) == "$receipt" && $(state_read binary_sha256) == "$expected" &&
+           $(state_read rollout_epoch) == "$(jq -er .rollout_epoch "$plan")" ]] || return 1
     else
         expected=$(jq -er .original "$plan")
         if [[ -n "$protocol_transition" && "$phase" != rollback-stopped && "$phase" != rolled_back ]]; then
@@ -1038,7 +1040,6 @@ rust_toolchain="$(sed -n 's/^rust_toolchain=//p' "$release_dir/build.txt")"
 rustflags="$(sed -n 's/^rustflags=//p' "$release_dir/build.txt")"
 features="$(sed -n 's/^features=//p' "$release_dir/build.txt")"
 dist_protocol="$(sed -n 's/^dist_protocol=//p' "$release_dir/build.txt")"
-rollout_epoch="$(sed -n 's/^rollout_epoch=//p' "$release_dir/build.txt")"
 declared_capabilities="$(sed -n 's/^capabilities=//p' "$release_dir/build.txt")"
 dashboard_generation="$(sed -n 's/^dashboard_generation=//p' "$release_dir/build.txt")"
 [[ "$dashboard_generation" =~ ^sccache-dashboard-generation-v1:[0-9a-f]{64}$ ]] || {
@@ -1070,12 +1071,10 @@ tag_sha="${tag#"$TAG_PREFIX"}"
     echo "sccache-release-update: invalid distributed protocol version: $dist_protocol" >&2
     exit 1
 }
-[[ "$rollout_epoch" =~ ^[1-9][0-9]*$ ]] || {
-    echo "sccache-release-update: invalid or missing rollout epoch: ${rollout_epoch:-missing}" >&2
-    exit 1
-}
-[[ "$rollout_epoch" == "$EXPECTED_ROLLOUT_EPOCH" ]] || {
-    echo "sccache-release-update: rollout epoch $rollout_epoch does not match host epoch $EXPECTED_ROLLOUT_EPOCH; coordinated migration required" >&2
+# Immutable bundle metadata describes compatibility, not a deployment
+# generation. The generation is allocated against the installed receipt.
+"$native_metadata" validate-source "$release_dir/build.txt" || {
+    echo 'sccache-release-update: invalid source compatibility metadata' >&2
     exit 1
 }
 
@@ -1183,13 +1182,18 @@ live_sha=""
 echo "release=$tag source_sha=$source_sha published_at=$published_at"
 echo "candidate_sha256=$candidate_sha live_sha256=${live_sha:-missing}"
 
-record_full_state() {
-    "$native_metadata" state-publish "$STATE_DIR" "$release_dir" "$tag" "$published_at" "$candidate_sha"
-}
-
+# Integrity-only checks never allocate a generation or authorize a cutover.
 if [[ "$MODE" == check ]]; then
     exit 0
 fi
+
+transition_epochs=$("$native_metadata" deployment-transition "$state_file" "$release_dir/build.txt" \
+    "$live_sha" "$protocol_transition" "$EXPECTED_ROLLOUT_EPOCH") || exit 1
+read -r old_epoch rollout_epoch old_contract migration_contract <<< "$transition_epochs"
+
+record_full_state() {
+    "$native_metadata" state-publish "$STATE_DIR" "$release_dir" "$tag" "$published_at" "$candidate_sha" "$rollout_epoch"
+}
 
 local_dist_status_value() {
     local field="$1"
@@ -1327,7 +1331,7 @@ activate_node_topology() {
 if [[ "$candidate_sha" == "$live_sha" ]] &&
    "$LIVE" --peer verify-dashboard >/dev/null && managed_processes_match "$candidate_sha"; then
     [[ -z "$protocol_transition" ]] || exit 75
-    [[ "$MODE" != apply ]] || record_full_state
+    [[ "$MODE" != apply || -n "$fleet_role" ]] || record_full_state
     if [[ -n "$NODE_TRACE_SOURCE" ]] && (( ! node_mode )); then
         if [[ "$MODE" == plan ]]; then
             echo 'plan node_topology_required=1'
@@ -1382,22 +1386,8 @@ fi
 if (( ${#ACTIVE_DIST_SERVICES[@]} > 0 || node_has_worker )); then
     dist_was_active=1
 fi
-# An empty queue does not make an incompatible wire version safe. Refuse an
-# uncoordinated transition even if the local worker has already been stopped.
-if [[ -n "$protocol_transition" ]]; then
-    old_epoch=$(jq -er .build "$state_file" | sed -n 's/^rollout_epoch=//p')
-    old_cache=$(jq -er .build "$state_file" | sed -n 's/^cache_epoch=//p')
-    new_cache=$(sed -n 's/^cache_epoch=//p' "$release_dir/build.txt")
-    [[ "$current_dist_protocol:$dist_protocol" == "$protocol_transition" &&
-       "$old_epoch" =~ ^[1-9][0-9]*$ && "$old_epoch" -lt "$rollout_epoch" &&
-       "$old_cache" =~ ^[1-9][0-9]*$ && "$old_cache" == "$new_cache" ]] || {
-        echo 'sccache-release-update: protocol transition requires exact old/new wire versions, newer rollout epoch and unchanged cache epoch' >&2
-        exit 1
-    }
-elif [[ -x "$LIVE" && "$current_dist_protocol" != "$dist_protocol" ]]; then
-    echo "sccache-release-update: installed protocol ${current_dist_protocol:-unknown} != candidate $dist_protocol; coordinated migration required" >&2
-    exit 1
-fi
+# Compatibility and the allocated generation were verified against the
+# exact installed receipt before any preparation or service mutation.
 
 if [[ "$MODE" == plan ]]; then
     printf 'plan update_required=1 dist_was_active=%d current_dist_protocol=%s candidate_dist_protocol=%s\n' \
@@ -1654,7 +1644,7 @@ for role in "${prepared_configs[@]}"; do
     sync "$temporary"
 done
 mkdir "$backup_dir/candidate-state"
-"$native_metadata" state-publish "$backup_dir/candidate-state" "$release_dir" "$tag" "$published_at" "$candidate_sha"
+"$native_metadata" state-publish "$backup_dir/candidate-state" "$release_dir" "$tag" "$published_at" "$candidate_sha" "$rollout_epoch"
 if [[ -n "$fleet_role" ]]; then
     participant_prepare 1 "$backup_dir"
     participant_join 1

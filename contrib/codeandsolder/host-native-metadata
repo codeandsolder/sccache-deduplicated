@@ -16,14 +16,232 @@ fingerprint() {
     } | sha256sum | cut -d ' ' -f1
 }
 
-manifest_value() {
-    local manifest="$1" key="$2" value
-    value="$(sed -n "s/^$key=//p" "$manifest")"
-    [[ -n "$value" && "$value" != *$'\n'* ]] || {
-        echo "host-native-metadata: invalid or missing $key in $manifest" >&2
+manifest_text_value() {
+    local text=$1 key=$2 line value='' count=0
+    while IFS= read -r line; do
+        if [[ "$line" == "$key="* ]]; then
+            value=${line#*=}
+            count=$((count + 1))
+        fi
+    done <<< "$text"
+    [[ "$count" == 1 && -n "$value" ]] || {
+        echo "host-native-metadata: invalid or missing $key" >&2
         return 1
     }
     printf '%s\n' "$value"
+}
+
+manifest_value() {
+    local contents
+    contents=$(cat -- "$1") || return 1
+    manifest_text_value "$contents" "$2"
+}
+
+# Bound decimal arithmetic to the signed shell integer domain. Reject
+# duplicate manifest assignments rather than silently selecting one.
+positive_integer() { [[ "$1" =~ ^[1-9][0-9]{0,17}$ ]]; }
+migration_ledger() {
+    local LC_ALL=C ledger=$1 item previous=''
+    local -a entries
+    [[ "$ledger" =~ ^legacy-[1-9][0-9]{0,17}(,[a-z][a-z0-9-]{0,95})*$ ]] || return 1
+    IFS=, read -ra entries <<< "$ledger"
+    for item in "${entries[@]:1}"; do
+        [[ "$item" =~ ^(wire|cache|host)-[a-z0-9][a-z0-9-]*$ && "$item" > "$previous" ]] || return 1
+        previous=$item
+    done
+    [[ "${#entries[@]}" -le 1024 ]]
+}
+
+# Every incompatible change adds a separate immutable declaration. A
+# deterministic set of IDs is embedded in the bundle; no source counter
+# and no append-order dependency between concurrent PRs.
+source_contract() (
+    export LC_ALL=C
+    shopt -s nullglob
+    local source=$1 manifest wire cache baseline ledger file id
+    manifest="$source/release-protocol.env"
+    wire=$(manifest_value "$manifest" dist_protocol) || return 1
+    cache=$(manifest_value "$manifest" cache_epoch) || return 1
+    baseline=$(manifest_value "$manifest" migration_baseline) || return 1
+    positive_integer "$wire" && positive_integer "$cache" && positive_integer "$baseline" || return 1
+    if rg -q '^(rollout_epoch|migration_requirements)=' "$manifest"; then return 1; fi
+    [[ -d "$source/migrations" && ! -L "$source/migrations" ]] || return 1
+    ledger=legacy-$baseline
+    for file in "$source/migrations/"*.md; do
+        id=${file##*/}
+        id=${id%.md}
+        [[ -f "$file" && ! -L "$file" && -s "$file" ]] || return 1
+        ledger+=,$id
+    done
+    migration_ledger "$ledger" || return 1
+    printf 'dist_protocol=%s\ncache_epoch=%s\nmigration_requirements=%s\n' "$wire" "$cache" "$ledger"
+)
+
+validate_source_text() {
+    local manifest=$1 wire cache requirements
+    wire=$(manifest_text_value "$manifest" dist_protocol) || return 1
+    cache=$(manifest_text_value "$manifest" cache_epoch) || return 1
+    requirements=$(manifest_text_value "$manifest" migration_requirements) || return 1
+    positive_integer "$wire" && positive_integer "$cache" &&
+        migration_ledger "$requirements" && ! rg -q '^rollout_epoch=' <<< "$manifest"
+}
+
+validate_source() {
+    local contents
+    contents=$(cat -- "$1") || return 1
+    validate_source_text "$contents"
+}
+
+# The previous source/receipt can only contribute the immutable subset of
+# the migration ledger. Import a legacy epoch exactly once at the format
+# boundary. A skipped source revision does not allocate any generations.
+ledger_relation() {
+    local previous=$1 candidate=$2 old_base new_base item
+    local -a entries
+    if [[ "$previous" == "$candidate" ]]; then
+        printf 'same\n'
+        return
+    fi
+    old_base=${previous%%,*}
+    new_base=${candidate%%,*}
+    if [[ "$old_base" != "$new_base" ]]; then
+        # Only a legacy installed receipt may precede the imported source
+        # baseline. New source ledgers must retain it unchanged.
+        [[ "$previous" == "$old_base" ]] || return 1
+        (( ${old_base#legacy-} < ${new_base#legacy-} )) || return 1
+    fi
+    IFS=, read -ra entries <<< "$previous"
+    for item in "${entries[@]:1}"; do
+        [[ ",$candidate," == *",$item,"* ]] || return 1
+    done
+    printf 'advance\n'
+}
+
+new_requirement() {
+    local previous=$1 candidate=$2 kind=$3 item
+    local -a entries
+    IFS=, read -ra entries <<< "$candidate"
+    for item in "${entries[@]:1}"; do
+        if [[ "$item" == "$kind-"* && ",$previous," != *",$item,"* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+source_transition() {
+    local previous=$1 candidate=$2 old_wire new_wire old_cache new_cache old_ledger new_ledger legacy
+    validate_source "$candidate" || return 1
+    old_wire=$(manifest_value "$previous" dist_protocol) || return 1
+    old_cache=$(manifest_value "$previous" cache_epoch) || return 1
+    new_wire=$(manifest_value "$candidate" dist_protocol) || return 1
+    new_cache=$(manifest_value "$candidate" cache_epoch) || return 1
+    new_ledger=$(manifest_value "$candidate" migration_requirements) || return 1
+    positive_integer "$old_wire" && positive_integer "$old_cache" || return 1
+    if rg -q '^migration_requirements=' "$previous"; then
+        validate_source "$previous" || return 1
+        old_ledger=$(manifest_value "$previous" migration_requirements) || return 1
+        # The legacy baseline is immutable after importing it in source.
+        [[ "${old_ledger%%,*}" == "${new_ledger%%,*}" ]] || return 1
+    else
+        legacy=$(manifest_value "$previous" rollout_epoch) || return 1
+        positive_integer "$legacy" || return 1
+        old_ledger=legacy-$legacy
+        [[ "${new_ledger%%,*}" == "$old_ledger" ]] || return 1
+    fi
+    ledger_relation "$old_ledger" "$new_ledger" >/dev/null || return 1
+    (( new_wire >= old_wire && new_cache >= old_cache )) || return 1
+    if [[ "$old_wire" == "$new_wire" ]] && new_requirement "$old_ledger" "$new_ledger" wire; then
+        echo "host-native-metadata: new wire migration requires a changed wire identity" >&2
+        return 1
+    fi
+    if [[ "$old_cache" == "$new_cache" ]] && new_requirement "$old_ledger" "$new_ledger" cache; then
+        echo "host-native-metadata: new cache migration requires a changed cache identity" >&2
+        return 1
+    fi
+    if [[ "$old_wire" != "$new_wire" ]] && ! new_requirement "$old_ledger" "$new_ledger" wire; then
+        echo 'host-native-metadata: wire identity changed without a new wire migration requirement' >&2
+        return 1
+    fi
+    if [[ "$old_cache" != "$new_cache" ]] && ! new_requirement "$old_ledger" "$new_ledger" cache; then
+        echo 'host-native-metadata: cache identity changed without a new cache migration requirement' >&2
+        return 1
+    fi
+}
+
+# Determine a deployment generation from the verified installed receipt,
+# never from a counter in the release bundle. A normal update keeps the
+# generation; all newly accumulated migration requirements share one
+# coordinated transition. The caller holds its updater lock throughout.
+deployment_transition() {
+    local state=$1 candidate=$2 live_hash=$3 approval=$4 bootstrap=$5
+    local wire cache ledger previous old_wire old_cache old_ledger old_epoch relation old_hash contract old_contract
+    validate_source "$candidate" || return 1
+    wire=$(manifest_value "$candidate" dist_protocol) || return 1
+    cache=$(manifest_value "$candidate" cache_epoch) || return 1
+    ledger=$(manifest_value "$candidate" migration_requirements) || return 1
+    contract="$wire:$cache:$ledger"
+    if [[ ! -e "$state" ]]; then
+        if [[ -n "$live_hash" || -n "$approval" ]] || ! positive_integer "$bootstrap"; then
+            echo 'host-native-metadata: bootstrap needs an explicit generation and no installed executable' >&2
+            return 1
+        fi
+        printf '0 %s none %s\n' "$bootstrap" "$contract"
+        return
+    fi
+    old_hash=$(jq -er 'select(.schema == 2) | .binary_sha256' "$state") || return 1
+    [[ "$live_hash" =~ ^[a-f0-9]{64}$ && "$old_hash" == "$live_hash" ]] || {
+        echo 'host-native-metadata: installed binary does not match release receipt' >&2
+        return 1
+    }
+    previous=$(jq -er .build "$state") || return 1
+    old_wire=$(manifest_text_value "$previous" dist_protocol) || return 1
+    old_cache=$(manifest_text_value "$previous" cache_epoch) || return 1
+    positive_integer "$old_wire" && positive_integer "$old_cache" || return 1
+    [[ $(jq -er .dist_protocol "$state") == "$old_wire" ]] || return 1
+    if rg -q '^migration_requirements=' <<< "$previous"; then
+        validate_source_text "$previous" || return 1
+        old_ledger=$(manifest_text_value "$previous" migration_requirements) || return 1
+        old_epoch=$(jq -er .rollout_epoch "$state") || return 1
+        [[ "${old_ledger%%,*}" == "${ledger%%,*}" ]] || return 1
+    else
+        # Migrate the installed legacy receipt; candidate manifests must
+        # always use the new source format. No receipt is rewritten in place.
+        old_epoch=$(manifest_text_value "$previous" rollout_epoch) || return 1
+        old_ledger=legacy-$old_epoch
+    fi
+    positive_integer "$old_epoch" && migration_ledger "$old_ledger" || return 1
+    old_contract="$old_wire:$old_cache:$old_ledger"
+    relation=$(ledger_relation "$old_ledger" "$ledger") || {
+        echo 'host-native-metadata: migration requirements are not a forward extension' >&2
+        return 1
+    }
+    (( wire >= old_wire )) || return 1
+    if [[ "$old_cache" != "$cache" ]]; then
+        echo 'host-native-metadata: cache migration requires a separate coordinated storage transition (unchanged cache epoch required)' >&2
+        return 1
+    fi
+    if [[ "$old_wire" != "$wire" ]] &&
+       [[ "${old_ledger%%,*}" == "${ledger%%,*}" ]] &&
+       ! new_requirement "$old_ledger" "$ledger" wire; then
+        echo 'host-native-metadata: coordinated migration required; wire identity changed without a migration requirement' >&2
+        return 1
+    fi
+    if [[ "$relation" == same ]]; then
+        [[ -z "$approval" ]] || {
+            echo 'host-native-metadata: no pending migration requirements' >&2
+            return 1
+        }
+        printf '%s %s %s %s\n' "$old_epoch" "$old_epoch" "$old_contract" "$contract"
+    else
+        [[ "$approval" == "$old_wire:$wire" ]] || {
+            echo 'host-native-metadata: coordinated migration required; protocol transition requires exact old/new wire versions' >&2
+            return 1
+        }
+        local next=$((old_epoch + 1))
+        positive_integer "$next" || return 1
+        printf '%s %s %s %s\n' "$old_epoch" "$next" "$old_contract" "$contract"
+    fi
 }
 
 # Every component must be trusted for a root service to execute local binaries.
@@ -84,7 +302,8 @@ verify() {
         echo "host-native-metadata: bundle was built for a different machine/CPU" >&2
         return 1
     }
-    for field in source_sha rust_toolchain features dist_protocol rollout_epoch cache_epoch tls_backend capabilities dashboard_generation; do
+    validate_source "$directory/build.txt" && validate_source "$published" || return 1
+    for field in source_sha rust_toolchain features dist_protocol migration_requirements cache_epoch tls_backend capabilities dashboard_generation; do
         native="$(manifest_value "$directory/build.txt" "$field")"
         official="$(manifest_value "$published" "$field")"
         [[ "$native" == "$official" ]] || {
@@ -99,8 +318,10 @@ verify() {
 # Publish the complete accepted release as a single durable record. Readers
 # never observe a mixture of hashes, protocol versions, or asset manifests.
 state_publish() (
-    local state="$1" bundle="$2" tag="$3" published="$4" binary_hash="$5"
+    local state="$1" bundle="$2" tag="$3" published="$4" binary_hash="$5" rollout="$6"
     local source_sha protocol tmp
+    validate_source "$bundle/build.txt"
+    positive_integer "$rollout"
     source_sha="$(manifest_value "$bundle/build.txt" source_sha)"
     protocol="$(manifest_value "$bundle/build.txt" dist_protocol)"
     [[ "$source_sha" =~ ^[0-9a-f]{40}$ && "$protocol" =~ ^[1-9][0-9]*$ &&
@@ -109,10 +330,10 @@ state_publish() (
     tmp="$(mktemp "$state/.release.XXXXXXXX")"
     trap 'rm -f -- "$tmp"' EXIT
     jq -n --arg tag "$tag" --arg source_sha "$source_sha" --arg protocol "$protocol" \
-        --arg binary_hash "$binary_hash" \
+        --arg binary_hash "$binary_hash" --arg rollout "$rollout" \
         --arg published "$published" --arg updated "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         --rawfile build "$bundle/build.txt" --rawfile checksums "$bundle/SHA256SUMS" \
-        '{schema:2,release_tag:$tag,source_sha:$source_sha,dist_protocol:$protocol,
+        '{schema:2,release_tag:$tag,source_sha:$source_sha,dist_protocol:$protocol,rollout_epoch:$rollout,
           binary_sha256:$binary_hash,
           published_at:$published,updated_at:$updated,build:$build,checksums:$checksums}' > "$tmp"
     chmod 0644 "$tmp"
@@ -126,7 +347,11 @@ case "${1:-}" in
     fingerprint) [[ $# == 1 ]]; fingerprint ;;
     verify) [[ $# == 3 ]]; verify "$2" "$3" ;;
     dashboard-ready) [[ $# == 3 ]]; dashboard_ready "$2" "$3" ;;
-    state-publish) [[ $# == 6 ]]; state_publish "$2" "$3" "$4" "$5" "$6" ;;
-    *) echo "usage: $0 fingerprint | verify ABSOLUTE_BUNDLE_DIRECTORY PUBLISHED_BUILD_TXT | dashboard-ready BINARY BASE_URL | state-publish STATE BUNDLE TAG PUBLISHED_AT BINARY_HASH" >&2; exit 2 ;;
+    source-contract) [[ $# == 2 ]]; source_contract "$2" ;;
+    validate-source) [[ $# == 2 ]]; validate_source "$2" ;;
+    source-transition) [[ $# == 3 ]]; source_transition "$2" "$3" ;;
+    deployment-transition) [[ $# == 6 ]]; deployment_transition "$2" "$3" "$4" "$5" "$6" ;;
+    state-publish) [[ $# == 7 ]]; state_publish "$2" "$3" "$4" "$5" "$6" "$7" ;;
+    *) echo "usage: $0 fingerprint | verify ABSOLUTE_BUNDLE_DIRECTORY PUBLISHED_BUILD_TXT | dashboard-ready BINARY BASE_URL | source-contract SOURCE_METADATA_DIRECTORY | validate-source MANIFEST | source-transition PREVIOUS CANDIDATE | deployment-transition RECEIPT CANDIDATE LIVE_HASH WIRE_APPROVAL BOOTSTRAP_EPOCH | state-publish STATE BUNDLE TAG PUBLISHED_AT BINARY_HASH ROLLOUT_EPOCH" >&2; exit 2 ;;
 esac
 

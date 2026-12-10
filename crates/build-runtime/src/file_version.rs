@@ -62,7 +62,7 @@ impl From<&Stat> for FileVersion {
     }
 }
 
-#[cfg(feature = "store")]
+#[cfg(any(target_os = "linux", feature = "store"))]
 impl From<&std::fs::Metadata> for FileVersion {
     fn from(metadata: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt as _;
