@@ -31,6 +31,10 @@ use crate::{
 // route/credential scoped, with bounded idle time and route count.
 const IDLE_CONNECTIONS_PER_ROUTE: usize = 8;
 
+// Bound actual outbound handshakes across the process, not callers waiting
+// for a handshake another task already owns.
+static MESH_DIALS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
 /// A pooled HTTPS connection path to one specific cluster service.
 pub struct ClusterHttpClient {
     client: wreq::Client,
@@ -164,6 +168,10 @@ impl ClusterHttpClient {
     /// # Errors
     /// Returns an error if the route is unreachable or authentication fails.
     pub async fn mesh_link(&self) -> Result<Arc<Link>> {
+        self.mesh_link_with_budget(&MESH_DIALS).await
+    }
+
+    async fn mesh_link_with_budget(&self, budget: &tokio::sync::Semaphore) -> Result<Arc<Link>> {
         let connector = self
             .mesh
             .as_ref()
@@ -183,11 +191,19 @@ impl ClusterHttpClient {
         if let Some(link) = find() {
             return Ok(link);
         }
-        tokio::time::timeout(
+        let permit = budget.acquire().await?;
+        // Another interface, including an inbound connection, may have
+        // installed this exact link while admission was queued.
+        if let Some(link) = find() {
+            return Ok(link);
+        }
+        let result = tokio::time::timeout(
             connector.mesh.policy.handshake,
             self.connect_mesh(connector),
         )
-        .await?
+        .await;
+        drop(permit);
+        result?
     }
 
     async fn connect_mesh(&self, connector: &MeshConnector) -> Result<Arc<Link>> {
@@ -610,6 +626,56 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             assert_eq!(server.accepted.load(Ordering::Relaxed), BATCH_WIDTH);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_waiters_cannot_starve_an_independent_handshake() -> Result<()> {
+        use std::time::Duration;
+        let directory = tempfile::tempdir()?;
+        let server = server(directory.path(), false).await?;
+        let identity = Identity::open(&directory.path().join("dial-client.pem"))?;
+        let (leaf, role) = server
+            .enrollment
+            .authority()
+            .enroll(&EnrollmentRequest::new(&identity)?, |_| Some(Role::Node))?
+            .into_certificate()?;
+        let credentials = TlsCredentials::new(identity, leaf, server.ca.clone(), role)?;
+        let budget = Arc::new(tokio::sync::Semaphore::new(2));
+        // A real socket accepts the TCP connection but never answers TLS.
+        let blackhole = TcpListener::bind("127.0.0.1:0").await?;
+        let stalled = Arc::new(ClusterHttpClient::new(
+            &credentials,
+            server.id,
+            Role::Scheduler,
+            blackhole.local_addr()?,
+        )?);
+        let first = tokio::spawn({
+            let stalled = Arc::clone(&stalled);
+            let budget = Arc::clone(&budget);
+            async move { stalled.mesh_link_with_budget(&budget).await }
+        });
+        let (socket, _) =
+            tokio::time::timeout(Duration::from_secs(2), blackhole.accept()).await??;
+        let duplicate = stalled.mesh_link_with_budget(&budget);
+        tokio::pin!(duplicate);
+        assert!(futures::poll!(&mut duplicate).is_pending());
+
+        // The second caller waits for the first route's mutex, rather
+        // than consuming the last physical handshake slot.
+        let healthy =
+            ClusterHttpClient::new(&credentials, server.id, Role::Scheduler, server.address)?;
+        let link = tokio::time::timeout(
+            Duration::from_secs(2),
+            healthy.mesh_link_with_budget(&budget),
+        )
+        .await??;
+        assert!(!link.closed());
+        first.abort();
+        assert!(first.await.is_err_and(|error| error.is_cancelled()));
+        drop(socket);
+        drop(healthy);
+        drop(server);
         Ok(())
     }
 

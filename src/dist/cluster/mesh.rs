@@ -13,17 +13,13 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    sync::{Semaphore, watch},
-    task::JoinHandle,
-};
+use tokio::{sync::watch, task::JoinHandle};
 
 const ROSTER_WATCH: u16 = 3;
 #[cfg(feature = "dist-server")]
 const ADVERTISE: u16 = 4;
 const PAGE_SIZE: usize = 128;
 const MAX_CANDIDATES: usize = 16_384;
-static DIALS: Semaphore = Semaphore::const_new(16);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(in crate::dist) struct Advertisement {
@@ -145,13 +141,10 @@ async fn maintain_path(
             ) {
                 return Ok(link);
             }
-            let permit = DIALS.acquire().await?;
-            let result = routes
+            routes
                 .endpoint(candidate.peer, candidate.role, candidate.route)?
                 .mesh_link()
-                .await;
-            drop(permit);
-            result
+                .await
         }
         .await;
         match connection {
