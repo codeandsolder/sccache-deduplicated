@@ -386,6 +386,7 @@ fn observes_worker_namespace_lookup_outcomes_and_directory_entries() -> Result<(
             RuntimeObservation::AnonymousFile { .. } => false,
             RuntimeObservation::Lookup { path, .. }
             | RuntimeObservation::Directory { path, .. }
+            | RuntimeObservation::DirectoryExtent { path, .. }
             | RuntimeObservation::Executed { path, .. }
             | RuntimeObservation::Mutation { path, .. } => {
                 path.as_bytes()
