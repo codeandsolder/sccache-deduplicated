@@ -103,7 +103,27 @@ struct NativeTransfer {
     native_descriptors: Option<Arc<crate::dist::native::broker::NativeDescriptors>>,
     // The opening connection owns the lease even when other connections read it.
     intermediate: Option<Arc<crate::dist::native::result_session::NativeResultSession>>,
-    intermediate_read: Option<(tokio::fs::File, u64)>,
+    intermediate_read: Option<IntermediateRead>,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+struct IntermediateRead {
+    file: tokio::fs::File,
+    remaining: u64,
+    // Preserve the shared verified inode through the entire IPC stream.
+    // Package manifests use the same chunk transport without a retained pin.
+    _verified: Option<Arc<std::fs::File>>,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl IntermediateRead {
+    fn new(file: std::fs::File, remaining: u64, verified: Option<Arc<std::fs::File>>) -> Self {
+        Self {
+            file: tokio::fs::File::from_std(file),
+            remaining,
+            _verified: verified,
+        }
+    }
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -172,7 +192,9 @@ impl NativeTransfer {
                 // its blocking pool to verify the retained bytes.
                 let file = group.read_async(blob).await?;
                 if blob.size != 0 {
-                    self.intermediate_read = Some((tokio::fs::File::from_std(file), blob.size));
+                    let (file, verified) = file.into_parts();
+                    self.intermediate_read =
+                        Some(IntermediateRead::new(file, blob.size, Some(verified)));
                 }
                 Ok(TransferReply::ReadStarted(Some(blob.size)))
             }
@@ -205,21 +227,21 @@ impl NativeTransfer {
                 };
                 let size = file.metadata()?.len();
                 if size != 0 {
-                    self.intermediate_read = Some((tokio::fs::File::from_std(file), size));
+                    self.intermediate_read = Some(IntermediateRead::new(file, size, None));
                 }
                 Ok(TransferReply::ReadStarted(Some(size)))
             }
             TransferRequest::IntermediateChunk => {
-                let (file, remaining) = self
+                let reader = self
                     .intermediate_read
                     .as_mut()
                     .context("no intermediate read active")?;
-                let size = usize::try_from((*remaining).min(chunk_bytes as u64))?;
+                let size = usize::try_from(reader.remaining.min(chunk_bytes as u64))?;
                 ensure!(size != 0, "invalid intermediate chunk limit");
                 let mut bytes = vec![0; size];
-                file.read_exact(&mut bytes).await?;
-                *remaining -= size as u64;
-                if *remaining == 0 {
+                reader.file.read_exact(&mut bytes).await?;
+                reader.remaining -= size as u64;
+                if reader.remaining == 0 {
                     self.intermediate_read = None;
                 }
                 Ok(TransferReply::Chunk(bytes))
@@ -368,7 +390,7 @@ mod tests {
             .native
             .as_mut()
             .context("missing native fixture")?
-            .intermediate_read = Some((tokio::fs::File::from_std(file), 3));
+            .intermediate_read = Some(IntermediateRead::new(file, 3, None));
         for expected in [b"ab".as_slice(), b"c".as_slice()] {
             let TransferReply::Chunk(bytes) =
                 transfers.handle(TransferRequest::IntermediateChunk).await?

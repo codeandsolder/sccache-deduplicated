@@ -36,6 +36,8 @@ mod observation;
 mod package;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 mod peer_delivery;
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+pub use peer_delivery::RetainedFile;
 #[cfg(all(target_os = "linux", feature = "native-store", feature = "dist-server"))]
 mod replica;
 #[cfg(all(target_os = "linux", feature = "native-store", feature = "dist-server"))]
@@ -1368,7 +1370,7 @@ impl NativeCacheClient {
     /// # Errors
     /// No available owner or invalid content.
     #[cfg(all(target_os = "linux", feature = "native-store"))]
-    pub fn download_retained(&self, group: Ticket, blob: BlobRef) -> Result<File> {
+    pub fn download_retained(&self, group: Ticket, blob: BlobRef) -> Result<RetainedFile> {
         crate::http_client::io_runtime()?.block_on(self.download_retained_async(group, blob))
     }
 

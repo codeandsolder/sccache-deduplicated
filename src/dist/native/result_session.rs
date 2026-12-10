@@ -1,8 +1,8 @@
 //! A build-scoped lease for immutable intermediate artifacts.
-use super::{NativeCacheClient, renewal::Renewal};
+use super::{NativeCacheClient, RetainedFile, renewal::Renewal};
 use crate::build_runtime::{BlobRef, ContentId, ResultManifest, wire::Ticket};
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, fs::File, sync::Mutex, time::Duration};
+use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 
 pub(super) fn early_groups(
     names: BTreeMap<String, Ticket>,
@@ -182,11 +182,17 @@ impl NativeResultSession {
         validate_authorization(&retained, blobs)
     }
 
-    pub fn read(&self, blob: BlobRef) -> Result<File> {
+    /// Read verified content under this build's exact retention grant.
+    /// # Errors
+    /// The lease or content is unavailable.
+    pub fn read(&self, blob: BlobRef) -> Result<RetainedFile> {
         crate::http_client::io_runtime()?.block_on(self.read_async(blob))
     }
 
-    pub async fn read_async(&self, blob: BlobRef) -> Result<File> {
+    /// Asynchronous retained-content read for callers on the node reactor.
+    /// # Errors
+    /// The lease or content is unavailable.
+    pub(crate) async fn read_async(&self, blob: BlobRef) -> Result<RetainedFile> {
         self.authorize(&[blob])?;
         self.client.download_retained_async(self.group, blob).await
     }

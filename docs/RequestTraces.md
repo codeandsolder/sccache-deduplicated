@@ -64,6 +64,14 @@ Disk retention removes older daily partitions; the independent 10 GiB ZFS
 dataset quota provides a hard upper bound. The service listens only on
 loopback and the private Tailscale address.
 
+Slow retained-blob retrievals (at least two seconds) and failed retrievals
+emit independent `retained_blob_delivery` spans. They carry the exact
+content identity, logical bytes, owner lookup, route attempts, header/body
+latency, decoder queue and CPU time, local bytes, retry delay and shared-read
+wait/reuse attribution. These are daemon-side observations, not additive
+phases of a specific compiler request: a single verified delivery can serve
+multiple concurrently authorized builds.
+
 ## Dashboard
 
 Traces opens on Completed requests by default, filtering recent or slow
