@@ -1172,7 +1172,8 @@ struct Resolver<'a> {
     visited: BTreeSet<FileVisit>,
     bfd: bool,
     target: Option<Identity>,
-    shared_libraries: BTreeMap<PathBuf, DynamicInfo>,
+    shared_libraries: VecDeque<(PathBuf, DynamicInfo)>,
+    observed_dsos: BTreeSet<PathBuf>,
     sonames: BTreeSet<OsString>,
     follow_needed: bool,
     as_needed: bool,
@@ -1293,7 +1294,7 @@ impl LinkClosure {
             search: Vec::new(),
             implicit_search: Vec::new(),
             standard_libraries: true,
-            sysroot,
+            sysroot: sysroot.map(|path| cwd.join(path)),
             closure: Self {
                 files: BTreeSet::new(),
                 archives: BTreeSet::new(),
@@ -1312,7 +1313,8 @@ impl LinkClosure {
             visited: BTreeSet::new(),
             bfd,
             target: None,
-            shared_libraries: BTreeMap::new(),
+            shared_libraries: VecDeque::new(),
+            observed_dsos: BTreeSet::new(),
             sonames: BTreeSet::new(),
             follow_needed,
             as_needed: state.as_needed,
@@ -1779,42 +1781,21 @@ impl Resolver<'_> {
         if !self.follow_needed {
             return Ok(());
         }
-        let mut visited = BTreeSet::new();
-        while let Some(path) = self
-            .shared_libraries
-            .keys()
-            .find(|path| !visited.contains(*path))
-            .cloned()
-        {
-            visited.insert(path.clone());
-            let info = &self.shared_libraries[&path];
-            let mut search = self.rpath_link.clone();
-            search.extend(self.rpath.iter().cloned());
-            if self.configuration.native {
-                if self.rpath_link.is_empty() && self.rpath.is_empty() {
-                    search.extend(self.configuration.ld_run_path.iter().cloned());
-                }
-                search.extend(self.configuration.ld_library_path.iter().cloned());
-                search.extend(info.runpath.as_ref().unwrap_or(&info.rpath).iter().cloned());
-            }
-            // BFD searches every accepted non-command-line directory,
-            // including explicit scripts and sysroot-resolved SEARCH_DIR.
-            // An explicit -L alone is not rpath-link.
-            search.extend(self.implicit_search.iter().cloned());
-            let search = search
-                .into_iter()
-                .map(|directory| expand_runtime_path(&directory, &path, info.identity))
-                .collect::<Vec<_>>();
-            let needed = info.needed.clone();
+        let mut visited_needed = BTreeSet::new();
+        // GNU ld walks the append-only DT_NEEDED list in encounter order.
+        // A newly discovered DSO goes after all already queued requesters.
+        while let Some((path, info)) = self.shared_libraries.pop_front() {
+            let search = self.needed_search(&info);
+            let needed = info.needed;
             for name in needed {
-                if self.sonames.contains(&name) {
+                if self.sonames.contains(&name) || !visited_needed.insert(name.clone()) {
                     continue;
                 }
                 let mut candidate = None;
                 let mut candidates = Vec::new();
                 let mut preferred = false;
                 for directory in &search {
-                    let path = self.cwd.join(directory).join(&name);
+                    let path = directory.candidate(self.cwd, &name, &path, info.identity);
                     if !self.exists(&path)? {
                         continue;
                     }
@@ -1856,6 +1837,58 @@ impl Resolver<'_> {
             }
         }
         Ok(())
+    }
+
+    fn needed_search(&self, info: &DynamicInfo) -> Vec<NeededSearch> {
+        let mut search = Vec::new();
+        search.extend(self.rpath_link.iter().cloned().map(NeededSearch::Runtime));
+        let rooted = |directory: &Path| {
+            if let Some(root) = &self.sysroot
+                && let Ok(relative) = directory.strip_prefix("/")
+            {
+                return root.join(relative);
+            }
+            directory.to_owned()
+        };
+        search.extend(
+            self.rpath
+                .iter()
+                .map(|directory| NeededSearch::Runtime(rooted(directory))),
+        );
+        if self.configuration.native {
+            if self.rpath_link.is_empty() && self.rpath.is_empty() {
+                search.extend(
+                    self.configuration
+                        .ld_run_path
+                        .iter()
+                        .cloned()
+                        .map(NeededSearch::Runtime),
+                );
+            }
+            search.extend(
+                self.configuration
+                    .ld_library_path
+                    .iter()
+                    .cloned()
+                    .map(NeededSearch::Runtime),
+            );
+            search.extend(
+                info.runpath
+                    .as_ref()
+                    .unwrap_or(&info.rpath)
+                    .iter()
+                    .map(|directory| NeededSearch::Runtime(rooted(directory))),
+            );
+        }
+        // BFD's final non-command-line directory search uses literal names,
+        // unlike rpath and environment path lists which expand tokens.
+        search.extend(
+            self.implicit_search
+                .iter()
+                .cloned()
+                .map(NeededSearch::Literal),
+        );
+        search
     }
 
     fn record(&mut self, path: &Path) -> Result<()> {
@@ -2025,6 +2058,7 @@ impl Resolver<'_> {
 
     fn record_dynamic(&mut self, path: PathBuf, file: fs::File) -> Result<()> {
         if self.follow_needed
+            && !self.observed_dsos.contains(&path)
             && let Some(info) = DynamicInfo::read_opened(file)?
             && (self.target.is_none() || info.identity == self.target)
         {
@@ -2039,40 +2073,82 @@ impl Resolver<'_> {
                     self.closure.paths.absolute.insert(directory.clone());
                 }
             }
-            self.shared_libraries.insert(path, info);
+            self.observed_dsos.insert(path.clone());
+            self.shared_libraries.push_back((path, info));
         }
         Ok(())
     }
 }
 
-fn expand_runtime_path(directory: &Path, parent: &Path, identity: Option<Identity>) -> PathBuf {
+enum NeededSearch {
+    Runtime(PathBuf),
+    Literal(PathBuf),
+}
+
+impl NeededSearch {
+    fn candidate(
+        &self,
+        cwd: &Path,
+        name: &OsStr,
+        requester: &Path,
+        identity: Option<Identity>,
+    ) -> PathBuf {
+        match self {
+            Self::Runtime(_) if Path::new(name).is_absolute() => PathBuf::from(name),
+            Self::Runtime(directory) => {
+                let path = directory.join(name);
+                cwd.join(expand_runtime_path(&path, requester, identity))
+            }
+            Self::Literal(directory) => {
+                // BFD concatenates these two names, even for an absolute
+                // DT_NEEDED name. Do not let PathBuf::join discard directory.
+                cwd.join(directory).join(
+                    Path::new(name)
+                        .strip_prefix("/")
+                        .unwrap_or_else(|_| Path::new(name)),
+                )
+            }
+        }
+    }
+}
+
+fn expand_runtime_path(path: &Path, parent: &Path, identity: Option<Identity>) -> PathBuf {
     let origin = parent
         .parent()
         .unwrap_or_else(|| Path::new("/"))
         .as_os_str()
         .as_bytes();
     let lib = identity.map_or("lib", Identity::lib_directory).as_bytes();
-    let mut remaining = directory.as_os_str().as_bytes();
     let mut expanded = Vec::new();
-    while !remaining.is_empty() {
-        let mut matched = false;
-        for (token, value) in [
-            (b"${ORIGIN}".as_slice(), origin),
-            (b"$ORIGIN", origin),
-            (b"${LIB}", lib),
-            (b"$LIB", lib),
-        ] {
-            if let Some(rest) = remaining.strip_prefix(token) {
+    for (index, component) in path
+        .as_os_str()
+        .as_bytes()
+        .split(|byte| *byte == b'/')
+        .enumerate()
+    {
+        if index != 0 {
+            expanded.push(b'/');
+        }
+        // Only the last dollar in a component can introduce a recognized
+        // token: BFD compares through the next '/' or end-of-string.
+        // Earlier dollars stay literal. This also avoids rescanning long
+        // unknown components with many dollar signs.
+        if let Some(dollar) = memchr::memrchr(b'$', component) {
+            let token = &component[dollar + 1..];
+            let token = token.strip_prefix(b"{").unwrap_or(token);
+            let token = token.strip_suffix(b"}").unwrap_or(token);
+            let replacement = match token {
+                b"ORIGIN" => Some(origin),
+                b"LIB" => Some(lib),
+                _ => None,
+            };
+            if let Some(value) = replacement {
+                expanded.extend_from_slice(&component[..dollar]);
                 expanded.extend_from_slice(value);
-                remaining = rest;
-                matched = true;
-                break;
+                continue;
             }
         }
-        if !matched {
-            expanded.push(remaining[0]);
-            remaining = &remaining[1..];
-        }
+        expanded.extend_from_slice(component);
     }
     PathBuf::from(OsString::from_vec(expanded))
 }
@@ -3046,6 +3122,172 @@ mod tests {
             let observed = observed_linker_inputs(root, linker, &args)?;
             assert_eq!(closure.files, observed, "{linker}");
             assert_eq!(closure.files.contains(&root.join("dso/libchild.so")), bfd);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bfd_runtime_tokens_preserve_unknown_suffixes_and_expand_needed_names() {
+        let parent = Path::new("/workspace/libparent.so");
+        let expand = |path| expand_runtime_path(Path::new(path), parent, None);
+        assert_eq!(
+            expand("$ORIGIN/${LIB}/libchild.so"),
+            Path::new("/workspace/lib/libchild.so")
+        );
+        assert_eq!(
+            expand("$ORIGINsuffix/${LIB}suffix/$PLATFORM/libchild.so"),
+            Path::new("$ORIGINsuffix/${LIB}suffix/$PLATFORM/libchild.so")
+        );
+        assert_eq!(
+            expand("$unknown$ORIGIN/libchild.so"),
+            Path::new("$unknown/workspace/libchild.so")
+        );
+        let search = NeededSearch::Runtime("".into());
+        assert_eq!(
+            search.candidate(
+                Path::new("/cwd"),
+                OsStr::new("$ORIGIN/child.so"),
+                parent,
+                None
+            ),
+            Path::new("/workspace/child.so")
+        );
+        assert_eq!(
+            search.candidate(
+                Path::new("/cwd"),
+                OsStr::new("/absolute/child.so"),
+                parent,
+                None
+            ),
+            Path::new("/absolute/child.so")
+        );
+        let literal = NeededSearch::Literal("/search/$LIB".into());
+        assert_eq!(
+            literal.candidate(
+                Path::new("/cwd"),
+                OsStr::new("/absolute/child.so"),
+                parent,
+                None
+            ),
+            Path::new("/search/$LIB/absolute/child.so")
+        );
+    }
+
+    fn link_fixture(root: &Path, args: &[&str]) -> Result<()> {
+        let output = std::process::Command::new("ld")
+            .current_dir(root)
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "fixture link failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GNU ld, ar and an installed C runtime startup object"]
+    fn bfd_needed_queue_respects_requester_order_and_sysroot() -> Result<()> {
+        use std::process::Command;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        for directory in ["first", "second", "sysroot/first"] {
+            fs::create_dir_all(root.join(directory))?;
+        }
+        let crt = Command::new("cc").arg("-print-file-name=crti.o").output()?;
+        ensure!(crt.status.success(), "C runtime discovery failed");
+        fs::copy(
+            Path::new(std::str::from_utf8(&crt.stdout)?.trim()),
+            root.join("probe.o"),
+        )?;
+        ensure!(
+            Command::new("ar")
+                .current_dir(&root)
+                .args(["crs", "empty.a"])
+                .status()?
+                .success(),
+            "create empty archive"
+        );
+        for (directory, parent) in [("first", "libz.so"), ("second", "liba.so")] {
+            link_fixture(
+                &root,
+                &[
+                    "-shared",
+                    "-soname",
+                    "libchild.so",
+                    "-o",
+                    &format!("{directory}/libchild.so"),
+                    "empty.a",
+                ],
+            )?;
+            link_fixture(
+                &root,
+                &[
+                    "-shared",
+                    "-soname",
+                    parent,
+                    "--no-as-needed",
+                    &format!("-L{directory}"),
+                    "-lchild",
+                    "-rpath",
+                    &format!("$ORIGIN/{directory}"),
+                    "-o",
+                    parent,
+                ],
+            )?;
+        }
+        fs::copy(
+            root.join("first/libchild.so"),
+            root.join("sysroot/first/libchild.so"),
+        )?;
+        link_fixture(
+            &root,
+            &[
+                "-shared",
+                "-soname",
+                "libparent.so",
+                "--no-as-needed",
+                "-Lfirst",
+                "-lchild",
+                "-rpath",
+                "/first",
+                "-o",
+                "libparent.so",
+            ],
+        )?;
+        for (inputs, selected) in [
+            (&["libz.so", "liba.so"][..], "first/libchild.so"),
+            (&["liba.so", "libz.so"][..], "second/libchild.so"),
+            (
+                &["--sysroot=sysroot", "libparent.so"][..],
+                "sysroot/first/libchild.so",
+            ),
+        ] {
+            let mut args = words(&[
+                "-e",
+                "_init",
+                "probe.o",
+                "--no-as-needed",
+                "-o",
+                "result",
+                "--dependency-file=dependencies",
+            ]);
+            args.extend(words(inputs));
+            let closure = LinkClosure::discover(
+                &args,
+                &root,
+                LinkerSearch {
+                    bfd: true,
+                    native: true,
+                    ..Default::default()
+                },
+                &|p| Ok(p.to_owned()),
+                &|_| false,
+            )?;
+            let observed = observed_linker_inputs(&root, "ld", &args)?;
+            assert_eq!(closure.files, observed, "{inputs:?}");
+            assert!(closure.files.contains(&root.join(selected)));
         }
         Ok(())
     }
