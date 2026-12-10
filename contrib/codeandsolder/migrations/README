@@ -17,3 +17,7 @@ Bump dist_protocol or cache_epoch independently for the corresponding
 incompatible wire or persistent storage change. Do not assign a rollout
 epoch in a PR. A cache epoch transition requires explicit storage migration;
 the existing wire-only transaction deliberately refuses it.
+
+For structural serialization contract changes, include the exact
+Schema-change line emitted by scripts/ci-release-schema.sh BASE_SHA.
+See ../schema-reviews/README for non-migrating changes.

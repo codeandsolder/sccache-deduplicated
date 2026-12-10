@@ -11,10 +11,12 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 mkdir "$scratch/old"
 git show "$base:$metadata/release-protocol.env" > "$scratch/old/release-protocol.env"
-if git cat-file -e "$base:$metadata/migrations" 2>/dev/null; then
-    git archive "$base" "$metadata/migrations" | tar -xf - -C "$scratch/old"
-    mv "$scratch/old/$metadata/migrations" "$scratch/old/migrations"
-fi
+for directory in migrations schema-reviews; do
+    if git cat-file -e "$base:$metadata/$directory" 2>/dev/null; then
+        git archive "$base" "$metadata/$directory" | tar -xf - -C "$scratch/old"
+        mv "$scratch/old/$metadata/$directory" "$scratch/old/$directory"
+    fi
+done
 if rg -q '^migration_baseline=' "$scratch/old/release-protocol.env"; then
     "$policy" source-contract "$scratch/old" > "$scratch/previous"
 else
@@ -23,11 +25,14 @@ fi
 "$policy" source-contract "$metadata" > "$scratch/candidate"
 "$policy" source-transition "$scratch/previous" "$scratch/candidate"
 shopt -s nullglob
-for previous in "$scratch/old/migrations/"*.md; do
-    name=${previous##*/}
-    if ! cmp -s -- "$previous" "$metadata/migrations/$name"; then
-        echo "::error::Existing migration declaration $name was modified or removed." >&2
-        exit 1
-    fi
+for directory in migrations schema-reviews; do
+    for previous in "$scratch/old/$directory/"*.md; do
+        name=${previous##*/}
+        if [[ -L "$metadata/$directory/$name" ]] ||
+           ! cmp -s -- "$previous" "$metadata/$directory/$name"; then
+            echo "::error::Existing $directory declaration $name was modified or removed." >&2
+            exit 1
+        fi
+    done
 done
 printf 'Source compatibility declarations verified against %s\n' "$base"
