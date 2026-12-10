@@ -40,7 +40,7 @@ impl InputFailure {
         Ok(DemandAttempt::Retry(failure))
     }
 
-    fn cause(&self) -> &anyhow::Error {
+    const fn cause(&self) -> &anyhow::Error {
         match self {
             Self::Interrupted(error) | Self::Expired(error) => error,
         }
@@ -101,9 +101,7 @@ impl InputRecovery {
     /// evidence of actual progress even when the ticket is unchanged.
     pub(super) fn observe(&mut self, demand: InputDemand, offer: &RoutedTreeOffer) -> Result<()> {
         if let Some(last) = self.last.take() {
-            if last.demand != demand {
-                self.clear();
-            } else {
+            if last.demand == demand {
                 if last.ticket == offer.ticket && matches!(last.failure, InputFailure::Expired(_)) {
                     return Err(last.failure.error())
                         .context("native scheduler returned an already rejected input offer");
@@ -111,6 +109,8 @@ impl InputRecovery {
                 if last.missing && offer.missing.is_empty() {
                     self.clear();
                 }
+            } else {
+                self.clear();
             }
         }
         Ok(())
@@ -125,8 +125,7 @@ impl InputRecovery {
         failure: InputFailure,
     ) -> Duration {
         debug!(
-            "recovering native input {:?} after {:#}; next observation in {:?}",
-            demand,
+            "recovering native input {demand:?} after {:#}; next observation in {:?}",
             failure.cause(),
             self.delay
         );

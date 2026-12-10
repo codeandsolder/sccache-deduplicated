@@ -3674,6 +3674,60 @@ async fn physical_blob_response_preserves_content_and_reuses_encoded_files() -> 
     Ok(())
 }
 
+fn replace_expired_http_offer(
+    endpoint: &TestEndpoint,
+    client: &NativeCacheClient,
+    ticket: Ticket,
+    input: crate::build_runtime::wire::InputDemand,
+    offer: &crate::build_runtime::wire::RoutedTreeOffer,
+    bytes: &[u8],
+) -> Result<crate::build_runtime::wire::RoutedTreeOffer> {
+    use crate::build_runtime::wire::InputPoll;
+    let missing = input.blob;
+    // A worker-side lease can disappear while the scheduler's last
+    // positive proof is still live. Verify the actual HTTP rejection
+    // with a complete metadata-only request: a streaming upload can
+    // instead observe an interruption when the unread body is dropped.
+    endpoint.ingress.release(offer.ticket)?;
+    let header = codec().serialize(&UploadHeader {
+        ticket: offer.ticket,
+        blob: missing,
+        encoding: BlobEncoding::Raw as u8,
+    })?;
+    let rejected = crate::http_client::io_runtime()?.block_on(
+        endpoint
+            .worker_transport(&endpoint.client)?
+            .request(http::Method::POST, "/api/v1/distserver/tree_upload")?
+            .header("Content-Type", "application/octet-stream")
+            .body(header)
+            .send(),
+    )?;
+    assert_eq!(rejected.status(), http::StatusCode::GONE);
+    let error = client
+        .upload_origin_input(offer, missing, Cursor::new(bytes))
+        .expect_err("retired worker ticket must reject the upload");
+    assert!(
+        crate::dist::native::lease_revoked(&error)
+            || crate::dist::native::retryable_transport_error(&error),
+        "unexpected upload failure: {error:#}"
+    );
+    let InputPoll::Demand {
+        input: replacement_demand,
+        offer: replacement,
+    } = client.wait_input_for_test(ticket)?
+    else {
+        anyhow::bail!("missing replacement origin input");
+    };
+    assert_eq!(replacement_demand, input);
+    assert_ne!(replacement.ticket, offer.ticket);
+    assert_eq!(replacement.missing, [missing]);
+    let error = client
+        .complete_input(ticket, input, offer.ticket)
+        .expect_err("old origin commit must not affect the replacement");
+    assert!(crate::dist::native::lease_revoked(&error));
+    Ok(replacement)
+}
+
 #[test]
 fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
     use crate::build_runtime::wire::{InputDemand, InputPoll};
@@ -3707,47 +3761,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
                 blob: missing
             }
         );
-        // A worker-side lease can disappear while the scheduler's last
-        // positive proof is still live. Verify the actual HTTP rejection
-        // with a complete metadata-only request: a streaming upload can
-        // instead observe an interruption when the unread body is dropped.
-        url.ingress.release(offer.ticket)?;
-        let header = codec().serialize(&UploadHeader {
-            ticket: offer.ticket,
-            blob: missing,
-            encoding: BlobEncoding::Raw as u8,
-        })?;
-        let rejected = crate::http_client::io_runtime()?.block_on(
-            url.worker_transport(&url.client)?
-                .request(http::Method::POST, "/api/v1/distserver/tree_upload")?
-                .header("Content-Type", "application/octet-stream")
-                .body(header)
-                .send(),
-        )?;
-        assert_eq!(rejected.status(), http::StatusCode::GONE);
-        let error = client
-            .upload_origin_input(&offer, missing, Cursor::new(&bytes))
-            .expect_err("retired worker ticket must reject the upload");
-        assert!(
-            crate::dist::native::lease_revoked(&error)
-                || crate::dist::native::retryable_transport_error(&error),
-            "unexpected upload failure: {error:#}"
-        );
-        let InputPoll::Demand {
-            input: replacement_demand,
-            offer: replacement,
-        } = client.wait_input_for_test(ticket)?
-        else {
-            anyhow::bail!("missing replacement origin input");
-        };
-        assert_eq!(replacement_demand, input);
-        assert_ne!(replacement.ticket, offer.ticket);
-        assert_eq!(replacement.missing, [missing]);
-        let error = client
-            .complete_input(ticket, input, offer.ticket)
-            .expect_err("old origin commit must not affect the replacement");
-        assert!(crate::dist::native::lease_revoked(&error));
-        let offer = replacement;
+        let offer = replace_expired_http_offer(url, &client, ticket, input, &offer, &bytes)?;
         let before = network
             .snapshot()
             .receive
@@ -3767,7 +3781,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         };
         assert_eq!(replay, input);
         assert_eq!(observed.ticket, offer.ticket);
-        assert!(observed.missing.is_empty());
+        assert_eq!(observed.missing, []);
         client.complete_input(ticket, input, offer.ticket)?;
         let mut actual = Vec::new();
         url.worker_store
