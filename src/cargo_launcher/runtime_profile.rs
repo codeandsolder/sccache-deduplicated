@@ -545,6 +545,11 @@ mod tests {
             ),
             ("fix", vec!["--edition", "--bin=app"], vec![]),
             (
+                "fix",
+                vec!["--all-targets", "-Zavoid-dev-deps"],
+                vec!["libdev-dev"],
+            ),
+            (
                 "clippy",
                 vec![
                     "--fix",

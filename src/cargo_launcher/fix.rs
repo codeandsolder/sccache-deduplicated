@@ -88,10 +88,38 @@ impl FixInvocation {
         let mut graph = Vec::with_capacity(self.cargo.len() + 1);
         let mut edition = false;
         let mut explicit_target = false;
-        for (index, arg) in self.cargo.iter().enumerate() {
+        let mut args = self.cargo.iter().enumerate().peekable();
+        while let Some((index, arg)) = args.next() {
             if index == self.command {
                 graph.push("check".into());
                 continue;
+            }
+            // Cargo fix deliberately ignores -Zavoid-dev-deps when opening
+            // the workspace. Its check projection must ignore it as well,
+            // including the split and clustered short-option spellings.
+            if let Some(shorts) = arg.to_str().and_then(|v| v.strip_prefix('-'))
+                && !shorts.starts_with('-')
+                && let Some((offset, 'Z')) =
+                    shorts.char_indices().find(|(_, c)| matches!(c, 'C' | 'Z'))
+            {
+                let (prefix, option) = shorts.split_at(offset);
+                let option = &option[1..];
+                let separate = option.is_empty();
+                let avoid = if separate {
+                    args.peek()
+                        .is_some_and(|(_, next)| *next == "avoid-dev-deps")
+                } else {
+                    option == "avoid-dev-deps"
+                };
+                if avoid {
+                    if separate {
+                        args.next();
+                    }
+                    if !prefix.is_empty() {
+                        graph.push(format!("-{prefix}").into());
+                    }
+                    continue;
+                }
             }
             match arg.to_str() {
                 Some("--edition" | "--edition-idioms") => edition = true,
