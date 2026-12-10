@@ -616,7 +616,7 @@ impl ClusterRoutes {
         address: Route,
     ) -> Result<Arc<ClusterHttpClient>> {
         let binding = address.source.and_then(interface::binding);
-        self.endpoint_with_binding(peer, role, address, binding)
+        self.endpoint_with_binding(peer, role, address, binding.as_ref())
     }
 
     fn endpoint_with_binding(
@@ -624,21 +624,25 @@ impl ClusterRoutes {
         peer: PeerId,
         role: Role,
         address: Route,
-        binding: Option<interface::Binding>,
+        binding: Option<&interface::Binding>,
     ) -> Result<Arc<ClusterHttpClient>> {
         // Use the same immutable topology observation for both indexing and
         // constructing the client. A concurrent topology refresh cannot
         // publish a different device under the old path key.
-        let path = self.path_slot(peer, role, address, binding.clone(), (self.current)()?)?;
-        path.client(|credentials| match address.source {
-            Some(ip) => ClusterHttpClient::new_bound(
-                credentials,
-                peer,
-                role,
-                address.address,
-                (ip, binding.as_ref().map(|device| device.name.as_str())),
-            ),
-            None => ClusterHttpClient::new(credentials, peer, role, address.address),
+        let path = self.path_slot(peer, role, address, binding.cloned(), (self.current)()?)?;
+        path.client(|credentials| {
+            address.source.map_or_else(
+                || ClusterHttpClient::new(credentials, peer, role, address.address),
+                |ip| {
+                    ClusterHttpClient::new_bound(
+                        credentials,
+                        peer,
+                        role,
+                        address.address,
+                        (ip, binding.map(|device| device.name.as_str())),
+                    )
+                },
+            )
         })
     }
 }
@@ -726,7 +730,9 @@ mod tests {
                 generation,
             })
         };
-        let endpoint = |binding| pool.endpoint_with_binding(peer, Role::Node, bound, binding);
+        let endpoint = |binding: Option<interface::Binding>| {
+            pool.endpoint_with_binding(peer, Role::Node, bound, binding.as_ref())
+        };
         let original = endpoint(device("eth0", 3, 1))?;
         assert!(Arc::ptr_eq(&original, &endpoint(device("eth0", 3, 1))?));
         let renamed = endpoint(device("lan0", 3, 2))?;
