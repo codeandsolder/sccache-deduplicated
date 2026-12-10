@@ -346,14 +346,21 @@ mod tests {
             pending.request.existing_paths[b"/tmp/generated.o".as_slice()].as_bytes(),
             b"/tmp/generated.o"
         );
+        let mut recorded = Vec::new();
         pending.reply(
             &LinkReply {
                 status: LinkExit::Code(17),
                 stdout: b"link output".to_vec(),
                 stderr: b"link error".to_vec(),
             },
-            &mut |_, _| Ok(()),
+            &mut |index, name| {
+                assert_eq!(index, 0);
+                assert!(directory.join(name).is_file());
+                recorded.push(name.to_owned());
+                Ok(())
+            },
         )?;
+        assert_eq!(recorded, ["stdout", "stderr"]);
         let mut status = [0; 8];
         response.read_exact(&mut status)?;
         assert_eq!(&status, b"exit 17\n");

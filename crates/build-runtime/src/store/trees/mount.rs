@@ -1465,6 +1465,12 @@ mod tests {
         fs::create_dir_all(input.join("bin"))?;
         fs::write(input.join("bin/tool"), b"immutable compiler binary")?;
         fs::write(input.join("out/source"), b"unmodified")?;
+        let member = input.join("out/member");
+        fs::write(&member, b"")?;
+        fs::set_permissions(
+            &member,
+            fs::Permissions::from_mode(TreeMetadata::MEMBERSHIP_FILE.mode),
+        )?;
         fs::hard_link(input.join("out/source"), input.join("out/alias"))?;
         symlink("../bin/tool", input.join("out/tool-link"))?;
         let store = NativeStore::open(&temp.path().join("store"))?;
@@ -1492,6 +1498,11 @@ mod tests {
         let first_out = first.writable_path(Path::new("out"))?.to_owned();
         let second_out = second.writable_path(Path::new("out"))?.to_owned();
         assert_ne!(first_out, second_out);
+        assert_eq!(fs::read(first_out.join("member"))?, b"");
+        assert_eq!(
+            fs::metadata(first_out.join("member"))?.mode() & 0o777,
+            TreeMetadata::MEMBERSHIP_FILE.mode
+        );
         assert_ne!(
             fs::metadata(root.join("out/source"))?.ino(),
             fs::metadata(first_out.join("source"))?.ino()

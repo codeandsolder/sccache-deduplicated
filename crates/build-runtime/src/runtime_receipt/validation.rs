@@ -268,13 +268,13 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 "directory entry type changed"
             );
         }
-        self.directory_page(&directory, node, entries, cursor, end)
+        self.directory_page(&directory, &node, entries, cursor, end)
     }
 
     fn directory_page(
         &mut self,
         directory: &BuildPath,
-        node: RuntimeNode,
+        node: &RuntimeNode,
         entries: &[DirectoryEntry],
         cursor: DirectoryCursor,
         end: bool,
@@ -298,7 +298,7 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
             // completeness without having observed its start.
             return Ok(());
         };
-        if !stream.inode.same_inode(&node)
+        if !stream.inode.same_inode(node)
             || stream.revision != revision
             || stream.next != cursor.start
         {

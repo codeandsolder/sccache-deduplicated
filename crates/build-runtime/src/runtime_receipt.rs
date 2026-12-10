@@ -209,23 +209,7 @@ impl RuntimeReceipt {
                     ..
                 } => {
                     validate_kernel_entries(kernel_entries)?;
-                    ensure!(
-                        cursor.task > 0
-                            && cursor.descriptor >= 0
-                            && (!*end || cursor.start == cursor.next),
-                        "invalid directory cursor"
-                    );
-                    ensure!(*end == entries.is_empty(), "invalid directory end marker");
-                    for entry in entries {
-                        ensure!(
-                            !entry.name.is_empty()
-                                && entry.name.len() <= 255
-                                && !entry.name.contains(&0)
-                                && !entry.name.contains(&b'/')
-                                && entry.kind <= 15,
-                            "invalid directory record"
-                        );
-                    }
+                    validate_directory_page(entries, *cursor, *end)?;
                 }
                 RuntimeObservation::Mutation {
                     kind,
@@ -266,6 +250,29 @@ impl RuntimeReceipt {
         ensure!(executed, "runtime receipt contains no execution");
         Ok(())
     }
+}
+
+fn validate_directory_page(
+    entries: &[DirectoryEntry],
+    cursor: DirectoryCursor,
+    end: bool,
+) -> Result<()> {
+    ensure!(
+        cursor.task > 0 && cursor.descriptor >= 0 && (!end || cursor.start == cursor.next),
+        "invalid directory cursor"
+    );
+    ensure!(end == entries.is_empty(), "invalid directory end marker");
+    for entry in entries {
+        ensure!(
+            !entry.name.is_empty()
+                && entry.name.len() <= 255
+                && !entry.name.contains(&0)
+                && !entry.name.contains(&b'/')
+                && entry.kind <= 15,
+            "invalid directory record"
+        );
+    }
+    Ok(())
 }
 
 fn validate_kernel_entries(
