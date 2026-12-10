@@ -1,7 +1,6 @@
 //! Resolve the executable selected by Cargo run before asking Cargo for a build graph.
 //! Unlike `cargo run --unit-graph`, `cargo build --unit-graph` does not attempt
 //! to launch a binary after emitting the graph.
-use super::super::command_index;
 use super::{Discovery, json, queries};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
@@ -354,6 +353,7 @@ pub(super) fn plan(args: &[OsString], command: usize) -> Result<Option<Discovery
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::command_index;
     use super::super::test_support::{fixture, repository_toolchain, request};
     use super::*;
     use crate::cargo_launcher::runtime_profile::{
