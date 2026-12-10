@@ -61,6 +61,7 @@ struct CommandInputs {
     rpath: Vec<PathBuf>,
     rpath_link: Vec<PathBuf>,
     output: LinkOutput,
+    script_options: Vec<&'static str>,
     primary_output: Option<PathBuf>,
     side_outputs: BTreeSet<PathBuf>,
     report_outputs: BTreeSet<PathBuf>,
@@ -114,6 +115,7 @@ pub(super) struct BfdDefaults {
     pub endian: OutputEndian,
     pub format: Option<OsString>,
     pub custom_script: bool,
+    pub script_options: Vec<&'static str>,
 }
 
 impl BfdDefaults {
@@ -124,6 +126,7 @@ impl BfdDefaults {
             sysroot: parsed.sysroot,
             endian: parsed.output_endian,
             format: parsed.output_format,
+            script_options: parsed.script_options,
             custom_script: parsed
                 .operands
                 .iter()
@@ -595,18 +598,57 @@ impl CommandInputs {
         Ok(())
     }
 
+    /// Preserve script-selection options in order: they can change the
+    /// built-in script and affect the library mode of subsequent operands.
+    fn apply_script_option(&mut self, arg: &[u8]) -> bool {
+        let option = match arg {
+            b"-shared" | b"--shared" | b"-Bshareable" => {
+                self.output = LinkOutput::Shared;
+                "-shared"
+            }
+            b"-pie" | b"--pie" => {
+                self.output = LinkOutput::Executable;
+                "-pie"
+            }
+            b"-no-pie" | b"--no-pie" => {
+                self.output = LinkOutput::Executable;
+                "--no-pie"
+            }
+            b"-r" | b"-i" | b"--relocatable" | b"-Ur" | b"--Ur" => {
+                self.output = LinkOutput::Relocatable;
+                self.state.mode = LibraryMode::Static;
+                if matches!(arg, b"-Ur" | b"--Ur") {
+                    "-Ur"
+                } else {
+                    "-r"
+                }
+            }
+            b"-n" | b"--nmagic" | b"-nmagic" => {
+                self.state.mode = LibraryMode::Static;
+                "-n"
+            }
+            b"-N" | b"--omagic" | b"-omagic" => {
+                self.state.mode = LibraryMode::Static;
+                "-N"
+            }
+            // Restores paging, but not dynamic library search.
+            b"-no-omagic" | b"--no-omagic" => "--no-omagic",
+            _ => return false,
+        };
+        self.script_options.push(option);
+        true
+    }
+
     /// Handle mode and output policy independently of file operands.
     fn apply_state_option(&mut self, arg: &[u8], states: &mut Vec<LibraryState>) -> Result<bool> {
+        if self.apply_script_option(arg) {
+            return Ok(true);
+        }
         match arg {
             b"-Bstatic" | b"-static" | b"--static" | b"-dn" | b"-non_shared" => {
                 self.state.mode = LibraryMode::Static;
             }
             b"-Bdynamic" | b"-dy" | b"-call_shared" => self.state.mode = LibraryMode::Dynamic,
-            b"-shared" | b"--shared" | b"-Bshareable" => self.output = LinkOutput::Shared,
-            b"-r" | b"--relocatable" | b"-Ur" => {
-                self.output = LinkOutput::Relocatable;
-                self.state.mode = LibraryMode::Static;
-            }
             b"--allow-shlib-undefined" => self.allow_shlib_undefined = Some(true),
             b"--no-allow-shlib-undefined" => self.allow_shlib_undefined = Some(false),
             b"--copy-dt-needed-entries" | b"--add-needed" => self.state.copy_needed = true,
@@ -1298,6 +1340,7 @@ impl LinkClosure {
             rpath,
             rpath_link,
             output,
+            script_options: _,
             primary_output,
             side_outputs,
             report_outputs,
@@ -3420,6 +3463,40 @@ mod tests {
         );
         assert_eq!(defaults.endian, OutputEndian::Little);
         assert_eq!(defaults.sysroot.as_deref(), Some(Path::new("/target")));
+        Ok(())
+    }
+
+    #[test]
+    fn magic_link_options_affect_subsequent_library_search() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        for name in ["libwanted.a", "libwanted.so"] {
+            fs::write(root.join(name), b"!<arch>\n")?;
+        }
+        for bfd in [false, true] {
+            for (options, selected) in [
+                (&["-n"][..], "libwanted.a"),
+                (&["-N"][..], "libwanted.a"),
+                (&["-N", "--no-omagic"][..], "libwanted.a"),
+                (&["-n", "-Bdynamic"][..], "libwanted.so"),
+                (&["-N", "--no-omagic", "-Bdynamic"][..], "libwanted.so"),
+            ] {
+                let mut args = words(&["-L."]);
+                args.extend(words(options));
+                args.push("-lwanted".into());
+                let closure = LinkClosure::discover(
+                    &args,
+                    &root,
+                    LinkerSearch {
+                        bfd,
+                        ..Default::default()
+                    },
+                    &|path| Ok(path.to_owned()),
+                    &|_| false,
+                )?;
+                assert_eq!(closure.files, BTreeSet::from([root.join(selected)]));
+            }
+        }
         Ok(())
     }
 

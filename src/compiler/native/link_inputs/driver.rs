@@ -1326,6 +1326,7 @@ fn gnu_linker_defaults(
             }),
         });
     }
+    command.args(&selection.script_options);
     if let Some(emulation) = selection.emulation {
         command.arg("-m").arg(emulation);
     }
@@ -1368,6 +1369,52 @@ fn gnu_linker_defaults(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires installed GNU ld"]
+    fn installed_bfd_default_script_mode_uses_actual_search_paths() -> Result<()> {
+        let cwd = tempfile::tempdir()?;
+        let linker = which::which("ld")?;
+        let version = Command::new(&linker).arg("--version").output()?;
+        ensure!(
+            version.stdout.starts_with(b"GNU ld"),
+            "test requires GNU ld"
+        );
+        // Compare the actual script, not only its directory list: several
+        // modes can have identical SEARCH_DIR directives on this host.
+        for args in [
+            &["-r"][..],
+            &["-Ur"][..],
+            &["-shared"][..],
+            &["-pie"][..],
+            &["-pie", "--no-pie"][..],
+            &["-n"][..],
+            &["-N", "--no-omagic"][..],
+        ] {
+            let actual = Command::new(&linker)
+                .current_dir(cwd.path())
+                .arg("--verbose")
+                .args(args)
+                .output()?;
+            ensure!(
+                actual.status.success(),
+                "actual script query failed: {args:?}"
+            );
+            let selection =
+                closure::BfdDefaults::from_arguments(args.iter().map(OsString::from).collect())?;
+            let projected = Command::new(&linker)
+                .current_dir(cwd.path())
+                .arg("--verbose")
+                .args(&selection.script_options)
+                .output()?;
+            ensure!(
+                projected.status.success(),
+                "projected script query failed: {args:?}"
+            );
+            assert_eq!(projected.stdout, actual.stdout, "{args:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn bfd_sysroot_response_preserves_exact_path_bytes() -> Result<()> {
