@@ -164,6 +164,7 @@ struct Capture<'a> {
     content_paths: BTreeSet<BuildPath>,
     directories: BTreeMap<BuildPath, Vec<Vec<u8>>>,
     used_content: BTreeSet<BuildPath>,
+    used_metadata: BTreeSet<BuildPath>,
     used_topology: BTreeSet<BuildPath>,
 }
 
@@ -214,6 +215,7 @@ impl<'a> Capture<'a> {
             content_paths: BTreeSet::new(),
             directories: BTreeMap::new(),
             used_content: BTreeSet::new(),
+            used_metadata: BTreeSet::new(),
             used_topology: BTreeSet::new(),
         }
     }
@@ -433,6 +435,10 @@ impl CallerNamespace for Capture<'_> {
         } else {
             self.used_topology.insert(path.clone());
         }
+    }
+
+    fn used_metadata(&mut self, path: &BuildPath) {
+        self.used_metadata.insert(path.clone());
     }
 
     fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
@@ -683,6 +689,7 @@ pub(super) fn restore_seed(
 fn semantic_runtime_evidence(
     root: &TreeManifest,
     content: &BTreeSet<BuildPath>,
+    metadata: &BTreeSet<BuildPath>,
     topology: &BTreeSet<BuildPath>,
     negative: crate::build_runtime::ContentId,
 ) -> Result<crate::build_runtime::ContentId> {
@@ -692,33 +699,55 @@ fn semantic_runtime_evidence(
         .filter(|path| path.as_bytes() != b"/")
         .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
         .collect::<Result<BTreeSet<_>>>()?;
+    let metadata = metadata
+        .iter()
+        .filter(|path| path.as_bytes() != b"/")
+        .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
+        .collect::<Result<BTreeSet<_>>>()?;
     let topology = topology
         .iter()
         .filter(|path| path.as_bytes() != b"/")
         .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
         .collect::<Result<BTreeSet<_>>>()?;
-    retain_observable_inode_groups(root, &mut content, &topology);
+    let observed_names = metadata.union(&topology).cloned().collect();
+    retain_observable_inode_groups(root, &mut content, &observed_names);
     let mut entries = BTreeMap::new();
-    for path in content.union(&topology) {
+    for path in content.union(&observed_names) {
         let Some((name, entry)) = root.entries.get_key_value(path) else {
             continue;
         };
-        let full = content.contains(path);
-        let entry = if !full && matches!(entry, TreeEntry::File { .. }) {
+        let entry = match entry {
             TreeEntry::File {
-                blob: crate::build_runtime::BlobRef {
-                    id: crate::build_runtime::ContentId::of(b""),
-                    size: 0,
-                },
-                metadata: TreeMetadata::MEMBERSHIP_FILE,
+                blob,
+                metadata: attributes,
+            } if !content.contains(path) => {
+                if metadata.contains(path) {
+                    // Preserve the actual admitted attributes, including
+                    // length. A metadata-only observation cannot consume
+                    // regular-file bytes.
+                    TreeEntry::File {
+                        blob: crate::build_runtime::BlobRef {
+                            id: crate::build_runtime::ContentId::of(b""),
+                            size: blob.size,
+                        },
+                        metadata: *attributes,
+                    }
+                } else {
+                    TreeEntry::File {
+                        blob: crate::build_runtime::BlobRef {
+                            id: crate::build_runtime::ContentId::of(b""),
+                            size: 0,
+                        },
+                        metadata: TreeMetadata::MEMBERSHIP_FILE,
+                    }
+                }
             }
-        } else {
-            entry.clone()
+            _ => entry.clone(),
         };
         entries.insert(name.clone(), entry);
     }
     let mut digest = crate::util::CompilerKeyHasher::new();
-    digest.delimiter(b"native-semantic-runtime-closure-v1");
+    digest.delimiter(b"native-semantic-runtime-closure-v2");
     digest.update(negative.as_bytes());
     digest.update(&sccache_binary_codec::encoding().serialize(&entries)?);
     Ok(digest.finish())
@@ -777,7 +806,8 @@ pub(super) fn resolve(
     capture.log(validation);
     if let Validation::Verified(evidence) = validation {
         capture.recheck()?;
-        let used_content = std::mem::take(&mut capture.used_content);
+        let mut used_content = std::mem::take(&mut capture.used_content);
+        let used_metadata = std::mem::take(&mut capture.used_metadata);
         let used_topology = std::mem::take(&mut capture.used_topology);
         drop(capture);
         let semantic = if plan.spec.compiler_result.is_some() {
@@ -787,12 +817,16 @@ pub(super) fn resolve(
             Some(semantic_runtime_evidence(
                 &root,
                 &used_content,
+                &used_metadata,
                 &used_topology,
                 evidence,
             )?)
         } else {
             None
         };
+        // Metadata observations require the actual file attributes on the
+        // next attempt, not a zero-size directory membership marker.
+        used_content.extend(used_metadata);
         if refine(plan, &root, used_content, used_topology)? {
             return Ok(DependencyDecision::Retry);
         }
@@ -824,6 +858,7 @@ mod tests {
         };
         let selected = BuildPath::new(b"/selected".to_vec())?;
         let member = BuildPath::new(b"/member".to_vec())?;
+        let metadata = BTreeSet::from([BuildPath::new(b"/attributes".to_vec())?]);
         let content = BTreeSet::from([selected]);
         let topology = BTreeSet::from([member]);
         let mut root = TreeManifest {
@@ -831,12 +866,13 @@ mod tests {
             entries: BTreeMap::from([
                 (TreePath::new(b"selected".to_vec())?, entry(b"original")),
                 (TreePath::new(b"member".to_vec())?, entry(b"unused")),
+                (TreePath::new(b"attributes".to_vec())?, entry(b"old")),
                 (TreePath::new(b"unobserved".to_vec())?, entry(b"unobserved")),
             ]),
         };
         let negative = ContentId::of(b"absence");
         let key = |root: &TreeManifest, negative| {
-            semantic_runtime_evidence(root, &content, &topology, negative)
+            semantic_runtime_evidence(root, &content, &metadata, &topology, negative)
         };
         let before = key(&root, negative)?;
         root.entries.insert(
@@ -845,7 +881,14 @@ mod tests {
         );
         root.entries
             .insert(TreePath::new(b"unobserved".to_vec())?, entry(b"different"));
+        root.entries
+            .insert(TreePath::new(b"attributes".to_vec())?, entry(b"new"));
         assert_eq!(before, key(&root, negative)?);
+        root.entries
+            .insert(TreePath::new(b"attributes".to_vec())?, entry(b"longer"));
+        assert_ne!(before, key(&root, negative)?);
+        root.entries
+            .insert(TreePath::new(b"attributes".to_vec())?, entry(b"old"));
         assert_ne!(before, key(&root, ContentId::of(b"new absence"))?);
         root.entries.insert(
             TreePath::new(b"selected".to_vec())?,

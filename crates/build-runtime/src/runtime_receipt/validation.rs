@@ -30,6 +30,13 @@ pub trait CallerNamespace {
     /// Directory records require topology; named lookups require content.
     fn used(&mut self, _path: &BuildPath, _content: bool) {}
 
+    /// A named lookup consumes the inode's metadata, not necessarily
+    /// its regular-file contents. The default retains full content for
+    /// callers which do not support separate dependency identities.
+    fn used_metadata(&mut self, path: &BuildPath) {
+        self.used(path, true);
+    }
+
     /// Record the current immutable input if the caller has this name.
     /// # Errors
     /// The caller namespace cannot establish the exact entry.
@@ -147,7 +154,7 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
             Ok(match self.overlay.entry(path)? {
                 PathState::Present(node) => {
                     if let Some(origin) = &node.origin {
-                        self.caller.used(origin, true);
+                        self.caller.used_metadata(origin);
                     }
                     self.materialize_member(&node)?;
                     Some(node)
@@ -209,6 +216,9 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         else {
             anyhow::bail!("successful observation has no runtime inode: {path:?}");
         };
+        if let Some(origin) = &object.origin {
+            self.caller.used(origin, true);
+        }
         Ok((path, object))
     }
 
@@ -415,6 +425,24 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
             }
         ) && matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0);
         let observed = self.lookup_with_creation(path, policy, creation)?;
+        // An open may supply file bytes (including via a later mmap).
+        // O_PATH and metadata/access probes can only consume inode
+        // attributes. A failed exec can inspect the executable format.
+        let consumes_content = match kind {
+            LookupKind::Open { flags, .. } => {
+                *flags & libc::O_PATH as u64 == 0
+                    && matches!(outcome, LookupOutcome::Success { .. })
+            }
+            LookupKind::Execute { .. } => true,
+            _ => false,
+        };
+        if consumes_content
+            && let NamespaceLookup::Present { object, .. } = &observed
+            && let Some(origin) = &object.origin
+        {
+            self.caller.used(origin, true);
+        }
+
         match outcome {
             LookupOutcome::Error(errno) => {
                 if let LookupKind::Execute {
