@@ -388,7 +388,7 @@ fn record(root: &Path, mut args: Vec<OsString>) -> Result<i32> {
         let _ = child.kill();
     }
     let status = exit_code(child.wait().context("wait for Cargo build")?)?;
-    let (mut artifacts, out_dirs, library_dirs, success) = result?;
+    let (mut artifacts, out_dirs, mut library_dirs, success) = result?;
     if status != 0 {
         return Ok(status);
     }
