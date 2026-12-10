@@ -84,6 +84,30 @@ rollout-epoch checks, and rollback policy. For incompatible wire-only releases, 
 before same-release topology conversion.
 
 
+## Pinning a qualification candidate under continuous development
+
+Routine main pushes coalesce pending work; do not queue every obsolete main
+revision. If the three required push checks for an intended release source
+were superseded, select that **exact main-history SHA** and explicitly rerun
+its canceled or failed push workflows:
+
+```sh
+gh run list --repo codeandsolder/sccache-deduplicated --branch main --event push --commit FULL_SHA --json databaseId,workflowName,status,conclusion,headSha
+gh run rerun RUN_ID --repo codeandsolder/sccache-deduplicated
+```
+
+Select the canceled or failed runs of `ci`, `Strict Rust` and
+`Duplicate-code regression`; keep their successful results and allow any
+currently running checks for that SHA to finish. Reruns preserve the original
+source and push event. On revisions containing the release-rerun concurrency
+policy, they occupy a separate bounded lane, so new main pushes do not
+replace their pending slot. Qualify one explicit release candidate at a
+time; do not rerun every superseded commit. After all three gates pass,
+dispatch publication with `-f ref=FULL_SHA`. The usual exact-SHA ancestry,
+CI and full release qualification checks still apply. If main advances
+during qualification, publication produces the existing explicit-tag
+historical release rather than promoting it automatically.
+
 ## Combined node activation
 
 First publish and install a qualified release containing
