@@ -697,6 +697,7 @@ fn runtime_evidence(
     metadata: &BTreeSet<BuildPath>,
     topology: &BTreeSet<BuildPath>,
     negative: crate::build_runtime::ContentId,
+    live_links: &[crate::build_runtime::ContentId],
 ) -> Result<crate::build_runtime::ContentId> {
     use bincode::Options as _;
     let mut content = content
@@ -717,10 +718,11 @@ fn runtime_evidence(
     let observed_names = metadata.union(&topology).cloned().collect();
     retain_observable_inode_groups(root, &mut content, &observed_names);
     let mut entries = BTreeMap::new();
-    for path in content.union(&observed_names) {
-        let Some((name, entry)) = root.entries.get_key_value(path) else {
-            continue;
-        };
+    // Keep admitted topology, even for an unobserved member. Inode
+    // assignment, link counts and directory ordering depend on namespace
+    // geometry, not on unrelated regular-file bytes. No additional caller
+    // directory is inventoried for this identity.
+    for (path, entry) in &root.entries {
         let entry = match entry {
             TreeEntry::File {
                 blob,
@@ -737,12 +739,12 @@ fn runtime_evidence(
             }
             _ => RuntimeInputEvidence::Content(entry),
         };
-        entries.insert(name.clone(), entry);
+        entries.insert(path, entry);
     }
     let mut digest = crate::util::CompilerKeyHasher::new();
-    digest.delimiter(b"native-observed-runtime-closure-v3");
+    digest.delimiter(b"native-observed-runtime-closure-v4");
     digest.update(negative.as_bytes());
-    digest.update(&sccache_binary_codec::encoding().serialize(&(root.root, entries))?);
+    digest.update(&sccache_binary_codec::encoding().serialize(&(root.root, entries, live_links))?);
     Ok(digest.finish())
 }
 
@@ -812,6 +814,7 @@ pub(super) fn resolve(
             &used_metadata,
             &used_topology,
             evidence,
+            &plan.runtime_link_contexts,
         )?;
         // Metadata observations require the actual file attributes on the
         // next attempt, not a zero-size directory membership marker.
@@ -861,7 +864,7 @@ mod tests {
         };
         let negative = ContentId::of(b"absence");
         let key = |root: &TreeManifest, negative| {
-            runtime_evidence(root, &content, &metadata, &topology, negative)
+            runtime_evidence(root, &content, &metadata, &topology, negative, &[])
         };
         let before = key(&root, negative)?;
         root.entries.insert(
@@ -878,6 +881,10 @@ mod tests {
         assert_ne!(before, key(&root, negative)?);
         root.entries
             .insert(TreePath::new(b"attributes".to_vec())?, entry(b"old"));
+        let additional = TreePath::new(b"new-name".to_vec())?;
+        root.entries.insert(additional.clone(), entry(b""));
+        assert_ne!(before, key(&root, negative)?);
+        root.entries.remove(&additional);
         assert_ne!(before, key(&root, ContentId::of(b"new absence"))?);
         root.entries.insert(
             TreePath::new(b"selected".to_vec())?,

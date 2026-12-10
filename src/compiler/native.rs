@@ -974,6 +974,7 @@ impl NativeCompilerClient {
                                 DependencyDecision::Retry
                             };
                             current.runtime_link_required.clear();
+                            current.runtime_link_contexts.clear();
                             attempt_root = current.spec.root.id;
                             decision
                         }
@@ -1442,6 +1443,7 @@ struct CompilerPlan {
     live_link_inputs: Option<Arc<link_inputs::LinkInputs>>,
     runtime_coordinates: Vec<dist::PathLayout>,
     runtime_link_required: BTreeSet<TreePath>,
+    runtime_link_contexts: Vec<ContentId>,
     runtime_private_outputs: BTreeSet<BuildPath>,
     runtime_private_roots: BTreeSet<BuildPath>,
     spec: ExecutionSpec,
@@ -2010,6 +2012,43 @@ impl CompilerPlan {
         )
     }
 
+    /// Bind the origin's decisions for a live linker, separately from
+    /// compiler-produced arguments and environment already determined by
+    /// the observed parent. Raw generated temporary names are not new
+    /// caller inputs, but an origin-selected loader search path is.
+    fn bind_live_link_context(
+        &mut self,
+        capture: &link_capture::CapturedInvocation,
+        command: &CommandSpec,
+    ) -> Result<()> {
+        use bincode::Options as _;
+        let original = capture
+            .environment
+            .iter()
+            .map(|(name, value)| (name.as_os_str().as_bytes(), value.as_os_str().as_bytes()))
+            .collect::<BTreeMap<_, _>>();
+        let names = original
+            .keys()
+            .copied()
+            .chain(command.environment.keys().map(Vec::as_slice))
+            .collect::<BTreeSet<_>>();
+        let differences = names
+            .into_iter()
+            .filter_map(|name| {
+                let before = original.get(name).copied();
+                let after = command.environment.get(name).map(Vec::as_slice);
+                (before != after).then_some((name, after))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let bytes =
+            sccache_binary_codec::encoding().serialize(&(&command.executable, differences))?;
+        let mut digest = crate::util::CompilerKeyHasher::new();
+        digest.delimiter(b"native-live-link-context-v1");
+        digest.update(&bytes);
+        self.runtime_link_contexts.push(digest.finish());
+        Ok(())
+    }
+
     fn resolve_live_link(
         &mut self,
         native: &NativePreparation,
@@ -2030,6 +2069,9 @@ impl CompilerPlan {
             link_inputs::ProjectionRequest::default(),
         )?;
         let command = prepared.live_command(&capture, &self.spec.command)?;
+        if self.spec.runtime_dependencies.observes() {
+            self.bind_live_link_context(&capture, &command)?;
+        }
         self.declare_link_outputs(&prepared.outputs, &capture.cwd)?;
         self.runtime_coordinates.push(prepared.coordinates);
         let kind = if self.spec.runtime_dependencies.observes() {
@@ -2247,6 +2289,7 @@ impl CompilerPlan {
             live_link_inputs: None,
             runtime_coordinates: vec![source_coordinates, toolchain_coordinates],
             runtime_link_required: BTreeSet::new(),
+            runtime_link_contexts: Vec::new(),
             runtime_private_outputs: BTreeSet::new(),
             runtime_private_roots: BTreeSet::new(),
             spec,
