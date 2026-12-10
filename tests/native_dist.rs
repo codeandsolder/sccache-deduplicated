@@ -5180,8 +5180,8 @@ fn native_runtime_lto_dependency_publication_and_replay() -> Result<()> {
             cwd.join("input.c"),
             r#"
 int main(void) {
-    asm volatile (".pushsection .rodata\\n"
-                  ".incbin \\"payload%c0.bin\\"\\n"
+    asm volatile (".pushsection .rodata\n"
+                  ".incbin \"payload%c0.bin\"\n"
                   ".popsection" : : "i"(7));
     return 0;
 }
