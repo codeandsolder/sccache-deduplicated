@@ -46,7 +46,21 @@ sccache_wrapper_main() {
     local resume_helper=/usr/local/libexec/sccache-resume
     local generation build_work=0 whole_build=0
 
-    if [[ "$mode" == compiler ]]; then
+    # Cargo fix's primary-unit proxy invokes only the workspace wrapper;
+    # normal workspace units have both wrappers. Flatten that known pair
+    # to one managed compiler request, preserving the original Rust argv.
+    local workspace_mode=''
+    if [[ "$mode" == compiler && ${1:-} == "${RUSTC_WORKSPACE_WRAPPER:-}" ]]; then
+        case "${1##*/}" in
+            sccache-fix-rustc) workspace_mode=fix-rustc; shift ;;
+            sccache-fix-clippy) workspace_mode=fix-clippy; shift ;;
+        esac
+    elif [[ "$mode" == fix-rustc || "$mode" == fix-clippy ]]; then
+        workspace_mode=$mode
+        mode=compiler
+    fi
+
+    if [[ "$mode" == compiler && -z $workspace_mode ]]; then
         # A strict compiler wrapper invoked by sccache itself is already
         # inside a managed compilation. Rustc's native linker driver is
         # likewise a nested operation, not an independent cacheable compile.
@@ -85,8 +99,17 @@ sccache_wrapper_main() {
     fi
     readiness_seconds=$((10#$readiness_seconds))
 
+    if [[ -n $workspace_mode ]]; then
+        [[ $# -ge 1 ]] || { printf 'sccache: missing Cargo fix compiler\n' >&2; return 64; }
+        if [[ "$workspace_mode" == fix-clippy ]]; then
+            local driver
+            driver=$("$rustup" which clippy-driver) || return
+            set -- "$driver" "$@"
+        fi
+    fi
+
     case "${1:-}" in
-        --cargo-final|--cargo-primary|--cargo-all|--native-rust|--native-action) whole_build=1 ;;
+        --cargo-final|--cargo-primary|--cargo-all|--cargo-destination-record|--native-rust|--native-action) whole_build=1 ;;
     esac
     if (( whole_build )) || [[ "$mode" == compiler || ${1:-} == --native-runtime-packages || (${1:-} != -* && $# -gt 0) ]]; then
         build_work=1
@@ -188,6 +211,10 @@ sccache_wrapper_main() {
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     mode=public
-    [[ "${0##*/}" == sccache-client ]] && mode=compiler
+    case "${0##*/}" in
+        sccache-client) mode=compiler ;;
+        sccache-fix-rustc) mode=fix-rustc ;;
+        sccache-fix-clippy) mode=fix-clippy ;;
+    esac
     sccache_wrapper_main "$mode" "$EUID" /etc/sccache/wrapper.conf /usr/local/libexec/sccache-bin/sccache /usr/bin/rustup "$@"
 fi

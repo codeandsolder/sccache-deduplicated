@@ -638,7 +638,7 @@ mod tests {
         assert!(
             !store
                 .inner
-                .blob_path(ContentId::of(b"obsolete data"))
+                .encoded_blob_path(ContentId::of(b"obsolete data"))
                 .exists()
         );
         let exact = store

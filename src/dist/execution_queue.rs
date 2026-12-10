@@ -2,7 +2,6 @@
 
 use std::{
     collections::VecDeque,
-    num::NonZeroUsize,
     sync::{Condvar, Mutex, PoisonError},
     time::Duration,
 };
@@ -18,14 +17,14 @@ struct State {
 
 /// FIFO ready-job admission. The caller retains staged input leases while waiting.
 pub struct ExecutionQueue {
-    width: NonZeroUsize,
+    width: usize,
     state: Mutex<State>,
     available: Condvar,
 }
 
 impl ExecutionQueue {
     #[must_use = "the queue owns worker execution capacity"]
-    pub fn new(width: NonZeroUsize) -> Self {
+    pub fn new(width: usize) -> Self {
         Self {
             width,
             state: Mutex::new(State::default()),
@@ -42,7 +41,7 @@ impl ExecutionQueue {
     }
 
     #[must_use = "the dispatcher uses the same physical compiler width"]
-    pub const fn width(&self) -> NonZeroUsize {
+    pub const fn width(&self) -> usize {
         self.width
     }
 
@@ -51,10 +50,11 @@ impl ExecutionQueue {
     /// # Errors
     /// Returns an error on cancellation or identifier exhaustion.
     pub fn acquire(&self, check: impl Fn() -> Result<()>) -> Result<ExecutionPermit<'_>> {
+        anyhow::ensure!(self.width != 0, "node has no execution capacity");
         let id = loop {
             check()?;
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.waiting.len() < self.width.get().saturating_mul(2) {
+            if state.waiting.len() < self.width.saturating_mul(2) {
                 let id = state.next;
                 state.next = id
                     .checked_add(1)
@@ -72,7 +72,7 @@ impl ExecutionQueue {
         loop {
             check()?;
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.active < self.width.get() && state.waiting.front() == Some(&id) {
+            if state.active < self.width && state.waiting.front() == Some(&id) {
                 state.waiting.pop_front();
                 state.active += 1;
                 drop(state);
@@ -145,8 +145,15 @@ mod tests {
     }
 
     #[test]
+    fn zero_execution_capacity_refuses_without_queueing() {
+        let queue = ExecutionQueue::new(0);
+        assert!(queue.acquire(|| Ok(())).is_err());
+        assert_eq!(queue.active(), 0);
+    }
+
+    #[test]
     fn staged_waiters_do_not_consume_execution_capacity_and_cancel_cleanly() -> Result<()> {
-        let queue = ExecutionQueue::new(NonZeroUsize::MIN);
+        let queue = ExecutionQueue::new(1);
         let running = queue.acquire(|| Ok(()))?;
         let cancel = AtomicBool::new(false);
         thread::scope(|scope| -> Result<()> {

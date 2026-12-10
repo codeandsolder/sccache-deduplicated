@@ -24,6 +24,24 @@ result or tree still needs the blob. Ingest computes the digest while staging
 each new byte stream; receivers independently verify advertised digests and
 lengths before publication, including across worker/client trust boundaries.
 
+Physical CAS names include the indexed representation: compressed objects
+use the digest filename and original raw objects use the digest filename
+with a `.raw` suffix. Readers open only the representation selected by their
+index snapshot. A repair can switch representation without making a stale
+snapshot interpret the replacement as its former encoding. The replacement
+inode and its directory are synchronized before committing the new index
+entry. Aborted publications reclaim uncommitted replacements; startup
+recovers interrupted commits by removing unselected representations and
+reconstructing allocation accounting from the selected files.
+
+Existing stores move indexed raw objects to their representation-specific
+names once under exclusive startup ownership. The durable format marker is
+committed after directory synchronization; an interrupted migration resumes
+without clearing the cache. Migration verifies raw payloads and encoded
+objects whose physical and logical lengths coincide, so pre-existing
+cross-encoding false hits are discarded individually. Older binaries cannot
+reopen the new path layout.
+
 BLAKE3-256 is the existing identity format, not a configurable algorithm.
 The considered XXH3-128 and GxHash-128 alternatives hash warm memory faster,
 but bulk hash throughput is not the observed import bottleneck, and their use
@@ -372,6 +390,8 @@ directory = "/var/lib/sccache-native/worker"
 index_directory = "/var/lib/sccache-native-index/worker"
 request_timeout_secs = 180
 max_metadata_bytes = 67108864
+# Omit to use detected CPUs; set zero to disable compiler execution.
+execution_cores = 8
 
 [native_worker.execution]
 scratch = "/var/lib/sccache-native/scratch"
@@ -390,7 +410,11 @@ max_evictions_per_pass = 32
 gc_batch = 1024
 ```
 
-A storage-only peer omits the entire `[native_worker.execution]` table.
+A node with `execution_cores = 0` retains submission, membership, CAS and
+package services while contributing no execution capacity. It may omit the
+entire `[native_worker.execution]` table; an explicitly positive core count
+requires that contract. A unified node config places these settings under
+`[worker.native_worker]`.
 Package import and authorized upstreams are independent of execution capability.
 It advertises its CAS residency and
 serves authenticated content requests, but starts no staging, compiler or
@@ -1198,7 +1222,8 @@ waiting for a tree, storage or another producer consumes no extra admission
 slot. Resource-specific transfer semaphores and store admission bound the actual work.
 The optional native execution setting `max_inflight_jobs` (default four times
 compiler width) bounds reservations across assignments, staging, ready jobs,
-execution, publication and unacknowledged terminal responses.
+execution and publication. Terminal receipts retain diagnostics and replay identity
+under an independent bounded budget; they do not consume execution slots.
 
 Already cached input trees and partial resident blobs are pinned when the
 assignment is accepted. Assignment protocol v5 enqueues the job immediately
@@ -1216,14 +1241,20 @@ remote cleanup.
 
 Native run protocol v5 returns short, idempotent, observational status replies
 (queued, staging, ready, executing, awaiting publication or publishing).
-Polling never initiates a job. A terminal result is replayable until the
-client acknowledges it or the ten-minute retention expires. The native
+Observation never initiates a job. A terminal result is replayable until the
+client acknowledges it or the scheduler confirms that the exact action ticket
+no longer belongs to the allocation. A failed action still owns its diagnostic
+receipt; neither failure, publication, worker completion nor a broken transport
+is evidence of release. The receipt budget is independent of execution capacity;
+replay identity remains until action ownership and scheduler completion are both
+reconciled. The native
 session retains the original allocation and exact declaration digest even
 after successful or failed execution, so a lost schedule response can be
 retried without assigning another job. The scheduler's verified result
 remains authoritative if the worker's terminal reply is unavailable.
-Heartbeats report active dispatched jobs separately from actual occupied
-compiler slots. Reconciliation signals cancellation of abandoned active
+Revisioned queue reports distinguish active dispatched jobs from actual occupied
+compiler slots. Queue changes wake the scheduler independently of the slower
+placement telemetry samples. Reconciliation signals cancellation of abandoned active
 jobs without prematurely releasing their reservation. The scheduler includes
 the input blobs of outstanding assignments in the transfer backlog before
 those transfers complete (counting shared content once).
@@ -1753,6 +1784,17 @@ slot. Different runtime sessions own disjoint mount namespaces and backing
 directories. Explicit caller-owned build directories remain unchanged.
 `sccache --cargo-all -- <cargo arguments>` instead uses the regular Cargo build
 directory and retains materialized intermediates.
+
+Hardware-dependent execution is an explicit separate phase. The managed site
+`cargo --destination-artifacts NEW_DIRECTORY build|test ...` materializes
+the complete Cargo-owned output trees in an invocation-owned destination at
+their original absolute paths, records Cargo's executable outputs and runtime
+file identities, and does not execute them in the image. The
+`sccache --cargo-destination-exec` runner executes an identified artifact
+natively on the destination host only after explicit host/device admission.
+This preserves integration-test child and generated-output paths without
+exposing destination hardware or system libraries to compilation. See
+[the runtime guide](../contrib/codeandsolder/runtime/README.md#explicit-destination-host-execution).
 
 The scheduler coordinates exact worker-owned result leases in a build-wide
 retention group, independent of individual compilation tickets. The launcher holds the lease

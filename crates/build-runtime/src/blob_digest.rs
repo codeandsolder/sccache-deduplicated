@@ -53,8 +53,12 @@ impl BlobDigest {
 /// Read a stream with bounded memory, retrying interrupted reads.
 /// A callback owns the interpretation of each completed read.
 #[cfg(feature = "store")]
-pub fn read_blocks(reader: impl Read, consume: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-    read_blocks_sized(reader, 128 * 1024, consume)
+pub fn read_blocks(
+    reader: impl Read,
+    consume: impl FnMut(&[u8]) -> Result<()>,
+    read_error: impl Fn(io::Error) -> anyhow::Error,
+) -> Result<()> {
+    read_blocks_sized(reader, 128 * 1024, consume, read_error)
 }
 
 fn read_bounded_blocks(
@@ -67,6 +71,7 @@ fn read_bounded_blocks(
         reader.take(limit),
         usize::try_from(limit.min(128 * 1024))?,
         consume,
+        anyhow::Error::from,
     )
 }
 
@@ -74,6 +79,7 @@ fn read_blocks_sized(
     mut reader: impl Read,
     capacity: usize,
     mut consume: impl FnMut(&[u8]) -> Result<()>,
+    read_error: impl Fn(io::Error) -> anyhow::Error,
 ) -> Result<()> {
     let mut buffer = vec![0_u8; capacity];
     loop {
@@ -81,7 +87,7 @@ fn read_blocks_sized(
             Ok(0) => return Ok(()),
             Ok(count) => consume(&buffer[..count])?,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(read_error(error)),
         }
     }
 }

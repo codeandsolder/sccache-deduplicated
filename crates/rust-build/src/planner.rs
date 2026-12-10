@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use sccache_build::{
-    ArtifactPublication, BuildGraph, BuildPath, CommandSpec, PLAN_JOBSERVER_ENV, PlanAction,
+    ArtifactPublication, BuildGraph, BuildPath, CommandSpec, JOBSERVER_ENV, PlanAction,
     PlanCompletion, PlanNode, ScriptOutputs,
 };
 use std::{
@@ -291,7 +291,7 @@ impl<'a> Planner<'a> {
             arguments: args.into_iter().map(OsString::into_encoded_bytes).collect(),
             environment: env
                 .into_iter()
-                .filter(|(name, _)| !PLAN_JOBSERVER_ENV.iter().any(|key| name == OsStr::new(key)))
+                .filter(|(name, _)| !JOBSERVER_ENV.iter().any(|key| name == OsStr::new(key)))
                 .map(|(name, value)| (name.into_encoded_bytes(), value.into_encoded_bytes()))
                 .collect(),
         })
@@ -2663,7 +2663,7 @@ default-run = "shared"
         assert!(planner.complete(index, PlanCompletion::Finished).is_err());
         assert!(planner.complete(index, completion()?).is_err());
         assert!(planner.script_result(*unit).is_err());
-        fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\ncargo::rustc-env=SCCACHE_EXPERIMENTAL_CANONICAL_RUST=0\ncargo::rustc-env=CARGO_MAKEFLAGS=stale\ncargo::rustc-link-search=native=/a\ncargo::rustc-link-search=native=/b\n")?;
+        fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\ncargo::rustc-env=SCCACHE_EXPERIMENTAL_CANONICAL_RUST=0\ncargo::rustc-env=CARGO_MAKEFLAGS=stale\ncargo::rustc-env=MAKEFLAGS=stale\ncargo::rustc-env=MFLAGS=stale\ncargo::rustc-env=GNUMAKEFLAGS=stale\ncargo::rustc-link-search=native=/a\ncargo::rustc-link-search=native=/b\n")?;
         let completed = completion()?;
         let duplicate = completion()?;
         fs::remove_file(stdout)?;
@@ -2709,11 +2709,9 @@ default-run = "shared"
                     .map(Vec::as_slice),
                 Some(b"1".as_slice())
             );
-            assert!(
-                !command
-                    .environment
-                    .contains_key(b"CARGO_MAKEFLAGS".as_slice())
-            );
+            for name in JOBSERVER_ENV {
+                assert!(!command.environment.contains_key(name.as_bytes()), "{name}");
+            }
             let searches = command
                 .arguments
                 .windows(2)

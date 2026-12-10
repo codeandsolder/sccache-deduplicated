@@ -40,6 +40,9 @@ pub enum Command {
     ClusterId {
         directory: std::path::PathBuf,
     },
+    ClusterMigrateRegistry {
+        directory: std::path::PathBuf,
+    },
     ClusterRevoke {
         directory: std::path::PathBuf,
         peer: ServerId,
@@ -144,12 +147,15 @@ pub enum NodeCommand {
         worker: std::path::PathBuf,
         scheduler: Option<std::path::PathBuf>,
     },
+    Migrate {
+        config: std::path::PathBuf,
+    },
     Validate {
         submission: bool,
         worker: bool,
     },
     Status {
-        config: Box<config::DistConfig>,
+        config: Box<config::server::Config>,
         maintenance: bool,
         timeouts: Option<Box<sccache_timing::Timeouts>>,
     },

@@ -100,6 +100,7 @@ fn deterministic_environment(
     // selected MAKE executable and the compiler's own parallelism flags.
     result.retain(|name, _| {
         !name.as_encoded_bytes().starts_with(b"LC_")
+            && !sccache_build::JOBSERVER_ENV.iter().any(|key| name == *key)
             && !matches!(
                 name.to_str(),
                 Some(
@@ -109,10 +110,6 @@ fn deterministic_environment(
                         | "NO_COLOR"
                         | "GCC_COLORS"
                         | "CLANG_FORCE_COLOR_DIAGNOSTICS"
-                        | "CARGO_MAKEFLAGS"
-                        | "MAKEFLAGS"
-                        | "MFLAGS"
-                        | "GNUMAKEFLAGS"
                 )
             )
     });
@@ -435,6 +432,33 @@ mod tests {
             );
             assert!(!extended.iter().any(|(name, _)| name == "LD_DEBUG"));
         }
+    }
+
+    #[test]
+    fn caller_jobserver_transport_is_not_a_driver_input() {
+        let baseline = vec![
+            ("MAKE".into(), "/toolchain/bin/make".into()),
+            ("CUSTOM_PLUGIN_INPUT".into(), "explicit".into()),
+        ];
+        let expected = deterministic_environment(baseline.clone());
+        for transport in [
+            "-j6 --jobserver-auth=fifo:/caller/pipe",
+            "-j6 --jobserver-auth=99,100",
+        ] {
+            let mut environment = baseline.clone();
+            environment
+                .extend(sccache_build::JOBSERVER_ENV.map(|name| (name.into(), transport.into())));
+            assert_eq!(deterministic_environment(environment.clone()), expected);
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            assert_eq!(
+                link_environment(&["-specs=custom.specs".into()], environment, true),
+                link_environment(&["-specs=custom.specs".into()], baseline.clone(), true),
+            );
+        }
+        assert_eq!(
+            expected.get(OsStr::new("MAKE")),
+            Some(&"/toolchain/bin/make".into())
+        );
     }
 
     #[test]

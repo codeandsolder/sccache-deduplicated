@@ -5,20 +5,172 @@
 //! same response file. Reusing a file after its earlier expansion completed
 //! remains valid, and the per-compiler tokenizer is supplied by the caller.
 
-use fs_err as fs;
+use anyhow::{Context, Result, ensure};
 use log::debug;
-use std::collections::HashSet;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
+    fs::{File, Metadata, OpenOptions},
+    path::Path,
+};
+
+/// Expansion can amplify a small IPC request into a large metadata closure.
+/// Use the same 64 MiB ceiling as the default native metadata budget, counting
+/// cumulative file reads and decoded argument storage, not merely one file.
+const RESPONSE_BUDGET: u64 = 64 * 1024 * 1024;
+
+pub(super) struct ResponseBudget {
+    remaining: u64,
+}
+
+impl Default for ResponseBudget {
+    fn default() -> Self {
+        Self {
+            remaining: RESPONSE_BUDGET,
+        }
+    }
+}
+
+impl ResponseBudget {
+    fn charge(&mut self, bytes: u64) -> Result<()> {
+        let Some(remaining) = self.remaining.checked_sub(bytes) else {
+            self.remaining = 0;
+            anyhow::bail!("compiler response expansion exceeds metadata budget");
+        };
+        self.remaining = remaining;
+        Ok(())
+    }
+
+    fn open(&mut self, path: &Path) -> Result<(File, Metadata)> {
+        // Charge even empty and missing files so expansion cannot perform
+        // unbounded repeated opens without consuming the request budget.
+        self.charge(
+            u64::try_from(path.as_os_str().len())?
+                .checked_add(size_of::<Metadata>() as u64)
+                .context("response path size overflow")?,
+        )?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // A response file is replayable metadata, not a byte stream.
+            // Never wait for a writer on a FIFO during compiler classification.
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file(),
+            "compiler response is not a regular file"
+        );
+        Ok((file, metadata))
+    }
+
+    fn read_opened(&mut self, file: File, metadata: &Metadata) -> Result<Vec<u8>> {
+        if metadata.len() > self.remaining {
+            self.remaining = 0;
+            anyhow::bail!("compiler response exceeds remaining metadata budget");
+        }
+        let bytes = match sccache_bounded_io::read(file, self.remaining) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                // A failed bounded read may already have consumed the full
+                // allowance. Do not retry it as though nothing was read.
+                self.remaining = 0;
+                return Err(error.into());
+            }
+        };
+        self.charge(u64::try_from(bytes.len())?)?;
+        Ok(bytes)
+    }
+
+    pub(super) fn read(&mut self, path: &Path) -> Result<Vec<u8>> {
+        let (file, metadata) = self.open(path)?;
+        self.read_opened(file, &metadata)
+    }
+
+    pub(super) fn charge_argument(&mut self, argument: &OsStr) -> Result<()> {
+        let bytes = u64::try_from(argument.len())?
+            .checked_add(size_of::<OsString>() as u64)
+            .context("response argument size overflow")?;
+        self.charge(bytes)
+    }
+
+    pub(super) fn push_argument(
+        &mut self,
+        arguments: &mut Vec<OsString>,
+        argument: OsString,
+    ) -> Result<()> {
+        self.charge_argument(&argument)?;
+        arguments.push(argument);
+        Ok(())
+    }
+
+    pub(super) fn collect_arguments(
+        &mut self,
+        words: impl IntoIterator<Item = OsString>,
+    ) -> Result<Vec<OsString>> {
+        let mut arguments = Vec::new();
+        for word in words {
+            self.push_argument(&mut arguments, word)?;
+        }
+        Ok(arguments)
+    }
+}
+
+/// File identity is obtained from the descriptor we read, not a separately
+/// canonicalized pathname. Hardlinks and symlinks name the same active file.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ResponseIdentity {
+    volume: u64,
+    id: [u8; 16],
+}
+
+#[cfg(unix)]
+fn response_identity(metadata: &Metadata) -> ResponseIdentity {
+    use std::os::unix::fs::MetadataExt as _;
+    ResponseIdentity {
+        volume: metadata.dev(),
+        id: u128::from(metadata.ino()).to_le_bytes(),
+    }
+}
+
+#[cfg(windows)]
+fn response_identity(file: &File) -> Result<ResponseIdentity> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the live file owns the handle, and FileIdInfo writes exactly
+    // FILE_ID_INFO into the aligned, initialized output buffer.
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            u32::try_from(size_of::<FILE_ID_INFO>())?,
+        )
+    };
+    if success == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(ResponseIdentity {
+        volume: info.VolumeSerialNumber,
+        id: info.FileId.Identifier,
+    })
+}
 
 enum Entry {
     Argument(OsString),
-    EndFile(PathBuf),
+    EndFile(ResponseIdentity),
 }
 
 pub(super) struct ResponseFileExpansion {
     pending: Vec<Entry>,
-    active: HashSet<PathBuf>,
+    active: HashSet<ResponseIdentity>,
+    budget: ResponseBudget,
 }
 
 impl ResponseFileExpansion {
@@ -26,6 +178,7 @@ impl ResponseFileExpansion {
         Self {
             pending: args.iter().rev().cloned().map(Entry::Argument).collect(),
             active: HashSet::new(),
+            budget: ResponseBudget::default(),
         }
     }
 
@@ -33,8 +186,8 @@ impl ResponseFileExpansion {
         loop {
             match self.pending.pop()? {
                 Entry::Argument(arg) => return Some(arg),
-                Entry::EndFile(path) => {
-                    self.active.remove(&path);
+                Entry::EndFile(identity) => {
+                    self.active.remove(&identity);
                 }
             }
         }
@@ -47,37 +200,42 @@ impl ResponseFileExpansion {
     pub(super) fn expand(
         &mut self,
         file: &Path,
-        split: impl FnOnce(&str) -> Option<Vec<OsString>>,
+        split: impl FnOnce(&str, &mut ResponseBudget) -> Result<Vec<OsString>>,
     ) -> bool {
-        let canonical = match fs::canonicalize(file) {
-            Ok(canonical) => canonical,
+        match self.expand_checked(file, split) {
+            Ok(()) => true,
             Err(error) => {
                 debug!(
-                    "failed to resolve response file {}: {error}",
+                    "failed to expand response file {}: {error:#}",
                     file.display()
                 );
-                return false;
+                false
             }
-        };
-        if self.active.contains(&canonical) {
-            debug!("cyclic response file reference at {}", file.display());
-            return false;
         }
-        let contents = match fs::read_to_string(file) {
-            Ok(contents) => contents,
-            Err(error) => {
-                debug!("failed to read response file {}: {error}", file.display());
-                return false;
-            }
-        };
-        let Some(arguments) = split(&contents) else {
-            return false;
-        };
-        self.active.insert(canonical.clone());
-        self.pending.push(Entry::EndFile(canonical));
+    }
+
+    fn expand_checked(
+        &mut self,
+        path: &Path,
+        split: impl FnOnce(&str, &mut ResponseBudget) -> Result<Vec<OsString>>,
+    ) -> Result<()> {
+        let (file, metadata) = self.budget.open(path)?;
+        #[cfg(unix)]
+        let identity = response_identity(&metadata);
+        #[cfg(windows)]
+        let identity = response_identity(&file)?;
+        ensure!(
+            !self.active.contains(&identity),
+            "cyclic response file reference"
+        );
+        let contents = self.budget.read_opened(file, &metadata)?;
+        let contents = std::str::from_utf8(&contents)?;
+        let arguments = split(contents, &mut self.budget)?;
+        self.active.insert(identity);
+        self.pending.push(Entry::EndFile(identity));
         self.pending
             .extend(arguments.into_iter().rev().map(Entry::Argument));
-        true
+        Ok(())
     }
 }
 
@@ -126,4 +284,87 @@ pub(super) fn gnu_response_words(bytes: &[u8]) -> anyhow::Result<Vec<OsString>> 
         result.push(OsString::from_vec(word));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn words(contents: &str, budget: &mut ResponseBudget) -> Result<Vec<OsString>> {
+        budget.collect_arguments(contents.split_whitespace().map(OsString::from))
+    }
+
+    #[test]
+    fn response_budget_counts_repeated_expansions_and_never_admits_a_prefix() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("args.rsp");
+        let text = "a".repeat(1500);
+        fs::write(&path, &text)?;
+        let mut expansion = ResponseFileExpansion::new(&[]);
+        expansion.budget = ResponseBudget { remaining: 4096 };
+        assert!(expansion.expand(&path, words));
+        assert_eq!(expansion.next_argument(), Some(OsString::from(text)));
+        assert!(expansion.next_argument().is_none());
+
+        // The same file is individually small enough but the cumulative
+        // read and decoded-argument storage cannot fit a second expansion.
+        assert!(!expansion.expand(&path, words));
+        assert!(expansion.next_argument().is_none());
+        let empty = directory.path().join("empty.rsp");
+        fs::write(&empty, b"")?;
+        assert!(!expansion.expand(&empty, words));
+        Ok(())
+    }
+
+    #[test]
+    fn active_hardlinks_are_cycles_but_completed_file_reuse_is_valid() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let first = directory.path().join("first.rsp");
+        let alias = directory.path().join("alias.rsp");
+        fs::write(&first, b"@alias.rsp tail")?;
+        fs::hard_link(&first, &alias)?;
+        let args = [OsString::from("@first.rsp"), OsString::from("@alias.rsp")];
+        let result =
+            super::super::gcc::ExpandIncludeFile::new(directory.path(), &args).collect::<Vec<_>>();
+        assert_eq!(
+            result,
+            ["@alias.rsp", "tail", "@alias.rsp", "tail"].map(OsString::from)
+        );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn response_fifo_is_not_consumed_during_argument_classification() -> Result<()> {
+        use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("pipe.rsp");
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR)?;
+        let args = [OsString::from("@pipe.rsp")];
+        thread::scope(|scope| -> Result<()> {
+            let (send, receive) = mpsc::channel();
+            let cwd = directory.path();
+            let args = &args;
+            scope.spawn(move || {
+                let gcc = super::super::gcc::ExpandIncludeFile::new(cwd, args).collect::<Vec<_>>();
+                let rust = super::super::rust_response::expand(args, cwd);
+                let _ = send.send((gcc, rust));
+            });
+            let result = receive.recv_timeout(Duration::from_secs(2));
+            if result.is_err() {
+                // Rescue a regressed blocking open so the test fails rather
+                // than hanging the entire compiler test suite.
+                let _writer = open(&path, OFlags::RDWR | OFlags::NONBLOCK, Mode::empty())?;
+                drop(receive.recv_timeout(Duration::from_secs(2))?);
+            }
+            let (gcc, rust) = result?;
+            assert_eq!(gcc, *args);
+            assert!(rust.is_err());
+            Ok(())
+        })?;
+        Ok(())
+    }
 }

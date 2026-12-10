@@ -31,7 +31,6 @@ impl_cuda_stage_compiler!(
     CCompilerKind::Ptxas,
     Language::Cubin,
     ARGS,
-    3,
     cicc::OutputStyle::ObjectFile,
 );
 

@@ -24,11 +24,11 @@ use super::{super::transport::BoundedReadError, role_error};
 use crate::{
     build_runtime::{
         ActionMode, AdmissionOwnerEvidence, ArchiveLength, BlobEncoding, BlobRef, Direction,
-        ExecutionSpec, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
-        NativeStore, NativeUploadAlreadyStaged, NetworkMeter, NetworkSnapshot, PackageCatalog,
-        PackageIdentity, PackageImportLimits, PackagePreparation, PackageSource, Peer,
-        RecomputePreparation, SchedulePreparation, ScheduleReservation, TreeId, TreeManifest,
-        VerifiedPackage,
+        ExecutionSpec, NativeInputRejected, NativeInputSource, NativeLeaseRejected,
+        NativeServiceBusy, NativeSessions, NativeStore, NativeUploadAlreadyStaged, NetworkMeter,
+        NetworkSnapshot, PackageCatalog, PackageIdentity, PackageImportLimits, PackagePreparation,
+        PackageSource, Peer, RecomputePreparation, SchedulePreparation, ScheduleReservation,
+        TreeId, TreeManifest, VerifiedPackage,
         wire::{
             BlobRecipient, BlobSource, BlobSourcePlan, Publisher, RecomputeQuote,
             RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveRequest, RecomputeWitness,
@@ -37,14 +37,14 @@ use crate::{
     },
     config::scheduler::NativeCacheConfig,
     dist::native::{
-        BlobSourceRequest, CloseRequest, CommitRequest, ExecutionRequest, InputPrefetchRequest,
-        ManifestRequest, OpenTreeRequest, PackageAcquisition, PackageDiscoverRequest,
-        PackageLocator, PackagePinRequest, PackageUpstreams, RetainRequest, ScheduleRequest,
-        StatusRequest, codec,
+        BlobSourceRequest, CloseRequest, CommitRequest, InputPrefetchRequest, ManifestRequest,
+        OpenTreeRequest, PackageAcquisition, PackageDiscoverRequest, PackageLocator,
+        PackagePinRequest, PackageUpstreams, RetainRequest, ScheduleRequest, StatusRequest, codec,
         ingress::{receive_blob, receive_package},
     },
 };
 
+pub(super) mod lease_control;
 mod maintenance;
 mod network;
 pub(super) use maintenance::MaintenanceGate;
@@ -145,7 +145,7 @@ impl PackageService {
         Ok((package, false))
     }
     async fn import(&self, request: &mut Request) -> Result<(VerifiedPackage, bool)> {
-        let peer = Peer::Client(request.id()).on_path(request.path());
+        let peer = Peer::Node(request.id()).on_path(request.path());
         let stream = request
             .body_stream()
             .context("missing original package body")?;
@@ -305,7 +305,7 @@ pub(super) async fn package_response(
     service: Arc<PackageService>,
     limit: usize,
 ) -> Response {
-    if !matches!(request.role(), Role::Client | Role::Worker) {
+    if !matches!(request.role(), Role::Node) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let result = async {
@@ -462,6 +462,7 @@ where
     let sessions = Arc::new(NativeSessions::new(results, tree_transport, limits)?);
     let gate = MaintenanceGate::for_scheduler(Arc::clone(&sessions), Arc::clone(&scheduler));
     let observe_result: Arc<ResultObserver<'static>> = Arc::new(observe_result);
+    let watch_registrations = register_native_watches(&tls, &sessions, &observe_result)?;
     let source_plan: Arc<SourcePlanner<'static>> = Arc::new(source_plan);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
@@ -476,13 +477,13 @@ where
         state_directory.join("network-path-timing.json"),
         config.public_addr,
     )?;
-    let retained_sessions = Arc::clone(&sessions);
     let schedule_sessions = Arc::clone(&sessions);
-    let schedule_network = Arc::clone(network);
     let quote_sessions = Arc::clone(&sessions);
-    let quote_network = Arc::clone(network);
-    let quote: Arc<QuotePlanner> = Arc::new(quote);
-    let allocate = Arc::new(allocate);
+    let (schedule_network, quote_network) = (Arc::clone(network), Arc::clone(network));
+    let retained_sessions = Arc::clone(&sessions);
+    let request_sessions = Arc::clone(&sessions);
+    drop(sessions);
+    let (quote, allocate): (Arc<QuotePlanner>, _) = (Arc::new(quote), Arc::new(allocate));
     let server = Listener::from_socket(
         socket,
         tls,
@@ -495,7 +496,7 @@ where
                     role,
                     operation,
                     NativeServices {
-                        sessions: &sessions,
+                        sessions: &request_sessions,
                         source_plan: source_plan.as_ref(),
                         observe_result: observe_result.as_ref(),
                     },
@@ -528,14 +529,249 @@ where
     drop(commit_routes);
     info!("Native cache listening on {bound}");
     spawn_maintenance(Arc::downgrade(&retained_sessions), &gate)?;
+    spawn_native_listener(server, watch_registrations)?;
+    Ok((bound, retained_sessions, gate))
+}
+
+fn spawn_native_listener(
+    server: Listener,
+    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 7],
+) -> Result<()> {
     thread::Builder::new()
         .name("native-cache-http".into())
         .spawn(move || {
+            let _watch_registrations = watch_registrations;
             if let Err(error) = server.run(ListenerKind::SchedulerNative) {
                 error!("native cache HTTPS listener terminated: {error:#}");
             }
         })?;
-    Ok((bound, retained_sessions, gate))
+    Ok(())
+}
+
+fn register_native_watches(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+    observe: &Arc<ResultObserver<'static>>,
+) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 7]> {
+    Ok([
+        register_publication_watch(tls, sessions)?,
+        register_input_watch(tls, sessions)?,
+        register_link_watch(tls, sessions)?,
+        register_receipt_watch(tls, sessions)?,
+        register_delegation_watch(tls, sessions)?,
+        register_admission_watch(tls, sessions)?,
+        lease_control::register(tls, sessions, observe)?,
+    ])
+}
+
+fn register_admission_watch(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use crate::build_runtime::wire::{AdmissionWatch, MESH_WATCH_ADMISSION};
+    let sessions = Arc::downgrade(sessions);
+    tls.mesh()
+        .register(MESH_WATCH_ADMISSION, move |peer, body| {
+            let sessions = sessions.clone();
+            async move {
+                ensure!(peer.role == Role::Node, "admission requires node identity");
+                let watch: AdmissionWatch = sccache_cluster_identity::mesh::decode(&body)?;
+                let sessions = sessions
+                    .upgrade()
+                    .context("native cache is shutting down")?;
+                let result = sessions.wait_admission(peer.id, watch).await;
+                drop(sessions);
+                if result
+                    .as_ref()
+                    .is_err_and(anyhow::Error::is::<NativeServiceBusy>)
+                {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+                }
+                result?;
+                sccache_cluster_identity::mesh::encode(&())
+            }
+        })
+}
+
+fn register_delegation_watch(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use crate::build_runtime::wire::{DelegationWatch, LeaseRenewalFailure, MESH_WATCH_DELEGATION};
+    let sessions = Arc::downgrade(sessions);
+    tls.mesh()
+        .register(MESH_WATCH_DELEGATION, move |peer, body| {
+            let sessions = sessions.clone();
+            async move {
+                ensure!(
+                    peer.role == Role::Node,
+                    "delegation requires worker identity"
+                );
+                let watch: DelegationWatch = sccache_cluster_identity::mesh::decode(&body)?;
+                let result = sessions
+                    .upgrade()
+                    .context("native cache is shutting down")?
+                    .wait_execution(watch, peer.id)
+                    .await;
+                let result = match result {
+                    Ok(()) => Ok(()),
+                    Err(error) => match error.downcast_ref::<NativeLeaseRejected>() {
+                        Some(NativeLeaseRejected::Expired) => Err(LeaseRenewalFailure::Expired),
+                        Some(NativeLeaseRejected::Unauthorized) => {
+                            Err(LeaseRenewalFailure::Unauthorized)
+                        }
+                        None => return Err(error),
+                    },
+                };
+                sccache_cluster_identity::mesh::encode(&result)
+            }
+        })
+}
+
+fn register_receipt_watch(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use crate::build_runtime::wire::{MESH_WATCH_RECEIPTS, ReceiptClaim};
+    use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
+    static WATCH_BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(262_144);
+    let sessions = Arc::downgrade(sessions);
+    tls.mesh().register(MESH_WATCH_RECEIPTS, move |peer, body| {
+        let sessions = sessions.clone();
+        async move {
+            ensure!(
+                peer.role == Role::Node,
+                "receipt ownership requires worker identity"
+            );
+            let claims: Vec<ReceiptClaim> = sccache_cluster_identity::mesh::decode(&body)?;
+            ensure!(
+                !claims.is_empty()
+                    && claims.len() <= crate::dist::NativeQueueSnapshot::MAX_CAPACITY as usize,
+                "invalid receipt watch size"
+            );
+            let _budget = WATCH_BUDGET.try_acquire_many(u32::try_from(claims.len())?)?;
+            let sessions = sessions
+                .upgrade()
+                .context("native cache is shutting down")?;
+            let mut pending = claims
+                .into_iter()
+                .map(|claim| {
+                    let sessions = Arc::clone(&sessions);
+                    async move {
+                        sessions
+                            .wait_receipt_release(claim, peer.id)
+                            .await
+                            .map(|()| claim)
+                    }
+                })
+                .collect::<FuturesUnordered<_>>();
+            drop(sessions);
+            let mut released = vec![pending.next().await.context("empty receipt watch")??];
+            while let Some(Some(next)) = pending.next().now_or_never() {
+                released.push(next?);
+            }
+            drop(pending);
+            sccache_cluster_identity::mesh::encode(&released)
+        }
+    })
+}
+
+fn register_publication_watch(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use crate::build_runtime::wire::{MESH_WATCH_PUBLICATION, PublicationWatch};
+    let sessions = Arc::downgrade(sessions);
+    tls.mesh()
+        .register(MESH_WATCH_PUBLICATION, move |peer, body| {
+            let sessions = sessions.clone();
+            async move {
+                ensure!(
+                    peer.role == Role::Node,
+                    "publication observation requires node identity"
+                );
+                let request: PublicationWatch = codec().with_limit(128).deserialize(&body)?;
+                let sessions = sessions
+                    .upgrade()
+                    .context("native cache is shutting down")?;
+                sessions.check_action_origin(request.ticket, peer.id)?;
+                let result = sessions
+                    .watch_publication(request.ticket, request.preview)
+                    .await?;
+                drop(sessions);
+                Ok(codec().serialize(&result)?)
+            }
+        })
+}
+
+fn register_link_watch(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use crate::build_runtime::wire::{LinkWatch, MESH_WAIT_LINK};
+    let sessions = Arc::downgrade(sessions);
+    tls.mesh().register(MESH_WAIT_LINK, move |peer, body| {
+        let sessions = sessions.clone();
+        async move {
+            ensure!(
+                peer.role == Role::Node,
+                "link observation requires node identity"
+            );
+            let request: LinkWatch = codec().with_limit(128).deserialize(&body)?;
+            let sessions = sessions
+                .upgrade()
+                .context("native cache is shutting down")?;
+            let result = sessions
+                .wait_link(
+                    request.ticket,
+                    Publisher::Worker {
+                        peer: peer.id,
+                        job: request.job,
+                    },
+                    request.sequence,
+                )
+                .await?;
+            drop(sessions);
+            Ok(codec().serialize(&result)?)
+        }
+    })
+}
+
+fn register_input_watch(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    let sessions = Arc::downgrade(sessions);
+    tls.mesh().register(
+        crate::build_runtime::wire::MESH_WAIT_INPUT,
+        move |peer, body| {
+            let sessions = sessions.clone();
+            async move {
+                ensure!(
+                    peer.role == Role::Node,
+                    "input observation requires node identity"
+                );
+                let ticket = codec().with_limit(128).deserialize(&body)?;
+                let sessions = sessions
+                    .upgrade()
+                    .context("native cache is shutting down")?;
+                let result = sessions
+                    .wait_input(ticket, peer.id)
+                    .await
+                    .map_err(|error| {
+                        if error.is::<NativeServiceBusy>()
+                            || crate::dist::native::retryable_transport_error(&error)
+                        {
+                            std::io::Error::new(std::io::ErrorKind::WouldBlock, error).into()
+                        } else {
+                            error
+                        }
+                    })?;
+                drop(sessions);
+                Ok(codec().serialize(&result)?)
+            }
+        },
+    )
 }
 
 fn spawn_maintenance(
@@ -569,12 +805,12 @@ fn spawn_maintenance(
 /// operations get access to reserved metadata, dispatch or control capacity.
 fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     match operation.as_str() {
-        "renew" | "fail" | "retain_renew" | "retain_close" | "close" | "inputs_staged"
-        | "input_unavailable" | "input_received" | "admission_cancel" => AdmissionClass::Control,
-        "admission_open" | "admit" | "status" | "poll_input" | "verify" | "input_prefetch"
-        | "retain_open" | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer"
-        | "tree_open" | "package_discover" | "package_pin" | "package_workers" | "trace_live"
-        | "begin" | "link_request" | "link_supply" | "link_begin" => AdmissionClass::Metadata,
+        "fail" | "retain_close" | "close" | "inputs_staged" | "input_unavailable"
+        | "input_received" | "admission_cancel" => AdmissionClass::Control,
+        "admission_open" | "admit" | "status" | "poll_input" | "input_prefetch" | "retain_open"
+        | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer" | "tree_open"
+        | "package_discover" | "package_pin" | "package_workers" | "trace_live" | "begin"
+        | "link_request" | "link_supply" | "link_begin" => AdmissionClass::Metadata,
         _ => AdmissionClass::Bulk,
     }
 }
@@ -831,11 +1067,6 @@ fn native_tree_routes<F: Send + Sync + 'static>(
             AdmissionClass::Metadata,
         ),
         (
-            "/api/v5/native/client/renew_input",
-            "renew_input",
-            AdmissionClass::Control,
-        ),
-        (
             "/api/v5/native/client/tree_offer",
             "tree_offer",
             AdmissionClass::Metadata,
@@ -844,11 +1075,6 @@ fn native_tree_routes<F: Send + Sync + 'static>(
             "/api/v5/native/client/tree_commit",
             "tree_commit",
             AdmissionClass::Metadata,
-        ),
-        (
-            "/api/v5/native/client/tree_renew",
-            "tree_renew",
-            AdmissionClass::Control,
         ),
         (
             "/api/v5/native/client/tree_close",
@@ -895,17 +1121,20 @@ fn serve_peer_content(
 ) -> Result<Response> {
     use crate::dist::WorkerBlobSource;
     use sccache_cluster_identity::Role;
-    let recipient = match request.role() {
-        Role::Scheduler => BlobRecipient::Scheduler,
-        Role::Client => BlobRecipient::Client(request.id()),
-        Role::Worker => BlobRecipient::Worker(request.id()),
-    };
     let Ok(blob) = metadata::<BlobRef>(request, 40) else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
-    let permitted = super::bearer_http_auth(request)
-        .is_some_and(|token| authorizer.verify_blob_token(blob, recipient, token).is_ok());
-    if !permitted {
+    let Some(token) = super::bearer_http_auth(request) else {
+        return Ok(StatusCode::UNAUTHORIZED.into_response());
+    };
+    let recipient = match request.role() {
+        Role::Scheduler => BlobRecipient::Scheduler,
+        Role::Node => BlobRecipient::Node(request.id()),
+    };
+    if authorizer
+        .verify_blob_token(blob, recipient, token)
+        .is_err()
+    {
         return Ok((StatusCode::UNAUTHORIZED, "invalid peer capability").into_response());
     }
     match open(blob)? {
@@ -958,8 +1187,7 @@ fn blob_transfer_meter(
     exact: Option<u64>,
 ) -> crate::build_runtime::TransferMeter {
     let peer = match recipient {
-        BlobRecipient::Client(id) => Peer::Client(id),
-        BlobRecipient::Worker(id) => Peer::Worker(id),
+        BlobRecipient::Node(id) => Peer::Node(id),
         BlobRecipient::Scheduler => Peer::Other,
     }
     .on_path(request.path());
@@ -1030,13 +1258,13 @@ fn request_publisher(
     }
     Ok(match role {
         "client" => {
-            if let Some(response) = role_error(request, Role::Client) {
+            if let Some(response) = role_error(request, Role::Node) {
                 return Err(Box::new(response));
             }
             Publisher::Client
         }
         "worker" => {
-            if let Some(response) = role_error(request, Role::Worker) {
+            if let Some(response) = role_error(request, Role::Node) {
                 return Err(Box::new(response));
             }
             let server = request.id();
@@ -1062,7 +1290,7 @@ async fn remote_tree_response(
         return *response;
     }
     let sender = request.id();
-    let body_limit = if matches!(operation, "renew_input" | "tree_renew" | "tree_close") {
+    let body_limit = if operation == "tree_close" {
         limit.min(SMALL_CONTROL_BODY_LIMIT)
     } else {
         limit
@@ -1086,13 +1314,6 @@ async fn remote_tree_response(
                     .await?;
                 encode(&(), limit)
             }
-            "renew_input" => {
-                let (ticket, demand, remote) = decode_metadata(&data, limit)?;
-                encode(
-                    &sessions.renew_input(ticket, sender, demand, remote).await?,
-                    limit,
-                )
-            }
             "tree_offer" => encode(
                 &sessions
                     .offer_remote_tree(sender, decode_metadata(&data, limit)?)
@@ -1102,12 +1323,6 @@ async fn remote_tree_response(
             "tree_commit" => encode(
                 &sessions
                     .commit_remote_tree(decode_metadata(&data, limit)?, sender)
-                    .await?,
-                limit,
-            ),
-            "tree_renew" => encode(
-                &sessions
-                    .renew_remote_tree(decode_metadata(&data, limit)?, sender)
                     .await?,
                 limit,
             ),
@@ -1129,7 +1344,6 @@ pub(super) async fn worker_ingress_control(
     mut request: Request,
     service: Arc<crate::build_runtime::TreeIngress>,
     limit: usize,
-    lease_only: bool,
 ) -> Response {
     if let Some(response) = role_error(&request, Role::Scheduler) {
         return response;
@@ -1145,12 +1359,11 @@ pub(super) async fn worker_ingress_control(
         let operation: crate::build_runtime::wire::TreeIngressRequest =
             decode_metadata(&data, limit)?;
         ensure!(
-            lease_only
-                == matches!(
-                    operation,
-                    crate::build_runtime::wire::TreeIngressRequest::Renew { .. }
-                        | crate::build_runtime::wire::TreeIngressRequest::Release { .. }
-                ),
+            matches!(
+                operation,
+                crate::build_runtime::wire::TreeIngressRequest::Offer { .. }
+                    | crate::build_runtime::wire::TreeIngressRequest::Commit { .. }
+            ),
             "wrong worker ingress control lane"
         );
         encode(&service.handle(operation).await?, limit)
@@ -1165,16 +1378,11 @@ pub(super) async fn worker_ingress_upload(
     service: Arc<crate::build_runtime::TreeIngress>,
     network: Option<&NetworkMeter>,
 ) -> Response {
-    if !matches!(request.role(), Role::Client | Role::Worker) {
+    if !matches!(request.role(), Role::Node) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let sender = request.id();
-    let peer = if request.role() == Role::Client {
-        Peer::Client(sender)
-    } else {
-        Peer::Worker(sender)
-    }
-    .on_path(request.path());
+    let peer = Peer::Node(sender).on_path(request.path());
     if request.header("Content-Type") != Some("application/octet-stream") {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -1194,11 +1402,15 @@ pub(super) async fn worker_ingress_upload(
                 .transfer(Direction::Receive, peer, header.blob.size, None)
                 .with_blob(header.blob.id)
         });
-        let stager = receive_blob(stager, &mut input, meter, anyhow::Error::from)
-            .await
-            .map_err(NativeInputRejected::classify)?;
+        let stager = receive_blob(stager, &mut input, meter, |error| {
+            anyhow::Error::new(error).context(NativeServiceBusy)
+        })
+        .await
+        .map_err(|error| NativeInputRejected::classify(error, NativeInputSource::Transport))?;
         tokio::task::spawn_blocking(move || {
-            claim.finish(stager.finish().map_err(NativeInputRejected::classify)?)
+            claim.finish(stager.finish().map_err(|error| {
+                NativeInputRejected::classify(error, NativeInputSource::Transport)
+            })?)
         })
         .await??;
         encode(&crate::build_runtime::wire::TreeUploadReply::Staged, 16)
@@ -1317,7 +1529,7 @@ async fn package_pin_response(
         for selection in confirmed {
             if let Some(source) = (routes.source_plan)(
                 selection.blob,
-                BlobRecipient::Worker(peer),
+                BlobRecipient::Node(peer),
                 Some(selection.owner),
             )?
             .into_iter()
@@ -1517,6 +1729,7 @@ async fn retain_response(
             action,
             result,
         } = decode_metadata(&data, limit)?;
+        sessions.check_action_origin(action, owner)?;
         sessions.retain_result(group, action, result, owner).await?;
         encode(&(), limit)
     }
@@ -1609,7 +1822,7 @@ async fn reserve_recompute_response(
     if request.header("Content-Type") != Some("application/octet-stream") {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if let Some(response) = role_error(&request, Role::Client) {
+    if let Some(response) = role_error(&request, Role::Node) {
         return response;
     }
     let requester = request.id();
@@ -1620,6 +1833,7 @@ async fn reserve_recompute_response(
             .context("native recompute reservation body")?;
         let (ticket, reservation): (Ticket, RecomputeReserveRequest) =
             decode_metadata(&data, limit)?;
+        sessions.check_action_origin(reservation.comparison.ticket, requester)?;
         encode(
             &sessions
                 .reserve_recompute(ticket, reservation, requester)
@@ -1643,7 +1857,7 @@ async fn quote_response(
     if request.header("Content-Type") != Some("application/octet-stream") {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if let Some(response) = role_error(&request, Role::Client) {
+    if let Some(response) = role_error(&request, Role::Node) {
         return response;
     }
     let requester = request.id();
@@ -1660,6 +1874,7 @@ async fn quote_response(
             declared,
             receiver,
         } = decode_metadata(&data, limit)?;
+        sessions.check_action_origin(ticket, requester)?;
         ensure!(receiver.valid(), "invalid client delivery telemetry");
         let selection = crate::build_runtime::wire::DeliverySelection::new(&spec, selected)?;
         let profile = selection.profile;
@@ -1741,7 +1956,7 @@ where
     if request.header("Content-Type") != Some("application/octet-stream") {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if let Some(response) = role_error(&request, Role::Client) {
+    if let Some(response) = role_error(&request, Role::Node) {
         return response;
     }
     let requester = request.id();
@@ -1751,6 +1966,7 @@ where
             .await
             .context("native schedule body")?;
         let schedule: ScheduleRequest = sccache_binary_codec::decode(&bytes, limit as u64)?;
+        sessions.check_action_origin(schedule.ticket, requester)?;
         ensure!(
             schedule
                 .trace
@@ -1875,10 +2091,15 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
         Err(error) if error.is::<NativeServiceBusy>() => {
             (StatusCode::SERVICE_UNAVAILABLE, "native service busy").into_response()
         }
-        Err(error)
-            if error.is::<NativeLeaseRejected>()
-                || matches!(operation, "renew" | "retain_renew") =>
-        {
+        Err(error) if error.is::<crate::build_runtime::BlobDestinationError>() => {
+            error!("Native cache {operation} destination failed: {error:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "native cache destination failed",
+            )
+                .into_response()
+        }
+        Err(error) if error.is::<NativeLeaseRejected>() => {
             match error.downcast_ref::<NativeLeaseRejected>() {
                 Some(NativeLeaseRejected::Expired) => {
                     (StatusCode::GONE, "native lease lost").into_response()
@@ -1890,11 +2111,19 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
                     error!("Native cache {operation} failed: {error:#}");
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "native renewal service failed",
+                        "native lease service failed",
                     )
                         .into_response()
                 }
             }
+        }
+        Err(error) if operation == "tree_upload" => {
+            error!("Native cache {operation} failed: {error:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "native tree upload failed",
+            )
+                .into_response()
         }
         Err(error) => {
             // Do not return host paths, auth tokens or raw internal metadata
@@ -1977,10 +2206,14 @@ fn dispatch(
         }
         "status" if publisher == Publisher::Client => {
             let StatusRequest { ticket, preview } = metadata(request, limit)?;
+            sessions.check_action_origin(ticket, request.id())?;
             encode(&sessions.status_with_preview(ticket, preview)?, limit)
         }
         "close" => {
             let CloseRequest { ticket, delivery } = metadata(request, limit)?;
+            if publisher == Publisher::Client {
+                sessions.check_action_origin(ticket, request.id())?;
+            }
             if publisher == Publisher::Client
                 && let Some(delivery) = delivery
             {
@@ -1998,6 +2231,7 @@ fn dispatch(
                             "staging_nanoseconds": receipt.observation.staging_nanoseconds,
                             "selected_bytes": receipt.observation.selected_bytes,
                             "direct_bytes": receipt.observation.direct_bytes,
+                            "local_bytes": receipt.observation.local_bytes,
                             "unique_blobs": receipt.observation.unique_blobs,
                         }));
                     }
@@ -2026,12 +2260,12 @@ fn dispatch(
                     .map(Some)
                     .collect::<Vec<_>>()
             } else {
+                if publisher == Publisher::Client {
+                    sessions.check_action_origin(ticket, request.id())?;
+                }
                 sessions.authorize_blob_sources(ticket, publisher, &blobs)?
             };
-            let recipient = match publisher {
-                Publisher::Client => BlobRecipient::Client(request.id()),
-                Publisher::Worker { peer, .. } => BlobRecipient::Worker(peer),
-            };
+            let recipient = BlobRecipient::Node(request.id());
             let plans = blobs
                 .into_iter()
                 .zip(producers)
@@ -2048,11 +2282,6 @@ fn dispatch(
             let OpenTreeRequest { action, tree } = metadata(request, limit)?;
             encode(&sessions.open_tree(tree, publisher, action)?, limit)
         }
-        "verify" if matches!(publisher, Publisher::Worker { .. }) => {
-            let ExecutionRequest { ticket, spec } = metadata(request, limit)?;
-            sessions.verify_execution(ticket, publisher, &spec.action_request()?)?;
-            encode(&(), limit)
-        }
         "begin" if matches!(publisher, Publisher::Worker { .. }) => {
             let ManifestRequest { ticket, manifest } = metadata(request, limit)?;
             sessions.begin(ticket, publisher, manifest)?;
@@ -2065,32 +2294,12 @@ fn dispatch(
             }
             encode(&(), limit)
         }
-        "renew" | "retain_renew" if operation == "renew" || publisher == Publisher::Client => {
-            let ticket = match metadata(request, limit) {
-                Ok(ticket) => ticket,
-                Err(error) if error.is::<BoundedReadError>() => return Err(error),
-                Err(error) => {
-                    debug!("invalid native renewal request: {error:#}");
-                    return Ok(StatusCode::BAD_REQUEST.into_response());
-                }
-            };
-            let reply = if operation == "renew" {
-                let renewal = sessions.renew(ticket, publisher)?;
-                if let Publisher::Worker { peer, job } = publisher {
-                    observe_result(
-                        peer,
-                        crate::dist::JobId(job),
-                        crate::dist::NativeLifecycleEvent::Renewed,
-                    );
-                }
-                renewal
-            } else {
-                sessions.renew_retention(ticket, request.id())?
-            };
-            encode(&reply, limit)
-        }
         "fail" => {
-            sessions.fail(metadata(request, limit)?, publisher)?;
+            let ticket = metadata(request, limit)?;
+            if publisher == Publisher::Client {
+                sessions.check_action_origin(ticket, request.id())?;
+            }
+            sessions.fail(ticket, publisher)?;
             encode(&(), limit)
         }
         _ => Ok(StatusCode::NOT_FOUND.into_response()),

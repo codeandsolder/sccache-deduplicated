@@ -96,7 +96,7 @@ mod tests {
         let local: IpAddr = "192.0.2.1".parse()?;
         let second_local: IpAddr = "192.0.2.2".parse()?;
         let peer = |id, local, remote| {
-            Peer::Worker(PeerId::from_digest([id; 32])).on_path(NetworkPath::new(local, remote))
+            Peer::Node(PeerId::from_digest([id; 32])).on_path(NetworkPath::new(local, remote))
         };
         let a = peer(1, local, "198.51.100.1".parse()?);
         let b = peer(2, second_local, "198.51.100.2".parse()?);

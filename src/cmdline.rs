@@ -99,7 +99,10 @@ const ENABLED_FEATURES_HELP: &str = concat!(
     "Nextest observation: --native-nextest-observe LISTING REPORT MAX_METADATA_BYTES -- [Nextest run arguments]\n",
     "Linux Cargo launcher: --cargo-final -- [Cargo arguments] (temporary intermediates)\n",
     "                      --cargo-primary -- [Cargo arguments] (exclusive managed runtime)\n",
-    "                      --cargo-all -- [Cargo arguments] (normal Cargo retention)\n\n",
+    "                      --cargo-all -- [Cargo arguments] (normal Cargo retention)\n",
+    "  Destination artifacts: cargo --destination-artifacts NEW_DIRECTORY build|test ...\n",
+    "  --cargo-destination-list DIRECTORY\n",
+    "  --cargo-destination-exec DIRECTORY INDEX (--host|--require-device PATH...) [--cwd DIR] -- [arguments]\n\n",
     "Peer services and administration: --peer --help (requires dist-server)\n",
     "Execution storage: native CAS"
 );
@@ -186,10 +189,8 @@ fn compiler_request_environment(
     environment
         .into_iter()
         .filter(|(key, _)| {
-            !matches!(
-                key.to_str(),
-                Some("LD_PRELOAD" | "RUNNING_UNDER_RR" | "CARGO_MAKEFLAGS")
-            )
+            !matches!(key.to_str(), Some("LD_PRELOAD" | "RUNNING_UNDER_RR"))
+                && !sccache_build::JOBSERVER_ENV.iter().any(|name| key == *name)
         })
         .collect()
 }
@@ -335,6 +336,9 @@ mod tests {
             "RPM_BUILD_ROOT",
             "DESTDIR",
             "CARGO_MAKEFLAGS",
+            "MAKEFLAGS",
+            "MFLAGS",
+            "GNUMAKEFLAGS",
             "LD_PRELOAD",
         ]
         .map(|name| (std::ffi::OsString::from(name), "value".into()));

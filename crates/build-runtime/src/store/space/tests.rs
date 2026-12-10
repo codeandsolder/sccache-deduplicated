@@ -40,7 +40,7 @@ fn allocation_for(path: &std::path::Path, content: &[u8]) -> Result<u64> {
 }
 
 fn measured(store: &NativeStore, content: &[u8]) -> Result<u64> {
-    super::super::allocation::measure(&store.inner.blob_path(ContentId::of(content)))
+    super::super::allocation::measure(&store.inner.encoded_blob_path(ContentId::of(content)))
 }
 
 fn publish(store: &NativeStore, name: &str) -> Result<ActionKey> {
@@ -1036,7 +1036,7 @@ fn physical_reclaim_estimate_uses_file_allocation_not_logical_size() -> Result<(
     let disappearing = BTreeSet::from([result.0]);
     let read = store.inner.db.begin_read()?;
     let owners = read.open_multimap_table(BLOB_ROOTS)?;
-    let actual_blocks = super::super::allocation::measure(&store.inner.blob_path(id))?;
+    let actual_blocks = super::super::allocation::measure(&store.inner.encoded_blob_path(id))?;
     let allocations = super::super::allocation::allocated(&read)?;
     assert_eq!(
         NativeStore::reclaimable_potential(

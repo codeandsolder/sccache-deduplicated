@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::build_runtime::wire::{LeaseRenewal, Ticket};
+use crate::build_runtime::wire::{LeaseRenewal, LeaseRenewalFailure, LeaseRenewalRequest, Ticket};
 
 use super::{NativeCacheClient, lease_revoked, retryable_transport_error};
 
@@ -23,6 +23,7 @@ struct RenewalFailure {
 pub(super) struct Renewal {
     failure: Arc<Mutex<Option<RenewalFailure>>>,
     stop: CancellationToken,
+    ended: CancellationToken,
     task: Option<tokio::task::JoinHandle<Result<()>>>,
 }
 
@@ -32,7 +33,8 @@ impl Renewal {
         ticket: Ticket,
         interval: Duration,
     ) -> Result<Self> {
-        Self::start_operation(client, ticket, interval, "renew")
+        let request = client.action_renewal_request(ticket);
+        Self::start_operation(client, interval, request)
     }
 
     pub(super) fn start_tree(
@@ -40,7 +42,7 @@ impl Renewal {
         ticket: Ticket,
         interval: Duration,
     ) -> Result<Self> {
-        Self::start_operation(client, ticket, interval, "tree_renew")
+        Self::start_operation(client, interval, LeaseRenewalRequest::Tree { ticket })
     }
 
     pub(super) fn start_retention(
@@ -48,7 +50,11 @@ impl Renewal {
         ticket: Ticket,
         interval: Duration,
     ) -> Result<Self> {
-        Self::start_operation(client, ticket, interval, "retain_renew")
+        Self::start_operation(
+            client,
+            interval,
+            LeaseRenewalRequest::Retention { group: ticket },
+        )
     }
 
     pub(super) fn start_input(
@@ -58,35 +64,28 @@ impl Renewal {
         remote: Ticket,
         interval: Duration,
     ) -> Result<Self> {
-        let timeout = client
-            .timeout
-            .min(sccache_timing::timeouts().native_renewal_request());
-        Self::spawn(interval, timeout, move |timeout| {
-            let client = client.clone();
-            async move {
-                client
-                    .control_with_timeout_async("renew_input", &(ticket, demand, remote), timeout)
-                    .await
-            }
-        })
+        Self::start_operation(
+            client,
+            interval,
+            LeaseRenewalRequest::Input {
+                ticket,
+                demand,
+                remote,
+            },
+        )
     }
 
     fn start_operation(
         client: NativeCacheClient,
-        ticket: Ticket,
         interval: Duration,
-        operation: &'static str,
+        request: LeaseRenewalRequest,
     ) -> Result<Self> {
         let timeout = client
             .timeout
             .min(sccache_timing::timeouts().native_renewal_request());
         Self::spawn(interval, timeout, move |timeout| {
             let client = client.clone();
-            async move {
-                client
-                    .control_with_timeout_async(operation, &ticket, timeout)
-                    .await
-            }
+            async move { client.renew_lease_async(request, timeout).await }
         })
     }
 
@@ -103,7 +102,10 @@ impl Renewal {
         let stop = CancellationToken::new();
         let shared = Arc::clone(&failure);
         let cancelled = stop.clone();
+        let ended = CancellationToken::new();
+        let completion = ended.clone().drop_guard();
         let task = crate::http_client::io_runtime()?.spawn(async move {
+            let _completion = completion;
             tokio::select! {
                 biased;
                 result = renewal_loop(interval, timeout, renew) => {
@@ -122,6 +124,7 @@ impl Renewal {
         Ok(Self {
             failure,
             stop,
+            ended,
             task: Some(task),
         })
     }
@@ -141,10 +144,18 @@ impl Renewal {
         }
         drop(failure);
         ensure!(
-            self.stop.is_cancelled() || self.task.as_ref().is_none_or(|task| !task.is_finished()),
+            self.stop.is_cancelled() || !self.ended.is_cancelled(),
             "native renewal task terminated unexpectedly"
         );
         Ok(())
+    }
+
+    #[cfg(any(test, all(target_os = "linux", feature = "native-store")))]
+    pub(super) async fn interrupted(&self) -> anyhow::Error {
+        self.ended.cancelled().await;
+        self.check()
+            .err()
+            .unwrap_or_else(|| anyhow!("native renewal task terminated"))
     }
 
     pub(super) fn finish(self) -> Result<()> {
@@ -170,25 +181,16 @@ impl Drop for Renewal {
 }
 
 fn retryable_renewal_error(error: &anyhow::Error) -> bool {
-    if let Some(status) = error
-        .downcast_ref::<wreq::Error>()
-        .and_then(wreq::Error::status)
-    {
-        return status.is_server_error()
-            || matches!(
-                status,
-                http::StatusCode::TOO_MANY_REQUESTS | http::StatusCode::REQUEST_TIMEOUT
-            );
-    }
-    retryable_transport_error(error)
-}
-
-fn describe_rejection(error: anyhow::Error) -> anyhow::Error {
-    match error.downcast_ref::<wreq::Error>().and_then(wreq::Error::status) {
-        Some(http::StatusCode::GONE) => error.context("scheduler no longer owns this lease (expired or restarted); restart the affected build"),
-        Some(http::StatusCode::FORBIDDEN) => error.context("scheduler rejected lease ownership"),
-        _ => error.context("scheduler renewal rejected"),
-    }
+    error
+        .downcast_ref::<LeaseRenewalFailure>()
+        .is_some_and(|failure| failure.retryable())
+        || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::NotConnected
+            )
+        })
+        || retryable_transport_error(error)
 }
 
 async fn renewal_loop<F, Fut>(interval: Duration, timeout: Duration, renew: F) -> Result<()>
@@ -273,7 +275,7 @@ where
                 tokio::time::sleep(pause).await;
                 delay = (delay * 2).min(Duration::from_secs(2));
             }
-            Err(error) => return Err(describe_rejection(error)),
+            Err(error) => return Err(error).context("scheduler renewal rejected"),
         }
     }
 }
@@ -406,14 +408,10 @@ mod tests {
         let guard = Renewal::spawn(Duration::from_secs(15), Duration::from_secs(10), |_| {
             std::future::ready(Err(anyhow!("lost lease")))
         })?;
-        let start = std::time::Instant::now();
-        while guard.check().is_ok() {
-            ensure!(
-                start.elapsed() < Duration::from_secs(2),
-                "renewal rejection not observed"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let error = crate::http_client::io_runtime()?.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), guard.interrupted()).await
+        })?;
+        assert!(format!("{error:#}").contains("lost lease"));
         assert!(format!("{:#}", guard.finish().unwrap_err()).contains("lost lease"));
         Ok(())
     }

@@ -333,8 +333,10 @@ impl Registry {
         let relative = index_path(name)?;
         if let Some(root) = &self.offline_index {
             for path in [root.join(".cache").join(&relative), root.join(&relative)] {
-                if path.is_file() {
-                    return Ok(Some(fs::read(path)?));
+                if let Some(bytes) = crate::workspace_io::read_optional_document(&path)
+                    .with_context(|| format!("read registry index {}", path.display()))?
+                {
+                    return Ok(Some(bytes));
                 }
             }
             return Ok(None);
@@ -349,11 +351,14 @@ impl Registry {
             return Ok(None);
         };
         let index = import.join("registry/index");
-        if !index.is_dir() {
-            return Ok(None);
+        match fs::symlink_metadata(&index) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
         }
+        let entries = fs::read_dir(index)?;
         let mut found = None;
-        for entry in fs::read_dir(index)? {
+        for entry in entries {
             let entry = entry?;
             if !entry
                 .file_name()
@@ -363,8 +368,9 @@ impl Registry {
                 continue;
             }
             let path = entry.path().join(".cache").join(&relative);
-            if path.is_file() {
-                let bytes = fs::read(path)?;
+            if let Some(bytes) = crate::workspace_io::read_optional_document(&path)
+                .with_context(|| format!("read registry index {}", path.display()))?
+            {
                 ensure!(
                     found.as_ref().is_none_or(|old| old == &bytes),
                     "conflicting offline crates.io indexes for {name}"

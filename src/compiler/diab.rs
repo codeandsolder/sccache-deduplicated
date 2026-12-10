@@ -118,11 +118,12 @@ impl Iterator for ExpandAtArgs<'_> {
             // considered as a unneeded edge case for now.
 
             let file = self.cwd.join(&value);
-            if !self.expansion.expand(&file, |contents| {
-                if contents.contains('"') || contents.contains('\'') {
-                    return None;
-                }
-                Some(contents.split_whitespace().map(OsString::from).collect())
+            if !self.expansion.expand(&file, |contents, budget| {
+                anyhow::ensure!(
+                    !contents.contains(['"', '\'']),
+                    "unsupported Diab response-file quoting"
+                );
+                budget.collect_arguments(contents.split_whitespace().map(OsString::from))
             }) {
                 // If the file cannot be expanded, let the compiler parse it
                 // itself and mark the request as uncacheable.

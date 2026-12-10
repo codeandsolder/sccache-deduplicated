@@ -43,6 +43,25 @@ impl<'a> Reservation<'a> {
             .admission_control("admit", &(self.ticket()?, trace, spec, mode, declared))
     }
 
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    pub(super) fn wait_for_producer(&self, generation: Ticket, timeout: Duration) -> Result<()> {
+        use crate::build_runtime::wire::{AdmissionWatch, MESH_WATCH_ADMISSION};
+        let deadline =
+            super::transport::RequestDeadline::new(self.client.action_timeout(timeout)?)?;
+        let watch = AdmissionWatch {
+            ticket: self.ticket()?,
+            generation,
+        };
+        crate::http_client::io_runtime()?.block_on(self.client.mesh_watch(
+            self.client.peer.scheduler_id(),
+            sccache_cluster_identity::Role::Scheduler,
+            &self.client.cache_routes(),
+            MESH_WATCH_ADMISSION,
+            &watch,
+            deadline,
+        ))
+    }
+
     pub(in crate::dist) fn reserve_recompute(
         &self,
         request: &RecomputeReserveRequest,

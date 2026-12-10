@@ -20,6 +20,7 @@ pub(super) fn expand_tracking(
     mut file_input: impl FnMut(&Path),
 ) -> Result<Vec<OsString>> {
     let mut expanded = Vec::new();
+    let mut budget = super::response_files::ResponseBudget::default();
     let mut shell_argfiles = false;
     let mut unstable_next = false;
     let mut push = |arg: OsString, shell_argfiles: &mut bool| {
@@ -50,16 +51,23 @@ pub(super) fn expand_tracking(
             _ => (file, false),
         };
         let path = cwd.join(file);
-        let contents = std::fs::read_to_string(&path)
+        let contents = budget
+            .read(&path)
             .with_context(|| format!("Failed to read Rust argument file {file}"))?;
+        let contents = std::str::from_utf8(&contents)
+            .with_context(|| format!("Invalid UTF-8 in Rust argument file {file}"))?;
         file_input(&path);
         if shell {
-            let args = shlex::split(&contents).context("Invalid shell-style Rust argument file")?;
-            for arg in args {
-                push(arg.into(), &mut shell_argfiles);
+            let mut args = shlex::Shlex::new(contents);
+            for arg in args.by_ref() {
+                let arg = OsString::from(arg);
+                budget.charge_argument(&arg)?;
+                push(arg, &mut shell_argfiles);
             }
+            anyhow::ensure!(!args.had_error, "Invalid shell-style Rust argument file");
         } else {
-            for arg in plain_arguments(&contents) {
+            for arg in plain_arguments(contents) {
+                budget.charge_argument(&arg)?;
                 push(arg, &mut shell_argfiles);
             }
         }

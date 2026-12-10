@@ -76,8 +76,8 @@ mod graph;
 pub use graph::{BuildDependency, BuildGraph};
 mod plan;
 pub use plan::{
-    ArtifactPublication, PLAN_JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode,
-    ScriptCompletion, ScriptOutputs,
+    ArtifactPublication, JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode, ScriptCompletion,
+    ScriptOutputs,
 };
 mod blob_digest;
 mod identity;
@@ -126,7 +126,7 @@ mod tree;
 pub mod wire;
 pub use identity::{
     ActionFingerprint, ActionKey, ActionMode, Artifact, BlobIntegrityError, BlobRef, ContentId,
-    OutputKind, ResultId, ResultManifest, validate_blob_subset,
+    LocalUploadError, OutputKind, ResultId, ResultManifest, validate_blob_subset,
 };
 pub use tree::{TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
 
@@ -179,6 +179,8 @@ pub use owner_results::{
 #[cfg(all(unix, feature = "store"))]
 mod coordinator;
 #[cfg(all(unix, feature = "store"))]
+pub use coordinator::FlightObservation;
+#[cfg(all(unix, feature = "store"))]
 mod remote_ingress;
 #[cfg(all(unix, feature = "store"))]
 pub use remote_ingress::{
@@ -195,7 +197,7 @@ mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{
     AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, DeliveryReceipt, MaintenanceLeases,
-    NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
+    NativeInputRejected, NativeInputSource, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
     NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation, SchedulePreparation,
     ScheduleReservation, SessionLimits,
 };

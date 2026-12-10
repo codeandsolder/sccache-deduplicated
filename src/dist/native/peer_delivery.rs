@@ -45,7 +45,7 @@ pub(super) struct PeerDownloadStats {
     )>,
     #[cfg(feature = "dist-client")]
     wire_bytes: Option<u64>,
-    #[cfg(all(feature = "dist-client", feature = "dist-server"))]
+    #[cfg(feature = "dist-client")]
     local_bytes: u64,
 }
 
@@ -250,7 +250,6 @@ impl BlobDeliveryStats {
                 self.decode.cpu_ns.to_string(),
             ),
         ];
-        #[cfg(feature = "dist-server")]
         span.attributes.push((
             "sccache.result.local_bytes",
             self.peer.local_bytes.to_string(),
@@ -414,7 +413,7 @@ impl NativeCacheClient {
         let mut candidates = sources
             .flat_map(|source| {
                 self.routes
-                    .delivery_routes(source.peer, Role::Worker, &source.routes, transfer)
+                    .delivery_routes(source.peer, Role::Node, &source.routes, transfer)
                     .into_iter()
                     .map(move |route| (route, source))
             })
@@ -559,7 +558,7 @@ impl NativeCacheClient {
             {
                 continue;
             }
-            self.routes.prime(source.peer, Role::Worker, &source.routes);
+            self.routes.prime(source.peer, Role::Node, &source.routes);
         }
     }
 
@@ -593,7 +592,7 @@ impl NativeCacheClient {
                 .downcast_ref::<wreq::Error>()
                 .is_some_and(super::interrupted_http)
         {
-            self.routes.failed(source.peer, Role::Worker, address);
+            self.routes.failed(source.peer, Role::Node, address);
         }
     }
 
@@ -644,7 +643,7 @@ impl NativeCacheClient {
             }
             if !self
                 .routes
-                .delivery_allowed(source.peer, Role::Worker, route.address)
+                .delivery_allowed(source.peer, Role::Node, route.address)
             {
                 if let Some(stats) = stats.as_deref_mut() {
                     stats.cooldown_skips = stats.cooldown_skips.saturating_add(1);
@@ -742,18 +741,18 @@ impl NativeCacheClient {
         blob: BlobRef,
         deadline: Instant,
     ) -> Result<MeasuredReader<AsyncResponseReader>> {
-        self.routes.prime(source.peer, Role::Worker, &source.routes);
+        self.routes.prime(source.peer, Role::Node, &source.routes);
         let mut last = None;
         for route in self.routes.delivery_routes(
             source.peer,
-            Role::Worker,
+            Role::Node,
             &source.routes,
             Transfer::DownloadWire(blob.size),
         ) {
             let address = route.address;
             if !self
                 .routes
-                .delivery_allowed(source.peer, Role::Worker, address)
+                .delivery_allowed(source.peer, Role::Node, address)
             {
                 continue;
             }
@@ -791,7 +790,7 @@ impl NativeCacheClient {
         budget: RouteBudget,
         path: &str,
     ) -> Result<Option<(MeasuredReader<AsyncResponseReader>, BlobEncoding)>> {
-        let client = self.routes.endpoint(source.peer, Role::Worker, address)?;
+        let client = self.routes.endpoint(source.peer, Role::Node, address)?;
         let started = Instant::now();
         let request = client
             .request(http::Method::POST, path)?
@@ -802,7 +801,7 @@ impl NativeCacheClient {
         let response = tokio::time::timeout(budget.headers, request.send()).await??;
         self.routes.observe_response(
             source.peer,
-            Role::Worker,
+            Role::Node,
             address,
             started.elapsed(),
             &response,
@@ -825,7 +824,7 @@ impl NativeCacheClient {
         )?;
         let reader = self.routes.measure_response_async(
             source.peer,
-            Role::Worker,
+            Role::Node,
             address,
             response,
             blob.size,
@@ -852,57 +851,29 @@ impl NativeCacheClient {
         ticket: Ticket,
         deadline: Instant,
     ) -> Result<crate::build_runtime::ResultManifest> {
-        wait_for_commit(
-            super::transport::RequestDeadline::at(tokio::time::Instant::from_std(deadline)),
-            |budget| async move {
-                self.control_with_timeout_async(
-                    "status",
-                    &super::StatusRequest {
-                        ticket,
-                        preview: false,
-                    },
-                    budget,
-                )
-                .await
-            },
-        )
-        .await
-    }
-}
-
-#[cfg(feature = "dist-client")]
-async fn wait_for_commit<F, Fut>(
-    deadline: super::transport::RequestDeadline,
-    mut status: F,
-) -> Result<crate::build_runtime::ResultManifest>
-where
-    F: FnMut(Duration) -> Fut + Send,
-    Fut: Future<Output = Result<crate::build_runtime::wire::NativeStatus>> + Send,
-{
-    use super::observation::POLL_RPC_LIMIT;
-    use crate::build_runtime::wire::NativeStatus;
-    let mut delay = Duration::from_millis(10);
-    loop {
-        let request = deadline.capped(POLL_RPC_LIMIT);
-        let budget = request
-            .remaining()
-            .context("native publication deadline exceeded")?;
-        match request.run(status(budget)).await {
-            Ok(NativeStatus::Ready(manifest)) => return Ok(manifest),
-            Ok(NativeStatus::Failed) => anyhow::bail!("native result publication failed"),
-            Ok(NativeStatus::Compiling | NativeStatus::Negotiated(_)) => {}
-            Err(error) if super::retryable_transport_error(&error) => {}
-            Err(error) => return Err(error),
+        use crate::build_runtime::wire::{NativeStatus, PublicationState};
+        let deadline =
+            super::transport::RequestDeadline::at(tokio::time::Instant::from_std(deadline));
+        anyhow::ensure!(
+            self.watch_publication(ticket, false, deadline).await? == PublicationState::Ready,
+            "native result publication failed"
+        );
+        // Manifests may be large: retrieve once over the existing bounded
+        // metadata transport after the small control notification.
+        let status = self
+            .control_with_timeout_async(
+                "status",
+                &super::StatusRequest {
+                    ticket,
+                    preview: false,
+                },
+                deadline.remaining()?,
+            )
+            .await?;
+        match status {
+            NativeStatus::Ready(manifest) => Ok(manifest),
+            _ => anyhow::bail!("committed result is no longer available"),
         }
-        tokio::time::sleep(
-            delay.min(
-                deadline
-                    .remaining()
-                    .context("native publication deadline exceeded")?,
-            ),
-        )
-        .await;
-        delay = (delay * 2).min(Duration::from_millis(100));
     }
 }
 
@@ -1020,10 +991,11 @@ impl<'a> ResultDelivery<'a> {
         }
     }
 
-    fn record(&mut self, blob: BlobRef) {
+    fn record(&mut self, blob: BlobRef, local: u64) {
         if self.delivered.insert(blob.id) {
             self.observation.unique_blobs += 1;
-            self.observation.direct_bytes += blob.size;
+            self.observation.local_bytes += local;
+            self.observation.direct_bytes += blob.size - local;
         }
     }
 
@@ -1084,6 +1056,7 @@ impl<'a> ResultDelivery<'a> {
                         download_file(client, ticket, blob, plan, publication, file, &mut stats)
                             .await;
                     let elapsed = started.elapsed();
+                    let local = stats.peer.local_bytes;
                     if let Some(parent) = trace
                         && (result.is_err()
                             || elapsed >= Duration::from_millis(100)
@@ -1094,13 +1067,13 @@ impl<'a> ResultDelivery<'a> {
                     }
                     result?;
                     check()?;
-                    Ok(blob)
+                    Ok((blob, local))
                 }
             },
         )))?;
         self.publication_deadline = publication.into_inner();
-        for blob in completed {
-            self.record(blob);
+        for (blob, local) in completed {
+            self.record(blob, local);
         }
         Ok(())
     }
@@ -1394,7 +1367,7 @@ impl NativeCacheClient {
         let Some((local, sender)) = self.local_worker(source.peer)? else {
             return Ok(None);
         };
-        let recipient = BlobRecipient::Client(sender);
+        let recipient = BlobRecipient::Node(sender);
         let local = local.clone();
         let blob = plan.blob;
         let queued = Instant::now();
@@ -1408,7 +1381,9 @@ impl NativeCacheClient {
                     return Ok(None);
                 };
                 let cpu = thread_cpu_ns();
+                let started = Instant::now();
                 let file = local_verified_content(content, blob, destination)?;
+                local.observe_read(blob.size, started.elapsed());
                 Ok(Some((
                     DecodeTiming {
                         queue,
@@ -1741,8 +1716,8 @@ mod tests {
         std::fs::create_dir(&directory)?;
         let identity = Identity::open(&directory.join("key.pem"))?;
         let client_id = identity.id()?;
-        let leaf = ca.issue(&identity.request()?, Role::Client, 1)?;
-        TlsCredentials::new(identity, leaf, ca.certificate().clone(), Role::Client)?
+        let leaf = ca.issue(&identity.request()?, Role::Node, 1)?;
+        TlsCredentials::new(identity, leaf, ca.certificate().clone(), Role::Node)?
             .persist(&directory.join("leaf.der"))?;
         // Reserve an address without accepting any connection. The successful
         // read therefore cannot have traversed the worker HTTPS transport.
@@ -1756,7 +1731,7 @@ mod tests {
                     scheduler_id,
                 },
                 address,
-                Role::Client,
+                Role::Node,
                 || anyhow::bail!("persisted client identity should not re-enroll"),
             )
             .await?,
@@ -1814,18 +1789,18 @@ mod tests {
         let (_, control_routes) = transport.into_parts();
         let worker = crate::build_runtime::PeerId::from_digest([7; 32]);
         let route = Route::unbound(address);
-        let connection = control_routes.endpoint(worker, Role::Worker, route)?;
-        let reused = cache.routes.endpoint(worker, Role::Worker, route)?;
+        let connection = control_routes.endpoint(worker, Role::Node, route)?;
+        let reused = cache.routes.endpoint(worker, Role::Node, route)?;
         assert!(
             Arc::ptr_eq(&connection, &reused),
             "duplicate connection pools for a single peer"
         );
         let routes = sccache_peer_identity::RouteSet::new(address, []);
-        control_routes.failed(worker, Role::Worker, route);
+        control_routes.failed(worker, Role::Node, route);
         assert!(
             cache
                 .routes
-                .delivery_routes(worker, Role::Worker, &routes, Transfer::DownloadCas(1024))
+                .delivery_routes(worker, Role::Node, &routes, Transfer::DownloadCas(1024))
                 .is_empty()
         );
         Ok(())
@@ -1881,9 +1856,8 @@ mod tests {
         let expected = verified.receipt();
         let service =
             Arc::new(PackageService::new(store, &config)?.context("missing package service")?);
-        let worker = crate::build_runtime::PeerId::from_digest([7; 32]);
         let local = super::super::LocalContent::new(
-            worker,
+            sender,
             |_, _, _| Ok(None),
             None,
             Some(Box::new(move |client| {
@@ -1899,7 +1873,7 @@ mod tests {
             Duration::from_secs(2),
             1 << 20,
         )?
-        .with_local_content(Some(local));
+        .with_local_content(local)?;
         let result = client
             .lookup_package(identity)
             .await?
@@ -1960,36 +1934,30 @@ mod tests {
         Ok(())
     }
 
-    // The local path must work without any listening worker network endpoint,
-    // yet still reject a wrong grant or corrupted stored content.
     #[cfg(feature = "dist-server")]
-    #[tokio::test]
-    async fn local_result_delivery_verifies_content_without_a_network_route() -> Result<()> {
+    fn local_result_source(
+        client_id: crate::build_runtime::PeerId,
+        blob: BlobRef,
+        source: std::sync::Arc<[u8]>,
+    ) -> crate::dist::native::LocalContent {
         use crate::build_runtime::wire::BlobRecipient;
         use crate::dist::{WorkerBlobSource, native::LocalContent};
-        use std::{io::Write, os::unix::fs::FileExt, sync::Arc};
-        let (_root, _unavailable, address, peer, client_id) = local_delivery_identity().await?;
-        let peer_id = crate::build_runtime::PeerId::from_digest([7; 32]);
-        let contents = b"exact worker-owned result bytes";
-        let blob = BlobRef {
-            id: ContentId::of(contents),
-            size: u64::try_from(contents.len())?,
-        };
-        let local = LocalContent::new(
-            peer_id,
+        use std::{io::Write, sync::Arc};
+        LocalContent::new(
+            client_id,
             move |requested, recipient, grant| {
-                if requested != blob || recipient != BlobRecipient::Client(client_id) {
+                if requested != blob || recipient != BlobRecipient::Node(client_id) {
                     return Ok(None);
                 }
                 match grant {
                     "physical" => {
                         let mut file = tempfile::tempfile()?;
-                        file.write_all(contents)?;
+                        file.write_all(source.as_ref())?;
                         std::io::Seek::rewind(&mut file)?;
                         Ok(Some(WorkerBlobSource::Physical(file, BlobEncoding::Raw)))
                     }
                     "projected" => Ok(Some(WorkerBlobSource::Logical(Box::new(
-                        std::io::Cursor::new(contents),
+                        std::io::Cursor::new(Arc::clone(&source)),
                     )))),
                     "corrupt" => Ok(Some(WorkerBlobSource::Logical(Box::new(
                         std::io::Cursor::new(b"wrong"),
@@ -2001,14 +1969,31 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+    }
+
+    // The local path must work without any listening worker network endpoint,
+    // yet still reject a wrong grant or corrupted stored content.
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn local_result_delivery_verifies_content_without_a_network_route() -> Result<()> {
+        use std::{os::unix::fs::FileExt, sync::Arc};
+        let (_root, _unavailable, address, peer, client_id) = local_delivery_identity().await?;
+        let peer_id = client_id;
+        let contents = b"exact worker-owned result bytes".repeat(1 << 16);
+        let payload: Arc<[u8]> = contents.into();
+        let blob = BlobRef {
+            id: ContentId::of(payload.as_ref()),
+            size: u64::try_from(payload.len())?,
+        };
+        let local = local_result_source(client_id, blob, Arc::clone(&payload));
         let client = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{address}"))?,
             crate::dist::cluster::PeerTransport::new(peer),
             Duration::from_secs(2),
             1024,
         )?
-        .with_local_content(Some(local.clone()));
+        .with_local_content(local.clone())?;
         let plan = |token: &str| BlobSourcePlan {
             blob,
             sources: vec![BlobSource {
@@ -2029,12 +2014,15 @@ mod tests {
                 )
                 .await?;
             assert!(result.is_some(), "authorized local content did not resolve");
-            let mut bytes = vec![0; contents.len()];
+            let mut bytes = vec![0; payload.len()];
             destination.read_exact_at(&mut bytes, 0)?;
-            assert_eq!(bytes, contents);
+            assert_eq!(bytes.as_slice(), payload.as_ref());
             assert_eq!(stats.local_bytes, blob.size);
             assert_eq!(stats.attempts, 0);
         }
+        let rates = local.rates();
+        assert!(rates.read_bytes_per_second.is_some_and(|rate| rate > 0));
+        assert!(rates.write_bytes_per_second.is_none());
         assert_local_destination_terminal(&client, plan("physical"), address).await?;
         for grant in ["missing", "corrupt"] {
             destination = Arc::new(tempfile::tempfile()?);
@@ -2049,6 +2037,11 @@ mod tests {
                     .is_none()
             );
         }
+        assert_eq!(
+            local.rates(),
+            rates,
+            "failed reads must not affect service estimates"
+        );
         local.close();
         assert!(
             client
@@ -2078,10 +2071,9 @@ mod tests {
             },
         };
         let (_root, _unavailable, address, peer, sender) = local_delivery_identity().await?;
-        let worker = crate::build_runtime::PeerId::from_digest([7; 32]);
+        let worker = sender;
         let acknowledged = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&acknowledged);
-        let (phase, receiver) = tokio::sync::watch::channel(NativeJobPhase::Terminal);
         let local = super::super::LocalContent::new(
             worker,
             |_, _, _| Ok(None),
@@ -2100,22 +2092,21 @@ mod tests {
                     }
                 })
             })),
-            Some(Box::new(move |client, allocation| {
+            Some(Box::new(move |client, allocation, _after| {
                 anyhow::ensure!(
                     client == sender && allocation.job == 42 && allocation.auth == "grant",
                     "invalid allocation"
                 );
-                Ok(Some(receiver.clone()))
+                Ok(Box::pin(async { Some(NativeJobPhase::Terminal) }))
             })),
         );
-        let _phase = phase;
         let client = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{address}"))?,
             crate::dist::cluster::PeerTransport::new(peer),
             Duration::from_secs(2),
             1024,
         )?
-        .with_local_content(Some(local));
+        .with_local_content(local)?;
         let mut allocation = WorkerAllocation {
             peer: worker,
             worker_name: None,
@@ -2168,18 +2159,31 @@ mod tests {
     }
 
     #[cfg(feature = "dist-server")]
+    fn verify_ingress_blob(
+        store: &crate::build_runtime::NativeStore,
+        blob: BlobRef,
+        expected: &[u8],
+    ) -> Result<()> {
+        use std::io::Read;
+        let mut read = Vec::new();
+        store
+            .open_available_blob(blob)?
+            .context("missing committed blob")?
+            .read_to_end(&mut read)?;
+        assert_eq!(read, expected);
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
     #[tokio::test]
     async fn local_ingress_publishes_verified_trees_without_a_network_route() -> Result<()> {
         use crate::build_runtime::{
             NativeInputRejected, NativeLeaseRejected, NativeStore,
             wire::{RoutedTreeOffer, Ticket},
         };
-        use std::{
-            io::{Read, Write},
-            sync::Arc,
-        };
+        use std::{io::Write, sync::Arc};
         let (root, _unavailable, address, peer, sender) = local_delivery_identity().await?;
-        let worker = crate::build_runtime::PeerId::from_digest([7; 32]);
+        let worker = sender;
         let store = NativeStore::open(&root.path().join("cas"))?;
         let ingress = test_ingress(&store)?;
         let service = Arc::clone(&ingress);
@@ -2197,7 +2201,7 @@ mod tests {
             Duration::from_secs(2),
             64 * 1024,
         )?
-        .with_local_content(Some(local.clone()));
+        .with_local_content(local.clone())?;
         let offer = |bytes: &[u8], owner| -> Result<(RoutedTreeOffer, BlobRef)> {
             let blob = BlobRef {
                 id: ContentId::of(bytes),
@@ -2216,19 +2220,10 @@ mod tests {
                 blob,
             ))
         };
-        let verify = |blob: BlobRef, expected: &[u8]| -> Result<()> {
-            let mut read = Vec::new();
-            store
-                .open_available_blob(blob)?
-                .context("missing committed blob")?
-                .read_to_end(&mut read)?;
-            assert_eq!(read, expected);
-            Ok(())
-        };
-        let contents = b"input read directly into the worker CAS";
-        let (routed, blob) = offer(contents, sender)?;
+        let contents = b"input read directly into the worker CAS".repeat(1 << 16);
+        let (routed, blob) = offer(&contents, sender)?;
         let other = crate::build_runtime::PeerId::from_digest([8; 32]);
-        let (wrong_sender, _) = offer(contents, other)?;
+        let (wrong_sender, _) = offer(&contents, other)?;
         assert!(
             client
                 .upload_origin_input(&wrong_sender, blob, &contents[..])
@@ -2241,11 +2236,20 @@ mod tests {
                 .unwrap_err()
                 .is::<NativeInputRejected>()
         );
+        assert!(local.rates().write_bytes_per_second.is_none());
         client.upload_origin_input(&routed, blob, &contents[..])?;
+        let rates = local.rates();
+        assert!(rates.write_bytes_per_second.is_some_and(|rate| rate > 0));
+        assert!(rates.read_bytes_per_second.is_none());
         // A replay can finish before consuming any bytes, including after commit.
         client.upload_origin_input(&routed, blob, std::io::empty())?;
         assert_eq!(ingress.commit(routed.ticket).await?, routed.id);
-        verify(blob, contents)?;
+        verify_ingress_blob(&store, blob, &contents)?;
+        assert_eq!(
+            local.rates(),
+            rates,
+            "replayed uploads must not affect service estimates"
+        );
         let stored = b"raw file descriptor ingress";
         let (routed, blob) = offer(stored, sender)?;
         let mut file = tempfile::tempfile()?;
@@ -2255,7 +2259,7 @@ mod tests {
             .upload_stored_file_async(&routed, blob, BlobEncoding::Raw, file)
             .await?;
         assert_eq!(ingress.commit(routed.ticket).await?, routed.id);
-        verify(blob, stored)?;
+        verify_ingress_blob(&store, blob, stored)?;
         let (routed, blob) = offer(b"unadmitted after close", sender)?;
         local.close();
         assert!(
@@ -2361,35 +2365,6 @@ mod tests {
             .len(),
             MAX_SOURCE_BATCH
         );
-        Ok(())
-    }
-}
-
-#[cfg(all(test, feature = "dist-client"))]
-mod publication_tests {
-    use super::super::transport::RequestDeadline;
-    use super::*;
-    use crate::build_runtime::{ResultManifest, wire::NativeStatus};
-
-    #[tokio::test(start_paused = true)]
-    async fn publication_wait_retries_transport_failure_and_requires_commit() -> Result<()> {
-        let manifest = ResultManifest {
-            outputs: BTreeMap::new(),
-            stdout: None,
-            stderr: None,
-        };
-        let mut calls = 0;
-        let result = wait_for_commit(RequestDeadline::new(Duration::from_secs(1))?, |_| {
-            calls += 1;
-            std::future::ready(match calls {
-                1 => Ok(NativeStatus::Negotiated(manifest.clone())),
-                2 => Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()),
-                _ => Ok(NativeStatus::Ready(manifest.clone())),
-            })
-        })
-        .await?;
-        assert_eq!(calls, 3);
-        assert_eq!(result, manifest);
         Ok(())
     }
 }

@@ -38,15 +38,14 @@ Rust `-C target-cpu=native` is resolved by the initiating rustc into an
 explicit baseline CPU and feature selection before dispatch, preserving masked
 CPU features in virtual machines; `-Z tune-cpu=native` uses the initiating
 host's tuning model. Native CPU identity also enters the Rust cache key.
-Where native resolution is unproven, the compilation remains local.
+Where native resolution is unproven, the compilation is rejected.
 
 For GCC and Clang, the initiating compiler's `-###` frontend expansion is
 used to resolve the **complete final CPU target state**, including named CPU
 options, ISA feature masks and tuning options interleaved with `native`.
 The compiler-specific target flags are shipped explicitly in the distributed
-compile command, without an unresolved `native`. The original local command
-retains the user-provided options. The native-specific cache supplement hashes
-the initiating compiler's **complete observed frontend invocation**, including
+compile command, without an unresolved `native`. The native-specific cache
+supplement hashes the initiating compiler's **complete observed frontend invocation**, including
 its compilation directory: debug information can depend on that path even
 when the preprocessed source is identical. The driver probe uses the actual
 source language (including C++/Objective-C++) and requesting working directory
@@ -54,8 +53,9 @@ to preserve frontend options and relative driver paths.
 Clang's cc1 target-feature settings are forwarded after the normal options to
 preserve precedence of explicit `-mno-*` flags; GCC receives its observed
 `-m*` options and cache-size parameters. If the
-compiler cannot resolve or expose its native frontend settings, sccache does
-not distribute an unproven native request or store it in the cache.
+compiler cannot resolve or expose its native frontend settings, sccache
+rejects the request rather than executing it locally or storing an unproven
+result in the cache.
 The worker's own detection must never decide codegen for the initiator's
 `native` request. Sandboxed `/proc/cpuinfo` spoofing is not used: CPUID
 and other hardware probes would disagree.
@@ -77,7 +77,59 @@ archive execution fallback.
 See [NativeCache.md](NativeCache.md) for the action, storage, transport,
 provisioning and placement contracts. The scheduler's control plane retains
 worker route discovery, status, job state updates and native allocation.
-Worker heartbeats advertise native execution capacity. Coordinate protocol-
+Worker state updates advertise native execution capacity. Protocol 22 includes
+an authenticated duplex WebSocket control plane at `/api/v1/cluster/mesh`.
+The scheduler publishes revisioned endpoint advertisements, owned by the
+node's complete authenticated connection set. Losing one interface does not
+withdraw an advertisement while another path is live. Advertisements are
+hints, not reachability evidence.
+Linux link, address and route notifications trigger immediate candidate and
+advertisement refresh; bounded rescans are used only when notifications are
+unavailable. Every node attempts direct connections across eligible address pairs.
+Mutual TLS authenticates
+both members and the handshake binds both observed socket perspectives.
+Concurrent connections for the same peer/interface pair converge by a stable
+rank. Challenge/response heartbeats measure round-trip time and detect broken
+links; transport cancellation releases remote waiting calls. The scheduler
+collects revisioned link observations from each peer, and marks a pair verified
+only when the connection identity and socket perspectives agree at both ends.
+An unreachable worker is ineligible for new assignments; its existing leases
+are not cancelled merely by losing a route. Queue changes publish revisioned
+deltas immediately (with short coalescing), independently of sampled CPU,
+storage and network statistics. Reconnects or a missing baseline cause a full
+snapshot, and old worker incarnations and stale revisions cannot overwrite
+newer queue state. Revocation subscriptions carry authoritative registry
+changes over independent scheduler paths and fail closed only when all
+authenticated revocation subscriptions are lost. Permanent tombstones are
+shared across all paths. Scheduler incarnation and compute registration
+changes likewise use a cancellable mesh subscription, not periodic HTTP
+requests. Incremental retirement announcements ride worker reports, with
+reconciliation outside the scheduling state lock.
+Control messages up to 16 MiB use bounded 64 KiB fragments; the heartbeat
+lane is independent of data fragments. The client
+resubscribes to the exact producer incarnation, current job phase, publication state or input demand after
+reconnection, without issuing recurring status requests. Worker delegation
+authorization waits for the exact allocation to commit, using a cancellable
+subscription bound to the immutable execution declaration. Action, build retention,
+remote tree and input-claim renewals reuse the mesh, including worker-owned
+retention and ingress renewal/release calls; explicit expiry/ownership
+rejections are distinct from uncertain transport or busy replies. Worker job-state
+updates use this same multiplexed transport. Bulk CAS and large diagnostic
+payloads remain on the existing bounded HTTP data plane; persistent peer
+connectivity does not by itself prove bulk transfer throughput. Execution
+credits are independent of terminal receipt storage and scheduler completion
+reporting. Terminal receipts are retained until acknowledged by the consumer
+or released by the scheduler's exact action-ticket ownership watch. A transport
+error is not proof of release. Single-flight admission watches the exact
+producer generation through an authenticated reservation; reconnecting or
+canceling a waiter never transfers ownership of its producer. Each link has
+1,024 ordinary RPC credits and 64 independent short lifecycle RPC credits
+(4 KiB request/reply limit). Registration, not the remote caller, determines
+receiver capacity class. Cancellation transfers the existing RPC credit to
+its FIFO cancel frame until written, so a burst of cancellations neither
+overruns the queue nor closes an unrelated lifecycle path. Every node accepts inbound authenticated mesh connections regardless of
+its configured execution core count.
+Coordinate protocol-
 incompatible upgrades across the scheduler, workers and clients; the current
 release protocol, rollout epoch and independent persistent cache epoch are recorded in
 [release-protocol.env](../contrib/codeandsolder/release-protocol.env).
@@ -111,7 +163,7 @@ use your OS random number generator) and put it in your scheduler config file as
 follows:
 
 ```
-server_auth = { type = "jwt_hs256", secret_key = "YOUR_KEY_HERE" }
+node_identity_auth = { type = "jwt_hs256", secret_key = "YOUR_KEY_HERE" }
 ```
 
 First initialize the persistent worker key on the worker, as its service account. Then generate an enrollment token for its reported public-key ID:
@@ -151,7 +203,7 @@ Choose a 'secure token' you can share between your scheduler and all servers. Th
 Put the following in your scheduler config file:
 
 ```
-server_auth = { type = "token", token = "YOUR_TOKEN_HERE" }
+node_identity_auth = { type = "token", token = "YOUR_TOKEN_HERE" }
 ```
 
 Put the following in your server config file:
@@ -174,7 +226,7 @@ provides no security at all.
 Put the following in your scheduler config file:
 
 ```
-server_auth = { type = "DANGEROUSLY_INSECURE" }
+node_identity_auth = { type = "DANGEROUSLY_INSECURE" }
 ```
 
 Put the following in your server config file:
@@ -214,12 +266,12 @@ the scheduler will validate tokens from the client:
 
 ```
 # Use the known settings for Mozilla OAuth2 token validation
-client_auth = { type = "mozilla" }
+node_token_auth = { type = "mozilla" }
 
 # Will forward the valid JWT token onto another URL in the `Bearer` header, with a
 # success response indicating the token is valid. Optional `cache_secs` how long
 # to cache successful authentication for.
-client_auth = { type = "proxy_token", url = "...", cache_secs = 60 }
+node_token_auth = { type = "proxy_token", url = "...", cache_secs = 60 }
 ```
 
 Additionally, each client should set up an OAuth2 configuration in the with one of
@@ -256,7 +308,7 @@ Choose a 'secure token' you can share between your scheduler and all clients. Th
 Put the following in your scheduler config file:
 
 ```
-client_auth = { type = "token", token = "YOUR_TOKEN_HERE" }
+node_token_auth = { type = "token", token = "YOUR_TOKEN_HERE" }
 ```
 
 Put the following in your client config file:
@@ -279,7 +331,7 @@ provides no security at all.
 Put the following in your scheduler config file:
 
 ```
-client_auth = { type = "DANGEROUSLY_INSECURE" }
+node_token_auth = { type = "DANGEROUSLY_INSECURE" }
 ```
 
 Remove any `auth =` setting under the `[dist]` heading in your client config file
@@ -293,10 +345,9 @@ If third parties can see traffic to the servers, source code can be leaked. If t
 parties can modify traffic to and from the servers or the scheduler, they can cause
 the client to receive malicious compiled objects.
 
-Protocol 5 uses native mutual TLS for scheduler RPCs, worker RPCs and the
-native cache. The scheduler acts as the local CA. Bootstrap tokens authorize
+Protocol 22 uses native mutual TLS for scheduler RPCs and all node services. The scheduler acts as the local CA. Bootstrap tokens authorize
 initial enrollment and recovery of expired leaves only; subsequent requests
-authenticate the role-bound leaf. A still-valid persisted identity does not
+authenticate the node-bound leaf. A still-valid persisted identity does not
 require a bootstrap token. Existing clusters refuse to start without their
 durable enrollment registry; restore it from a consistent backup rather than
 creating an empty registry under an established CA.
@@ -313,8 +364,9 @@ sccache --peer cluster-init --directory /var/lib/sccache-cluster/scheduler
 
 Distribute only its generated `ca.pem` and the printed scheduler peer ID using
 an independently authenticated provisioning channel. Never distribute the CA
-private key. Members use separate absolute identity directories and the
-provisioned CA and scheduler ID. For key-bound worker JWT enrollment, create the
+private key. Each managed node uses one absolute identity directory and the
+provisioned CA and scheduler ID. The same key and leaf authorize both submission
+and execution, including nodes configured with zero execution cores. For key-bound worker JWT enrollment, create the
 worker identity with `sccache --peer cluster-id --directory /var/lib/sccache-cluster/worker`
 before generating the JWT.
 
@@ -345,11 +397,45 @@ forward to the same authenticated service; mTLS peer validation is unchanged.
 
 For offline administration, `sccache --peer cluster-revoke --directory /var/lib/sccache-cluster/scheduler --peer PEER_ID`
 requires the scheduler to be stopped (exclusive registry lock). The scheduler
-rejects revoked peers and distributes permanent revocations in heartbeats.
-Workers reject new peer requests if their scheduler revocation snapshot becomes
-stale, without interrupting authorized transfers already in progress.
+rejects revoked peers and distributes permanent revocations over a mesh
+subscription. Nodes reject new peer requests when every revocation subscription is lost,
+without interrupting authorized transfers already in progress.
 `sccache --peer cluster-status --client-config /path/to/client.toml` provides
 authenticated JSON status for token-configured clients.
+
+### Coordinated upgrade from split enrollment
+
+Protocol 22 changes the enrollment registry and leaf names. During the
+coordinated, drained cutover, stop all old services and retain a consistent
+backup of the registry, configurations, keys and leaves. Use the candidate
+binary, not a running older scheduler:
+
+- Run `--peer cluster-migrate-registry --directory <scheduler cluster directory>`
+  with the scheduler stopped. It retains existing worker public-key identities
+  (and thus CAS owner identity), retains all revocations, and permanently
+  retires separate submission keys. It is idempotent and takes the exclusive
+  registry lock.
+- Generate replacement configurations with `--peer migrate-scheduler-config
+  --config <old scheduler configuration>` and `--peer migrate-node-config
+  --config <old node configuration>`, then install the validated replacements
+  with their existing file permissions. These commands print a replacement
+  only when required. The scheduler migration retains its former worker
+  enrollment policy and removes the former submission-token policy; grant
+  a new optional node-token policy explicitly if needed.
+- Keep each node's former worker identity directory and its `key.pem`.
+  Move the former role-bound `leaf.der` into the offline cutover backup.
+  The node will enroll the same key with the new node certificate on startup
+  against the upgraded scheduler, using its existing key-bound bootstrap
+  authorization. Do not copy the former submission leaf or key into the node.
+- Start the upgraded scheduler, then the nodes, and verify registration,
+  reachability and configured capacity before reopening admission. Rollback
+  must restore the matching pre-cutover registry/configuration/leaf set.
+
+A host without a prior worker needs a normal node configuration and identity,
+including a local CAS, listener and `execution_cores = 0`. There is no separate
+client-only membership or legacy wire compatibility. Native submission
+must be hosted by `--peer node`; `--start-server` does not independently
+enroll a submission daemon.
 
 Use matching fleet releases for incompatible transport upgrades. The scheduler
 requires the metadata listener; dashboard-enabled releases also require
@@ -374,11 +460,11 @@ cluster_directory = "/var/lib/sccache-cluster/scheduler"
 # running until a quiescent admission fence can be established.
 maintenance_drain_file = "/run/sccache-scheduler-maintenance-drain"
 
-[client_auth]
+[node_token_auth]
 type = "token"
 token = "my client token"
 
-[server_auth]
+[node_identity_auth]
 type = "jwt_hs256"
 secret_key = "my secret key"
 
@@ -448,47 +534,48 @@ not stop active services.
 
 The drain file path must be absolute. The scheduler only checks for its existence; a privileged service manager or deployment tool should create and remove it.
 
-#### [client_auth]
+#### [node_token_auth]
 
-The `[client_auth]` section can be one of (sorted by authentication method):
+The optional `[node_token_auth]` section grants full node enrollment authority.
+Omit it when the key-bound node identity policy is sufficient. It supports:
 ```toml
 # OAuth2
-[client_auth]
+[node_token_auth]
 type = "mozilla"
 
-client_auth = { type = "proxy_token", url = "...", cache_secs = 60 }
+node_token_auth = { type = "proxy_token", url = "...", cache_secs = 60 }
 
 # JWT
-[client_auth]
+[node_token_auth]
 type = "jwt_validate"
 audience = "audience"
 issuer = "issuer"
 jwks_url = "..."
 
 # Token
-[client_auth]
+[node_token_auth]
 type = "token"
 token = "preshared token"
 
 # None
-[client_auth]
+[node_token_auth]
 type = "DANGEROUSLY_INSECURE"
 ```
 
 
-#### [server_auth]
+#### [node_identity_auth]
 
-The `[server_auth]` section can be can be one of:
+The required `[node_identity_auth]` section can be one of:
 ```toml
-[server_auth]
+[node_identity_auth]
 type = "jwt_hs256"
 secret_key = "my secret key"
 
-[server_auth]
+[node_identity_auth]
 type = "token"
 token = "preshared token"
 
-[server_auth]
+[node_identity_auth]
 type = "DANGEROUSLY_INSECURE"
 ```
 
@@ -529,12 +616,16 @@ supported.
 
 Linux nodes with both roles run the foreground
 `sccache --peer node --config /etc/sccache/node.toml` service. The scheduler
-remains independent. The node retains distinct enrolled submission and worker
-identities and the existing worker CAS and index, rather than copying content
-or enrolling a replacement worker. Co-resident submission and worker use in-process sender-bound tree ingress,
-exact-grant CAS reads, package lookup/acquisition/import, and token-authorized
-job polling and acknowledgement. These operations do not loop back through
-HTTP. Remote peers retain the same authenticated protocol.
+remains independent. Each managed node has one enrolled identity for
+submission, execution, CAS and mesh; zero execution cores disables only
+execution. The offline migration retains the existing worker key, CAS and
+index and retires the former independent submission identity. Co-resident
+operations use in-process sender-bound tree ingress, exact-grant CAS reads,
+package acquisition and token-authorized job subscriptions and acknowledgement.
+Remote peers retain the authenticated network protocol. Local CAS service
+is priced independently of network links using verified read and newly staged
+write throughput, with a 128 MiB/s prior when no measurement exists. Replayed
+uploads do not count as new service.
 The primary service reactor drives both listeners, outbound networking and
 worker dispatch. Shutdown stops listeners, waits for admitted HTTP operations,
 revokes local content admission, and drains worker dispatch and maintenance
@@ -577,7 +668,7 @@ not identical to the former separate top-level worker slice. The service
 fails startup if the requested controllers, weight interfaces or permissions
 are missing.
 For `Type=notify` units the node sends READY only after the submission
-listener is prepared and its worker receives an accepted scheduler heartbeat.
+listener is prepared and its worker receives an accepted scheduler report.
 
 For managed worker+submission hosts, follow the
 [one-time activation procedure](Releasing.md#combined-node-activation)
@@ -604,9 +695,8 @@ and active scheduler transfers have distinct evidence states. The selectable
 host detail exposes all reported interface addresses, nominal wired capacity,
 and total/external RX and TX rates. Directional path rows distinguish encoded
 wire service from verified logical peer delivery. Several addresses belonging
-to one authenticated member do not create several host nodes. Separate
-client and worker identities on one physical machine are not merged without
-evidence. The graph is a logical directed transport graph, not a physical
+to one authenticated member do not create several host nodes. A managed node
+uses one authenticated identity across all its services. The graph is a logical directed transport graph, not a physical
 traceroute reconstruction.
 
 Host and link upserts/removals share the native revisioned SSE stream with
