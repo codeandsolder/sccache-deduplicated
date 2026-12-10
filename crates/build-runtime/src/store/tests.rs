@@ -1117,6 +1117,86 @@ fn restart_reclaims_pending_garbage_including_empty_files() -> Result<()> {
 }
 
 #[test]
+fn malformed_physical_payloads_are_repaired_for_live_and_pending_content() -> Result<()> {
+    for pending in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let bytes = b"repair this exact content";
+        let stage = store.stage(bytes.as_slice())?;
+        let blob = stage.reference();
+        let fingerprint = action("original");
+        let manifest = result(blob);
+        let published = store.publish(&fingerprint, &manifest, vec![stage], ActionMode::Reuse)?;
+        if pending {
+            assert!(matches!(
+                store.evict(published.action)?,
+                Eviction::Removed { .. }
+            ));
+        }
+        let path = store.inner.blob_path(blob.id);
+        let mut bad_frame = fs::read(&path)?;
+        // Keep the valid header but invalidate the first chunk width.
+        bad_frame[32..36].fill(0);
+        for corruption in [b"short".to_vec(), vec![0u8; 64], bad_frame] {
+            fs::remove_file(&path)?;
+            fs::write(&path, corruption)?;
+            assert!(store.lookup(published.action)?.is_none());
+            assert!(store.open_available_blob(blob)?.is_none());
+            let reservation = store.reserve_upload(&manifest)?;
+            assert_eq!(reservation.missing(), &[blob]);
+            let stage = store.stage_expected(blob, bytes.as_slice())?;
+            let repaired =
+                store.publish_pinned(&fingerprint, &manifest, vec![stage], ActionMode::Reuse)?;
+            let mut actual = Vec::new();
+            repaired.open_blob(blob.id)?.read_to_end(&mut actual)?;
+            assert_eq!(actual, bytes);
+            drop(repaired);
+            if pending {
+                assert!(matches!(
+                    store.evict(published.action)?,
+                    Eviction::Removed { .. }
+                ));
+            }
+        }
+        let stats = store.stats()?;
+        assert_eq!(stats.pending_gc_blobs, u64::from(pending));
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_publication_does_not_ignore_invalid_index_encoding() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let bytes = b"pending indexed content";
+    let stage = store.stage(bytes.as_slice())?;
+    let blob = stage.reference();
+    let fingerprint = action("pending-index");
+    let manifest = result(blob);
+    let published = store.publish(&fingerprint, &manifest, vec![stage], ActionMode::Reuse)?;
+    store.evict(published.action)?;
+    let write = store.inner.db.begin_write()?;
+    write
+        .open_table(BLOB_LAYOUTS)?
+        .insert(&blob.id.0, u8::MAX)?;
+    write.commit()?;
+    for remove in [false, true] {
+        if remove {
+            fs::remove_file(store.inner.blob_path(blob.id))?;
+        }
+        let stage = store.stage_expected(blob, bytes.as_slice())?;
+        assert!(
+            store
+                .publish_pinned(&fingerprint, &manifest, vec![stage], ActionMode::Reuse)
+                .is_err()
+        );
+        assert_eq!(store.stats()?.pending_gc_blobs, 1);
+        assert!(store.lookup(published.action)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn physically_missing_pending_blob_can_be_repaired_before_gc() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;

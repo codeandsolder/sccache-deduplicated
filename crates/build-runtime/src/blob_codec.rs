@@ -170,6 +170,10 @@ fn write_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
     )
 }
 
+fn invalid_blob_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
 impl BlobReader {
     /// Open a CAS object using its explicit physical encoding from the durable index.
     ///
@@ -177,14 +181,14 @@ impl BlobReader {
     /// Returns an error if the on-disk file or its chunk directory is malformed.
     pub fn open(file: File, encoding: BlobEncoding) -> Result<Self> {
         let stored_len = file.metadata()?.len();
-        Self::open_with_length(file, encoding, stored_len)
+        Ok(Self::open_with_length(file, encoding, stored_len)?)
     }
 
     pub(crate) fn open_with_length(
         file: File,
         encoding: BlobEncoding,
         stored_len: u64,
-    ) -> Result<Self> {
+    ) -> io::Result<Self> {
         if encoding == BlobEncoding::Raw {
             return Ok(Self {
                 file,
@@ -196,41 +200,50 @@ impl BlobReader {
                 deferred_error: None,
             });
         }
-        ensure!(stored_len >= HEADER, "truncated encoded CAS header");
+        if stored_len < HEADER {
+            return Err(invalid_blob_data("truncated encoded CAS header"));
+        }
         let mut header = [0_u8; 32];
         read_at(&file, &mut header, 0)?;
-        let (plain_len, count) = parse_header(&header)?;
-        ensure!(
-            u64::from(count) <= (stored_len - HEADER) / 9,
-            "CAS chunk index exceeds physical payload bounds"
-        );
+        let (plain_len, count) = parse_header(&header).map_err(invalid_blob_data)?;
+        if u64::from(count) > (stored_len - HEADER) / 9 {
+            return Err(invalid_blob_data(
+                "CAS chunk index exceeds physical payload bounds",
+            ));
+        }
         let mut offset = HEADER;
         // An untrusted sparse file must not allocate its full claimed index
         // before any frame has actually been checked.
-        let mut parts = Vec::with_capacity(usize::try_from(count.min(1024))?);
+        let mut parts =
+            Vec::with_capacity(usize::try_from(count.min(1024)).map_err(invalid_blob_data)?);
         let mut decoded = 0_u64;
         for _ in 0..count {
             let mut raw = [0_u8; 8];
+            let payload = offset
+                .checked_add(8)
+                .filter(|&end| end <= stored_len)
+                .ok_or_else(|| invalid_blob_data("CAS chunk header exceeds physical file"))?;
             read_at(&file, &mut raw, offset)?;
             let remaining = plain_len
                 .checked_sub(decoded)
-                .context("CAS chunk position exceeds content")?;
-            let widths = parse_widths(raw, remaining)?;
-            offset = offset.checked_add(8).context("CAS chunk offset overflow")?;
-            let end = offset
-                .checked_add(u64::try_from(widths.stored)?)
-                .context("CAS chunk size overflow")?;
-            ensure!(end <= stored_len, "CAS frame exceeds physical file");
-            parts.push(Part { offset, widths });
+                .ok_or_else(|| invalid_blob_data("CAS chunk position exceeds content"))?;
+            let widths = parse_widths(raw, remaining).map_err(invalid_blob_data)?;
+            let end = payload
+                .checked_add(u64::try_from(widths.stored).map_err(invalid_blob_data)?)
+                .filter(|&end| end <= stored_len)
+                .ok_or_else(|| invalid_blob_data("CAS frame exceeds physical file"))?;
+            parts.push(Part {
+                offset: payload,
+                widths,
+            });
             offset = end;
             decoded = decoded
-                .checked_add(u64::try_from(widths.plain)?)
-                .context("CAS content size overflow")?;
+                .checked_add(u64::try_from(widths.plain).map_err(invalid_blob_data)?)
+                .ok_or_else(|| invalid_blob_data("CAS content size overflow"))?;
         }
-        ensure!(
-            decoded == plain_len && offset == stored_len,
-            "CAS payload length mismatch"
-        );
+        if decoded != plain_len || offset != stored_len {
+            return Err(invalid_blob_data("CAS payload length mismatch"));
+        }
         Ok(Self {
             file,
             parts,

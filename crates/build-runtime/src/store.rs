@@ -855,7 +855,7 @@ where
                 old_size == size,
                 "pending content length mismatch for {id:?}"
             );
-            if inner.blob_present(self.layouts, id, size).unwrap_or(false) {
+            if inner.blob_present(self.layouts, id, size)? {
                 return Ok(Attachment::Resurrect);
             }
         }
@@ -1021,6 +1021,7 @@ impl Inner {
         size: u64,
     ) -> Result<Option<(BlobReader, BlobEncoding)>> {
         use rustix::fs::{Mode, OFlags};
+        let encoding = Self::indexed_encoding(layouts, id)?;
         let file = match rustix::fs::open(
             self.blob_path(id),
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
@@ -1034,8 +1035,21 @@ impl Inner {
         if !metadata.is_file() {
             return Ok(None);
         }
-        let encoding = Self::indexed_encoding(layouts, id)?;
-        let reader = BlobReader::open_with_length(file, encoding, metadata.len())?;
+        let reader = match BlobReader::open_with_length(file, encoding, metadata.len()) {
+            Ok(reader) => reader,
+            // A malformed or truncated container needs verified replacement,
+            // not a transport retry. Preserve real OS and index errors.
+            Err(error)
+                if error.raw_os_error().is_none()
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                    ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
         Ok((reader.len() == size).then_some((reader, encoding)))
     }
 
