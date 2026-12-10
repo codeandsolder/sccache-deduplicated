@@ -293,7 +293,6 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
     #[tokio::test(start_paused = true)]
     async fn local_observer_waits_for_phase_changes_without_polling() -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -325,7 +324,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
     #[tokio::test(start_paused = true)]
     async fn local_observer_detects_removed_job() -> Result<()> {
         let (sender, receiver) = tokio::sync::watch::channel(NativeJobPhase::Executing);

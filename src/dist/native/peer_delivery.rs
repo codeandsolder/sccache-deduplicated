@@ -194,7 +194,6 @@ impl BlobDeliveryStats {
                 self.decode.cpu_ns.to_string(),
             ),
         ];
-        #[cfg(feature = "dist-server")]
         span.attributes.push((
             "sccache.result.local_bytes",
             self.peer.local_bytes.to_string(),
