@@ -126,8 +126,8 @@ impl BlobDeliveryStats {
     fn report_retained(&self, blob: BlobRef, elapsed: Duration, failed: bool) {
         if failed || elapsed >= Duration::from_secs(2) {
             log::warn!(
-                "retained read: blob={} bytes={} elapsed={elapsed:?} owner_lookup={:?}                  shared_wait={:?} shared={} headers={:?} body={:?} retry_sleep={:?}                  attempts={} unavailable={} failed={failed}",
-                blob.id,
+                "retained read: blob={} bytes={} elapsed={elapsed:?} owner_lookup={:?} shared_wait={:?} shared={} headers={:?} body={:?} retry_sleep={:?} attempts={} unavailable={} failed={failed}",
+                blob.id.to_hex(),
                 blob.size,
                 self.owner_lookup,
                 self.retained_wait,
