@@ -11,3 +11,5 @@ replace all participants together. Do not mix protocol 23 and 24. Persistent
 CAS and catalog data are unchanged. Rollback requires a coordinated,
 quiesced replacement of all participants with protocol 23; in-flight
 reservations must not be preserved across the transition.
+
+Schema-change: c25be322448eb47610292a39babf7c1b635966b65c38e0c8bb01742a8272d50b
