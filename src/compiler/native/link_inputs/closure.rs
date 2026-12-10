@@ -29,12 +29,13 @@ enum LibraryMode {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Operand {
-    File(PathBuf),
+    File(PathBuf, LibraryMode),
     Library(OsString, LibraryMode),
-    Script(PathBuf),
+    Script(PathBuf, LibraryMode),
+    Search(PathBuf),
     OpaqueFile(PathBuf),
     Plugin(OsString),
-    SymbolsOrDirectory(PathBuf),
+    SymbolsOrDirectory(PathBuf, LibraryMode),
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -54,7 +55,6 @@ struct LibraryState {
 
 #[derive(Debug, Default)]
 struct CommandInputs {
-    search: Vec<PathBuf>,
     sysroot: Option<PathBuf>,
     operands: Vec<Operand>,
     rpath: Vec<PathBuf>,
@@ -126,7 +126,7 @@ impl BfdDefaults {
             custom_script: parsed
                 .operands
                 .iter()
-                .any(|operand| matches!(operand, Operand::Script(_))),
+                .any(|operand| matches!(operand, Operand::Script(..))),
         })
     }
 }
@@ -638,12 +638,15 @@ impl CommandInputs {
         };
         let mut result = Self::default();
         let mut states = Vec::new();
+        let mut default_script = None;
         let mut end_options = false;
         while let Some(word) = pending.pop_front() {
             let arg = word.as_bytes();
             if end_options || !arg.starts_with(b"-") || arg == b"-" {
                 pending.rewrite_path(pending.next - 1, 0, &word, false);
-                result.operands.push(Operand::File(PathBuf::from(word)));
+                result
+                    .operands
+                    .push(Operand::File(PathBuf::from(word), result.state.mode));
             } else if arg == b"--" {
                 end_options = true;
             } else if information.exits(arg) {
@@ -678,7 +681,7 @@ impl CommandInputs {
             } else if let Some(path) =
                 path_value(arg, b"--library-path", Some(b"-L"), &mut pending, false)?
             {
-                result.search.push(PathBuf::from(path));
+                result.operands.push(Operand::Search(PathBuf::from(path)));
             } else if let Some(path) = value(arg, b"--sysroot", None, &mut pending)? {
                 result.sysroot = Some(PathBuf::from(path));
             } else if let Some(name) = value(arg, b"--library", Some(b"-l"), &mut pending)? {
@@ -706,16 +709,19 @@ impl CommandInputs {
             } else if let Some(path) =
                 path_value(arg, b"--script", Some(b"-T"), &mut pending, false)?
             {
-                result.operands.push(Operand::Script(PathBuf::from(path)));
+                result
+                    .operands
+                    .push(Operand::Script(PathBuf::from(path), result.state.mode));
             } else if let Some(path) =
                 path_value(arg, b"--default-script", Some(b"-dT"), &mut pending, false)?
             {
-                result.operands.push(Operand::Script(PathBuf::from(path)));
+                default_script = Some(PathBuf::from(path));
             } else if let Some(path) = value(arg, b"--just-symbols", Some(b"-R"), &mut pending)? {
                 // GNU -R accepts either a file (symbols) or a directory (rpath).
-                result
-                    .operands
-                    .push(Operand::SymbolsOrDirectory(PathBuf::from(path)));
+                result.operands.push(Operand::SymbolsOrDirectory(
+                    PathBuf::from(path),
+                    result.state.mode,
+                ));
             } else if let Some(option) = value(arg, b"--plugin-opt", None, &mut pending)?.or(value(
                 arg,
                 b"-plugin-opt",
@@ -738,7 +744,34 @@ impl CommandInputs {
             phase == ArgumentPhase::RawResponse || states.is_empty(),
             "unbalanced linker state stack"
         );
+        result.finish_operands(default_script);
         Ok((result, pending.rewrite.map(|(_, words)| words)))
+    }
+
+    fn finish_operands(&mut self, default_script: Option<PathBuf>) {
+        // BFD's last --default-script is parsed after all arguments, and
+        // only if no explicit -T was supplied. It inherits the final mode.
+        if let Some(path) = default_script
+            && !self
+                .operands
+                .iter()
+                .any(|operand| matches!(operand, Operand::Script(..)))
+        {
+            self.operands.push(Operand::Script(path, self.state.mode));
+        }
+        // Both BFD and LLD force archive-only -l search for a relocatable
+        // link, including arguments before -r and after -Bdynamic.
+        if self.output == LinkOutput::Relocatable {
+            for operand in &mut self.operands {
+                match operand {
+                    Operand::File(_, mode)
+                    | Operand::Script(_, mode)
+                    | Operand::Library(_, mode)
+                    | Operand::SymbolsOrDirectory(_, mode) => *mode = LibraryMode::Static,
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -943,11 +976,11 @@ impl LinkPaths {
 
     fn observe_operand(&mut self, cwd: &Path, operand: &Operand) {
         match operand {
-            Operand::File(path)
-            | Operand::Script(path)
+            Operand::File(path, _)
+            | Operand::Script(path, _)
             | Operand::OpaqueFile(path)
-            | Operand::SymbolsOrDirectory(path) => self.observe(cwd, path),
-            Operand::Library(_, _) => {}
+            | Operand::SymbolsOrDirectory(path, _) => self.observe(cwd, path),
+            Operand::Library(..) | Operand::Search(_) => {}
             // Plugin lookup belongs to the host loader. Only an absolute
             // compiler-selected built-in plugin can participate in relocation;
             // the caller proves that separately against the driver query.
@@ -1058,6 +1091,10 @@ enum Visit {
         visit: FileVisit,
         identity: ContainerIdentity,
     },
+    Library {
+        name: OsString,
+        mode: LibraryMode,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1065,6 +1102,7 @@ struct FileVisit {
     path: PathBuf,
     mode: LibraryMode,
     force_script: bool,
+    explicit_phase: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1079,9 +1117,20 @@ struct ContainerIdentity {
 struct Traversal {
     pending: Vec<Visit>,
     active: BTreeSet<ContainerIdentity>,
+    // BFD parses command scripts (and their INCLUDE directives) while
+    // parsing argv, but defers INPUT/GROUP entries to the link input phase.
+    deferred: Option<Vec<Visit>>,
 }
 
 impl Traversal {
+    fn input(&mut self, visit: Visit) {
+        if let Some(deferred) = &mut self.deferred {
+            deferred.push(visit);
+        } else {
+            self.pending.push(visit);
+        }
+    }
+
     fn enter(&mut self, visit: FileVisit, identity: ContainerIdentity) -> Result<()> {
         ensure!(
             self.active.insert(identity.clone()),
@@ -1198,7 +1247,6 @@ impl LinkClosure {
         let command = CommandInputs::parse(expanded, configuration.information)?;
         let paths = command.link_paths(cwd);
         let CommandInputs {
-            search,
             sysroot,
             operands,
             rpath,
@@ -1256,32 +1304,7 @@ impl LinkClosure {
             rpath_link,
             configuration,
         };
-        for directory in search.into_iter().chain(default_paths) {
-            resolver.add_search(&directory)?;
-        }
-        resolver.infer_target(&operands)?;
-        for response in response_files {
-            resolver.record_opaque(&cwd.join(response))?;
-        }
-        for operand in operands {
-            match operand {
-                Operand::File(path) => resolver.file(&path, None, LibraryMode::Dynamic, false)?,
-                Operand::Script(path) => resolver.file(&path, None, LibraryMode::Dynamic, true)?,
-                Operand::OpaqueFile(path) => {
-                    let path = resolver.find(&path, None)?;
-                    resolver.record_opaque(&path)?;
-                }
-                Operand::Plugin(plugin) => resolver.closure.plugins.push(plugin),
-                Operand::SymbolsOrDirectory(path) => {
-                    if !(resolver.physical)(&resolver.cwd.join(&path))?.is_dir() {
-                        resolver.file(&path, None, LibraryMode::Dynamic, false)?;
-                        let path = resolver.find(&path, None)?;
-                        resolver.record_opaque(&path)?;
-                    }
-                }
-                Operand::Library(name, mode) => resolver.library(&name, mode)?,
-            }
-        }
+        resolver.resolve_operands(operands, default_paths, response_files)?;
         resolver.transitive_shared_libraries()?;
         if explicit_input_format {
             resolver.closure.archives.clear();
@@ -1291,6 +1314,68 @@ impl LinkClosure {
 }
 
 impl Resolver<'_> {
+    fn resolve_operands(
+        &mut self,
+        operands: Vec<Operand>,
+        default_paths: Vec<PathBuf>,
+        response_files: BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        // In BFD, explicit scripts are parsed at their argv position:
+        // SEARCH_DIR and INCLUDE see only paths established so far, and
+        // actual input entries are processed after command parsing. LLD
+        // precollects every -L and parses scripts with the inputs.
+        let mut explicit = BTreeMap::new();
+        for (index, operand) in operands.iter().enumerate() {
+            match operand {
+                Operand::Search(directory) => self.add_search(directory)?,
+                Operand::Script(path, mode) if self.bfd => {
+                    let visits = self.parse_explicit_script(path, *mode)?;
+                    explicit.insert(index, visits);
+                }
+                _ => {}
+            }
+        }
+        for directory in default_paths {
+            self.add_search(&directory)?;
+        }
+        self.infer_target(&operands)?;
+        for response in response_files {
+            self.record_opaque(&self.cwd.join(response))?;
+        }
+        for (index, operand) in operands.into_iter().enumerate() {
+            if let Some(visits) = explicit.remove(&index) {
+                for visit in visits {
+                    self.traverse(visit)?;
+                }
+            } else {
+                self.operand(operand)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn operand(&mut self, operand: Operand) -> Result<()> {
+        match operand {
+            Operand::File(path, mode) => self.file(&path, None, mode, false)?,
+            Operand::Script(path, mode) => self.file(&path, None, mode, true)?,
+            Operand::OpaqueFile(path) => {
+                let path = self.find(&path, None)?;
+                self.record_opaque(&path)?;
+            }
+            Operand::Plugin(plugin) => self.closure.plugins.push(plugin),
+            Operand::SymbolsOrDirectory(path, mode) => {
+                if !(self.physical)(&self.cwd.join(&path))?.is_dir() {
+                    self.file(&path, None, mode, false)?;
+                    let path = self.find(&path, None)?;
+                    self.record_opaque(&path)?;
+                }
+            }
+            Operand::Library(name, mode) => self.traverse(Visit::Library { name, mode })?,
+            Operand::Search(_) => {}
+        }
+        Ok(())
+    }
+
     fn infer_target(&mut self, operands: &[Operand]) -> Result<()> {
         // BFD can inspect and skip incompatible candidates before reaching
         // a usable library. The actual dependency file includes the skipped
@@ -1298,7 +1383,7 @@ impl Resolver<'_> {
         // explicit object or archive rather than the worker architecture.
         if self.bfd {
             for operand in operands {
-                if let Operand::File(path) = operand
+                if let Operand::File(path, _) = operand
                     && let Ok(path) = self.find(path, None)
                     && !(self.virtual_file)(&path)
                     && let Some(identity) = Identity::read(&(self.physical)(&path)?)?
@@ -1451,10 +1536,6 @@ impl Resolver<'_> {
         })
     }
 
-    fn library(&mut self, name: &OsStr, mode: LibraryMode) -> Result<()> {
-        self.traverse(self.library_visit(name, mode)?)
-    }
-
     fn resolve_visit(
         &self,
         path: PathBuf,
@@ -1535,10 +1616,31 @@ impl Resolver<'_> {
     }
 
     fn traverse(&mut self, root: Visit) -> Result<()> {
-        let mut traversal = Traversal {
+        self.drive(&mut Traversal {
             pending: vec![root],
             ..Traversal::default()
+        })
+    }
+
+    fn parse_explicit_script(&mut self, path: &Path, mode: LibraryMode) -> Result<Vec<Visit>> {
+        let mut traversal = Traversal {
+            pending: vec![Visit::File {
+                path: path.to_owned(),
+                script: None,
+                mode,
+                force_script: true,
+            }],
+            deferred: Some(Vec::new()),
+            ..Traversal::default()
         };
+        self.drive(&mut traversal)?;
+        Ok(traversal
+            .deferred
+            .take()
+            .context("missing deferred script input list")?)
+    }
+
+    fn drive(&mut self, traversal: &mut Traversal) -> Result<()> {
         while let Some(visit) = traversal.pending.pop() {
             match visit {
                 Visit::File {
@@ -1559,7 +1661,7 @@ impl Resolver<'_> {
                     mode,
                     force_script,
                 } => {
-                    self.visit_selected(path, mode, force_script, &mut traversal)?;
+                    self.visit_selected(path, mode, force_script, traversal)?;
                 }
                 Visit::Search {
                     name,
@@ -1572,6 +1674,9 @@ impl Resolver<'_> {
                     traversal.active.remove(&identity);
                     self.visited.insert(visit);
                 }
+                Visit::Library { name, mode } => {
+                    traversal.pending.push(self.library_visit(&name, mode)?)
+                }
                 Visit::Directive {
                     input,
                     script,
@@ -1579,7 +1684,7 @@ impl Resolver<'_> {
                 } => match input {
                     ScriptInput::File(input) => {
                         self.closure.paths.observe(self.cwd, &input);
-                        traversal.pending.push(Visit::File {
+                        traversal.input(Visit::File {
                             path: input,
                             script: Some(script),
                             mode,
@@ -1595,9 +1700,7 @@ impl Resolver<'_> {
                             force_script: true,
                         });
                     }
-                    ScriptInput::Library(name) => {
-                        traversal.pending.push(self.library_visit(&name, mode)?)
-                    }
+                    ScriptInput::Library(name) => traversal.input(Visit::Library { name, mode }),
                     ScriptInput::Search(directory) => self.add_search(&directory)?,
                 },
             }
@@ -1742,6 +1845,7 @@ impl Resolver<'_> {
             path: path.clone(),
             mode,
             force_script,
+            explicit_phase: traversal.deferred.is_some(),
         };
         if self.visited.contains(&visit) {
             return Ok(());
@@ -2078,14 +2182,10 @@ mod tests {
     fn thin_archive(member: &str, size: usize) -> Vec<u8> {
         // GNU thin archive: header refers to an external member; it has
         // no embedded payload. All fixture names fit the short-name field.
+        let name = format!("{member}/");
         format!(
-            "!<thin>\n{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-            format!("{member}/"),
-            0,
-            0,
-            0,
-            "644",
-            size
+            "!<thin>\n{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            0, 0, 0, "644", size
         )
         .into_bytes()
     }
@@ -2180,26 +2280,138 @@ mod tests {
     }
 
     #[test]
-    fn shared_script_is_visited_for_each_library_mode() -> Result<()> {
+    fn library_mode_follows_each_input_and_relocatable_output() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        fs::write(root.join("libscript.a"), b"INPUT ( -lwanted )")?;
-        fs::write(root.join("libwanted.a"), b"!<arch>\n")?;
-        fs::write(root.join("libwanted.so"), b"\x7fELF\0\0\0\0")?;
-        let closure = LinkClosure::discover(
-            &words(&["-L.", "-Bstatic", "-lscript", "-Bdynamic", "-lscript"]),
-            root,
-            LinkerSearch::default(),
-            &|p| Ok(p.to_owned()),
-            &|_| false,
-        )?;
-        assert_eq!(
-            closure.files,
-            ["libscript.a", "libwanted.a", "libwanted.so"]
-                .map(|name| root.join(name))
-                .into_iter()
-                .collect()
+        for script in ["libscript.a", "script.ld"] {
+            fs::write(root.join(script), b"INPUT ( -lwanted )")?;
+        }
+        // Both are valid archives; the suffix determines search precedence.
+        for library in ["libwanted.a", "libwanted.so"] {
+            fs::write(root.join(library), b"!<arch>\n")?;
+        }
+        for bfd in [false, true] {
+            let discover = |args: &[&str]| {
+                LinkClosure::discover(
+                    &words(args),
+                    root,
+                    LinkerSearch {
+                        bfd,
+                        ..LinkerSearch::default()
+                    },
+                    &|p| Ok(p.to_owned()),
+                    &|_| false,
+                )
+            };
+            for script in ["-lscript", "script.ld"] {
+                let args = ["-L.", "-Bstatic", script, "-Bdynamic", script];
+                let closure = discover(&args)?;
+                assert!(closure.files.contains(&root.join("libwanted.a")));
+                assert!(closure.files.contains(&root.join("libwanted.so")));
+                let mut relocatable = args.to_vec();
+                relocatable.extend(["-r", "-Bdynamic", "-lwanted"]);
+                let closure = discover(&relocatable)?;
+                assert!(closure.files.contains(&root.join("libwanted.a")));
+                assert!(!closure.files.contains(&root.join("libwanted.so")));
+            }
+            let explicit = discover(&["-L.", "-Bstatic", "-T", "script.ld", "-Bdynamic"])?;
+            assert!(explicit.files.contains(&root.join("libwanted.a")));
+            assert!(!explicit.files.contains(&root.join("libwanted.so")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bfd_explicit_script_phase_preserves_search_and_include_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for name in ["first", "second"] {
+            fs::create_dir(root.join(name))?;
+            fs::write(root.join(name).join("libwanted.a"), b"!<arch>\n")?;
+        }
+        fs::write(root.join("search.ld"), b"SEARCH_DIR(first)")?;
+        fs::write(root.join("include.ld"), b"INCLUDE inc.ld")?;
+        fs::write(root.join("second/inc.ld"), b"INPUT(first/libwanted.a)")?;
+        let discover = |bfd, args: &[&str]| {
+            LinkClosure::discover(
+                &words(args),
+                root,
+                LinkerSearch {
+                    bfd,
+                    ..LinkerSearch::default()
+                },
+                &|p| Ok(p.to_owned()),
+                &|_| false,
+            )
+        };
+        let args = ["-lwanted", "-T", "search.ld", "-Lsecond"];
+        let bfd = discover(true, &args)?;
+        assert!(bfd.files.contains(&root.join("first/libwanted.a")));
+        assert!(!bfd.files.contains(&root.join("second/libwanted.a")));
+        let lld = discover(false, &args)?;
+        assert!(lld.files.contains(&root.join("second/libwanted.a")));
+        assert!(!lld.files.contains(&root.join("first/libwanted.a")));
+        let bfd = discover(true, &["-Lsecond", "-T", "search.ld", "-lwanted"])?;
+        assert!(bfd.files.contains(&root.join("second/libwanted.a")));
+        assert!(!bfd.files.contains(&root.join("first/libwanted.a")));
+
+        let args = ["-T", "include.ld", "-Lsecond"];
+        assert!(discover(true, &args).is_err());
+        assert!(
+            discover(false, &args)?
+                .files
+                .contains(&root.join("second/inc.ld"))
         );
+        assert!(
+            discover(true, &["-Lsecond", "-T", "include.ld"])?
+                .files
+                .contains(&root.join("second/inc.ld"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bfd_default_script_is_late_and_only_used_without_explicit_script() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("script.ld"), b"INPUT(-lwanted)")?;
+        fs::write(root.join("libwanted.a"), b"!<arch>\n")?;
+        fs::write(root.join("libwanted.so"), b"!<arch>\n")?;
+        let discover = |args: &[&str]| {
+            LinkClosure::discover(
+                &words(args),
+                root,
+                LinkerSearch {
+                    bfd: true,
+                    ..LinkerSearch::default()
+                },
+                &|p| Ok(p.to_owned()),
+                &|_| false,
+            )
+        };
+        let default = discover(&[
+            "-L.",
+            "-Bstatic",
+            "-dT",
+            "absent.ld",
+            "-dT",
+            "script.ld",
+            "-Bdynamic",
+        ])?;
+        assert!(default.files.contains(&root.join("script.ld")));
+        assert!(default.files.contains(&root.join("libwanted.so")));
+        assert!(!default.files.contains(&root.join("libwanted.a")));
+        let explicit = discover(&[
+            "-L.",
+            "-Bstatic",
+            "-dT",
+            "absent.ld",
+            "-T",
+            "script.ld",
+            "-Bdynamic",
+        ])?;
+        assert!(explicit.files.contains(&root.join("libwanted.a")));
+        assert!(!explicit.files.contains(&root.join("libwanted.so")));
         Ok(())
     }
 
@@ -2417,13 +2629,13 @@ mod tests {
             ]),
             InformationOptions::Unknown,
         )?;
-        assert_eq!(inputs.search, [PathBuf::from("a")]);
         assert_eq!(
             inputs.operands,
             [
+                Operand::Search("a".into()),
                 Operand::Library("foo".into(), LibraryMode::Static),
                 Operand::Library(":bar.so".into(), LibraryMode::Dynamic),
-                Operand::File("object.o".into())
+                Operand::File("object.o".into(), LibraryMode::Dynamic)
             ]
         );
         Ok(())

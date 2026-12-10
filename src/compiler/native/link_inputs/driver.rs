@@ -1156,6 +1156,17 @@ fn gnu_linker_defaults(
         .envs(environment)
         .arg("--verbose");
     let selection = closure::BfdDefaults::from_arguments(arguments.to_vec())?;
+    // A selected custom script replaces the built-in script, including
+    // its SEARCH_DIR directives. Do not query or inject absent defaults.
+    if selection.custom_script {
+        return Ok((
+            Vec::new(),
+            selection.format.map(|name| closure::BfdOutputFormat {
+                name,
+                endian: selection.endian,
+            }),
+        ));
+    }
     if let Some(emulation) = selection.emulation {
         command.arg("-m").arg(emulation);
     }
@@ -1178,7 +1189,7 @@ fn gnu_linker_defaults(
     }
     let output = command.output()?;
     ensure!(output.status.success(), "query GNU ld search directories");
-    let name = if selection.format.is_some() || selection.custom_script {
+    let name = if selection.format.is_some() {
         selection.format
     } else {
         closure::script_output_formats(&output.stdout, selection.endian)?.pop()
