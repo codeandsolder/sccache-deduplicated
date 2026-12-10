@@ -3633,6 +3633,36 @@ fn verify_pe_pdb(executable: &[u8], pdb: &Path, expected_path: &Path) -> anyhow:
     Ok(())
 }
 
+fn verify_coff_debug_disabled(compiler: &Path, cwd: &Path) -> anyhow::Result<()> {
+    use object::Object as _;
+
+    // PDB-specific selectors do not enable PDB production. The final
+    // debug mode disables it, even with inactive missing source files.
+    let mut disabled = sccache_command();
+    disabled.arg(compiler).current_dir(cwd).args([
+        "--target=x86_64-pc-windows-msvc",
+        "-fuse-ld=lld",
+        "-nostdlib",
+        "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/debug",
+        "-Xlinker",
+        "/pdb:symbols/disabled.pdb",
+        "-Xlinker",
+        "/natvis:absent.natvis",
+        "-Xlinker",
+        "/pdbstream:inactive=absent.txt",
+        "-Xlinker",
+        "/debug:none",
+        "-o",
+        "bin/disabled.exe",
+        "unit.obj",
+    ]);
+    disabled.assert().success();
+    let exe = fs::read(cwd.join("bin/disabled.exe"))?;
+    assert!(object::File::parse(exe.as_slice())?.pdb_info()?.is_none());
+    assert!(!cwd.join("symbols/disabled.pdb").exists());
+    Ok(())
+}
+
 fn verify_native_coff_link_delivery(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     let compiler = which("clang")?;
@@ -3712,31 +3742,7 @@ fn verify_native_coff_link_delivery(fixture: &mut WarmDistFixture) -> anyhow::Re
         assert_eq!(first, link(true)?);
         assert!(!cwd.join("bin/unit.pdb").exists());
 
-        // PDB-specific selectors do not enable PDB production. The final
-        // debug mode disables it, even with inactive missing source files.
-        let mut disabled = sccache_command();
-        disabled.arg(&compiler).current_dir(&cwd).args([
-            "--target=x86_64-pc-windows-msvc",
-            "-fuse-ld=lld",
-            "-nostdlib",
-            "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/debug",
-            "-Xlinker",
-            "/pdb:symbols/disabled.pdb",
-            "-Xlinker",
-            "/natvis:absent.natvis",
-            "-Xlinker",
-            "/pdbstream:inactive=absent.txt",
-            "-Xlinker",
-            "/debug:none",
-            "-o",
-            "bin/disabled.exe",
-            "unit.obj",
-        ]);
-        disabled.assert().success();
-        use object::Object as _;
-        let exe = fs::read(cwd.join("bin/disabled.exe"))?;
-        assert!(object::File::parse(exe.as_slice())?.pdb_info()?.is_none());
-        assert!(!cwd.join("symbols/disabled.pdb").exists());
+        verify_coff_debug_disabled(&compiler, &cwd)?;
     }
     Ok(())
 }
