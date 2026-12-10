@@ -389,7 +389,7 @@ fn process_links(pid: Pid, path: &Path, kind: &LookupKind) -> Result<Vec<Process
             Err(
                 rustix::io::Errno::NOENT
                 | rustix::io::Errno::NOTDIR
-                | rustix::io::Errno::ACCES
+                | rustix::io::Errno::ACCESS
                 | rustix::io::Errno::LOOP,
             ) => return Ok(None),
             Err(error) => return Err(error.into()),
