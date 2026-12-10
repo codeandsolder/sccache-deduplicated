@@ -455,6 +455,7 @@ impl NativeStore {
             }
         };
         self.reconcile_allocations(4096)?;
+        self.inner.checkpoint_integrity(true)?;
         #[cfg(target_os = "linux")]
         self.reclaim_retired_incremental(
             self.inner

@@ -104,21 +104,18 @@ pub(super) fn output_only_option(arg: &Argument<ArgData>) -> bool {
     })
 }
 
-pub(in crate::compiler) fn requires_driver(arguments: &[OsString], cwd: &Path) -> bool {
-    ArgsIter::new(
-        gcc::ExpandIncludeFile::new(cwd, arguments),
-        (gcc::ARGS, clang::ARGS),
-    )
-    .with_double_dashes()
-    .any(|arg| {
-        arg.is_ok_and(|arg| {
-            output_only_option(&arg)
-                || matches!(
-                    arg.flag_str(),
-                    Some("-dumpbase" | "-dumpbase-ext" | "-dumpdir")
-                )
+pub(in crate::compiler) fn requires_driver(arguments: &[OsString]) -> bool {
+    ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
+        .with_double_dashes()
+        .any(|arg| {
+            arg.is_ok_and(|arg| {
+                output_only_option(&arg)
+                    || matches!(
+                        arg.flag_str(),
+                        Some("-dumpbase" | "-dumpbase-ext" | "-dumpdir")
+                    )
+            })
         })
-    })
 }
 
 pub(super) fn driver_outputs(arguments: &[OsString]) -> Result<AuxiliaryOutputs> {
@@ -579,7 +576,7 @@ mod tests {
     #[test]
     fn driver_only_sidecar_is_not_a_source_or_macro_operand() -> Result<()> {
         let args = ["-D", "-MJ", "-MJ", "fragment.json", "-c", "a.c"].map(OsString::from);
-        assert!(requires_driver(&args, Path::new(".")));
+        assert!(requires_driver(&args));
         assert_eq!(
             driver_outputs(&args)?.files,
             BTreeMap::from([(
@@ -591,8 +588,7 @@ mod tests {
             )])
         );
         assert!(!requires_driver(
-            &["-o", "-ftime-trace", "a.c"].map(OsString::from),
-            Path::new(".")
+            &["-o", "-ftime-trace", "a.c"].map(OsString::from)
         ));
         Ok(())
     }

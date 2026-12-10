@@ -6,7 +6,7 @@ use bincode::Options;
 use redb::{ReadableDatabase, ReadableMultimapTable, ReadableTable};
 
 use super::{PackageArchiveLease, PackageRecord};
-use crate::store::{BLOB_PACKAGES, PACKAGE_ORIGINS, PACKAGES, encoding};
+use crate::store::{BLOB_LAYOUTS, BLOB_PACKAGES, PACKAGE_ORIGINS, PACKAGES, encoding};
 use crate::{
     BlobRef, ContentId, NativeStore, PackageCatalog, PackageRoute, PackageRouteEstimates,
     PackageTransferCost,
@@ -33,7 +33,8 @@ impl NativeStore {
             let reverse = read.open_multimap_table(BLOB_PACKAGES)?;
             let packages = read.open_table(PACKAGES)?;
             let origins = read.open_table(PACKAGE_ORIGINS)?;
-            let mut oversized = BTreeSet::new();
+            let layouts = read.open_table(BLOB_LAYOUTS)?;
+            let mut excluded = BTreeSet::new();
             let mut visits = 0_usize;
             for blob in missing {
                 for key in reverse.get(&blob.id.0)? {
@@ -46,8 +47,13 @@ impl NativeStore {
                         candidate.covers.insert(blob.id);
                         continue;
                     }
-                    if oversized.contains(&key) {
+                    if excluded.contains(&key) {
                         continue;
+                    }
+                    // Bound expensive archive validation as well as the
+                    // number of advertised candidates, including misses.
+                    if bounded && candidates.len() + excluded.len() >= MAX_CATALOG_CANDIDATES {
+                        return Ok(PackageCatalog::default());
                     }
                     let record = packages.get(&key.0)?.context("missing indexed package")?;
                     let record: PackageRecord = encoding().deserialize(record.value())?;
@@ -57,20 +63,29 @@ impl NativeStore {
                         "missing indexed package delivery source"
                     );
                     if record.source.size <= max_archive_bytes {
-                        if bounded && candidates.len() >= MAX_CATALOG_CANDIDATES {
-                            return Ok(PackageCatalog::default());
+                        let archive = match record.archive {
+                            Some(blob)
+                                if self.inner.blob_present(&layouts, blob.id, blob.size)? =>
+                            {
+                                Some(blob)
+                            }
+                            _ => None,
+                        };
+                        if archive.is_none() && locations.is_empty() {
+                            excluded.insert(key);
+                            continue;
                         }
                         candidates.insert(
                             key,
                             Candidate {
                                 package: record.metadata(),
-                                archive: record.archive,
+                                archive,
                                 origins: locations,
                                 covers: BTreeSet::from([blob.id]),
                             },
                         );
                     } else {
-                        oversized.insert(key);
+                        excluded.insert(key);
                     }
                 }
             }
@@ -120,13 +135,18 @@ impl NativeStore {
             // Candidate enumeration uses a read snapshot, not the store's
             // global mutation lock. Revalidate and pin each chosen package
             // atomically with eviction before exposing its archive.
-            let Some((record, tree)) = self.lookup_indexed_package(key, |record| {
-                Ok(record.metadata() == candidate.package && record.archive == Some(blob))
-            })?
+            let Some((record, tree)) = self.lookup_indexed_package(
+                key,
+                |record| Ok(record.metadata() == candidate.package && record.archive == Some(blob)),
+                |id, _, pins| Ok(Some(self.pin_indexed_tree(id, pins)?)),
+            )?
             else {
                 continue;
             };
-            self.inner.check_blob(blob.id, blob.size)?;
+            if self.inner.open_reference_if_present(blob)?.is_none() {
+                continue;
+            }
+            self.record_indexed_usage(crate::store::space::UsageRoot::Tree(record.tree))?;
             for id in candidate.covers {
                 remaining.remove(&id);
             }
@@ -225,6 +245,36 @@ mod tests {
         Ok(())
     }
 
+    fn verify_origin_survives_missing_archive(
+        store: &NativeStore,
+        blob: crate::BlobRef,
+        package: &crate::VerifiedPackage,
+    ) -> Result<()> {
+        let archive = store.plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?;
+        assert_eq!(archive.len(), 1);
+        let reference = archive[0].archive().blob;
+        drop(archive);
+        std::fs::remove_file(
+            store
+                .inner
+                .physical_blob_path(reference.id, crate::BlobEncoding::Raw),
+        )?;
+        let catalog = store.package_catalog(&[blob])?;
+        let candidate = catalog
+            .candidates
+            .values()
+            .next()
+            .context("missing surviving upstream route")?;
+        assert!(candidate.archive.is_none());
+        assert_eq!(candidate.origins, store.package_origins(package)?);
+        assert!(
+            store
+                .plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?
+                .is_empty()
+        );
+        Ok(())
+    }
+
     #[test]
     fn verified_origin_only_package_is_discoverable_after_reopen_and_removed_by_eviction()
     -> Result<()> {
@@ -314,6 +364,7 @@ mod tests {
         assert_eq!(offers[0].package.source, source);
         assert_eq!(offers[0].route, PackageRoute::Origin(location));
         verify_retained_upgrade(&store, source, policy, &original, blob, tree)?;
+        verify_origin_survives_missing_archive(&store, blob, &package)?;
         assert_eq!(store.evict_tree(tree)?, crate::Eviction::Pinned);
         drop(package);
         assert!(matches!(
@@ -604,6 +655,164 @@ mod tests {
         Ok(())
     }
 
+    fn assert_original_delivery(
+        store: &NativeStore,
+        blob: crate::BlobRef,
+        source: crate::PackageSource,
+        original: &[u8],
+    ) -> Result<super::PackageArchiveLease> {
+        let mut offers = store.plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?;
+        assert_eq!(offers.len(), 1);
+        let offer = offers.pop().context("missing archive offer")?;
+        assert_eq!(offer.archive().source, source);
+        let mut delivered = Vec::new();
+        offer.open_file()?.read_to_end(&mut delivered)?;
+        assert_eq!(delivered, original);
+        Ok(offer)
+    }
+
+    fn repair_missing_retained_archive(
+        store: &NativeStore,
+        blob: crate::BlobRef,
+        source: crate::PackageSource,
+        bytes: &[u8],
+        limits: crate::PackageImportLimits,
+        path: &std::path::Path,
+        id: crate::TreeId,
+    ) -> Result<()> {
+        let policy = limits.policy()?;
+        let nonretaining = PackagePolicy {
+            retain_original: false,
+            ..policy
+        };
+        // A missing archive alone must not make expanded content unavailable.
+        std::fs::remove_file(path)?;
+        assert!(
+            store
+                .lookup_package(source.identity, nonretaining)?
+                .is_some()
+        );
+        assert!(store.lookup_package(source.identity, policy)?.is_none());
+        let length = ArchiveLength::Exact(source.size);
+        let preparation = store.prepare_package(source.identity, length, limits, || Ok(()))?;
+        assert!(matches!(preparation, crate::PackagePreparation::Import(_)));
+        drop(preparation);
+        assert_eq!(
+            store
+                .import_package(
+                    source.identity,
+                    length,
+                    policy,
+                    bytes,
+                    PackageDecoder::InProcess
+                )?
+                .tree()
+                .id(),
+            id
+        );
+        drop(assert_original_delivery(store, blob, source, bytes)?);
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_package_content_can_be_repaired_without_losing_original_delivery() -> Result<()> {
+        use crate::{PackageImportLimits, PackagePreparation};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let directory = tempfile::tempdir()?;
+        let store = NativeStore::open(directory.path())?;
+        let (tar, blob) = fixture()?;
+        let small = gzip(&tar, flate2::Compression::best())?;
+        let fast = gzip(&tar, flate2::Compression::fast())?;
+        assert!(small.len() < fast.len());
+        let limits = PackageImportLimits {
+            retain_original: true,
+            max_concurrent_imports: 1,
+            max_archive_bytes: 1 << 20,
+            max_entries: 100,
+            max_expanded_bytes: 1 << 20,
+            max_tar_bytes: 1 << 20,
+            max_metadata_bytes: 1 << 20,
+            decoder_memory_bytes: 1 << 20,
+            decoder_timeout_secs: 5,
+        };
+        let policy = limits.policy()?;
+        let small_source = source(&small, PackageCompression::Gzip)?;
+        let fast_source = source(&fast, PackageCompression::Gzip)?;
+        let import = |source: crate::PackageSource, bytes: &[u8], policy| {
+            store.import_package(
+                source.identity,
+                ArchiveLength::Exact(source.size),
+                policy,
+                bytes,
+                PackageDecoder::InProcess,
+            )
+        };
+        let id = import(small_source, &small, policy)?.tree().id();
+        assert_eq!(import(fast_source, &fast, policy)?.tree().id(), id);
+        let logical = blob.size + small_source.size + fast_source.size;
+        assert_eq!(store.stats()?.logical_bytes, logical);
+
+        fs::remove_file(store.inner.encoded_blob_path(blob.id))?;
+        assert!(
+            store
+                .lookup_package(small_source.identity, policy)?
+                .is_none()
+        );
+        let offer = assert_original_delivery(&store, blob, small_source, &small)?;
+        assert_eq!(store.evict_tree(id)?, crate::Eviction::Pinned);
+
+        let path = store
+            .inner
+            .physical_blob_path(offer.archive().blob.id, crate::BlobEncoding::Raw);
+        fs::remove_file(&path)?;
+        fs::write(&path, vec![0; small.len()])?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+        assert!(offer.open_file().is_err());
+        drop(offer);
+        let catalog = store.package_catalog(&[blob])?;
+        assert_eq!(catalog.candidates.len(), 1);
+        drop(assert_original_delivery(&store, blob, fast_source, &fast)?);
+
+        let length = ArchiveLength::Exact(small_source.size);
+        let preparation =
+            store.prepare_package(small_source.identity, length, limits, || Ok(()))?;
+        assert!(matches!(preparation, PackagePreparation::Import(_)));
+        drop(preparation);
+
+        let nonretaining = PackagePolicy {
+            retain_original: false,
+            ..policy
+        };
+        // Re-importing without requesting retention still repairs an already
+        // retained original, as well as the damaged expanded tree.
+        assert_eq!(import(small_source, &small, nonretaining)?.tree().id(), id);
+        assert!(
+            store
+                .lookup_package(small_source.identity, policy)?
+                .is_some()
+        );
+        assert!(
+            store
+                .lookup_package(fast_source.identity, policy)?
+                .is_some()
+        );
+        assert_eq!(store.stats()?.logical_bytes, logical);
+        assert_eq!(store.stats()?.blobs, 3);
+
+        repair_missing_retained_archive(&store, blob, small_source, &small, limits, &path, id)?;
+        assert_eq!(
+            store.evict_tree(id)?,
+            crate::Eviction::Removed {
+                unreferenced_logical_bytes: logical,
+            }
+        );
+        store.collect_garbage(8)?;
+        assert_eq!(store.stats()?.blobs, 0);
+        assert_eq!(store.stats()?.pending_gc_blobs, 0);
+        Ok(())
+    }
+
     #[test]
     fn retained_archive_can_be_added_without_changing_package_tree() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -625,6 +834,7 @@ mod tests {
                 .is_empty()
         );
         policy.retain_original = true;
+        assert!(store.lookup_package(source.identity, policy)?.is_none());
         let second = store.import_package(
             source.identity,
             ArchiveLength::Exact(source.size),

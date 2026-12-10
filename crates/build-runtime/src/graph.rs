@@ -85,11 +85,21 @@ impl BuildGraph {
         let count = dependencies.len();
         ensure!(costs.len() == count, "missing build node costs");
         let mut active = vec![false; count];
-        let mut pending = roots.into_iter().collect::<Vec<_>>();
+        let mut pending = Vec::new();
+        // Mark on enqueue rather than pop. Dense DAGs and repeated
+        // requested roots then need at most one frontier slot per node.
+        for root in roots {
+            ensure!(root < count, "unknown requested build node {root}");
+            if !std::mem::replace(&mut active[root], true) {
+                pending.push(root);
+            }
+        }
         while let Some(node) = pending.pop() {
-            ensure!(node < count, "unknown requested build node {node}");
-            if !std::mem::replace(&mut active[node], true) {
-                pending.extend(dependencies[node].iter().map(BuildDependency::producer));
+            for dep in dependencies[node].iter().map(BuildDependency::producer) {
+                ensure!(dep < count, "node {node} depends on unknown node {dep}");
+                if !std::mem::replace(&mut active[dep], true) {
+                    pending.push(dep);
+                }
             }
         }
         let active_count = active.iter().filter(|&&value| value).count();
@@ -115,6 +125,12 @@ impl BuildGraph {
                     released: false,
                 });
             }
+        }
+
+        // Group the subscribers of each artifact. Notification can then
+        // locate exactly its fan-out without scanning unrelated outputs.
+        for edges in &mut successors {
+            edges.sort_unstable_by(|a, b| a.artifact.cmp(&b.artifact));
         }
 
         // A single reverse topological pass computes the critical path and
@@ -210,14 +226,13 @@ impl BuildGraph {
             self.state.get(producer) == Some(&State::Running),
             "artifact producer is not running"
         );
-        let mut found = false;
-        for offset in 0..self.successors[producer].len() {
-            if self.successors[producer][offset].artifact.as_ref() == Some(path) {
-                found = true;
-                self.release(producer, offset);
-            }
+        let edges = &self.successors[producer];
+        let first = edges.partition_point(|edge| edge.artifact.as_ref() < Some(path));
+        let end = edges.partition_point(|edge| edge.artifact.as_ref() <= Some(path));
+        ensure!(first < end, "unrequested build artifact");
+        for offset in first..end {
+            self.release(producer, offset);
         }
-        ensure!(found, "unrequested build artifact");
         Ok(())
     }
 
@@ -322,6 +337,49 @@ mod tests {
         assert_eq!(graph.take_ready(), Some(2));
         graph.complete(1)?;
         graph.complete(2)?;
+        assert!(graph.is_complete());
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_fanout_releases_only_matching_consumers_and_preserves_terminal_dependencies()
+    -> Result<()> {
+        let first = BuildPath::new(b"/out/first.rmeta".to_vec())?;
+        let second = BuildPath::new(b"/out/second.rmeta".to_vec())?;
+        let artifact = |path: &BuildPath| BuildDependency::Artifact {
+            producer: 0,
+            path: path.clone(),
+        };
+        let mut graph = BuildGraph::new_reachable(
+            &[
+                vec![],
+                vec![artifact(&second)],
+                vec![artifact(&first)],
+                vec![artifact(&second), artifact(&first)],
+                vec![artifact(&first), 0.into()],
+                vec![1.into(), 2.into(), 3.into(), 4.into()],
+            ],
+            &[1; 6],
+            [5, 5, 3, 5],
+        )?;
+        assert_eq!(graph.take_ready(), Some(0));
+        graph.artifact_ready(0, &first)?;
+        assert_eq!(graph.take_ready(), Some(2));
+        graph.artifact_ready(0, &first)?;
+        assert_eq!(graph.take_ready(), None);
+        graph.complete(2)?;
+        graph.artifact_ready(0, &second)?;
+        assert_eq!(graph.take_ready(), Some(1));
+        assert_eq!(graph.take_ready(), Some(3));
+        assert_eq!(graph.take_ready(), None);
+        graph.complete(1)?;
+        graph.complete(3)?;
+        assert!(!graph.is_complete());
+        graph.complete(0)?;
+        assert_eq!(graph.take_ready(), Some(4));
+        graph.complete(4)?;
+        assert_eq!(graph.take_ready(), Some(5));
+        graph.complete(5)?;
         assert!(graph.is_complete());
         Ok(())
     }

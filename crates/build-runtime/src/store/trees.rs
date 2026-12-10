@@ -409,7 +409,7 @@ impl NativeStore {
         &self,
         id: TreeId,
         read: &ReadTransaction,
-        mut pins: MutexGuard<'_, Pins>,
+        pins: MutexGuard<'_, Pins>,
     ) -> Result<Option<TreeLease>> {
         if pins.evicting == Some(Root::Tree(id)) {
             return Ok(None);
@@ -418,16 +418,36 @@ impl NativeStore {
         let Some(record) = trees.get(&id.0)? else {
             return Ok(None);
         };
-        // A tree's identity is immutable. Pin the root before validating
-        // its manifest and files, without retaining the shared pin mutex.
+        self.lease_indexed_tree_record(id, record.value(), pins)
+    }
+
+    // The caller has resolved the indexed root and checked eviction under
+    // this same pin guard. Archive delivery needs only the root pin, not
+    // the availability of the expanded file closure.
+    pub(super) fn pin_indexed_tree(
+        &self,
+        id: TreeId,
+        mut pins: MutexGuard<'_, Pins>,
+    ) -> Result<TreePin> {
         let count = pins.trees.entry(id).or_default();
         *count = count.checked_add(1).context("tree pin count overflow")?;
         drop(pins);
-        let pin = TreePin {
+        Ok(TreePin {
             inner: Arc::clone(&self.inner),
             id,
-        };
-        let manifest: TreeManifest = encoding().deserialize(record.value())?;
+        })
+    }
+
+    pub(super) fn lease_indexed_tree_record(
+        &self,
+        id: TreeId,
+        encoded: &[u8],
+        pins: MutexGuard<'_, Pins>,
+    ) -> Result<Option<TreeLease>> {
+        // Pin before validating the manifest and files, without retaining
+        // the shared pin mutex during filesystem or digest work.
+        let pin = self.pin_indexed_tree(id, pins)?;
+        let manifest: TreeManifest = encoding().deserialize(encoded)?;
         let (actual, blobs) = manifest.identity_and_blobs()?;
         ensure!(actual == id, "invalid indexed tree");
         if !self.blobs_present(&blobs)? {
@@ -624,6 +644,15 @@ impl TreeLease {
 pub struct TreePin {
     inner: Arc<Inner>,
     id: TreeId,
+}
+
+impl TreePin {
+    pub(super) fn open_reference(
+        &self,
+        blob: BlobRef,
+    ) -> Result<(crate::BlobReader, crate::BlobEncoding)> {
+        self.inner.open_reference(blob)
+    }
 }
 
 impl Drop for TreePin {
