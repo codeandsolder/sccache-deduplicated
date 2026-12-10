@@ -18,12 +18,8 @@ version=$(rustup run "$toolchain" rustc -vV)
 tmp=$(mktemp -d "$scratch/native-clippy.XXXXXXXX")
 stage=$(mktemp -d "$(dirname -- "$output")/.native-clippy.XXXXXXXX")
 trap 'rm -rf -- "$tmp" "$stage"' EXIT
-mkdir "$tmp/source"
-git -C "$rust" archive "$revision" src/tools/clippy | tar -xf - -C "$tmp/source"
-(cd "$tmp/source"; git apply --check "$here/driver.patch"; git apply "$here/driver.patch")
+"$here/prepare-source" "$rust" "$tmp/source"
 source_dir="$tmp/source/src/tools/clippy"
-cp -- "$repo/crates/rust-build/src/metadata/clippy_input.rs" "$source_dir/clippy_lints/src/cargo/native_metadata.rs"
-cp -- "$here/Cargo.lock" "$source_dir/Cargo.lock"
 # Select the existing installation explicitly. Never invoke rustc outside
 # the managed compilation path to build the driver.
 (cd "$source_dir"; cargo +"$toolchain" rustc --locked --release --bin clippy-driver --target-dir "$tmp/target" -- -C "link-arg=-Wl,-rpath,\$ORIGIN/../lib")
