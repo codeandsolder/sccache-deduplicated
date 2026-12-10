@@ -2,13 +2,15 @@
 
 use super::{cargo_command, command_index_with_directory, exit_code, toolchain};
 use anyhow::{Context, Result, bail, ensure};
+use sccache_build::FileVersion;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::{CString, OsStr, OsString},
     fs::{self, File},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read as _, Write},
+    os::fd::AsRawFd as _,
     os::unix::{
         ffi::OsStrExt,
         fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -73,6 +75,13 @@ struct Artifact {
     cwd: PathBuf,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RuntimeFile {
+    blake3: String,
+    mode: u32,
+    resolved: PathBuf,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Bundle {
     root: PathBuf,
@@ -80,7 +89,7 @@ struct Bundle {
     toolchain: String,
     artifacts: Vec<Artifact>,
     // Relative paths remain valid only at the original absolute bundle root.
-    files: BTreeMap<PathBuf, String>,
+    files: BTreeMap<PathBuf, RuntimeFile>,
     library_dirs: BTreeSet<PathBuf>,
     rust_libdir: PathBuf,
 }
@@ -119,17 +128,44 @@ fn output_path(root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(relative)
 }
 
-fn digest(path: &Path) -> Result<String> {
-    let mut file =
-        File::open(path).with_context(|| format!("open destination output {}", path.display()))?;
+// Observe the actual opened inode, not the result of a separate pathname
+// check. A retained bundle has an unchanged, caller-owned namespace; this
+// validates each observation, not an atomic snapshot of all runtime files.
+fn observe_file<T>(
+    root: &Path,
+    path: &Path,
+    read: impl FnOnce(&mut File, &fs::Metadata, PathBuf) -> Result<T>,
+) -> Result<T> {
+    relative(root, path)?;
+    let mut file = sccache_bounded_io::open_regular(path)
+        .with_context(|| format!("open destination output {}", path.display()))?;
+    let metadata = file.metadata()?;
+    let version = FileVersion::from(&metadata);
+    let resolved = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    let resolved_relative = relative(root, &resolved)
+        .context("opened destination output is outside the retained bundle")?;
+    let result = read(&mut file, &metadata, resolved_relative)?;
     ensure!(
-        file.metadata()?.is_file(),
-        "not a regular output: {}",
+        FileVersion::from(&file.metadata()?) == version
+            && fs::canonicalize(path)? == resolved
+            && FileVersion::from(&fs::metadata(path)?) == version,
+        "destination output changed during observation: {}",
         path.display()
     );
-    let mut hasher = blake3::Hasher::new();
-    io::copy(&mut file, &mut hasher)?;
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok(result)
+}
+
+fn digest(root: &Path, path: &Path) -> Result<RuntimeFile> {
+    observe_file(root, path, |file, metadata, resolved| {
+        let mut hasher = blake3::Hasher::new();
+        let size = io::copy(&mut file.take(metadata.len()), &mut hasher)?;
+        ensure!(size == metadata.len(), "destination output size changed");
+        Ok(RuntimeFile {
+            blake3: hasher.finalize().to_hex().to_string(),
+            mode: metadata.permissions().mode() & 0o7777,
+            resolved,
+        })
+    })
 }
 
 fn runtime_file(path: &Path, metadata: &fs::Metadata) -> bool {
@@ -149,7 +185,7 @@ fn runtime_files(
     root: &Path,
     out_dirs: &BTreeSet<PathBuf>,
     artifacts: &[Artifact],
-) -> Result<BTreeMap<PathBuf, String>> {
+) -> Result<BTreeMap<PathBuf, RuntimeFile>> {
     let mut files = BTreeMap::new();
     for tree in ["build", "target"] {
         let path = root.join(tree);
@@ -174,20 +210,21 @@ fn runtime_files(
                         relative.components().any(|part| part.as_os_str() == "out")
                     }));
             if runtime_file(path, &metadata) || (generated && metadata.is_file()) {
-                files.insert(output_path(root, path)?, digest(path)?);
+                files.insert(relative(root, path)?, digest(root, path)?);
             }
         }
     }
     for artifact in artifacts {
         let path = root.join(&artifact.path);
+        let observed = match files.entry(artifact.path.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(digest(root, &path)?),
+        };
         ensure!(
-            fs::metadata(&path)?.permissions().mode() & 0o111 != 0,
+            observed.mode & 0o111 != 0,
             "Cargo executable is not executable: {}",
             path.display()
         );
-        if !files.contains_key(&artifact.path) {
-            files.insert(artifact.path.clone(), digest(&path)?);
-        }
     }
     Ok(files)
 }
@@ -368,7 +405,7 @@ fn capture_build(
     test: bool,
     args: Vec<OsString>,
 ) -> Result<(i32, BuildOutputs)> {
-    let log = File::create(root.join("cargo-messages.jsonl"))?;
+    let log = File::create_new(root.join("cargo-messages.jsonl"))?;
     let mut child = cargo_command(args, None)?
         // Nested Cargo uses a workspace-partitioned retained directory too.
         .env(
@@ -391,7 +428,8 @@ fn capture_build(
 }
 
 fn record(root: &Path, mut args: Vec<OsString>) -> Result<i32> {
-    let runtime = fs::read_to_string(RUNTIME_SESSION)
+    let runtime = sccache_bounded_io::open_regular(Path::new(RUNTIME_SESSION))
+        .and_then(io::read_to_string)
         .context("destination materialization must run inside the managed immutable runtime")?;
     ensure!(
         root.is_absolute() && fs::canonicalize(root)? == root,
@@ -474,14 +512,17 @@ fn record(root: &Path, mut args: Vec<OsString>) -> Result<i32> {
 
 fn load(root: &Path) -> Result<Bundle> {
     let root = fs::canonicalize(root)?;
-    let bundle: Bundle = serde_json::from_reader(File::open(root.join(MANIFEST))?)?;
+    let bundle: Bundle = observe_file(&root, &root.join(MANIFEST), |file, metadata, _| {
+        Ok(serde_json::from_reader(file.take(metadata.len()))?)
+    })?;
     ensure!(
         bundle.root == root,
         "destination bundle cannot be relocated: built at {}",
         bundle.root.display()
     );
-    for path in bundle.files.keys() {
+    for (path, file) in &bundle.files {
         relative(&root, &root.join(path))?;
+        relative(&root, &root.join(&file.resolved))?;
     }
     for artifact in &bundle.artifacts {
         ensure!(
@@ -555,9 +596,8 @@ fn admit_device(path: &Path) -> Result<()> {
 fn verify_files(bundle: &Bundle) -> Result<()> {
     for (relative, expected) in &bundle.files {
         let path = bundle.root.join(relative);
-        output_path(&bundle.root, &path)?;
         ensure!(
-            &digest(&path)? == expected,
+            &digest(&bundle.root, &path)? == expected,
             "destination output changed: {}",
             path.display()
         );
@@ -623,7 +663,7 @@ fn execute(root: &Path, args: &[OsString]) -> Result<i32> {
         fs::read_to_string("/proc/sys/kernel/hostname")?.trim(),
         bundle.runtime.lines().next().unwrap_or_default(),
         path.display(),
-        bundle.files[&artifact.path]
+        bundle.files[&artifact.path].blake3
     );
     let mut command = Command::new(path);
     command
@@ -727,6 +767,62 @@ mod tests {
         verify_files(&bundle)?;
         fs::write(&child, b"different executable")?;
         assert!(verify_files(&bundle).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn destination_snapshot_rejects_special_files_changed_modes_and_alias_targets() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let bundle_root = root.join("bundle");
+        fs::create_dir(&bundle_root)?;
+        let first = bundle_root.join("first");
+        let second = bundle_root.join("second");
+        let outside = root.join("outside");
+        let alias = bundle_root.join("runtime");
+        for path in [&first, &second, &outside] {
+            fs::write(path, b"same bytes")?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+        symlink("first", &alias)?;
+        let observed = digest(&bundle_root, &alias)?;
+        assert_eq!(observed.resolved, Path::new("first"));
+        assert_eq!(observed.mode, 0o755);
+        let bundle = Bundle {
+            root: bundle_root.clone(),
+            runtime: "fixture".into(),
+            toolchain: "fixture".into(),
+            artifacts: Vec::new(),
+            files: BTreeMap::from([(PathBuf::from("runtime"), observed)]),
+            library_dirs: BTreeSet::new(),
+            rust_libdir: root,
+        };
+        verify_files(&bundle)?;
+        // Persist and reload the identity, not only the in-memory snapshot.
+        let manifest = bundle_root.join(MANIFEST);
+        serde_json::to_writer(File::create_new(&manifest)?, &bundle)?;
+        let bundle = load(&bundle_root)?;
+        verify_files(&bundle)?;
+        fs::set_permissions(&first, fs::Permissions::from_mode(0o644))?;
+        assert!(verify_files(&bundle).is_err());
+        fs::set_permissions(&first, fs::Permissions::from_mode(0o755))?;
+        verify_files(&bundle)?;
+        fs::remove_file(&alias)?;
+        symlink("second", &alias)?;
+        assert!(verify_files(&bundle).is_err());
+        fs::remove_file(&alias)?;
+        symlink(&outside, &alias)?;
+        assert!(digest(&bundle_root, &alias).is_err());
+        fs::remove_file(&alias)?;
+        ensure!(
+            Command::new("mkfifo").arg(&alias).status()?.success(),
+            "create FIFO"
+        );
+        assert!(verify_files(&bundle).is_err());
+        fs::remove_file(&manifest)?;
+        fs::rename(&alias, manifest)?;
+        assert!(load(&bundle_root).is_err());
         Ok(())
     }
 
