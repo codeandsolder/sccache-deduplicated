@@ -4178,6 +4178,57 @@ mod tests {
 
     #[test]
     #[ignore = "requires GCC, ldd and Linux Bubblewrap"]
+    fn native_runtime_caller_input_in_output_namespace() -> Result<()> {
+        let fixture = CompilerPlanFixture::new()?;
+        let temp = tempfile::tempdir_in(fixture.root.path())?;
+        let cwd = temp.path().canonicalize()?;
+        let projected = cwd.join("projected");
+        std::fs::create_dir(&projected)?;
+        std::fs::write(
+            projected.join("payload.bin"),
+            b"ordinary-output-directory-input",
+        )?;
+        std::fs::write(
+            cwd.join("input.s"),
+            b".section .rodata\n.incbin \"/out/payload.bin\"\n",
+        )?;
+        let args = ["-c", "input.s", "-o", "input.o"].map(OsString::from);
+        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let hash = hash_test_invocation(
+            &fixture.rt,
+            &fixture.creator,
+            Path::new("/usr/bin/gcc"),
+            &cwd,
+            &args,
+            &environment,
+            &fixture.config,
+        )?;
+        let (mut plan, _) =
+            plan_fixture_compilation(hash, &cwd, &fixture.config, false, &fixture.digests)?;
+        let mut coordinates = dist::PathTransformer::new();
+        coordinates.add_root_mapping(projected, "/out");
+        plan.runtime_coordinates.push(coordinates.into_layout());
+        let result = execute_fixture_plan(&plan, &fixture.store, &cwd)?;
+        let manifest = result
+            .successful_result()
+            .context("missing assembly result")?;
+        let Artifact::File { blob, .. } =
+            manifest.outputs.values().next().context("missing object")?
+        else {
+            anyhow::bail!("expected a regular object file");
+        };
+        let mut bytes = Vec::new();
+        result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+        assert!(
+            bytes
+                .windows(b"ordinary-output-directory-input".len())
+                .any(|part| part == b"ordinary-output-directory-input")
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GCC, ldd and Linux Bubblewrap"]
     fn native_substituted_assembler_observation_replays_and_invalidates() -> Result<()> {
         use crate::build_runtime::wire::DependencyDecision;
         let fixture = CompilerPlanFixture::new()?;

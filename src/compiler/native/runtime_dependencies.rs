@@ -252,7 +252,6 @@ impl<'a> Capture<'a> {
                     .any(|scratch| scratch.as_bytes() == TEMP_DIRECTORY.as_bytes()))
             || path.within(b"/proc")
             || path.within(b"/dev")
-            || path.within(b"/out")
     }
 
     fn candidate(&self, path: &BuildPath) -> Result<Candidate> {
