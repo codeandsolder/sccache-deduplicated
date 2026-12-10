@@ -1102,8 +1102,8 @@ impl<'a> Tracees<'a> {
     ) -> Result<()> {
         self.monitor.check()?;
         let permit = receipt.path_permit()?;
-        let pending = runtime::pending(pid, number, args)?;
-        if runtime::may_block(pid, &pending)? {
+        let mut pending = runtime::pending(pid, number, args)?;
+        if receipt.release_for_blocking_open(pid, &mut pending)? {
             drop(permit);
         } else {
             self.runtime_queue.active = Some((pid, permit));

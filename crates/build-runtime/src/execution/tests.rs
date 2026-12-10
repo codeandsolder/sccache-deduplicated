@@ -2356,7 +2356,10 @@ wait "$reader"
 /usr/bin/mkfifo /tmp/race/pipe
 (IFS= read -r value < /tmp/race/pipe; test "$value" = "complete") &
 consumer=$!
-printf 'complete\n' > /tmp/race/pipe
+exec 4>/tmp/race/pipe
+/usr/bin/mv /tmp/race/pipe /tmp/race/renamed-pipe
+printf 'complete\n' >&4
+exec 4>&-
 wait "$consumer"
 printf 'complete' > /out/nested/object"#,
     )?;

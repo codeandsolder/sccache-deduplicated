@@ -119,6 +119,7 @@ pub(super) struct Call {
     kind: CallKind,
     kernel_entries: Result<BTreeMap<BuildPath, PathKind>>,
     descriptor_only: bool,
+    blocking: Option<BlockedOpen>,
 }
 
 fn path_bytes(path: &Path) -> Result<ObservedPath> {
@@ -622,6 +623,7 @@ pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
             kind,
             kernel_entries,
             descriptor_only,
+            blocking: None,
         }),
         operation,
         path,
@@ -668,31 +670,121 @@ impl Drop for PathPermit {
     }
 }
 
-/// A potentially blocking open of an IPC endpoint must not prevent a
-/// sibling from opening its other end. Ordinary named file operations are
-/// serialized only until their syscall outcome has been recorded.
-pub(super) fn may_block(pid: Pid, pending: &Pending) -> Result<bool> {
+// A blocking open may overlap renaming or unlinking its endpoint. Pin
+// the inode at entry and reserve an observation position. If the eventual
+// descriptor names that inode, linearize the lookup at the reserved
+// position even when its visible name has changed before the exit stop.
+struct BlockedOpen {
+    slot: usize,
+    file: File,
+    path: ObservedPath,
+}
+
+impl BlockedOpen {
+    fn complete(self, pid: Pid, result: i64, outcome: &mut LookupOutcome) -> Result<Option<usize>> {
+        let LookupOutcome::Success { resolved, .. } = outcome else {
+            return Ok(None);
+        };
+        let observed = fs::metadata(format!("/proc/{pid}/fd/{result}"))?;
+        let expected = self.file.metadata()?;
+        if (observed.dev(), observed.ino()) != (expected.dev(), expected.ino()) {
+            return Ok(None);
+        }
+        *resolved = Some(self.path);
+        Ok(Some(self.slot))
+    }
+}
+
+enum OpenBlocking {
+    No,
+    Unknown,
+    Named(File, ObservedPath),
+}
+
+fn blocking_type(file: &File, flags: u64) -> Result<bool> {
     use std::os::unix::fs::FileTypeExt as _;
+    let kind = file.metadata()?.file_type();
+    Ok(
+        (kind.is_fifo() && flags & libc::O_ACCMODE as u64 != libc::O_RDWR as u64)
+            || kind.is_char_device()
+            || kind.is_block_device(),
+    )
+}
+
+fn blocking_path(
+    root: &impl std::os::fd::AsFd,
+    path: &Path,
+    call: &Call,
+) -> Result<Option<BuildPath>> {
+    use crate::runtime_receipt::{
+        kernel,
+        namespace::{NamespaceLookup, resolve_path},
+        validation::lookup_policy,
+    };
+    let CallKind::Lookup(kind) = &call.kind else {
+        return Ok(None);
+    };
+    let entries = call
+        .kernel_entries
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+    let lookup = resolve_path(&path_bytes(path)?, lookup_policy(kind)?, |logical| {
+        if let Some(entry) = entries.get(logical) {
+            return Ok(Some(entry.clone()));
+        }
+        if let Some(entry) = kernel::fixed_entry(logical) {
+            return Ok(Some(entry));
+        }
+        topology_entry(root, logical)
+    })?;
+    match lookup {
+        NamespaceLookup::Present { path, .. } => Ok(Some(path)),
+        NamespaceLookup::Failed { .. } => Ok(None),
+    }
+}
+
+/// A potentially blocking IPC open must not prevent a sibling from
+/// opening its other end. Ordinary named file operations remain ordered.
+fn blocking_open(pid: Pid, pending: &Pending) -> Result<OpenBlocking> {
     let Some(flags) = pending.flags.as_ref().ok().copied().flatten() else {
-        return Ok(false);
+        return Ok(OpenBlocking::No);
     };
     if flags & (libc::O_NONBLOCK | libc::O_PATH) as u64 != 0
         || flags & (libc::O_CREAT | libc::O_EXCL) as u64 == (libc::O_CREAT | libc::O_EXCL) as u64
         || flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64
     {
-        return Ok(false);
+        return Ok(OpenBlocking::No);
     }
     let Ok(Some(path)) = &pending.path else {
-        return Ok(false);
+        return Ok(OpenBlocking::No);
     };
     let root = open(
         format!("/proc/{pid}/root"),
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
+    let call = pending.runtime.as_ref().context("missing runtime open")?;
+    // A /proc/self link is interpreted in the calling task's PID
+    // namespace. The observer cannot classify it by opening the same
+    // lexical name from its own process. Resolve the captured aliases.
+    let kernel_alias = call
+        .kernel_entries
+        .as_ref()
+        .is_ok_and(|entries| !entries.is_empty());
+    let canonical = if kernel_alias {
+        let Some(path) = blocking_path(&root, path, call)? else {
+            return Ok(OpenBlocking::Unknown);
+        };
+        Some(path)
+    } else {
+        None
+    };
+    let probe_path = canonical.as_ref().map_or(path.as_path(), |path| {
+        Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()))
+    });
     let probe = openat2(
         &root,
-        path,
+        probe_path,
         OFlags::PATH
             | OFlags::CLOEXEC
             | if flags & libc::O_NOFOLLOW as u64 != 0 {
@@ -703,24 +795,56 @@ pub(super) fn may_block(pid: Pid, pending: &Pending) -> Result<bool> {
         Mode::empty(),
         ResolveFlags::IN_ROOT,
     );
-    match probe {
+    let pinned = match probe {
         Ok(fd) => {
-            let kind = File::from(fd).metadata()?.file_type();
-            Ok(
-                (kind.is_fifo() && flags & libc::O_ACCMODE as u64 != libc::O_RDWR as u64)
-                    || kind.is_char_device()
-                    || kind.is_block_device(),
-            )
+            let file = File::from(fd);
+            if !blocking_type(&file, flags)? {
+                return Ok(OpenBlocking::No);
+            }
+            Some(file)
         }
         // A missing component cannot block while the topology is pinned.
-        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::ACCESS) => {
-            Ok(false)
+        Err(
+            rustix::io::Errno::NOENT
+            | rustix::io::Errno::NOTDIR
+            | rustix::io::Errno::ACCESS
+            | rustix::io::Errno::NAMETOOLONG,
+        ) => return Ok(OpenBlocking::No),
+        // A magic link may denote a named or anonymous IPC endpoint.
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::XDEV) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let canonical = match canonical {
+        Some(path) => path,
+        None => {
+            let Some(path) = blocking_path(&root, path, call)? else {
+                return Ok(OpenBlocking::Unknown);
+            };
+            path
         }
-        // A kernel magic link can refer to an IPC endpoint without a
-        // normal pathname. Do not deadlock such opens on the path gate.
-        Err(rustix::io::Errno::LOOP | rustix::io::Errno::XDEV) => Ok(true),
-        Err(error) => Err(error.into()),
+    };
+    let file = if let Some(file) = pinned {
+        file
+    } else {
+        let name = Path::new(std::ffi::OsStr::from_bytes(canonical.as_bytes()));
+        match openat2(
+            &root,
+            name,
+            OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(_) => return Ok(OpenBlocking::Unknown),
+        }
+    };
+    if !blocking_type(&file, flags)? {
+        return Ok(OpenBlocking::No);
     }
+    Ok(OpenBlocking::Named(
+        file,
+        ObservedPath::new(canonical.as_bytes().to_vec())?,
+    ))
 }
 
 /// Shared attempt evidence, including separately launched linker processes.
@@ -732,7 +856,7 @@ pub struct ObservationSession {
 }
 
 struct ReceiptData {
-    observations: Vec<RuntimeObservation>,
+    observations: Vec<Option<RuntimeObservation>>,
     private_mounts: std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
     remaining: u64,
 }
@@ -797,7 +921,7 @@ impl ObservationSession {
             .into_inner()
             .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
         let receipt = RuntimeReceipt {
-            observations: data.observations,
+            observations: data.observations.into_iter().flatten().collect(),
             private_mounts: data.private_mounts,
         };
         receipt.validate()?;
@@ -826,7 +950,37 @@ impl Receipt {
         self.gate.acquire()
     }
 
+    pub(super) fn release_for_blocking_open(
+        &self,
+        pid: Pid,
+        pending: &mut Pending,
+    ) -> Result<bool> {
+        match blocking_open(pid, pending)? {
+            OpenBlocking::No => Ok(false),
+            OpenBlocking::Unknown => Ok(true),
+            OpenBlocking::Named(file, path) => {
+                let mut data = self
+                    .shared
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+                let slot = data.observations.len();
+                data.observations.push(None);
+                pending
+                    .runtime
+                    .as_mut()
+                    .context("missing runtime open")?
+                    .blocking = Some(BlockedOpen { slot, file, path });
+                drop(data);
+                Ok(true)
+            }
+        }
+    }
+
     fn record(&self, observation: RuntimeObservation) -> Result<()> {
+        self.record_at(None, observation)
+    }
+
+    fn record_at(&self, slot: Option<usize>, observation: RuntimeObservation) -> Result<()> {
         let size = sccache_binary_codec::encoding().serialized_size(&observation)?;
         let mut data = self
             .shared
@@ -836,7 +990,19 @@ impl Receipt {
             .remaining
             .checked_sub(size)
             .context("runtime dependency receipt exceeds budget")?;
-        data.observations.push(observation);
+        if let Some(slot) = slot {
+            let entry = data
+                .observations
+                .get_mut(slot)
+                .context("missing reserved runtime observation")?;
+            ensure!(
+                entry.is_none(),
+                "runtime observation slot was already filled"
+            );
+            *entry = Some(observation);
+        } else {
+            data.observations.push(Some(observation));
+        }
         drop(data);
         Ok(())
     }
@@ -981,7 +1147,12 @@ impl Receipt {
         let Some(path) = Self::syscall_operand(&pending, result, failed)? else {
             return Ok(());
         };
-        let outcome = self.outcome(pid, &pending, result, failed)?;
+        let mut outcome = self.outcome(pid, &pending, result, failed)?;
+        let slot = call
+            .blocking
+            .map(|blocked| blocked.complete(pid, result, &mut outcome))
+            .transpose()?
+            .flatten();
         match call.kind {
             CallKind::Lookup(mut kind) => {
                 if let LookupKind::Execute {
@@ -992,12 +1163,15 @@ impl Receipt {
                 {
                     *missing_interpreters = missing_exec_interpreters(pid, &path)?;
                 }
-                self.record(RuntimeObservation::Lookup {
-                    path,
-                    kind,
-                    outcome,
-                    kernel_entries: call.kernel_entries?,
-                })
+                self.record_at(
+                    slot,
+                    RuntimeObservation::Lookup {
+                        path,
+                        kind,
+                        outcome,
+                        kernel_entries: call.kernel_entries?,
+                    },
+                )
             }
             CallKind::Directory {
                 buffer,
