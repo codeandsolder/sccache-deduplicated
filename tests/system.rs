@@ -2524,180 +2524,6 @@ fn test_system_native_escaped_prefix_maps() -> anyhow::Result<()> {
     })])
 }
 
-#[test]
-#[serial]
-fn test_system_native_unencodable_source_roots() -> anyhow::Result<()> {
-    run_warm_regressions(&[(
-        "verified source namespace for unencodable maps",
-        |fixture| {
-            let case = fixture.case()?;
-            // Clang's C frontend and both assembly implementations need a
-            // physical projection when a source prefix contains an equals sign.
-            for (name, filename, contents, relative) in [
-                ("clang", "unit.c", "int f(void) { return 7; }\n", false),
-                (
-                    "clang",
-                    "relative.c",
-                    "const char *name = __FILE__; const char *builtin = __builtin_FILE(); int f(void) { return 7; }\n",
-                    true,
-                ),
-                (
-                    "gcc",
-                    "unit.S",
-                    ".text\n.globl probe\nprobe:\n nop\n",
-                    false,
-                ),
-                (
-                    "clang",
-                    "unit.S",
-                    ".text\n.globl probe\nprobe:\n nop\n",
-                    false,
-                ),
-            ] {
-                verify_projected_root_reuse(case.root.path(), name, filename, contents, relative)?;
-            }
-            // Proving preprocessor equivalence alone is not enough for
-            // frontend-only builtins. Neither observable filename may change.
-            for (name, contents) in [
-                ("macro", "const char *name = __FILE__;\n"),
-                ("builtin", "const char *name = __builtin_FILE();\n"),
-            ] {
-                verify_projection_filename_contract(&case.root.path().join(name), contents)?;
-            }
-            Ok(())
-        },
-    )])
-}
-
-fn verify_projected_root_reuse(
-    root: &Path,
-    name: &str,
-    filename: &str,
-    contents: &str,
-    relative: bool,
-) -> anyhow::Result<()> {
-    let compiler = which(name)?;
-    zero_stats();
-    let mut objects = Vec::new();
-    for (index, checkout) in [
-        "checkout=one",
-        "checkout=two",
-        "checkout=three",
-        "checkout=changed",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let cwd = root.join(name).join(filename).join(checkout);
-        fs::create_dir_all(&cwd)?;
-        let source = cwd.join(filename);
-        let changed = if Path::new(filename)
-            .extension()
-            .is_some_and(|ext| ext == "S")
-        {
-            ".byte 7\n"
-        } else {
-            "int changed(void) { return 11; }\n"
-        };
-        if index == 3 {
-            fs::write(&source, format!("{contents}{changed}"))?;
-        } else {
-            fs::write(&source, contents)?;
-        }
-        let mut command = sccache_command();
-        command
-            .arg(&compiler)
-            .current_dir(&cwd)
-            .args(["-g", "-c"])
-            .arg(if relative {
-                Path::new(filename)
-            } else {
-                &source
-            })
-            .args(["-o", "unit.o"]);
-        if index == 2 {
-            command.env("SCCACHE_RECACHE", "1");
-        }
-        command.assert().success();
-        let object = fs::read(cwd.join("unit.o"))?;
-        let canonical = b"/__sccache/native/build";
-        assert!(
-            object
-                .windows(canonical.len())
-                .any(|bytes| bytes == canonical)
-        );
-        assert!(
-            !object
-                .windows(cwd.as_os_str().as_encoded_bytes().len())
-                .any(|bytes| bytes == cwd.as_os_str().as_encoded_bytes())
-        );
-        if relative {
-            assert!(object_string_data_contains(&object, filename.as_bytes())?);
-        }
-        objects.push(object);
-        if index == 1 {
-            get_stats(|info| {
-                assert_eq!(1, info.stats.cache_misses.all());
-                assert_eq!(1, info.stats.cache_hits.all());
-            });
-        }
-    }
-    assert_eq!(objects[0], objects[1]);
-    assert_eq!(objects[0], objects[2]);
-    assert_ne!(objects[0], objects[3]);
-    Ok(())
-}
-
-fn verify_projection_filename_contract(root: &Path, contents: &str) -> anyhow::Result<()> {
-    let compiler = which("clang")?;
-    zero_stats();
-    let mut objects = Vec::new();
-    for checkout in ["checkout=one", "checkout=two"] {
-        let cwd = root.join(checkout);
-        fs::create_dir_all(&cwd)?;
-        let source = cwd.join("unit.c");
-        fs::write(&source, contents)?;
-        sccache_command()
-            .arg(&compiler)
-            .current_dir(&cwd)
-            .args(["-g", "-c"])
-            .arg(&source)
-            .args(["-o", "unit.o"])
-            .assert()
-            .success();
-        let object = fs::read(cwd.join("unit.o"))?;
-        let physical = source.as_os_str().as_encoded_bytes();
-        assert!(object_string_data_contains(&object, physical)?);
-        objects.push(object);
-    }
-    assert_ne!(objects[0], objects[1]);
-    get_stats(|info| {
-        assert_eq!(2, info.stats.cache_misses.all());
-        assert_eq!(0, info.stats.cache_hits.all());
-    });
-    Ok(())
-}
-
-// DWARF may contain the same spelling independently of a program's
-// filename macro or builtin. Only inspect the actual read-only data.
-fn object_string_data_contains(bytes: &[u8], expected: &[u8]) -> anyhow::Result<bool> {
-    use object::{Object as _, ObjectSection as _, SectionKind};
-    let file = object::File::parse(bytes)?;
-    for section in file.sections() {
-        if matches!(
-            section.kind(),
-            SectionKind::ReadOnlyData | SectionKind::ReadOnlyString
-        ) && section
-            .data()?
-            .windows(expected.len() + 1)
-            .any(|value| value.strip_suffix(&[0]) == Some(expected))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn verify_unmapped_builtin_file(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     for compiler in ["gcc", "clang"] {
@@ -3777,6 +3603,180 @@ fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow
         });
     }
     Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_unencodable_source_roots() -> anyhow::Result<()> {
+    run_warm_regressions(&[(
+        "verified source namespace for unencodable maps",
+        |fixture| {
+            let case = fixture.case()?;
+            // Clang's C frontend and both assembly implementations need a
+            // physical projection when a source prefix contains an equals sign.
+            for (name, filename, contents, relative) in [
+                ("clang", "unit.c", "int f(void) { return 7; }\n", false),
+                (
+                    "clang",
+                    "relative.c",
+                    "const char *name = __FILE__; const char *builtin = __builtin_FILE(); int f(void) { return 7; }\n",
+                    true,
+                ),
+                (
+                    "gcc",
+                    "unit.S",
+                    ".text\n.globl probe\nprobe:\n nop\n",
+                    false,
+                ),
+                (
+                    "clang",
+                    "unit.S",
+                    ".text\n.globl probe\nprobe:\n nop\n",
+                    false,
+                ),
+            ] {
+                verify_projected_root_reuse(case.root.path(), name, filename, contents, relative)?;
+            }
+            // Proving preprocessor equivalence alone is not enough for
+            // frontend-only builtins. Neither observable filename may change.
+            for (name, contents) in [
+                ("macro", "const char *name = __FILE__;\n"),
+                ("builtin", "const char *name = __builtin_FILE();\n"),
+            ] {
+                verify_projection_filename_contract(&case.root.path().join(name), contents)?;
+            }
+            Ok(())
+        },
+    )])
+}
+
+fn verify_projected_root_reuse(
+    root: &Path,
+    name: &str,
+    filename: &str,
+    contents: &str,
+    relative: bool,
+) -> anyhow::Result<()> {
+    let compiler = which(name)?;
+    zero_stats();
+    let mut objects = Vec::new();
+    for (index, checkout) in [
+        "checkout=one",
+        "checkout=two",
+        "checkout=three",
+        "checkout=changed",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cwd = root.join(name).join(filename).join(checkout);
+        fs::create_dir_all(&cwd)?;
+        let source = cwd.join(filename);
+        let changed = if Path::new(filename)
+            .extension()
+            .is_some_and(|ext| ext == "S")
+        {
+            ".byte 7\n"
+        } else {
+            "int changed(void) { return 11; }\n"
+        };
+        if index == 3 {
+            fs::write(&source, format!("{contents}{changed}"))?;
+        } else {
+            fs::write(&source, contents)?;
+        }
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(&cwd)
+            .args(["-g", "-c"])
+            .arg(if relative {
+                Path::new(filename)
+            } else {
+                &source
+            })
+            .args(["-o", "unit.o"]);
+        if index == 2 {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        let object = fs::read(cwd.join("unit.o"))?;
+        let canonical = b"/__sccache/native/build";
+        assert!(
+            object
+                .windows(canonical.len())
+                .any(|bytes| bytes == canonical)
+        );
+        assert!(
+            !object
+                .windows(cwd.as_os_str().as_encoded_bytes().len())
+                .any(|bytes| bytes == cwd.as_os_str().as_encoded_bytes())
+        );
+        if relative {
+            assert!(object_string_data_contains(&object, filename.as_bytes())?);
+        }
+        objects.push(object);
+        if index == 1 {
+            get_stats(|info| {
+                assert_eq!(1, info.stats.cache_misses.all());
+                assert_eq!(1, info.stats.cache_hits.all());
+            });
+        }
+    }
+    assert_eq!(objects[0], objects[1]);
+    assert_eq!(objects[0], objects[2]);
+    assert_ne!(objects[0], objects[3]);
+    Ok(())
+}
+
+fn verify_projection_filename_contract(root: &Path, contents: &str) -> anyhow::Result<()> {
+    let compiler = which("clang")?;
+    zero_stats();
+    let mut objects = Vec::new();
+    for checkout in ["checkout=one", "checkout=two"] {
+        let cwd = root.join(checkout);
+        fs::create_dir_all(&cwd)?;
+        let source = cwd.join("unit.c");
+        fs::write(&source, contents)?;
+        sccache_command()
+            .arg(&compiler)
+            .current_dir(&cwd)
+            .args(["-g", "-c"])
+            .arg(&source)
+            .args(["-o", "unit.o"])
+            .assert()
+            .success();
+        let object = fs::read(cwd.join("unit.o"))?;
+        let physical = source.as_os_str().as_encoded_bytes();
+        assert!(object_string_data_contains(&object, physical)?);
+        objects.push(object);
+    }
+    assert_ne!(objects[0], objects[1]);
+    get_stats(|info| {
+        assert_eq!(2, info.stats.cache_misses.all());
+        assert_eq!(0, info.stats.cache_hits.all());
+    });
+    Ok(())
+}
+
+// DWARF may contain the same spelling independently of a program's
+// filename macro or builtin. Only inspect the actual read-only data.
+fn object_string_data_contains(bytes: &[u8], expected: &[u8]) -> anyhow::Result<bool> {
+    use object::{Object as _, ObjectSection as _, SectionKind};
+    let file = object::File::parse(bytes)?;
+    for section in file.sections() {
+        if matches!(
+            section.kind(),
+            SectionKind::ReadOnlyData | SectionKind::ReadOnlyString
+        ) && section
+            .data()?
+            .split(|byte| *byte == 0)
+            .any(|value| value == expected)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[test]
