@@ -4400,6 +4400,7 @@ async fn abandoned_reservations_release_only_unclaimed_resources() -> Result<()>
     assert!(!service.abandon_retention(used, owner)?);
     service.renew_retention(used, owner)?;
     service.close_retention(used, owner)?;
+    drop(service);
     Ok(())
 }
 
@@ -4443,5 +4444,6 @@ fn retention_capacity_and_origin_index_recover_after_abandoned_opens() -> Result
         Some(&NativeLeaseRejected::Expired)
     );
     assert_eq!(service.retained.indexed_count()?, 0);
+    drop(service);
     Ok(())
 }

@@ -111,7 +111,7 @@ async fn duplicates_join_one_execution_and_do_not_cross_principals() -> Result<(
     );
     mesh.reliable.server.retire(
         owner,
-        Retirement {
+        &Retirement {
             session,
             floor: 0,
             accepted: [1, 0, 0, 0],
@@ -145,7 +145,7 @@ async fn sparse_retirement_and_expiry_cannot_resurrect_a_delayed_request() -> Re
     // A canceled exchange's retirement can arrive before its first packet.
     mesh.reliable.server.retire(
         owner,
-        Retirement {
+        &Retirement {
             session,
             floor: 0,
             accepted: [0; 4],
@@ -161,7 +161,7 @@ async fn sparse_retirement_and_expiry_cannot_resurrect_a_delayed_request() -> Re
     );
     mesh.reliable.server.retire(
         owner,
-        Retirement {
+        &Retirement {
             session,
             floor: 0,
             accepted: [1 << 2, 0, 0, 0],
@@ -171,7 +171,7 @@ async fn sparse_retirement_and_expiry_cannot_resurrect_a_delayed_request() -> Re
     // Stale acknowledgment cannot move the retirement floor backwards.
     mesh.reliable.server.retire(
         owner,
-        Retirement {
+        &Retirement {
             session,
             floor: 0,
             accepted: [0; 4],
@@ -223,7 +223,7 @@ async fn acknowledgement_releases_capacity_without_permitting_reexecution() -> R
     // Keep an unrelated earlier sequence outstanding and retire a sparse one.
     mesh.reliable.server.retire(
         owner,
-        Retirement {
+        &Retirement {
             session,
             floor: 0,
             accepted: [1, 0, 0, 0],
@@ -306,7 +306,7 @@ async fn abandoned_owned_reply_is_rolled_back_but_accepted_reply_is_not() -> Res
         assert!(matches!(
             mesh.reliable.server.retire(
                 owner,
-                Retirement {
+                &Retirement {
                     session,
                     floor: 0,
                     accepted: [2, 0, 0, 0],
@@ -383,7 +383,7 @@ async fn cancellation_during_blocking_creation_releases_late_resource() -> Resul
     assert!(matches!(
         mesh.reliable.server.retire(
             owner,
-            Retirement {
+            &Retirement {
                 session,
                 floor: 0,
                 accepted: [0; 4],

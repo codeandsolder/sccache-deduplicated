@@ -296,7 +296,7 @@ struct Call {
 }
 
 impl Call {
-    fn sequence(&self) -> Sequence {
+    const fn sequence(&self) -> Sequence {
         Sequence {
             session: self.receiver,
             number: self.number,
@@ -533,7 +533,7 @@ impl Mesh {
                 // A stalled path cannot hold the other paths hostage.
                 let rtt = info
                     .round_trip
-                    .unwrap_or(sccache_timing::timeouts().peer_probe() / 3);
+                    .unwrap_or_else(|| sccache_timing::timeouts().peer_probe() / 3);
                 hedge = Instant::now()
                     + (rtt * 3).clamp(
                         RETRY_MIN,

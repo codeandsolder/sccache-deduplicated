@@ -103,7 +103,7 @@ struct Window {
 }
 
 impl Window {
-    fn new(now: Instant) -> Self {
+    const fn new(now: Instant) -> Self {
         Self {
             touched: now,
             expired: false,
@@ -112,7 +112,7 @@ impl Window {
         }
     }
 
-    fn accepts(&self, sequence: Sequence) -> bool {
+    const fn accepts(&self, sequence: Sequence) -> bool {
         sequence.number >= self.floor && sequence.number - self.floor < WINDOW
     }
 
@@ -318,7 +318,7 @@ impl Server {
         }))
     }
 
-    pub(super) fn retire(&self, peer: RemotePeer, retirement: Retirement) -> ExchangeReply {
+    pub(super) fn retire(&self, peer: RemotePeer, retirement: &Retirement) -> ExchangeReply {
         let Some(session) = self.lookup(peer, retirement.session) else {
             return ExchangeReply::SessionLost;
         };
@@ -329,7 +329,7 @@ impl Server {
         if window.expired {
             return ExchangeReply::SessionLost;
         }
-        let applied = window.retire(&retirement);
+        let applied = window.retire(retirement);
         drop(window);
         if applied {
             ExchangeReply::Complete(Vec::new())

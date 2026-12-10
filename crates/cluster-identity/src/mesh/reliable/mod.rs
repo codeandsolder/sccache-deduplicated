@@ -250,7 +250,7 @@ pub(super) fn service(mesh: &Arc<Mesh>, method: u16) -> Service {
                             )
                             .await
                     }
-                    RETIRE => encode(&mesh.reliable.server.retire(peer, decode(&body)?)),
+                    RETIRE => encode(&mesh.reliable.server.retire(peer, &decode(&body)?)),
                     _ => anyhow::bail!("unknown reliable RPC transport method"),
                 }
                 .map(Into::into)
