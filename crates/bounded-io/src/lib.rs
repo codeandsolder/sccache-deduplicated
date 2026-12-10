@@ -63,6 +63,18 @@ pub fn open_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Open an optional regular file. Only a genuinely absent final name is
+/// optional; a dangling alias or an unreadable object is not absence.
+/// # Errors
+/// Filesystem inspection or regular-file opening errors.
+pub fn open_optional_regular(path: &Path) -> io::Result<Option<File>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => open_regular(path).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Read to EOF, rejecting oversized input rather than returning a prefix.
 ///
 /// # Errors

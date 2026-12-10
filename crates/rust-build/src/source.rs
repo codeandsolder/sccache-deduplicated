@@ -58,12 +58,8 @@ impl Lockfile {
     /// # Errors
     /// Unreadable, malformed or unsupported lockfile.
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = match crate::workspace_io::read_document(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
-            Err(error) => return Err(error.into()),
+        let Some(bytes) = crate::workspace_io::read_optional_document(path)? else {
+            return Ok(Self::default());
         };
         let lock: Self = toml::from_str(std::str::from_utf8(&bytes)?)?;
         ensure!(

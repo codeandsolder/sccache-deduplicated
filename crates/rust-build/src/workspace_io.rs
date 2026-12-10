@@ -116,11 +116,20 @@ fn path_state(path: &Path) -> Result<Option<PathState>> {
     }))
 }
 
-pub fn read_document(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = sccache_bounded_io::open_regular(path)?;
+fn read_bytes(mut file: fs::File) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+fn read_document(path: &Path) -> io::Result<Vec<u8>> {
+    read_bytes(sccache_bounded_io::open_regular(path)?)
+}
+
+pub fn read_optional_document(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    sccache_bounded_io::open_optional_regular(path)?
+        .map(read_bytes)
+        .transpose()
 }
 
 fn directory_entries(path: &Path) -> io::Result<Vec<OsString>> {
@@ -496,6 +505,11 @@ mod tests {
         assert!(!first.inputs.validate()?);
         assert!(crate::Lockfile::load(&path).is_err());
         fs::remove_file(&target)?;
+        // A missing optional document is valid, a dangling declaration
+        // is not. Do not silently substitute an empty lockfile.
+        assert!(read_optional_document(&target)?.is_none());
+        assert!(read_optional_document(&path).is_err());
+        assert!(crate::Lockfile::load(&path).is_err());
         fs::write(&target, "[package]\nname='original'\n")?;
         assert!(first.inputs.validate()?);
         Ok(())

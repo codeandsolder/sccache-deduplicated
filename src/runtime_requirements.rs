@@ -21,22 +21,10 @@ pub const DECLARATION: &str = ".sccache-runtime-packages";
 // byte streams. Follow intentional aliases, but reject dangling aliases and
 // replaced special files rather than silently treating them as absent.
 fn read_optional_text(path: &Path) -> Result<Option<String>> {
-    let mut file = match sccache_bounded_io::open_regular(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(path) {
-            Err(inspect) if inspect.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(inspect) => {
-                return Err(inspect)
-                    .with_context(|| format!("inspect runtime metadata {}", path.display()));
-            }
-            Ok(_) => {
-                return Err(error)
-                    .with_context(|| format!("open runtime metadata {}", path.display()));
-            }
-        },
-        Err(error) => {
-            return Err(error).with_context(|| format!("open runtime metadata {}", path.display()));
-        }
+    let Some(mut file) = sccache_bounded_io::open_optional_regular(path)
+        .with_context(|| format!("open runtime metadata {}", path.display()))?
+    else {
+        return Ok(None);
     };
     let mut text = String::new();
     file.read_to_string(&mut text)
