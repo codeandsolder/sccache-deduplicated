@@ -289,4 +289,93 @@ done
 read -r observed_key observed_source <<< "$(retained_key b nested "$reuse/target")"
 [[ $observed_key == "$expected_key" && $observed_source == hit ]]
 printf '%s %s\n' "$observed_key" "$observed_source" >> "$root/retained-compile.keys"
-echo "Verified stable literal OUT_DIR, generated source, nested stock Cargo, concurrent FUSE isolation, workspace-partitioned retained directories and compiler CAS reuse: $root"
+# Cargo releases its final-directory lock before the configured runner
+# opens the executable. Force the publication race instead of relying on
+# scheduler timing. The runner must use a private final target.
+execution="$scratch/execution-ownership"
+mkdir -p "$execution"/{a,b}/src "$execution/a/tests"
+for tree in a b; do
+    cat > "$execution/$tree/Cargo.toml" <<'TOML'
+[package]
+name = "retention-execution-witness"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+TOML
+    cat > "$execution/$tree/Cargo.lock" <<'LOCK'
+version = 4
+
+[[package]]
+name = "retention-execution-witness"
+version = "0.1.0"
+LOCK
+    printf 'fn main() { println!("%s"); }\n' "$tree" > "$execution/$tree/src/main.rs"
+done
+cat > "$execution/a/tests/witness.rs" <<'RUST'
+#[test]
+fn executable_is_ours() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_retention-execution-witness"))
+        .output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"a\n");
+}
+RUST
+cat > "$execution/a/runner.sh" <<'SH'
+set -eu
+printf '%s\n' "$1" > runner.ready.tmp
+mv runner.ready.tmp runner.ready
+exec flock -x runner.lock "$@"
+SH
+execution_cargo() {
+    local tree=$1
+    shift
+    (
+        cd "$execution/$tree"
+        CARGO_TARGET_DIR="$execution/target" CARGO_BUILD_BUILD_DIR="$execution/build" \
+            "$here/run" --image "$image" --project-dir "$execution" --host-toolchain \
+                --leased-intermediates --report-actions -- cargo "+$toolchain" "$@"
+    )
+}
+# Retained compilation remains usable, but its final aliases are not
+# executable input paths for the invocation.
+execution_cargo b build --locked --offline > "$root/execution-warm-b.log" 2>&1
+execution_cargo a build --locked --offline > "$root/execution-warm-a.log" 2>&1
+for action in run test; do
+    execution_cargo a build --locked --offline > "$root/execution-reset-$action.log" 2>&1
+    test "$("$execution/target/debug/retention-execution-witness")" = a
+    rm -f -- "$execution/a/runner.ready"
+    (
+        flock -x 9
+        # The runner announces its actual path before blocking on the lock.
+        extra=()
+        if [[ $action == test ]]; then extra=(--test witness); fi
+        execution_cargo a "$action" --locked --offline --target-dir "$execution/target" \
+            --config 'target."cfg(unix)".runner=["/bin/bash","runner.sh"]' "${extra[@]}" \
+            > "$root/execution-$action.log" 2>&1 9>&- &
+        child=$!
+        status=0
+        # Bound fixture failure, not production execution.
+        for ((attempt=0; attempt<600; attempt++)); do
+            [[ -f "$execution/a/runner.ready" ]] && break
+            if ! kill -0 "$child" 2>/dev/null; then status=1; break; fi
+            sleep 0.5
+        done
+        if [[ ! -f "$execution/a/runner.ready" ]]; then status=1; fi
+        if [[ $status == 0 ]]; then
+            execution_cargo b build --locked --offline > "$root/execution-overlap-$action.log" 2>&1 9>&- || status=$?
+            test "$("$execution/target/debug/retention-execution-witness")" = b || status=1
+        fi
+        # Release even if the overlapping build failed.
+        flock -u 9
+        wait "$child" || status=$?
+        if [[ $status != 0 ]]; then tail -60 "$root/execution-$action.log"; exit "$status"; fi
+    ) 9>"$execution/a/runner.lock"
+    if [[ $action == run ]]; then
+        test "$(tail -1 "$root/execution-run.log")" = a
+        observed=$(cat "$execution/a/runner.ready")
+        [[ $observed != "$execution/target/"* ]]
+    else
+        rg -Fq 'test result: ok. 1 passed' "$root/execution-test.log"
+    fi
+done
+echo "Verified stable literal OUT_DIR, generated source, nested stock Cargo, concurrent FUSE isolation, workspace-partitioned retained directories, compiler CAS reuse and isolated execution targets: $root"

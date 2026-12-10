@@ -227,7 +227,6 @@ impl ScratchLease {
         Ok(result)
     }
 
-    #[cfg(feature = "dist-client")]
     fn wait_for_descendants(&mut self) -> Result<()> {
         if !self.inherited.load(Ordering::Relaxed) {
             return Ok(());
@@ -447,9 +446,18 @@ fn command_index_with_directory(
     None
 }
 
-fn execution_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Result<Command> {
+fn execution_command(
+    mut args: Vec<OsString>,
+    scratch: Option<&ScratchLease>,
+    target: Option<&Path>,
+) -> Result<Command> {
     let inherited = env::var_os("CARGO_BUILD_BUILD_DIR");
     let directory = retained::prepare(&mut args, scratch.is_some(), inherited.as_deref())?;
+    if let Some(target) = target {
+        runtime_profile::ExecutionTarget::select(&args)?
+            .context("lost Cargo execution target selection")?
+            .rewrite(&mut args, target);
+    }
     let mut command = if let Some(fix) = fix::FixInvocation::parse(&args)? {
         let mut command = cargo_command(fix.cargo.clone(), scratch)?;
         fix.configure(&mut command)?;
@@ -458,6 +466,13 @@ fn execution_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) ->
         cargo_command(args, scratch)?
     };
     retained::configure(&mut command, directory.as_deref());
+    if target.is_some() {
+        // --target-dir owns the current invocation. An inherited environment
+        // selector is not authoritative and must not expose the shared final
+        // alias to the program or bind a nested Cargo to our private target.
+        command.env_remove("CARGO_TARGET_DIR");
+        command.env_remove("SCCACHE_CANONICAL_TARGET_ROOT");
+    }
     Ok(command)
 }
 
@@ -468,17 +483,41 @@ fn exit_code(status: ExitStatus) -> Result<i32> {
         .context("Cargo returned an unknown exit status")
 }
 
+/// Retained compile state does not imply shared execution-time final names.
+/// Keep an ordinary private filesystem target alive until the runner and all
+/// descendants exit, without mounting an intermediate filesystem for callers
+/// that deliberately retain their compiler outputs.
+fn run_retained(args: Vec<OsString>, executing: bool) -> Result<i32> {
+    if !executing {
+        return Err(execution_command(args, None, None)?.exec()).context("execute upstream Cargo");
+    }
+    let layout = ScratchLayout::Unique;
+    let mut scratch = ScratchLease::create(&scratch_base(layout)?, layout)?;
+    let target = scratch.path.join("final");
+    let result = execute_leased(&scratch, execution_command(args, None, Some(&target))?);
+    scratch.wait_for_descendants()?;
+    result
+}
+
+fn execute_leased(scratch: &ScratchLease, command: Command) -> Result<i32> {
+    exit_code(
+        scratch
+            .spawn(command)?
+            .wait()
+            .context("wait for upstream Cargo")?,
+    )
+}
+
 fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
+    let executing = runtime_profile::ExecutionTarget::select(&args)?.is_some();
     let Some(layout) = layout else {
-        return Err(execution_command(args, None)?.exec()).context("execute upstream Cargo");
+        return run_retained(args, executing);
     };
     #[cfg(feature = "dist-client")]
     {
         if env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
             // Keep the caller's retention root, partitioned by workspace.
-            // Remote compiler routing remains unchanged.
-            return Err(execution_command(args, None)?.exec())
-                .context("execute Cargo with explicit intermediate directory");
+            return run_retained(args, executing);
         }
         if matches!(layout, ScratchLayout::RuntimePrimary) {
             ensure!(
@@ -488,13 +527,11 @@ fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
         }
         with_build_namespace(layout, |namespace| {
             namespace.content()?;
-            let command = execution_command(args, Some(namespace.lease()))?;
-            exit_code(
-                namespace
-                    .lease()
-                    .spawn(command)?
-                    .wait()
-                    .context("wait for upstream Cargo")?,
+            let target = executing.then(|| namespace.intermediate().join("final"));
+            let scratch = namespace.lease();
+            execute_leased(
+                scratch,
+                execution_command(args, Some(scratch), target.as_deref())?,
             )
         })
     }
