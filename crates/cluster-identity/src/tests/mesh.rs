@@ -395,7 +395,7 @@ async fn lifecycle_rpc_survives_saturated_subscription_capacity() -> Result<()> 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn logical_mutation_survives_loss_of_original_authenticated_path() -> Result<()> {
-    use crate::mesh::ReliablePolicy;
+    use crate::mesh::{Lane, ReliablePolicy};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let directory = tempfile::tempdir()?;
@@ -412,6 +412,7 @@ async fn logical_mutation_survives_loss_of_original_authenticated_path() -> Resu
     let _operation = b_mesh.register_reliable(
         19,
         ReliablePolicy {
+            lane: Lane::Ordinary,
             timeout: Duration::from_secs(10),
             max_request: 16,
             max_reply: 16,
@@ -442,8 +443,15 @@ async fn logical_mutation_survives_loss_of_original_authenticated_path() -> Resu
     let call = tokio::spawn({
         let mesh = Arc::clone(&a_mesh);
         async move {
-            mesh.call_reliable(peer, Role::Node, 19, vec![42], Duration::from_secs(10))
-                .await
+            mesh.call_reliable(
+                peer,
+                Role::Node,
+                Lane::Ordinary,
+                19,
+                vec![42],
+                Duration::from_secs(10),
+            )
+            .await
         }
     });
     let accepted = tokio::time::timeout(Duration::from_secs(5), paths.recv())

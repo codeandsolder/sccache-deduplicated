@@ -35,14 +35,26 @@ fn idle_lifetime() -> Duration {
 /// continue using ordinary mesh registration.
 #[derive(Clone, Copy, Debug)]
 pub struct ReliablePolicy {
+    pub lane: Lane,
     pub timeout: Duration,
     pub max_request: usize,
     pub max_reply: usize,
 }
 
 impl ReliablePolicy {
-    pub(super) fn validate(self, lane: Lane) -> Result<()> {
-        let limit = if lane == Lane::Control {
+    /// Default bounded lifecycle policy, isolated from ordinary RPCs.
+    #[must_use = "the policy defines reliable control capacity"]
+    pub fn control() -> Self {
+        Self {
+            lane: Lane::Control,
+            timeout: sccache_timing::timeouts().cluster_control(),
+            max_request: MAX_CONTROL_PAYLOAD,
+            max_reply: MAX_CONTROL_PAYLOAD,
+        }
+    }
+
+    pub(super) fn validate(self) -> Result<()> {
+        let limit = if self.lane == Lane::Control {
             MAX_CONTROL_PAYLOAD
         } else {
             MAX_PAYLOAD
@@ -95,13 +107,16 @@ struct Retirement {
 
 impl Retirement {
     fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
-        self.retired.iter().enumerate().flat_map(move |(word, &bits)| {
-            (0..64).filter_map(move |bit| {
-                (bits & (1 << bit) != 0)
-                    .then(|| self.floor.checked_add((word * 64 + bit) as u64))
-                    .flatten()
+        self.retired
+            .iter()
+            .enumerate()
+            .flat_map(move |(word, &bits)| {
+                (0..64).filter_map(move |bit| {
+                    (bits & (1 << bit) != 0)
+                        .then(|| self.floor.checked_add((word * 64 + bit) as u64))
+                        .flatten()
+                })
             })
-        })
     }
 }
 

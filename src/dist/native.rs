@@ -507,19 +507,33 @@ impl NativeCacheClient {
             mesh::{decode, encode},
         };
         let hints = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);
-        let link = self
-            .routes
-            .mesh_link(self.peer.scheduler_id(), Role::Scheduler, &hints)
-            .await?;
         let bytes = if let Some(known) = known {
+            let link = self
+                .routes
+                .mesh_link(self.peer.scheduler_id(), Role::Scheduler, &hints)
+                .await?;
             link.call(paths::MESH_WATCH_INCARNATION, encode(&known)?)
                 .await?
         } else {
-            tokio::time::timeout(
-                sccache_timing::timeouts().cluster_heartbeat_request(),
-                link.call_control(paths::MESH_OBSERVE_INCARNATION, encode(&())?),
-            )
-            .await??
+            // This read-only observation may open a fresh logical session
+            // after the receiver explicitly reports a lost incarnation.
+            let body = encode(&())?;
+            let request = || {
+                self.routes.reliable_control(
+                    self.peer.scheduler_id(),
+                    Role::Scheduler,
+                    Some(&hints),
+                    paths::MESH_OBSERVE_INCARNATION,
+                    body.clone(),
+                    sccache_timing::timeouts().cluster_heartbeat_request(),
+                )
+            };
+            match request().await {
+                Err(error) if error.is::<sccache_cluster_identity::mesh::ReliableSessionLost>() => {
+                    request().await?
+                }
+                result => result?,
+            }
         };
         decode(&bytes)
     }
@@ -1329,7 +1343,13 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error when the scheduler cannot admit the lease.
     pub fn open_retention(&self) -> Result<Ticket> {
-        self.control("retain_open", &())
+        use crate::build_runtime::wire::ReservationControl;
+        let timeout = self.action_timeout(self.timeout)?;
+        crate::http_client::io_runtime()?
+            .block_on(self.action_wait(Box::pin(retry_busy(timeout, || {
+                self.reservation_control(ReservationControl::OpenRetention, timeout)
+            }))))?
+            .context("retention open returned no reservation")
     }
 
     /// Publish a verified immutable early output for an assigned action.
@@ -1430,7 +1450,12 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error if the scheduler rejects the release.
     pub fn close_retention(&self, group: Ticket) -> Result<()> {
-        self.control("retain_close", &group)
+        use crate::build_runtime::wire::ReservationControl;
+        let reply = crate::http_client::io_runtime()?.block_on(
+            self.reservation_control(ReservationControl::CloseRetention(group), self.timeout),
+        )?;
+        ensure!(reply.is_none(), "retention close returned a reservation");
+        Ok(())
     }
 
     /// Download retained content directly from a verified worker source.

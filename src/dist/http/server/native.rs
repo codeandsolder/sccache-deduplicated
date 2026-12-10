@@ -47,6 +47,7 @@ use crate::{
 pub(super) mod lease_control;
 mod maintenance;
 mod network;
+mod reservation_control;
 pub(super) use maintenance::MaintenanceGate;
 
 pub(super) type SourcePlanner<'a> = dyn Fn(BlobRef, BlobRecipient, Option<crate::dist::ServerId>) -> Result<Vec<BlobSource>>
@@ -462,7 +463,7 @@ where
     let sessions = Arc::new(NativeSessions::new(results, tree_transport, limits)?);
     let gate = MaintenanceGate::for_scheduler(Arc::clone(&sessions), Arc::clone(&scheduler));
     let observe_result: Arc<ResultObserver<'static>> = Arc::new(observe_result);
-    let watch_registrations = register_native_watches(&tls, &sessions, &observe_result)?;
+    let watch_registrations = register_native_watches(&tls, &sessions, &observe_result, &gate)?;
     let source_plan: Arc<SourcePlanner<'static>> = Arc::new(source_plan);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
@@ -535,7 +536,7 @@ where
 
 fn spawn_native_listener(
     server: Listener,
-    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 7],
+    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 8],
 ) -> Result<()> {
     thread::Builder::new()
         .name("native-cache-http".into())
@@ -552,7 +553,8 @@ fn register_native_watches(
     tls: &ClusterListener,
     sessions: &Arc<NativeSessions>,
     observe: &Arc<ResultObserver<'static>>,
-) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 7]> {
+    gate: &Arc<MaintenanceGate>,
+) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 8]> {
     Ok([
         register_publication_watch(tls, sessions)?,
         register_input_watch(tls, sessions)?,
@@ -561,6 +563,7 @@ fn register_native_watches(
         register_delegation_watch(tls, sessions)?,
         register_admission_watch(tls, sessions)?,
         lease_control::register(tls, sessions, observe)?,
+        reservation_control::register(tls, sessions, gate)?,
     ])
 }
 
@@ -805,12 +808,13 @@ fn spawn_maintenance(
 /// operations get access to reserved metadata, dispatch or control capacity.
 fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     match operation.as_str() {
-        "fail" | "retain_close" | "close" | "inputs_staged" | "input_unavailable"
-        | "input_received" | "admission_cancel" => AdmissionClass::Control,
-        "admission_open" | "admit" | "status" | "poll_input" | "input_prefetch" | "retain_open"
-        | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer" | "tree_open"
-        | "package_discover" | "package_pin" | "package_workers" | "trace_live" | "begin"
-        | "link_request" | "link_supply" | "link_begin" => AdmissionClass::Metadata,
+        "fail" | "close" | "inputs_staged" | "input_unavailable" | "input_received" => {
+            AdmissionClass::Control
+        }
+        "admit" | "status" | "poll_input" | "input_prefetch" | "retain_add" | "blob_sources"
+        | "retain_sources" | "tree_offer" | "tree_open" | "package_discover" | "package_pin"
+        | "package_workers" | "trace_live" | "begin" | "link_request" | "link_supply"
+        | "link_begin" => AdmissionClass::Metadata,
         _ => AdmissionClass::Bulk,
     }
 }
@@ -2151,14 +2155,6 @@ fn dispatch(
         source_plan,
     } = services;
     match operation {
-        "admission_open" if publisher == Publisher::Client => {
-            let (): () = metadata(request, limit)?;
-            encode(&sessions.open_admission(request.id())?, limit)
-        }
-        "admission_cancel" if publisher == Publisher::Client => {
-            sessions.cancel_admission(metadata(request, limit)?, request.id())?;
-            encode(&(), limit)
-        }
         "package_workers" if publisher == Publisher::Client => encode(&sessions.workers()?, limit),
         "trace_live" if publisher == Publisher::Client => {
             sessions.report_live_traces(request.id(), metadata(request, limit.min(512 * 1024))?)?;
@@ -2240,14 +2236,6 @@ fn dispatch(
                 }
             }
             sessions.close(ticket, publisher)?;
-            encode(&(), limit)
-        }
-        "retain_open" if publisher == Publisher::Client => {
-            let (): () = metadata(request, limit)?;
-            encode(&sessions.open_retention(request.id())?, limit)
-        }
-        "retain_close" if publisher == Publisher::Client => {
-            sessions.close_retention(metadata(request, limit)?, request.id())?;
             encode(&(), limit)
         }
         "blob_sources" | "retain_sources" => {

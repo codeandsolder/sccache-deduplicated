@@ -27,6 +27,7 @@ fn mesh() -> Arc<Mesh> {
 }
 
 const POLICY: ReliablePolicy = ReliablePolicy {
+    lane: Lane::Control,
     timeout: Duration::from_secs(10),
     max_request: 32,
     max_reply: 32,
@@ -62,7 +63,7 @@ async fn duplicates_join_one_execution_and_do_not_cross_principals() -> Result<(
     let count = Arc::new(AtomicUsize::new(0));
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let _operation = mesh.register_reliable_control(19, POLICY, {
+    let _operation = mesh.register_reliable(19, POLICY, {
         let (count, entered, release) = (
             Arc::clone(&count),
             Arc::clone(&entered),
@@ -129,7 +130,7 @@ async fn sparse_retirement_and_expiry_cannot_resurrect_a_delayed_request() -> Re
     let mesh = mesh();
     let owner = peer(2)?;
     let count = Arc::new(AtomicUsize::new(0));
-    let _operation = mesh.register_reliable_control(19, POLICY, {
+    let _operation = mesh.register_reliable(19, POLICY, {
         let count = Arc::clone(&count);
         move |_, body| {
             count.fetch_add(1, Ordering::SeqCst);
@@ -192,12 +193,11 @@ async fn sparse_retirement_and_expiry_cannot_resurrect_a_delayed_request() -> Re
 async fn acknowledgement_releases_capacity_without_permitting_reexecution() -> Result<()> {
     let mesh = mesh();
     let owner = peer(2)?;
-    let _operation =
-        mesh.register_reliable_control(19, POLICY, |_, body| std::future::ready(Ok(body)))?;
+    let _operation = mesh.register_reliable(19, POLICY, |_, body| std::future::ready(Ok(body)))?;
     let session = mesh.reliable.server.open(&mesh, owner, [4; 16])?;
     // Leave room for just one retained exchange. Busy is a definite
     // transport-level refusal; a retry of the same identity can progress.
-    let slots = Arc::clone(&mesh.reliable.server.slots);
+    let slots = Arc::clone(&mesh.reliable.server.control_slots);
     let _pressure = slots.try_acquire_many_owned(u32::try_from(MAX_EXCHANGES - 1)?)?;
     assert!(matches!(
         invoke(&mesh, owner, request(session, 0, 0, vec![1])).await?,

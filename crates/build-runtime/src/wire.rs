@@ -131,6 +131,18 @@ pub enum LeaseRenewalRequest {
     },
 }
 
+/// Reservation creation and retirement are reliable logical lifecycle
+/// operations. A lost physical response never creates a second ticket.
+pub const MESH_RESERVATION_CONTROL: u16 = 19;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ReservationControl {
+    OpenAdmission,
+    CancelAdmission(Ticket),
+    OpenRetention,
+    CloseRetention(Ticket),
+}
+
 /// Small worker-owned lease operations never carry an acquisition manifest.
 pub const MESH_WORKER_OWNER_LEASE: u16 = 14;
 pub const MESH_WORKER_TREE_LEASE: u16 = 15;

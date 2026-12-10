@@ -1,10 +1,11 @@
-#![cfg(feature = "dist-server")]
 //! Scheduler-mediated endpoint discovery, direct verified interface-pair links.
 //! Discovery is only a hint: the authenticated duplex connection is the
 //! authority for visibility. Subscriptions are resumed after reconnect.
 use super::{ClusterRoutes, Route};
 use anyhow::Result;
-use sccache_cluster_identity::{PeerCredentials, PeerId, Role};
+#[cfg(feature = "dist-server")]
+use sccache_cluster_identity::PeerCredentials;
+use sccache_cluster_identity::{PeerId, Role};
 use sccache_peer_identity::RouteSet;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,9 +19,11 @@ use tokio::{
     task::JoinHandle,
 };
 
+#[cfg(feature = "dist-server")]
 const ROSTER_WATCH: u16 = 3;
 #[cfg(feature = "dist-server")]
 const ADVERTISE: u16 = 4;
+#[cfg(feature = "dist-server")]
 const PAGE_SIZE: usize = 128;
 const MAX_CANDIDATES: usize = 16_384;
 static DIALS: Semaphore = Semaphore::const_new(16);
@@ -33,18 +36,21 @@ pub(in crate::dist) struct Advertisement {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg(feature = "dist-server")]
 struct Revision {
     incarnation: u64,
     sequence: u64,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
+#[cfg(feature = "dist-server")]
 struct Query {
     since: Option<Revision>,
     after: Option<PeerId>,
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg(feature = "dist-server")]
 struct Page {
     revision: Revision,
     entries: Vec<Advertisement>,
@@ -53,6 +59,7 @@ struct Page {
 
 mod interface_events;
 use interface_events::InterfaceEvents;
+#[cfg(feature = "dist-server")]
 mod topology;
 #[cfg(feature = "dist-server")]
 pub(in crate::dist) use topology::Topology;
@@ -68,13 +75,11 @@ struct Candidate {
     route: Route,
 }
 
-fn local_addresses() -> Vec<IpAddr> {
+fn local_addresses() -> Result<Vec<IpAddr>> {
     #[cfg(unix)]
     {
         use nix::{ifaddrs::getifaddrs, net::if_::InterfaceFlags};
-        let mut addresses = getifaddrs()
-            .into_iter()
-            .flatten()
+        let mut addresses = getifaddrs()?
             .filter_map(|entry| {
                 if !entry
                     .flags
@@ -92,10 +97,10 @@ fn local_addresses() -> Vec<IpAddr> {
             .collect::<Vec<_>>();
         addresses.sort_unstable();
         addresses.dedup();
-        addresses
+        Ok(addresses)
     }
     #[cfg(not(unix))]
-    Vec::new()
+    Ok(Vec::new())
 }
 
 fn candidates(local: PeerId, peers: &[Advertisement], sources: &[IpAddr]) -> HashSet<Candidate> {
@@ -204,8 +209,19 @@ async fn maintain(
     let mut tasks: HashMap<Candidate, PathTask> = HashMap::new();
     let mut interfaces = InterfaceEvents::new();
     let (interface_changes, _) = watch::channel(());
+    let mut sources = Vec::new();
     loop {
-        let desired = candidates(local, &roster.borrow_and_update(), &local_addresses());
+        let refresh_failed = match local_addresses() {
+            Ok(snapshot) => {
+                sources = snapshot;
+                false
+            }
+            Err(error) => {
+                debug!("mesh local topology enumeration interrupted: {error:#}");
+                true
+            }
+        };
+        let desired = candidates(local, &roster.borrow_and_update(), &sources);
         tasks.retain(|candidate, task| desired.contains(candidate) && !task.0.is_finished());
         for candidate in desired {
             tasks.entry(candidate).or_insert_with(|| {
@@ -219,10 +235,59 @@ async fn maintain(
         tokio::select! {
             result = roster.changed() => result?,
             () = interfaces.changed() => { interface_changes.send_replace(()); }
+            () = tokio::time::sleep(Duration::from_secs(1)), if refresh_failed => {}
         }
     }
 }
 
+/// Coalesce all outstanding reliable calls to one peer onto the same
+/// event-driven path maintainer, including clients without a listener.
+pub(super) struct Demand {
+    hints: watch::Sender<Vec<Advertisement>>,
+    _task: PathTask,
+}
+
+impl Demand {
+    pub(super) fn new(
+        routes: Arc<ClusterRoutes>,
+        peer: PeerId,
+        role: Role,
+        hints: Option<&RouteSet>,
+    ) -> Result<Self> {
+        let (send, receive) = watch::channel(Vec::new());
+        let demand = Self {
+            hints: send,
+            _task: PathTask(crate::http_client::io_runtime()?.spawn(async move {
+                if let Err(error) = maintain(routes, receive).await {
+                    debug!("reliable peer path maintenance stopped: {error:#}");
+                }
+            })),
+        };
+        if let Some(hints) = hints {
+            demand.update(peer, role, hints);
+        }
+        Ok(demand)
+    }
+
+    pub(super) fn update(&self, peer: PeerId, role: Role, hints: &RouteSet) {
+        if hints.valid() {
+            self.hints.send_if_modified(|previous| {
+                if previous.first().is_some_and(|entry| entry.routes == *hints) {
+                    false
+                } else {
+                    *previous = vec![Advertisement {
+                        peer,
+                        role,
+                        routes: hints.clone(),
+                    }];
+                    true
+                }
+            });
+        }
+    }
+}
+
+#[cfg(feature = "dist-server")]
 fn scheduler_routes(routes: &ClusterRoutes, peer: &PeerCredentials) -> RouteSet {
     let primary = peer.scheduler_address();
     routes
@@ -236,6 +301,7 @@ fn scheduler_routes(routes: &ClusterRoutes, peer: &PeerCredentials) -> RouteSet 
         .unwrap_or_else(|| RouteSet::new(primary, []))
 }
 
+#[cfg(feature = "dist-server")]
 async fn read_roster(
     routes: &ClusterRoutes,
     peer: &PeerCredentials,
@@ -312,10 +378,12 @@ async fn read_roster(
 }
 
 /// A process-owned outbound membership task. It is not scoped to a compile.
+#[cfg(feature = "dist-server")]
 pub(in crate::dist) struct Membership {
     _task: PathTask,
 }
 
+#[cfg(feature = "dist-server")]
 impl Membership {
     #[cfg(feature = "dist-server")]
     pub(in crate::dist) fn scheduler(

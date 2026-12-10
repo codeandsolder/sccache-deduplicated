@@ -3,7 +3,10 @@ use super::{
     Nonce, OPEN, RETIRE, ReliableSessionLost, Retirement, Sequence, Session, WINDOW, decode,
     encode, idle_lifetime, nonce,
 };
-use crate::{PeerId, Role, mesh::Mesh};
+use crate::{
+    PeerId, Role,
+    mesh::{Lane, Mesh},
+};
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use std::{
@@ -245,14 +248,14 @@ impl Drop for Call {
 
 #[derive(Default)]
 pub(super) struct Client {
-    sessions: Mutex<HashMap<Principal, Arc<SenderSession>>>,
+    sessions: Mutex<HashMap<(Principal, u16), Arc<SenderSession>>>,
 }
 
 impl Client {
-    fn session(&self, peer: Principal) -> Result<Arc<SenderSession>> {
+    fn session(&self, peer: Principal, transport: u16) -> Result<Arc<SenderSession>> {
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         sessions.retain(|_, session| Arc::strong_count(session) > 1 || session.alive());
-        if let Some(session) = sessions.get(&peer) {
+        if let Some(session) = sessions.get(&(peer, transport)) {
             let session = Arc::clone(session);
             drop(sessions);
             return Ok(session);
@@ -262,18 +265,18 @@ impl Client {
             "reliable RPC sender session capacity exhausted"
         );
         let session = Arc::new(SenderSession::new()?);
-        sessions.insert(peer, Arc::clone(&session));
+        sessions.insert((peer, transport), Arc::clone(&session));
         drop(sessions);
         Ok(session)
     }
 
-    fn invalidate(&self, peer: Principal, session: &Arc<SenderSession>) {
+    fn invalidate(&self, peer: Principal, transport: u16, session: &Arc<SenderSession>) {
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         if sessions
-            .get(&peer)
+            .get(&(peer, transport))
             .is_some_and(|current| Arc::ptr_eq(current, session))
         {
-            sessions.remove(&peer);
+            sessions.remove(&(peer, transport));
         }
     }
 }
@@ -305,39 +308,22 @@ impl Mesh {
         self: &Arc<Self>,
         peer: PeerId,
         role: Role,
+        lane: Lane,
         method: u16,
         body: Vec<u8>,
         timeout: Duration,
     ) -> Result<Vec<u8>> {
+        let (transport_method, limit) = match lane {
+            Lane::Control => (INVOKE_CONTROL, MAX_CONTROL_PAYLOAD),
+            Lane::Ordinary => (INVOKE, MAX_PAYLOAD),
+        };
         ensure!(
-            !super::reserved(method) && body.len() <= MAX_PAYLOAD,
+            !super::reserved(method) && body.len() <= limit,
             "invalid reliable RPC request"
         );
         tokio::time::timeout(
             timeout,
-            self.logical_call((peer, role), INVOKE, method, body),
-        )
-        .await?
-    }
-
-    /// Reliably execute a registered small lifecycle RPC on reserved capacity.
-    /// # Errors
-    /// The request is oversized, the deadline expires or the operation fails.
-    pub async fn call_reliable_control(
-        self: &Arc<Self>,
-        peer: PeerId,
-        role: Role,
-        method: u16,
-        body: Vec<u8>,
-        timeout: Duration,
-    ) -> Result<Vec<u8>> {
-        ensure!(
-            !super::reserved(method) && body.len() <= MAX_CONTROL_PAYLOAD,
-            "invalid reliable control RPC request"
-        );
-        tokio::time::timeout(
-            timeout,
-            self.logical_call((peer, role), INVOKE_CONTROL, method, body),
+            self.logical_call((peer, role), transport_method, method, body),
         )
         .await?
     }
@@ -349,7 +335,7 @@ impl Mesh {
         method: u16,
         body: Vec<u8>,
     ) -> Result<Vec<u8>> {
-        let session = self.reliable.client.session(peer)?;
+        let session = self.reliable.client.session(peer, transport_method)?;
         let receiver = *session
             .receiver
             .get_or_try_init(|| async {
@@ -386,7 +372,9 @@ impl Mesh {
                     return Ok(bytes);
                 }
                 ExchangeReply::SessionLost => {
-                    self.reliable.client.invalidate(peer, &session);
+                    self.reliable
+                        .client
+                        .invalidate(peer, transport_method, &session);
                     return Err(ReliableSessionLost.into());
                 }
                 ExchangeReply::ApplicationBusy => {

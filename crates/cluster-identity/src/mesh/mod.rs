@@ -87,8 +87,9 @@ impl Default for Policy {
 type PeerGate = dyn Fn(PeerId, Role) -> bool + Send + Sync;
 type HandlerFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
 type Handler = dyn Fn(RemotePeer, Vec<u8>) -> HandlerFuture + Send + Sync;
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Lane {
+/// Independent RPC admission lanes; lifecycle traffic retains reserved capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lane {
     Ordinary,
     Control,
 }
@@ -230,26 +231,8 @@ impl Mesh {
         F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
     {
-        policy.validate(Lane::Ordinary)?;
-        self.register_lane(method, handler, Lane::Ordinary, Some(policy))
-    }
-
-    /// Register a small, reliable lifecycle operation with reserved capacity,
-    /// independent of large messages and connection-scoped subscriptions.
-    /// # Errors
-    /// The policy exceeds the control-lane limits or the method already exists.
-    pub fn register_reliable_control<F, Fut>(
-        self: &Arc<Self>,
-        method: u16,
-        policy: ReliablePolicy,
-        handler: F,
-    ) -> Result<ServiceRegistration>
-    where
-        F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
-    {
-        policy.validate(Lane::Control)?;
-        self.register_lane(method, handler, Lane::Control, Some(policy))
+        policy.validate()?;
+        self.register_lane(method, handler, policy.lane, Some(policy))
     }
 
     fn register_lane<F, Fut>(

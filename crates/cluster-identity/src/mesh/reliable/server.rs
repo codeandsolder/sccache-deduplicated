@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_EXCHANGES: usize = 4096;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
+const CONTROL_BYTES: usize = 32 * 1024 * 1024;
 type Principal = (PeerId, Role, Nonce);
 type Outcome = watch::Receiver<Option<Arc<ExchangeReply>>>;
 
@@ -117,6 +118,8 @@ pub(super) struct Server {
     sessions: Mutex<HashMap<Principal, Arc<ReceiverSession>>>,
     slots: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
+    control_slots: Arc<Semaphore>,
+    control_bytes: Arc<Semaphore>,
 }
 
 impl Default for Server {
@@ -125,6 +128,8 @@ impl Default for Server {
             sessions: Mutex::default(),
             slots: Arc::new(Semaphore::new(MAX_EXCHANGES)),
             bytes: Arc::new(Semaphore::new(MAX_BYTES)),
+            control_slots: Arc::new(Semaphore::new(MAX_EXCHANGES)),
+            control_bytes: Arc::new(Semaphore::new(CONTROL_BYTES)),
         }
     }
 }
@@ -227,13 +232,15 @@ impl Server {
         Some(result)
     }
 
-    fn reserve(&self, request: usize, reply: usize) -> Option<Arc<Budget>> {
+    fn reserve(&self, lane: Lane, request: usize, reply: usize) -> Option<Arc<Budget>> {
         let amount = u32::try_from(request.checked_add(reply)?.checked_add(1024)?).ok()?;
+        let (slots, bytes) = match lane {
+            Lane::Ordinary => (&self.slots, &self.bytes),
+            Lane::Control => (&self.control_slots, &self.control_bytes),
+        };
         Some(Arc::new(Budget {
-            _slot: Arc::clone(&self.slots).try_acquire_owned().ok()?,
-            _bytes: Arc::clone(&self.bytes)
-                .try_acquire_many_owned(amount)
-                .ok()?,
+            _slot: Arc::clone(slots).try_acquire_owned().ok()?,
+            _bytes: Arc::clone(bytes).try_acquire_many_owned(amount).ok()?,
         }))
     }
 
@@ -329,7 +336,7 @@ impl Server {
                 "reliable RPC request exceeds limit".into(),
             ));
         }
-        let Some(budget) = self.reserve(request.body.len(), policy.max_reply) else {
+        let Some(budget) = self.reserve(lane, request.body.len(), policy.max_reply) else {
             return Err(ExchangeReply::Capacity);
         };
         let (send, outcome) = watch::channel(None);

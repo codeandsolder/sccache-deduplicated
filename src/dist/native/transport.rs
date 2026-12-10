@@ -252,6 +252,8 @@ impl NativeCacheClient {
         };
         if let Some(routes) = routes {
             self.routes
+                .update_demand(self.peer.scheduler_id(), Role::Scheduler, &routes);
+            self.routes
                 .prime(self.peer.scheduler_id(), Role::Scheduler, &routes);
         }
     }
@@ -576,6 +578,57 @@ impl NativeCacheClient {
         .await
     }
 
+    /// A bounded unary lifecycle operation is one logical exchange across
+    /// all authenticated scheduler paths, not a series of HTTP mutations.
+    pub(super) async fn reliable_scheduler_control<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        method: u16,
+        value: &T,
+        timeout: Duration,
+    ) -> Result<R> {
+        use sccache_cluster_identity::{
+            Role,
+            mesh::{decode, encode},
+        };
+        let timeout = self.action_timeout(timeout.min(self.timeout))?;
+        self.action_wait(async {
+            let reply = self
+                .routes
+                .reliable_control(
+                    self.peer.scheduler_id(),
+                    Role::Scheduler,
+                    Some(&self.cache_routes()),
+                    method,
+                    encode(value)?,
+                    timeout,
+                )
+                .await?;
+            decode(&reply)
+        })
+        .await
+    }
+
+    pub(in crate::dist) async fn reservation_control(
+        &self,
+        request: crate::build_runtime::wire::ReservationControl,
+        timeout: Duration,
+    ) -> Result<Option<crate::build_runtime::wire::Ticket>> {
+        use crate::build_runtime::{
+            NativeServiceBusy,
+            wire::{LeaseRenewalFailure, MESH_RESERVATION_CONTROL},
+        };
+        let reply: std::result::Result<_, LeaseRenewalFailure> = self
+            .reliable_scheduler_control(MESH_RESERVATION_CONTROL, &request, timeout)
+            .await?;
+        reply.map_err(|error| {
+            if error == LeaseRenewalFailure::Busy {
+                anyhow::Error::from(error).context(NativeServiceBusy)
+            } else {
+                error.into()
+            }
+        })
+    }
+
     pub(super) const fn action_renewal_request(
         &self,
         ticket: crate::build_runtime::wire::Ticket,
@@ -600,25 +653,9 @@ impl NativeCacheClient {
         timeout: Duration,
     ) -> Result<crate::build_runtime::wire::LeaseRenewal> {
         use crate::build_runtime::wire::{LeaseRenewal, LeaseRenewalFailure, MESH_RENEW_LEASE};
-        use sccache_cluster_identity::mesh::{decode, encode};
-        let deadline = RequestDeadline::new(self.action_timeout(timeout.min(self.timeout))?)?;
-        self.action_wait(deadline.run(async {
-            let link = self
-                .routes
-                .mesh_link(
-                    self.peer.scheduler_id(),
-                    sccache_cluster_identity::Role::Scheduler,
-                    &self.cache_routes(),
-                )
-                .await
-                .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))?;
-            let reply = link
-                .call_control(MESH_RENEW_LEASE, encode(&request)?)
-                .await?;
-            decode::<std::result::Result<LeaseRenewal, LeaseRenewalFailure>>(&reply)?
-                .map_err(Into::into)
-        }))
-        .await
+        self.reliable_scheduler_control::<_, std::result::Result<LeaseRenewal, LeaseRenewalFailure>>(
+            MESH_RENEW_LEASE, &request, timeout,
+        ).await?.map_err(Into::into)
     }
 
     pub(super) async fn control_with_timeout_async<T: Serialize + Sync, R: DeserializeOwned>(
