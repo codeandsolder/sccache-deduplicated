@@ -52,6 +52,9 @@ pub enum LookupKind {
     },
     Execute {
         flags: u64,
+        /// On ENOENT after resolving the invoked file, the actual kernel
+        /// interpreter chain, ending in the missing interpreter name.
+        missing_interpreters: Vec<ObservedPath>,
     },
     Enumerate,
     ChangeDirectory,

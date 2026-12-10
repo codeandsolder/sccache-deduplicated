@@ -326,13 +326,16 @@ fn compiler_failure_is_distinct_from_sandbox_failure() -> Result<()> {
 fn observes_worker_namespace_lookup_outcomes_and_directory_entries() -> Result<()> {
     use crate::{
         discovery::runtime::{filter_file, observe_command},
-        runtime_receipt::{LookupOutcome, RuntimeObservation},
+        runtime_receipt::{LookupKind, LookupOutcome, RuntimeObservation},
     };
-    use std::{io::Seek, process::Stdio};
+    use std::{io::Seek, os::unix::fs::PermissionsExt, process::Stdio};
     let (root, output, plan) = isolated_fixture()?;
+    let missing_interpreter = root.path().join("workspace/script");
+    fs::write(&missing_interpreter, b"#!/workspace/interpreter\nexit 0\n")?;
+    fs::set_permissions(&missing_interpreter, fs::Permissions::from_mode(0o755))?;
     let invocation = SandboxInvocation::new(
         "/bin/sh".into(),
-        vec!["-c".into(), "test -e input && ! test -e missing && ! test -e input/child && /usr/bin/ls -a . >/dev/null && /usr/bin/cat input >/out/result && echo scratch >/tmp/transient && mv /tmp/transient /tmp/renamed && ! /workspace/missing-command".into()],
+        vec!["-c".into(), "test -e input && ! test -e missing && ! test -e input/child && /usr/bin/ls -a . >/dev/null && /usr/bin/cat input >/out/result && echo scratch >/tmp/transient && mv /tmp/transient /tmp/renamed && ! /workspace/missing-command && ! /workspace/script".into()],
         Path::new("/workspace"),
         [("PATH".into(), "/usr/bin:/bin".into())],
         0o077,
@@ -366,6 +369,11 @@ fn observes_worker_namespace_lookup_outcomes_and_directory_entries() -> Result<(
     assert!(lookup(b"/workspace/missing", Some(libc::ENOENT)));
     assert!(lookup(b"/workspace/input/child", Some(libc::ENOTDIR)));
     assert!(lookup(b"/workspace/missing-command", Some(libc::ENOENT)));
+    assert!(receipt.observations.iter().any(|entry| matches!(entry,
+        RuntimeObservation::Lookup { path, kind: LookupKind::Execute { missing_interpreters, .. }, outcome: LookupOutcome::Error(libc::ENOENT), .. }
+        if path.as_bytes() == b"/workspace/script" && missing_interpreters.len() == 1
+            && missing_interpreters[0].as_bytes() == b"/workspace/interpreter"
+    )));
     assert!(lookup(b"/tmp/transient", None));
     assert!(receipt.observations.iter().any(|entry| matches!(entry, RuntimeObservation::Directory {path, entries, ..} if path.as_bytes() == b"/workspace" && entries.iter().any(|entry| entry.name == b"input"))));
     assert!(receipt.observations.iter().any(|entry| matches!(entry, RuntimeObservation::Directory {path, end: true, ..} if path.as_bytes() == b"/workspace")));

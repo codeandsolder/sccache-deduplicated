@@ -345,6 +345,37 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         Ok(())
     }
 
+    fn missing_exec_interpreters(
+        &mut self,
+        invoked: &NamespaceLookup<RuntimeNode>,
+        chain: &[ObservedPath],
+    ) -> Result<()> {
+        ensure!(
+            matches!(invoked, NamespaceLookup::Present { object, .. } if object.kind == PathKind::File),
+            "interpreter chain without a resolved executable"
+        );
+        let (missing, preceding) = chain.split_last().context("missing interpreter evidence")?;
+        for interpreter in preceding {
+            let (_, node) = self.present(interpreter, true)?;
+            ensure!(
+                node.kind == PathKind::File,
+                "exec interpreter is not a regular file"
+            );
+        }
+        let lookup = self.lookup(missing, ResolutionPolicy::ordinary(true))?;
+        ensure!(
+            matches!(
+                lookup,
+                NamespaceLookup::Failed {
+                    reason: LookupFailure::Absent,
+                    ..
+                }
+            ),
+            "missing exec interpreter contradicts admitted topology"
+        );
+        Ok(())
+    }
+
     fn lookup_observation(
         &mut self,
         path: &ObservedPath,
@@ -361,7 +392,21 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         ) && matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0);
         let observed = self.lookup_with_creation(path, policy, creation)?;
         match outcome {
-            LookupOutcome::Error(errno) => validate_error(&observed, *errno, kind),
+            LookupOutcome::Error(errno) => {
+                if let LookupKind::Execute {
+                    missing_interpreters,
+                    ..
+                } = kind
+                    && !missing_interpreters.is_empty()
+                {
+                    ensure!(
+                        *errno == libc::ENOENT && missing_interpreters.len() <= 8,
+                        "invalid failed executable interpreter evidence"
+                    );
+                    return self.missing_exec_interpreters(&observed, missing_interpreters);
+                }
+                validate_error(&observed, *errno, kind)
+            }
             LookupOutcome::Success { resolved, link } => match observed {
                 NamespaceLookup::Present { path, object } => {
                     validate_success(&path, &object, kind, resolved.as_ref(), link.as_deref())
@@ -614,7 +659,7 @@ pub(crate) fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
         }
         LookupKind::Metadata { flags, .. }
         | LookupKind::Access { flags, .. }
-        | LookupKind::Execute { flags } => flags & libc::AT_SYMLINK_NOFOLLOW as u64 == 0,
+        | LookupKind::Execute { flags, .. } => flags & libc::AT_SYMLINK_NOFOLLOW as u64 == 0,
         LookupKind::Readlink { .. } => false,
         LookupKind::Enumerate | LookupKind::ChangeDirectory | LookupKind::Filesystem => true,
     };
@@ -808,11 +853,17 @@ mod tests {
     struct Caller {
         nodes: BTreeMap<BuildPath, PathKind>,
         probed: BTreeSet<BuildPath>,
+        materialized: BTreeSet<BuildPath>,
         enumerated: BTreeSet<BuildPath>,
     }
 
     impl CallerNamespace for Caller {
         fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+            self.materialized.insert(path.clone());
+            self.member(path)
+        }
+
+        fn member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
             self.probed.insert(path.clone());
             Ok(self
                 .nodes
@@ -1219,7 +1270,7 @@ mod tests {
             Validation::Verified(_)
         ));
         assert!(caller.probed.is_empty());
-        // Even a failed open of the unreadable marker must force a
+        // Even a failed open of the provisional marker must force a
         // new attempt with real contents; it cannot certify failure.
         let read = receipt(vec![
             enumeration,
@@ -1281,6 +1332,110 @@ mod tests {
         assert_eq!(verify(&mut caller, &first)?, Validation::Retry);
         Ok(())
     }
+    #[test]
+    fn missing_search_names_do_not_import_counterfactual_contents() -> Result<()> {
+        let mut manifest = baseline()?;
+        let first = path(b"/src/first")?;
+        let second = path(b"/src/second")?;
+        let mut caller = Caller::default();
+        for path in [&first, &second] {
+            caller.nodes.insert(path.clone(), PathKind::File);
+        }
+        let missing = receipt(vec![
+            open(
+                first.as_bytes(),
+                libc::O_RDONLY,
+                LookupOutcome::Error(libc::ENOENT),
+            )?,
+            open(
+                second.as_bytes(),
+                libc::O_RDONLY,
+                LookupOutcome::Error(libc::ENOENT),
+            )?,
+        ])?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        assert_eq!(
+            reconcile(
+                &ns,
+                &mut caller,
+                &missing,
+                &BTreeSet::new(),
+                &BTreeSet::new()
+            )?,
+            Validation::Retry
+        );
+        assert!(caller.materialized.is_empty());
+        assert_eq!(
+            caller.probed,
+            BTreeSet::from([first.clone(), second.clone()])
+        );
+        // Once both candidate names are visible, the actual compiler
+        // selects the earlier one. Only that regular file is promoted.
+        for path in [&first, &second] {
+            manifest.entries.insert(
+                TreePath::new(path.as_bytes()[1..].to_vec())?,
+                TreeEntry::File {
+                    blob: BlobRef {
+                        id: ContentId::of(b""),
+                        size: 0,
+                    },
+                    metadata: TreeMetadata::MEMBERSHIP_FILE,
+                },
+            );
+        }
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let selected = receipt(vec![open(
+            first.as_bytes(),
+            libc::O_RDONLY,
+            opened(first.as_bytes())?,
+        )?])?;
+        assert_eq!(
+            reconcile(
+                &ns,
+                &mut caller,
+                &selected,
+                &BTreeSet::new(),
+                &BTreeSet::from([first.clone(), second])
+            )?,
+            Validation::Retry
+        );
+        assert_eq!(caller.materialized, BTreeSet::from([first]));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_exec_resolves_the_missing_interpreter_not_the_existing_script() -> Result<()> {
+        let manifest = baseline()?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let mut caller = Caller::default();
+        let exec = |chain| {
+            receipt(vec![RuntimeObservation::Lookup {
+                path: operand(b"/cc")?,
+                kind: LookupKind::Execute {
+                    flags: 0,
+                    missing_interpreters: chain,
+                },
+                outcome: LookupOutcome::Error(libc::ENOENT),
+                kernel_entries: BTreeMap::new(),
+            }])
+        };
+        let chain = vec![operand(b"/lib/selected")?, operand(b"/lib/loader")?];
+        let failed = exec(chain)?;
+        let verify = |caller: &mut Caller, receipt: &RuntimeReceipt| {
+            reconcile(&ns, caller, receipt, &BTreeSet::new(), &BTreeSet::new())
+        };
+        assert!(verify(&mut caller, &exec(Vec::new())?).is_err());
+        assert!(matches!(
+            verify(&mut caller, &failed)?,
+            Validation::Verified(_)
+        ));
+        assert_eq!(caller.probed, BTreeSet::from([path(b"/lib/loader")?]));
+        caller.nodes.insert(path(b"/lib/loader")?, PathKind::File);
+        assert_eq!(verify(&mut caller, &failed)?, Validation::Retry);
+        assert!(caller.materialized.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn complete_directory_stream_checks_membership_and_independent_descriptors() -> Result<()> {
         let mut manifest = baseline()?;

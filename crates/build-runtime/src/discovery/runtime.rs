@@ -180,6 +180,7 @@ fn lookup_kind(
             } else {
                 0
             },
+            missing_interpreters: Vec::new(),
         },
         Operation::Metadata { .. } => {
             #[cfg(target_arch = "x86_64")]
@@ -822,12 +823,22 @@ impl Receipt {
         };
         let outcome = self.outcome(pid, &pending, result, failed)?;
         match call.kind {
-            CallKind::Lookup(kind) => self.record(RuntimeObservation::Lookup {
-                path,
-                kind,
-                outcome,
-                kernel_entries: call.kernel_entries?,
-            }),
+            CallKind::Lookup(mut kind) => {
+                if let LookupKind::Execute {
+                    missing_interpreters,
+                    ..
+                } = &mut kind
+                    && outcome == LookupOutcome::Error(libc::ENOENT)
+                {
+                    *missing_interpreters = missing_exec_interpreters(pid, &path)?;
+                }
+                self.record(RuntimeObservation::Lookup {
+                    path,
+                    kind,
+                    outcome,
+                    kernel_entries: call.kernel_entries?,
+                })
+            }
             CallKind::Directory {
                 buffer,
                 format,
@@ -903,6 +914,55 @@ impl Receipt {
             interpreter: interpreter.as_deref().map(path_bytes).transpose()?,
         })
     }
+}
+
+/// A failed exec can resolve its invoked inode successfully and still
+/// return ENOENT when the kernel opens a shebang or ELF interpreter.
+/// Inspect the exact executable in the stopped tracee's namespace, not
+/// the observer's host path or the compiler's command-line grammar.
+fn missing_exec_interpreters(pid: Pid, invoked: &ObservedPath) -> Result<Vec<ObservedPath>> {
+    let root = open(
+        format!("/proc/{pid}/root"),
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let cwd = directory_descriptor(pid, libc::AT_FDCWD)?;
+    let mut path = PathBuf::from(std::ffi::OsStr::from_bytes(invoked.as_bytes()));
+    let mut chain = Vec::new();
+    let mut loader = false;
+    loop {
+        let file = match openat2(
+            &root,
+            &path,
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        ) {
+            Ok(file) => File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(chain),
+            Err(error) => return Err(error).context("inspect failed exec interpreter"),
+        };
+        ensure!(!loader, "failed ELF exec has no missing loader");
+        let (interpreter, is_loader) = executable_interpreter(file)?;
+        loader = is_loader;
+        path = cwd.join(interpreter.context("failed exec has no interpreter")?);
+        let entry = path_bytes(&path)?;
+        ensure!(
+            !chain.contains(&entry) && chain.len() < 8,
+            "invalid failed exec interpreter chain"
+        );
+        chain.push(entry);
+    }
+}
+
+fn executable_interpreter(mut file: File) -> Result<(Option<PathBuf>, bool)> {
+    if let Some(script) = crate::executable::script_interpreter_reader(&mut file)? {
+        return Ok((Some(script), false));
+    }
+    file.rewind()?;
+    let cache = object::read::ReadCache::new(file);
+    let image = object::File::parse(&cache).context("invalid failed ELF image")?;
+    Ok((crate::executable::elf_interpreter(&image, &cache)?, true))
 }
 
 /// Resolve shebang dependencies relative to the actual tracee root. Opening
