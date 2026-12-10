@@ -1,7 +1,9 @@
 //! Resolve named GNU/LLVM linker inputs in search order. This is discovery:
 //! it never launches the linker or recursively inventories a library directory.
 //! The caller supplies the path mapping and any already-declared virtual files.
-use crate::compiler::response_files::gnu_response_words as response_words;
+use crate::compiler::response_files::{
+    Dialect, ResponseBudget, gnu_response_words as response_words,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::{OsStr, OsString},
@@ -150,89 +152,12 @@ impl ResponseSyntax {
     }
 
     fn words(self, bytes: &[u8]) -> Result<Vec<OsString>> {
-        if matches!(self, Self::Gnu) {
-            return response_words(bytes);
+        match self {
+            Self::Gnu => response_words(bytes),
+            Self::CoffPosix => Dialect::LlvmGnu.words(bytes, &mut ResponseBudget::default()),
+            Self::CoffWindows => Dialect::LlvmWindows.words(bytes, &mut ResponseBudget::default()),
         }
-        // LLVM's response reader recognizes UTF-8 and UTF-16 BOMs before
-        // applying the selected command-line tokenizer.
-        let decoded;
-        let bytes = if let Some(bytes) = bytes.strip_prefix(b"\xef\xbb\xbf") {
-            bytes
-        } else if bytes.starts_with(b"\xff\xfe") || bytes.starts_with(b"\xfe\xff") {
-            let little_endian = bytes.starts_with(b"\xff\xfe");
-            let body = &bytes[2..];
-            ensure!(
-                body.len().is_multiple_of(2),
-                "truncated UTF-16 linker response"
-            );
-            let units = body
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&pair| {
-                    if little_endian {
-                        u16::from_le_bytes(pair)
-                    } else {
-                        u16::from_be_bytes(pair)
-                    }
-                })
-                .collect::<Vec<_>>();
-            decoded = String::from_utf16(&units)?;
-            decoded.as_bytes()
-        } else {
-            bytes
-        };
-        if matches!(self, Self::CoffPosix) {
-            return response_words(bytes);
-        }
-        Ok(windows_response_words(bytes))
     }
-}
-
-// Backslashes are literal except immediately before a double quote. Single
-// quotes do not delimit a Windows command-line argument.
-fn windows_response_words(bytes: &[u8]) -> Vec<OsString> {
-    let mut result = Vec::new();
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        if bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-            continue;
-        }
-        let mut word = Vec::new();
-        let mut quoted = false;
-        while cursor < bytes.len() {
-            let start = cursor;
-            while bytes.get(cursor) == Some(&b'\\') {
-                cursor += 1;
-            }
-            let slashes = cursor - start;
-            if bytes.get(cursor) == Some(&b'"') {
-                word.extend(std::iter::repeat_n(b'\\', slashes / 2));
-                cursor += 1;
-                if !slashes.is_multiple_of(2) || (quoted && bytes.get(cursor) == Some(&b'"')) {
-                    word.push(b'"');
-                    if slashes.is_multiple_of(2) {
-                        cursor += 1;
-                    }
-                } else {
-                    quoted = !quoted;
-                }
-            } else {
-                word.extend(std::iter::repeat_n(b'\\', slashes));
-                let Some(&byte) = bytes.get(cursor) else {
-                    break;
-                };
-                if !quoted && byte.is_ascii_whitespace() {
-                    break;
-                }
-                word.push(byte);
-                cursor += 1;
-            }
-        }
-        result.push(OsString::from_vec(word));
-    }
-    result
 }
 
 pub(super) fn expand_response(
