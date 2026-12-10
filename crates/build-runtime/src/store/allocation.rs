@@ -994,7 +994,7 @@ mod tests {
         assert_eq!(decoded, payload);
         assert_eq!(
             store.stats()?.allocated_bytes,
-            measure(&store.inner.blob_path(blob.id))?
+            measure(&store.inner.encoded_blob_path(blob.id))?
         );
         assert_eq!(store.space_status()?.staged_bytes, Some(0));
         Ok(())
@@ -1012,7 +1012,7 @@ mod tests {
             .clock_timeout = Duration::from_millis(50);
         let (action, id) = publish_payload(&store, b"resident across clock failure")?;
         let initial = store.stats()?.allocated_bytes;
-        let actual = measure(&store.inner.blob_path(id))?;
+        let actual = measure(&store.inner.encoded_blob_path(id))?;
         assert!(initial > actual);
 
         interrupt_clock(&clock)?;
