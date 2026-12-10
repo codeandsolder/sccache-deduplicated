@@ -1832,6 +1832,17 @@ under the selected Cargo build or target directory, partitioned by workspace.
 Arbitrary external subcommands inherit an explicitly selected root template
 and remain responsible for their own additional output configuration.
 
+Final target aliases are still caller-owned mutable publication paths. Use
+distinct final target roots for concurrent build/run operations from different
+workspaces: stock Cargo can release its build lock before a configured runner
+opens the final executable, allowing another workspace to replace it
+([#1274](https://github.com/codeandsolder/sccache-deduplicated/issues/1274)).
+Likewise, partitioning intermediates does not change stock Cargo's input
+freshness semantics. Its experimental content-fingerprint mode requires both
+checksum freshness and `build.fingerprint = "content"`, and does not detect
+same-mtime changes to build-script rerun-if-changed inputs
+([#1275](https://github.com/codeandsolder/sccache-deduplicated/issues/1275)).
+
 Hardware-dependent execution is an explicit separate phase. The managed site
 `cargo --destination-artifacts NEW_DIRECTORY build|test ...` materializes
 the complete Cargo-owned output trees in an invocation-owned destination at
