@@ -1464,7 +1464,7 @@ fn prepare_peer_input_fixture(
     };
     let transport =
         PackageTransportTracker::new(crate::build_runtime::wire::WorkerTiming::default())?;
-    let queue = crate::dist::execution_queue::ExecutionQueue::new(std::num::NonZeroUsize::MIN);
+    let queue = crate::dist::execution_queue::ExecutionQueue::new(1);
     let grace = ArtifactGrace::new(Duration::from_secs(60), 1024 * 1024)?;
     let delivery = WorkerDelivery {
         renewal_interval: Duration::from_secs(1),
@@ -1485,7 +1485,7 @@ fn prepare_peer_input_fixture(
                 &policy,
                 delivery,
                 WorkerPreparation {
-                    cancelled: Arc::default(),
+                    cancelled: tokio_util::sync::CancellationToken::new(),
                     input_blobs: blobs.into_iter().map(|blob| (blob.id, blob.size)).collect(),
                     on_progress: &mut |_| {},
                     on_authorized: || std::future::ready(Ok(())),
