@@ -1300,6 +1300,37 @@ mod tests {
     }
 
     #[test]
+    fn observed_semantic_identity_requires_matching_execution_context_and_evidence() -> Result<()> {
+        use crate::wire::RuntimeDependencies;
+        let mut original = spec()?;
+        original.compiler_result = Some(CompilerResultIdentity {
+            semantic: ContentId::of(b"selected inputs"),
+        });
+        original.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 16 };
+        let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
+        let initial = key(&original)?;
+        let mut changed = original.clone();
+        changed.root.id = TreeId([9; 32]);
+        changed.root.recipe.layers[0].tree = TreeId([12; 32]);
+        assert_eq!(initial, key(&changed)?);
+        changed.command.arguments.push(b"different".to_vec());
+        assert_ne!(initial, key(&changed)?);
+        changed = original.clone();
+        changed
+            .command
+            .environment
+            .insert(b"LANG".to_vec(), b"C".to_vec());
+        assert_ne!(initial, key(&changed)?);
+        let mut first = original.clone();
+        first.resolve_dependencies(Some(ContentId::of(b"observed dependencies")))?;
+        let mut second = original;
+        second.resolve_dependencies(Some(ContentId::of(b"changed dependencies")))?;
+        assert_ne!(initial, key(&first)?);
+        assert_ne!(key(&first)?, key(&second)?);
+        Ok(())
+    }
+
+    #[test]
     fn compiler_result_identity_is_independent_of_exact_execution() -> Result<()> {
         let mut original = spec()?;
         original.mounts.clear();
