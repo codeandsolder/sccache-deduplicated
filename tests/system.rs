@@ -3889,6 +3889,35 @@ fn verify_coff_import_libraries(fixture: &mut WarmDistFixture) -> anyhow::Result
         &["unused.exe"],
         &["unused.lib"],
     )?;
+    cached_coff_artifacts(
+        &compiler,
+        cwd,
+        &[
+            "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/implib:missing/unused.lib",
+            "-o",
+            "missing-parent.exe",
+            "plain.obj",
+            "exports.lib",
+        ],
+        &["missing-parent.exe"],
+        &["missing"],
+    )?;
+    sccache_command()
+        .arg(&compiler)
+        .current_dir(cwd)
+        .args([
+            "--target=x86_64-pc-windows-msvc",
+            "-fuse-ld=lld",
+            "-nostdlib",
+            "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/implib:missing/required.lib",
+            "-o",
+            "missing-required.exe",
+            "caller.obj",
+            "exports.lib",
+        ])
+        .assert()
+        .failure();
+    assert!(!cwd.join("missing").exists());
     // Pulling that same member changes the actual output set.
     let artifacts = cached_coff_artifacts(
         &compiler,

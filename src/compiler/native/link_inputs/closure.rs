@@ -1106,7 +1106,7 @@ impl LinkClosure {
         virtual_file: &dyn Fn(&Path) -> bool,
     ) -> Result<Self> {
         ensure!(cwd.is_absolute(), "linker cwd must be absolute");
-        if configuration.coff {
+        let mut closure = if configuration.coff {
             coff::discover(
                 expanded,
                 cwd,
@@ -1124,7 +1124,43 @@ impl LinkClosure {
                 physical,
                 virtual_file,
             )
+        }?;
+        closure.remove_unreachable_optional_outputs(physical)?;
+        Ok(closure)
+    }
+
+    /// Conditional outputs do not require the caller to create an otherwise
+    /// unused directory. Preserve its absence in the sandbox: an actual
+    /// attempt to write there must still fail instead of manufacturing a
+    /// directory that the original linker could not open.
+    fn remove_unreachable_optional_outputs(
+        &mut self,
+        physical: &dyn Fn(&Path) -> Result<PathBuf>,
+    ) -> Result<()> {
+        let mut unavailable = Vec::new();
+        for (path, presence) in &self.outputs {
+            if presence.required() {
+                continue;
+            }
+            let parent = path.parent().context("missing optional output parent")?;
+            match physical(parent)?.metadata() {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => unavailable.push(path.clone()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    unavailable.push(path.clone())
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
+        for path in unavailable {
+            self.outputs.remove(&path);
+        }
+        Ok(())
     }
 
     fn discover_elf(
