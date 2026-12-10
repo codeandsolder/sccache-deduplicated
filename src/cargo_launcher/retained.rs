@@ -220,25 +220,29 @@ mod tests {
                        env: Option<&OsStr>,
                        target: Option<&Path>|
          -> Result<PathBuf> {
+            // Query a real explicit target selector. CARGO_TARGET_DIR has
+            // higher precedence than build.target-dir, including the CI
+            // job's ambient environment.
+            let target = target.map_or_else(|| root.join("public-target"), Path::to_owned);
             let mut args = vec![
                 format!("+{channel}").into(),
-                "metadata".into(),
-                "--format-version=1".into(),
-                "--no-deps".into(),
+                "check".into(),
                 "--offline".into(),
                 "--manifest-path".into(),
                 workspace.join("Cargo.toml").into_os_string(),
+                "--target-dir".into(),
+                target.clone().into_os_string(),
             ];
             args.extend(cli);
-            if let Some(target) = target {
-                args.extend([
-                    "--config".into(),
-                    config_value("build.target-dir", target.as_os_str())?,
-                ]);
-            }
             let dir = prepare(&mut args, leased, env, None)?;
+            // Read Cargo's own interpretation of the resulting config;
+            // metadata accepts CARGO_TARGET_DIR rather than --target-dir.
+            args.drain(5..7);
+            args[1] = "metadata".into();
+            args.extend(["--no-deps".into(), "--format-version=1".into()]);
             let mut command = cargo_command(args, None)?;
             command.env_remove(BUILD_DIR);
+            command.env("CARGO_TARGET_DIR", target);
             configure(&mut command, dir.as_deref());
             let output = command.output()?;
             ensure!(
