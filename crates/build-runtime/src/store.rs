@@ -1096,15 +1096,7 @@ impl Inner {
             Ok(reader) => reader,
             // A malformed or truncated container needs verified replacement,
             // not a transport retry. Preserve real OS and index errors.
-            Err(error)
-                if error.raw_os_error().is_none()
-                    && matches!(
-                        error.kind(),
-                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-                    ) =>
-            {
-                return Ok(None);
-            }
+            Err(error) if blob_codec::is_invalid_blob_payload(&error) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         Ok((reader.len() == size).then_some((reader, encoding)))
@@ -1146,8 +1138,9 @@ impl Inner {
     }
 
     fn prepare_blob_directory(&self, parent: &Path, publication: &mut Publication) -> Result<()> {
+        use std::os::unix::fs::DirBuilderExt as _;
         if publication.directories.insert(parent.to_owned()) {
-            match fs::create_dir(parent) {
+            match fs::DirBuilder::new().mode(0o700).create(parent) {
                 Ok(()) => self.dirty_blob_directory.store(true, Ordering::Relaxed),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     let metadata = fs::symlink_metadata(parent)?;
@@ -1214,14 +1207,36 @@ impl Inner {
         Ok(())
     }
 
-    fn regular_blob_exists(path: &Path) -> Result<bool> {
+    fn regular_blob_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
         match fs::symlink_metadata(path) {
             Ok(metadata) => {
-                ensure!(metadata.is_file(), "invalid raw CAS migration inode");
-                Ok(true)
+                ensure!(metadata.is_file(), "invalid CAS migration inode");
+                Ok(Some(metadata))
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
+        }
+    }
+
+    fn verify_migration_blob(
+        &self,
+        layouts: &impl ReadableTable<&'static [u8; 32], u8>,
+        blob: BlobRef,
+    ) -> Result<bool> {
+        let Some((reader, _)) = self.open_checked_reader(layouts, blob.id, blob.size)? else {
+            return Ok(false);
+        };
+        match crate::copy_verified(reader, blob, io::sink()) {
+            Ok(()) => Ok(true),
+            Err(error)
+                if error.is::<crate::BlobIntegrityError>()
+                    || error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(blob_codec::is_invalid_blob_payload) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -1239,31 +1254,68 @@ impl Inner {
             let blobs = write.open_table(BLOBS)?;
             let layouts = write.open_table(BLOB_LAYOUTS)?;
             let mut changed = BTreeSet::new();
+            let mut shards = BTreeMap::new();
             for entry in layouts.iter()? {
                 let (id, encoding) = entry?;
-                if encoding.value() != BlobEncoding::Raw as u8 || blobs.get(id.value())?.is_none() {
+                let Some(size) = blobs.get(id.value())? else {
+                    continue;
+                };
+                let blob = BlobRef {
+                    id: ContentId(*id.value()),
+                    size: size.value(),
+                };
+                let encoding = BlobEncoding::try_from(encoding.value())?;
+                let current = self.physical_blob_path(blob.id, encoding);
+                let shard = current.parent().context("invalid CAS migration path")?;
+                let exists = match shards.entry(shard.to_owned()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let exists = match fs::symlink_metadata(shard) {
+                            Ok(metadata) => {
+                                ensure!(metadata.is_dir(), "invalid CAS migration shard");
+                                true
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                            Err(error) => return Err(error.into()),
+                        };
+                        *entry.insert(exists)
+                    }
+                };
+                if !exists {
                     continue;
                 }
-                let id = ContentId(*id.value());
-                let legacy = self.physical_blob_path(id, BlobEncoding::ZstdChunks);
-                let current = self.physical_blob_path(id, BlobEncoding::Raw);
-                let shard = current.parent().context("invalid raw CAS path")?;
-                match fs::symlink_metadata(shard) {
-                    Ok(metadata) => ensure!(metadata.is_dir(), "invalid raw CAS shard"),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.into()),
-                }
-                let legacy_exists = Self::regular_blob_exists(&legacy)?;
-                let current_exists = Self::regular_blob_exists(&current)?;
-                ensure!(
-                    !(legacy_exists && current_exists),
-                    "ambiguous raw CAS path during exclusive migration"
-                );
-                if legacy_exists {
-                    fs::rename(&legacy, &current)?;
-                }
-                if legacy_exists || current_exists {
+                let current_metadata = Self::regular_blob_metadata(&current)?;
+                let metadata = if encoding == BlobEncoding::Raw {
+                    let legacy = self.physical_blob_path(blob.id, BlobEncoding::ZstdChunks);
+                    let legacy_metadata = Self::regular_blob_metadata(&legacy)?;
+                    ensure!(
+                        legacy_metadata.is_none() || current_metadata.is_none(),
+                        "ambiguous raw CAS path during exclusive migration"
+                    );
+                    if legacy_metadata.is_some() {
+                        fs::rename(&legacy, &current)?;
+                    }
+                    // Synchronize even an earlier, partially completed rename.
+                    if legacy_metadata.is_some() || current_metadata.is_some() {
+                        changed.insert(shard.to_owned());
+                    }
+                    legacy_metadata.or(current_metadata)
+                } else {
+                    current_metadata
+                };
+                let Some(metadata) = metadata else {
+                    continue;
+                };
+                // The old layout could have a different representation at
+                // this path. Verify every migrated raw blob; an encoded
+                // index could falsely accept a raw replacement only when
+                // its physical length equals the indexed logical length.
+                if (encoding == BlobEncoding::Raw || metadata.len() == blob.size)
+                    && !self.verify_migration_blob(&layouts, blob)?
+                {
+                    Self::unlink_blob_path(&current)?;
                     changed.insert(shard.to_owned());
+                    log::warn!("discarding invalid legacy CAS representation {:?}", blob.id);
                 }
             }
             for shard in changed {

@@ -37,7 +37,10 @@ reconstructing allocation accounting from the selected files.
 Existing stores move indexed raw objects to their representation-specific
 names once under exclusive startup ownership. The durable format marker is
 committed after directory synchronization; an interrupted migration resumes
-without clearing the cache. Older binaries cannot reopen the new path layout.
+without clearing the cache. Migration verifies raw payloads and encoded
+objects whose physical and logical lengths coincide, so pre-existing
+cross-encoding false hits are discarded individually. Older binaries cannot
+reopen the new path layout.
 
 BLAKE3-256 is the existing identity format, not a configurable algorithm.
 The considered XXH3-128 and GxHash-128 alternatives hash warm memory faster,

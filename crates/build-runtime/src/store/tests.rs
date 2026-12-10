@@ -1094,6 +1094,66 @@ fn startup_keeps_only_indexed_representations_and_clears_abandoned_seed_staging(
 }
 
 #[test]
+fn migration_rejects_legacy_cross_encoding_false_hits() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    let bytes = equal_physical_length_fixture()?;
+    let compressed = store.stage(bytes.as_slice())?;
+    let physical = fs::read(&compressed.path)?;
+    assert_eq!(physical.len(), bytes.len());
+    drop(compressed);
+    let raw = stage_raw(&store, &bytes)?;
+    let encoded = store.stage(physical.as_slice())?;
+    let raw_ref = raw.reference();
+    let encoded_ref = encoded.reference();
+    let raw_action = action("legacy-raw-index");
+    let encoded_action = action("legacy-encoded-index");
+    store.publish(&raw_action, &result(raw_ref), vec![raw], ActionMode::Reuse)?;
+    store.publish(
+        &encoded_action,
+        &result(encoded_ref),
+        vec![encoded],
+        ActionMode::Reuse,
+    )?;
+
+    // Reproduce both wrong-representation states from the old single path
+    // publication protocol. The physical and logical lengths agree, and
+    // the encoded object is structurally valid but decodes to the wrong ID.
+    let raw_path = store
+        .inner
+        .physical_blob_path(raw_ref.id, BlobEncoding::Raw);
+    let legacy_raw = store.inner.encoded_blob_path(raw_ref.id);
+    let legacy_encoded = store.inner.encoded_blob_path(encoded_ref.id);
+    fs::remove_file(raw_path)?;
+    fs::remove_file(&legacy_encoded)?;
+    fs::write(&legacy_raw, &physical)?;
+    fs::write(&legacy_encoded, &physical)?;
+    let write = store.inner.db.begin_write()?;
+    write.open_table(STORE_PATH_FORMAT)?.remove(0)?;
+    write.commit()?;
+    drop(store);
+
+    let store = NativeStore::open(directory.path())?;
+    assert!(store.lookup(raw_action.key()?)?.is_none());
+    assert!(store.lookup(encoded_action.key()?)?.is_none());
+    assert!(!legacy_raw.exists());
+    assert!(!legacy_encoded.exists());
+    assert_eq!(store.stats()?.allocated_bytes, 0);
+    for (fingerprint, blob, expected) in [
+        (raw_action, raw_ref, bytes),
+        (encoded_action, encoded_ref, physical),
+    ] {
+        let staged = store.stage_expected(blob, expected.as_slice())?;
+        let repaired =
+            store.publish_pinned(&fingerprint, &result(blob), vec![staged], ActionMode::Reuse)?;
+        let mut actual = Vec::new();
+        repaired.open_blob(blob.id)?.read_to_end(&mut actual)?;
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn raw_path_migration_resumes_without_invalidating_other_blobs() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = NativeStore::open(directory.path())?;
