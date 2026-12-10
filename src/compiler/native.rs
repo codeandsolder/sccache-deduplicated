@@ -3933,33 +3933,11 @@ mod tests {
         ),
         cold_store: &NativeStore,
     ) -> Result<()> {
-        // The intermediate .rlink includes invocation-specific serialization
-        // and CGU filenames. Qualify the actual linked output and all CGU
-        // object bytes independently until the serialization is normalized.
-        let objects = |result: &crate::build_runtime::CapturedExecution| -> Result<_> {
-            let manifest = result
-                .successful_result()
-                .context("missing generated result")?;
-            let mut blobs = Vec::new();
-            for artifact in manifest.outputs.values() {
-                let Artifact::GeneratedTree(tree) = artifact else {
-                    anyhow::bail!("unexpected codegen result");
-                };
-                for (path, entry) in &tree.entries {
-                    if path.as_bytes().ends_with(b".rcgu.o") {
-                        let TreeEntry::File { blob, .. } = entry else {
-                            anyhow::bail!("expected codegen object file");
-                        };
-                        blobs.push((blob.id, blob.size));
-                    }
-                }
-            }
-            blobs.sort_unstable();
-            ensure!(!blobs.is_empty(), "missing CGU objects");
-            Ok(blobs)
-        };
-        assert_eq!(objects(warm.2)?, objects(cold.2)?);
-        assert_eq!(warm.2.diagnostics(), cold.2.diagnostics());
+        assert_eq!(
+            warm.2.successful_result(),
+            cold.2.successful_result(),
+            "seeded rustc changed the complete generated link tree"
+        );
         let warm_linked = verify_fixture_link(
             warm.1,
             warm.0,

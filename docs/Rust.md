@@ -348,10 +348,16 @@ save-temps modes retain their original bytes.
 Real sandbox tests verify cross-version query-graph loading, byte-identical
 warm/cold metadata and rlibs, and a fat-LTO consumer of a normalized archive.
 Stock Clippy also loads the previous query graph and produces identical
-warm/cold current-source diagnostics. Split-link qualification confirms
-identical CGU object content and final executable bytes, but rustc's
-invocation-specific filenames and opaque .rlink serialization still
-fragment exact intermediate identities ([#1098](https://github.com/codeandsolder/sccache-deduplicated/issues/1098)).
+warm/cold current-source diagnostics. For qualified rustc private split-link schemas, incremental codegen normalizes
+the invocation nonce in serialized module paths and generated filenames
+together, canonicalizes unordered metadata collections and removes only
+source-map positions unused by link-time native-library configuration.
+Embedded crate metadata, library ordering, diagnostic provenance, dependency
+paths and object bytes remain intact. The downstream link action hashes and
+materializes the actual normalized intermediate tree. Unknown compiler
+schemas, explicit split-debug/save-temps modes and conflicting output
+namespaces retain exact original bytes. Normalization has a scoped action
+and result identity version; unrelated cache entries remain reusable.
 Patched native Clippy integration, dependency-change workloads and workload
 speedup require further qualification.
 On a local compatible-head miss, the assigned worker can request a remote

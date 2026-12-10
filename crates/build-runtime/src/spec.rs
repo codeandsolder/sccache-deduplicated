@@ -619,6 +619,12 @@ impl ExecutionSpec {
         if let Some(metadata) = generated_metadata {
             components.insert("output/generated-metadata".into(), metadata);
         }
+        let rust_link_normalization = self
+            .rust_incremental_split_link()
+            .then(|| ContentId::of(b"rustc-incremental-rlink-v1"));
+        if let Some(normalization) = rust_link_normalization {
+            components.insert("output/rust-link-normalization".into(), normalization);
+        }
         let result_fingerprint = self.compiler_result.map(|identity| {
             let mut result_components =
                 BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
@@ -630,6 +636,9 @@ impl ExecutionSpec {
             }
             if let Some(metadata) = generated_metadata {
                 result_components.insert("output/generated-metadata".into(), metadata);
+            }
+            if let Some(normalization) = rust_link_normalization {
+                result_components.insert("output/rust-link-normalization".into(), normalization);
             }
             // A generated tree is not an independent relocatable file:
             // rustc's rlink contains logical paths to its generated objects.

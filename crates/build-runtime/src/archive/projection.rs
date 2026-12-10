@@ -24,7 +24,7 @@ use reader::ProjectionLayout;
 pub use reader::ProjectionReader;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-enum Segment {
+pub(crate) enum Segment {
     Original { offset: u64, length: u64 },
     Bytes(Vec<u8>),
 }
