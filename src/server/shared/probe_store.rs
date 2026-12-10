@@ -63,8 +63,8 @@ impl Drop for RetainedRecord {
 
 #[derive(Default)]
 struct SlotState {
-    entry: Option<RetainedRecord>,
-    active: bool,
+    entry: Option<Arc<RetainedRecord>>,
+    producing: bool,
 }
 
 #[derive(Default)]
@@ -74,54 +74,94 @@ struct Slot {
 }
 
 impl Slot {
-    fn is_empty(&self) -> Result<bool> {
-        let state = self
-            .state
+    fn state(&self) -> Result<std::sync::MutexGuard<'_, SlotState>> {
+        self.state
             .lock()
-            .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?;
-        Ok(!state.active && state.entry.is_none())
+            .map_err(|_| anyhow::anyhow!("probe slot poisoned"))
+    }
+
+    fn is_empty(&self) -> Result<bool> {
+        let state = self.state()?;
+        Ok(!state.producing && state.entry.is_none())
     }
 
     fn lease(&self) -> Result<Option<Lease<'_>>> {
         let (mut state, _) = self
             .ready
-            .wait_timeout_while(
-                self.state
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?,
-                COALESCE_WAIT,
-                |state| state.active,
-            )
+            .wait_timeout_while(self.state()?, COALESCE_WAIT, |state| {
+                state.producing && state.entry.is_none()
+            })
             .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?;
-        if state.active {
+        if let Some(record) = &state.entry {
+            return Ok(Some(Lease {
+                slot: self,
+                candidate: Some(Arc::clone(record)),
+                producer: false,
+            }));
+        }
+        if state.producing {
             return Ok(None);
         }
-        state.active = true;
-        let entry = state.entry.take();
-        drop(state);
-        Ok(Some(Lease { slot: self, entry }))
+        state.producing = true;
+        Ok(Some(Lease {
+            slot: self,
+            candidate: None,
+            producer: true,
+        }))
     }
 }
 
-/// Release the producer slot even if validation unwinds.
+/// A retained immutable observation is shared by independent validators.
+/// Only a missing record requires a producer lease. A stale validator may
+/// replace or discard its own snapshot, never a later observation.
 struct Lease<'a> {
     slot: &'a Slot,
-    entry: Option<RetainedRecord>,
+    candidate: Option<Arc<RetainedRecord>>,
+    producer: bool,
+}
+
+impl Lease<'_> {
+    fn update(&mut self, store: &ProbeStore, update: Update) -> Result<()> {
+        update.validate(self.candidate.is_some())?;
+        if matches!(update, Update::Keep) {
+            return Ok(());
+        }
+        // Keep lock order identical to index cleanup. No I/O takes place
+        // while either mutex is held.
+        let mut index = store.index()?;
+        let mut state = self.slot.state()?;
+        let current = match (&state.entry, &self.candidate) {
+            (Some(current), Some(candidate)) => Arc::ptr_eq(current, candidate),
+            (None, None) => self.producer && state.producing,
+            _ => false,
+        };
+        if !current {
+            return Ok(());
+        }
+        // Release both our references before admitting a replacement.
+        // Other concurrent readers keep the old record charged until
+        // their observations are no longer in use.
+        state.entry = None;
+        self.candidate = None;
+        if let Update::Publish(bytes) = update {
+            state.entry = index.retain(bytes).map(Arc::new);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        let mut state = self
-            .slot
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !std::thread::panicking() {
-            state.entry = self.entry.take();
+        if self.producer {
+            let mut state = self
+                .slot
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.producing = false;
+            drop(state);
+            self.slot.ready.notify_all();
         }
-        state.active = false;
-        drop(state);
-        self.slot.ready.notify_one();
     }
 }
 
@@ -227,9 +267,10 @@ impl ProbeStore {
         Ok(result)
     }
 
-    /// Coalesce scoped queries without an indefinite producer dependency.
+    /// Share retained observations; coalesce only cold misses without an
+    /// indefinite producer dependency.
     /// The index and slot mutexes are never held across filesystem or IPC
-    /// operations. After the coalescing deadline, or if all indexed slots
+    /// operations. After the cold-miss deadline, or if all indexed slots
     /// are active, run independently and discard that publication.
     pub(crate) fn transact<T>(
         &self,
@@ -245,29 +286,19 @@ impl ProbeStore {
         let Some(mut lease) = slot.lease()? else {
             return Self::unretained(work);
         };
-        let result = work(lease.entry.as_ref().map(|record| record.bytes.as_ref())).and_then(
+        let result = work(lease.candidate.as_ref().map(|record| record.bytes.as_ref())).and_then(
             |(result, update)| {
-                update.validate(lease.entry.is_some())?;
-                match update {
-                    Update::Keep => {}
-                    Update::Discard => lease.entry = None,
-                    Update::Publish(bytes) => {
-                        // Release the prior charge before admitting the
-                        // replacement. Active leases retain their full
-                        // charge; pressure can evict only idle records.
-                        lease.entry = None;
-                        lease.entry = self.index()?.retain(bytes);
-                    }
-                }
+                lease.update(self, update)?;
                 Ok(result)
             },
         );
         if result.is_err() {
-            lease.entry = None;
+            lease.update(self, Update::Discard)?;
         }
-        let empty = lease.entry.is_none();
         drop(lease);
-        if empty {
+        // An empty slot may be dropped only after its last active reader
+        // or producer releases the index-owned identity.
+        if slot.is_empty()? {
             let mut index = self.index()?;
             if Arc::strong_count(&slot) == 2 && slot.is_empty()? {
                 index.slots.pop(&key);
@@ -298,6 +329,75 @@ mod tests {
             assert_eq!(candidate, Some([1].as_slice()));
             Ok(((), Update::Keep))
         })
+    }
+
+    #[test]
+    fn retained_readers_validate_concurrently_and_old_updates_cannot_replace_newer_records()
+    -> Result<()> {
+        let store = ProbeStore::default();
+        let scope = ContentId::of(b"concurrent readers");
+        let key = [5; 32];
+        store.transact(scope, key, |_| Ok(((), Update::Publish(vec![1]))))?;
+        // Simulate overlapping broker calls. The outer consumer still owns
+        // its snapshot when the other consumer obtains and replaces it.
+        for stale_update in [Update::Discard, Update::Publish(vec![3])] {
+            store.transact(scope, key, |_| Ok(((), Update::Publish(vec![1]))))?;
+            store.transact(scope, key, |candidate| {
+                assert_eq!(candidate, Some([1].as_slice()));
+                std::thread::scope(|threads| {
+                    let replacement = threads.spawn(|| {
+                        store.transact(scope, key, |other| {
+                            assert_eq!(other, Some([1].as_slice()));
+                            Ok(((), Update::Publish(vec![2])))
+                        })
+                    });
+                    replacement
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("reader panicked"))?
+                })?;
+                // Concurrent replacement cannot mutate borrowed bytes.
+                assert_eq!(candidate, Some([1].as_slice()));
+                Ok(((), stale_update))
+            })?;
+            store.transact(scope, key, |candidate| {
+                assert_eq!(candidate, Some([2].as_slice()));
+                Ok(((), Update::Keep))
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replaced_snapshot_remains_charged_until_last_reader_releases_it() -> Result<()> {
+        let store = ProbeStore::with_limits(NonZeroUsize::MIN.saturating_add(3), 8);
+        let scope = ContentId::of(b"retired snapshots");
+        let key = [1; 32];
+        let put =
+            |key, size| store.transact(scope, key, |_| Ok(((), Update::Publish(vec![7; size]))));
+        put(key, 4)?;
+        store.transact(scope, key, |candidate| {
+            assert_eq!(candidate, Some([7; 4].as_slice()));
+            put(key, 4)?;
+            // The old record is detached from the index but still borrowed.
+            // Neither the old nor the replacement may be forgotten under
+            // pressure; both are charged against the same budget.
+            put([2; 32], 1)?;
+            store.transact(scope, [2; 32], |other| {
+                assert!(other.is_none());
+                Ok(((), Update::Discard))
+            })?;
+            Ok(((), Update::Keep))
+        })?;
+        put([2; 32], 4)?;
+        store.transact(scope, [2; 32], |candidate| {
+            assert_eq!(candidate, Some([7; 4].as_slice()));
+            Ok(((), Update::Keep))
+        })?;
+        store.transact(scope, key, |candidate| {
+            assert_eq!(candidate, Some([7; 4].as_slice()));
+            Ok(((), Update::Keep))
+        })?;
+        Ok(())
     }
 
     #[test]
