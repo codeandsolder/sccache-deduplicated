@@ -607,11 +607,26 @@ impl ExecutionSpec {
             .then(|| ContentId::of(b"compiler-generated-tree-metadata-v1"))
     }
 
+    // Scope representation changes to the output contracts they affect.
+    fn generated_output_identity(&self) -> BTreeMap<String, ContentId> {
+        let mut components = BTreeMap::new();
+        if let Some(metadata) = self.generated_metadata_identity() {
+            components.insert("output/generated-metadata".into(), metadata);
+        }
+        if self.rust_incremental_split_link() {
+            components.insert(
+                "output/rust-link-normalization".into(),
+                ContentId::of(b"rustc-incremental-rlink-v1"),
+            );
+        }
+        components
+    }
+
     fn result_fingerprint(
         &self,
         components: &BTreeMap<String, ContentId>,
         incremental_mode: Option<ContentId>,
-        generated_metadata: Option<ContentId>,
+        output_identity: BTreeMap<String, ContentId>,
     ) -> Option<ActionFingerprint> {
         self.compiler_result.map(|identity| {
             let mut result_components =
@@ -636,9 +651,7 @@ impl ExecutionSpec {
             if let Some(stdin) = components.get("command/stdin") {
                 result_components.insert("command/stdin".into(), *stdin);
             }
-            if let Some(metadata) = generated_metadata {
-                result_components.insert("output/generated-metadata".into(), metadata);
-            }
+            result_components.extend(output_identity);
             // A generated tree is not an independent relocatable file:
             // rustc's rlink contains logical paths to its generated objects.
             for (name, output) in &self.outputs {
@@ -713,15 +726,10 @@ impl ExecutionSpec {
                 optional_outputs.insert(name.clone(), output.kind);
             }
         }
-        // A generated stage now publishes deterministic metadata, unlike
-        // earlier exact inode captures. Scope the changed contract to stages
-        // that actually return generated trees; ordinary cached files survive.
-        let generated_metadata = self.generated_metadata_identity();
-        if let Some(metadata) = generated_metadata {
-            components.insert("output/generated-metadata".into(), metadata);
-        }
+        let output_identity = self.generated_output_identity();
+        components.extend(output_identity.iter().map(|(name, id)| (name.clone(), *id)));
         let result_fingerprint =
-            self.result_fingerprint(&components, incremental_mode, generated_metadata);
+            self.result_fingerprint(&components, incremental_mode, output_identity);
         Ok(ActionRequest {
             late_link: self.late_link.clone(),
             runtime_dependencies: self.runtime_dependencies,
@@ -787,6 +795,45 @@ mod tests {
                 },
             )]),
         })
+    }
+
+    #[test]
+    fn incremental_split_link_versions_the_generated_result_contract() -> Result<()> {
+        let mut action = spec()?;
+        action.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;
+        action.rust_argument_offset = Some(0);
+        action.command.arguments = vec![
+            crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec(),
+            b"-Z".to_vec(),
+            b"no-link".to_vec(),
+            b"input.rs".to_vec(),
+        ];
+        action.compiler_result = Some(CompilerResultIdentity {
+            semantic: ContentId::of(b"compiler semantic inputs"),
+        });
+        let output = action.outputs.get_mut("object").context("test output")?;
+        output.kind = OutputKind::GeneratedTree;
+        let split = action.action_request()?;
+        let key = "output/rust-link-normalization";
+        assert!(split.fingerprint.components.contains_key(key));
+        assert!(split.action_fingerprint()?.components.contains_key(key));
+        let mut legacy = split.clone();
+        legacy.fingerprint.components.remove(key);
+        legacy
+            .result_fingerprint
+            .as_mut()
+            .context("result fingerprint")?
+            .components
+            .remove(key);
+        assert_ne!(
+            split.action_fingerprint()?.key()?,
+            legacy.action_fingerprint()?.key()?
+        );
+        action.command.arguments[2] = b"link-only".to_vec();
+        let link = action.action_request()?;
+        assert!(!link.fingerprint.components.contains_key(key));
+        assert!(!link.action_fingerprint()?.components.contains_key(key));
+        Ok(())
     }
 
     #[test]

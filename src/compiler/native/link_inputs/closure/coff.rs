@@ -29,6 +29,7 @@ struct CoffInputs {
     outputs: BTreeMap<String, PathBuf>,
     default_maps: BTreeSet<String>,
     flags: BTreeSet<Flag>,
+    response_quoting: Option<OsString>,
 }
 
 fn split_once(bytes: &[u8], separator: u8) -> Option<(&[u8], &[u8])> {
@@ -105,7 +106,6 @@ impl CoffInputs {
                 || argument == b"--color-diagnostics"
                 || argument == b"--no-color-diagnostics"
                 || argument.starts_with(b"--color-diagnostics=")
-                || argument.starts_with(b"--rsp-quoting=")
                 || argument.starts_with(b"--time-trace-granularity="));
         }
         let Some(option) = argument
@@ -350,7 +350,15 @@ impl CoffInputs {
                 "invalid COFF LLD flavor"
             );
         }
-        for word in words {
+        while let Some(word) = words.next() {
+            if let Some(style) = word.as_bytes().strip_prefix(b"--rsp-quoting=") {
+                result.response_quoting = Some(OsStr::from_bytes(style).to_owned());
+                continue;
+            }
+            if word == "--rsp-quoting" {
+                result.response_quoting = words.next();
+                continue;
+            }
             if !result.option(word.as_bytes())?
                 && (word == "-" || !word.as_bytes().starts_with(b"-"))
             {
@@ -359,6 +367,10 @@ impl CoffInputs {
         }
         Ok(result)
     }
+}
+
+pub(super) fn response_quoting(words: &[OsString]) -> Result<Option<OsString>> {
+    Ok(CoffInputs::parse(words.to_vec())?.response_quoting)
 }
 
 fn boolean_flag(name: &[u8]) -> bool {

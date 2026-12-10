@@ -287,6 +287,25 @@ impl ExecutionSpec {
             .is_some_and(|arg| arg == RUST_INCREMENTAL_ARGUMENT.as_bytes())
     }
 
+    pub(crate) fn rust_incremental_split_link(&self) -> bool {
+        self.rust_incremental_enabled()
+            && self.rust_argument_offset.is_some()
+            && self
+                .command
+                .arguments
+                .get(1)
+                .is_some_and(|arg| arg == b"-Z")
+            && self
+                .command
+                .arguments
+                .get(2)
+                .is_some_and(|arg| arg == b"no-link")
+            && self
+                .outputs
+                .values()
+                .any(|output| output.kind == crate::OutputKind::GeneratedTree)
+    }
+
     #[cfg(all(target_os = "linux", feature = "store"))]
     pub(crate) fn normalize_incremental_archives(&self) -> bool {
         self.rust_incremental_enabled()

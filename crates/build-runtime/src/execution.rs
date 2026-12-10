@@ -42,6 +42,7 @@ mod cgroup;
 mod late_inputs;
 mod link_relay;
 mod response;
+mod rust_link;
 pub use cgroup::CompilerCgroup;
 pub use link_relay::{LinkExit, LinkReply, LinkRequest};
 pub use response::runtime_response_tree;
@@ -2094,7 +2095,7 @@ fn capture_process_result(
         early::strip_artifact_messages(&stderr, check)?;
     }
     let stderr = capture.diagnostic(stderr, check)?;
-    let (outputs, early_leases) = if status.success() {
+    let (mut outputs, early_leases) = if status.success() {
         let verified = early
             .map(|early| early.finish(&mut capture, check))
             .transpose()?
@@ -2106,14 +2107,28 @@ fn capture_process_result(
     } else {
         (BTreeMap::new(), Vec::new())
     };
+    let replaced = if status.success() {
+        capture.normalize_rust_link(spec, locations, &mut outputs, check)?
+    } else {
+        None
+    };
+    let manifest = ResultManifest {
+        outputs,
+        stdout,
+        stderr,
+    };
+    // Structured normalization may replace a captured blob. Preserve it if
+    // another artifact or diagnostic actually references the original bytes.
+    if let Some(id) = replaced
+        && !manifest.blobs()?.contains_key(&id)
+    {
+        capture.files.remove(&id);
+        capture.staged.remove(&id);
+    }
     Ok(CapturedExecution {
         status,
         timings: ExecutionTimings::default(),
-        manifest: ResultManifest {
-            outputs,
-            stdout,
-            stderr,
-        },
+        manifest,
         files: capture.files,
         staged: capture.staged,
         encoding: NativeStore::physical_encoding(),
