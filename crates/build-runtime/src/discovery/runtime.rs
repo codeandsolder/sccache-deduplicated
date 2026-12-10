@@ -116,6 +116,7 @@ enum CallKind {
 pub(super) struct Call {
     kind: CallKind,
     process_links: Result<Vec<ProcessLink>>,
+    descriptor_only: bool,
 }
 
 fn path_bytes(path: &Path) -> Result<ObservedPath> {
@@ -242,6 +243,14 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
             );
         }
         libc::SYS_mkdir => return single(args.named(0), M::CreateDirectory),
+        libc::SYS_mknod => {
+            return single(
+                args.named(0),
+                M::CreateNode {
+                    mode: args.descriptor(1).cast_unsigned(),
+                },
+            );
+        }
         libc::SYS_rmdir | libc::SYS_unlink => return single(args.named(0), M::Remove),
         libc::SYS_rename => return pair(args.named(0), args.named(1), M::Rename { flags: 0 }),
         libc::SYS_link => return pair(args.named(0), args.named(1), M::Hardlink { flags: 0 }),
@@ -265,6 +274,12 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
         libc::SYS_statfs => lookup(args.named(0), LookupKind::Filesystem),
         libc::SYS_fstatfs => lookup(args.fd(0), LookupKind::Filesystem),
         libc::SYS_mkdirat => single(args.at(0, 1), M::CreateDirectory),
+        libc::SYS_mknodat => single(
+            args.at(0, 1),
+            M::CreateNode {
+                mode: args.descriptor(2).cast_unsigned(),
+            },
+        ),
         libc::SYS_unlinkat => single(args.at(0, 1), M::Remove),
         libc::SYS_renameat => pair(args.at(0, 1), args.at(2, 3), M::Rename { flags: 0 }),
         libc::SYS_renameat2 => pair(args.at(0, 1), args.at(2, 3), M::Rename { flags: args.0[4] }),
@@ -468,14 +483,39 @@ pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
                 (operation, path, flags, CallKind::Lookup(kind))
             },
         );
+    // Descriptor-only metadata and permission operations do not select
+    // names: the original open (or the command's declared stdin/stdout
+    // contract) already owns the dependency. In particular a deleted
+    // inode's procfs spelling must never be treated as a caller pathname.
+    let descriptor_only = matches!(
+        &kind,
+        CallKind::Lookup(
+            LookupKind::Metadata { .. }
+                | LookupKind::Access { .. }
+                | LookupKind::Readlink { .. }
+                | LookupKind::Filesystem
+                | LookupKind::ChangeDirectory
+        ) | CallKind::Mutation {
+            kind: MutationKind::Metadata { .. } | MutationKind::Truncate,
+            ..
+        }
+    ) && match operation.path() {
+        PathArgument::Descriptor(_) => true,
+        PathArgument::Name { address, .. } => {
+            address == 0 || read_bytes::<1>(pid, address).is_ok_and(|byte| byte == [0])
+        }
+    };
     let process_links = match (&path, &kind) {
-        (Ok(Some(path)), CallKind::Lookup(kind)) => process_links(pid, path, kind),
+        (Ok(Some(path)), CallKind::Lookup(kind)) if !descriptor_only => {
+            process_links(pid, path, kind)
+        }
         _ => Ok(Vec::new()),
     };
     Ok(Pending {
         runtime: Some(Call {
             kind,
             process_links,
+            descriptor_only,
         }),
         operation,
         path,
@@ -505,6 +545,10 @@ impl ObservationSession {
         Self::with_private_mounts(limit, std::collections::BTreeMap::new())
     }
 
+    /// Start a bounded receipt with the worker's initial private topology.
+    ///
+    /// # Errors
+    /// The mount metadata does not fit within the receipt budget.
     pub fn with_private_mounts(
         limit: u64,
         private_mounts: std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
@@ -631,10 +675,18 @@ impl Receipt {
             .flags
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error:#}"))?;
-        let resolved = if matches!(
-            pending.operation,
-            Operation::Open { .. } | Operation::OpenAt2 { .. }
-        ) {
+        let anonymous = pending
+            .flags
+            .as_ref()
+            .ok()
+            .copied()
+            .flatten()
+            .is_some_and(|flags| flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64);
+        let resolved = if !anonymous
+            && matches!(
+                pending.operation,
+                Operation::Open { .. } | Operation::OpenAt2 { .. }
+            ) {
             descriptor_path(pid, i32::try_from(result)?)?
                 .as_deref()
                 .map(path_bytes)
@@ -666,6 +718,9 @@ impl Receipt {
             .runtime
             .take()
             .context("missing runtime syscall entry")?;
+        if call.descriptor_only {
+            return Ok(());
+        }
         if let CallKind::Unsupported(number) = call.kind {
             ensure!(
                 failed,

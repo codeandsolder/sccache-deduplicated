@@ -161,6 +161,8 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 PathKind::File => libc::DT_REG,
                 PathKind::Symlink(_) | PathKind::MagicLink(_) => libc::DT_LNK,
                 PathKind::CharacterDevice => libc::DT_CHR,
+                PathKind::Fifo => libc::DT_FIFO,
+                PathKind::Socket => libc::DT_SOCK,
             };
             ensure!(
                 entry.kind == 0 || entry.kind == kind,
@@ -228,7 +230,9 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 && target.is_none()
                 && !matches!(
                     kind,
-                    MutationKind::CreateDirectory | MutationKind::Symlink { .. }
+                    MutationKind::CreateDirectory
+                        | MutationKind::CreateNode { .. }
+                        | MutationKind::Symlink { .. }
                 )
             {
                 ensure!(
@@ -248,6 +252,16 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
             MutationKind::CreateDirectory => {
                 let destination = self.absent_destination(path)?;
                 self.overlay.create(destination, PathKind::Directory);
+            }
+            MutationKind::CreateNode { mode } => {
+                let destination = self.absent_destination(path)?;
+                let kind = match mode & libc::S_IFMT {
+                    0 | libc::S_IFREG => PathKind::File,
+                    libc::S_IFIFO => PathKind::Fifo,
+                    libc::S_IFSOCK => PathKind::Socket,
+                    _ => anyhow::bail!("unsupported created special inode"),
+                };
+                self.overlay.create(destination, kind);
             }
             MutationKind::Symlink { target } => {
                 let destination = self.absent_destination(path)?;
@@ -398,15 +412,9 @@ pub(crate) fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
     };
     let mut policy = ResolutionPolicy::ordinary(follow);
     if let LookupKind::Open {
-        flags,
-        resolve,
-        boundary,
+        resolve, boundary, ..
     } = kind
     {
-        ensure!(
-            flags & libc::O_TMPFILE as u64 != libc::O_TMPFILE as u64,
-            "unnamed temporary file is not represented by runtime topology"
-        );
         ensure!(
             resolve
                 & !(libc::RESOLVE_IN_ROOT
@@ -486,6 +494,14 @@ fn validate_success(
     resolved: Option<&ObservedPath>,
     link: Option<&[u8]>,
 ) -> Result<()> {
+    if matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64)
+    {
+        ensure!(
+            node.kind.is_directory(),
+            "unnamed temporary file requires a directory"
+        );
+        return Ok(());
+    }
     if let Some(resolved) = resolved {
         ensure!(
             resolved.as_bytes() == path.as_bytes(),

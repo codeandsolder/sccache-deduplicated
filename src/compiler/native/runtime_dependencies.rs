@@ -266,7 +266,10 @@ impl CallerNamespace for Capture<'_> {
                         physical.canonicalize()?,
                         MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
                     )?,
-                    PathKind::CharacterDevice | PathKind::MagicLink(_) => {
+                    PathKind::CharacterDevice
+                    | PathKind::MagicLink(_)
+                    | PathKind::Fifo
+                    | PathKind::Socket => {
                         anyhow::bail!("kernel resource cannot be captured as a caller input")
                     }
                     PathKind::Symlink(target) => self.mapping.add_symlink(

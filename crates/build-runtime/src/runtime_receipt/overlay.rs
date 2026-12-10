@@ -16,6 +16,8 @@ pub enum PathKind {
     Directory,
     File,
     CharacterDevice,
+    Fifo,
+    Socket,
     Symlink(Vec<u8>),
     MagicLink(Vec<u8>),
 }

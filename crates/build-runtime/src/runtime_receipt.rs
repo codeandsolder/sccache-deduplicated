@@ -80,6 +80,7 @@ pub struct DirectoryEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MutationKind {
     CreateDirectory,
+    CreateNode { mode: u32 },
     Remove,
     Rename { flags: u64 },
     Hardlink { flags: u64 },
@@ -137,12 +138,7 @@ pub struct RuntimeReceipt {
 }
 
 impl RuntimeReceipt {
-    /// Check evidence shape independently of namespace resolution.
-    ///
-    /// # Errors
-    /// Missing execution evidence, malformed directory records, inconsistent
-    /// lookup results or malformed mutation operands.
-    pub fn validate(&self) -> Result<()> {
+    fn validate_private_mounts(&self) -> Result<()> {
         for (path, manifest) in &self.private_mounts {
             ensure!(
                 path.as_bytes() != b"/"
@@ -154,6 +150,16 @@ impl RuntimeReceipt {
             );
             manifest.validate()?;
         }
+        Ok(())
+    }
+
+    /// Check evidence shape independently of namespace resolution.
+    ///
+    /// # Errors
+    /// Missing execution evidence, malformed directory records, inconsistent
+    /// lookup results or malformed mutation operands.
+    pub fn validate(&self) -> Result<()> {
+        self.validate_private_mounts()?;
         let mut executed = false;
         for observation in &self.observations {
             match observation {

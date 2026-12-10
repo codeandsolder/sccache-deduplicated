@@ -33,6 +33,10 @@ pub fn fixed_entry(path: &BuildPath) -> Option<super::overlay::PathKind> {
         | b"/dev"
         | b"/dev/pts"
         | b"/dev/shm" => K::Directory,
+        // The kernel filesystem registry belongs to the execution platform
+        // contract, not the caller's root. Coreutils consults it when
+        // checking whether procfs link resolution is supported.
+        b"/proc/filesystems" => K::File,
         b"/dev/null" | b"/dev/zero" | b"/dev/full" | b"/dev/random" | b"/dev/urandom"
         | b"/dev/tty" | b"/dev/pts/ptmx" => K::CharacterDevice,
         b"/dev/fd" => K::Symlink(b"/proc/self/fd".to_vec()),
