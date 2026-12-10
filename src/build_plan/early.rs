@@ -185,7 +185,7 @@ mod tests {
             )]),
         };
         let (done, completion) = UnixStream::pair()?;
-        let (started, churn_started) = mpsc::sync_channel(0);
+        let (started, churn_started) = mpsc::sync_channel(1);
         let (finished, observed) = mpsc::sync_channel(1);
         let stop = AtomicBool::new(false);
         let first = root.path().join("first");
