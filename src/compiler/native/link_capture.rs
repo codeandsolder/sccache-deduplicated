@@ -34,7 +34,7 @@ const OUTPUT_NAME: &str = "link-invocation";
 // returns success to prevent rustc from retrying a different linker. Rustc may
 // subsequently try to process a nonexistent executable (e.g. packed DWARF).
 // The outer wrapper accepts only a complete, single invocation capture.
-const RELAY: &str = r#"set -eu
+const RELAY_HEADER: &str = r#"set -eu
 base=/__sccache_link_capture/out
 n=0
 while :; do
@@ -46,9 +46,14 @@ done
 printf '%s\0' "$#" "$@" > "$out/argv"
 pwd -P > "$out/cwd"
 /usr/bin/env -0 > "$out/environment"
-i=0
-search_next=0
 : > "$out/existing-paths"
+: > "$out/resolved-paths"
+"#;
+
+// Offline capture runs to completion without an origin continuation. Only
+// that mode needs to record provisional operand existence and response bytes.
+const OFFLINE_CAPTURE: &str = r#"i=0
+search_next=0
 record_file() {
     if [ -f "$1" ]; then
         printf '%s\0' "$1" >> "$out/existing-paths"
@@ -71,7 +76,7 @@ record_operand() {
 for arg do
     case "$arg" in
         @*) file=${arg#@}
-            if [ "${live_capture:-0}" = 0 ] && [ -f "$file" ]; then
+            if [ -f "$file" ]; then
                 /usr/bin/cat -- "$file" > "$out/response-$i"
             fi ;;
         -Wl,*) # Driver commas delimit linker arguments, including attached paths.
@@ -115,8 +120,14 @@ done
 # generated directories and symlink targets may not exist. NUL-delimited
 # records preserve arbitrary path bytes; batch the resolver invocations.
 /usr/bin/xargs -0 -r /usr/bin/realpath -e -z -- < "$out/existing-paths" > "$out/resolved-paths"
-: > "$out/complete"
 "#;
+
+const RELAY_COMPLETE: &str = r#": > "$out/complete"
+"#;
+
+fn live_capture_script() -> Vec<u8> {
+    format!("#!/bin/sh\n{RELAY_HEADER}{RELAY_COMPLETE}").into_bytes()
+}
 
 const LIVE_WAIT: &str = r#"
 /usr/bin/mkfifo -m 600 "$out/reply"
@@ -283,6 +294,9 @@ fn need_probe(path: &Path, kind: LinkProbeKind) -> Result<NeedLinkProbe> {
 }
 
 fn relay_script(plan: &CompilerPlan, live: bool) -> Result<Vec<u8>> {
+    if live {
+        return Ok(live_capture_script());
+    }
     // A search root can only be enumerated if it is inside a private
     // generated output or scratch tree. The shell patterns quote all
     // path bytes; only the trailing descendant wildcard is active.
@@ -325,10 +339,9 @@ fn relay_script(plan: &CompilerPlan, live: bool) -> Result<Vec<u8>> {
         script.extend_from_slice(b"/*) return 0 ;;\n");
     }
     script.extend_from_slice(b"    esac\n    return 1\n}\n");
-    if live {
-        script.extend_from_slice(b"live_capture=1\n");
+    for part in [RELAY_HEADER, OFFLINE_CAPTURE, RELAY_COMPLETE] {
+        script.extend_from_slice(part.as_bytes());
     }
-    script.extend_from_slice(RELAY.as_bytes());
     Ok(script)
 }
 
@@ -362,16 +375,11 @@ fn package_relay(
         },
     )?;
     let mut tools = pkg::ToolchainPackageBuilder::new();
-    let mut utilities = vec![
-        "/bin/sh",
-        "/usr/bin/env",
-        "/usr/bin/cat",
-        "/usr/bin/mkdir",
-        "/usr/bin/xargs",
-        "/usr/bin/realpath",
-    ];
+    let mut utilities = vec!["/bin/sh", "/usr/bin/env", "/usr/bin/cat", "/usr/bin/mkdir"];
     if live {
         utilities.push("/usr/bin/mkfifo");
+    } else {
+        utilities.extend(["/usr/bin/xargs", "/usr/bin/realpath"]);
     }
     for path in utilities {
         // These relay utilities are internal, with no caller-specific
@@ -743,6 +751,38 @@ mod tests {
     }
 
     #[test]
+    fn live_relay_captures_invocation_without_speculative_path_inventory() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let output = root.join("out");
+        let libraries = root.join("libraries");
+        std::fs::create_dir(&output)?;
+        std::fs::create_dir(&libraries)?;
+        for index in 0..64 {
+            std::fs::write(libraries.join(format!("lib{index}.a")), b"unrelated")?;
+        }
+        std::fs::write(root.join("response"), b"@nested-response")?;
+        std::fs::write(root.join("generated.o"), b"worker output")?;
+        let relay = String::from_utf8(live_capture_script())?
+            .replace(CAPTURE_OUTPUT, output.to_str().context("non-UTF8 output")?);
+        let args = ["@response", "-L", "libraries", "-l17", "generated.o"];
+        let status = std::process::Command::new("/bin/sh")
+            .current_dir(&root)
+            .arg("-c")
+            .arg(relay)
+            .arg("relay")
+            .args(args)
+            .status()?;
+        assert!(status.success());
+        let captured = CapturedInvocation::read(&output.join("invocation-0"), 4096)?;
+        assert_eq!(captured.arguments, args.map(OsString::from));
+        assert_eq!(captured.cwd, root);
+        assert!(captured.existing_paths.is_empty());
+        assert!(captured.responses.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn relay_records_driver_wrapped_generated_file_operands() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
@@ -759,7 +799,8 @@ mod tests {
         ] {
             std::fs::write(root.join(name), b"input")?;
         }
-        let relay = RELAY.replace(CAPTURE_OUTPUT, output.to_str().context("non-UTF8 output")?);
+        let relay = format!("{RELAY_HEADER}{OFFLINE_CAPTURE}{RELAY_COMPLETE}")
+            .replace(CAPTURE_OUTPUT, output.to_str().context("non-UTF8 output")?);
         let status = std::process::Command::new("/bin/sh")
             .current_dir(root)
             .arg("-c")
@@ -802,7 +843,8 @@ mod tests {
         std::fs::create_dir_all(root.join("generated/nested"))?;
         std::fs::write(root.join("generated/list\n"), b"input")?;
         std::os::unix::fs::symlink("../generated/nested", root.join("source/alias"))?;
-        let relay = RELAY.replace(CAPTURE_OUTPUT, output.to_str().context("non-UTF8 output")?);
+        let relay = format!("{RELAY_HEADER}{OFFLINE_CAPTURE}{RELAY_COMPLETE}")
+            .replace(CAPTURE_OUTPUT, output.to_str().context("non-UTF8 output")?);
         let status = std::process::Command::new("/bin/sh")
             .current_dir(root.join("source"))
             .arg("-c")
