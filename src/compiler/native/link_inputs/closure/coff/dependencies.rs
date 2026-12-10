@@ -115,7 +115,7 @@ impl Dependencies {
                 "COFF directives exceed remaining discovery metadata budget"
             );
             self.libraries.extend(default_libraries(
-                data.read_bytes_at(offset.into(), size.into())?,
+                read_range(data, offset.into(), size.into())?,
                 budget,
             )?);
         }
@@ -129,6 +129,11 @@ impl Dependencies {
         }
         Ok(())
     }
+}
+
+fn read_range<'a, R: ReadRef<'a>>(data: R, offset: u64, size: u64) -> Result<&'a [u8]> {
+    data.read_bytes_at(offset, size)
+        .map_err(|()| anyhow::anyhow!("invalid COFF data range at {offset} of length {size}"))
 }
 
 /// Section names of interest are at most nine bytes. Read the section
@@ -149,12 +154,13 @@ fn section_name<'a, R: ReadRef<'a>, H: CoffHeader>(
     let table = u64::from(header.pointer_to_symbol_table())
         .checked_add(u64::from(header.number_of_symbols()) * size_of::<H::SymbolBytes>() as u64)
         .context("COFF string table offset overflow")?;
-    let size = u32::from_le_bytes(data.read_bytes_at(table, 4)?.try_into()?);
+    let size = u32::from_le_bytes(read_range(data, table, 4)?.try_into()?);
     ensure!(
         (4..size).contains(&offset),
         "invalid COFF section name offset"
     );
-    let bytes = data.read_bytes_at(
+    let bytes = read_range(
+        data,
         table
             .checked_add(u64::from(offset))
             .context("COFF section name overflow")?,
@@ -184,7 +190,7 @@ fn type_server<'a, R: ReadRef<'a>>(data: R, offset: u64, size: u64) -> Result<Op
     if size < 8 {
         return Ok(None);
     }
-    let header = data.read_bytes_at(offset, 8)?;
+    let header = read_range(data, offset, 8)?;
     if header[..4] != [4, 0, 0, 0] || header[6..8] != [0x15, 0x15] {
         return Ok(None);
     }
@@ -193,7 +199,7 @@ fn type_server<'a, R: ReadRef<'a>>(data: R, offset: u64, size: u64) -> Result<Op
         record_size >= 25 && record_size <= size - 4,
         "invalid CodeView type-server record"
     );
-    let record = data.read_bytes_at(offset + 4, record_size)?;
+    let record = read_range(data, offset + 4, record_size)?;
     let name = record[24..]
         .split(|byte| *byte == 0)
         .next()
