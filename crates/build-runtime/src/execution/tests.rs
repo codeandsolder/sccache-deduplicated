@@ -528,7 +528,10 @@ printf '%s:%s' "$left" "$right" > /out/nested/object"#,
     assert_eq!(read_shell_output(&spec, &store, &policy)?, b"old:old");
     spec.mounts = changed_trees;
     let inputs = acquire_execution_inputs(&spec, &store)?;
-    let build = PreparedBuild::prepare(&spec, &store, directory.path(), &inputs, &mut || Ok(()))?;
+    let build =
+        PreparedBuild::prepare(&spec, &store, directory.path(), &inputs, None, &mut || {
+            Ok(())
+        })?;
     // The short original invocation permits both five-file overlays. The
     // actual linker argv leaves room for only six, not ten. A continuation
     // must keep its live writable mounts while changing immutable views.
@@ -553,6 +556,12 @@ printf '%s:%s:%s:%s:%s' "$left" "$right" "$stable_left" "$stable_right" "$live""
         policy: &policy,
         deadline: Instant::now() + policy.timeout,
         diagnostic_limit: 1024,
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        observation: None,
     };
     let reply = execution.run(&command, &mut || Ok(()))?;
     assert_eq!(reply.status, LinkExit::Code(0));
