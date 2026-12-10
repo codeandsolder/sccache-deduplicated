@@ -87,13 +87,29 @@ impl CompilerInputs {
         generated: impl FnOnce(&Path) -> Option<Vec<u8>>,
         role: InputRole,
     ) -> Result<()> {
+        self.record_file(path, generated, role).map(|_| ())
+    }
+
+    /// The actual normalized placement of an observed file. Qualification
+    /// must compare this coordinate, not the unnormalized argv spelling.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn observed_file_placement(&mut self, path: &Path) -> Result<String> {
+        self.record_file(path, |_| None, InputRole::Shared)
+    }
+
+    fn record_file(
+        &mut self,
+        path: &Path,
+        generated: impl FnOnce(&Path) -> Option<Vec<u8>>,
+        role: InputRole,
+    ) -> Result<String> {
         let (source, destination) = self.paths.file(path)?;
         let input = InputFile {
             generated: generated(&source.resolved),
             source,
             role,
         };
-        match self.files.entry(destination) {
+        match self.files.entry(destination.clone()) {
             Entry::Vacant(entry) => {
                 entry.insert(input);
             }
@@ -114,7 +130,7 @@ impl CompilerInputs {
                 entry.get_mut().role = entry.get().role.merge(role);
             }
         }
-        Ok(())
+        Ok(destination)
     }
 
     /// Reuse the compiler's input placement for a metadata-only discovery

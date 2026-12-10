@@ -360,7 +360,6 @@ impl ExecutionProjection {
         preparation: &super::super::native::NativePreparation,
     ) -> Result<Self> {
         use crate::build_runtime::sandbox::SandboxInvocation;
-        use std::os::unix::fs::MetadataExt as _;
         let capture = || {
             preparation.prepare_mapping(
                 self.source_inputs(paths, additional)?
@@ -370,37 +369,15 @@ impl ExecutionProjection {
         let before = capture()?;
         let mut inputs = self.source_inputs(paths, additional)?;
         inputs.directory(physical_cwd)?;
-        let mut aliases = BTreeMap::new();
-        for path in paths
-            .files
-            .iter()
-            .chain(additional)
-            .chain(&paths.executed_files)
-            .chain(&paths.interpreter_files)
-        {
-            let logical = self.path(path).context("unrepresentable input path")?;
-            let metadata = std::fs::metadata(path)?;
-            let mapped = logical != path.to_str().context("non-UTF8 input path")?;
-            let resolved = path.canonicalize()?;
-            // Mapped inputs use a flat placement. Reject inode splitting
-            // across aliases (including hardlinks and aliases crossing a
-            // mapped boundary), not just duplicated canonical filenames.
-            let placement = if mapped {
-                PathBuf::from(&logical)
-            } else {
-                resolved
-            };
-            if let Some((previous, previous_mapped)) = aliases.insert(
-                (metadata.dev(), metadata.ino()),
-                (placement.clone(), mapped),
-            ) {
-                ensure!(
-                    !(mapped || previous_mapped) || previous == placement,
-                    "mapped alias would change source file identity"
-                );
-            }
-            inputs.file(path, None)?;
-        }
+        verify_file_placements(
+            &mut inputs,
+            paths
+                .files
+                .iter()
+                .chain(additional)
+                .chain(&paths.executed_files)
+                .chain(&paths.interpreter_files),
+        )?;
         let mut arguments = Vec::new();
         for argument in ArgsIter::new(
             command.arguments.iter().map(OsString::from),
@@ -441,6 +418,34 @@ impl ExecutionProjection {
         self.verified_tree = Some(after.id());
         Ok(self)
     }
+}
+
+/// Qualify inode equivalence against actual normalized input placements.
+/// Two spellings containing parent traversals can name the same worker
+/// inode. Conversely distinct flattened placements of one caller inode
+/// would split its observable identity and cannot be qualified.
+fn verify_file_placements<'a>(
+    inputs: &mut CompilerInputs,
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut aliases = BTreeMap::new();
+    for path in paths {
+        let metadata = std::fs::metadata(path)?;
+        let resolved = path.canonicalize()?;
+        let placement = PathBuf::from(inputs.observed_file_placement(path)?);
+        let mapped = placement != resolved;
+        if let Some((previous, previous_mapped)) = aliases.insert(
+            (metadata.dev(), metadata.ino()),
+            (placement.clone(), mapped),
+        ) {
+            ensure!(
+                !(mapped || previous_mapped) || previous == placement,
+                "mapped alias would change source file identity: {previous:?} vs {placement:?}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -538,6 +543,27 @@ mod tests {
             ));
         }
         assert_eq!(commands[0], commands[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn projection_qualifies_equivalent_parent_traversals_not_split_inodes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        std::fs::create_dir(root.join("build"))?;
+        std::fs::create_dir(root.join("src"))?;
+        std::fs::write(root.join("src/probe.c"), b"int probe;")?;
+        let inputs = || {
+            let mut transformer = PathTransformer::new();
+            transformer.add_source_projection_mapping(root.clone(), "/project");
+            CompilerInputs::new(transformer)
+        };
+        let direct = root.join("src/probe.c");
+        let lexical = root.join("build/../src/probe.c");
+        let alias = root.join("src/alias.c");
+        verify_file_placements(&mut inputs(), [&direct, &lexical])?;
+        std::fs::hard_link(&direct, &alias)?;
+        assert!(verify_file_placements(&mut inputs(), [&direct, &alias]).is_err());
         Ok(())
     }
 

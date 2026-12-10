@@ -2028,6 +2028,7 @@ impl LocalService {
             .is_test(true)
             .filter_level(log::LevelFilter::Warn)
             .filter_module("sccache::compiler::native", log::LevelFilter::Debug)
+            .filter_module("sccache::compiler::c", log::LevelFilter::Debug)
             .try_init();
         let socket = root.join("client.sock");
         let caller_config = root.join("caller.toml");
