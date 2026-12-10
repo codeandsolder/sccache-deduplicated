@@ -162,13 +162,30 @@ impl Planner<'_> {
         context: DependencySet,
         mut visit: impl FnMut(&str),
     ) -> Result<()> {
+        self.visit_dependency_links(unit, context, |directive| {
+            if let LinkDirective::Search(path) = directive {
+                visit(path);
+            }
+        })
+    }
+
+    pub(super) fn visit_dependency_links(
+        &self,
+        unit: usize,
+        context: DependencySet,
+        mut visit: impl FnMut(&LinkDirective),
+    ) -> Result<()> {
         let links = self
             .script_inputs
             .links
             .get(&(unit, context))
             .context("missing native library search closure")?;
         for &dep in links {
-            self.visit_script_searches(dep, &mut visit)?;
+            if let Some(output) = self.script_result(dep)? {
+                for directive in &output.links {
+                    visit(directive);
+                }
+            }
         }
         Ok(())
     }
