@@ -15,7 +15,7 @@
 #[cfg(target_os = "windows")]
 use crate::util::normalize_win_path;
 use directories::ProjectDirs;
-use fs::File;
+#[cfg(any(test, feature = "dist-client"))]
 use fs_err as fs;
 #[cfg(any(feature = "dist-client", feature = "dist-server"))]
 use serde::ser::Serializer;
@@ -26,7 +26,6 @@ use serde::{
 use std::collections::HashMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
 #[cfg(feature = "dist-client")]
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -156,20 +155,6 @@ redacted_auth_debug!(
 
 #[cfg(feature = "dist-client")]
 impl DistAuth {
-    /// Resolve the current enrollment credential, including refreshed OAuth
-    /// credentials persisted by the explicit authentication command.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn enrollment_token(&self) -> Result<String> {
-        match self {
-            Self::Token { token } => Ok(token.clone()),
-            Self::Oauth2CodeGrantPKCE { auth_url, .. } | Self::Oauth2Implicit { auth_url, .. } => {
-                CredentialCache::configured()
-                    .and_then(|cache| cache.token(auth_url))
-                    .context("could not load enrollment token, run |sccache --dist-auth|")
-            }
-        }
-    }
-
     pub(crate) fn save_enrollment_token(&self, token: String) -> Result<()> {
         let auth_url = match self {
             Self::Oauth2CodeGrantPKCE { auth_url, .. } | Self::Oauth2Implicit { auth_url, .. } => {
@@ -293,7 +278,8 @@ pub fn configure_cas_codec(path: Option<&Path>) -> Result<()> {
     );
     #[cfg(all(unix, feature = "native-store"))]
     {
-        let profile = fs::read_to_string(path)
+        let profile = sccache_bounded_io::open_regular(path)
+            .and_then(std::io::read_to_string)
             .with_context(|| format!("cannot read CAS codec profile {}", path.display()))?;
         let config = toml::from_str(&profile).context("invalid CAS codec profile")?;
         futures::executor::block_on(crate::build_runtime::configure_cas_codec(&config))
@@ -370,9 +356,12 @@ impl CompilerAliases {
         let Some(alias) = self.launcher(&executable)? else {
             return Ok(executable);
         };
-        let contents = fs::read(&executable)?;
+        let file = sccache_bounded_io::open_regular(&executable)
+            .with_context(|| format!("open compiler alias {}", executable.display()))?;
         let expected = blake3::Hash::from_hex(&alias.blake3)?;
-        if blake3::hash(&contents) != expected {
+        let mut digest = blake3::Hasher::new();
+        digest.update_reader(file)?;
+        if digest.finalize() != expected {
             bail!(
                 "Compiler alias digest mismatch for {}; update the alias configuration or remove it",
                 executable.display()
@@ -422,6 +411,38 @@ fn compiler_alias_configuration_and_identity() -> Result<()> {
     assert_eq!(file.compiler_aliases.resolve(unrelated.clone())?, unrelated);
     fs::write(&launcher, b"#!/bin/sh\nexit 0\n")?;
     assert!(file.compiler_aliases.resolve(launcher).is_err());
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn config_and_alias_reads_reject_special_files_and_dangling_names() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("config");
+    let target = temp.path().join("target");
+    assert!(try_read_config_file::<FileConfig>(&path)?.is_none());
+    symlink(&target, &path)?;
+    assert!(try_read_config_file::<FileConfig>(&path).is_err());
+    anyhow::ensure!(
+        std::process::Command::new("mkfifo")
+            .arg(&target)
+            .status()?
+            .success(),
+        "create FIFO"
+    );
+    assert!(try_read_config_file::<FileConfig>(&path).is_err());
+    let aliases = CompilerAliases(HashMap::from([(
+        path.clone(),
+        CompilerAlias {
+            compiler: temp.path().join("compiler"),
+            blake3: blake3::hash(b"").to_hex().to_string(),
+        },
+    )]));
+    assert!(aliases.resolve(path.clone()).is_err());
+    fs::remove_file(&target)?;
+    fs::write(&target, "")?;
+    assert!(try_read_config_file::<FileConfig>(&path)?.is_some());
     Ok(())
 }
 
@@ -545,16 +566,12 @@ pub fn try_read_config_file<T: DeserializeOwned>(path: &Path) -> Result<Option<T
         "Attempting to read config file at {}",
         crate::util::debug_display(path)
     );
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(e).with_context(|| format!("Cannot open config file {}", path.display()));
-        }
+    let Some(file) = sccache_bounded_io::open_optional_regular(path)
+        .with_context(|| format!("Cannot open config file {}", path.display()))?
+    else {
+        return Ok(None);
     };
-
-    let mut string = String::new();
-    file.read_to_string(&mut string)
+    let string = std::io::read_to_string(file)
         .with_context(|| format!("Cannot read config file {}", path.display()))?;
 
     let res = if path.extension().is_some_and(|e| e == "json") {
@@ -916,13 +933,25 @@ impl CredentialCache {
         })
     }
 
-    fn read(&self) -> Result<CachedFileConfig> {
-        Ok(try_read_config_file(&self.path)?.unwrap_or_default())
+    fn resolved_path(&self) -> Result<Option<PathBuf>> {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(_) => Ok(Some(self.path.canonicalize()?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    fn read_at(path: &Path) -> Result<CachedFileConfig> {
+        Ok(try_read_config_file(path)?.unwrap_or_default())
+    }
+
+    #[cfg(test)]
     fn token(&self, auth_url: &str) -> Result<String> {
-        self.read()?
+        let mut config = match self.resolved_path()? {
+            Some(path) => Self::read_at(&path)?,
+            None => CachedFileConfig::default(),
+        };
+        config
             .dist
             .auth_tokens
             .remove(auth_url)
@@ -936,8 +965,18 @@ impl CredentialCache {
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
-        let mut lock_name = self
-            .path
+        // An intentional alias must not split the reader/writer contract:
+        // lock and replace the same resolved cache name for every caller.
+        let path = match self.resolved_path()? {
+            Some(path) => path,
+            None => parent.canonicalize()?.join(
+                self.path
+                    .file_name()
+                    .context("missing cached config filename")?,
+            ),
+        };
+        let parent = path.parent().context("missing resolved cache parent")?;
+        let mut lock_name = path
             .file_name()
             .context("missing cached config filename")?
             .to_os_string();
@@ -947,18 +986,31 @@ impl CredentialCache {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
         }
         let lock = options.open(parent.join(lock_name))?;
+        anyhow::ensure!(
+            lock.metadata()?.is_file(),
+            "credential lock is not a regular file"
+        );
         lock.lock().context("lock credential cache")?;
-        let mut config = self.read()?;
+        let mut config = Self::read_at(&path)?;
         config.dist.auth_tokens.insert(auth_url.to_owned(), token);
-        let serialized = if self.path.extension().is_some_and(|ext| ext == "json") {
+        let serialized = if path.extension().is_some_and(|ext| ext == "json") {
             serde_json::to_string_pretty(&config)?
         } else {
             toml::to_string(&config)?
         };
-        sccache_atomic_file::replace(&self.path, sccache_atomic_file::Durability::File, |file| {
+        sccache_atomic_file::replace(&path, sccache_atomic_file::Durability::File, |file| {
             Ok(file.write_all(serialized.as_bytes())?)
         })
         .context("replace credential cache")?;
@@ -975,6 +1027,7 @@ impl CredentialCache {
 fn migrate_peer_config<T: DeserializeOwned>(
     path: &Path,
     retired: &[&[&str]],
+    renamed: &[(&str, &str)],
     validate: impl FnOnce(&T) -> Result<()>,
     check_retired: impl Fn(serde_json::Value) -> Result<()>,
 ) -> Result<Option<String>> {
@@ -982,6 +1035,19 @@ fn migrate_peer_config<T: DeserializeOwned>(
     if path.extension().is_some_and(|ext| ext == "json") {
         let mut value: serde_json::Value =
             try_read_config_file(path)?.context("peer configuration unavailable")?;
+        let object = value
+            .as_object_mut()
+            .context("peer configuration must be an object")?;
+        for &(old, new) in renamed {
+            if let Some(value) = object.remove(old) {
+                anyhow::ensure!(
+                    !object.contains_key(new),
+                    "conflicting settings {old} and {new}"
+                );
+                object.insert(new.to_owned(), value);
+                changed = true;
+            }
+        }
         for fields in retired {
             let (key, parents) = fields.split_last().context("empty retired setting path")?;
             if let Some(removed) = parents
@@ -1004,6 +1070,16 @@ fn migrate_peer_config<T: DeserializeOwned>(
     }
     let mut table: toml::Table =
         try_read_config_file(path)?.context("peer configuration unavailable")?;
+    for &(old, new) in renamed {
+        if let Some(value) = table.remove(old) {
+            anyhow::ensure!(
+                !table.contains_key(new),
+                "conflicting settings {old} and {new}"
+            );
+            table.insert(new.to_owned(), value);
+            changed = true;
+        }
+    }
     for fields in retired {
         let (key, parents) = fields.split_last().context("empty retired setting path")?;
         if let Some(removed) = parents
@@ -1055,7 +1131,7 @@ pub mod scheduler {
     #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
-    pub enum ClientAuth {
+    pub enum NodeTokenAuth {
         #[serde(rename = "DANGEROUSLY_INSECURE")]
         Insecure,
         #[serde(rename = "token")]
@@ -1074,7 +1150,7 @@ pub mod scheduler {
     }
 
     redacted_auth_debug!(
-        ClientAuth,
+        NodeTokenAuth,
         Insecure,
         Token { .. },
         JwtValidate { .. },
@@ -1084,7 +1160,7 @@ pub mod scheduler {
     #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
-    pub enum ServerAuth {
+    pub enum NodeIdentityAuth {
         #[serde(rename = "DANGEROUSLY_INSECURE")]
         Insecure,
         #[serde(rename = "jwt_hs256")]
@@ -1093,7 +1169,7 @@ pub mod scheduler {
         Token { token: String },
     }
 
-    redacted_auth_debug!(ServerAuth, Insecure, JwtHS256 { .. }, Token { .. });
+    redacted_auth_debug!(NodeIdentityAuth, Insecure, JwtHS256 { .. }, Token { .. });
 
     /// Required native metadata listener and its explicit resource limits.
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1177,8 +1253,8 @@ pub mod scheduler {
         pub cluster_directory: PathBuf,
         pub dashboard: Option<DashboardConfig>,
         pub public_addr: SocketAddr,
-        pub client_auth: ClientAuth,
-        pub server_auth: ServerAuth,
+        pub node_token_auth: Option<NodeTokenAuth>,
+        pub node_identity_auth: NodeIdentityAuth,
         #[serde(default)]
         pub maintenance_drain_file: Option<PathBuf>,
         pub native_cache: NativeCacheConfig,
@@ -1239,7 +1315,8 @@ pub mod scheduler {
     pub fn migrate(path: &Path) -> Result<Option<String>> {
         super::migrate_peer_config(
             path,
-            &[&["job_slack"], &["dashboard", "assets"]],
+            &[&["job_slack"], &["dashboard", "assets"], &["client_auth"]],
+            &[("server_auth", "node_identity_auth")],
             validate,
             |_| Ok(()),
         )
@@ -1252,9 +1329,9 @@ pub mod scheduler {
         pub const BASE: &str = r#"
 public_addr = "127.0.0.1:10600"
 cluster_directory = "/tmp/test-cluster"
-[client_auth]
+[node_token_auth]
 type = "DANGEROUSLY_INSECURE"
-[server_auth]
+[node_identity_auth]
 type = "DANGEROUSLY_INSECURE"
 [native_cache]
 public_addr = "127.0.0.1:10602"
@@ -1293,6 +1370,28 @@ max_metadata_bytes = 67108864
                 format!("maintenance_drain_file = \"relative\"\n{legacy}"),
             )?;
             assert!(migrate(&path).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn unified_enrollment_migration_does_not_promote_old_submission_tokens() -> Result<()> {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("scheduler.toml");
+            let legacy = BASE
+                .replace("[node_token_auth]", "[client_auth]")
+                .replace("[node_identity_auth]", "[server_auth]");
+            std::fs::write(&path, &legacy)?;
+            assert!(from_path(&path).is_err());
+            let replacement = migrate(&path)?.context("missing enrollment migration")?;
+            assert_eq!(std::fs::read_to_string(&path)?, legacy);
+            std::fs::write(&path, replacement)?;
+            let config = from_path(&path)?.context("missing scheduler")?;
+            assert!(config.node_token_auth.is_none());
+            assert!(matches!(
+                config.node_identity_auth,
+                NodeIdentityAuth::Insecure
+            ));
+            assert!(migrate(&path)?.is_none());
             Ok(())
         }
 
@@ -1526,6 +1625,9 @@ pub mod server {
         pub directory: PathBuf,
         pub index_directory: PathBuf,
         pub space: crate::build_runtime::SpacePolicy,
+        /// Maximum compiler concurrency; zero disables execution but not the node.
+        /// Omission uses the detected logical CPU count when an execution contract exists.
+        pub execution_cores: Option<usize>,
         pub execution: Option<NativeExecutionConfig>,
         #[serde(default = "super::default_native_request_timeout_secs")]
         pub request_timeout_secs: u64,
@@ -1540,11 +1642,27 @@ pub mod server {
     }
 
     impl NativeWorkerConfig {
+        /// The configured execution capacity is independent of other node services.
+        #[must_use = "execution capacity controls whether the node runs jobs"]
+        pub fn execution_cores(&self) -> usize {
+            self.execution_cores.unwrap_or_else(|| {
+                self.execution
+                    .as_ref()
+                    .map_or(0, |_| crate::util::num_cpus())
+            })
+        }
+
         /// Check the optional execution contract independently of store ownership.
         /// # Errors
         /// Returns an error when the peer has an invalid execution capability.
         pub fn validate_execution(&self) -> Result<()> {
             anyhow::ensure!(self.replication.valid(), "invalid replica retention policy");
+            let cores = self.execution_cores();
+            anyhow::ensure!(
+                cores <= crate::dist::NativeQueueSnapshot::MAX_CAPACITY as usize
+                    && (cores == 0 || self.execution.is_some()),
+                "positive execution_cores requires a valid execution contract within the queue limit"
+            );
             if let Some(execution) = &self.execution
                 && (!execution.scratch.is_absolute()
                     || !execution.bubblewrap.is_absolute()
@@ -1617,6 +1735,7 @@ pub mod server {
         super::migrate_peer_config(
             path,
             &[&["builder"]],
+            &[],
             Config::validate_native_store,
             |builder| {
                 anyhow::ensure!(
@@ -2482,10 +2601,10 @@ fn auth_diagnostics_redact_credential_values() {
     assert!(!format!("{cache:?}").contains(&sentinel));
     #[cfg(feature = "dist-server")]
     {
-        let client = scheduler::ClientAuth::Token {
+        let client = scheduler::NodeTokenAuth::Token {
             token: sentinel.clone(),
         };
-        let server = scheduler::ServerAuth::JwtHS256 {
+        let server = scheduler::NodeIdentityAuth::JwtHS256 {
             secret_key: sentinel.clone(),
         };
         let scheduler = server::SchedulerAuth::JwtToken {
@@ -2521,6 +2640,76 @@ mod credential_cache_tests {
             invalid["obsolete"] = serde_json::Value::Bool(true);
             assert!(serde_json::from_value::<DistAuth>(invalid).is_err());
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_cache_writers_share_the_resolved_name_without_replacing_aliases() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir()?;
+        let real = CredentialCache {
+            path: dir.path().join("actual.json"),
+        };
+        real.save_token("first", "a".into())?;
+        let alias = CredentialCache {
+            path: dir.path().join("alias"),
+        };
+        symlink("actual.json", &alias.path)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let first = scope.spawn(|| real.save_token("second", "b".into()));
+            let second = scope.spawn(|| alias.save_token("third", "c".into()));
+            first
+                .join()
+                .map_err(|_| anyhow::anyhow!("first writer panicked"))??;
+            second
+                .join()
+                .map_err(|_| anyhow::anyhow!("second writer panicked"))??;
+            Ok(())
+        })?;
+        assert!(alias.path.is_symlink());
+        for cache in [&real, &alias] {
+            assert_eq!(cache.token("first")?, "a");
+            assert_eq!(cache.token("second")?, "b");
+            assert_eq!(cache.token("third")?, "c");
+        }
+        assert!(!dir.path().join("alias.lock").exists());
+        fs::remove_file(&real.path)?;
+        assert!(alias.save_token("fourth", "d".into()).is_err());
+        assert!(alias.path.is_symlink());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn credential_lock_must_be_a_regular_file_not_an_alias() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir()?;
+        let cache = CredentialCache {
+            path: dir.path().join("cached-config"),
+        };
+        cache.save_token("first", "a".into())?;
+        let lock = dir.path().join("cached-config.lock");
+        let target = dir.path().join("unrelated");
+        fs::remove_file(&lock)?;
+        fs::write(&target, "unrelated")?;
+        symlink(&target, &lock)?;
+        assert!(cache.save_token("second", "b".into()).is_err());
+        assert_eq!(fs::read_to_string(&target)?, "unrelated");
+        fs::remove_file(&lock)?;
+        anyhow::ensure!(
+            std::process::Command::new("mkfifo")
+                .arg(&lock)
+                .status()?
+                .success(),
+            "create FIFO"
+        );
+        assert!(cache.save_token("second", "b".into()).is_err());
+        assert_eq!(cache.token("first")?, "a");
+        assert!(cache.token("second").is_err());
+        fs::remove_file(lock)?;
+        cache.save_token("second", "b".into())?;
+        assert_eq!(cache.token("second")?, "b");
         Ok(())
     }
 

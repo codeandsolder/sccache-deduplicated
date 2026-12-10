@@ -15,7 +15,6 @@ use sccache_build::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    mem::MaybeUninit,
     os::unix::net::UnixStream,
     path::Path,
     thread,
@@ -60,8 +59,7 @@ impl Watch {
         done: &UnixStream,
         ready: &(dyn Fn(&BuildPath) -> Result<()> + Sync),
     ) -> Result<()> {
-        let mut buffer = [MaybeUninit::uninit(); 4096];
-        let mut reader = inotify::Reader::new(&self.fd, &mut buffer);
+        let mut buffer = [0_u8; 4096];
         while !self.pending.is_empty() {
             let mut fds = [
                 PollFd::new(&self.fd, PollFlags::IN),
@@ -77,15 +75,16 @@ impl Watch {
                 // Terminal completion releases all remaining artifact edges.
                 break;
             }
-            loop {
-                match reader.next() {
-                    Err(Errno::WOULDBLOCK) => break,
-                    Ok(_) | Err(Errno::INTR) => {}
-                    Err(error) => return Err(error.into()),
-                }
+            // The event payload is only a wakeup, not artifact evidence.
+            // Consume one bounded kernel batch, then check the paths and
+            // repoll completion. A continuously replenished queue must not
+            // delay readiness or terminal completion until it becomes empty.
+            match rustix::io::read(&self.fd, &mut buffer[..]) {
+                Ok(_) | Err(Errno::WOULDBLOCK) => {}
+                Err(Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
             }
-            // Scope the reader's borrow to the descriptor. Queue overflow is
-            // harmless: recheck the complete set of requested output paths.
+            // Queue overflow is harmless: recheck all requested output paths.
             let mut delivered = Vec::new();
             for (path, session) in &self.pending {
                 if verified_reference(path.as_path(), *session) {
@@ -169,6 +168,60 @@ mod tests {
         fn fetch(&self, _: IntermediateReference, _: &mut dyn Write) -> Result<()> {
             anyhow::bail!("readiness must not fetch metadata bytes")
         }
+    }
+
+    #[test]
+    fn completion_does_not_require_a_quiescent_notification_queue() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("not-produced");
+        let fd = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
+        inotify::add_watch(&fd, root.path(), inotify::WatchFlags::MOVED_TO)?;
+        let watch = Watch {
+            fd,
+            pending: BTreeMap::from([(
+                BuildPath::new(path.into_os_string().into_encoded_bytes())?,
+                Ticket([3; 32]),
+            )]),
+        };
+        let (done, completion) = UnixStream::pair()?;
+        let (started, churn_started) = mpsc::sync_channel(1);
+        let (finished, observed) = mpsc::sync_channel(1);
+        let stop = AtomicBool::new(false);
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        fs::write(&first, [])?;
+        thread::scope(|scope| -> Result<()> {
+            let producer = scope.spawn(|| -> Result<()> {
+                // Keep the directory active until observation completes.
+                fs::rename(&first, &second)?;
+                fs::rename(&second, &first)?;
+                started.send(())?;
+                while !stop.load(Ordering::Acquire) {
+                    fs::rename(&first, &second)?;
+                    fs::rename(&second, &first)?;
+                }
+                Ok(())
+            });
+            let watcher = scope.spawn(move || {
+                let result = watch.wait(&done, &|_| anyhow::bail!("unexpected artifact"));
+                let _ = finished.send(result);
+            });
+            // Ensure real kernel events exist before completing the request.
+            let started = churn_started.recv_timeout(Duration::from_secs(5));
+            drop(completion);
+            let result = observed.recv_timeout(Duration::from_secs(5));
+            stop.store(true, Ordering::Release);
+            producer
+                .join()
+                .map_err(|_| anyhow::anyhow!("notification producer panicked"))??;
+            watcher
+                .join()
+                .map_err(|_| anyhow::anyhow!("artifact observer panicked"))?;
+            started?;
+            result??;
+            Ok(())
+        })
     }
 
     #[test]

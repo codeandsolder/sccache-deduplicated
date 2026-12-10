@@ -15,12 +15,10 @@ use std::{
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub enum Peer {
-    Worker(crate::PeerId),
-    Client(crate::PeerId),
+    Node(crate::PeerId),
     Upstream,
     Other,
-    WorkerPath(crate::PeerId, NetworkPath),
-    ClientPath(crate::PeerId, NetworkPath),
+    NodePath(crate::PeerId, NetworkPath),
     UpstreamPath(NetworkPath),
 }
 
@@ -31,9 +29,7 @@ impl Peer {
     #[must_use = "capacity constraints require a concrete path"]
     pub const fn path(self) -> Option<NetworkPath> {
         match self {
-            Self::WorkerPath(_, path) | Self::ClientPath(_, path) | Self::UpstreamPath(path) => {
-                Some(path)
-            }
+            Self::NodePath(_, path) | Self::UpstreamPath(path) => Some(path),
             _ => None,
         }
     }
@@ -42,8 +38,7 @@ impl Peer {
     #[must_use = "principal identity groups the same member's outstanding demand"]
     pub const fn principal(self) -> Self {
         match self {
-            Self::WorkerPath(id, _) => Self::Worker(id),
-            Self::ClientPath(id, _) => Self::Client(id),
+            Self::NodePath(id, _) => Self::Node(id),
             Self::UpstreamPath(_) => Self::Upstream,
             peer => peer,
         }
@@ -56,8 +51,7 @@ impl Peer {
             return self.principal();
         }
         match self.principal() {
-            Self::Worker(id) => Self::WorkerPath(id, path),
-            Self::Client(id) => Self::ClientPath(id, path),
+            Self::Node(id) => Self::NodePath(id, path),
             Self::Upstream => Self::UpstreamPath(path),
             peer => peer,
         }
@@ -638,8 +632,7 @@ impl NetworkMeter {
             trace: (
                 direction,
                 match peer.principal() {
-                    Peer::Client(_) => "client",
-                    Peer::Worker(_) => "worker",
+                    Peer::Node(_) => "node",
                     _ => "other",
                 },
                 None,

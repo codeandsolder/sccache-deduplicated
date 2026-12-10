@@ -99,7 +99,10 @@ const ENABLED_FEATURES_HELP: &str = concat!(
     "Nextest observation: --native-nextest-observe LISTING REPORT MAX_METADATA_BYTES -- [Nextest run arguments]\n",
     "Linux Cargo launcher: --cargo-final -- [Cargo arguments] (temporary intermediates)\n",
     "                      --cargo-primary -- [Cargo arguments] (exclusive managed runtime)\n",
-    "                      --cargo-all -- [Cargo arguments] (normal Cargo retention)\n\n",
+    "                      --cargo-all -- [Cargo arguments] (normal Cargo retention)\n",
+    "  Destination artifacts: cargo --destination-artifacts NEW_DIRECTORY build|test ...\n",
+    "  --cargo-destination-list DIRECTORY\n",
+    "  --cargo-destination-exec DIRECTORY INDEX (--host|--require-device PATH...) [--cwd DIR] -- [arguments]\n\n",
     "Peer services and administration: --peer --help (requires dist-server)\n",
     "Execution storage: native CAS"
 );

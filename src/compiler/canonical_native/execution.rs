@@ -1,6 +1,10 @@
 //! Realize the source coordinate policy in the worker's filesystem, rather
 //! than pretending serialized compiler state has already remapped filenames.
-use super::{NativeSourcePaths, PrefixMap, PreprocessedAnalysis, rewrite_linemarkers};
+use super::CCompilerKind;
+use super::{
+    MarkerName, NativeSourcePaths, PrefixMap, PreprocessedAnalysis, gcc_working_directory_marker,
+    prefix_map_operands, prefix_map_text, rewrite_linemarkers,
+};
 use crate::build_runtime::TreeId;
 use crate::compiler::{NativeCommand, args::ArgsIter, clang, gcc};
 use crate::dist::{PathTransformer, pkg::CompilerInputs};
@@ -11,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub(in crate::compiler) struct ExecutionProjection {
+    kind: CCompilerKind,
     maps: Vec<PrefixMap>,
     verified_tree: Option<TreeId>,
     explicit_prefix_maps: bool,
@@ -19,6 +24,7 @@ pub(in crate::compiler) struct ExecutionProjection {
 impl ExecutionProjection {
     pub(in crate::compiler) fn new(paths: &NativeSourcePaths) -> Self {
         Self {
+            kind: paths.kind,
             maps: paths.maps.clone(),
             verified_tree: None,
             explicit_prefix_maps: paths.explicit_prefix_maps,
@@ -61,7 +67,7 @@ impl ExecutionProjection {
         ] {
             if let Some((source, destination)) = token
                 .strip_prefix(option)
-                .and_then(|value| value.split_once('='))
+                .and_then(|value| prefix_map_text(self.kind, value))
             {
                 // GCC/Clang prefix operands are lexical strings. In
                 // particular ROOT and ROOT/ have different replacement
@@ -184,10 +190,10 @@ impl ExecutionProjection {
         }
         let before = original_args.iter().map(|arg| arg.as_encoded_bytes());
         let after = projected.iter().map(String::as_bytes);
-        let macro_before = prefix_maps(before.clone(), PrefixRole::Macro);
-        let macro_after = prefix_maps(after.clone(), PrefixRole::Macro);
-        let debug_before = prefix_maps(before, PrefixRole::Debug);
-        let debug_after = prefix_maps(after, PrefixRole::Debug);
+        let macro_before = prefix_maps(self.kind, before.clone(), PrefixRole::Macro);
+        let macro_after = prefix_maps(self.kind, after.clone(), PrefixRole::Macro);
+        let debug_before = prefix_maps(self.kind, before, PrefixRole::Debug);
+        let debug_after = prefix_maps(self.kind, after, PrefixRole::Debug);
         let check = |name: &[u8], builtin: bool| {
             // Match the exact marker spelling expected by the preprocessing
             // proof, including trailing slashes. Prefix-map matching is
@@ -213,7 +219,7 @@ impl ExecutionProjection {
         };
         let mut matches = check(physical_cwd.as_os_str().as_encoded_bytes(), false);
         rewrite_linemarkers(original, |name| {
-            matches &= check(name, true);
+            matches &= MarkerName::parse(name).is_some_and(|marker| check(&marker.decoded, true));
             None
         });
         matches
@@ -243,19 +249,15 @@ impl ExecutionProjection {
     /// absolute path outside the projected build namespace. Never treat a
     /// source coordinate as debug-only merely because prefix maps exist.
     pub(in crate::compiler) fn gcov_source_names_match(&self, bytes: &[u8], cwd: &Path) -> bool {
-        let cwd_marker = bytes.split(|byte| *byte == b'\n').nth(1).and_then(|line| {
-            let (start, end) = super::linemarker_filename(line)?;
-            let name = &line[start..end];
-            (line.starts_with(b"# 1 \"")
-                && name.strip_suffix(b"//") == Some(cwd.as_os_str().as_encoded_bytes()))
-            .then_some(name)
-        });
+        let cwd_marker = gcc_working_directory_marker(bytes, cwd);
         let mut unchanged = true;
         rewrite_linemarkers(bytes, |name| {
             if !cwd_marker.is_some_and(|marker| std::ptr::eq(marker, name)) {
-                unchanged &= self.maps.iter().all(|map| {
-                    !name.starts_with(map.physical.as_bytes())
-                        && !name.starts_with(map.canonical.as_bytes())
+                unchanged &= MarkerName::parse(name).is_some_and(|marker| {
+                    self.maps.iter().all(|map| {
+                        !marker.decoded.starts_with(map.physical.as_bytes())
+                            && !marker.decoded.starts_with(map.canonical.as_bytes())
+                    })
                 });
             }
             None
@@ -384,6 +386,7 @@ enum PrefixRole {
 }
 
 fn prefix_maps<'a>(
+    kind: CCompilerKind,
     args: impl Iterator<Item = &'a [u8]>,
     role: PrefixRole,
 ) -> Vec<(&'a [u8], &'a [u8])> {
@@ -395,8 +398,7 @@ fn prefix_maps<'a>(
         let map = arg
             .strip_prefix(option)
             .or_else(|| arg.strip_prefix(b"-ffile-prefix-map="))?;
-        let split = memchr::memchr(b'=', map)?;
-        Some((&map[..split], &map[split + 1..]))
+        prefix_map_operands(kind, map)
     })
     .collect()
 }
@@ -432,8 +434,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn projected_maps_preserve_frontend_filename_contracts_with_equals() -> Result<()> {
+        for (kind, source, destination) in [
+            (CCompilerKind::Gcc, "/physical/a=b", "/mapped"),
+            (CCompilerKind::Clang, "/physical/a", "/mapped=b"),
+        ] {
+            let paths = NativeSourcePaths {
+                kind,
+                language: crate::compiler::Language::C,
+                debug_only: true,
+                explicit_prefix_maps: true,
+                maps: vec![PrefixMap {
+                    physical: source.into(),
+                    canonical: "/canonical".into(),
+                }],
+            };
+            let projection = ExecutionProjection::new(&paths);
+            let original = format!("-ffile-prefix-map={source}={destination}");
+            let projected = projection.arguments(std::slice::from_ref(&original))?;
+            assert_eq!(
+                projected,
+                [format!("-ffile-prefix-map=/canonical={destination}")]
+            );
+            let marker = format!("# 1 \"{source}/unit.c\"\nconst char *name = __builtin_FILE();\n");
+            let args = [OsString::from(original)];
+            assert!(projection.filename_contracts_match(
+                marker.as_bytes(),
+                &args,
+                &projected,
+                Path::new(source),
+            ));
+            let wrong = [String::from("-ffile-prefix-map=/canonical=/wrong")];
+            assert!(!projection.filename_contracts_match(
+                marker.as_bytes(),
+                &args,
+                &wrong,
+                Path::new(source),
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn projected_prefix_map_preserves_exact_source_spelling() -> Result<()> {
         let paths = NativeSourcePaths {
+            kind: CCompilerKind::Gcc,
+            language: crate::compiler::Language::C,
             debug_only: true,
             explicit_prefix_maps: true,
             maps: vec![PrefixMap {

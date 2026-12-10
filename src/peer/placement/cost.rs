@@ -11,6 +11,7 @@ mod bounded;
 mod checkpoint;
 mod receiver;
 pub use checkpoint::start as start_checkpoint;
+pub use receiver::DeliveryMix;
 mod history;
 mod overhead;
 pub use history::{CostBook, WorkerScope};
@@ -66,6 +67,7 @@ pub struct AssignedNative {
     pub class: Option<ActionClass>,
     pub cost: Option<ActionCost>,
     pub milestone: Option<super::Milestone>,
+    pub local_write_rate: Option<u64>,
 }
 
 impl AssignedNative {

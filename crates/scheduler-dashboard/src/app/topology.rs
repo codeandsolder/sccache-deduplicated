@@ -21,13 +21,16 @@ struct Layout {
 
 fn layout(hosts: &[(String, HostRole)]) -> Layout {
     let mut columns: [Vec<&str>; 3] = std::array::from_fn(|_| Vec::new());
+    let mut nodes = Vec::new();
     for (id, role) in hosts {
-        let column = match role {
-            HostRole::Worker => 0,
-            HostRole::Scheduler | HostRole::Upstream => 1,
-            HostRole::Client => 2,
-        };
-        columns[column].push(id);
+        match role {
+            HostRole::Node => nodes.push(id.as_str()),
+            HostRole::Scheduler | HostRole::Upstream => columns[1].push(id),
+        }
+    }
+    nodes.sort_unstable();
+    for (index, id) in nodes.into_iter().enumerate() {
+        columns[(index % 2) * 2].push(id);
     }
     let rows = columns.iter().map(Vec::len).max().unwrap_or(0);
     let height = i32::try_from(rows)
@@ -58,8 +61,7 @@ fn layout(hosts: &[(String, HostRole)]) -> Layout {
 const fn role(role: HostRole) -> &'static str {
     match role {
         HostRole::Scheduler => "Scheduler",
-        HostRole::Worker => "Worker",
-        HostRole::Client => "Client",
+        HostRole::Node => "Node",
         HostRole::Upstream => "Upstream",
     }
 }
@@ -81,6 +83,7 @@ fn optional_rate(value: Option<u64>) -> String {
 const fn evidence(value: RouteEvidence) -> &'static str {
     match value {
         RouteEvidence::Advertised => "Advertised · not measured",
+        RouteEvidence::Connected => "Verified mesh connection",
         RouteEvidence::Measured => "Measured / observed",
         RouteEvidence::Transferring => "Transferring",
     }
@@ -349,15 +352,15 @@ mod tests {
     #[test]
     fn layout_is_stable_for_reordered_roster() {
         let mut roster = vec![
-            ("b".into(), HostRole::Worker),
-            ("a".into(), HostRole::Worker),
+            ("b".into(), HostRole::Node),
+            ("a".into(), HostRole::Node),
             ("s".into(), HostRole::Scheduler),
-            ("c".into(), HostRole::Client),
+            ("c".into(), HostRole::Node),
         ];
         let original = layout(&roster);
         roster.reverse();
         assert_eq!(original.points, layout(&roster).points);
         assert_eq!(original.points.len(), 4);
-        assert!(original.points["a"].y < original.points["b"].y);
+        assert_ne!(original.points["a"].x, original.points["b"].x);
     }
 }

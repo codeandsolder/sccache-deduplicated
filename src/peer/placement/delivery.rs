@@ -18,6 +18,7 @@ pub(super) struct DeliveryRates {
     pub archive: u64,
     pub wire_per_mille: u64,
     pub contention: f64,
+    pub local: Option<u64>,
 }
 
 impl DeliveryRates {
@@ -43,6 +44,7 @@ impl DeliveryRates {
                 .unwrap_or_else(|| network.rate(peer, cost.archive_download_bytes_per_second)),
             wire_per_mille,
             contention: 1.0,
+            local: None,
         }
     }
 }
@@ -61,6 +63,8 @@ pub(super) struct InputTraffic {
     pub wire_time: Duration,
     pub direct_bytes: u128,
     pub direct_time: Duration,
+    pub local_bytes: u128,
+    pub local_time: Duration,
 }
 
 impl InputTraffic {
@@ -70,6 +74,8 @@ impl InputTraffic {
         self.wire_time = self.wire_time.saturating_add(other.wire_time);
         self.direct_bytes = self.direct_bytes.saturating_add(other.direct_bytes);
         self.direct_time = self.direct_time.saturating_add(other.direct_time);
+        self.local_bytes = self.local_bytes.saturating_add(other.local_bytes);
+        self.local_time = self.local_time.saturating_add(other.local_time);
     }
 
     pub(super) fn effective_rate(self) -> u64 {
@@ -93,15 +99,22 @@ impl Delivery {
         cost: PackageTransferCost,
         rates: DeliveryRates,
     ) -> Self {
-        Self {
-            traffic: InputTraffic {
+        let traffic = rates.local.map_or_else(
+            || InputTraffic {
                 wire_bytes: bytes
                     .saturating_mul(u128::from(rates.wire_per_mille))
                     .div_ceil(1000),
-                archive_bytes: 0,
                 wire_time: duration(transfer_seconds(bytes, rates.raw)),
                 ..InputTraffic::default()
             },
+            |rate| InputTraffic {
+                local_bytes: bytes,
+                local_time: duration(transfer_seconds(bytes, rate)),
+                ..InputTraffic::default()
+            },
+        );
+        Self {
+            traffic,
             processing: Duration::from_nanos(
                 requests
                     .div_ceil(u64::from(cost.raw_parallelism))

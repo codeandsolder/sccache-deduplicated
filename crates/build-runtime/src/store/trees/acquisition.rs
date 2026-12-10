@@ -94,7 +94,7 @@ pub enum BlobAcquisition {
 }
 
 impl BlobAcquisition {
-    /// Transfer one verified staged blob into the acquisition flight.
+    /// Transfer one verified, not yet resident-admitted blob into the flight.
     #[must_use = "the staged content must be retained through publication"]
     pub fn staged(stage: StagedBlob) -> Self {
         Self::Staged(Box::new(stage))
@@ -151,7 +151,13 @@ impl NativeStore {
                 match fetch().await? {
                     BlobAcquisition::Staged(stage) => {
                         ensure!(stage.reference() == blob, "acquired unrelated content");
-                        self.publish_tree_pinned_async(manifest, vec![*stage], reservation)
+                        let (reservation, staged) = self
+                            .admit_verified_group_until(reservation, vec![*stage], deadline, || {
+                                Ok(())
+                            })
+                            .await
+                            .context(crate::BlobDestinationError)?;
+                        self.publish_tree_pinned_async(manifest, staged, reservation)
                             .await
                     }
                     BlobAcquisition::Resident(pins) => {

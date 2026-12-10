@@ -244,8 +244,8 @@ mod tests {
     #[test]
     fn checkpoint_preserves_fresh_directional_rates_not_pending_transfers() -> anyhow::Result<()> {
         let meter = NetworkMeter::default();
-        let a = Peer::Worker(crate::PeerId::from_digest([1; 32]));
-        let b = Peer::Worker(crate::PeerId::from_digest([2; 32]));
+        let a = Peer::Node(crate::PeerId::from_digest([1; 32]));
+        let b = Peer::Node(crate::PeerId::from_digest([2; 32]));
         let now = Instant::now();
         {
             let mut state = meter.state.lock().unwrap();

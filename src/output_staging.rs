@@ -94,7 +94,7 @@ impl Drop for Directory {
 }
 
 #[derive(Default)]
-pub(super) struct StageDirectories(BTreeMap<PathBuf, (Arc<Directory>, u64)>);
+pub struct StageDirectories(BTreeMap<PathBuf, (Arc<Directory>, u64)>);
 
 impl StageDirectories {
     pub(super) fn create(&mut self, parent: &Path) -> Result<(StagedFile, File)> {
@@ -138,7 +138,7 @@ impl StageDirectories {
 
 /// A private inode that can be reopened on demand. No file or directory
 /// descriptor survives staging, apart from descriptors actually doing I/O.
-pub(super) struct StagedFile {
+pub struct StagedFile {
     directory: Arc<Directory>,
     name: String,
     inode: Inode,

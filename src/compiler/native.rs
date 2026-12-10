@@ -27,7 +27,7 @@ use crate::{
     },
     client::{SharedConnection, connection_task},
     compiler::FileObjectSource,
-    config::{DistAuth, HTTPUrl, NativeClientConfig},
+    config::{HTTPUrl, NativeClientConfig},
     dist::{
         self,
         native::{NativeBuildResult, NativeCacheClient, broker},
@@ -47,14 +47,9 @@ mod provenance_capture;
 struct DirectEndpoint {
     config: NativeClientConfig,
     scheduler: Option<HTTPUrl>,
-    cluster: Option<sccache_peer_identity::PeerConfig>,
-    client: std::sync::Mutex<Option<NativeCacheClient>>,
-    auth: DistAuth,
+    client: Option<NativeCacheClient>,
     intermediates: crate::dist::native::result_session::Registry,
     recovery: std::sync::OnceLock<Arc<crate::dist::native::recovery::Recovery>>,
-
-    #[cfg(feature = "dist-server")]
-    local_content: Option<crate::dist::native::LocalContent>,
 }
 
 enum Endpoint {
@@ -329,8 +324,6 @@ impl NativeCompilerClient {
     pub fn new(
         config: NativeClientConfig,
         scheduler: Option<HTTPUrl>,
-        cluster: Option<sccache_peer_identity::PeerConfig>,
-        auth: DistAuth,
         catalogs: &[PathBuf],
         aliases: crate::config::CompilerAliases,
     ) -> Self {
@@ -345,14 +338,9 @@ impl NativeCompilerClient {
             endpoint: Endpoint::Direct(Box::new(DirectEndpoint {
                 config,
                 scheduler,
-                cluster,
-                client: std::sync::Mutex::new(None),
-                auth,
+                client: None,
                 intermediates: crate::dist::native::result_session::Registry::default(),
                 recovery: std::sync::OnceLock::new(),
-
-                #[cfg(feature = "dist-server")]
-                local_content: None,
             })),
             policy,
             toolchain_digests: installed_digest_cache(catalogs, None),
@@ -369,14 +357,23 @@ impl NativeCompilerClient {
     }
 
     #[cfg(feature = "dist-server")]
-    pub(crate) fn with_local_content(
+    pub(crate) fn with_node(
         mut self,
-        content: Option<crate::dist::native::LocalContent>,
-    ) -> Self {
-        if let Endpoint::Direct(endpoint) = &mut self.endpoint {
-            endpoint.local_content = content;
-        }
-        self
+        peer: Arc<sccache_cluster_identity::PeerCredentials>,
+        content: crate::dist::native::LocalContent,
+    ) -> Result<Self> {
+        let Endpoint::Direct(endpoint) = &mut self.endpoint else {
+            anyhow::bail!("node compiler requires direct service");
+        };
+        let client = NativeCacheClient::new(
+            &endpoint.config.endpoint.to_url(),
+            crate::dist::cluster::PeerTransport::new(peer),
+            Duration::from_secs(endpoint.config.request_timeout_secs),
+            endpoint.config.max_metadata_bytes,
+        )?
+        .with_local_content(content)?;
+        endpoint.client = Some(client);
+        Ok(self)
     }
 
     pub fn from_namespace(
@@ -785,7 +782,7 @@ impl NativeCompilerClient {
                 let scheduler = &endpoint.scheduler;
                 let client = Arc::clone(self);
                 let result = async {
-                    // Enrollment and credential refresh use the synchronous
+                    // Credential refresh uses the synchronous
                     // cluster runtime bridge; do not block the async IPC task.
                     let transport =
                         tokio::task::spawn_blocking(move || client.connect_http()).await??;
@@ -851,43 +848,12 @@ impl NativeCompilerClient {
         let Endpoint::Direct(endpoint) = &self.endpoint else {
             anyhow::bail!("namespace client cannot authenticate directly with scheduler");
         };
-        let DirectEndpoint { config, auth, .. } = endpoint.as_ref();
-        let mut saved = endpoint
+        let client = endpoint
             .client
-            .lock()
-            .map_err(|_| anyhow::anyhow!("native client credentials poisoned"))?;
-        if let Some(client) = saved.as_ref().cloned() {
-            drop(saved);
-            client.refresh_credentials();
-            return Ok(client);
-        }
-        let cluster = endpoint
-            .cluster
             .clone()
-            .context("native client cluster trust required")?;
-        let scheduler = endpoint
-            .scheduler
-            .as_ref()
-            .context("native client scheduler endpoint required")?;
-        let auth = auth.clone();
-        let peer = crate::dist::cluster::open_peer(
-            cluster,
-            &scheduler.to_url(),
-            sccache_cluster_identity::Role::Client,
-            move || auth.enrollment_token(),
-        )?;
-        let client = NativeCacheClient::new(
-            &config.endpoint.to_url(),
-            crate::dist::cluster::PeerTransport::new(peer),
-            Duration::from_secs(config.request_timeout_secs),
-            config.max_metadata_bytes,
-        )?
-        .with_recovery(endpoint.recovery.get().cloned());
-        #[cfg(feature = "dist-server")]
-        let client = client.with_local_content(endpoint.local_content.clone());
-        *saved = Some(client.clone());
-        drop(saved);
-        Ok(client)
+            .context("native submission requires a managed node")?;
+        client.refresh_credentials();
+        Ok(client.with_recovery(endpoint.recovery.get().cloned()))
     }
 
     async fn stage_lease(self: &Arc<Self>, pool: &tokio::runtime::Handle) -> Result<StageLease> {
@@ -2845,8 +2811,6 @@ mod tests {
                 .clone()
                 .context("missing native fixture configuration")?,
             config.dist.scheduler_url.clone(),
-            None,
-            config.dist.auth.clone(),
             &[],
             config.compiler_aliases.clone(),
         ))))

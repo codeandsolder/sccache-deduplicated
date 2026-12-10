@@ -213,7 +213,18 @@ impl TestService {
         mode: ActionMode,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<NativeAdmission> {
-        let owner = crate::PeerId::from_digest([3; 32]);
+        self.admit_as(test_peer(3), trace, request, publisher, mode, declared)
+    }
+
+    fn admit_as(
+        &self,
+        owner: crate::PeerId,
+        trace: Option<crate::wire::TraceContext>,
+        request: ActionRequest,
+        publisher: Publisher,
+        mode: ActionMode,
+        declared: BTreeMap<TreeId, TreeManifest>,
+    ) -> Result<NativeAdmission> {
         let ticket = self.sessions.open_admission(owner)?;
         let result = run(self
             .sessions
@@ -789,7 +800,7 @@ fn semantic_reuse_does_not_weaken_execution_verification() -> Result<()> {
     };
     service.verify_execution(ticket, worker, &first)?;
     assert!(service.verify_execution(ticket, worker, &second).is_err());
-    assert_eq!(
+    assert!(matches!(
         service.admit(
             None,
             second.clone(),
@@ -797,8 +808,8 @@ fn semantic_reuse_does_not_weaken_execution_verification() -> Result<()> {
             ActionMode::Reuse,
             BTreeMap::new()
         )?,
-        NativeAdmission::InFlight { producer: None }
-    );
+        NativeAdmission::InFlight { producer: None, .. }
+    ));
     let output = manifest(b"object");
     let blob = output.outputs["obj"].test_file_blob();
     service.begin(ticket, worker, output.clone())?;
@@ -902,7 +913,7 @@ fn worker_publication_and_client_download_are_bound_to_ticket() -> Result<()> {
     else {
         bail!("expected compilation");
     };
-    assert_eq!(
+    assert!(matches!(
         service.admit(
             None,
             request()?,
@@ -910,8 +921,8 @@ fn worker_publication_and_client_download_are_bound_to_ticket() -> Result<()> {
             ActionMode::Reuse,
             std::collections::BTreeMap::new()
         )?,
-        NativeAdmission::InFlight { producer: None }
-    );
+        NativeAdmission::InFlight { producer: None, .. }
+    ));
     let output = manifest(b"object");
     let blob = output.outputs["obj"].test_file_blob();
     assert!(service.begin(ticket, other_worker, output.clone()).is_err());
@@ -1331,6 +1342,7 @@ fn verify_delivery_receipt(
     let delivered = ClientDeliveryObservation {
         selected_bytes: 6,
         direct_bytes: 6,
+        local_bytes: 0,
         unique_blobs: 1,
         staging_nanoseconds: 0,
     };
@@ -1937,7 +1949,8 @@ fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()
         recipe: TreeRecipe::union(metadata, [id]),
     };
     request.input_trees = BTreeSet::from([id]);
-    let NativeAdmission::Compile { ticket } = service.admit(
+    let NativeAdmission::Compile { ticket } = service.admit_as(
+        sender,
         None,
         request.clone(),
         Publisher::Client,
@@ -2308,7 +2321,7 @@ fn refresh_keeps_previous_result_until_success_and_preserves_readers() -> Result
     else {
         bail!("expected refresh");
     };
-    assert_eq!(
+    assert!(matches!(
         service.admit(
             None,
             request()?,
@@ -2316,8 +2329,8 @@ fn refresh_keeps_previous_result_until_success_and_preserves_readers() -> Result
             ActionMode::Refresh,
             std::collections::BTreeMap::new()
         )?,
-        NativeAdmission::InFlight { producer: None }
-    );
+        NativeAdmission::InFlight { producer: None, .. }
+    ));
     let NativeAdmission::Hit {
         ticket: reader,
         manifest: current,
@@ -2410,6 +2423,24 @@ fn delegate_input(
     Ok(Publisher::Worker { peer, job })
 }
 
+fn await_shared_input_handoff(
+    service: &NativeSessions,
+    (a, sender_a): (Ticket, crate::PeerId),
+    (b, sender_b): (Ticket, crate::PeerId),
+    input: InputDemand,
+) -> Result<InputPoll> {
+    run(async {
+        let waiting = service.wait_input(b, sender_b);
+        tokio::pin!(waiting);
+        tokio::select! {
+            result = &mut waiting => bail!("claimed input unexpectedly available: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        service.input_unavailable(a, sender_a, input)?;
+        tokio::time::timeout(Duration::from_secs(2), waiting).await?
+    })
+}
+
 #[test]
 fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -2434,7 +2465,8 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
         .insert("second".into(), ContentId::of(b"second"));
     let sender_a = test_peer(2);
     let sender_b = test_peer(3);
-    let NativeAdmission::Compile { ticket: a } = service.admit(
+    let NativeAdmission::Compile { ticket: a } = service.admit_as(
+        sender_a,
         None,
         first.clone(),
         Publisher::Client,
@@ -2444,7 +2476,8 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     else {
         bail!("first admission failed")
     };
-    let NativeAdmission::Compile { ticket: b } = service.admit(
+    let NativeAdmission::Compile { ticket: b } = service.admit_as(
+        sender_b,
         None,
         second.clone(),
         Publisher::Client,
@@ -2480,8 +2513,8 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
         )
         .is_err()
     );
-    service.input_unavailable(a, sender_a, input)?;
-    let InputPoll::Demand { input, offer } = run(service.poll_input(b, sender_b))? else {
+    let next = await_shared_input_handoff(&service, (a, sender_a), (b, sender_b), input)?;
+    let InputPoll::Demand { input, offer } = next else {
         bail!("missing second origin")
     };
     upload_encoded(&service.ingress, offer.ticket, sender_b, blob, bytes)?;
@@ -3285,6 +3318,222 @@ fn retained_input_sources_require_exact_tree_and_live_origin_group() -> Result<(
     Ok(())
 }
 
+#[tokio::test]
+async fn terminal_receipt_waits_for_exact_action_ownership() -> Result<()> {
+    use crate::wire::ReceiptClaim;
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let worker = test_peer(1);
+    let owner = Publisher::Worker {
+        peer: worker,
+        job: 42,
+    };
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request()?,
+        owner,
+        ActionMode::Reuse,
+        std::collections::BTreeMap::new(),
+    )?
+    else {
+        bail!("expected compilation");
+    };
+    let claim = ReceiptClaim { job: 42, ticket };
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        service.wait_receipt_release(ReceiptClaim { job: 43, ticket }, worker),
+    )
+    .await??;
+    let mut waiting = Box::pin(service.wait_receipt_release(claim, worker));
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    service.fail(ticket, owner)?;
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    service.close(ticket, Publisher::Client)?;
+    tokio::time::timeout(Duration::from_secs(2), waiting).await??;
+    drop(service);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delegation_watch_resolves_only_after_assignment_commit() -> Result<()> {
+    use crate::wire::DelegationWatch;
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let worker = test_peer(1);
+    for accepted in [false, true] {
+        let action = request()?;
+        let NativeAdmission::Compile { ticket } = service.admit(
+            None,
+            action.clone(),
+            Publisher::Client,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )?
+        else {
+            bail!("expected compilation");
+        };
+        let SchedulePreparation::Dispatch(reservation) =
+            service.prepare_schedule(ticket, &action, test_peer(9), selection())?
+        else {
+            bail!("expected allocation reservation");
+        };
+        let watch = DelegationWatch {
+            ticket,
+            job: 42,
+            declaration: action.declaration_digest()?,
+        };
+        let mut waiting = Box::pin(service.wait_execution(watch, worker));
+        poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let wrong = DelegationWatch {
+            declaration: [0; 32],
+            ..watch
+        };
+        assert!(service.wait_execution(wrong, worker).await.is_err());
+        let reply = if accepted {
+            ScheduleReply::Assigned(WorkerAllocation {
+                peer: worker,
+                worker_name: None,
+                routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
+                job: 42,
+                auth: "proof".into(),
+            })
+        } else {
+            ScheduleReply::Unavailable {
+                message: "rejected".into(),
+            }
+        };
+        reservation.finish(reply)?;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), waiting)
+                .await?
+                .is_ok(),
+            accepted
+        );
+        assert!(
+            service
+                .wait_execution(DelegationWatch { job: 43, ..watch }, worker)
+                .await
+                .is_err()
+        );
+        service.close(ticket, Publisher::Client)?;
+    }
+    drop(service);
+    Ok(())
+}
+
+async fn observe_producer(
+    service: &TestService,
+    ticket: Ticket,
+    owner: crate::PeerId,
+) -> Result<crate::wire::AdmissionWatch> {
+    let reply = service
+        .sessions
+        .admit(
+            ticket,
+            owner,
+            None,
+            request()?,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await?
+        .into_reply();
+    let NativeAdmission::InFlight { generation, .. } = reply else {
+        bail!("expected an existing producer");
+    };
+    Ok(crate::wire::AdmissionWatch { ticket, generation })
+}
+
+#[tokio::test]
+async fn admission_watch_survives_idle_expiry_and_observes_exact_producer() -> Result<()> {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let worker = Publisher::Worker {
+        peer: test_peer(1),
+        job: 42,
+    };
+    let NativeAdmission::Compile { ticket: producer } =
+        service.admit(None, request()?, worker, ActionMode::Reuse, BTreeMap::new())?
+    else {
+        bail!("expected compilation");
+    };
+    let waiter = service.open_admission(owner)?;
+    let watch = observe_producer(&service, waiter, owner).await?;
+    assert!(service.wait_admission(test_peer(4), watch).await.is_err());
+    let mut waiting = Box::pin(service.wait_admission(owner, watch));
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    // Force the idle deadline past while the live watch owns admission.
+    NativeSessions::lock(&service.get(waiter)?)?.expires = Instant::now();
+    assert_eq!(service.reap()?, 0);
+    // Loss of the subscription gives the ticket a normal idle lease. The
+    // producer remains independent and a reconnect can observe it again.
+    drop(waiting);
+    let mut waiting = Box::pin(service.wait_admission(owner, watch));
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    service.close(producer, Publisher::Client)?;
+    let NativeAdmission::Compile { ticket: successor } =
+        service.admit(None, request()?, worker, ActionMode::Reuse, BTreeMap::new())?
+    else {
+        bail!("expected successor compilation");
+    };
+    // The old wait must resolve even though this key is already compiling
+    // again, including a retry after the first response was lost.
+    tokio::time::timeout(Duration::from_secs(2), waiting).await??;
+    tokio::time::timeout(Duration::from_secs(2), service.wait_admission(owner, watch)).await??;
+    let next = observe_producer(&service, waiter, owner).await?;
+    assert_ne!(watch.generation, next.generation);
+    assert!(service.wait_admission(owner, watch).await.is_err());
+    let mut waiting = Box::pin(service.wait_admission(owner, next));
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    service.cancel_admission(waiter, owner)?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await?
+            .is_err()
+    );
+    assert_eq!(service.status(successor)?, NativeStatus::Compiling);
+    service.close(successor, Publisher::Client)?;
+    drop(service);
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[expect(
@@ -3940,11 +4189,21 @@ fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> 
             .is_err()
     );
     service.inputs_staged(ticket, worker)?;
-    assert_eq!(service.link_request(ticket, worker, demand.clone())?, None);
-    assert_eq!(
-        run(service.poll_input(ticket, sender))?,
-        InputPoll::Link(Box::new(demand.clone()))
-    );
+    run(async {
+        use std::{future::poll_fn, task::Poll};
+        let mut waiting = Box::pin(service.wait_input(ticket, sender));
+        poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(service.link_request(ticket, worker, demand.clone())?, None);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), waiting).await??,
+            InputPoll::Link(Box::new(demand.clone()))
+        );
+        Ok::<_, anyhow::Error>(())
+    })?;
     let extension = input_tree(&[("lib.a", b"link dependency")])?;
     let extension_id = extension.id()?;
     let base = empty_root();
@@ -3979,7 +4238,31 @@ fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> 
             .link_supply(ticket, test_peer(4), supply.clone())
             .is_err()
     );
-    service.link_supply(ticket, sender, supply.clone())?;
+    run(async {
+        use std::{future::poll_fn, task::Poll};
+        let mut waiting = Box::pin(service.wait_link(ticket, worker, demand.sequence));
+        poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(
+            service
+                .wait_link(ticket, Publisher::Client, demand.sequence)
+                .await
+                .is_err()
+        );
+        service.link_supply(ticket, sender, supply.clone())?;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), waiting).await??,
+            resolution
+        );
+        assert_eq!(
+            service.wait_link(ticket, worker, demand.sequence).await?,
+            resolution
+        );
+        Ok::<_, anyhow::Error>(())
+    })?;
     service.link_supply(ticket, sender, supply)?;
     assert_eq!(
         service.link_request(ticket, worker, demand.clone())?,
