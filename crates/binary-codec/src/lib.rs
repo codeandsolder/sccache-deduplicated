@@ -21,7 +21,7 @@ pub struct Codec {
     limit: u64,
 }
 
-#[must_use]
+#[must_use = "use the codec to encode or decode bounded metadata"]
 pub const fn encoding() -> Codec {
     Codec {
         limit: MAX_METADATA_BYTES,
@@ -29,9 +29,10 @@ pub const fn encoding() -> Codec {
 }
 
 impl Codec {
-    #[must_use]
-    pub const fn with_limit(self, limit: u64) -> Self {
-        Self { limit }
+    #[must_use = "use the codec with its updated metadata limit"]
+    pub const fn with_limit(mut self, limit: u64) -> Self {
+        self.limit = limit;
+        self
     }
 
     /// The exact size of the new encoding, without allocating its output.

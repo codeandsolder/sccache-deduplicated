@@ -6,14 +6,14 @@ use std::{cell::Cell, mem::size_of};
 
 const MAX_DEPTH: usize = 128;
 
-pub(crate) struct Budget {
+pub(super) struct Budget {
     steps: Cell<u64>,
     allocation: Cell<u64>,
     owned: bool,
 }
 
 impl Budget {
-    pub(crate) fn new(bytes: u64, owned: bool) -> Self {
+    pub(super) fn new(bytes: u64, owned: bool) -> Self {
         Self {
             // Fixed schema fields may occupy no bytes; allow bounded structural
             // amplification but never unbounded zero-width sequences.
@@ -45,14 +45,14 @@ impl Budget {
     }
 }
 
-pub(crate) struct Guard<'a, D> {
+pub(super) struct Guard<'a, D> {
     inner: D,
     budget: &'a Budget,
     depth: usize,
 }
 
 impl<'a, D> Guard<'a, D> {
-    pub(crate) fn new(inner: D, budget: &'a Budget) -> Self {
+    pub(super) const fn new(inner: D, budget: &'a Budget) -> Self {
         Self {
             inner,
             budget,
@@ -303,7 +303,7 @@ struct GuardAccess<'a, A> {
 }
 
 impl<'a, A> GuardAccess<'a, A> {
-    fn seed<S>(&self, inner: S) -> GuardSeed<'a, S> {
+    const fn seed<S>(&self, inner: S) -> GuardSeed<'a, S> {
         GuardSeed {
             inner,
             budget: self.budget,
