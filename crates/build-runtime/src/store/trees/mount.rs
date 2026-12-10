@@ -714,27 +714,29 @@ fn copy_directory(
         let meta = fs::symlink_metadata(&src_path)?;
         if meta.is_dir() {
             copy_directory(&src_path, &dst_path, links, check)?;
-        } else if meta.is_symlink() {
+            continue;
+        }
+        let identity = (meta.dev(), meta.ino());
+        if let Some(previous) = links.get(&identity) {
+            fs::hard_link(previous, &dst_path)?;
+            continue;
+        }
+        if meta.is_symlink() {
             symlink(fs::read_link(&src_path)?, &dst_path)?;
             copy_time(&dst_path, &meta)?;
         } else if meta.is_file() {
-            let identity = (meta.dev(), meta.ino());
-            if let Some(previous) = links.get(&identity) {
-                fs::hard_link(previous, &dst_path)?;
-            } else {
-                let source = File::open(&src_path)?;
-                let mut target = File::create(&dst_path)?;
-                io::copy(
-                    &mut crate::checkpoint::CheckedReader::new(source, check),
-                    &mut target,
-                )?;
-                links.insert(identity, dst_path.clone());
-                fs::set_permissions(&dst_path, fs::Permissions::from_mode(meta.mode() & 0o777))?;
-                copy_time(&dst_path, &meta)?;
-            }
+            let source = File::open(&src_path)?;
+            let mut target = File::create(&dst_path)?;
+            io::copy(
+                &mut crate::checkpoint::CheckedReader::new(source, check),
+                &mut target,
+            )?;
+            fs::set_permissions(&dst_path, fs::Permissions::from_mode(meta.mode() & 0o777))?;
+            copy_time(&dst_path, &meta)?;
         } else {
             anyhow::bail!("unsupported entry in writable overlay");
         }
+        links.insert(identity, dst_path);
     }
     fs::set_permissions(dst, fs::Permissions::from_mode(src_meta.mode() & 0o777))?;
     copy_time(dst, &src_meta)?;
@@ -1215,6 +1217,32 @@ mod tests {
         assert_eq!(fs::read(root.join("out/original"))?, b"untouched");
         drop(mounted);
         assert!(!root.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn writable_tree_preserves_symlink_inode_groups() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("input");
+        fs::create_dir_all(input.join("src/nested"))?;
+        let source = input.join("src");
+        symlink("target", source.join("alias"))?;
+        fs::hard_link(source.join("alias"), source.join("nested/alias"))?;
+        symlink("target", source.join("independent"))?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let lease = store.capture_tree(&input)?;
+        let mut mounted = lease.mount_readonly(temp.path())?;
+        mounted.mark_writable(Path::new("src"), &mut || Ok(()))?;
+        let scratch = mounted.writable_path(Path::new("src"))?;
+        let first = fs::symlink_metadata(scratch.join("alias"))?;
+        let second = fs::symlink_metadata(scratch.join("nested/alias"))?;
+        let independent = fs::symlink_metadata(scratch.join("independent"))?;
+        assert_eq!(first.ino(), second.ino());
+        assert_eq!(first.nlink(), 2);
+        assert_ne!(first.ino(), independent.ino());
+        fs::remove_file(scratch.join("nested/alias"))?;
+        assert_eq!(fs::symlink_metadata(scratch.join("alias"))?.nlink(), 1);
+        assert_eq!(fs::symlink_metadata(source.join("alias"))?.nlink(), 2);
         Ok(())
     }
 
