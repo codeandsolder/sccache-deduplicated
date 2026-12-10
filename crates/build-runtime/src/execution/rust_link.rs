@@ -43,8 +43,8 @@ fn output_path(spec: &ExecutionSpec, path: &Path) -> Option<(String, TreePath)> 
 // during codegen. Reserve the complete canonical temporary-name namespace
 // against the lower tree and other generated files before changing the nonce.
 fn canonical_temp_name(path: &TreePath) -> bool {
-    let (_, name) = path.parent_and_name();
     const MARKER: &[u8] = b".0000000";
+    let (_, name) = path.parent_and_name();
     name.ends_with(MARKER)
         || name
             .windows(MARKER.len() + b".rcgu.".len())

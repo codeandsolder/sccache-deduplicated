@@ -555,6 +555,21 @@ impl ExecutionSpec {
             .then(|| ContentId::of(b"compiler-generated-tree-metadata-v1"))
     }
 
+    // Scope representation changes to the output contracts they affect.
+    fn generated_output_identity(&self) -> BTreeMap<String, ContentId> {
+        let mut components = BTreeMap::new();
+        if let Some(metadata) = self.generated_metadata_identity() {
+            components.insert("output/generated-metadata".into(), metadata);
+        }
+        if self.rust_incremental_split_link() {
+            components.insert(
+                "output/rust-link-normalization".into(),
+                ContentId::of(b"rustc-incremental-rlink-v1"),
+            );
+        }
+        components
+    }
+
     /// Derive both exact execution and reusable result identity from the declaration.
     ///
     /// # Errors
@@ -612,19 +627,8 @@ impl ExecutionSpec {
                 optional_outputs.insert(name.clone(), output.kind);
             }
         }
-        // A generated stage now publishes deterministic metadata, unlike
-        // earlier exact inode captures. Scope the changed contract to stages
-        // that actually return generated trees; ordinary cached files survive.
-        let generated_metadata = self.generated_metadata_identity();
-        if let Some(metadata) = generated_metadata {
-            components.insert("output/generated-metadata".into(), metadata);
-        }
-        let rust_link_normalization = self
-            .rust_incremental_split_link()
-            .then(|| ContentId::of(b"rustc-incremental-rlink-v1"));
-        if let Some(normalization) = rust_link_normalization {
-            components.insert("output/rust-link-normalization".into(), normalization);
-        }
+        let output_identity = self.generated_output_identity();
+        components.extend(output_identity.iter().map(|(name, id)| (name.clone(), *id)));
         let result_fingerprint = self.compiler_result.map(|identity| {
             let mut result_components =
                 BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
@@ -634,12 +638,7 @@ impl ExecutionSpec {
             if let Some(stdin) = components.get("command/stdin") {
                 result_components.insert("command/stdin".into(), *stdin);
             }
-            if let Some(metadata) = generated_metadata {
-                result_components.insert("output/generated-metadata".into(), metadata);
-            }
-            if let Some(normalization) = rust_link_normalization {
-                result_components.insert("output/rust-link-normalization".into(), normalization);
-            }
+            result_components.extend(output_identity);
             // A generated tree is not an independent relocatable file:
             // rustc's rlink contains logical paths to its generated objects.
             for (name, output) in &self.outputs {

@@ -535,7 +535,7 @@ impl<'a, 'b, R: Read + Seek> Decoder<'a, 'b, R> {
     }
 }
 
-fn original_range(range: Range<u64>) -> Segment {
+const fn original_range(range: Range<u64>) -> Segment {
     Segment::Original {
         offset: range.start,
         length: range.end - range.start,
