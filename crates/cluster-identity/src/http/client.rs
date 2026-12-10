@@ -704,18 +704,25 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn duplicate_waiters_cannot_starve_an_independent_handshake() -> Result<()> {
-        use std::time::Duration;
-        let directory = tempfile::tempdir()?;
-        let server = server(directory.path(), false).await?;
-        let identity = Identity::open(&directory.path().join("dial-client.pem"))?;
+    fn dial_test_credentials(
+        directory: &std::path::Path,
+        server: &Server,
+    ) -> Result<TlsCredentials> {
+        let identity = Identity::open(&directory.join("dial-client.pem"))?;
         let (leaf, role) = server
             .enrollment
             .authority()
             .enroll(&EnrollmentRequest::new(&identity)?, |_| Some(Role::Node))?
             .into_certificate()?;
-        let credentials = TlsCredentials::new(identity, leaf, server.ca.clone(), role)?;
+        TlsCredentials::new(identity, leaf, server.ca.clone(), role)
+    }
+
+    #[tokio::test]
+    async fn duplicate_waiters_cannot_starve_an_independent_handshake() -> Result<()> {
+        use std::time::Duration;
+        let directory = tempfile::tempdir()?;
+        let server = server(directory.path(), false).await?;
+        let credentials = dial_test_credentials(directory.path(), &server)?;
         let budget = Arc::new(DialBudget::new(2, 1));
         // A real socket accepts the TCP connection but never answers TLS.
         let blackhole = TcpListener::bind("127.0.0.1:0").await?;
@@ -763,13 +770,7 @@ mod tests {
         use std::time::Duration;
         let directory = tempfile::tempdir()?;
         let server = server(directory.path(), false).await?;
-        let identity = Identity::open(&directory.path().join("priority-client.pem"))?;
-        let (leaf, role) = server
-            .enrollment
-            .authority()
-            .enroll(&EnrollmentRequest::new(&identity)?, |_| Some(Role::Node))?
-            .into_certificate()?;
-        let credentials = TlsCredentials::new(identity, leaf, server.ca.clone(), role)?;
+        let credentials = dial_test_credentials(directory.path(), &server)?;
         let budget = Arc::new(DialBudget::new(2, 1));
         let blackhole = TcpListener::bind("127.0.0.1:0").await?;
         let stalled = ClusterHttpClient::new(
