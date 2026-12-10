@@ -4854,6 +4854,128 @@ void payload(void) {
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
+fn native_runtime_ir_dependency_publication_and_replay() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        let clang = which::which("clang")?;
+        // LLVM module assembly has no C/C++ source token stream. The
+        // integrated assembler resolves this file only during codegen.
+        fs::write(
+            cwd.join("module.ll"),
+            br#"
+module asm ".pushsection .rodata"
+module asm ".incbin \22payload.bin\22"
+module asm ".popsection"
+define i32 @value() { ret i32 42 }
+"#,
+        )?;
+        let payload = cwd.join("payload.bin");
+        let object = cwd.join("module.o");
+        let args = ["-c", "-x", "ir", "module.ll", "-o", "module.o"];
+        let compile = |bytes: &[u8]| -> Result<(String, String)> {
+            let result = action_report(&fixture.run(&clang, &args, None)?)?;
+            let actual = fs::read(&object)?;
+            assert!(actual.windows(bytes.len()).any(|part| part == bytes));
+            fs::remove_file(&object)?;
+            Ok(result)
+        };
+        fs::write(&payload, b"ir-selected-original")?;
+        let (key, origin) = compile(b"ir-selected-original")?;
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            compile(b"ir-selected-original")?,
+            (key.clone(), "hit".into())
+        );
+        fs::write(&payload, b"ir-selected-modified")?;
+        let (changed, origin) = compile(b"ir-selected-modified")?;
+        assert_ne!(key, changed);
+        assert_eq!(origin, "worker");
+        assert_eq!(compile(b"ir-selected-modified")?, (changed, "hit".into()));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, stable Kbuild Rust toolchain and native distributed test fleet"]
+fn native_runtime_source_archive_selection_with_stable_rust() -> Result<()> {
+    direct_compiler_fixture(
+        Some(include_str!("fixtures/kbuild-rust-toolchain").trim()),
+        |fixture| {
+            let cwd = fixture.cwd;
+            fs::create_dir(cwd.join("first"))?;
+            fs::write(
+                cwd.join("native.c"),
+                b"int native_value(void) { return 42; }",
+            )?;
+            fixture.run(
+                Path::new("/usr/bin/gcc"),
+                &["-c", "native.c", "-o", "native.o"],
+                None,
+            )?;
+            let bytes = fs::read(cwd.join("native.o"))?;
+            let archive = |path: &Path, member: &str| -> Result<()> {
+                let mut builder = ar::Builder::new(File::create(path)?);
+                builder.append(
+                    &ar::Header::new(member.as_bytes().to_vec(), u64::try_from(bytes.len())?),
+                    bytes.as_slice(),
+                )?;
+                Ok(())
+            };
+            fs::write(
+                cwd.join("probe.rs"),
+                br#"
+macro_rules! native {
+    ($name:literal) => {
+        #[link(name = $name, kind = "static")]
+        unsafe extern "C" { fn native_value() -> i32; }
+    };
+}
+native!("probe");
+pub fn value() -> i32 { unsafe { native_value() } }
+"#,
+            )?;
+            let args = [
+                "--crate-name",
+                "probe",
+                "--crate-type=rlib",
+                "--edition=2024",
+                "--emit=link=probe.rlib",
+                "-Lnative=first",
+                "-Lnative=.",
+                "probe.rs",
+            ];
+            let compile = |member: &[u8]| -> Result<(String, String)> {
+                let output = fixture.run_configured(&fixture.rustc, &args, None, |command| {
+                    command.env_remove("RUSTC_BOOTSTRAP");
+                })?;
+                let result = action_report(&output)?;
+                let path = cwd.join("probe.rlib");
+                assert!(archive_has_member(&fs::read(&path)?, member)?);
+                fs::remove_file(path)?;
+                Ok(result)
+            };
+            let later = cwd.join("libprobe.a");
+            let earlier = cwd.join("first/libprobe.a");
+            archive(&later, "original.o")?;
+            let (key, origin) = compile(b"original.o")?;
+            assert_eq!(origin, "worker");
+            assert_eq!(compile(b"original.o")?, (key.clone(), "hit".into()));
+            archive(&later, "modified.o")?;
+            let (modified, origin) = compile(b"modified.o")?;
+            assert_ne!(key, modified);
+            assert_eq!(origin, "worker");
+            archive(&earlier, "shadow.o")?;
+            let (shadowed, origin) = compile(b"shadow.o")?;
+            assert_ne!(modified, shadowed);
+            assert_eq!(origin, "worker");
+            assert_eq!(compile(b"shadow.o")?, (shadowed, "hit".into()));
+            Ok(())
+        },
+    )
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_driver_wrapper_contracts() -> Result<()> {
     direct_compiler_stages(&[

@@ -3918,7 +3918,13 @@ void payload(void) {
                 &environment,
                 &fixture.config,
             )?;
-            Ok(plan_fixture_compilation(hash, &cwd, &fixture.config, false, &fixture.digests)?.0)
+            let (mut plan, _) =
+                plan_fixture_compilation(hash, &cwd, &fixture.config, false, &fixture.digests)?;
+            // A compiler may use its source directory as writable scratch.
+            // That must not hide an undeclared caller input in that directory.
+            plan.spec.scratch.insert(plan.spec.command.cwd.clone());
+            plan.spec.validate()?;
+            Ok(plan)
         };
         let initial = prepare()?;
         assert!(initial.spec.runtime_dependencies.observes());

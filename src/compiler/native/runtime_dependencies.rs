@@ -3,7 +3,7 @@
 use super::{CompilerPlan, NativePreparation};
 use crate::{
     build_runtime::{
-        BuildPath, ExecutionSpec, MappedMetadata, MappedTree, OutputKind, TreeMetadata, TreePath,
+        BuildPath, ExecutionSpec, MappedMetadata, MappedTree, TreeMetadata, TreePath,
         runtime_receipt::{
             RuntimeReceipt,
             namespace::ManifestNamespace,
@@ -136,17 +136,20 @@ impl<'a> Capture<'a> {
     }
 
     fn private(&self, path: &BuildPath) -> bool {
-        // Explicit scratch mounts are not origin inventories. Previously
-        // admitted input entries within them still resolve in the baseline.
+        // A writable overlay is not a private namespace: Rust may use
+        // its source directory as an output/scratch directory, and a
+        // previously unadmitted caller input can still be selected there.
+        // Generated inode provenance is established by observed mutations,
+        // not by the fact that its parent directory is writable.
         self.spec
-            .scratch
-            .iter()
-            .any(|root| path.within(root.as_bytes()))
-            || self.spec.outputs.values().any(|output| {
-                output.path == *path && !output.kind.is_tree()
-                    || matches!(output.kind, OutputKind::GeneratedTree)
-                        && path.within(output.path.as_bytes())
-            })
+            .late_link
+            .as_ref()
+            .is_some_and(|link| path.within(link.control.as_bytes()))
+            || self
+                .spec
+                .outputs
+                .values()
+                .any(|output| output.path == *path && !output.kind.is_tree())
             || path.within(b"/proc")
             || path.within(b"/dev")
             || path.within(b"/out")
