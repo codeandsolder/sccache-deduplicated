@@ -1,12 +1,12 @@
 //! Bounded build-local verified content spools. The cache owns one reference
 //! per admitted blob; each data handle and in-flight retrieval pins that slot.
 //! Eviction is permitted only when the cache is its sole owner.
-use super::{BlobRef, ContentId, File, Path, PathBuf, Result, Write, lock, rfs};
+use super::{BlobRef, ContentId, ContentLane, File, Path, PathBuf, Result, Write, lock, rfs};
 use anyhow::{Context, ensure};
 use std::{
     collections::BTreeMap,
     os::unix::fs::MetadataExt,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 #[derive(Clone, Copy)]
@@ -45,11 +45,11 @@ impl Limits {
 }
 
 type Key = (ContentId, u64);
+type FetchFlight = tokio::sync::Mutex<()>;
 
 pub(super) struct Spool {
     pub(super) blob: BlobRef,
     file: OnceLock<File>,
-    fetch: Mutex<()>,
 }
 impl Spool {
     pub(super) fn reader(&self) -> Result<&File> {
@@ -125,10 +125,12 @@ pub(super) struct Cache {
     limits: Limits,
     fragment: u64,
     state: Mutex<State>,
+    flights: Mutex<BTreeMap<Key, Weak<FetchFlight>>>,
+    lane: ContentLane,
 }
 
 impl Cache {
-    pub(super) fn new(scratch: &Path, limits: Limits) -> Result<Self> {
+    pub(super) fn new(scratch: &Path, limits: Limits, lane: ContentLane) -> Result<Self> {
         let fragment = rfs::statvfs(scratch)?.f_frsize;
         ensure!(fragment > 0, "invalid spool filesystem fragment size");
         ensure!(
@@ -140,6 +142,8 @@ impl Cache {
             limits,
             fragment,
             state: Mutex::default(),
+            flights: Mutex::default(),
+            lane,
         })
     }
 
@@ -151,6 +155,15 @@ impl Cache {
             .checked_add(1)
             .and_then(|blocks| blocks.checked_mul(self.fragment))
             .context("spool allocation charge overflow")
+    }
+
+    /// Pin only a completed spool. This never waits on the per-content
+    /// fetch lock, allocates a new spool, or initiates a transfer.
+    pub(super) fn ready(&self, blob: BlobRef) -> Result<Option<Arc<Spool>>> {
+        let mut state = lock(&self.state)?;
+        Ok(state
+            .touch((blob.id, blob.size))?
+            .filter(|slot| slot.file.get().is_some()))
     }
 
     fn reserve(&self, blob: BlobRef) -> Result<Arc<Spool>> {
@@ -196,7 +209,6 @@ impl Cache {
         let slot = Arc::new(Spool {
             blob,
             file: OnceLock::new(),
-            fetch: Mutex::new(()),
         });
         state.bytes += charge;
         state.pending_bytes += charge;
@@ -252,33 +264,65 @@ impl Cache {
         Ok(())
     }
 
-    pub(super) fn open(
+    fn flight(&self, blob: BlobRef) -> Result<Arc<FetchFlight>> {
+        let mut flights = lock(&self.flights)?;
+        flights.retain(|_, flight| flight.strong_count() != 0);
+        let entry = flights.entry((blob.id, blob.size)).or_default();
+        if let Some(flight) = entry.upgrade() {
+            return Ok(flight);
+        }
+        let flight = Arc::new(FetchFlight::default());
+        *entry = Arc::downgrade(&flight);
+        drop(flights);
+        Ok(flight)
+    }
+
+    /// Wait for the same content outside the blocking pool. Only the flight
+    /// owner reserves storage and occupies a worker; unrelated blobs can
+    /// make progress even with arbitrarily many aliases of a cold blob.
+    pub(super) async fn open(
+        self: &Arc<Self>,
+        blob: BlobRef,
+        fetch: impl FnOnce(&mut dyn Write) -> Result<()> + Send + 'static,
+    ) -> Result<Arc<Spool>> {
+        if let Some(pin) = self.ready(blob)? {
+            return Ok(pin);
+        }
+        let flight = self.flight(blob)?.lock_owned().await;
+        if let Some(pin) = self.ready(blob)? {
+            return Ok(pin);
+        }
+        let cache = Arc::clone(self);
+        self.lane
+            .run(move || {
+                // Cancellation of the async waiter cannot release the flight
+                // while its blocking retrieval is still writing or verifying.
+                let result = cache.fetch(blob, fetch);
+                drop(flight);
+                result
+            })
+            .await
+    }
+
+    fn fetch(
         &self,
         blob: BlobRef,
         fetch: impl FnOnce(&mut dyn Write) -> Result<()>,
     ) -> Result<Arc<Spool>> {
         let slot = self.reserve(blob)?;
-        let guard = lock(&slot.fetch)?;
-        if slot.file.get().is_none() {
-            let result = (|| {
-                let mut file = tempfile::tempfile_in(&self.scratch)?;
-                let mut verifier = crate::blob_digest::DigestWriter::new(&mut file, blob.size);
-                fetch(&mut verifier)?;
-                blob.verify(verifier.finish()?)?;
-                self.complete(&slot, file)
-            })();
-            if let Err(error) = result {
-                let mut state = lock(&self.state)?;
-                // Other waiters retain the same reservation and may retry.
-                // Otherwise discard the failed key and all of its charges.
-                if Arc::strong_count(&slot) == 2 {
-                    state.remove((blob.id, blob.size));
-                }
-                drop(state);
-                return Err(error);
-            }
+        let result = (|| {
+            let mut file = tempfile::tempfile_in(&self.scratch)?;
+            let mut verifier = crate::blob_digest::DigestWriter::new(&mut file, blob.size);
+            fetch(&mut verifier)?;
+            blob.verify(verifier.finish()?)?;
+            self.complete(&slot, file)
+        })();
+        if let Err(error) = result {
+            // The async flight excludes other fetchers. No incomplete slot
+            // can be pinned by a reader, so failure releases its reservation.
+            lock(&self.state)?.remove((blob.id, blob.size));
+            return Err(error);
         }
-        drop(guard);
         Ok(slot)
     }
 }
@@ -295,49 +339,64 @@ mod tests {
         }
     }
 
-    fn open(cache: &Cache, bytes: &[u8]) -> Result<Arc<Spool>> {
-        cache.open(blob(bytes), |writer| Ok(writer.write_all(bytes)?))
+    async fn open(cache: &Arc<Cache>, bytes: &[u8]) -> Result<Arc<Spool>> {
+        let identity = blob(bytes);
+        let bytes = bytes.to_vec();
+        cache
+            .open(identity, move |writer| Ok(writer.write_all(&bytes)?))
+            .await
     }
 
-    #[test]
-    fn idle_spools_are_evicted_but_pinned_slots_are_not() -> Result<()> {
+    #[tokio::test]
+    async fn idle_spools_are_evicted_but_pinned_slots_are_not() -> Result<()> {
         let scratch = tempfile::tempdir()?;
-        let cache = Cache::new(scratch.path(), Limits::testing(1 << 24, 2))?;
-        let a = open(&cache, b"one")?;
-        let b = open(&cache, b"two")?;
-        let alias = cache.open(blob(b"one"), |_| anyhow::bail!("unexpected second fetch"))?;
+        let cache = Arc::new(Cache::new(
+            scratch.path(),
+            Limits::testing(1 << 24, 2),
+            ContentLane::new(2),
+        )?);
+        let a = open(&cache, b"one").await?;
+        let b = open(&cache, b"two").await?;
+        let alias = cache
+            .open(blob(b"one"), |_| anyhow::bail!("unexpected second fetch"))
+            .await?;
         let mut data = [0; 3];
         alias.reader()?.read_exact_at(&mut data, 0)?;
         assert_eq!(&data, b"one");
-        assert!(open(&cache, b"three").is_err());
+        assert!(open(&cache, b"three").await.is_err());
         drop(b);
-        let c = open(&cache, b"three")?;
-        assert!(open(&cache, b"two").is_err());
+        let c = open(&cache, b"three").await?;
+        assert!(open(&cache, b"two").await.is_err());
         let mut data = [0; 3];
         a.reader()?.read_exact_at(&mut data, 0)?;
         assert_eq!(&data, b"one");
         drop((a, alias, c));
-        let b = open(&cache, b"two")?;
+        let b = open(&cache, b"two").await?;
         let mut bytes = [0; 3];
         b.reader()?.read_exact_at(&mut bytes, 0)?;
         assert_eq!(&bytes, b"two");
-        let d = open(&cache, b"four")?;
+        let d = open(&cache, b"four").await?;
         assert!(
             cache
                 .open(blob(b"five"), |_| panic!(
                     "provider must not run with full pinned cache"
                 ))
+                .await
                 .is_err()
         );
         drop((b, d));
         Ok(())
     }
 
-    #[test]
-    fn oversize_and_failed_fetches_do_not_consume_cache_slots() -> Result<()> {
+    #[tokio::test]
+    async fn oversize_and_failed_fetches_do_not_consume_cache_slots() -> Result<()> {
         let scratch = tempfile::tempdir()?;
         let fragment = rfs::statvfs(scratch.path())?.f_frsize;
-        let cache = Cache::new(scratch.path(), Limits::testing(fragment * 2, 1))?;
+        let cache = Arc::new(Cache::new(
+            scratch.path(),
+            Limits::testing(fragment * 2, 1),
+            ContentLane::new(2),
+        )?);
         let too_large = BlobRef {
             id: ContentId::of(b"oversized"),
             size: fragment + 1,
@@ -347,15 +406,17 @@ mod tests {
                 .open(too_large, |_| panic!(
                     "oversized blob must not reach provider"
                 ))
+                .await
                 .is_err()
         );
         for index in 0..128u32 {
             let bytes = index.to_le_bytes();
             let error = cache
-                .open(blob(&bytes), |writer| {
+                .open(blob(&bytes), move |writer| {
                     writer.write_all(&bytes[..1])?;
                     anyhow::bail!("injected incomplete fetch")
                 })
+                .await
                 .err()
                 .context("incomplete fetch was accepted")?;
             assert!(
@@ -364,7 +425,7 @@ mod tests {
             );
             // Retry the same identity: a partial response must not be cached,
             // and the entire reservation must be available again.
-            let verified = open(&cache, &bytes)?;
+            let verified = open(&cache, &bytes).await?;
             let mut actual = [0; 4];
             verified.reader()?.read_exact_at(&mut actual, 0)?;
             assert_eq!(actual, bytes);
@@ -378,49 +439,128 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn concurrent_aliases_share_one_fetch_and_reservation() -> Result<()> {
+    #[tokio::test]
+    async fn concurrent_aliases_share_one_fetch_and_reservation() -> Result<()> {
         let scratch = tempfile::tempdir()?;
-        let cache = Cache::new(scratch.path(), Limits::testing(1 << 24, 1))?;
-        let fetches = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| -> Result<()> {
-            let jobs = (0..16)
-                .map(|_| {
-                    scope.spawn(|| {
-                        cache.open(blob(b"shared"), |writer| {
+        let cache = Arc::new(Cache::new(
+            scratch.path(),
+            Limits::testing(1 << 24, 1),
+            ContentLane::new(2),
+        )?);
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let jobs = (0..16)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                let fetches = Arc::clone(&fetches);
+                tokio::spawn(async move {
+                    cache
+                        .open(blob(b"shared"), move |writer| {
                             fetches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             writer.write_all(b"shared")?;
                             Ok(())
                         })
-                    })
+                        .await
                 })
-                .collect::<Vec<_>>();
-            let pins = jobs
-                .into_iter()
-                .map(|job| {
-                    job.join()
-                        .map_err(|_| anyhow::anyhow!("spool test reader panicked"))?
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for pin in &pins {
-                let mut bytes = [0; 6];
-                pin.reader()?.read_exact_at(&mut bytes, 0)?;
-                assert_eq!(&bytes, b"shared");
-            }
-            assert!(open(&cache, b"unrelated").is_err());
-            Ok(())
-        })?;
+            })
+            .collect::<Vec<_>>();
+        let mut pins = Vec::new();
+        for job in jobs {
+            pins.push(job.await??);
+        }
+        for pin in &pins {
+            let mut bytes = [0; 6];
+            pin.reader()?.read_exact_at(&mut bytes, 0)?;
+            assert_eq!(&bytes, b"shared");
+        }
+        assert!(open(&cache, b"unrelated").await.is_err());
         assert_eq!(fetches.load(std::sync::atomic::Ordering::Relaxed), 1);
         Ok(())
     }
 
     #[test]
-    fn many_unique_reads_stay_inside_descriptor_budget() -> Result<()> {
+    fn cancelled_alias_flight_leaves_unrelated_fetch_workers_available() -> Result<()> {
+        use std::{
+            future::{Future, poll_fn},
+            task::Poll,
+            time::Duration,
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(2)
+            .enable_time()
+            .build()?;
+        runtime.block_on(async {
+            let scratch = tempfile::tempdir()?;
+            let cache = Arc::new(Cache::new(
+                scratch.path(),
+                Limits::testing(1 << 24, 2),
+                ContentLane::new(2),
+            )?);
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let owner = Arc::clone(&cache);
+            let leader = tokio::spawn(async move {
+                owner
+                    .open(blob(b"shared"), move |writer| {
+                        started
+                            .send(())
+                            .map_err(|()| anyhow::anyhow!("leader startup"))?;
+                        gate.recv()?;
+                        writer.write_all(b"shared")?;
+                        Ok(())
+                    })
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+            // Cancellation must not release a flight while its blocking
+            // provider is still active.
+            leader.abort();
+            let _ = leader.await;
+            let mut aliases = (0..8)
+                .map(|_| {
+                    Box::pin(cache.open(blob(b"shared"), |_| anyhow::bail!("duplicate transfer")))
+                })
+                .collect::<Vec<_>>();
+            // Establish outstanding alias requests before the unrelated
+            // acquisition, rather than relying on thread scheduling order.
+            for alias in &mut aliases {
+                poll_fn(|cx| {
+                    Poll::Ready(match alias.as_mut().poll(cx) {
+                        Poll::Pending => Ok(()),
+                        Poll::Ready(_) => Err(anyhow::anyhow!("alias completed before source")),
+                    })
+                })
+                .await?;
+            }
+            let independent =
+                tokio::time::timeout(Duration::from_secs(5), open(&cache, b"independent")).await;
+            // Release before propagating a timeout, including on regression.
+            release.send(())?;
+            let independent = independent.context("alias waiters starved unrelated fetch")??;
+            let mut actual = [0; 11];
+            independent.reader()?.read_exact_at(&mut actual, 0)?;
+            assert_eq!(&actual, b"independent");
+            for alias in aliases {
+                let pin = tokio::time::timeout(Duration::from_secs(5), alias).await??;
+                let mut actual = [0; 6];
+                pin.reader()?.read_exact_at(&mut actual, 0)?;
+                assert_eq!(&actual, b"shared");
+            }
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn many_unique_reads_stay_inside_descriptor_budget() -> Result<()> {
         let scratch = tempfile::tempdir()?;
-        let cache = Cache::new(scratch.path(), Limits::for_scratch(scratch.path())?)?;
+        let cache = Arc::new(Cache::new(
+            scratch.path(),
+            Limits::for_scratch(scratch.path())?,
+            ContentLane::new(2),
+        )?);
         for index in 0..384u32 {
             let bytes = index.to_le_bytes();
-            let pin = open(&cache, &bytes)?;
+            let pin = open(&cache, &bytes).await?;
             let mut actual = [0; 4];
             pin.reader()?.read_exact_at(&mut actual, 0)?;
             assert_eq!(actual, bytes);
@@ -431,15 +571,16 @@ mod tests {
         for index in 384..512u32 {
             let bytes = index.to_le_bytes();
             let error = cache
-                .open(blob(&bytes), |writer| {
+                .open(blob(&bytes), move |writer| {
                     writer.write_all(&bytes[..1])?;
                     anyhow::bail!("incomplete response")
                 })
+                .await
                 .err()
                 .context("partial response accepted")?;
             assert!(error.to_string().contains("incomplete response"));
         }
-        let verified = open(&cache, b"recovered")?;
+        let verified = open(&cache, b"recovered").await?;
         let mut data = [0; 9];
         verified.reader()?.read_exact_at(&mut data, 0)?;
         assert_eq!(&data, b"recovered");

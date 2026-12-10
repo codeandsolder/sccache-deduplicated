@@ -190,7 +190,7 @@ impl CCompilerImpl for EmbeddedC {
         }
     }
 
-    fn parse_arguments(
+    fn parse_prepared_arguments(
         &self,
         arguments: &[OsString],
         cwd: &Path,

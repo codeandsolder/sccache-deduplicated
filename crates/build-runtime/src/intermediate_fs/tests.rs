@@ -2,24 +2,57 @@ use super::*;
 use std::{
     io::{Read, Write},
     os::fd::AsRawFd,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Condvar,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
 };
 
 struct Content {
     session: Ticket,
     fetches: AtomicUsize,
     unavailable: AtomicBool,
+    gate: Mutex<Option<Arc<FetchGate>>>,
+}
+
+struct FetchGate {
+    only: Option<BlobRef>,
+    started: mpsc::Sender<()>,
+    released: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl FetchGate {
+    fn wait(&self) -> Result<()> {
+        self.started.send(())?;
+        let guard = lock(&self.released)?;
+        drop(
+            self.ready
+                .wait_while(guard, |released| !*released)
+                .map_err(|_| anyhow::anyhow!("fetch gate poisoned"))?,
+        );
+        Ok(())
+    }
+
+    fn release(&self) {
+        if let Ok(mut released) = self.released.lock() {
+            *released = true;
+            self.ready.notify_all();
+        }
+    }
 }
 const GOOD: &[u8] = b"compiled artifact";
 const OTHER: &[u8] = b"other artifact";
 const BAD: &[u8] = b"unavailable artifact";
 const THIRD: &[u8] = b"third artifact";
+const WARM: &[u8] = b"warm artifact";
 const EXECUTABLE: &[u8] = b"#!/bin/sh\nexit 37\n";
 impl IntermediateContent for Content {
     fn authorize(&self, reference: IntermediateReference) -> Result<()> {
         ensure!(reference.session == self.session, "wrong test session");
         ensure!(
-            [GOOD, OTHER, BAD, THIRD, EXECUTABLE]
+            [GOOD, OTHER, BAD, THIRD, EXECUTABLE, WARM]
                 .iter()
                 .any(|bytes| reference.blob == blob(bytes)),
             "unknown test content"
@@ -29,11 +62,17 @@ impl IntermediateContent for Content {
     fn fetch(&self, reference: IntermediateReference, destination: &mut dyn Write) -> Result<()> {
         self.authorize(reference)?;
         self.fetches.fetch_add(1, Ordering::SeqCst);
+        let gate = lock(&self.gate)?.clone();
+        if let Some(gate) = gate
+            && gate.only.is_none_or(|blob| blob == reference.blob)
+        {
+            gate.wait()?;
+        }
         if self.unavailable.load(Ordering::SeqCst) || reference.blob == blob(BAD) {
             destination.write_all(b"partial")?;
             anyhow::bail!("lost test lease");
         }
-        let bytes = [GOOD, OTHER, THIRD, EXECUTABLE]
+        let bytes = [GOOD, OTHER, THIRD, EXECUTABLE, WARM]
             .into_iter()
             .find(|bytes| reference.blob == blob(bytes))
             .context("unknown test content")?;
@@ -41,6 +80,75 @@ impl IntermediateContent for Content {
         Ok(())
     }
 }
+#[test]
+fn queued_remote_content_cannot_starve_local_completion() -> Result<()> {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(3)
+        .enable_time()
+        .build()?;
+    runtime.block_on(async {
+        let lane = ContentLane::new(2);
+        let (started, waiting) = mpsc::channel();
+        let gate = Arc::new(FetchGate {
+            only: None,
+            started,
+            released: Mutex::new(false),
+            ready: Condvar::new(),
+        });
+        let owners = (0..2)
+            .map(|_| {
+                let lane = lane.clone();
+                let gate = Arc::clone(&gate);
+                tokio::spawn(async move { lane.run(move || gate.wait()).await })
+            })
+            .collect::<Vec<_>>();
+        let outcome = async {
+            // Waiting for these two actual blocking operations to start
+            // establishes full remote occupancy, not just a queued task.
+            let wait = tokio::task::spawn_blocking(move || -> Result<()> {
+                for _ in 0..2 {
+                    waiting.recv_timeout(Duration::from_secs(5))?;
+                }
+                Ok(())
+            });
+            wait.await??;
+            let mut queued = (0..8)
+                .map(|_| Box::pin(lane.run(|| Ok(()))))
+                .collect::<Vec<_>>();
+            for request in &mut queued {
+                poll_fn(|cx| {
+                    Poll::Ready(match request.as_mut().poll(cx) {
+                        Poll::Pending => Ok(()),
+                        Poll::Ready(_) => {
+                            Err(anyhow::anyhow!("remote request admitted over limit"))
+                        }
+                    })
+                })
+                .await?;
+            }
+            // The same blocking pool completes a verified inode operation
+            // even while all remote slots are occupied and work is queued.
+            let local =
+                tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| 37))
+                    .await
+                    .context("queued remote work starved local completion")??;
+            assert_eq!(local, 37);
+            drop(queued);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        gate.release();
+        for owner in owners {
+            owner.await??;
+        }
+        outcome
+    })
+}
+
 #[test]
 fn directory_snapshot_handle_survives_concurrent_final_forget() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -229,6 +337,7 @@ fn mount_fixture_with_limits(
         session,
         fetches: AtomicUsize::new(0),
         unavailable: AtomicBool::new(false),
+        gate: Mutex::default(),
     });
     let filesystem = mount_with_limits(
         &mount,
@@ -239,6 +348,176 @@ fn mount_fixture_with_limits(
         limits.map_or_else(|| spool::Limits::for_scratch(&spool), Ok)?,
     )?;
     Ok((scratch, mount, content, filesystem))
+}
+
+#[test]
+#[ignore = "requires a real /dev/fuse mount and fusermount3"]
+fn mounted_local_operations_progress_while_all_content_workers_wait() -> Result<()> {
+    let session = Ticket([29; 32]);
+    let (_scratch, mount, content, filesystem) = mount_fixture(session)?;
+    let inputs = [GOOD, OTHER, THIRD, EXECUTABLE];
+    for (index, bytes) in inputs.iter().enumerate() {
+        publish(&mount.join(format!("pending-{index}")), session, bytes)?;
+    }
+    let metadata_path = mount.join("metadata-only");
+    publish(&metadata_path, session, BAD)?;
+    let warm_path = mount.join("warm");
+    publish(&warm_path, session, WARM)?;
+    let mut warm = File::open(&warm_path)?;
+    let ordinary_path = mount.join("ordinary");
+    fs::write(&ordinary_path, b"local data")?;
+
+    let (started, waiting) = mpsc::channel();
+    let gate = Arc::new(FetchGate {
+        only: None,
+        started,
+        released: Mutex::new(false),
+        ready: Condvar::new(),
+    });
+    *lock(&content.gate)? = Some(Arc::clone(&gate));
+    std::thread::scope(|scope| -> Result<()> {
+        let readers: Vec<_> = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, expected)| {
+                let path = mount.join(format!("pending-{index}"));
+                scope.spawn(move || -> Result<()> {
+                    ensure!(fs::read(path)? == *expected, "incorrect fetched bytes");
+                    Ok(())
+                })
+            })
+            .collect();
+
+        // Establish saturation before attempting an unrelated metadata request.
+        // On the old mount this request cannot be serviced until a fetch finishes.
+        let outcome = (|| -> Result<()> {
+            for _ in inputs {
+                waiting.recv_timeout(Duration::from_secs(10))?;
+            }
+            let (send, receive) = mpsc::channel();
+            let mount = &mount;
+            let metadata_path = &metadata_path;
+            let warm_path = &warm_path;
+            let ordinary_path = &ordinary_path;
+            scope.spawn(move || {
+                let result = (|| -> Result<()> {
+                    ensure!(fs::metadata(metadata_path)?.len() == BAD.len() as u64);
+                    let pinned = crate::PinnedInput::open(metadata_path, false)?;
+                    ensure!(
+                        intermediate_reference(&pinned)?
+                            .context("missing reference")?
+                            .blob
+                            == blob(BAD)
+                    );
+                    ensure!(intermediate_session(mount)? == Some(session));
+                    // Even the inode of a blocked open remains inspectable.
+                    let pending = mount.join("pending-0");
+                    let pinned = crate::PinnedInput::open(&pending, false)?;
+                    ensure!(
+                        intermediate_reference(&pinned)?
+                            .context("missing pending reference")?
+                            .blob
+                            == blob(GOOD)
+                    );
+                    let mut bytes = Vec::new();
+                    warm.read_to_end(&mut bytes)?;
+                    ensure!(bytes == WARM);
+                    ensure!(fs::read(warm_path)? == WARM);
+                    ensure!(fs::read(ordinary_path)? == b"local data");
+                    fs::write(ordinary_path, b"updated local data")?;
+                    let new = mount.join("new");
+                    fs::write(&new, b"new data")?;
+                    ensure!(fs::read(&new)? == b"new data");
+                    ensure!(fs::read(ordinary_path)? == b"updated local data");
+                    Ok(())
+                })();
+                let _ = send.send(result);
+            });
+            receive
+                .recv_timeout(Duration::from_secs(5))
+                .context("local operations starved by retained content retrieval")??;
+            Ok(())
+        })();
+        // Always release the gate before joining, even when the regression fails.
+        gate.release();
+        for reader in readers {
+            reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("reader panicked"))??;
+        }
+        outcome
+    })?;
+    assert_eq!(content.fetches.load(Ordering::SeqCst), inputs.len() + 1);
+    drop(filesystem);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a real /dev/fuse mount and fusermount3"]
+fn mounted_cold_aliases_do_not_starve_unrelated_cold_reads() -> Result<()> {
+    let session = Ticket([30; 32]);
+    let (_scratch, mount, content, filesystem) = mount_fixture(session)?;
+    for index in 0..12 {
+        publish(&mount.join(format!("alias-{index}")), session, GOOD)?;
+    }
+    let other = mount.join("independent");
+    publish(&other, session, OTHER)?;
+    let (started, waiting) = mpsc::channel();
+    let gate = Arc::new(FetchGate {
+        only: Some(blob(GOOD)),
+        started,
+        released: Mutex::new(false),
+        ready: Condvar::new(),
+    });
+    *lock(&content.gate)? = Some(Arc::clone(&gate));
+    std::thread::scope(|scope| -> Result<()> {
+        let first = mount.join("alias-0");
+        let mut readers = vec![scope.spawn(move || -> Result<()> {
+            ensure!(fs::read(first)? == GOOD);
+            Ok(())
+        })];
+        let outcome = (|| -> Result<()> {
+            waiting.recv_timeout(Duration::from_secs(5))?;
+            let (started, waiting) = mpsc::channel();
+            for index in 1..12 {
+                let path = mount.join(format!("alias-{index}"));
+                let started = started.clone();
+                readers.push(scope.spawn(move || -> Result<()> {
+                    started.send(())?;
+                    ensure!(fs::read(path)? == GOOD);
+                    Ok(())
+                }));
+            }
+            drop(started);
+            for _ in 1..12 {
+                waiting.recv_timeout(Duration::from_secs(5))?;
+            }
+            let (done, receive) = mpsc::channel();
+            scope.spawn(move || {
+                let result = fs::read(other)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|bytes| {
+                        ensure!(bytes == OTHER);
+                        Ok(())
+                    });
+                let _ = done.send(result);
+            });
+            receive
+                .recv_timeout(Duration::from_secs(5))
+                .context("unrelated cold read starved behind aliases")??;
+            Ok(())
+        })();
+        gate.release();
+        for reader in readers {
+            reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("alias reader panicked"))??;
+        }
+        outcome
+    })?;
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 2);
+    drop(filesystem);
+    Ok(())
 }
 
 #[test]

@@ -42,6 +42,36 @@ objects whose physical and logical lengths coincide, so pre-existing
 cross-encoding false hits are discarded individually. Older binaries cannot
 reopen the new path layout.
 
+### Resident content verification
+
+A resident CAS inode must be a regular, owner-controlled, nonwritable file.
+Newly observed inode versions are verified against the logical BLAKE3 identity,
+including raw archives, uncompressed container chunks and compressed chunks.
+The opened descriptor is checked before and after verification; a mismatch is
+a normal missing-content observation that permits verified replacement. Real
+filesystem, resource and index failures remain errors.
+
+Successful mature-version observations are reused by a bounded, per-store
+memo and a durable verification index. The observation identifies the exact
+inode, timestamps, size, mode, owner, link count, logical identity and physical
+encoding. Concurrent misses for one identity share a verification slot;
+unrelated identities do not wait for its digest. The index is checkpointed
+in bounded batches during maintenance, on large cold scans, and on orderly
+shutdown, not by a synchronous write on every cache hit. GC removes durable
+observations with the corresponding content. A hardlink or replacement that
+changes the inode version requires another verification.
+
+The shared three-second metadata race window also applies to resident
+objects: a fresh observation is checked for its current open only and is
+never retained as an attestation that can age into a hit. Unattested objects
+and newly changed versions incur a full logical hash; ordinary mature hits
+do not decompress or rehash payloads solely for verification. The local
+storage contract still assumes reliable inode change reporting, quiescent
+owner-controlled immutable inodes during consumption and filesystem data
+integrity (for example, ZFS block checksums). The metadata certificate is
+not protection against a privileged concurrent writer or silent changes
+that bypass filesystem integrity and metadata reporting.
+
 BLAKE3-256 is the existing identity format, not a configurable algorithm.
 The considered XXH3-128 and GxHash-128 alternatives hash warm memory faster,
 but bulk hash throughput is not the observed import bottleneck, and their use
@@ -1045,7 +1075,15 @@ identity. A full original may contain more files than a specific build
 uses. Enable retained originals only for packages intended to be shared
 with all workers on this authenticated private fleet. Retention adds the
 compressed original's physical storage expense on the provisioning peer; it
-is optional and governs new ingestion. Recreate earlier draft stores
+is optional and governs new ingestion. An archive-delivery lease pins package
+provenance and the original independently of expanded-file availability.
+Missing or corrupt expanded files make package lookup a repairable miss,
+but do not prevent delivery of a verified original. Missing or corrupt
+originals are omitted from retained routes while verified upstream origins
+remain eligible. A retaining lookup requires both the expanded tree and the
+original; a non-retaining lookup requires only the expanded tree. Re-import
+repairs any previously retained original without duplicating package
+references or discarding provenance. Recreate earlier draft stores
 because the package index layout has changed.
 
 ### Direct upstream acquisition
@@ -1819,6 +1857,20 @@ read through an mmap. Identity-only descriptor probes do not open file data.
 Mutable operations detach from the immutable content, preserving hardlinks
 and ordinary file metadata; truncation need not read the old bytes. Multiple
 local reads share one verified private anonymous spool per content identity.
+Cold retrieval is dispatched separately from local inode operations. Network
+waits do not hold inode mutation locks; content is revalidated against the
+current reference before the operation completes. Local metadata, ordinary
+files and already verified data remain accessible while content workers wait.
+Cold aliases of the same immutable identity wait outside the blocking pool,
+leaving worker capacity for independent content. The flight remains owned by
+the actual retrieval until verification completes, even if its initiating
+request is cancelled. Remote admission is bounded before queueing blocking
+jobs, so queued transfers cannot consume the worker reserved for completion
+of already retrieved content.
+The daemon coalesces verified exact-content retrievals across independently
+authorized retention sessions, including overlapping IPC readers. The shared
+backing descriptor is held only by live transfers and consumers, not by an
+idle secondary client CAS.
 Data handles (including kernel-retained mmap handles) and in-progress retrieval
 pin the spool; idle spools can be evicted in least-recently-used order.
 The mount budgets uncompressed allocation charges (rounded to filesystem
