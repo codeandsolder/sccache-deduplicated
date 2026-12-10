@@ -36,7 +36,7 @@ pub enum LookupKind {
     Open {
         flags: u64,
         resolve: u64,
-        /// Canonical dirfd used by openat2's `IN_ROOT`/`BENEATH` lookup.
+        /// Canonical starting dirfd for scoped or relative NO_XDEV lookup.
         boundary: Option<crate::BuildPath>,
         /// The unrebased operand was absolute. BENEATH rejects it even
         /// when its spelling happens to be inside the descriptor root.
@@ -157,6 +157,19 @@ pub struct RuntimeReceipt {
 }
 
 impl RuntimeReceipt {
+    /// Whether a lookup depended on the execution's mount boundaries.
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    #[must_use = "mount-sensitive receipts require a layout identity"]
+    pub fn observes_mount_crossing(&self) -> bool {
+        self.observations.iter().any(|observation| {
+            matches!(
+                observation,
+                RuntimeObservation::Lookup { kind: LookupKind::Open { resolve, .. }, .. }
+                    if resolve & libc::RESOLVE_NO_XDEV != 0
+            )
+        })
+    }
+
     fn validate_private_mounts(&self) -> Result<()> {
         for (path, manifest) in &self.private_mounts {
             ensure!(

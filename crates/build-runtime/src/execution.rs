@@ -728,64 +728,19 @@ fn require_directory(tree: &TreeLease, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn output_parent(path: &BuildPath) -> Result<BuildPath> {
-    let parent = host_path(path.as_bytes())
-        .parent()
-        .context("output parent missing")?;
-    BuildPath::new(parent.as_os_str().as_bytes().to_vec())
-}
-
 fn writable_locations(
     spec: &ExecutionSpec,
     leases: &BTreeMap<BuildPath, Arc<TreeLease>>,
 ) -> Result<BTreeSet<BuildPath>> {
-    let tmp = BuildPath::new(b"/tmp".to_vec())?;
-    let mut writable = BTreeSet::from([tmp]);
-    for path in &spec.scratch {
-        let (mount, tree) = backing(leases, path)?;
-        require_directory(tree, relative(path, mount)?)?;
-        writable.insert(path.clone());
-    }
-    for output in spec.outputs.values() {
-        let (mount, tree) = backing(leases, &output.path)?;
-        let path = relative(&output.path, mount)?;
-        let existing = if path.as_os_str().is_empty() {
-            ensure!(
-                output.kind.is_tree(),
-                "file output cannot replace a mount root"
-            );
-            true
-        } else {
-            let parent = path
-                .parent()
-                .context("output cannot replace a mount root")?;
-            require_directory(tree, parent)?;
-            tree.manifest()
-                .entries
-                .contains_key(&TreePath::new(path.as_os_str().as_bytes().to_vec())?)
-        };
-        if existing {
-            ensure!(
-                output.kind.is_tree(),
-                "declared file output already exists in immutable input"
-            );
-            require_directory(tree, path)?;
-            writable.insert(output.path.clone());
-        } else {
-            writable.insert(output_parent(&output.path)?);
-        }
-    }
-    // Remove redundant nested bindings only within the same backing tree.
-    let mut result = BTreeSet::new();
-    for path in &writable {
-        let (mount, _) = backing(leases, path)?;
-        if !result.iter().any(|parent: &BuildPath| {
-            path.within(parent.as_bytes()) && parent.within(mount.as_bytes())
-        }) {
-            result.insert(path.clone());
-        }
-    }
-    Ok(result)
+    let root = BuildPath::new(b"/".to_vec())?;
+    let manifest = leases.get(&root).context("missing native root")?.manifest();
+    let mounts = leases
+        .iter()
+        .filter(|(path, _)| **path != root)
+        .map(|(path, lease)| (path.clone(), lease.manifest()))
+        .collect();
+    crate::runtime_receipt::namespace::ManifestNamespace::new(manifest, mounts)?
+        .writable_locations(spec)
 }
 
 fn capture_locations(

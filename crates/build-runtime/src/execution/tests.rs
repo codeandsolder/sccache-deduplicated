@@ -2679,7 +2679,7 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
     spec.command.arguments.clear();
     spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     let leases = acquire_execution_inputs(&spec, &store)?;
-    let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+    let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?.with_execution_layout(&spec)?;
     let result = execute_observed(
         &spec,
         &store,
@@ -2692,7 +2692,11 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
             metadata_limit: 8 << 20,
             linker: None,
             approve: &mut |status, receipt, _| {
-                ensure!(status.success(), "descriptor fixture failed: {status}");
+                ensure!(
+                    status.success(),
+                    "descriptor and mount fixture failed: {status}"
+                );
+                assert!(receipt.observes_mount_crossing());
                 let mut caller = Caller::default();
                 let validation = reconcile(
                     &ns,

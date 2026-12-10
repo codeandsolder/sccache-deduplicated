@@ -858,6 +858,7 @@ fn runtime_evidence(
     topology: &BTreeSet<BuildPath>,
     negative: crate::build_runtime::ContentId,
     live_links: &[crate::build_runtime::ContentId],
+    mount_layout: Option<ContentId>,
 ) -> Result<crate::build_runtime::ContentId> {
     use bincode::Options as _;
     let mut content = content
@@ -904,6 +905,10 @@ fn runtime_evidence(
     let mut digest = crate::util::CompilerKeyHasher::new();
     digest.delimiter(b"native-observed-runtime-closure-v4");
     digest.update(negative.as_bytes());
+    if let Some(layout) = mount_layout {
+        digest.delimiter(b"observed-mount-layout");
+        digest.update(layout.as_bytes());
+    }
     digest.update(&sccache_binary_codec::encoding().serialize(&(root.root, entries, live_links))?);
     Ok(digest.finish())
 }
@@ -1031,22 +1036,27 @@ fn extend_discovered_inputs(
     Ok(DependencyDecision::Retry)
 }
 
-pub(super) fn resolve(
-    plan: &mut CompilerPlan,
-    native: Option<&NativePreparation>,
-    receipt: &RuntimeReceipt,
-) -> Result<DependencyDecision> {
-    let (mut root, members, response_entries) = receipt_namespace(plan)?;
-    let namespace = manifest_namespace(plan, &root)?;
-    let mut capture = Capture::new(plan);
+fn authorized_private_mounts(spec: &ExecutionSpec) -> Result<BTreeSet<BuildPath>> {
     let mut private_mounts = BTreeSet::new();
-    if plan.spec.rust_incremental_family()?.is_some() {
+    if spec.rust_incremental_family()?.is_some() {
         private_mounts.insert(BuildPath::new(
             crate::build_runtime::RUST_INCREMENTAL_DIRECTORY
                 .as_bytes()
                 .to_vec(),
         )?);
     }
+    Ok(private_mounts)
+}
+
+pub(super) fn resolve(
+    plan: &mut CompilerPlan,
+    native: Option<&NativePreparation>,
+    receipt: &RuntimeReceipt,
+) -> Result<DependencyDecision> {
+    let (mut root, members, response_entries) = receipt_namespace(plan)?;
+    let namespace = manifest_namespace(plan, &root)?.with_execution_layout(&plan.spec)?;
+    let mut capture = Capture::new(plan);
+    let private_mounts = authorized_private_mounts(&plan.spec)?;
     // A warm compiler can skip reads entirely. Independently replay the cold
     // attempt in a fresh overlay, retaining its dependencies alongside the
     // actual warm observations. Never replay mutations into the warm overlay.
@@ -1089,6 +1099,10 @@ pub(super) fn resolve(
         let used_metadata = std::mem::take(&mut capture.used_metadata);
         let used_topology = std::mem::take(&mut capture.used_topology);
         drop(capture);
+        let mount_layout = (receipt.observes_mount_crossing()
+            || retained.is_some_and(|prior| prior.proof.replay.receipt.observes_mount_crossing()))
+        .then(|| namespace.mount_layout_identity())
+        .transpose()?;
         for path in &response_entries {
             root.entries.remove(path);
         }
@@ -1101,6 +1115,7 @@ pub(super) fn resolve(
             retained.map_or(plan.runtime_link_contexts.as_slice(), |prior| {
                 prior.link_contexts.as_slice()
             }),
+            mount_layout,
         )?;
         // Metadata observations require the actual file attributes on the
         // next attempt, not a zero-size directory membership marker.
@@ -1166,7 +1181,7 @@ mod tests {
         };
         let negative = ContentId::of(b"absence");
         let key = |root: &TreeManifest, negative| {
-            runtime_evidence(root, &content, &metadata, &topology, negative, &[])
+            runtime_evidence(root, &content, &metadata, &topology, negative, &[], None)
         };
         let before = key(&root, negative)?;
         root.entries.insert(

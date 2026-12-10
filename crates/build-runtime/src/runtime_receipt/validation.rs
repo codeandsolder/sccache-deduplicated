@@ -85,6 +85,7 @@ struct DirectoryStream {
 
 struct Reconciliation<'a, C> {
     overlay: RuntimeOverlay<'a>,
+    mount_points: &'a BTreeSet<BuildPath>,
     caller: &'a mut C,
     discovered: BTreeMap<BuildPath, CallerEntry>,
     members: &'a BTreeSet<BuildPath>,
@@ -435,7 +436,11 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         kind: &LookupKind,
         outcome: &LookupOutcome,
     ) -> Result<()> {
-        let policy = lookup_policy(kind)?;
+        let mut policy = lookup_policy(kind)?;
+        if matches!(kind, LookupKind::Open { resolve, .. } if resolve & libc::RESOLVE_NO_XDEV != 0)
+        {
+            policy.mount_points = Some(self.mount_points);
+        }
         let creation =
             matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0);
         let observed = self.lookup_with_creation(path, policy, creation)?;
@@ -797,7 +802,8 @@ pub(crate) fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
                     | libc::RESOLVE_BENEATH
                     | libc::RESOLVE_NO_SYMLINKS
                     | libc::RESOLVE_NO_MAGICLINKS
-                    | libc::RESOLVE_CACHED)
+                    | libc::RESOLVE_CACHED
+                    | libc::RESOLVE_NO_XDEV)
                 == 0,
             "unmodeled openat2 resolution policy"
         );
@@ -812,7 +818,15 @@ pub(crate) fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
             } else {
                 Boundary::Beneath(path)
             }),
-            None if resolve & (libc::RESOLVE_IN_ROOT | libc::RESOLVE_BENEATH) == 0 => None,
+            Some(path) if resolve & libc::RESOLVE_NO_XDEV != 0 && !absolute_operand => {
+                policy.start = Some(path);
+                None
+            }
+            None if resolve & (libc::RESOLVE_IN_ROOT | libc::RESOLVE_BENEATH) == 0
+                && (resolve & libc::RESOLVE_NO_XDEV == 0 || *absolute_operand) =>
+            {
+                None
+            }
             _ => anyhow::bail!("invalid openat2 boundary"),
         };
     }
@@ -947,6 +961,7 @@ pub fn reconcile<'a>(
     overlay.mount_private(&receipt.private_mounts)?;
     let mut replay = Reconciliation {
         overlay,
+        mount_points: namespace.mount_points(),
         caller,
         discovered: BTreeMap::new(),
         members,

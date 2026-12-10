@@ -159,7 +159,7 @@ fn openat2_path(
     path: PathArgument,
     resolve: u64,
 ) -> Result<(Option<PathBuf>, Option<BuildPath>, bool)> {
-    if resolve & (libc::RESOLVE_IN_ROOT | libc::RESOLVE_BENEATH) == 0 {
+    if resolve & (libc::RESOLVE_IN_ROOT | libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV) == 0 {
         return Ok((path.resolve(pid)?, None, false));
     }
     let PathArgument::Name { dir, address } = path else {
@@ -167,6 +167,9 @@ fn openat2_path(
     };
     let name = super::read_path(pid, address)?;
     let absolute_operand = name.is_absolute();
+    if absolute_operand && resolve & (libc::RESOLVE_IN_ROOT | libc::RESOLVE_BENEATH) == 0 {
+        return Ok((Some(name), None, true));
+    }
     let base = directory_descriptor(pid, dir)?;
     let boundary = BuildPath::new(base.as_os_str().as_bytes().to_vec())?;
     let path = if resolve & libc::RESOLVE_IN_ROOT != 0 && name.is_absolute() {

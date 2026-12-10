@@ -6,14 +6,14 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Bound::{Excluded, Included, Unbounded},
 };
 
 use anyhow::{Context, Result, ensure};
 
 use super::ObservedPath;
-use crate::{BuildPath, TreeEntry, TreeManifest, TreeMetadata};
+use crate::{BuildPath, ExecutionSpec, TreeEntry, TreeManifest, TreeMetadata};
 
 /// The admitted immutable object reached by a lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +109,11 @@ pub enum Boundary<'a> {
 pub struct ResolutionPolicy<'a> {
     pub follow_final: bool,
     pub boundary: Option<Boundary<'a>>,
+    /// The kernel begins relative lookup at this already-open directory,
+    /// without traversing its ancestors from the namespace root.
+    pub start: Option<&'a BuildPath>,
+    /// Exact mount points when crossing mounts is forbidden.
+    pub mount_points: Option<&'a BTreeSet<BuildPath>>,
     pub no_symlinks: bool,
     pub no_magic_links: bool,
 }
@@ -119,6 +124,8 @@ impl ResolutionPolicy<'_> {
         Self {
             follow_final,
             boundary: None,
+            start: None,
+            mount_points: None,
             no_symlinks: false,
             no_magic_links: false,
         }
@@ -132,6 +139,7 @@ impl ResolutionPolicy<'_> {
 pub struct ManifestNamespace<'a> {
     root: &'a TreeManifest,
     mounts: BTreeMap<BuildPath, &'a TreeManifest>,
+    mount_points: BTreeSet<BuildPath>,
 }
 
 impl<'a> ManifestNamespace<'a> {
@@ -162,7 +170,106 @@ impl<'a> ManifestNamespace<'a> {
                 "mount point is not an immutable directory"
             );
         }
-        Ok(Self { root, mounts })
+        let mut mount_points = mounts.keys().cloned().collect::<BTreeSet<_>>();
+        // Bubblewrap creates new proc/dev mounts after binding the CAS root.
+        // Each supplied character device is itself a bind mount.
+        for point in [
+            b"/proc".as_slice(),
+            b"/dev",
+            b"/dev/pts",
+            b"/dev/null",
+            b"/dev/zero",
+            b"/dev/full",
+            b"/dev/random",
+            b"/dev/urandom",
+            b"/dev/tty",
+            b"/tmp",
+        ] {
+            mount_points.insert(BuildPath::new(point.to_vec())?);
+        }
+        Ok(Self {
+            root,
+            mounts,
+            mount_points,
+        })
+    }
+
+    /// Compute the worker's writable bind destinations, from exactly the
+    /// same admitted manifests used for replay. Nested bindings are redundant
+    /// only when both paths belong to the same immutable backing tree.
+    ///
+    /// # Errors
+    /// A declared scratch or output has an invalid immutable destination.
+    pub fn writable_locations(&self, spec: &ExecutionSpec) -> Result<BTreeSet<BuildPath>> {
+        let mut writable = BTreeSet::from([BuildPath::new(b"/tmp".to_vec())?]);
+        let require_directory = |path: &BuildPath| -> Result<()> {
+            ensure!(
+                self.object_at(path)?
+                    .is_some_and(ManifestObject::is_directory),
+                "native directory is not declared: {path:?}"
+            );
+            Ok(())
+        };
+        for path in &spec.scratch {
+            require_directory(path)?;
+            writable.insert(path.clone());
+        }
+        for output in spec.outputs.values() {
+            if self.object_at(&output.path)?.is_some() {
+                ensure!(
+                    output.kind.is_tree(),
+                    "declared file output already exists in immutable input"
+                );
+                require_directory(&output.path)?;
+                writable.insert(output.path.clone());
+            } else {
+                let parent = parent(&output.path)?;
+                require_directory(&parent)?;
+                writable.insert(parent);
+            }
+        }
+        let mut result = BTreeSet::new();
+        for path in writable {
+            let mount = self.location(&path).1;
+            if !result.iter().any(|point: &BuildPath| {
+                path.within(point.as_bytes()) && point.as_bytes().len() >= mount
+            }) {
+                result.insert(path);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Include private writable and incremental mounts in replay geometry.
+    ///
+    /// # Errors
+    /// The execution declaration cannot be mounted.
+    pub fn with_execution_layout(mut self, spec: &ExecutionSpec) -> Result<Self> {
+        let writable = self.writable_locations(spec)?;
+        self.mount_points.extend(writable);
+        if spec.rust_incremental_family()?.is_some() {
+            self.mount_points.insert(BuildPath::new(
+                crate::RUST_INCREMENTAL_DIRECTORY.as_bytes().to_vec(),
+            )?);
+        }
+        Ok(self)
+    }
+
+    /// Identify the mount boundaries available to mount-sensitive lookups.
+    /// This deliberately excludes host mount IDs and backing paths.
+    ///
+    /// # Errors
+    /// The mount geometry cannot be serialized.
+    pub fn mount_layout_identity(&self) -> Result<crate::ContentId> {
+        Ok(crate::ContentId(crate::identity::typed_digest(
+            b"native-runtime-mount-layout-v1\0",
+            &self.mount_points,
+        )?))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub(super) const fn mount_points(&self) -> &BTreeSet<BuildPath> {
+        &self.mount_points
     }
 
     fn location(&self, path: &BuildPath) -> (&'a TreeManifest, usize) {
@@ -330,23 +437,13 @@ pub fn resolve_path_with_parent<T: NamespaceEntry>(
         }
         None => &root,
     };
-    let Some(relative) = path.as_bytes().strip_prefix(boundary.as_bytes()) else {
-        return Ok(failed(
-            boundary.clone(),
-            LookupFailure::BoundaryEscape,
-            false,
-        ));
+    let start = policy.start.unwrap_or(boundary);
+    let Some(relative) = relative_to(path, start).filter(|_| start.within(boundary.as_bytes()))
+    else {
+        return Ok(failed(start.clone(), LookupFailure::BoundaryEscape, false));
     };
-    if boundary.as_bytes() != b"/" && !relative.is_empty() && !relative.starts_with(b"/") {
-        return Ok(failed(
-            boundary.clone(),
-            LookupFailure::BoundaryEscape,
-            false,
-        ));
-    }
-    let relative = relative.strip_prefix(b"/").unwrap_or(relative);
     let mut pending = VecDeque::from_iter(relative.split(|byte| *byte == b'/').map(Cow::Borrowed));
-    let mut current = boundary.clone();
+    let mut current = start.clone();
     let mut object = object_at(&current, None)?.context("missing namespace traversal root")?;
     let mut followed = 0;
     while let Some(component) = pending.pop_front() {
@@ -364,19 +461,26 @@ pub fn resolve_path_with_parent<T: NamespaceEntry>(
                 }
                 let previous = current;
                 current = parent(&previous)?;
+                if crosses_mount(policy, &previous, &current) {
+                    return Ok(failed(current, LookupFailure::BoundaryEscape, false));
+                }
                 object =
                     object_at(&current, Some(&previous))?.context("missing namespace parent")?;
                 continue;
             }
             _ => {}
         }
-        current = child(&current, &component)?;
+        let previous = current;
+        current = child(&previous, &component)?;
         if component.len() > 255 {
             return Ok(failed(current, LookupFailure::NameTooLong, false));
         }
         let Some(found) = object_at(&current, None)? else {
             return Ok(failed(current, LookupFailure::Absent, pending.is_empty()));
         };
+        if crosses_mount(policy, &previous, &current) {
+            return Ok(failed(current, LookupFailure::BoundaryEscape, false));
+        }
         if let Some(target) = found.symlink_target()
             && (policy.follow_final || !pending.is_empty())
         {
@@ -387,12 +491,32 @@ pub fn resolve_path_with_parent<T: NamespaceEntry>(
             {
                 return Ok(failed(current, LookupFailure::SymlinkLoop, false));
             }
+            if policy.mount_points.is_some() && found.is_magic_link() {
+                let target_path = BuildPath::new(target.to_vec()).ok();
+                if target_path
+                    .as_ref()
+                    .is_none_or(|target| crosses_mount(policy, &current, target))
+                {
+                    return Ok(failed(current, LookupFailure::BoundaryEscape, false));
+                }
+                if let Some(referent) = found.direct_target() {
+                    object = referent;
+                } else {
+                    current = target_path.context("missing kernel magic link target")?;
+                    object =
+                        object_at(&current, None)?.context("missing kernel magic link inode")?;
+                }
+                continue;
+            }
             if let Some(referent) = found.direct_target() {
                 object = referent;
                 continue;
             }
             current = if target.starts_with(b"/") {
                 if matches!(policy.boundary, Some(Boundary::Beneath(_))) {
+                    return Ok(failed(current, LookupFailure::BoundaryEscape, false));
+                }
+                if crosses_mount(policy, &current, boundary) {
                     return Ok(failed(current, LookupFailure::BoundaryEscape, false));
                 }
                 boundary.clone()
@@ -411,6 +535,27 @@ pub fn resolve_path_with_parent<T: NamespaceEntry>(
         path: current,
         object,
     })
+}
+
+fn relative_to<'a>(path: &'a ObservedPath, start: &BuildPath) -> Option<&'a [u8]> {
+    let relative = path.as_bytes().strip_prefix(start.as_bytes())?;
+    if start.as_bytes() != b"/" && !relative.is_empty() && !relative.starts_with(b"/") {
+        return None;
+    }
+    Some(relative.strip_prefix(b"/").unwrap_or(relative))
+}
+
+fn crosses_mount(policy: ResolutionPolicy<'_>, from: &BuildPath, to: &BuildPath) -> bool {
+    let Some(points) = policy.mount_points else {
+        return false;
+    };
+    let mount = |path: &BuildPath| {
+        points
+            .iter()
+            .filter(|point| path.within(point.as_bytes()))
+            .max_by_key(|point| point.as_bytes().len())
+    };
+    mount(from) != mount(to)
 }
 
 pub(super) fn parent(path: &BuildPath) -> Result<BuildPath> {
