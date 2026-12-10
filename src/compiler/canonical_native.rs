@@ -118,6 +118,16 @@ impl NativeSourcePaths {
         version: Option<&str>,
         args: &ParsedArguments,
     ) -> Option<Self> {
+        Self::discover_cargo(env, kind, version, args, false)
+    }
+
+    fn discover_cargo(
+        env: &[(OsString, OsString)],
+        kind: CCompilerKind,
+        version: Option<&str>,
+        args: &ParsedArguments,
+        allow_projection: bool,
+    ) -> Option<Self> {
         if !cfg!(target_os = "linux")
             || !supports_file_prefix_map(kind, version)
             || args.profile_generate
@@ -162,7 +172,7 @@ impl NativeSourcePaths {
         // Per-package OUT_DIR is the most specific stable identity, including
         // generated sources copied there by a build script. It deliberately
         // does not contain Cargo's package/build fingerprint directory.
-        paths.add(&out, "/__sccache/cargo/out");
+        paths.add(&out, "/__sccache/cargo/out", allow_projection);
         if paths.maps.is_empty() {
             return None;
         }
@@ -170,21 +180,29 @@ impl NativeSourcePaths {
         if let Some(intermediate) =
             target_root_from_out_dir_path(&out, target.as_deref().map(Path::as_os_str))
         {
-            paths.add(&intermediate, "/__sccache/cargo/intermediate");
+            paths.add(
+                &intermediate,
+                "/__sccache/cargo/intermediate",
+                allow_projection,
+            );
         }
         if let Some(target) = env_value(env, "SCCACHE_CANONICAL_TARGET_ROOT")
             .or_else(|| env_value(env, "CARGO_TARGET_DIR"))
         {
-            paths.add(&target, "/__sccache/cargo/target");
+            paths.add(&target, "/__sccache/cargo/target", allow_projection);
         }
         if let Some(manifest) = env_value(env, "CARGO_MANIFEST_DIR") {
-            paths.add(&manifest, "/__sccache/cargo/package");
+            paths.add(&manifest, "/__sccache/cargo/package", allow_projection);
         }
         if let Some(registry) = env_value(env, "EPHEMERAL_CARGO_REGISTRY_SRC") {
-            paths.add(&registry, "/__sccache/cargo/registry");
+            paths.add(&registry, "/__sccache/cargo/registry", allow_projection);
         }
         if let Some(home) = env_value(env, "CARGO_HOME") {
-            paths.add(&home.join("registry/src"), "/__sccache/cargo/registry");
+            paths.add(
+                &home.join("registry/src"),
+                "/__sccache/cargo/registry",
+                allow_projection,
+            );
         }
         paths.maps.sort_by_key(|map| map.physical.len());
         Some(paths)
@@ -205,9 +223,9 @@ impl NativeSourcePaths {
         if observes_invocation(args) {
             return None;
         }
-        if let Some(mut paths) = Self::discover(env, kind, version, args) {
+        if let Some(mut paths) = Self::discover_cargo(env, kind, version, args, true) {
             if let Some(probe) = cmake_probe_root(cwd) {
-                paths.add(probe, "/__sccache/cargo/probe");
+                paths.add(probe, "/__sccache/cargo/probe", true);
                 paths.maps.sort_by_key(|map| map.physical.len());
             }
             return Some(paths);
@@ -262,7 +280,7 @@ impl NativeSourcePaths {
             }
         }
         for (index, root) in roots.into_iter().enumerate() {
-            paths.add(root, &format!("/__sccache/native/source/{index}"));
+            paths.add(root, &format!("/__sccache/native/source/{index}"), true);
         }
         let input = cwd.join(&args.input);
         // Relative operands already describe their source geometry in the
@@ -273,12 +291,12 @@ impl NativeSourcePaths {
             && !paths.covers(&input)
             && let Some(root) = input.parent().and_then(workspace_root)
         {
-            paths.add(root, "/__sccache/native/workspace");
+            paths.add(root, "/__sccache/native/workspace", true);
         }
         if let Some(probe) = cmake_probe_root(cwd) {
-            paths.add(probe, "/__sccache/native/probe");
+            paths.add(probe, "/__sccache/native/probe", true);
         } else if !paths.covers(cwd) && project_coordinate(cwd) {
-            paths.add(cwd, "/__sccache/native/build");
+            paths.add(cwd, "/__sccache/native/build", true);
         }
         // A standalone absolute source outside the build directory still
         // has a typed source root; never remap installed system namespaces.
@@ -286,7 +304,7 @@ impl NativeSourcePaths {
             && input.is_file()
             && let Some(parent) = input.parent().filter(|root| project_coordinate(root))
         {
-            paths.add(parent, "/__sccache/native/source");
+            paths.add(parent, "/__sccache/native/source", true);
         }
         paths.maps.sort_by_key(|map| map.physical.len());
         (!paths.maps.is_empty()).then_some(paths)
@@ -327,7 +345,7 @@ impl NativeSourcePaths {
         }
     }
 
-    fn add(&mut self, path: &Path, canonical: &str) {
+    fn add(&mut self, path: &Path, canonical: &str, allow_projection: bool) {
         if !path.is_absolute() || path == Path::new("/") {
             return;
         }
@@ -336,12 +354,11 @@ impl NativeSourcePaths {
             let Some(physical) = alias.to_str() else {
                 continue;
             };
-            // The source operand must be representable by the actual
-            // debug-producing stage. Escaping belongs to linemarker
-            // serialization, not to the compiler option itself.
-            if (PrefixMapDialect::debug(self.kind, self.language)
-                != Some(PrefixMapDialect::LastEquals)
-                && physical.contains('='))
+            // The logical source coordinate and the compiler's option
+            // grammar are separate contracts. Native source replay can
+            // realize an otherwise unencodable root by projecting its tree;
+            // other modes must use only compiler-representable maps.
+            if (!allow_projection && !self.can_emit_map(physical))
                 || self.maps.iter().any(|map| map.physical == physical)
             {
                 continue;
@@ -351,6 +368,20 @@ impl NativeSourcePaths {
                 canonical: canonical.to_owned(),
             });
         }
+    }
+
+    fn can_emit_map(&self, physical: &str) -> bool {
+        PrefixMapDialect::debug(self.kind, self.language) == Some(PrefixMapDialect::LastEquals)
+            || !physical.contains('=')
+    }
+
+    /// The logical maps may only determine result identity if execution
+    /// actually realizes them. An unencodable compiler option needs the
+    /// immutable projected source namespace, not a malformed prefix map.
+    pub(super) fn requires_projection(&self) -> bool {
+        self.maps
+            .iter()
+            .any(|map| !self.can_emit_map(&map.physical))
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -419,7 +450,7 @@ impl NativeSourcePaths {
     pub(super) fn compiler_options(&self) -> impl Iterator<Item = OsString> + '_ {
         self.maps
             .iter()
-            .filter(|_| !self.explicit_prefix_maps)
+            .filter(|map| !self.explicit_prefix_maps && self.can_emit_map(&map.physical))
             .map(|map| {
                 let option = if self.debug_only {
                     "-fdebug-prefix-map"

@@ -855,9 +855,11 @@ async fn blob_acquisition_shares_one_producer_and_reuses_other_resident_roots() 
     let deadline = Instant::now() + Duration::from_secs(5);
     let fetch = || async {
         transfers.fetch_add(1, Ordering::Relaxed);
-        Ok(BlobAcquisition::staged(
-            store.stage_expected(blob, &data[..])?,
-        ))
+        Ok(BlobAcquisition::staged(store.seal_expected_physical(
+            blob,
+            crate::BlobEncoding::Raw,
+            &data[..],
+        )?))
     };
     let (a, b, c) = tokio::join!(
         store.acquire_blob(blob, deadline, std::future::pending(), fetch),
@@ -892,6 +894,102 @@ async fn blob_acquisition_shares_one_producer_and_reuses_other_resident_roots() 
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn blob_acquisition_retains_verified_bytes_during_resident_pressure() -> Result<()> {
+    use crate::{BlobAcquisition, BlobEncoding, SpacePolicy};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+
+    let dir = tempfile::tempdir_in("/dev/shm")?;
+    let store = NativeStore::open_managed(
+        1,
+        dir.path(),
+        dir.path(),
+        SpacePolicy {
+            min_available_bytes: 1,
+            target_available_bytes: 1,
+            max_resident_bytes: Some(4096),
+            target_resident_bytes: Some(4096),
+            max_evictions_per_pass: 8,
+            gc_batch: 16,
+        },
+    )?;
+    let occupied = store.stage(&b"pinned resident"[..])?;
+    let root = NativeStore::blob_retention_manifest(occupied.reference())?;
+    let id = store.publish_tree(&root, vec![occupied])?;
+    let resident = store.lookup_tree(id)?.context("missing pinned resident")?;
+    assert_eq!(store.stats()?.allocated_bytes, 4096);
+
+    let data = b"new verified acquisition";
+    let blob = BlobRef {
+        id: ContentId::of(data),
+        size: data.len() as u64,
+    };
+    let transfers = AtomicUsize::new(0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut acquiring =
+        std::pin::pin!(
+            store.acquire_blob(blob, deadline, std::future::pending(), || async {
+                transfers.fetch_add(1, Ordering::Relaxed);
+                Ok(BlobAcquisition::staged(store.seal_expected_physical(
+                    blob,
+                    BlobEncoding::Raw,
+                    &data[..],
+                )?))
+            })
+        );
+
+    // Observe actual maintenance demand while the old root is still pinned.
+    // The flight must not return a transient refusal or publish the new root.
+    loop {
+        tokio::select! {
+            result = &mut acquiring => {
+                result?;
+                anyhow::bail!("acquisition published while resident capacity was pinned");
+            }
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        let report = store.maintain_space()?.context("managed policy")?;
+        if !report.target_satisfied {
+            assert_eq!(report.resident_bytes, 4096);
+            assert_eq!(report.staged_bytes, 4096);
+            assert_eq!(report.reserved_bytes, 0);
+            assert_eq!(report.evicted_roots, 0);
+            break;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "no resident admission demand observed"
+        );
+    }
+    assert_eq!(transfers.load(Ordering::Relaxed), 1);
+    assert_eq!(store.stats()?.blobs, 1);
+    drop(resident);
+
+    // Reclamation is outside the acquisition flight; never invoke eviction
+    // synchronously from its admission attempt.
+    let lease = loop {
+        tokio::select! {
+            result = &mut acquiring => break result?,
+            () = tokio::time::sleep(Duration::from_millis(10)) => {
+                store.maintain_space()?;
+            }
+        }
+    };
+    let mut actual = Vec::new();
+    std::io::Read::read_to_end(&mut lease.open_blob(blob.id)?, &mut actual)?;
+    assert_eq!(actual, data);
+    assert_eq!(transfers.load(Ordering::Relaxed), 1);
+    assert!(store.lookup_tree(id)?.is_none());
+    assert_eq!(store.stats()?.allocated_bytes, 4096);
+    assert_eq!(store.space_status()?.staged_bytes, Some(0));
+    assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     Ok(())
 }
 
