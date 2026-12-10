@@ -379,7 +379,7 @@ if [[ $managed_cargo == true ]]; then
 fi
 
 # The daemon authenticates the real host UID and joins this mount/PID
-# namespace for compiler discovery, preprocessing and fallback.
+# namespace for compiler discovery and preprocessing.
 # The container runs no independent sccache server.
 docker run --rm --init --interactive "${terminal[@]}" --pull never --read-only \
     --name "$session_label" --cidfile "$session/container.cid" --label "org.codeandsolder.sccache-runtime.session=$session_label" \

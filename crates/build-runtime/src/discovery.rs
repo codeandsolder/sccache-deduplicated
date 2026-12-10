@@ -529,7 +529,7 @@ fn normalize_statx(buffer: &mut [u8; size_of::<libc::statx>()]) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ObservedKind {
     File,
     Directory,
@@ -557,6 +557,51 @@ impl ObservedKind {
             Self::Other
         }
     }
+}
+
+/// Only absence is recoverable: inability to inspect a surviving path must
+/// not be converted into a missing dependency.
+fn surviving_metadata(
+    path: &Path,
+    metadata: io::Result<fs::Metadata>,
+) -> Result<Option<fs::Metadata>> {
+    match metadata {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("inspect discovery operand {}", path.display()))
+        }
+    }
+}
+
+fn retain_surviving(
+    paths: &mut BTreeSet<PathBuf>,
+    kind: ObservedKind,
+    mut include: impl FnMut(&Path) -> bool,
+) -> Result<()> {
+    let mut failure = None;
+    paths.retain(|path| {
+        if failure.is_some() || !include(path) {
+            return false;
+        }
+        match surviving_metadata(path, fs::metadata(path)) {
+            Ok(metadata) => {
+                metadata.is_some_and(|metadata| ObservedKind::from_metadata(&metadata) == kind)
+            }
+            Err(error) => {
+                failure = Some(error);
+                false
+            }
+        }
+    });
+    failure.map_or(Ok(()), Err)
 }
 
 enum StatBuffer {
@@ -1416,18 +1461,19 @@ impl Observations<'_> {
         // scratch manifests). Only surviving input paths are reconstructible.
         if self.mode == DiscoveryMode::Observe {
             control.check()?;
-            self.paths.files.retain(|path| {
-                path.is_file()
-                    && (self.paths.opened_files.contains(path)
-                        || !self
-                            .physical_metadata
-                            .get(path)
-                            .is_some_and(|resolved| self.writable.contains(resolved)))
-            });
+            retain_surviving(&mut self.paths.files, ObservedKind::File, |path| {
+                self.paths.opened_files.contains(path)
+                    || !self
+                        .physical_metadata
+                        .get(path)
+                        .is_some_and(|resolved| self.writable.contains(resolved))
+            })?;
             self.paths
                 .opened_files
                 .retain(|path| self.paths.files.contains(path));
-            self.paths.directories.retain(|path| path.is_dir());
+            retain_surviving(&mut self.paths.directories, ObservedKind::Directory, |_| {
+                true
+            })?;
             control.check()?;
         }
         Ok(self.paths)
@@ -1674,27 +1720,15 @@ impl Observations<'_> {
         {
             return Ok(());
         }
-        if self.mode.observes() {
-            match resolved.metadata() {
-                Ok(metadata) => self.record(
-                    path,
-                    resolved.path,
-                    flags.is_some(),
-                    ObservedKind::from_metadata(&metadata),
-                ),
-                // The physical discovery contract only retains surviving
-                // filesystem inputs. Failed/vanished lookups are not files.
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) => {}
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("inspect interrupted discovery operand {}", path.display())
-                    });
-                }
-            }
+        if self.mode.observes()
+            && let Some(metadata) = surviving_metadata(&path, resolved.metadata())?
+        {
+            self.record(
+                path,
+                resolved.path,
+                flags.is_some(),
+                ObservedKind::from_metadata(&metadata),
+            );
         }
         Ok(())
     }
@@ -1740,7 +1774,7 @@ impl Observations<'_> {
         let kind = if let Some(kind) = buffer.as_ref().and_then(StatBuffer::kind) {
             kind
         } else {
-            let Ok(metadata) = resolved.metadata() else {
+            let Some(metadata) = surviving_metadata(&path, resolved.metadata())? else {
                 return Ok(());
             };
             ObservedKind::from_metadata(&metadata)
@@ -2651,6 +2685,51 @@ fn excluded_syscalls_preserve_physical_metadata_and_resolved_aliases() -> Result
             && !path.starts_with(&excluded)
             && path != &alias)
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux ptrace and seccomp support"]
+fn physical_discovery_distinguishes_removed_paths_from_lookup_errors() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let private = root.join("private");
+    fs::create_dir(&private)?;
+    let input = root.join("input");
+    let alias = root.join("alias");
+    fs::write(&input, b"input")?;
+    for replacement in ["", "; ln -s alias alias"] {
+        std::os::unix::fs::symlink("input", &alias)?;
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(&root).args([
+            "-ec",
+            &format!("cat alias; cat input; rm alias{replacement}"),
+        ]);
+        let result = test_query(
+            command,
+            &private,
+            &BTreeSet::new(),
+            None,
+            DiscoveryMode::Observe,
+        );
+        if replacement.is_empty() {
+            let (output, observed) = result?;
+            assert!(output.status.success());
+            assert!(observed.files.contains(&input));
+            assert!(!observed.files.contains(&alias));
+        } else {
+            let error = result
+                .err()
+                .context("symlink loop silently discarded an observed dependency")?;
+            assert_eq!(
+                error
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error),
+                Some(libc::ELOOP)
+            );
+            assert!(format!("{error:#}").contains(&alias.display().to_string()));
+        }
+    }
     Ok(())
 }
 

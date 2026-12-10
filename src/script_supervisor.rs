@@ -257,7 +257,7 @@ fn supervise(parent: Pid, timeout: Duration, spec: &sccache_build::CommandSpec) 
     );
     let events = SignalFd::with_flags(&signals, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK)?;
     let mut command = crate::build_plan::local_command(spec, false);
-    for name in sccache_build::PLAN_JOBSERVER_ENV {
+    for name in sccache_build::JOBSERVER_ENV {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }

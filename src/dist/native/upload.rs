@@ -174,23 +174,41 @@ struct Reply {
     path: super::super::cluster_routes::ConnectionPath,
 }
 
+fn demand_stream(demand: mpsc::Sender<Event>) -> impl futures::Stream<Item = io::Result<Bytes>> {
+    futures::stream::unfold(Some(demand), |state| async move {
+        let demand = state?;
+        let (send, receive) = oneshot::channel();
+        if demand.send(Event::Read(send)).is_err() {
+            return Some((
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "native upload producer disconnected",
+                )),
+                None,
+            ));
+        }
+        match receive.await {
+            Ok(Ok(Some(bytes))) => Some((Ok(bytes), Some(demand))),
+            Ok(Ok(None)) => None,
+            Ok(Err(error)) => Some((Err(error), None)),
+            Err(_) => Some((
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "native upload producer abandoned read",
+                )),
+                None,
+            )),
+        }
+    })
+}
+
 async fn reply(
     request: wreq::RequestBuilder,
     length: BodyLength,
     limit: u64,
     demand: mpsc::Sender<Event>,
 ) -> Result<Reply> {
-    let stream = futures::stream::unfold(Some(demand), |state| async move {
-        let demand = state?;
-        let (send, receive) = oneshot::channel();
-        demand.send(Event::Read(send)).ok()?;
-        match receive.await.ok()? {
-            Ok(Some(bytes)) => Some((Ok(bytes), Some(demand))),
-            Ok(None) => None,
-            Err(error) => Some((Err(error), None)),
-        }
-    });
-    reply_stream(request, length, limit, stream).await
+    reply_stream(request, length, limit, demand_stream(demand)).await
 }
 
 async fn reply_stream(
@@ -919,6 +937,36 @@ mod tests {
             encoded.for_route(Route::unbound(remote), None),
             (Bytes::from_static(b"stored"), false)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_upload_producers_are_not_clean_eof() -> Result<()> {
+        use futures::StreamExt as _;
+        for abandon_read in [false, true] {
+            let (send, receive) = mpsc::channel();
+            let producer = if abandon_read {
+                Some(std::thread::spawn(move || {
+                    let _ = receive.recv();
+                }))
+            } else {
+                drop(receive);
+                None
+            };
+            let mut stream = std::pin::pin!(demand_stream(send));
+            let item = stream
+                .next()
+                .await
+                .context("producer loss reported as EOF")?;
+            if let Some(producer) = producer {
+                producer.join().expect("upload producer panicked");
+            }
+            assert_eq!(
+                item.expect_err("producer loss must be a body error").kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            assert!(stream.next().await.is_none());
+        }
         Ok(())
     }
 

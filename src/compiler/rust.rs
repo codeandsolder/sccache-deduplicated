@@ -1177,7 +1177,8 @@ fn rust_cargo_env_for_hash(
 /// Environment consumed by the orchestrator, not the compiler's input API.
 /// A direct source observation takes precedence over this policy.
 fn compiler_control_environment(name: &OsStr) -> bool {
-    name.starts_with("SCCACHE_")
+    sccache_build::JOBSERVER_ENV.iter().any(|key| name == *key)
+        || name.starts_with("SCCACHE_")
         || name.starts_with("CODEANDSOLDER_")
         || name.starts_with("RUST_SKILLS2_")
         || name.starts_with("CARGO_TERM_")
@@ -1196,11 +1197,8 @@ fn compiler_control_environment(name: &OsStr) -> bool {
                 "RUSTC_WRAPPER"
                     | "RUSTC_WORKSPACE_WRAPPER"
                     | "RUSTC_ICE"
-                    | "CARGO_MAKEFLAGS"
                     | "CARGO_BUILD_JOBS"
                     | "CARGO_ENCODED_RUSTFLAGS"
-                    | "MAKEFLAGS"
-                    | "MFLAGS"
                     | "RUST_RECURSION_COUNT"
                     | "INVOCATION_ID"
                     | "JOURNAL_STREAM"
@@ -3844,7 +3842,7 @@ where
             };
             if let Some(path) = invalid_known_path {
                 warn!(
-                    "canonical Rust path mapping does not safely cover {}; falling back to ordinary sccache for this compilation",
+                    "canonical Rust path mapping does not safely cover {}; using the physical native path layout",
                     path.display()
                 );
                 canonical_paths = None;
@@ -4647,7 +4645,7 @@ where
                 })
         {
             warn!(
-                "canonical Rust path mapping does not cover {}; falling back to ordinary sccache for this compilation",
+                "canonical Rust path mapping does not cover {}; using the physical native path layout",
                 path.display()
             );
             canonical_paths = None;
@@ -10942,7 +10940,7 @@ const _: () = {{
             arguments
                 .windows(2)
                 .any(|pair| pair[0] == "--emit" && pair[1] == "link,dep-info"),
-            "ordinary fallback did not preserve the caller's dep-info emission"
+            "physical native layout did not preserve the caller's dep-info emission"
         );
 
         Ok(())

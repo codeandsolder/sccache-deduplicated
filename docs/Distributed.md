@@ -38,15 +38,14 @@ Rust `-C target-cpu=native` is resolved by the initiating rustc into an
 explicit baseline CPU and feature selection before dispatch, preserving masked
 CPU features in virtual machines; `-Z tune-cpu=native` uses the initiating
 host's tuning model. Native CPU identity also enters the Rust cache key.
-Where native resolution is unproven, the compilation remains local.
+Where native resolution is unproven, the compilation is rejected.
 
 For GCC and Clang, the initiating compiler's `-###` frontend expansion is
 used to resolve the **complete final CPU target state**, including named CPU
 options, ISA feature masks and tuning options interleaved with `native`.
 The compiler-specific target flags are shipped explicitly in the distributed
-compile command, without an unresolved `native`. The original local command
-retains the user-provided options. The native-specific cache supplement hashes
-the initiating compiler's **complete observed frontend invocation**, including
+compile command, without an unresolved `native`. The native-specific cache
+supplement hashes the initiating compiler's **complete observed frontend invocation**, including
 its compilation directory: debug information can depend on that path even
 when the preprocessed source is identical. The driver probe uses the actual
 source language (including C++/Objective-C++) and requesting working directory
@@ -54,8 +53,9 @@ to preserve frontend options and relative driver paths.
 Clang's cc1 target-feature settings are forwarded after the normal options to
 preserve precedence of explicit `-mno-*` flags; GCC receives its observed
 `-m*` options and cache-size parameters. If the
-compiler cannot resolve or expose its native frontend settings, sccache does
-not distribute an unproven native request or store it in the cache.
+compiler cannot resolve or expose its native frontend settings, sccache
+rejects the request rather than executing it locally or storing an unproven
+result in the cache.
 The worker's own detection must never decide codegen for the initiator's
 `native` request. Sandboxed `/proc/cpuinfo` spoofing is not used: CPUID
 and other hardware probes would disagree.
