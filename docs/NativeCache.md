@@ -1784,7 +1784,9 @@ files and already verified data remain accessible while content workers wait.
 Cold aliases of the same immutable identity wait outside the blocking pool,
 leaving worker capacity for independent content. The flight remains owned by
 the actual retrieval until verification completes, even if its initiating
-request is cancelled.
+request is cancelled. Remote admission is bounded before queueing blocking
+jobs, so queued transfers cannot consume the worker reserved for completion
+of already retrieved content.
 The daemon coalesces verified exact-content retrievals across independently
 authorized retention sessions, including overlapping IPC readers. The shared
 backing descriptor is held only by live transfers and consumers, not by an

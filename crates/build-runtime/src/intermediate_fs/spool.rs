@@ -1,7 +1,7 @@
 //! Bounded build-local verified content spools. The cache owns one reference
 //! per admitted blob; each data handle and in-flight retrieval pins that slot.
 //! Eviction is permitted only when the cache is its sole owner.
-use super::{BlobRef, ContentId, File, Path, PathBuf, Result, Write, lock, rfs};
+use super::{BlobRef, ContentId, ContentLane, File, Path, PathBuf, Result, Write, lock, rfs};
 use anyhow::{Context, ensure};
 use std::{
     collections::BTreeMap,
@@ -126,10 +126,11 @@ pub(super) struct Cache {
     fragment: u64,
     state: Mutex<State>,
     flights: Mutex<BTreeMap<Key, Weak<FetchFlight>>>,
+    lane: ContentLane,
 }
 
 impl Cache {
-    pub(super) fn new(scratch: &Path, limits: Limits) -> Result<Self> {
+    pub(super) fn new(scratch: &Path, limits: Limits, lane: ContentLane) -> Result<Self> {
         let fragment = rfs::statvfs(scratch)?.f_frsize;
         ensure!(fragment > 0, "invalid spool filesystem fragment size");
         ensure!(
@@ -142,6 +143,7 @@ impl Cache {
             fragment,
             state: Mutex::default(),
             flights: Mutex::default(),
+            lane,
         })
     }
 
@@ -291,14 +293,15 @@ impl Cache {
             return Ok(pin);
         }
         let cache = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            // Cancellation of the async waiter cannot release the flight
-            // while its blocking retrieval is still writing or verifying.
-            let result = cache.fetch(blob, fetch);
-            drop(flight);
-            result
-        })
-        .await?
+        self.lane
+            .run(move || {
+                // Cancellation of the async waiter cannot release the flight
+                // while its blocking retrieval is still writing or verifying.
+                let result = cache.fetch(blob, fetch);
+                drop(flight);
+                result
+            })
+            .await
     }
 
     fn fetch(
@@ -347,7 +350,11 @@ mod tests {
     #[tokio::test]
     async fn idle_spools_are_evicted_but_pinned_slots_are_not() -> Result<()> {
         let scratch = tempfile::tempdir()?;
-        let cache = Arc::new(Cache::new(scratch.path(), Limits::testing(1 << 24, 2))?);
+        let cache = Arc::new(Cache::new(
+            scratch.path(),
+            Limits::testing(1 << 24, 2),
+            ContentLane::new(2),
+        )?);
         let a = open(&cache, b"one").await?;
         let b = open(&cache, b"two").await?;
         let alias = cache
@@ -388,6 +395,7 @@ mod tests {
         let cache = Arc::new(Cache::new(
             scratch.path(),
             Limits::testing(fragment * 2, 1),
+            ContentLane::new(2),
         )?);
         let too_large = BlobRef {
             id: ContentId::of(b"oversized"),
@@ -434,7 +442,11 @@ mod tests {
     #[tokio::test]
     async fn concurrent_aliases_share_one_fetch_and_reservation() -> Result<()> {
         let scratch = tempfile::tempdir()?;
-        let cache = Arc::new(Cache::new(scratch.path(), Limits::testing(1 << 24, 1))?);
+        let cache = Arc::new(Cache::new(
+            scratch.path(),
+            Limits::testing(1 << 24, 1),
+            ContentLane::new(2),
+        )?);
         let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let jobs = (0..16)
             .map(|_| {
@@ -479,7 +491,11 @@ mod tests {
             .build()?;
         runtime.block_on(async {
             let scratch = tempfile::tempdir()?;
-            let cache = Arc::new(Cache::new(scratch.path(), Limits::testing(1 << 24, 2))?);
+            let cache = Arc::new(Cache::new(
+                scratch.path(),
+                Limits::testing(1 << 24, 2),
+                ContentLane::new(2),
+            )?);
             let (started, waiting) = tokio::sync::oneshot::channel();
             let (release, gate) = std::sync::mpsc::channel();
             let owner = Arc::clone(&cache);
@@ -540,6 +556,7 @@ mod tests {
         let cache = Arc::new(Cache::new(
             scratch.path(),
             Limits::for_scratch(scratch.path())?,
+            ContentLane::new(2),
         )?);
         for index in 0..384u32 {
             let bytes = index.to_le_bytes();

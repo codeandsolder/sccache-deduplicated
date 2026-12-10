@@ -81,6 +81,75 @@ impl IntermediateContent for Content {
     }
 }
 #[test]
+fn queued_remote_content_cannot_starve_local_completion() -> Result<()> {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(3)
+        .enable_time()
+        .build()?;
+    runtime.block_on(async {
+        let lane = ContentLane::new(2);
+        let (started, waiting) = mpsc::channel();
+        let gate = Arc::new(FetchGate {
+            only: None,
+            started,
+            released: Mutex::new(false),
+            ready: Condvar::new(),
+        });
+        let owners = (0..2)
+            .map(|_| {
+                let lane = lane.clone();
+                let gate = Arc::clone(&gate);
+                tokio::spawn(async move { lane.run(move || gate.wait()).await })
+            })
+            .collect::<Vec<_>>();
+        let outcome = async {
+            // Waiting for these two actual blocking operations to start
+            // establishes full remote occupancy, not just a queued task.
+            let wait = tokio::task::spawn_blocking(move || -> Result<()> {
+                for _ in 0..2 {
+                    waiting.recv_timeout(Duration::from_secs(5))?;
+                }
+                Ok(())
+            });
+            wait.await??;
+            let mut queued = (0..8)
+                .map(|_| Box::pin(lane.run(|| Ok(()))))
+                .collect::<Vec<_>>();
+            for request in &mut queued {
+                poll_fn(|cx| {
+                    Poll::Ready(match request.as_mut().poll(cx) {
+                        Poll::Pending => Ok(()),
+                        Poll::Ready(_) => {
+                            Err(anyhow::anyhow!("remote request admitted over limit"))
+                        }
+                    })
+                })
+                .await?;
+            }
+            // The same blocking pool completes a verified inode operation
+            // even while all remote slots are occupied and work is queued.
+            let local =
+                tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| 37))
+                    .await
+                    .context("queued remote work starved local completion")??;
+            assert_eq!(local, 37);
+            drop(queued);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        gate.release();
+        for owner in owners {
+            owner.await??;
+        }
+        outcome
+    })
+}
+
+#[test]
 fn directory_snapshot_handle_survives_concurrent_final_forget() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let fd: File = rfs::open(temp.path(), OFlags::PATH | OFlags::DIRECTORY, Mode::empty())?.into();

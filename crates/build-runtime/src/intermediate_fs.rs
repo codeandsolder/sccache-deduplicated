@@ -284,6 +284,31 @@ impl Namespace {
 // Keep kernel request dispatch independent of retained-content waits. The
 // backing state is shared by the dispatcher and the four content workers.
 const CONTENT_WORKERS: usize = 4;
+// Admission is acquired asynchronously, before a blocking job is queued.
+// All daemon-facing operations share these slots; at least one additional
+// blocking worker remains available for local completion work.
+#[derive(Clone)]
+struct ContentLane(Arc<tokio::sync::Semaphore>);
+
+impl ContentLane {
+    fn new(width: usize) -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(width)))
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = Arc::clone(&self.0).acquire_owned().await?;
+        tokio::task::spawn_blocking(move || {
+            let result = work();
+            drop(permit);
+            result
+        })
+        .await?
+    }
+}
+
 struct IntermediateFs {
     content_runtime: tokio::runtime::Runtime,
     state: Arc<IntermediateState>,
@@ -347,7 +372,18 @@ impl IntermediateFs {
         let state = Arc::clone(&self.state);
         // FUSE replies are owned by the job and can be sent from another
         // thread. Never wait for a content slot on a dispatch thread.
-        drop(self.content_runtime.spawn_blocking(move || work(&state)));
+        let lane = state.lane.clone();
+        drop(self.content_runtime.spawn(async move {
+            if let Err(error) = lane
+                .run(move || {
+                    work(&state);
+                    Ok(())
+                })
+                .await
+            {
+                log::debug!("intermediate content work: {error:#}");
+            }
+        }));
     }
 }
 
@@ -368,6 +404,7 @@ struct IntermediateState {
     // No global lock is held during a network read. One verified file per
     // content identity is shared by all aliases in this mount.
     spools: Arc<spool::Cache>,
+    lane: ContentLane,
     scratch: PathBuf,
 }
 impl IntermediateState {
@@ -613,11 +650,13 @@ fn mount_with_limits(
     .into();
     let metadata = fd.metadata()?;
     let root_inode = metadata.ino();
+    let lane = ContentLane::new(CONTENT_WORKERS);
     let state = Arc::new(IntermediateState {
         session,
         content,
         scratch: scratch.to_owned(),
-        spools: Arc::new(spool::Cache::new(scratch, limits)?),
+        spools: Arc::new(spool::Cache::new(scratch, limits, lane.clone())?),
+        lane,
         namespace: Mutex::new(Namespace {
             root_inode,
             nodes: BTreeMap::from([(
@@ -635,7 +674,7 @@ fn mount_with_limits(
     let fs = IntermediateFs {
         content_runtime: tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
-            .max_blocking_threads(CONTENT_WORKERS)
+            .max_blocking_threads(CONTENT_WORKERS + 1)
             .thread_name("sccache-fuse-content")
             .build()
             .context("create intermediate content worker pool")?,
