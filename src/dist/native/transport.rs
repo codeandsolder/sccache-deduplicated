@@ -957,7 +957,6 @@ mod tests {
                 .merge(extra),
         )?;
         let server = crate::util::spawn(async move {
-            let _unavailable = unavailable;
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
