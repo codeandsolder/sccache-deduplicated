@@ -114,6 +114,24 @@ struct Selection {
     features: Vec<OsString>,
 }
 
+// Skip output-only selectors without mistaking their operands for Cargo
+// configuration switches. Capture --target-dir for metadata's directory query.
+fn output_selector(args: &[OsString], index: usize) -> Option<Option<(Option<OsString>, usize)>> {
+    let value = args.get(index)?.to_str()?;
+    let selected = match value {
+        "--target-dir" => Some((Some(args.get(index + 1)?.clone()), 2)),
+        "--color" | "--jobs" | "-j" | "--profile" | "--message-format" | "--artifact-dir"
+        | "--out-dir" | "--exclude" => {
+            args.get(index + 1)?;
+            Some((None, 2))
+        }
+        _ => value
+            .strip_prefix("--target-dir=")
+            .map(|path| (Some(path.into()), 1)),
+    };
+    Some(selected)
+}
+
 fn select(args: &[OsString]) -> Option<Selection> {
     let mut prefix = Vec::new();
     let mut common = Vec::new();
@@ -151,29 +169,11 @@ fn select(args: &[OsString]) -> Option<Selection> {
             index += 1;
             continue;
         }
-        if value == "--target-dir" {
-            target_dir = Some(args.get(index + 1)?.clone());
-            index += 2;
-            continue;
-        }
-        if let Some(value) = value.strip_prefix("--target-dir=") {
-            target_dir = Some(value.into());
-            index += 1;
-            continue;
-        }
-        if matches!(
-            value,
-            "--color"
-                | "--jobs"
-                | "-j"
-                | "--profile"
-                | "--message-format"
-                | "--artifact-dir"
-                | "--out-dir"
-                | "--exclude"
-        ) {
-            args.get(index + 1)?;
-            index += 2;
+        if let Some((selected, consumed)) = output_selector(args, index)? {
+            if let Some(selected) = selected {
+                target_dir = Some(selected);
+            }
+            index += consumed;
             continue;
         }
         if matches!(value, "-C" | "--manifest-path" | "-m" | "--config" | "-Z") {
