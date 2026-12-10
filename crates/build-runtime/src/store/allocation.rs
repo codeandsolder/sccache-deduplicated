@@ -215,7 +215,9 @@ impl AllocationPolicy {
             .map_err(|_| anyhow::anyhow!("ZFS allocation clock lock poisoned"))?;
         match TxgSnapshot::read(clock) {
             Ok(snapshot) => {
-                if let Some(since) = outage.take() {
+                let recovered = outage.take();
+                drop(outage);
+                if let Some(since) = recovered {
                     log::debug!(
                         "ZFS allocation clock {} recovered after {:?}",
                         clock.display(),
@@ -238,6 +240,7 @@ impl AllocationPolicy {
                     log::debug!("ZFS allocation clock observation interrupted: {error:#}");
                     now
                 });
+                drop(outage);
                 if now.duration_since(since) >= self.clock_timeout {
                     return Err(error.context("ZFS allocation clock remained unavailable"));
                 }
