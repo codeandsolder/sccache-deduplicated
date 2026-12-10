@@ -3028,7 +3028,10 @@ fn requires_physical_replay(
 ) -> bool {
     match result {
         Ok((result, _)) => !result.output.status.success(),
-        Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
+        Err(error) => {
+            error.is::<super::artifact_relocation::RelocationFailure>()
+                || error.is::<super::artifact_relocation::SourceProjectionFailure>()
+        }
     }
 }
 

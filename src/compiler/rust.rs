@@ -247,6 +247,8 @@ pub struct RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     result_policy: super::packaging::RustResultPolicy,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    standalone_source_projection: bool,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     incremental_tracked_files: BTreeSet<PathBuf>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     projected_dependency_dirs: BTreeSet<PathBuf>,
@@ -1441,6 +1443,8 @@ fn native_normalizes_cwd(arguments: &[Argument<ArgData>]) -> bool {
 }
 
 const NATIVE_REMAPPED_CWD: &str = "/sccache/cwd";
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+const STANDALONE_SOURCE_ROOT: &str = "/__sccache/native/rust-source";
 
 // Coverage filenames are report identities, not merely reproducibility
 // metadata. Unlike ordinary codegen they must retain the source namespace.
@@ -5354,11 +5358,35 @@ where
                 true,
             )
         });
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let standalone_source_projection = native_discovery
+            && canonical_paths.is_none()
+            && self
+                .parsed_args
+                .emit
+                .iter()
+                .any(|kind| !matches!(kind.as_str(), "metadata" | "dep-info"))
+            && !opaque
+            && !custom_backend
+            && !is_clippy_driver(&self.executable)
+            && self.stdin.is_none()
+            && !self.parsed_args.exact_outputs
+            && self.parsed_args.link_mode == RustLinkMode::None
+            && !native_coverage_enabled(&arguments)
+            && native_normalizes_cwd(&arguments)
+            && !operands::requires_physical_layout(&arguments)
+            && operands::standalone_source_projection(
+                &cwd,
+                &arguments,
+                source_files.iter().chain(&observed_dirs),
+            );
         Ok(HashResult {
             key,
             compilation: Box::new(RustCompilation {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                standalone_source_projection,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 result_policy: super::packaging::RustResultPolicy::new(
                     // A no-codegen query cannot prove the external closure
@@ -5537,6 +5565,16 @@ fn exact_rust_scratch_directories<'a>(
 
 impl Compilation for RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_exact_replay(&self) -> Option<(Box<dyn Compilation>, Option<ContentId>)> {
+        if !self.standalone_source_projection {
+            return None;
+        }
+        let mut replay = self.clone();
+        replay.standalone_source_projection = false;
+        Some((Box::new(replay), None))
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_rust_incremental(&self) -> bool {
         self.incremental
     }
@@ -5566,6 +5604,15 @@ impl Compilation for RustCompilation {
         trace!("[{}]: compile", self.crate_name);
         if let Some(canonical) = &self.canonical_paths {
             canonical.add_to_transformer(path_transformer);
+        }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if self.standalone_source_projection {
+            path_transformer
+                .add_source_projection_mapping(self.cwd.clone(), STANDALONE_SOURCE_ROOT);
+            let resolved = self.cwd.canonicalize()?;
+            if resolved != self.cwd {
+                path_transformer.add_source_projection_mapping(resolved, STANDALONE_SOURCE_ROOT);
+            }
         }
         let mut arguments = self.native_arguments(path_transformer)?;
         let env_vars = self.native_environment(path_transformer)?;
@@ -10129,6 +10176,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                standalone_source_projection: false,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 projected_dependency_dirs: BTreeSet::new(),
@@ -10430,6 +10479,8 @@ const _: () = {{
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            standalone_source_projection: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             projected_dependency_dirs: BTreeSet::new(),
@@ -10723,6 +10774,8 @@ const _: () = {{
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            standalone_source_projection: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             projected_dependency_dirs: BTreeSet::new(),
@@ -10816,6 +10869,8 @@ const _: () = {{
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            standalone_source_projection: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]

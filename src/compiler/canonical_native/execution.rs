@@ -42,7 +42,7 @@ impl ExecutionProjection {
             return Some(self);
         }
         let root = cwd.ancestors().nth(parents)?;
-        if !super::project_coordinate(root) {
+        if !super::project_coordinate(root) || root.components().count() <= 2 {
             return None;
         }
         // A pre-existing enclosing source mapping can already represent
@@ -97,7 +97,7 @@ impl ExecutionProjection {
 
     pub(in crate::compiler) fn configure(&self, transformer: &mut PathTransformer) {
         for map in &self.maps {
-            transformer.add_root_mapping(PathBuf::from(&map.physical), &map.canonical);
+            transformer.add_source_projection_mapping(PathBuf::from(&map.physical), &map.canonical);
         }
     }
 

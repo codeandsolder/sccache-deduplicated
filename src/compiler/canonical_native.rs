@@ -545,7 +545,7 @@ fn cmake_probe_root(cwd: &Path) -> Option<&Path> {
 
 /// Never turn the root filesystem or toolchain/system namespaces into a
 /// project coordinate. The same test applies to declared and inferred roots.
-fn project_coordinate(path: &Path) -> bool {
+pub(super) fn project_coordinate(path: &Path) -> bool {
     path.is_absolute()
         && path.parent().is_some()
         && ![

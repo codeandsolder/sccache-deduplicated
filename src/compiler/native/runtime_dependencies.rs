@@ -136,6 +136,22 @@ impl Coordinates<'_> {
         vec![logical.to_owned()]
     }
 
+    fn moved_literal(&self, logical: &Path) -> bool {
+        self.0
+            .iter()
+            .any(|layout| layout.source_projection_moves(logical))
+    }
+
+    fn parent_step(&self, from: &BuildPath, to: &BuildPath) -> Result<()> {
+        if self.0.iter().all(|layout| {
+            layout.source_projection_parent_compatible(host_path(from), host_path(to))
+        }) {
+            return Ok(());
+        }
+        Err(crate::compiler::artifact_relocation::SourceProjectionFailure)
+            .with_context(|| format!("runtime parent step {from:?} -> {to:?}"))
+    }
+
     fn logical(&self, physical: &Path) -> Result<PathBuf> {
         let choices: BTreeSet<_> = self
             .0
@@ -340,6 +356,21 @@ impl<'a> Capture<'a> {
         }
         let candidates = self.coordinates.candidates(host_path(path));
         if candidates.is_empty() {
+            // A literal absolute reference to a moved source name is not
+            // an absent caller input. Do not silently hide it or create a
+            // second artificial inode; execute the physical namespace.
+            if self.coordinates.moved_literal(host_path(path)) {
+                return match fs::symlink_metadata(host_path(path)) {
+                    Ok(_) => Err(crate::compiler::artifact_relocation::SourceProjectionFailure)
+                        .with_context(|| format!("runtime literal source path {path:?}")),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(Candidate::Absent)
+                    }
+                    Err(error) => {
+                        Err(error).with_context(|| format!("inspect literal source path {path:?}"))
+                    }
+                };
+            }
             return Ok(Candidate::Private);
         }
         let mut found = None;
@@ -524,6 +555,10 @@ impl CallerNamespace for Capture<'_> {
 
     fn used_metadata(&mut self, path: &BuildPath) {
         self.used_metadata.insert(path.clone());
+    }
+
+    fn parent_step(&mut self, from: &BuildPath, to: &BuildPath) -> Result<()> {
+        self.coordinates.parent_step(from, to)
     }
 
     fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {

@@ -308,6 +308,20 @@ pub fn resolve_path<T: NamespaceEntry>(
     policy: ResolutionPolicy<'_>,
     mut object_at: impl FnMut(&BuildPath) -> Result<Option<T>>,
 ) -> Result<NamespaceLookup<T>> {
+    resolve_path_with_parent(path, policy, |path, _| object_at(path))
+}
+
+/// Resolve with notification of actual parent steps, including steps from
+/// relative symlink targets. The callback receives the resolved predecessor,
+/// rather than a lexically guessed prefix.
+///
+/// # Errors
+/// A topology or parent-step callback failed.
+pub fn resolve_path_with_parent<T: NamespaceEntry>(
+    path: &ObservedPath,
+    policy: ResolutionPolicy<'_>,
+    mut object_at: impl FnMut(&BuildPath, Option<&BuildPath>) -> Result<Option<T>>,
+) -> Result<NamespaceLookup<T>> {
     let root = BuildPath::new(b"/".to_vec())?;
     let boundary = match policy.boundary {
         Some(Boundary::Rooted(path) | Boundary::Beneath(path)) => path,
@@ -333,7 +347,7 @@ pub fn resolve_path<T: NamespaceEntry>(
     let relative = relative.strip_prefix(b"/").unwrap_or(relative);
     let mut pending = VecDeque::from_iter(relative.split(|byte| *byte == b'/').map(Cow::Borrowed));
     let mut current = boundary.clone();
-    let mut object = object_at(&current)?.context("missing namespace traversal root")?;
+    let mut object = object_at(&current, None)?.context("missing namespace traversal root")?;
     let mut followed = 0;
     while let Some(component) = pending.pop_front() {
         if !object.is_directory() {
@@ -348,8 +362,10 @@ pub fn resolve_path<T: NamespaceEntry>(
                     }
                     continue;
                 }
-                current = parent(&current)?;
-                object = object_at(&current)?.context("missing namespace parent")?;
+                let previous = current;
+                current = parent(&previous)?;
+                object =
+                    object_at(&current, Some(&previous))?.context("missing namespace parent")?;
                 continue;
             }
             _ => {}
@@ -358,7 +374,7 @@ pub fn resolve_path<T: NamespaceEntry>(
         if component.len() > 255 {
             return Ok(failed(current, LookupFailure::NameTooLong, false));
         }
-        let Some(found) = object_at(&current)? else {
+        let Some(found) = object_at(&current, None)? else {
             return Ok(failed(current, LookupFailure::Absent, pending.is_empty()));
         };
         if let Some(target) = found.symlink_target()
@@ -383,7 +399,7 @@ pub fn resolve_path<T: NamespaceEntry>(
             } else {
                 parent(&current)?
             };
-            object = object_at(&current)?.context("missing symlink parent")?;
+            object = object_at(&current, None)?.context("missing symlink parent")?;
             for component in target.split(|byte| *byte == b'/').rev() {
                 pending.push_front(Cow::Owned(component.to_vec()));
             }
@@ -453,6 +469,39 @@ mod tests {
             target: target.to_vec(),
             modified: TreeTimestamp::COMPILER,
         }
+    }
+
+    #[test]
+    fn parent_callback_observes_actual_symlink_traversal() -> Result<()> {
+        let root = tree(&[
+            (b"base", directory()),
+            (b"base/nested", directory()),
+            (b"base/nested/child", directory()),
+            (b"base/nested/file", file()),
+            (b"base/alias", link(b"nested/child")),
+        ])?;
+        let ns = ManifestNamespace::new(&root, BTreeMap::new())?;
+        let mut steps = Vec::new();
+        let result = resolve_path_with_parent(
+            &ObservedPath::new(b"/base/alias/../file".to_vec())?,
+            ResolutionPolicy::ordinary(true),
+            |path, from| {
+                if let Some(from) = from {
+                    steps.push((from.clone(), path.clone()));
+                }
+                ns.object_at(path)
+            },
+        )?;
+        assert!(matches!(result, NamespaceLookup::Present { path, .. }
+            if path.as_bytes() == b"/base/nested/file"));
+        assert_eq!(
+            steps,
+            vec![(
+                BuildPath::new(b"/base/nested/child".to_vec())?,
+                BuildPath::new(b"/base/nested".to_vec())?,
+            )]
+        );
+        Ok(())
     }
 
     #[test]

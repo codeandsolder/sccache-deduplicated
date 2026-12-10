@@ -14,6 +14,19 @@ impl std::fmt::Display for RelocationFailure {
 
 impl std::error::Error for RelocationFailure {}
 
+/// A source projection cannot represent a real caller pathname. Retry
+/// the same remote compiler invocation in its physical namespace.
+#[derive(Debug)]
+pub struct SourceProjectionFailure;
+
+impl std::fmt::Display for SourceProjectionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("source projection does not preserve runtime pathname traversal")
+    }
+}
+
+impl std::error::Error for SourceProjectionFailure {}
+
 use anyhow::{Context, Result, bail, ensure};
 use elf::{Editor, OffsetReference};
 use gimli::{

@@ -96,6 +96,8 @@ mod path_transform {
     pub struct PathLayout {
         roots: Arc<RootTable<String>>,
         literal_roots: Arc<Vec<PathBuf>>,
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        source_projections: Arc<Vec<PathBuf>>,
     }
 
     #[derive(Debug)]
@@ -121,6 +123,17 @@ mod path_transform {
 
         pub fn add_root_mapping(&mut self, local_root: PathBuf, dist_root: &str) {
             self.layout.add(local_root, dist_root);
+        }
+
+        /// Source projections are qualified optimizations, unlike an
+        /// explicitly declared virtual toolchain or build namespace.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn add_source_projection_mapping(&mut self, local: PathBuf, logical: &str) {
+            self.add_root_mapping(local.clone(), logical);
+            let projections = Arc::make_mut(&mut self.layout.source_projections);
+            if !projections.contains(&local) {
+                projections.push(local);
+            }
         }
 
         /// Preserve a subtree's physical spelling and topology, even
@@ -302,6 +315,26 @@ mod path_transform {
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn source_projection_moves(&self, physical: &Path) -> bool {
+            self.source_projections
+                .iter()
+                .any(|root| physical.starts_with(root))
+                && self.runtime_logical_path(physical) != physical
+        }
+
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn source_projection_parent_compatible(&self, from: &Path, to: &Path) -> bool {
+            self.runtime_candidates(from)
+                .into_iter()
+                .all(|(_, physical)| {
+                    !self.source_projection_moves(&physical)
+                        || physical
+                            .parent()
+                            .is_some_and(|parent| self.runtime_logical_path(parent) == to)
+                })
+        }
+
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
         pub(crate) fn runtime_synthetic_ancestor(&self, path: &Path) -> bool {
             self.roots.iter().any(|(_, logical)| {
                 let root = Path::new(logical);
@@ -379,6 +412,26 @@ mod path_transform {
             };
             Some(dist_path)
         }
+    }
+
+    #[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn source_projection_checks_parent_geometry_and_literal_names() {
+        let mut transformer = PathTransformer::new();
+        transformer.add_source_projection_mapping(PathBuf::from("/checkout/project"), "/project");
+        transformer.add_source_projection_mapping(
+            PathBuf::from("/checkout/project/subdir"),
+            "/project/subdir",
+        );
+        let layout = transformer.into_layout();
+        assert!(layout.source_projection_parent_compatible(
+            Path::new("/project/subdir"),
+            Path::new("/project")
+        ));
+        assert!(!layout.source_projection_parent_compatible(Path::new("/project"), Path::new("/")));
+        assert!(layout.source_projection_moves(Path::new("/checkout/project/source.rs")));
+        assert!(!layout.source_projection_moves(Path::new("/checkout/unrelated.rs")));
+        assert!(!layout.source_projection_moves(Path::new("/project/source.rs")));
     }
 
     #[cfg(windows)]

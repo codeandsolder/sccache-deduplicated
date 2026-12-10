@@ -6,7 +6,7 @@ use super::{
     RuntimeObservation, RuntimeReceipt,
     namespace::{
         Boundary, LookupFailure, ManifestNamespace, NamespaceEntry, NamespaceLookup,
-        ResolutionPolicy, child, resolve_path,
+        ResolutionPolicy, child, resolve_path_with_parent,
     },
     overlay::{PathKind, PathState, RuntimeNode, RuntimeOverlay},
 };
@@ -35,6 +35,15 @@ pub trait CallerNamespace {
     /// callers which do not support separate dependency identities.
     fn used_metadata(&mut self, path: &BuildPath) {
         self.used(path, true);
+    }
+
+    /// Check that a real parent step preserves the caller projection.
+    /// The observed namespace has already followed any symlink.
+    ///
+    /// # Errors
+    /// The caller cannot qualify this projected parent relationship.
+    fn parent_step(&mut self, _from: &BuildPath, _to: &BuildPath) -> Result<()> {
+        Ok(())
     }
 
     /// Record the current immutable input if the caller has this name.
@@ -150,7 +159,10 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         // through a regular-file prefix) promotes a membership-only inode.
         // Never approve execution which could have observed placeholder bytes
         // or metadata. Directory enumeration does not perform this promotion.
-        let observed = resolve_path(path, policy, |path| {
+        let observed = resolve_path_with_parent(path, policy, |path, from| {
+            if let Some(from) = from {
+                self.caller.parent_step(from, path)?;
+            }
             Ok(match self.overlay.entry(path)? {
                 PathState::Present(node) => {
                     if let Some(origin) = &node.origin {
@@ -185,7 +197,10 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
             // candidate can change control flow and make a later failed
             // lookup irrelevant. Only an attempt that actually saw the
             // member may promote it to a full input.
-            resolve_path(path, policy, |path| {
+            resolve_path_with_parent(path, policy, |path, from| {
+                if let Some(from) = from {
+                    self.caller.parent_step(from, path)?;
+                }
                 Ok(match self.overlay.entry(path)? {
                     PathState::Present(node) => {
                         self.materialize_member(&node)?;
