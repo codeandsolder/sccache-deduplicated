@@ -344,8 +344,13 @@ fn verify_directory_execution(parent: &Path) -> Result<()> {
     };
     assert_eq!(run(&spec)?, b"gamma:new");
     let target = store.lookup_tree(second)?.context("target root missing")?;
-    let view =
-        store.mount_tree_protected(target, parent, &[PathBuf::from("out")], &mut || Ok(()))?;
+    let view = store.mount_tree_protected(
+        usize::MAX,
+        target,
+        parent,
+        &[PathBuf::from("out")],
+        &mut || Ok(()),
+    )?;
     let bindings = view.overlay_bindings().collect::<Vec<_>>();
     assert_eq!(bindings.len(), 1);
     assert_eq!(bindings[0].0, &TreePath::new(b"src/work".to_vec())?);
@@ -353,6 +358,140 @@ fn verify_directory_execution(parent: &Path) -> Result<()> {
         fs::metadata(bindings[0].1.join("source"))?.ino(),
         fs::metadata(bindings[0].1.join("alias"))?.ino()
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, FUSE and ldd"]
+fn large_changed_input_closure_executes_without_per_file_bind_arguments() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = NativeStore::open(&directory.path().join("store"))?;
+    let shell = shell_root(&store)?;
+    let shell = store.lookup_tree(shell)?.context("missing shell root")?;
+    let mut manifest = shell.manifest().clone();
+    let original = store.stage(&b"old\n"[..])?;
+    for index in 0..6400 {
+        manifest.entries.insert(
+            TreePath::new(format!("src/header-{index:04}").into_bytes())?,
+            TreeEntry::File {
+                blob: original.reference(),
+                metadata: metadata(0o644),
+            },
+        );
+    }
+    let first = store.publish_tree(&manifest, vec![original])?;
+    let (mut spec, policy) = shell_output_fixture(
+        directory.path(),
+        first,
+        ContentId::of(b"large-overlay-root"),
+        br#"IFS= read -r first < /src/header-0000
+IFS= read -r changed < /src/header-3000
+IFS= read -r unchanged < /src/header-6399
+printf '%s:%s:%s' "$first" "$changed" "$unchanged" > /out/nested/object"#,
+    )?;
+    assert_eq!(read_shell_output(&spec, &store, &policy)?, b"old:old:old");
+
+    // Less than half the root changes, so an unbounded overlay optimizer
+    // would choose 3001 individual bind mounts (9003 launcher arguments).
+    let changed = store.stage(&b"new\n"[..])?;
+    for index in 0..3001 {
+        manifest.entries.insert(
+            TreePath::new(format!("src/header-{index:04}").into_bytes())?,
+            TreeEntry::File {
+                blob: changed.reference(),
+                metadata: metadata(0o644),
+            },
+        );
+    }
+    let target = store.publish_tree(&manifest, vec![changed])?;
+    spec.root = ExecutionRoot {
+        id: target,
+        recipe: TreeRecipe::union(metadata(0o755), [target]),
+    };
+    assert_eq!(read_shell_output(&spec, &store, &policy)?, b"new:new:old");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, FUSE and ldd"]
+fn linker_continuation_shares_argument_budget_across_live_input_views() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = NativeStore::open(&directory.path().join("store"))?;
+    let shell = shell_root(&store)?;
+    let (mut spec, policy) = shell_output_fixture(
+        directory.path(),
+        shell,
+        ContentId::of(b"multi-view-overlay-budget"),
+        br#"IFS= read -r left < /src/left-00
+IFS= read -r right < /other/right-00
+printf '%s:%s' "$left" "$right" > /out/nested/object"#,
+    )?;
+    let mut changed_trees = BTreeMap::new();
+    for (mount, prefix) in [
+        (b"/src".as_slice(), "left"),
+        (b"/other".as_slice(), "right"),
+    ] {
+        let mount = BuildPath::new(mount.to_vec())?;
+        let original = store.stage(&b"old\n"[..])?;
+        let mut manifest = TreeManifest {
+            root: metadata(0o755),
+            entries: BTreeMap::new(),
+        };
+        for index in 0..32 {
+            manifest.entries.insert(
+                TreePath::new(format!("{prefix}-{index:02}").into_bytes())?,
+                TreeEntry::File {
+                    blob: original.reference(),
+                    metadata: metadata(0o644),
+                },
+            );
+        }
+        let base = store.publish_tree(&manifest, vec![original])?;
+        spec.mounts.insert(mount.clone(), base);
+        let changed = store.stage(format!("{prefix}\n").as_bytes())?;
+        for index in 0..5 {
+            manifest.entries.insert(
+                TreePath::new(format!("{prefix}-{index:02}").into_bytes())?,
+                TreeEntry::File {
+                    blob: changed.reference(),
+                    metadata: metadata(0o644),
+                },
+            );
+        }
+        changed_trees.insert(mount, store.publish_tree(&manifest, vec![changed])?);
+    }
+    assert_eq!(read_shell_output(&spec, &store, &policy)?, b"old:old");
+    spec.mounts = changed_trees;
+    let inputs = acquire_execution_inputs(&spec, &store)?;
+    let build = PreparedBuild::prepare(&spec, &store, directory.path(), &inputs, &mut || Ok(()))?;
+    // The short original invocation permits both five-file overlays. The
+    // actual linker argv leaves room for only six, not ten. A continuation
+    // must keep its live writable mounts while changing immutable views.
+    let mut command = spec.command.clone();
+    command.arguments[1] = br#"IFS= read -r left < /src/left-00
+IFS= read -r right < /other/right-00
+IFS= read -r stable_left < /src/left-31
+IFS= read -r stable_right < /other/right-31
+IFS= read -r live < /out/nested/live
+printf '%s:%s:%s:%s:%s' "$left" "$right" "$stable_left" "$stable_right" "$live""#
+        .to_vec();
+    command.arguments.extend((0..8937).map(|_| b"x".to_vec()));
+    let root = &build.views[&BuildPath::new(b"/".to_vec())?];
+    fs::write(
+        root.writable_path(Path::new("out/nested"))?.join("live"),
+        b"codegen\n",
+    )?;
+    let execution = LinkExecution {
+        build: &build,
+        store: &store,
+        late: Default::default(),
+        policy: &policy,
+        deadline: Instant::now() + policy.timeout,
+        diagnostic_limit: 1024,
+    };
+    let reply = execution.run(&command, &mut || Ok(()))?;
+    assert_eq!(reply.status, LinkExit::Code(0));
+    assert_eq!(reply.stdout, b"left:right:old:old:codegen");
     Ok(())
 }
 
@@ -413,6 +552,7 @@ fn distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays() -> R
     assert_eq!(output(&spec)?, b"second");
     let target = store.lookup_tree(second)?.context("second input missing")?;
     let view = store.mount_tree_protected(
+        usize::MAX,
         target,
         temporary.path(),
         &[PathBuf::from("out")],

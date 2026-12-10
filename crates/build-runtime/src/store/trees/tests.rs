@@ -501,7 +501,8 @@ fn benchmark_compressed_views_across_filesystems() -> Result<()> {
         for iteration in 0..6 {
             let lease = store.lookup_tree(id)?.context("benchmark tree missing")?;
             let start = Instant::now();
-            let view = store.mount_tree_protected(lease, parent, &[], &mut || Ok(()))?;
+            let view =
+                store.mount_tree_protected(usize::MAX, lease, parent, &[], &mut || Ok(()))?;
             let setup = start.elapsed().as_micros();
             let start = Instant::now();
             let mut total = 0_u64;

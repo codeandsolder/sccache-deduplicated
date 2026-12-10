@@ -649,6 +649,24 @@ fn capture_locations(
     Ok(outputs)
 }
 
+/// The complete invocation and all mandatory bindings share one Bubblewrap
+/// argument budget. Optional cached-view overlays cannot consume another
+/// view's reserved arguments.
+fn overlay_capacity<T>(
+    invocation: &SandboxInvocation,
+    views: &BTreeMap<BuildPath, T>,
+    writable: &BTreeSet<BuildPath>,
+    incremental: bool,
+) -> usize {
+    let mandatory = views.len().saturating_sub(1)
+        + writable
+            .iter()
+            .filter(|path| !views.contains_key(*path))
+            .count()
+        + usize::from(incremental);
+    crate::sandbox::overlay_binding_capacity(invocation, mandatory)
+}
+
 /// Mount every declared backing input, permitting target-file overlays only
 /// where no writable directory or more-specific immutable mount can hide it.
 fn mount_input_views(
@@ -657,6 +675,7 @@ fn mount_input_views(
     scratch: &Path,
     leases: BTreeMap<BuildPath, Arc<TreeLease>>,
     writable: &BTreeSet<BuildPath>,
+    mut remaining_overlays: usize,
     check: &mut Checkpoint<'_>,
 ) -> Result<BTreeMap<BuildPath, MountedTree>> {
     let protected_system = [
@@ -685,10 +704,15 @@ fn mount_input_views(
                 )
                 .map(|path| relative(path, &point).map(Path::to_owned))
                 .collect::<Result<Vec<_>>>()?;
-            Ok((
-                point,
-                store.mount_tree_protected(lease, scratch, &protected, check)?,
-            ))
+            let view = store.mount_tree_protected(
+                remaining_overlays,
+                lease,
+                scratch,
+                &protected,
+                check,
+            )?;
+            remaining_overlays -= view.overlay_bindings().count();
+            Ok((point, view))
         })
         .collect::<Result<_>>()?;
     Ok(views)
@@ -699,15 +723,11 @@ fn mount_input_views(
 fn bind_file_overlays(
     plan: &mut SandboxPlan,
     views: &BTreeMap<BuildPath, MountedTree>,
-    extended: Option<&MountedTree>,
+    overrides: &BTreeMap<BuildPath, MountedTree>,
     check: &mut Checkpoint<'_>,
 ) -> Result<()> {
     for (point, view) in views {
-        let view = if point.as_bytes() == b"/" {
-            extended.unwrap_or(view)
-        } else {
-            view
-        };
+        let view = overrides.get(point).unwrap_or(view);
         if let Some(stats) = view.overlay_stats() {
             log::debug!(
                 "native CAS action mount {} reused base with {} block clones and {} bytes copied",
@@ -782,20 +802,10 @@ fn prepare_stdin(
     })
 }
 
-fn sandbox_plan(
-    views: &BTreeMap<BuildPath, MountedTree>,
-    root_point: &BuildPath,
-    writable: &BTreeSet<BuildPath>,
-    check: &mut Checkpoint<'_>,
-) -> Result<SandboxPlan> {
-    ensure!(root_point.as_bytes() == b"/", "invalid root mount");
-    sandbox_plan_from_root(views, writable, None, check)
-}
-
-fn sandbox_plan_from_root(
+fn sandbox_plan_with_views(
     views: &BTreeMap<BuildPath, MountedTree>,
     writable: &BTreeSet<BuildPath>,
-    extended: Option<&MountedTree>,
+    overrides: &BTreeMap<BuildPath, MountedTree>,
     check: &mut Checkpoint<'_>,
 ) -> Result<SandboxPlan> {
     let root_point = &BuildPath::new(b"/".to_vec())?;
@@ -804,7 +814,7 @@ fn sandbox_plan_from_root(
     let root_source = if root_writable {
         root.writable_path(Path::new(""))?.to_owned()
     } else {
-        extended.unwrap_or(root).root().to_owned()
+        overrides.get(root_point).unwrap_or(root).root().to_owned()
     };
     let mut plan = SandboxPlan::new(
         &root_source,
@@ -821,7 +831,7 @@ fn sandbox_plan_from_root(
             let source = if is_writable {
                 view.writable_path(Path::new(""))?.to_owned()
             } else {
-                view.root().to_owned()
+                overrides.get(path).unwrap_or(view).root().to_owned()
             };
             plan.bind(
                 &source,
@@ -848,7 +858,7 @@ fn sandbox_plan_from_root(
             MountAccess::Writable,
         )?;
     }
-    bind_file_overlays(&mut plan, views, extended, check)?;
+    bind_file_overlays(&mut plan, views, overrides, check)?;
     Ok(plan)
 }
 
@@ -910,7 +920,9 @@ impl PreparedBuild {
         let writable = writable_locations(spec, &leases)?;
         // Reuse immutable compressed FUSE views. Only output parents
         // normally need private scratch.
-        let mut views = mount_input_views(spec, store, scratch, leases, &writable, check)?;
+        let capacity = overlay_capacity(&invocation, &leases, &writable, incremental.is_some());
+        let mut views =
+            mount_input_views(spec, store, scratch, leases, &writable, capacity, check)?;
         for path in &writable {
             check()?;
             let (point, _) = backing(&views, path)?;
@@ -921,7 +933,7 @@ impl PreparedBuild {
                 .context("native input view missing")?
                 .mark_writable(&relative, check)?;
         }
-        let mut plan = sandbox_plan(&views, &root_point, &writable, check)?;
+        let mut plan = sandbox_plan_with_views(&views, &writable, &BTreeMap::new(), check)?;
         if let Some(workspace) = &incremental {
             plan.bind(
                 workspace.tree.root(),
@@ -1205,7 +1217,7 @@ impl LinkExecution<'_> {
         command: &crate::CommandSpec,
         check: &mut Checkpoint<'_>,
     ) -> Result<LinkReply> {
-        self.run_in_plan(&self.build.plan, command, check)
+        self.run_continuation(command, None, check)
     }
 
     /// Run with an append-only extension of the original immutable CAS root.
@@ -1224,33 +1236,16 @@ impl LinkExecution<'_> {
             .map(|lease| (lease.id(), Arc::clone(lease)))
             .collect();
         let lease = self.store.resident_recipe(root, &inputs, check)?;
-        let protected = self
-            .build
-            .writable
-            .iter()
-            .chain(
-                self.build
-                    .views
-                    .keys()
-                    .filter(|path| path.as_bytes() != b"/"),
-            )
-            .map(|path| host_path(&path.as_bytes()[1..]).to_owned())
-            .chain([PathBuf::from("proc"), PathBuf::from("dev")])
-            .collect::<Vec<_>>();
         self.late
             .borrow_mut()
             .extend(self.build, Arc::clone(&lease), check)?;
-        let view =
-            self.store
-                .mount_tree_protected(lease, &self.policy.scratch, &protected, check)?;
-        let plan = self.build.extended_plan(&view, check)?;
-        self.run_in_plan(&plan, command, check)
+        self.run_continuation(command, Some(lease), check)
     }
 
-    fn run_in_plan(
+    fn run_continuation(
         &self,
-        plan: &SandboxPlan,
         command: &crate::CommandSpec,
+        extended_root: Option<Arc<TreeLease>>,
         check: &mut Checkpoint<'_>,
     ) -> Result<LinkReply> {
         ensure!(
@@ -1258,8 +1253,15 @@ impl LinkExecution<'_> {
             "linker continuation stdin is not supported"
         );
         let invocation = SandboxInvocation::from_spec(command)?;
+        let (plan, _overrides) = self.build.continuation_plan(
+            self.store,
+            &self.policy.scratch,
+            &invocation,
+            extended_root,
+            check,
+        )?;
         let mut result = run_child(
-            plan,
+            &plan,
             Stdio::null(),
             &invocation,
             self.policy,
