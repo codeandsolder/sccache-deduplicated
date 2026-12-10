@@ -1021,7 +1021,10 @@ pub(super) fn resolve(
             .incremental_guard
             .is_some_and(|previous| previous != incremental_guard)
         {
-            debug!("retained incremental external dependency proof changed; retrying cold");
+            debug!(
+                "retained incremental external dependency proof changed; retrying cold: {:?} -> {incremental_guard:?}",
+                receipt.incremental_guard
+            );
             return Ok(DependencyDecision::RetryCold);
         }
         return Ok(DependencyDecision::Verified {

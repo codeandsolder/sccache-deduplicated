@@ -467,7 +467,8 @@ impl RuntimeReplay {
     }
 }
 
-/// Origin-approved external dependency proof retained with a compiler session.
+/// Origin-approved dependency proof retained with a compiler session.
+///
 /// The receipt is re-resolved against the new caller, never trusted merely
 /// because it accompanied a local or replicated CAS tree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

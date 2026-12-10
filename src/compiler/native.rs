@@ -2109,6 +2109,10 @@ impl CompilerPlan {
                 incremental_guard, ..
             }) => {
                 let reuse = incremental_guard == proof.guard;
+                debug!(
+                    "incremental preflight: prior guard {:?}, replay guard {incremental_guard:?}, reuse {reuse}",
+                    proof.guard
+                );
                 let link_contexts = std::mem::take(&mut candidate.runtime_link_contexts);
                 let link_required = std::mem::take(&mut candidate.runtime_link_required);
                 candidate.retained_runtime = reuse.then(|| {
@@ -2121,7 +2125,10 @@ impl CompilerPlan {
                 *self = candidate;
                 reuse
             }
-            Ok(_) => false,
+            Ok(decision) => {
+                debug!("incremental preflight did not verify: {decision:?}");
+                false
+            }
             Err(error) => {
                 debug!("retained incremental proof does not match caller: {error:#}");
                 false
@@ -4592,6 +4599,11 @@ void payload(void) {
     }
 
     fn verify_runtime_incremental_input_mutation(dual_role: bool) -> Result<()> {
+        let _ = env_logger::builder()
+            .is_test(true)
+            .filter_module("sccache::compiler::native", log::LevelFilter::Debug)
+            .filter_module("sccache_build::execution", log::LevelFilter::Debug)
+            .try_init();
         use object::{Object, ObjectSection};
         let rustc = fixture_rustc()?;
         let fixture = CompilerPlanFixture::new()?;

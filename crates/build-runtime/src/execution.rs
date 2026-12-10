@@ -557,6 +557,28 @@ struct IncrementalWorkspace {
 }
 
 impl IncrementalWorkspace {
+    fn local_seed(
+        spec: &ExecutionSpec,
+        store: &NativeStore,
+        identity: crate::incremental::IncrementalIdentity,
+    ) -> Option<TreeLease> {
+        if spec.runtime_dependencies.observes() {
+            return None;
+        }
+        match store.incremental_seed(identity) {
+            Ok(seed) => seed.filter(|seed| {
+                !seed
+                    .manifest()
+                    .entries
+                    .contains_key(INCREMENTAL_PROOF_FILE.as_bytes())
+            }),
+            Err(error) => {
+                log::warn!("incremental candidate lookup failed: {error:#}");
+                None
+            }
+        }
+    }
+
     fn prepare(
         spec: &ExecutionSpec,
         store: &NativeStore,
@@ -579,22 +601,7 @@ impl IncrementalWorkspace {
         let directory = tempfile::Builder::new()
             .prefix("build-mutable-rust-incremental-")
             .tempdir_in(scratch)?;
-        let local_seed = if !spec.runtime_dependencies.observes() {
-            match store.incremental_seed(identity) {
-                Ok(seed) => seed.filter(|seed| {
-                    !seed
-                        .manifest()
-                        .entries
-                        .contains_key(INCREMENTAL_PROOF_FILE.as_bytes())
-                }),
-                Err(error) => {
-                    log::warn!("incremental candidate lookup failed: {error:#}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let local_seed = Self::local_seed(spec, store, identity);
         let (seed, guard) = if let Some(candidate) = approved_seed {
             ensure!(
                 spec.runtime_dependencies.observes() && candidate.identity == identity,
@@ -1723,6 +1730,19 @@ enum ExecutionMode<'a, 'b> {
     Observed(ObservationAttempt<'a, 'b>),
 }
 
+/// Approval callback for a completed execution attempt.
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub type RuntimeApproval<'a> = dyn FnMut(
+        ExitStatus,
+        crate::runtime_receipt::RuntimeReceipt,
+        &mut Checkpoint<'_>,
+    ) -> Result<Option<ContentId>>
+    + 'a;
+
 /// The receipt callback owns origin validation and returns whether this
 /// exact attempt may proceed to capture. False discards its private outputs.
 #[cfg(all(
@@ -1734,11 +1754,7 @@ pub struct ObservationAttempt<'a, 'b> {
     pub metadata_limit: u64,
     pub incremental_seed: Option<&'a ObservedIncrementalSeed>,
     pub linker: Option<&'a mut LiveLinker<'b>>,
-    pub approve: &'a mut dyn FnMut(
-        ExitStatus,
-        crate::runtime_receipt::RuntimeReceipt,
-        &mut Checkpoint<'_>,
-    ) -> Result<Option<ContentId>>,
+    pub approve: &'a mut RuntimeApproval<'a>,
 }
 
 /// Run a provisional observed attempt and capture only approved outputs.
@@ -1895,11 +1911,7 @@ fn run_observed_attempt(
         .incremental
         .as_ref()
         .and_then(|workspace| workspace.guard);
-    if let Some(guard) = (attempt.approve)(result.status, receipt, check)? {
-        Ok(Some((result, guard)))
-    } else {
-        Ok(None)
-    }
+    Ok((attempt.approve)(result.status, receipt, check)?.map(|guard| (result, guard)))
 }
 
 #[expect(
