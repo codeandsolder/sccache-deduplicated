@@ -65,6 +65,7 @@ struct CommandInputs {
     allow_shlib_undefined: Option<bool>,
     explicit_input_format: bool,
     information_exit: bool,
+    response_quoting: Option<OsString>,
     observes_archive_layout: bool,
     state: LibraryState,
 }
@@ -113,6 +114,8 @@ pub(super) struct LinkerSearch {
     pub bfd: bool,
     pub information: InformationOptions,
     pub coff: bool,
+    pub response_syntax: Option<ResponseSyntax>,
+    pub response_budget: ResponseBudget,
     pub coff_library_path: Vec<PathBuf>,
     pub native: bool,
     pub ld_library_path: Vec<PathBuf>,
@@ -131,31 +134,72 @@ fn split_paths(value: &OsStr) -> Vec<PathBuf> {
 pub(super) enum ResponseSyntax {
     #[default]
     Gnu,
-    CoffWindows,
-    CoffPosix,
+    Dialect(Dialect),
 }
 
 impl ResponseSyntax {
     pub(super) fn for_linker(coff: bool, words: &[OsString]) -> Result<Self> {
-        if !coff {
-            return Ok(Self::Gnu);
+        if coff {
+            Self::for_llvm(true, words)
+        } else {
+            Ok(Self::Gnu)
         }
-        let style = words
+    }
+
+    pub(super) fn for_llvm(coff: bool, words: &[OsString]) -> Result<Self> {
+        // LLVM parses raw argv to select the tokenizer. Reuse the option
+        // grammar so an output filename or other operand that happens to
+        // spell --rsp-quoting cannot select the style.
+        let style = if words
             .iter()
-            .rev()
-            .find_map(|word| word.as_bytes().strip_prefix(b"--rsp-quoting="));
-        match style {
-            None | Some(b"windows") => Ok(Self::CoffWindows),
-            Some(b"posix") => Ok(Self::CoffPosix),
-            _ => bail!("invalid COFF linker response-file quoting"),
+            .any(|word| word.as_bytes().starts_with(b"--rsp-quoting"))
+        {
+            if coff {
+                coff::response_quoting(words)?
+            } else {
+                CommandInputs::parse_words(
+                    words.to_vec(),
+                    InformationOptions::Unknown,
+                    None,
+                    ArgumentPhase::RawResponse,
+                )?
+                .0
+                .response_quoting
+            }
+        } else {
+            None
+        };
+        let dialect = match style.as_deref().map(OsStrExt::as_bytes) {
+            None if coff => Dialect::LlvmWindows,
+            None | Some(b"posix") => Dialect::LlvmGnu,
+            Some(b"windows") => Dialect::LlvmWindows,
+            _ => bail!("invalid LLVM linker response-file quoting"),
+        };
+        Ok(Self::Dialect(dialect))
+    }
+
+    fn max_response_files(self) -> usize {
+        match self {
+            Self::Dialect(dialect) => dialect.max_response_files(),
+            Self::Gnu => usize::MAX,
         }
     }
 
     fn words(self, bytes: &[u8], budget: &mut ResponseBudget) -> Result<Vec<OsString>> {
         match self {
-            Self::Gnu => gnu_response_words_bounded(bytes, budget),
-            Self::CoffPosix => Dialect::LlvmGnu.words(bytes, budget),
-            Self::CoffWindows => Dialect::LlvmWindows.words(bytes, budget),
+            Self::Gnu => {
+                // For an unidentified GNU-style tool, accept only tokens
+                // common to the known dialects. Never silently change
+                // filesystem operands through guessed quoting semantics.
+                let mut other = budget.clone();
+                let words = gnu_response_words_bounded(bytes, budget)?;
+                ensure!(
+                    words == Dialect::GccUnknown.words(bytes, &mut other)?,
+                    "ambiguous response quoting for an unidentified linker"
+                );
+                Ok(words)
+            }
+            Self::Dialect(dialect) => dialect.words(bytes, budget),
         }
     }
 }
@@ -168,35 +212,74 @@ pub(super) enum ResponseSource<'a> {
     File(PathBuf),
 }
 
+/// Keep exactly the bytes that selected the link closure. The later
+/// packaging pass must never substitute a newer version of an @file.
+pub(super) type ResponseFiles = BTreeMap<PathBuf, Vec<u8>>;
+
+pub(super) fn record_response(
+    files: &mut ResponseFiles,
+    path: PathBuf,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    use std::collections::btree_map::Entry;
+    match files.entry(path) {
+        Entry::Vacant(entry) => {
+            entry.insert(bytes);
+        }
+        Entry::Occupied(entry) => ensure!(
+            entry.get() == &bytes,
+            "linker response changed during discovery: {}",
+            entry.key().display()
+        ),
+    }
+    Ok(())
+}
+
 pub(super) fn expand_response<'a>(
     words: &[OsString],
+    cwd: &Path,
     syntax: ResponseSyntax,
+    budget: &mut ResponseBudget,
     mut source: impl FnMut(&Path) -> Result<ResponseSource<'a>>,
-) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
-    let mut expansion = ResponseFileExpansion::new(words);
-    let mut files = BTreeSet::new();
+) -> Result<(Vec<OsString>, ResponseFiles)> {
+    let mut expansion = ResponseFileExpansion::with_budget(words, budget.clone());
+    let mut remaining_files = syntax.max_response_files();
+    let mut files = ResponseFiles::new();
     let mut output = Vec::new();
     while let Some(word) = expansion.next_argument() {
         if let Some(response) = word.as_bytes().strip_prefix(b"@").filter(|p| !p.is_empty()) {
-            let path = PathBuf::from(OsString::from_vec(response.to_vec()));
+            remaining_files = remaining_files
+                .checked_sub(1)
+                .context("linker response-file count limit exceeded")?;
+            let path = cwd.join(OsStr::from_bytes(response));
             let split = |bytes: &[u8], budget: &mut ResponseBudget| syntax.words(bytes, budget);
-            match source(&path)? {
-                ResponseSource::Captured(bytes) => expansion.expand_captured(&path, bytes, split),
+            let bytes = match source(&path)? {
+                ResponseSource::Captured(bytes) => expansion
+                    .expand_captured(&path, bytes, split)
+                    .map(|()| bytes.to_vec()),
                 ResponseSource::File(physical) => expansion.expand_checked(&physical, split),
             }
             .with_context(|| format!("expand linker response {}", path.display()))?;
-            files.insert(path);
+            record_response(&mut files, path, bytes)?;
         } else {
             output.push(word);
         }
     }
+    *budget = expansion.into_budget();
     Ok((output, files))
 }
 
 /// Keep the original argument positions while parsing the linker grammar.
 /// The same parser that selects files identifies which tokens may be lowered;
 /// option operands such as SONAME, runpath and symbol names remain literal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgumentPhase {
+    Expanded,
+    RawResponse,
+}
+
 struct LinkWords<'a> {
+    phase: ArgumentPhase,
     pending: VecDeque<OsString>,
     next: usize,
     rewrite: Option<(&'a Path, Vec<OsString>)>,
@@ -207,6 +290,15 @@ impl LinkWords<'_> {
         let word = self.pending.pop_front()?;
         self.next += 1;
         Some(word)
+    }
+
+    fn operand(&mut self) -> Result<Option<OsString>> {
+        let operand = self.pop_front();
+        ensure!(
+            operand.is_some() || self.phase == ArgumentPhase::RawResponse,
+            "missing linker option operand"
+        );
+        Ok(operand)
     }
 
     fn rewrite_path(&mut self, index: usize, prefix: usize, path: &OsStr, list: bool) {
@@ -257,7 +349,12 @@ fn path_value(
 
 /// Lower only operands that the linker parser identified as filesystem paths.
 pub(super) fn relative_arguments(words: Vec<OsString>, cwd: &Path) -> Result<Vec<OsString>> {
-    let (_, words) = CommandInputs::parse_words(words, InformationOptions::Unknown, Some(cwd))?;
+    let (_, words) = CommandInputs::parse_words(
+        words,
+        InformationOptions::Unknown,
+        Some(cwd),
+        ArgumentPhase::Expanded,
+    )?;
     words.context("missing rewritten linker arguments")
 }
 
@@ -268,10 +365,7 @@ fn value(
     pending: &mut LinkWords<'_>,
 ) -> Result<Option<OsString>> {
     if arg == long || short == Some(arg) {
-        return pending
-            .pop_front()
-            .context("missing linker option operand")
-            .map(Some);
+        return pending.operand();
     }
     if let Some(rest) = arg
         .strip_prefix(long)
@@ -319,6 +413,10 @@ impl CommandInputs {
     }
 
     fn parse_remaining_option(&mut self, arg: &[u8], pending: &mut LinkWords<'_>) -> Result<()> {
+        if let Some(style) = value(arg, b"--rsp-quoting", None, pending)? {
+            self.response_quoting = Some(style);
+            return Ok(());
+        }
         if let Some(plugin) =
             value(arg, b"--plugin", None, pending)?.or(value(arg, b"-plugin", None, pending)?)
         {
@@ -374,9 +472,7 @@ impl CommandInputs {
         // A separate short-option operand can itself spell an information
         // option. Do not match short prefixes against longer linker options.
         if matches!(arg, b"-A" | b"-P" | b"-F" | b"-f" | b"-y") {
-            pending
-                .pop_front()
-                .context("missing linker option operand")?;
+            drop(pending.operand()?);
             return Ok(());
         }
         // Value-taking options that are not input files. Keep this
@@ -465,16 +561,18 @@ impl CommandInputs {
     }
 
     fn parse(words: Vec<OsString>, information: InformationOptions) -> Result<Self> {
-        Ok(Self::parse_words(words, information, None)?.0)
+        Ok(Self::parse_words(words, information, None, ArgumentPhase::Expanded)?.0)
     }
 
     fn parse_words(
         words: Vec<OsString>,
         information: InformationOptions,
         cwd: Option<&Path>,
+        phase: ArgumentPhase,
     ) -> Result<(Self, Option<Vec<OsString>>)> {
         let rewrite = cwd.map(|cwd| (cwd, words.clone()));
         let mut pending = LinkWords {
+            phase,
             pending: VecDeque::from(words),
             next: 0,
             rewrite,
@@ -494,7 +592,11 @@ impl CommandInputs {
                 // Keep possible outputs optional: e.g. LLD --reproduce
                 // can write its archive even for a version/help exit.
                 result.information_exit = true;
-            } else if result.apply_state_option(arg, &mut states)? {
+            } else if (phase == ArgumentPhase::RawResponse
+                && arg == b"--pop-state"
+                && states.is_empty())
+                || result.apply_state_option(arg, &mut states)?
+            {
                 // State-only option; no file operand.
             } else if let Some(path) = path_value(arg, b"--rpath-link", None, &mut pending, true)?
                 .or(path_value(arg, b"-rpath-link", None, &mut pending, true)?)
@@ -539,9 +641,7 @@ impl CommandInputs {
                         .is_some_and(|rest| rest.starts_with(b"="))
             }) {
                 if !arg.contains(&b'=') {
-                    pending
-                        .pop_front()
-                        .context("missing linker segment address")?;
+                    drop(pending.operand()?);
                 }
             } else if let Some(path) =
                 path_value(arg, b"--script", Some(b"-T"), &mut pending, false)?
@@ -574,7 +674,10 @@ impl CommandInputs {
                 result.parse_remaining_option(arg, &mut pending)?;
             }
         }
-        ensure!(states.is_empty(), "unbalanced linker state stack");
+        ensure!(
+            phase == ArgumentPhase::RawResponse || states.is_empty(),
+            "unbalanced linker state stack"
+        );
         Ok((result, pending.rewrite.map(|(_, words)| words)))
     }
 }
@@ -837,6 +940,7 @@ fn selection_script(bytes: &[u8]) -> Result<bool> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct LinkClosure {
     pub files: BTreeSet<PathBuf>,
+    pub response_files: ResponseFiles,
     pub archives: BTreeSet<PathBuf>,
     pub opaque_files: BTreeSet<PathBuf>,
     pub plugins: Vec<OsString>,
@@ -881,6 +985,7 @@ impl LinkClosure {
     /// Compare the selected graph, not advisory path relocation metadata.
     pub(super) fn same_selection(&self, other: &Self) -> bool {
         self.files == other.files
+            && self.response_files == other.response_files
             && self.archives == other.archives
             && self.opaque_files == other.opaque_files
             && self.plugins == other.plugins
@@ -898,28 +1003,37 @@ impl LinkClosure {
         virtual_file: &dyn Fn(&Path) -> bool,
     ) -> Result<Self> {
         ensure!(cwd.is_absolute(), "linker cwd must be absolute");
-        let syntax = ResponseSyntax::for_linker(configuration.coff, &words)?;
-        let (expanded, response_files) = expand_response(&words, syntax, |path| {
-            Ok(ResponseSource::File(physical(&cwd.join(path))?))
-        })?;
-        if configuration.coff {
-            return coff::discover(
+        let syntax = match configuration.response_syntax {
+            Some(syntax) => syntax,
+            None => ResponseSyntax::for_linker(configuration.coff, &words)?,
+        };
+        let mut budget = configuration.response_budget.clone();
+        let (expanded, response_files) =
+            expand_response(&words, cwd, syntax, &mut budget, |path| {
+                Ok(ResponseSource::File(physical(path)?))
+            })?;
+        let response_paths = response_files.keys().cloned().collect();
+        let mut closure = if configuration.coff {
+            coff::discover(
                 expanded,
                 cwd,
                 &configuration,
-                response_files,
+                response_paths,
                 physical,
                 virtual_file,
-            );
-        }
-        Self::discover_elf(
-            expanded,
-            cwd,
-            configuration,
-            response_files,
-            physical,
-            virtual_file,
-        )
+            )?
+        } else {
+            Self::discover_elf(
+                expanded,
+                cwd,
+                configuration,
+                response_paths,
+                physical,
+                virtual_file,
+            )?
+        };
+        closure.response_files = response_files;
+        Ok(closure)
     }
 
     fn discover_elf(
@@ -945,6 +1059,7 @@ impl LinkClosure {
             allow_shlib_undefined,
             explicit_input_format,
             information_exit,
+            response_quoting: _,
             observes_archive_layout: _,
             state,
         } = command;
@@ -963,6 +1078,7 @@ impl LinkClosure {
             sysroot,
             closure: Self {
                 files: BTreeSet::new(),
+                response_files: ResponseFiles::new(),
                 archives: BTreeSet::new(),
                 opaque_files: BTreeSet::new(),
                 plugins: Vec::new(),
@@ -2177,6 +2293,176 @@ mod tests {
         ] {
             assert!(closure.files.contains(&root.join(file)), "missing {file}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn driver_and_linker_response_expansion_share_one_metadata_allowance() -> Result<()> {
+        let root = Path::new("/captured");
+        let mut budget = ResponseBudget::new(4096);
+        let input = "a".repeat(1500);
+        let arguments = words(&["@args"]);
+        let syntax = ResponseSyntax::Dialect(Dialect::LlvmGnu);
+        let (expanded, _) = expand_response(&arguments, root, syntax, &mut budget, |_| {
+            Ok(ResponseSource::Captured(input.as_bytes()))
+        })?;
+        assert_eq!(expanded, [OsString::from(&input)]);
+        assert!(
+            expand_response(&arguments, root, syntax, &mut budget, |_| Ok(
+                ResponseSource::Captured(input.as_bytes())
+            ),)
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn linker_response_snapshot_rejects_changes_between_references() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let path = root.join("args.rsp");
+        let first = b"-lfirst";
+        fs::write(&path, first)?;
+        let (expanded, snapshot) = expand_response(
+            &words(&["@args.rsp"]),
+            root,
+            ResponseSyntax::Gnu,
+            &mut ResponseBudget::default(),
+            |path| Ok(ResponseSource::File(path.to_owned())),
+        )?;
+        fs::write(&path, b"-lsecond")?;
+        assert_eq!(expanded, words(&["-lfirst"]));
+        assert_eq!(snapshot[&path], first);
+
+        let mut calls = 0;
+        assert!(
+            expand_response(
+                &words(&["@args.rsp", "@args.rsp"]),
+                root,
+                ResponseSyntax::Gnu,
+                &mut ResponseBudget::default(),
+                |path| {
+                    calls += 1;
+                    if calls == 2 {
+                        fs::write(path, first)?;
+                    }
+                    Ok(ResponseSource::File(path.to_owned()))
+                }
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn linker_response_hardlink_cycles_are_rejected_and_reuse_is_valid() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let path = root.join("first.rsp");
+        let alias = root.join("alias.rsp");
+        fs::write(&path, b"@alias.rsp")?;
+        fs::hard_link(&path, &alias)?;
+        let arguments = words(&["@first.rsp", "@alias.rsp"]);
+        assert!(
+            expand_response(
+                &arguments,
+                root,
+                ResponseSyntax::Gnu,
+                &mut ResponseBudget::default(),
+                |path| Ok(ResponseSource::File(path.to_owned()))
+            )
+            .is_err()
+        );
+        fs::write(&path, b"-lfoo")?;
+        let (expanded, snapshot) = expand_response(
+            &arguments,
+            root,
+            ResponseSyntax::Gnu,
+            &mut ResponseBudget::default(),
+            |path| Ok(ResponseSource::File(path.to_owned())),
+        )?;
+        assert_eq!(expanded, words(&["-lfoo", "-lfoo"]));
+        assert_eq!(snapshot.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn deeply_nested_captured_linker_responses_use_a_bounded_iterative_stack() -> Result<()> {
+        const DEPTH: usize = 4096;
+        let mut responses = (0..DEPTH - 1)
+            .map(|index| format!("@{}", index + 1).into_bytes())
+            .collect::<Vec<_>>();
+        responses.push(b"-lterminal".to_vec());
+        let root = Path::new("/captured");
+        let (expanded, snapshot) = expand_response(
+            &words(&["@0"]),
+            root,
+            ResponseSyntax::Dialect(Dialect::LlvmGnu),
+            &mut ResponseBudget::default(),
+            |path| {
+                let index = path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .context("captured response name")?
+                    .parse::<usize>()?;
+                Ok(ResponseSource::Captured(
+                    responses.get(index).context("response index")?,
+                ))
+            },
+        )?;
+        assert_eq!(expanded, words(&["-lterminal"]));
+        assert_eq!(snapshot.len(), DEPTH);
+        assert!(
+            expand_response(
+                &words(&["@first"]),
+                root,
+                ResponseSyntax::Gnu,
+                &mut ResponseBudget::default(),
+                |_| Ok(ResponseSource::Captured(b"@alias")),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lld_raw_quoting_selection_distinguishes_option_operands() -> Result<()> {
+        let input = br#""--nonexistent-c\d""#;
+        for (arguments, expected) in [
+            (
+                &["-o", "--rsp-quoting=windows", "@args"][..],
+                "--nonexistent-cd",
+            ),
+            (
+                &[
+                    "--rsp-quoting",
+                    "windows",
+                    "-o",
+                    "--rsp-quoting=posix",
+                    "@args",
+                ],
+                r"--nonexistent-c\d",
+            ),
+            (
+                &["--rsp-quoting=windows", "@args", "--pop-state"],
+                r"--nonexistent-c\d",
+            ),
+            (
+                &["--", "--rsp-quoting=windows", "@args"],
+                "--nonexistent-cd",
+            ),
+        ] {
+            let syntax = ResponseSyntax::for_llvm(false, &words(arguments))?;
+            assert_eq!(
+                syntax.words(input, &mut ResponseBudget::default())?,
+                words(&[expected])
+            );
+        }
+        let syntax = ResponseSyntax::for_llvm(true, &words(&["--rsp-quoting", "posix", "@args"]))?;
+        assert_eq!(
+            syntax.words(input, &mut ResponseBudget::default())?,
+            words(&["--nonexistent-cd"])
+        );
         Ok(())
     }
 

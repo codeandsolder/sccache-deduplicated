@@ -29,13 +29,15 @@ pub(super) struct ResponseBudget {
 
 impl Default for ResponseBudget {
     fn default() -> Self {
-        Self {
-            remaining: RESPONSE_BUDGET,
-        }
+        Self::new(RESPONSE_BUDGET)
     }
 }
 
 impl ResponseBudget {
+    pub(super) const fn new(remaining: u64) -> Self {
+        Self { remaining }
+    }
+
     fn charge(&mut self, bytes: u64) -> Result<()> {
         let Some(remaining) = self.remaining.checked_sub(bytes) else {
             self.remaining = 0;
@@ -187,11 +189,20 @@ pub(super) struct ResponseFileExpansion {
 
 impl ResponseFileExpansion {
     pub(super) fn new(args: &[OsString]) -> Self {
+        Self::with_budget(args, ResponseBudget::default())
+    }
+
+    pub(super) fn with_budget(args: &[OsString], budget: ResponseBudget) -> Self {
         Self {
             pending: args.iter().rev().cloned().map(Entry::Argument).collect(),
             active: HashSet::new(),
-            budget: ResponseBudget::default(),
+            budget,
         }
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn into_budget(self) -> ResponseBudget {
+        self.budget
     }
 
     pub(super) fn next_argument(&mut self) -> Option<OsString> {
@@ -215,7 +226,7 @@ impl ResponseFileExpansion {
         split: impl FnOnce(&[u8], &mut ResponseBudget) -> Result<Vec<OsString>>,
     ) -> bool {
         match self.expand_checked(file, split) {
-            Ok(()) => true,
+            Ok(_) => true,
             Err(error) => {
                 debug!(
                     "failed to expand response file {}: {error:#}",
@@ -230,7 +241,7 @@ impl ResponseFileExpansion {
         &mut self,
         path: &Path,
         split: impl FnOnce(&[u8], &mut ResponseBudget) -> Result<Vec<OsString>>,
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         let (file, metadata) = self.budget.open(path)?;
         #[cfg(unix)]
         let identity = response_identity(&metadata);
@@ -241,7 +252,8 @@ impl ResponseFileExpansion {
             "cyclic response file reference"
         );
         let contents = self.budget.read_opened(file, &metadata)?;
-        self.push_response(identity, &contents, split)
+        self.push_response(identity, &contents, split)?;
+        Ok(contents)
     }
 
     /// Replay bytes captured in another execution namespace. Identical
@@ -303,9 +315,11 @@ pub(super) fn expand_driver_arguments<'a>(
                 .checked_sub(1)
                 .context("compiler response-file count limit exceeded")?;
             let path = cwd.join(path);
-            expansion
-                .expand_checked(&path, |bytes, budget| dialect.words(bytes, budget))
-                .with_context(|| format!("expand compiler response {}", path.display()))?;
+            drop(
+                expansion
+                    .expand_checked(&path, |bytes, budget| dialect.words(bytes, budget))
+                    .with_context(|| format!("expand compiler response {}", path.display()))?,
+            );
         } else {
             expanded.push(argument);
         }

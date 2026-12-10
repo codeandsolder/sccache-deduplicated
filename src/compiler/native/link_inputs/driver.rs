@@ -18,6 +18,7 @@ use crate::compiler::driver_plan::DriverCommand;
 use crate::compiler::driver_plan::{dry_commands, query_driver};
 use crate::compiler::driver_transcript::collect_environment;
 use crate::compiler::native::link_capture::CapturedInvocation;
+use crate::compiler::response_files::{Dialect, ResponseBudget};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PluginLoader {
@@ -79,6 +80,143 @@ fn vendor_lld_preserves_link_backend_contract() {
     }
 }
 
+#[test]
+fn linker_response_dialect_tracks_actual_selected_tool_version() -> Result<()> {
+    // Reproduced by asking each installed linker for --help with an
+    // intentionally unknown quoted argument. No link needs to execute.
+    let arguments = [OsString::from("@args.rsp")];
+    for (version, expected) in [
+        (
+            b"GNU ld (GNU Binutils) 2.47".as_slice(),
+            r"--nonexistent-c\d",
+        ),
+        (b"GNU gold (GNU Binutils 2.47) 1.16", r"--nonexistent-c\d"),
+        (
+            b"GNU ld (GNU Binutils for Debian) 2.43.1",
+            "--nonexistent-cd",
+        ),
+        (b"GNU gold (GNU Binutils 2.43.1) 1.16", "--nonexistent-cd"),
+        (
+            b"LLD 23.1.5 (compatible with GNU linkers)",
+            "--nonexistent-cd",
+        ),
+    ] {
+        let syntax = linker_response_syntax(version, false, &arguments)?;
+        let (expanded, _) = closure::expand_response(
+            &arguments,
+            Path::new("/captured"),
+            syntax,
+            &mut ResponseBudget::default(),
+            |_| Ok(closure::ResponseSource::Captured(br#"'--nonexistent-c\d'"#)),
+        )?;
+        assert_eq!(expanded, [OsString::from(expected)]);
+    }
+    Ok(())
+}
+
+/// BFD and gold use libiberty from binutils, not the C compiler's
+/// bundled copy. The backslash transition first shipped in binutils 2.44.
+/// Gold's banner ends with its own version, so inspect its binutils field.
+fn binutils_dialect(version: &[u8]) -> Dialect {
+    let line = version
+        .split(|&byte| byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let Ok(line) = std::str::from_utf8(line) else {
+        return Dialect::GccUnknown;
+    };
+    let numbers = if line.starts_with("GNU gold") {
+        line.split_once('(')
+            .and_then(|(_, tail)| tail.split_once(')'))
+            .map(|(field, _)| field)
+    } else {
+        Some(line.rsplit_once(')').map_or(line, |(_, tail)| tail))
+    };
+    let version = numbers.and_then(|field| {
+        field.split_whitespace().rev().find_map(|token| {
+            let (major, tail) = token.split_once('.')?;
+            let minor = tail
+                .split(|character: char| !character.is_ascii_digit())
+                .next()?;
+            Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
+        })
+    });
+    match version {
+        Some((major, minor)) if (major, minor) >= (2, 44) => Dialect::GccPosix,
+        Some(_) => Dialect::GccLegacy,
+        None => Dialect::GccUnknown,
+    }
+}
+
+fn linker_response_syntax(
+    version: &[u8],
+    coff: bool,
+    arguments: &[OsString],
+) -> Result<closure::ResponseSyntax> {
+    match PluginLoader::from_version(version) {
+        PluginLoader::Bfd | PluginLoader::Gold => {
+            Ok(closure::ResponseSyntax::Dialect(binutils_dialect(version)))
+        }
+        PluginLoader::Ignored => closure::ResponseSyntax::for_llvm(coff, arguments),
+        PluginLoader::Deferred => closure::ResponseSyntax::for_linker(coff, arguments),
+    }
+}
+
+fn compiler_response_syntax(version: &[u8], arguments: &[OsString]) -> closure::ResponseSyntax {
+    let line = version
+        .split(|&byte| byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    if line
+        .windows(b"clang version".len())
+        .any(|part| part == b"clang version")
+    {
+        return closure::ResponseSyntax::Dialect(Dialect::clang(arguments, false));
+    }
+    if version
+        .windows(b"Free Software Foundation".len())
+        .any(|part| part == b"Free Software Foundation")
+    {
+        let text = std::str::from_utf8(line).ok();
+        let major = text.and_then(|text| {
+            text.rsplit_once(')')
+                .map_or(text, |(_, tail)| tail)
+                .split_whitespace()
+                .find(|token| token.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        });
+        return closure::ResponseSyntax::Dialect(Dialect::gcc(major));
+    }
+    closure::ResponseSyntax::Gnu
+}
+
+fn has_response_files(arguments: &[OsString]) -> bool {
+    arguments.iter().any(|argument| {
+        let bytes = argument.as_bytes();
+        bytes.starts_with(b"@") && bytes.len() > 1
+    })
+}
+
+fn query_version(
+    program: &Path,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    arguments: &[OsString],
+) -> Result<Vec<u8>> {
+    let mut query = Command::new(program);
+    query.current_dir(cwd).env_clear().envs(environment);
+    // rust-lld is a multiplexer. Preserve its leading flavor selector.
+    if let Some(pair) = arguments.get(..2).filter(|pair| pair[0] == "-flavor") {
+        query.args(pair);
+    }
+    let version = query.arg("--version").output()?;
+    ensure!(
+        version.status.success(),
+        "query selected tool version: {}",
+        String::from_utf8_lossy(&version.stderr)
+    );
+    Ok(version.stdout)
+}
+
 pub(super) struct DriverPlan {
     pub executable: PathBuf,
     pub arguments: Vec<OsString>,
@@ -90,7 +228,7 @@ pub(super) struct DriverPlan {
     pub tools: BTreeSet<PathBuf>,
     pub gcc_lto: Option<GccLtoPlan>,
     pub search: closure::LinkerSearch,
-    pub response_files: BTreeSet<PathBuf>,
+    pub response_files: closure::ResponseFiles,
     pub compilation: CompileGraph,
     pub discovery: DiscoveryPaths,
 }
@@ -270,7 +408,8 @@ fn expand_capture(
     input: &LinkInputs,
     capture: &CapturedInvocation,
     syntax: closure::ResponseSyntax,
-) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
+    budget: &mut ResponseBudget,
+) -> Result<(Vec<OsString>, closure::ResponseFiles)> {
     let mut response_data = BTreeMap::<PathBuf, &[u8]>::new();
     for (index, bytes) in &capture.responses {
         let arg = capture
@@ -289,25 +428,26 @@ fn expand_capture(
             }
         }
     }
-    let (expanded, response_files) =
-        closure::expand_response(&capture.arguments, syntax, |path| {
-            let logical = capture.cwd.join(path);
-            let resolved = capture.existing_paths.get(&logical).unwrap_or(&logical);
+    closure::expand_response(
+        &capture.arguments,
+        &capture.cwd,
+        syntax,
+        budget,
+        |logical| {
+            let resolved = capture
+                .existing_paths
+                .get(logical)
+                .map_or(logical, PathBuf::as_path);
             if let Some(bytes) = response_data
-                .get(&logical)
+                .get(logical)
                 .or_else(|| response_data.get(resolved))
             {
                 Ok(closure::ResponseSource::Captured(bytes))
             } else {
-                Ok(closure::ResponseSource::File(input.physical(&logical)?))
+                Ok(closure::ResponseSource::File(input.physical(logical)?))
             }
-        })?;
-    let response_files = response_files
-        .into_iter()
-        .map(|path| capture.cwd.join(path))
-        .collect();
-
-    Ok((expanded, response_files))
+        },
+    )
 }
 
 struct ResolvedDriver {
@@ -697,15 +837,30 @@ impl DriverPlan {
         let flavor = target.flavor.as_str();
         let environment = environment(input, capture)?;
         let cwd = input.physical(&capture.cwd)?;
-        let coff = coff_linker(flavor, Path::new(linker_name), &capture.arguments);
-        let syntax = closure::ResponseSyntax::for_linker(coff, &capture.arguments)?;
-        let (expanded, response_files) = expand_capture(input, capture, syntax)?;
+        let executable = locate(linker_name, &cwd, &environment, input)?;
+        let coff = coff_linker(flavor, &executable, &capture.arguments);
+        let mut known_linker_version = None;
+        let syntax = if has_response_files(&capture.arguments) {
+            let version = query_version(&executable, &cwd, &environment, &capture.arguments)?;
+            if flavor.ends_with("-cc") {
+                compiler_response_syntax(&version, &capture.arguments)
+            } else {
+                let syntax = linker_response_syntax(&version, coff, &capture.arguments)?;
+                known_linker_version = Some(version);
+                syntax
+            }
+        } else {
+            closure::ResponseSyntax::Gnu
+        };
+        let mut response_budget = ResponseBudget::default();
+        let (expanded, response_files) =
+            expand_capture(input, capture, syntax, &mut response_budget)?;
         Self::from_driver(
             input,
             capture,
-            (linker_name, flavor),
+            (executable, flavor, known_linker_version),
             (cwd, environment),
-            (expanded, response_files),
+            (expanded, response_files, response_budget),
             target.native,
             DriverMode::CapturedLink {
                 generated,
@@ -721,8 +876,16 @@ impl DriverPlan {
     ) -> Result<Self> {
         let environment = environment(input, capture)?;
         let cwd = input.physical(&capture.cwd)?;
+        let executable = locate(input.compiler.as_os_str(), &cwd, &environment, input)?;
+        let syntax = if has_response_files(&capture.arguments) {
+            let version = query_version(&executable, &cwd, &environment, &capture.arguments)?;
+            compiler_response_syntax(&version, &capture.arguments)
+        } else {
+            closure::ResponseSyntax::Gnu
+        };
+        let mut response_budget = ResponseBudget::default();
         let (expanded, response_files) =
-            expand_capture(input, capture, closure::ResponseSyntax::Gnu)?;
+            expand_capture(input, capture, syntax, &mut response_budget)?;
         let mut query = Command::new(&input.compiler);
         let target = query
             .current_dir(&cwd)
@@ -738,9 +901,9 @@ impl DriverPlan {
         Self::from_driver(
             input,
             capture,
-            (input.compiler.as_os_str(), "gnu-cc"),
+            (executable, "gnu-cc", None),
             (cwd, environment),
-            (expanded, response_files),
+            (expanded, response_files, response_budget),
             native,
             DriverMode::Direct { stdin },
         )
@@ -749,15 +912,18 @@ impl DriverPlan {
     fn from_driver(
         input: &LinkInputs,
         capture: &CapturedInvocation,
-        (linker_name, flavor): (&OsStr, &str),
+        (executable, flavor, known_linker_version): (PathBuf, &str, Option<Vec<u8>>),
         (cwd, environment): (PathBuf, BTreeMap<OsString, OsString>),
-        (expanded, response_files): (Vec<OsString>, BTreeSet<PathBuf>),
+        (expanded, response_files, response_budget): (
+            Vec<OsString>,
+            closure::ResponseFiles,
+            ResponseBudget,
+        ),
         native: bool,
         mode: DriverMode<'_>,
     ) -> Result<Self> {
         let opaque_driver =
             super::super::super::c_driver_environment::opaque_driver_extension(&expanded);
-        let executable = locate(linker_name, &cwd, &environment, input)?;
         let ResolvedDriver {
             linker,
             arguments,
@@ -791,23 +957,12 @@ impl DriverPlan {
                 discovery,
             });
         };
-        let mut query = Command::new(&linker);
-        query.current_dir(&cwd).env_clear().envs(&environment);
-        // rust-lld is the generic multiplexer. Preserve the captured
-        // -flavor selector when asking it for version information.
-        if let Some(index) = arguments.iter().position(|arg| arg == "-flavor") {
-            query
-                .arg("-flavor")
-                .arg(arguments.get(index + 1).context("missing LLD flavor")?);
-        }
-        let version = query.arg("--version").output()?;
-        ensure!(
-            version.status.success(),
-            "query selected linker version: {}",
-            String::from_utf8_lossy(&version.stderr)
-        );
-        let bfd = version.stdout.starts_with(b"GNU ld");
-        let plugin_loader = PluginLoader::from_version(&version.stdout);
+        let version = match known_linker_version {
+            Some(version) => version,
+            None => query_version(&linker, &cwd, &environment, &arguments)?,
+        };
+        let bfd = version.starts_with(b"GNU ld");
+        let plugin_loader = PluginLoader::from_version(&version);
         let (default_search, output_format) = if bfd {
             gnu_linker_defaults(&linker, &arguments, input, &cwd, &environment)?
         } else {
@@ -815,6 +970,7 @@ impl DriverPlan {
             (Vec::new(), None)
         };
         let coff = coff_linker(flavor, &linker, &arguments);
+        let response_syntax = linker_response_syntax(&version, coff, &arguments)?;
         let information = if coff {
             closure::InformationOptions::Unknown
         } else {
@@ -841,6 +997,8 @@ impl DriverPlan {
                 bfd,
                 information,
                 coff,
+                response_syntax: Some(response_syntax),
+                response_budget,
                 coff_library_path: coff_library_path(capture),
                 native,
                 ld_library_path: capture

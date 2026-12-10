@@ -87,7 +87,7 @@ impl Dialect {
         windows_words(value.as_encoded_bytes(), budget)
     }
 
-    pub(super) const fn max_response_files(self) -> usize {
+    pub(in crate::compiler) const fn max_response_files(self) -> usize {
         match self {
             // libiberty rejects the 2000th @file directive.
             Self::GccLegacy | Self::GccPosix | Self::GccUnknown => 1999,
