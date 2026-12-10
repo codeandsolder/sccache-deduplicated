@@ -182,8 +182,9 @@ fn shell_with_immutable_file(
     store: &NativeStore,
     path: &[u8],
     contents: &[u8],
+    tools: &[&str],
 ) -> Result<(TreeManifest, crate::TreeId)> {
-    let shell = shell_root(store)?;
+    let shell = shell_root_with_tools(store, tools)?;
     let mut manifest = store
         .lookup_tree(shell)?
         .context("missing shell")?
@@ -791,9 +792,8 @@ fn verify_writable_mounts_and_invalid_outputs(
     spec.outputs = file_outputs;
     spec.command.arguments[1] = b"printf new > object".to_vec();
 
-    // A preexisting input cannot silently serve as a compiler output.
-    spec.outputs.get_mut("object").context("output")?.path =
-        BuildPath::new(b"/src/input".to_vec())?;
+    // A directory cannot serve as a regular-file replacement.
+    spec.outputs.get_mut("object").context("output")?.path = BuildPath::new(b"/src".to_vec())?;
     assert!(execute_test(spec, store, policy, None, || Ok(())).is_err());
     spec.outputs.get_mut("object").context("output")?.path =
         BuildPath::new(b"/src/missing/object".to_vec())?;
@@ -854,6 +854,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
             directory: File::open(dir.path())?,
             relative: "object".into(),
             baseline: None,
+            previous_file: None,
         },
     )]);
     assert!(
@@ -999,6 +1000,7 @@ fn main() {{
                     directory: File::open(self.root.path().join("out"))?,
                     relative: PathBuf::new(),
                     baseline,
+                    previous_file: None,
                 },
             )]),
             Capture {
@@ -1213,6 +1215,7 @@ fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> R
                 directory: File::open(&dir)?,
                 relative: PathBuf::new(),
                 baseline: None,
+                previous_file: None,
             },
         )]);
         Ok(ResultManifest {
@@ -1626,7 +1629,8 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
     use crate::{OutputKind, TreeLayer};
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(&temp.path().join("store"))?;
-    let (immutable, base) = shell_with_immutable_file(&store, b"out/library", b"external")?;
+    let (immutable, base) =
+        shell_with_immutable_file(&store, b"out/library", b"external", &["/bin/sh"])?;
     let (mut codegen, policy) = shell_output_fixture(
         temp.path(),
         base,
@@ -1692,6 +1696,106 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
     Ok(())
 }
 
+/// A named file can be both an immutable input and a privately
+/// replaced output. Never publish the original inode or a spurious
+/// optional artifact merely because it was present before execution.
+#[test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
+fn file_replacement_preserves_read_before_write_and_optional_presence() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let (original, base) =
+        shell_with_immutable_file(&store, b"out/source", b"original", &["/bin/sh", "/bin/rm"])?;
+    let (mut spec, policy) = shell_output_fixture(
+        temp.path(), base, ContentId::of(b"replacement"),
+        br#"IFS= read -r old < /out/source || :; printf '%s replaced' "$old" > /out/source; printf object > /out/nested/object; printf extra > /out/pass.001"#,
+    )?;
+    spec.outputs.insert(
+        "replacement".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/source".to_vec())?,
+            required: false,
+            kind: OutputKind::File,
+        },
+    );
+    spec.outputs.insert(
+        "generated".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out".to_vec())?,
+            required: true,
+            kind: OutputKind::GeneratedFiles,
+        },
+    );
+    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let manifest = result.successful_result().context("replacement failed")?;
+    spec.action_request()?.validate_result(manifest)?;
+    let blob = manifest.outputs["replacement"].test_file_blob();
+    assert_eq!(blob.id, ContentId::of(b"original replaced"));
+    let Artifact::GeneratedFiles(tree) = &manifest.outputs["generated"] else {
+        anyhow::bail!("wrong generated output kind");
+    };
+    assert_eq!(tree.entries.len(), 1);
+    assert!(tree.entries.contains_key(b"pass.001".as_slice()));
+    assert_eq!(
+        store
+            .lookup_tree(base)?
+            .context("missing input tree")?
+            .manifest(),
+        &original
+    );
+
+    // An optional file that is not touched remains an input only, even
+    // under the independently generated file-set directory.
+    spec.command.arguments[1] = b"printf object > /out/nested/object".to_vec();
+    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let manifest = result
+        .successful_result()
+        .context("optional output action failed")?;
+    spec.action_request()?.validate_result(manifest)?;
+    assert!(!manifest.outputs.contains_key("replacement"));
+    let Artifact::GeneratedFiles(tree) = &manifest.outputs["generated"] else {
+        anyhow::bail!("wrong generated output kind");
+    };
+    assert!(tree.entries.is_empty());
+
+    // A promised file may legitimately retain its original contents.
+    spec.outputs
+        .get_mut("replacement")
+        .context("replacement")?
+        .required = true;
+    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let manifest = result
+        .successful_result()
+        .context("unchanged required output failed")?;
+    assert_eq!(
+        manifest.outputs["replacement"].test_file_blob().id,
+        ContentId::of(b"original")
+    );
+
+    // An absent artifact leaves the caller's path alone: deletion is not
+    // that contract, and append deltas must never include original bytes.
+    let replacement = spec.outputs.get_mut("replacement").context("replacement")?;
+    replacement.required = false;
+    spec.command.arguments[1] = b"printf object > /out/nested/object; : > /out/source".to_vec();
+    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let manifest = result
+        .successful_result()
+        .context("empty replacement failed")?;
+    assert_eq!(
+        manifest.outputs["replacement"].test_file_blob().id,
+        ContentId::of(b"")
+    );
+    spec.command.arguments[1] = b"printf object > /out/nested/object; /bin/rm /out/source".to_vec();
+    assert!(execute_test(&spec, &store, &policy, None, || Ok(())).is_err());
+    spec.command.arguments[1] = b"printf object > /out/nested/object; : > /out/source".to_vec();
+    spec.outputs
+        .get_mut("replacement")
+        .context("replacement")?
+        .kind = OutputKind::AppendFile;
+    assert!(execute_test(&spec, &store, &policy, None, || Ok(())).is_err());
+    Ok(())
+}
+
 /// Dynamic compiler dumps share a writable directory with source files and
 /// independently named output files. The latter must not be captured twice.
 #[test]
@@ -1699,7 +1803,8 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
 fn generated_files_capture_only_additions_and_preserve_required_files() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(&temp.path().join("store"))?;
-    let (_, base) = shell_with_immutable_file(&store, b"out/source", b"immutable source")?;
+    let (_, base) =
+        shell_with_immutable_file(&store, b"out/source", b"immutable source", &["/bin/sh"])?;
     let (mut spec, policy) = shell_output_fixture(temp.path(), base,
         ContentId::of(b"generated files"),
         b"printf object > /out/nested/object; printf dump > /out/pass.001; printf sidecar > /out/aux.txt")?;
@@ -1847,7 +1952,8 @@ fi
 printf '%s' "$source" > /out/nested/object
 printf '%s\n' "$source" > "$state/previous"
 "#;
-    let (mut manifest, _) = shell_with_immutable_file(&store, b"bin/rustc", compiler)?;
+    let (mut manifest, _) =
+        shell_with_immutable_file(&store, b"bin/rustc", compiler, &["/bin/sh"])?;
     let path = TreePath::new(b"bin/rustc".to_vec())?;
     let Some(TreeEntry::File {
         metadata: executable,

@@ -422,6 +422,7 @@ fn independent_output_arguments(
     if driver.links
         && !closure.information_exit
         && closure.outputs.len() == 1
+        && closure.outputs.is_disjoint(&closure.files)
         && driver.compilation.tools.is_empty()
         && driver.compilation.generated.is_empty()
         && driver.compilation.inputs.is_empty()
@@ -870,6 +871,13 @@ impl LinkInputs {
             .filter(|path| !generated(path))
             .map(|path| inode(&self.physical(path)?))
             .collect::<Result<BTreeSet<_>>>()?;
+        let mut independent = independent;
+        for output in &closure.outputs {
+            let path = self.physical(output)?;
+            if path.is_file() {
+                independent.insert(inode(&path)?);
+            }
+        }
         let mut selected = BTreeSet::new();
         for archive in &closure.archives {
             let path = self.physical(archive)?.canonicalize()?;
@@ -1123,6 +1131,7 @@ impl LinkInputs {
             && driver.plugin_loader != driver::PluginLoader::Deferred
             && !driver.opaque_driver
             && !closure.paths.opaque
+            && closure.outputs.is_disjoint(&closure.files)
             && !capture.environment.iter().any(|(name, value)| {
                 !value.is_empty()
                     && matches!(
@@ -1310,7 +1319,7 @@ impl LinkInputs {
         let mut files = closure.files;
         for (file, bytes) in driver.response_files {
             files.remove(&file);
-            if !generated(&file) && !closure.outputs.contains(&file) {
+            if !generated(&file) {
                 // Package the exact response bytes used to discover inputs,
                 // not a later read of the same pathname.
                 inputs.add_file_bytes(&self.physical(&file)?, bytes)?;
@@ -1319,11 +1328,17 @@ impl LinkInputs {
         for file in files
             .into_iter()
             .chain(driver.compilation.inputs)
-            .chain(driver.discovery.files)
+            .chain(
+                driver
+                    .discovery
+                    .files
+                    .into_iter()
+                    .filter(|file| !closure.outputs.contains(file)),
+            )
             .chain(driver.discovery.executed_files)
             .chain(driver.discovery.interpreter_files)
         {
-            if !generated(&file) && !closure.outputs.contains(&file) {
+            if !generated(&file) {
                 let physical = self.physical(&file)?;
                 if !normalized.is_empty()
                     && let Some(bytes) = normalized.remove(&physical.canonicalize()?)
