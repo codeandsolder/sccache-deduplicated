@@ -512,6 +512,7 @@ fn refine(
             .collect()
     };
     let mut content = relative(content)?;
+    content.extend(plan.runtime_link_required.iter().cloned());
     let topology = relative(topology)?;
     // Retain inode equivalence and link counts of all admitted aliases
     // when an actual access or directory record can observe the group.
@@ -629,6 +630,9 @@ pub(super) fn restore_seed(
         );
     }
     for path in &seed.content {
+        if base.entry(path).is_some() && !base.is_membership(path) {
+            continue;
+        }
         let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
         ensure!(
             matches!(capture.discover(&path)?, CallerEntry::Present(_)),
@@ -636,6 +640,9 @@ pub(super) fn restore_seed(
         );
     }
     for path in &seed.membership {
+        if base.entry(path).is_some() {
+            continue;
+        }
         let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
         ensure!(
             matches!(capture.member(&path)?, CallerEntry::Present(_)),

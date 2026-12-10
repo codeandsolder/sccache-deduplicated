@@ -973,6 +973,7 @@ impl NativeCompilerClient {
                                 current.bind_runtime_hardlinks()?;
                                 DependencyDecision::Retry
                             };
+                            current.runtime_link_required.clear();
                             attempt_root = current.spec.root.id;
                             decision
                         }
@@ -1440,6 +1441,7 @@ fn additional_driver_code_binds_exact_prepared_bytes() -> Result<()> {
 struct CompilerPlan {
     live_link_inputs: Option<Arc<link_inputs::LinkInputs>>,
     runtime_coordinates: Vec<dist::PathLayout>,
+    runtime_link_required: BTreeSet<TreePath>,
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
     destinations: BTreeMap<String, PathBuf>,
@@ -1991,7 +1993,21 @@ impl CompilerPlan {
         )?;
         let command = prepared.live_command(&capture, &self.spec.command)?;
         self.runtime_coordinates.push(prepared.coordinates);
-        self.extend_inputs_inner(prepared.trees, TreeLayerKind::Immutable, false)?;
+        let kind = if self.spec.runtime_dependencies.observes() {
+            // Keep the preflight closure of the linkers actually invoked
+            // in this attempt. Earlier provisional linker selections may
+            // be removed by the final receipt, just like observed inputs.
+            self.runtime_link_required.extend(
+                prepared
+                    .trees
+                    .iter()
+                    .flat_map(|tree| tree.manifest().entries.keys().cloned()),
+            );
+            TreeLayerKind::RuntimeContent
+        } else {
+            TreeLayerKind::Immutable
+        };
+        self.extend_inputs_inner(prepared.trees, kind, false)?;
         Ok(command)
     }
 
@@ -2191,6 +2207,7 @@ impl CompilerPlan {
         Ok(Self {
             live_link_inputs: None,
             runtime_coordinates: vec![source_coordinates, toolchain_coordinates],
+            runtime_link_required: BTreeSet::new(),
             spec,
             inputs,
             destinations,

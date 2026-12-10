@@ -282,7 +282,7 @@ impl DependencyResolution {
                 );
                 for layer in &self.root.recipe.layers[previous.recipe.layers.len()..] {
                     ensure!(
-                        !layer.kind.is_runtime()
+                        !layer.kind.is_membership()
                             && layer.source.is_none()
                             && layer.destination.is_none(),
                         "late linker input is not a root extension"
@@ -380,8 +380,8 @@ impl RuntimeSeed {
 
 /// Only the approved attempt is used for runtime replay.
 ///
-/// Link invocations retain their separately admitted immutable dependencies and coordinate
-/// mappings; discarded runtime attempts are not part of cache lookup.
+/// Only the linker invocations in that attempt establish preflight
+/// dependencies and coordinate mappings. Earlier attempts are discarded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeReplay {
     pub links: Vec<LinkRequest>,
@@ -410,10 +410,16 @@ impl DependencyDiscovery {
         for request in requests {
             match request {
                 DependencyRequest::Link(link) => {
+                    if receipt.take().is_some() {
+                        links.clear();
+                    }
                     links.push(*link);
-                    receipt = None;
                 }
-                DependencyRequest::Runtime(observation) => receipt = Some(observation),
+                DependencyRequest::Runtime(observation) => {
+                    if receipt.replace(observation).is_some() {
+                        links.clear();
+                    }
+                }
                 DependencyRequest::Replay(_) => {
                     anyhow::bail!("origin replay is not an execution receipt")
                 }
@@ -470,11 +476,7 @@ impl DependencyDiscovery {
             ),
             Self::Runtime(replay) => ensure!(
                 limits.runtime_attempts > 0
-                    && u32::try_from(replay.links.len())?
-                        <= limits
-                            .links_per_attempt
-                            .checked_mul(limits.runtime_attempts)
-                            .ok_or_else(|| anyhow::anyhow!("dependency request budget overflow"))?,
+                    && u32::try_from(replay.links.len())? <= limits.links_per_attempt,
                 "unexpected runtime discovery"
             ),
         }

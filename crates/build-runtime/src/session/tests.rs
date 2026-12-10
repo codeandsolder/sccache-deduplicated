@@ -3903,13 +3903,18 @@ fn runtime_publication_requires_a_complete_attempt_at_one_root() -> Result<()> {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise one complete scheduler refinement transaction"
+)]
 fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
     use crate::{
-        TreeLayer, TreeLayerKind, TreePath,
+        BuildPath, CommandSpec, TreeLayer, TreeLayerKind, TreePath,
         runtime_receipt::{ObservedPath, RuntimeObservation, RuntimeReceipt},
         wire::{
             DependencyDecision, DependencyDemand, DependencyDiscovery, DependencyRequest,
-            DependencyResolution, DependencySupply, RuntimeDependencies,
+            DependencyResolution, DependencySupply, LinkContinuation, LinkRequest,
+            RuntimeDependencies,
         },
     };
     let dir = tempfile::tempdir()?;
@@ -3917,6 +3922,11 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
     let sender = test_peer(3);
     let mut initial = request()?;
     initial.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 3 };
+    initial.late_link = Some(LinkContinuation {
+        control: BuildPath::new(b"/relay".to_vec())?,
+        relay_arguments: vec![b"-Clinker=/relay/cc".to_vec()],
+        max_requests: 1,
+    });
     let NativeAdmission::Compile { ticket } = service.admit(
         None,
         initial.clone(),
@@ -3950,43 +3960,25 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
             recipe,
         })
     };
+    let provisional = root(&[speculative.id()?])?;
     let expanded = root(&[speculative.id()?, retained.id()?])?;
     let refined = root(&[retained.id()?])?;
     let evidence = ContentId::of(b"verified");
     let mut requests = Vec::new();
-    for (sequence, decision, root, manifests) in [
-        (
-            0,
-            DependencyDecision::Retry,
-            &expanded,
-            BTreeMap::from([
-                (speculative.id()?, speculative.clone()),
-                (retained.id()?, retained.clone()),
-            ]),
-        ),
-        (1, DependencyDecision::Retry, &refined, BTreeMap::new()),
-        (
-            2,
-            DependencyDecision::Verified(evidence),
-            &refined,
-            BTreeMap::new(),
-        ),
-    ] {
-        let path = ObservedPath::new(format!("/attempt-{sequence}").into_bytes())?;
-        let request = DependencyRequest::Runtime(Box::new(RuntimeReceipt {
-            private_mounts: BTreeMap::new(),
-            observations: vec![RuntimeObservation::Executed {
-                path: path.clone(),
-                image: path.clone(),
-                chain: vec![path],
-                interpreter: None,
-            }],
-        }));
-        let demand = DependencyDemand {
-            sequence,
-            request: request.clone(),
-        };
-        service.dependency_request(ticket, worker, demand)?;
+    let mut submit = |request: DependencyRequest,
+                      decision: DependencyDecision,
+                      root: &ExecutionRoot,
+                      manifests: BTreeMap<TreeId, TreeManifest>|
+     -> Result<()> {
+        let sequence = u32::try_from(requests.len())?;
+        service.dependency_request(
+            ticket,
+            worker,
+            DependencyDemand {
+                sequence,
+                request: request.clone(),
+            },
+        )?;
         service.dependency_supply(
             ticket,
             sender,
@@ -3999,9 +3991,9 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
                 manifests,
             },
         )?;
-        let delivery = service.open_tree(retained.id()?, worker, ticket)?;
-        service.close(delivery.ticket, worker)?;
-        if sequence > 0 {
+        if root.id == refined.id {
+            let delivery = service.open_tree(retained.id()?, worker, ticket)?;
+            service.close(delivery.ticket, worker)?;
             assert!(
                 service
                     .open_tree(speculative.id()?, worker, ticket)
@@ -4010,7 +4002,70 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
         }
         service.inputs_staged(ticket, worker)?;
         requests.push(request);
-    }
+        Ok(())
+    };
+    let link = |name: &[u8]| -> Result<(DependencyRequest, DependencyDecision)> {
+        let request = LinkRequest {
+            arguments: vec![name.to_vec()],
+            cwd: BuildPath::new(b"/".to_vec())?,
+            environment: BTreeMap::new(),
+            responses: BTreeMap::new(),
+            existing_paths: BTreeMap::new(),
+        };
+        let command = CommandSpec {
+            executable: BuildPath::new(b"/cc".to_vec())?,
+            arguments: request.arguments.clone(),
+            cwd: request.cwd.clone(),
+            environment: BTreeMap::new(),
+            stdin: None,
+            umask: 0o022,
+        };
+        Ok((
+            DependencyRequest::Link(Box::new(request)),
+            DependencyDecision::Link(Box::new(command)),
+        ))
+    };
+    let observation = |number: u32| -> Result<DependencyRequest> {
+        let path = ObservedPath::new(format!("/attempt-{number}").into_bytes())?;
+        Ok(DependencyRequest::Runtime(Box::new(RuntimeReceipt {
+            private_mounts: BTreeMap::new(),
+            observations: vec![RuntimeObservation::Executed {
+                path: path.clone(),
+                image: path.clone(),
+                chain: vec![path],
+                interpreter: None,
+            }],
+        })))
+    };
+    let (request, decision) = link(b"unused")?;
+    submit(
+        request,
+        decision,
+        &provisional,
+        BTreeMap::from([(speculative.id()?, speculative.clone())]),
+    )?;
+    submit(
+        observation(0)?,
+        DependencyDecision::Retry,
+        &expanded,
+        BTreeMap::from([(retained.id()?, retained.clone())]),
+    )?;
+    let (request, decision) = link(b"selected")?;
+    submit(request, decision, &expanded, BTreeMap::new())?;
+    submit(
+        observation(1)?,
+        DependencyDecision::Retry,
+        &refined,
+        BTreeMap::new(),
+    )?;
+    let (request, decision) = link(b"selected")?;
+    submit(request, decision, &refined, BTreeMap::new())?;
+    submit(
+        observation(2)?,
+        DependencyDecision::Verified(evidence),
+        &refined,
+        BTreeMap::new(),
+    )?;
     let discovery = DependencyDiscovery::from_execution(requests, &refined, |id| {
         packages.get(&id).copied().context("missing test manifest")
     })?;
@@ -4022,6 +4077,8 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
         BTreeSet::from([TreePath::new(b"selected".to_vec())?])
     );
     assert!(replay.seed.membership.is_empty());
+    assert_eq!(replay.links.len(), 1);
+    assert_eq!(replay.links[0].arguments, [b"selected".to_vec()]);
     assert!(
         matches!(&replay.receipt.observations[0], RuntimeObservation::Executed { path, .. } if path.as_bytes() == b"/attempt-2")
     );
@@ -4095,7 +4152,10 @@ fn dependency_publication(observed: bool) -> Result<()> {
     let extension = input_tree(&[("lib.a", b"link dependency")])?;
     let extension_id = extension.id()?;
     let base = empty_root();
-    let recipe = TreeRecipe::union(base.root, [base.id()?, extension_id]);
+    let mut recipe = TreeRecipe::union(base.root, [base.id()?, extension_id]);
+    if observed {
+        recipe.layers[1].kind = crate::TreeLayerKind::RuntimeContent;
+    }
     let root = ExecutionRoot {
         id: recipe
             .compose(&BTreeMap::from([
@@ -4119,7 +4179,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
     let supply = DependencySupply {
         sequence: 0,
         resolution: resolution.clone(),
-        manifests: BTreeMap::from([(extension_id, extension)]),
+        manifests: BTreeMap::from([(extension_id, extension.clone())]),
     };
     assert!(
         service
@@ -4148,8 +4208,9 @@ fn dependency_publication(observed: bool) -> Result<()> {
     } else {
         None
     };
-    let discovery = DependencyDiscovery::from_execution(requests, &root, |_| {
-        bail!("unexpected runtime seed in linker test")
+    let discovery = DependencyDiscovery::from_execution(requests, &root, |id| {
+        ensure!(id == extension_id, "unexpected runtime seed input");
+        Ok(&extension)
     })?;
     let discovery_receipt = discovery.manifest()?;
     assert!(
