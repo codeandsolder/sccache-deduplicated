@@ -89,17 +89,26 @@ pub struct LinkResponseSnapshot {
     pub bytes: Option<Vec<u8>>,
 }
 
-/// One answer to an origin-selected response-file probe.
+/// One answer batch to the exact origin-selected linker probes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkResponse {
     pub invocation: ContentId,
-    pub probe: LinkProbe,
-    pub snapshot: Option<LinkResponseSnapshot>,
+    pub snapshots: BTreeMap<LinkProbe, Option<LinkResponseSnapshot>>,
 }
 
 impl LinkResponse {
     fn validate(&self) -> Result<()> {
-        self.probe.validate_snapshot(self.snapshot.as_ref())
+        ensure!(!self.snapshots.is_empty(), "empty linker response batch");
+        for (probe, snapshot) in &self.snapshots {
+            probe.validate_snapshot(snapshot.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Check that the response answers exactly the current challenge.
+    #[must_use = "continuation responses must answer the exact pending probe set"]
+    pub fn answers(&self, probes: &BTreeSet<LinkProbe>) -> bool {
+        probes.iter().eq(self.snapshots.keys())
     }
 }
 
@@ -119,8 +128,7 @@ impl LinkRequest {
         invocation_id(&self.cwd, &self.arguments)
     }
 
-    /// Retain the answer to one response-file probe without replacing
-    /// earlier observations.
+    /// Retain a complete probe batch without replacing earlier observations.
     ///
     /// # Errors
     /// An answer belongs to another invocation or repeats a pathname.
@@ -131,10 +139,13 @@ impl LinkRequest {
             "response belongs to another linker invocation"
         );
         ensure!(
-            !self.snapshots.contains_key(&response.probe),
+            response
+                .snapshots
+                .keys()
+                .all(|probe| !self.snapshots.contains_key(probe)),
             "repeated linker response snapshot"
         );
-        self.snapshots.insert(response.probe, response.snapshot);
+        self.snapshots.extend(response.snapshots);
         Ok(())
     }
 
@@ -273,70 +284,75 @@ impl DependencyLimits {
                 .ok_or_else(|| anyhow::anyhow!("dependency request budget overflow"))
         }
     }
+}
 
-    /// Check the sequence, including the per-attempt linker budget.
-    ///
-    /// # Errors
-    /// Unexpected request type, excessive requests, or malformed observation.
-    pub fn validate_requests<'a>(
-        self,
-        requests: impl IntoIterator<Item = &'a DependencyRequest>,
-    ) -> Result<()> {
-        let mut attempts = 0;
-        let mut links = 0;
-        let mut seed_guard = None;
-        let mut active_link = None;
-        for (index, request) in requests.into_iter().enumerate() {
-            ensure!(
-                self.runtime_attempts == 0 || attempts < self.runtime_attempts,
-                "runtime observation attempt limit exceeded"
-            );
-            match request {
-                DependencyRequest::Incremental(proof) => {
-                    ensure!(
-                        self.incremental_preflight && index == 0,
-                        "incremental preflight must precede all observed requests"
-                    );
-                    seed_guard = Some(proof.guard);
-                }
-                DependencyRequest::Link(request) => {
-                    ensure!(
-                        request.snapshots.is_empty(),
-                        "initial linker invocation contains unrequested snapshots"
-                    );
-                    active_link = Some(request.invocation_id()?);
-                    ensure!(
-                        links < self.links_per_attempt,
-                        "linker request limit exceeded"
-                    );
-                    links += 1;
-                }
-                DependencyRequest::LinkResponse(response) => {
-                    ensure!(
-                        active_link == Some(response.invocation),
-                        "response outside active linker invocation"
-                    );
-                }
-                DependencyRequest::Runtime(receipt) => {
-                    active_link = None;
-                    ensure!(
-                        receipt.incremental_guard.is_none()
-                            || receipt.incremental_guard == seed_guard,
-                        "runtime receipt refers to a seed that was not offered"
-                    );
-                    ensure!(
-                        attempts < self.runtime_attempts,
-                        "unexpected runtime receipt"
-                    );
-                    attempts += 1;
-                    links = 0;
-                }
-                DependencyRequest::Replay(_) => {
-                    anyhow::bail!("origin replay is not a worker request")
-                }
+/// Incremental validation of the accepted request prefix. Retaining all
+/// request bytes is necessary for publication, but rescanning them on every
+/// operand would make linker continuations quadratic in the closure size.
+#[cfg(all(unix, feature = "store"))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DependencySequence {
+    attempts: u32,
+    links: u32,
+    seed_guard: Option<ContentId>,
+    pub(crate) active_link: Option<ContentId>,
+}
+
+#[cfg(all(unix, feature = "store"))]
+impl DependencySequence {
+    pub(crate) fn advance(
+        mut self,
+        limits: DependencyLimits,
+        index: usize,
+        request: &DependencyRequest,
+    ) -> Result<Self> {
+        ensure!(
+            limits.runtime_attempts == 0 || self.attempts < limits.runtime_attempts,
+            "runtime observation attempt limit exceeded"
+        );
+        match request {
+            DependencyRequest::Incremental(proof) => {
+                ensure!(
+                    limits.incremental_preflight && index == 0,
+                    "incremental preflight must precede all observed requests"
+                );
+                self.seed_guard = Some(proof.guard);
             }
+            DependencyRequest::Link(request) => {
+                ensure!(
+                    request.snapshots.is_empty(),
+                    "initial linker invocation contains unrequested snapshots"
+                );
+                ensure!(
+                    self.links < limits.links_per_attempt,
+                    "linker request limit exceeded"
+                );
+                self.active_link = Some(request.invocation_id()?);
+                self.links += 1;
+            }
+            DependencyRequest::LinkResponse(response) => {
+                ensure!(
+                    self.active_link == Some(response.invocation),
+                    "response outside active linker invocation"
+                );
+            }
+            DependencyRequest::Runtime(receipt) => {
+                self.active_link = None;
+                ensure!(
+                    receipt.incremental_guard.is_none()
+                        || receipt.incremental_guard == self.seed_guard,
+                    "runtime receipt refers to a seed that was not offered"
+                );
+                ensure!(
+                    self.attempts < limits.runtime_attempts,
+                    "unexpected runtime receipt"
+                );
+                self.attempts += 1;
+                self.links = 0;
+            }
+            DependencyRequest::Replay(_) => anyhow::bail!("origin replay is not a worker request"),
         }
-        Ok(())
+        Ok(self)
     }
 }
 
@@ -396,8 +412,8 @@ pub enum DependencyDecision {
         reuse: bool,
     },
     Link(Box<CommandSpec>),
-    /// Request the next response file selected by the real linker dialect.
-    LinkSnapshot(LinkProbe),
+    /// Request independent operands selected by the real linker dialect.
+    LinkSnapshot(BTreeSet<LinkProbe>),
     Retry,
     /// The observed compiler reused an incremental session whose prior
     /// external dependency proof no longer matches this execution.
@@ -456,9 +472,12 @@ impl DependencyResolution {
             }
             (
                 DependencyRequest::Link(_) | DependencyRequest::LinkResponse(_),
-                DependencyDecision::LinkSnapshot(probe),
+                DependencyDecision::LinkSnapshot(probes),
             ) => {
-                probe.validate()?;
+                ensure!(!probes.is_empty(), "empty linker probe batch");
+                for probe in probes {
+                    probe.validate()?;
+                }
                 ensure!(
                     &self.root == previous,
                     "response snapshot changes immutable root"

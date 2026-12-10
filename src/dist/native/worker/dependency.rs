@@ -162,14 +162,12 @@ impl<'a> DependencyExecution<'a> {
         let command = loop {
             match decision {
                 DependencyDecision::Link(command) => break command,
-                DependencyDecision::LinkSnapshot(probe) => {
-                    checkpoint()?;
-                    let snapshot = execution.snapshot_link_path(&probe, checkpoint)?;
+                DependencyDecision::LinkSnapshot(probes) => {
+                    let snapshots = execution.snapshot_link_paths(&probes, checkpoint)?;
                     decision =
                         self.resolve(DependencyRequest::LinkResponse(Box::new(LinkResponse {
                             invocation,
-                            probe,
-                            snapshot,
+                            snapshots,
                         })))?;
                 }
                 _ => anyhow::bail!("linker request returned a different dependency decision"),

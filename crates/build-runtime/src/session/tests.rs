@@ -4670,13 +4670,18 @@ fn dependency_publication(observed: bool) -> Result<()> {
         );
         Ok::<_, anyhow::Error>(())
     })?;
-    let response_path = crate::runtime_receipt::ObservedPath::new(b"/tmp/nested.rsp".to_vec())?;
+    let response_probe = LinkProbe {
+        path: crate::runtime_receipt::ObservedPath::new(b"/tmp/nested.rsp".to_vec())?,
+        kind: LinkProbeKind::ResponseFile,
+    };
+    let object_probe = LinkProbe {
+        path: crate::runtime_receipt::ObservedPath::new(b"/tmp/generated.o".to_vec())?,
+        kind: LinkProbeKind::RegularFile,
+    };
+    let probes = std::collections::BTreeSet::from([response_probe.clone(), object_probe.clone()]);
     let snapshot_decision = DependencyResolution {
         root: initial.root.clone(),
-        decision: DependencyDecision::LinkSnapshot(LinkProbe {
-            path: response_path.clone(),
-            kind: LinkProbeKind::ResponseFile,
-        }),
+        decision: DependencyDecision::LinkSnapshot(probes),
     };
     service.dependency_supply(
         ticket,
@@ -4689,26 +4694,61 @@ fn dependency_publication(observed: bool) -> Result<()> {
     )?;
     assert_eq!(
         service.dependency_request(ticket, worker, demand.clone())?,
-        Some(snapshot_decision)
+        Some(snapshot_decision.clone())
     );
-    let mut answer = LinkResponse {
-        invocation: request.invocation_id()?,
-        probe: LinkProbe {
-            path: crate::runtime_receipt::ObservedPath::new(b"/tmp/unrequested".to_vec())?,
-            kind: LinkProbeKind::ResponseFile,
-        },
-        snapshot: Some(LinkResponseSnapshot {
-            resolved: BuildPath::new(b"/tmp/nested.rsp".to_vec())?,
-            bytes: Some(b"-lselected".to_vec()),
-        }),
-    };
-    let next = |answer: LinkResponse| DependencyDemand {
+    let response = Some(LinkResponseSnapshot {
+        resolved: BuildPath::new(b"/tmp/nested.rsp".to_vec())?,
+        bytes: Some(b"-lselected".to_vec()),
+    });
+    let object = Some(LinkResponseSnapshot {
+        resolved: BuildPath::new(b"/tmp/generated.o".to_vec())?,
+        bytes: None,
+    });
+    let invocation = request.invocation_id()?;
+    let next = |snapshots| DependencyDemand {
         sequence: 1,
-        request: DependencyRequest::LinkResponse(Box::new(answer)),
+        request: DependencyRequest::LinkResponse(Box::new(LinkResponse {
+            invocation,
+            snapshots,
+        })),
+    };
+    // Omitted, additional or mismatched operands cannot advance the sequence.
+    assert!(
+        service
+            .dependency_request(
+                ticket,
+                worker,
+                next(BTreeMap::from([(response_probe.clone(), response.clone())]))
+            )
+            .is_err()
+    );
+    let unexpected = LinkProbe {
+        path: crate::runtime_receipt::ObservedPath::new(b"/tmp/unrequested".to_vec())?,
+        kind: LinkProbeKind::RegularFile,
     };
     assert!(
         service
-            .dependency_request(ticket, worker, next(answer.clone()))
+            .dependency_request(
+                ticket,
+                worker,
+                next(BTreeMap::from([
+                    (response_probe.clone(), response.clone()),
+                    (unexpected.clone(), None),
+                ]))
+            )
+            .is_err()
+    );
+    assert!(
+        service
+            .dependency_request(
+                ticket,
+                worker,
+                next(BTreeMap::from([
+                    (response_probe.clone(), response.clone()),
+                    (object_probe.clone(), object.clone()),
+                    (unexpected, None),
+                ]))
+            )
             .is_err()
     );
     assert!(
@@ -4718,16 +4758,32 @@ fn dependency_publication(observed: bool) -> Result<()> {
                 worker,
                 DependencyDemand {
                     sequence: 1,
-                    request: demand.request.clone(),
+                    request: demand.request.clone()
                 }
             )
             .is_err()
     );
-    answer.probe.path = response_path;
-    let answer_demand = next(answer);
+    let answer_demand = next(BTreeMap::from([
+        (response_probe, response),
+        (object_probe, object),
+    ]));
     assert_eq!(
         service.dependency_request(ticket, worker, answer_demand.clone())?,
         None
+    );
+    assert!(
+        service
+            .dependency_supply(
+                ticket,
+                sender,
+                DependencySupply {
+                    sequence: 1,
+                    resolution: snapshot_decision,
+                    manifests: BTreeMap::new(),
+                }
+            )
+            .is_err(),
+        "answered probes cannot be requested again"
     );
 
     let extension = input_tree(&[("lib.a", b"link dependency")])?;

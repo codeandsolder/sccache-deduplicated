@@ -1425,16 +1425,16 @@ impl LinkExecution<'_> {
         &self.build.plan
     }
 
-    /// Inspect a requested operand in the actual paused compiler namespace,
-    /// without launching another sandbox or reopening a supplied host path.
+    /// Inspect independent operands in the actual paused compiler namespace
+    /// under a single pathname-operation permit and aggregate metadata budget.
     ///
     /// # Errors
     /// Invalid response, sandbox, budget, cancellation or deadline failure.
-    pub fn snapshot_link_path(
+    pub fn snapshot_link_paths(
         &self,
-        probe: &crate::wire::LinkProbe,
+        probes: &BTreeSet<crate::wire::LinkProbe>,
         check: &mut Checkpoint<'_>,
-    ) -> Result<Option<crate::wire::LinkResponseSnapshot>> {
+    ) -> Result<BTreeMap<crate::wire::LinkProbe, Option<crate::wire::LinkResponseSnapshot>>> {
         #[cfg(all(
             feature = "normalized-discovery",
             target_env = "gnu",
@@ -1444,7 +1444,39 @@ impl LinkExecution<'_> {
             .observation
             .map(|session| session.path_permit())
             .transpose()?;
-        self.namespace.snapshot(probe, self.diagnostic_limit, check)
+        ensure!(!probes.is_empty(), "empty linker probe batch");
+        // Measure the actual representation, including map/variant overhead,
+        // instead of assuming a particular codec's integer or option widths.
+        let header =
+            sccache_binary_codec::encoding().serialized_size(&crate::wire::LinkResponse {
+                invocation: ContentId([0; 32]),
+                snapshots: BTreeMap::new(),
+            })?;
+        let absent = sccache_binary_codec::encoding()
+            .serialized_size(&Option::<crate::wire::LinkResponseSnapshot>::None)?;
+        let mut remaining = self
+            .diagnostic_limit
+            .checked_sub(header)
+            .context("linker probe budget too small")?;
+        let mut snapshots = BTreeMap::new();
+        for probe in probes {
+            check()?;
+            let overhead = sccache_binary_codec::encoding()
+                .serialized_size(&(probe, Option::<crate::wire::LinkResponseSnapshot>::None))?;
+            remaining = remaining
+                .checked_sub(overhead)
+                .context("linker probe batch exceeds metadata limit")?;
+            let snapshot = self.namespace.snapshot(probe, remaining, check)?;
+            let bytes = sccache_binary_codec::encoding()
+                .serialized_size(&snapshot)?
+                .checked_sub(absent)
+                .context("invalid snapshot size")?;
+            remaining = remaining
+                .checked_sub(bytes)
+                .context("linker probe batch exceeds metadata limit")?;
+            snapshots.insert(probe.clone(), snapshot);
+        }
+        Ok(snapshots)
     }
 
     /// Run a resolved linker in the original prepared namespace. The

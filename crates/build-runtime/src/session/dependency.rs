@@ -6,7 +6,7 @@ use crate::{
     ContentId, TreeId,
     wire::{
         DependencyDecision, DependencyDemand, DependencyDiscovery, DependencyRequest,
-        DependencyResolution, DependencySupply,
+        DependencyResolution, DependencySequence, DependencySupply, LinkProbe,
     },
 };
 use bincode::Options as _;
@@ -15,6 +15,8 @@ pub(super) struct DependencyState {
     attempt_root: TreeId,
     initial_inputs: std::collections::BTreeSet<TreeId>,
     requests: Vec<(DependencyDemand, Option<DependencyResolution>)>,
+    sequence: DependencySequence,
+    answered_probes: std::collections::BTreeSet<LinkProbe>,
     pub(super) discovery: Option<ResultManifest>,
     request_bytes: u64,
 }
@@ -25,6 +27,8 @@ impl DependencyState {
             attempt_root: request.root.id,
             initial_inputs: request.input_trees.clone(),
             requests: Vec::new(),
+            sequence: DependencySequence::default(),
+            answered_probes: std::collections::BTreeSet::new(),
             discovery: None,
             request_bytes: 0,
         }
@@ -38,10 +42,10 @@ impl DependencyState {
 
     fn validate_link_round(&self, request: &DependencyRequest) -> Result<()> {
         match (self.requests.last(), request) {
-            (Some((previous, Some(resolution))), DependencyRequest::LinkResponse(response)) => {
+            (Some((_, Some(resolution))), DependencyRequest::LinkResponse(response)) => {
                 ensure!(
-                    matches!(&resolution.decision, DependencyDecision::LinkSnapshot(probe) if probe == &response.probe)
-                        && previous.request.link_invocation()? == Some(response.invocation),
+                    matches!(&resolution.decision, DependencyDecision::LinkSnapshot(probes) if response.answers(probes))
+                        && self.sequence.active_link == Some(response.invocation),
                     "unrequested linker response snapshot"
                 );
             }
@@ -149,12 +153,7 @@ impl NativeSessions {
             );
         }
         link.validate_link_round(&demand.request)?;
-        limits.validate_requests(
-            link.requests
-                .iter()
-                .map(|(demand, _)| &demand.request)
-                .chain(std::iter::once(&demand.request)),
-        )?;
+        let next_sequence = link.sequence.advance(limits, sequence, &demand.request)?;
         let size = sccache_binary_codec::encoding().serialized_size(&demand.request)?;
         let preflight = matches!(&demand.request, DependencyRequest::Incremental(_));
         let request_bytes = if preflight {
@@ -171,6 +170,16 @@ impl NativeSessions {
                 .is_some_and(|size| size <= limit),
             "dependency discovery metadata limit exceeded"
         );
+        match &demand.request {
+            DependencyRequest::Link(_) | DependencyRequest::Runtime(_) => {
+                link.answered_probes.clear()
+            }
+            DependencyRequest::LinkResponse(response) => link
+                .answered_probes
+                .extend(response.snapshots.keys().cloned()),
+            _ => {}
+        }
+        link.sequence = next_sequence;
         link.requests.push((demand, None));
         if !preflight {
             link.request_bytes = request_bytes;
@@ -261,10 +270,11 @@ impl NativeSessions {
         supply
             .resolution
             .validate(demand, &action.request.root, link.attempt_root)?;
-        if matches!(
-            supply.resolution.decision,
-            DependencyDecision::LinkSnapshot(_)
-        ) {
+        if let DependencyDecision::LinkSnapshot(probes) = &supply.resolution.decision {
+            ensure!(
+                probes.is_disjoint(&link.answered_probes),
+                "linker probe batch repeats an answered operand"
+            );
             ensure!(
                 supply.manifests.is_empty(),
                 "snapshot round supplied unexpected manifests"

@@ -937,7 +937,7 @@ impl NativeCompilerClient {
                         }
                         DependencyRequest::LinkResponse(response) => {
                             let (mut request, expected, scope) = pending_link.take().context("unexpected linker response snapshot")?;
-                            ensure!(expected == response.probe, "linker response does not match pending path");
+                            ensure!(response.answers(&expected), "linker response does not match pending probes");
                             request.append_response((**response).clone())?;
                             current.resolve_live_link_round(&native, request, scope, &mut pending_link)?
                         }
@@ -1421,7 +1421,7 @@ fn additional_driver_code_binds_exact_prepared_bytes() -> Result<()> {
 
 type PendingLiveLink = (
     crate::build_runtime::wire::LinkRequest,
-    crate::build_runtime::wire::LinkProbe,
+    BTreeSet<crate::build_runtime::wire::LinkProbe>,
     Arc<link_capture::LinkProbeScope>,
 );
 
@@ -2030,12 +2030,16 @@ impl CompilerPlan {
                     return Err(error);
                 };
                 ensure!(
-                    !request.snapshots.contains_key(&need.0),
-                    "repeated linker response demand"
+                    !need.0.is_empty()
+                        && need
+                            .0
+                            .iter()
+                            .all(|probe| !request.snapshots.contains_key(probe)),
+                    "repeated or empty linker response demand"
                 );
-                let probe = need.0.clone();
-                *pending = Some((request, probe.clone(), scope));
-                Ok(DependencyDecision::LinkSnapshot(probe))
+                let probes = need.0.clone();
+                *pending = Some((request, probes.clone(), scope));
+                Ok(DependencyDecision::LinkSnapshot(probes))
             }
         }
     }

@@ -2498,6 +2498,7 @@ fn assert_live_link_probes(
             kind,
         })
     };
+    let mut expected = BTreeMap::new();
     for (path, resolved, contents) in [
         (
             b"/tmp/outer".as_slice(),
@@ -2515,44 +2516,55 @@ fn assert_live_link_probes(
             b"argument with spaces\n",
         ),
     ] {
-        let snapshot = execution
-            .snapshot_link_path(&query(path, LinkProbeKind::ResponseFile)?, check)?
-            .context("missing live response snapshot")?;
-        assert_eq!(snapshot.resolved.as_bytes(), resolved);
-        assert_eq!(snapshot.bytes.as_deref(), Some(contents));
+        expected.insert(
+            query(path, LinkProbeKind::ResponseFile)?,
+            Some(crate::wire::LinkResponseSnapshot {
+                resolved: BuildPath::new(resolved.to_vec())?,
+                bytes: Some(contents.to_vec()),
+            }),
+        );
     }
-    let snapshot = execution
-        .snapshot_link_path(&query(b"/tmp/alias", LinkProbeKind::RegularFile)?, check)?
-        .context("missing generated operand identity")?;
-    assert_eq!(snapshot.resolved.as_bytes(), b"/tmp/inner with space");
-    assert!(snapshot.bytes.is_none());
+    expected.insert(
+        query(b"/tmp/alias", LinkProbeKind::RegularFile)?,
+        Some(crate::wire::LinkResponseSnapshot {
+            resolved: BuildPath::new(b"/tmp/inner with space".to_vec())?,
+            bytes: None,
+        }),
+    );
     for absent in [
         b"/tmp/missing".as_slice(),
         b"/tmp/outside",
         b"/tmp/generated/not-a-directory",
     ] {
-        assert!(
-            execution
-                .snapshot_link_path(&query(absent, LinkProbeKind::ResponseFile)?, check)?
-                .is_none()
-        );
+        expected.insert(query(absent, LinkProbeKind::ResponseFile)?, None);
     }
+    expected.insert(
+        query(b"/tmp/not-regular", LinkProbeKind::RegularFile)?,
+        None,
+    );
+    assert_eq!(
+        execution.snapshot_link_paths(&expected.keys().cloned().collect(), check)?,
+        expected
+    );
     assert!(
         execution
-            .snapshot_link_path(
-                &query(b"/tmp/not-regular", LinkProbeKind::ResponseFile)?,
-                check
+            .snapshot_link_paths(
+                &BTreeSet::from([query(b"/tmp/not-regular", LinkProbeKind::ResponseFile)?]),
+                check,
             )
             .is_err()
     );
-    assert!(
-        execution
-            .snapshot_link_path(
-                &query(b"/tmp/not-regular", LinkProbeKind::RegularFile)?,
-                check
-            )?
-            .is_none()
-    );
+    // Each answer fits independently, but the complete metadata batch must
+    // be bounded before it is sent to the origin.
+    let oversized = (0..256)
+        .map(|index| {
+            query(
+                format!("/tmp/absent-{index}").as_bytes(),
+                LinkProbeKind::RegularFile,
+            )
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    assert!(execution.snapshot_link_paths(&oversized, check).is_err());
     Ok(())
 }
 

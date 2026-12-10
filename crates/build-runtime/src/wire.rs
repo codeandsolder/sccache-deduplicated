@@ -14,6 +14,8 @@ use crate::{
 };
 
 mod dependency;
+#[cfg(all(unix, feature = "store"))]
+pub(crate) use dependency::DependencySequence;
 pub use dependency::{
     DEPENDENCY_DISCOVERY_OUTPUT, DependencyDecision, DependencyDemand, DependencyDiscovery,
     DependencyLimits, DependencyRequest, DependencyResolution, DependencySupply, IncrementalProof,

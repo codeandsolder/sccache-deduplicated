@@ -581,15 +581,24 @@ fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result
     let need = err
         .downcast_ref::<NeedLinkProbe>()
         .context("wrong error for missing snapshot")?;
-    assert_eq!(need.0.path.as_bytes(), b"/captured/outer");
+    assert_eq!(
+        need.0
+            .first()
+            .context("missing outer probe")?
+            .path
+            .as_bytes(),
+        b"/captured/outer"
+    );
     let invocation = request.invocation_id()?;
     request.append_response(LinkResponse {
         invocation,
-        probe: need.0.clone(),
-        snapshot: Some(LinkResponseSnapshot {
-            resolved: BuildPath::new(b"/tmp/generated-outer".to_vec())?,
-            bytes: Some(br#"@"inner with space""#.to_vec()),
-        }),
+        snapshots: BTreeMap::from([(
+            need.0.first().context("missing probe")?.clone(),
+            Some(LinkResponseSnapshot {
+                resolved: BuildPath::new(b"/tmp/generated-outer".to_vec())?,
+                bytes: Some(br#"@"inner with space""#.to_vec()),
+            }),
+        )]),
     })?;
     let err = expand(&request)
         .err()
@@ -597,14 +606,23 @@ fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result
     let need = err
         .downcast_ref::<NeedLinkProbe>()
         .context("wrong inner error")?;
-    assert_eq!(need.0.path.as_bytes(), b"/captured/inner with space");
+    assert_eq!(
+        need.0
+            .first()
+            .context("missing inner probe")?
+            .path
+            .as_bytes(),
+        b"/captured/inner with space"
+    );
     request.append_response(LinkResponse {
         invocation,
-        probe: need.0.clone(),
-        snapshot: Some(LinkResponseSnapshot {
-            resolved: BuildPath::new(b"/tmp/generated-inner".to_vec())?,
-            bytes: Some(br#""-Lpath with space" @third"#.to_vec()),
-        }),
+        snapshots: BTreeMap::from([(
+            need.0.first().context("missing probe")?.clone(),
+            Some(LinkResponseSnapshot {
+                resolved: BuildPath::new(b"/tmp/generated-inner".to_vec())?,
+                bytes: Some(br#""-Lpath with space" @third"#.to_vec()),
+            }),
+        )]),
     })?;
     let err = expand(&request)
         .err()
@@ -612,14 +630,23 @@ fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result
     let need = err
         .downcast_ref::<NeedLinkProbe>()
         .context("wrong recursive error")?;
-    assert_eq!(need.0.path.as_bytes(), b"/captured/third");
+    assert_eq!(
+        need.0
+            .first()
+            .context("missing third probe")?
+            .path
+            .as_bytes(),
+        b"/captured/third"
+    );
     request.append_response(LinkResponse {
         invocation,
-        probe: need.0.clone(),
-        snapshot: Some(LinkResponseSnapshot {
-            resolved: BuildPath::new(b"/tmp/generated-third".to_vec())?,
-            bytes: Some(b"-lselected".to_vec()),
-        }),
+        snapshots: BTreeMap::from([(
+            need.0.first().context("missing probe")?.clone(),
+            Some(LinkResponseSnapshot {
+                resolved: BuildPath::new(b"/tmp/generated-third".to_vec())?,
+                bytes: Some(b"-lselected".to_vec()),
+            }),
+        )]),
     })?;
     let (arguments, snapshots) = expand(&request)?;
     assert_eq!(arguments, ["-Lpath with space", "-lselected"]);
@@ -648,11 +675,76 @@ fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result
             .downcast_ref::<NeedLinkProbe>()
             .context("wrong forwarded error")?
             .0,
-        LinkProbe {
+        BTreeSet::from([LinkProbe {
             path: ObservedPath::new(b"/captured/forwarded".to_vec())?,
             kind: LinkProbeKind::ResponseFile
-        }
+        }])
     );
+    Ok(())
+}
+
+#[test]
+fn driver_preflights_independent_generated_operands_in_one_batch() -> Result<()> {
+    use crate::build_runtime::{
+        runtime_receipt::ObservedPath,
+        wire::{LinkProbe, LinkProbeKind},
+    };
+    use crate::compiler::native::link_capture::NeedLinkProbe;
+    let cwd = PathBuf::from("/captured");
+    let transformer = crate::dist::PathTransformer::new();
+    let input = LinkInputs::new(
+        PathBuf::from("/bin/false"),
+        cwd.clone(),
+        Vec::new(),
+        &transformer,
+    );
+    let args = ["a.o", "b.o", "a.o", "c.o"].map(OsString::from);
+    let generated = BTreeSet::new();
+    let probe = |path: &Path| -> Result<()> {
+        Err(NeedLinkProbe(BTreeSet::from([LinkProbe {
+            path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
+            kind: LinkProbeKind::RegularFile,
+        }]))
+        .into())
+    };
+    let mut operands = DriverProbeOperands::default();
+    let error = operands
+        .prepare(
+            &input,
+            &args,
+            DriverMode::CapturedLink {
+                generated: &generated,
+                logical_cwd: &cwd,
+                probe: &probe,
+            },
+        )
+        .expect_err("missing worker identities");
+    let pending = &error
+        .downcast_ref::<NeedLinkProbe>()
+        .context("wrong preflight error")?
+        .0;
+    assert_eq!(pending.len(), 3);
+    let generated = pending
+        .iter()
+        .map(|probe| PathBuf::from(OsStr::from_bytes(probe.path.as_bytes())))
+        .collect();
+    let result = operands.prepare(
+        &input,
+        &args,
+        DriverMode::CapturedLink {
+            generated: &generated,
+            logical_cwd: &cwd,
+            probe: &probe,
+        },
+    )?;
+    assert_eq!(result.len(), args.len());
+    for (placeholder, original) in result.iter().zip(&args) {
+        assert!(Path::new(placeholder).is_file());
+        assert_eq!(
+            operands.logical(&input, Path::new(placeholder))?,
+            cwd.join(original)
+        );
+    }
     Ok(())
 }
 
@@ -870,12 +962,40 @@ impl DriverProbeOperands {
         args: &[OsString],
         mode: DriverMode<'_>,
     ) -> Result<Vec<OsString>> {
+        // A compiler driver may receive hundreds of generated objects.
+        // Discover all independent operand identities before invoking it;
+        // never launch its print-only query once per individual operand.
+        if let DriverMode::CapturedLink {
+            generated,
+            logical_cwd,
+            probe,
+        } = mode
+        {
+            let mut pending = BTreeSet::new();
+            for arg in args.iter().filter(|arg| !arg.as_bytes().starts_with(b"-")) {
+                let path = logical_cwd.join(arg);
+                if generated.contains(&path) {
+                    continue;
+                }
+                if let Err(error) = probe(&path) {
+                    let Some(need) =
+                        error.downcast_ref::<super::super::link_capture::NeedLinkProbe>()
+                    else {
+                        return Err(error);
+                    };
+                    pending.extend(need.0.iter().cloned());
+                }
+            }
+            if !pending.is_empty() {
+                return Err(super::super::link_capture::NeedLinkProbe(pending).into());
+            }
+        }
         args.iter()
             .map(|arg| {
                 if let DriverMode::CapturedLink {
                     generated,
                     logical_cwd,
-                    probe,
+                    ..
                 } = mode
                     && !arg.as_bytes().starts_with(b"-")
                 {
@@ -883,7 +1003,6 @@ impl DriverProbeOperands {
                     if generated.contains(&path) {
                         return self.placeholder(path);
                     }
-                    probe(&path)?;
                 }
                 translate_argument(arg, &|path| input.physical(path))
             })

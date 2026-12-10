@@ -276,7 +276,7 @@ impl LinkProbeScope {
 /// The shared driver/linker planner needs another pathname from the paused
 /// worker. This is a continuation, not a linker planning failure.
 #[derive(Debug)]
-pub(super) struct NeedLinkProbe(pub LinkProbe);
+pub(super) struct NeedLinkProbe(pub BTreeSet<LinkProbe>);
 
 impl std::fmt::Display for NeedLinkProbe {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -287,10 +287,10 @@ impl std::fmt::Display for NeedLinkProbe {
 impl std::error::Error for NeedLinkProbe {}
 
 fn need_probe(path: &Path, kind: LinkProbeKind) -> Result<NeedLinkProbe> {
-    Ok(NeedLinkProbe(LinkProbe {
+    Ok(NeedLinkProbe(BTreeSet::from([LinkProbe {
         path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
         kind,
-    }))
+    }])))
 }
 
 fn relay_script(plan: &CompilerPlan, live: bool) -> Result<Vec<u8>> {
@@ -729,16 +729,20 @@ mod tests {
             .downcast_ref::<NeedLinkProbe>()
             .context("wrong probe")?
             .0
+            .first()
+            .context("missing worker probe")?
             .clone();
         assert_eq!(probe.kind, LinkProbeKind::RegularFile);
         assert_eq!(probe.path.as_bytes(), path.as_os_str().as_bytes());
         request.append_response(LinkResponse {
             invocation: request.invocation_id()?,
-            probe,
-            snapshot: Some(LinkResponseSnapshot {
-                resolved: BuildPath::new(b"/tmp/libgenerated.a".to_vec())?,
-                bytes: None,
-            }),
+            snapshots: BTreeMap::from([(
+                probe,
+                Some(LinkResponseSnapshot {
+                    resolved: BuildPath::new(b"/tmp/libgenerated.a".to_vec())?,
+                    bytes: None,
+                }),
+            )]),
         })?;
         let mut capture = CapturedInvocation::from_request(&request)?;
         capture.configure_live_scope(BTreeSet::from([path.to_owned()]), scope)?;
