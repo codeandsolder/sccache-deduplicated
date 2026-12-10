@@ -796,7 +796,7 @@ mod tests {
             artifacts: Vec::new(),
             files: BTreeMap::from([(PathBuf::from("runtime"), observed)]),
             library_dirs: BTreeSet::new(),
-            rust_libdir: root.clone(),
+            rust_libdir: root,
         };
         verify_files(&bundle)?;
         // Persist and reload the identity, not only the in-memory snapshot.
@@ -895,7 +895,7 @@ mod tests {
             artifacts: Vec::new(),
             files: BTreeMap::new(),
             library_dirs: BTreeSet::new(),
-            rust_libdir: root.clone(),
+            rust_libdir: root,
         };
         serde_json::to_writer(File::create(root.join(MANIFEST))?, &bundle)?;
         assert!(load(&root).is_err());
