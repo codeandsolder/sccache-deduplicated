@@ -148,7 +148,7 @@ impl Coordinates<'_> {
         }) {
             return Ok(());
         }
-        Err(crate::compiler::artifact_relocation::SourceProjectionFailure)
+        Err(crate::compiler::artifact_relocation::RelocationFailure::SourceProjection)
             .with_context(|| format!("runtime parent step {from:?} -> {to:?}"))
     }
 
@@ -215,12 +215,10 @@ fn output_destination(
     Ok(BuildPath::new(path.as_os_str().as_bytes().to_vec()).ok())
 }
 
-pub(super) fn link_output_destinations(
-    plan: &CompilerPlan,
-    outputs: &super::link_inputs::auxiliary::AuxiliaryOutputs,
-    cwd: &Path,
-) -> Result<BTreeSet<BuildPath>> {
-    let root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
+fn manifest_namespace<'a>(
+    plan: &'a CompilerPlan,
+    root: &'a TreeManifest,
+) -> Result<ManifestNamespace<'a>> {
     let mounts = plan
         .spec
         .mounts
@@ -230,11 +228,20 @@ pub(super) fn link_output_destinations(
                 .inputs
                 .iter()
                 .find(|tree| tree.id() == *id)
-                .context("missing linker output mount")?;
+                .context("missing declared namespace mount")?;
             Ok((path.clone(), tree.manifest()))
         })
         .collect::<Result<_>>()?;
-    let namespace = ManifestNamespace::new(&root, mounts)?;
+    ManifestNamespace::new(root, mounts)
+}
+
+pub(super) fn link_output_destinations(
+    plan: &CompilerPlan,
+    outputs: &super::link_inputs::auxiliary::AuxiliaryOutputs,
+    cwd: &Path,
+) -> Result<BTreeSet<BuildPath>> {
+    let root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
+    let namespace = manifest_namespace(plan, &root)?;
     let coordinates = Coordinates(&plan.runtime_coordinates);
     let mut paths = BTreeSet::new();
     for (path, output) in &outputs.files {
@@ -371,8 +378,10 @@ impl<'a> Capture<'a> {
             // second artificial inode; execute the physical namespace.
             if self.coordinates.moved_literal(host_path(path)) {
                 return match fs::symlink_metadata(host_path(path)) {
-                    Ok(_) => Err(crate::compiler::artifact_relocation::SourceProjectionFailure)
-                        .with_context(|| format!("runtime literal source path {path:?}")),
+                    Ok(_) => Err(
+                        crate::compiler::artifact_relocation::RelocationFailure::SourceProjection,
+                    )
+                    .with_context(|| format!("runtime literal source path {path:?}")),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         Ok(Candidate::Absent)
                     }
@@ -926,20 +935,7 @@ pub(super) fn resolve(
         }
         root.validate()?;
     }
-    let mounts = plan
-        .spec
-        .mounts
-        .iter()
-        .map(|(path, id)| {
-            let tree = plan
-                .inputs
-                .iter()
-                .find(|tree| tree.id() == *id)
-                .context("missing runtime mount input")?;
-            Ok((path.clone(), tree.manifest()))
-        })
-        .collect::<Result<_>>()?;
-    let namespace = ManifestNamespace::new(&root, mounts)?;
+    let namespace = manifest_namespace(plan, &root)?;
     let mut capture = Capture::new(plan);
     let mut private_mounts = BTreeSet::new();
     if plan.spec.rust_incremental_family()?.is_some() {
