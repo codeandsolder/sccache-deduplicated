@@ -23,7 +23,10 @@ use sccache_build::{
     PlanCompletion, PlanNode, ScriptCompletion, ScriptOutputs,
 };
 
-use crate::commands::{CompileInvocation, CompileSession};
+use crate::{
+    commands::{CompileInvocation, CompileSession},
+    output_staging::{StageDirectories, StagedFile},
+};
 
 mod early;
 
@@ -49,7 +52,10 @@ fn invocation(command: &CommandSpec) -> CompileInvocation<'_> {
     }
 }
 
-fn stage_publication(artifact: &ArtifactPublication) -> Result<tempfile::NamedTempFile> {
+fn stage_publication(
+    directories: &mut StageDirectories,
+    artifact: &ArtifactPublication,
+) -> Result<StagedFile> {
     let source = artifact.source.as_path();
     let destination = artifact.destination.as_path();
     // Pin the completed regular inode, rather than reopening the source
@@ -60,17 +66,17 @@ fn stage_publication(artifact: &ArtifactPublication) -> Result<tempfile::NamedTe
     let mut input = pinned.open_data()?;
     let permissions = input.metadata()?.permissions();
     let parent = destination.parent().context("publication has no parent")?;
-    let mut stage = tempfile::NamedTempFile::new_in(parent)?;
+    let (stage, mut output) = directories.create(parent)?;
     // Bound the copy to the observed length, then verify the original
     // inode after the copy. A growing or truncated input is not a result.
-    let copied = io::copy(&mut (&mut input).take(size), stage.as_file_mut())?;
+    let copied = io::copy(&mut (&mut input).take(size), &mut output)?;
     ensure!(
         copied == size,
         "incomplete publication source {}",
         source.display()
     );
     pinned.verify()?;
-    stage.as_file().set_permissions(permissions)?;
+    output.set_permissions(permissions)?;
     Ok(stage)
 }
 
@@ -79,16 +85,13 @@ fn stage_publication(artifact: &ArtifactPublication) -> Result<tempfile::NamedTe
 /// source cannot leave a partial publication, and source/destination aliases
 /// cannot feed newly published bytes into a later copy.
 fn publish(artifacts: &[ArtifactPublication]) -> Result<()> {
+    let mut directories = StageDirectories::default();
     let staged = artifacts
         .iter()
-        .map(stage_publication)
+        .map(|artifact| stage_publication(&mut directories, artifact))
         .collect::<Result<Vec<_>>>()?;
     for (artifact, stage) in artifacts.iter().zip(staged) {
-        sccache_atomic_file::replace_from(
-            artifact.destination.as_path(),
-            sccache_atomic_file::Durability::Atomic,
-            stage,
-        )?;
+        stage.persist(artifact.destination.as_path())?;
     }
     Ok(())
 }

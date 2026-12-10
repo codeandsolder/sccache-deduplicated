@@ -73,15 +73,7 @@ pub fn replace(
     durability: Durability,
     write: impl FnOnce(&mut NamedTempFile) -> Result<()>,
 ) -> Result<()> {
-    replace_from(path, durability, prepare(path, write)?)
-}
-
-/// Replace a destination with a caller-owned, complete temporary inode.
-/// The caller must stage it on the destination filesystem. This permits
-/// preparing a group of independent replacements before any name changes.
-/// # Errors
-/// Returns a filesystem or durability error.
-pub fn replace_from(path: &Path, durability: Durability, temporary: NamedTempFile) -> Result<()> {
+    let temporary = prepare(path, write)?;
     sync_file(&temporary, durability)?;
     temporary.persist(path).map_err(|error| error.error)?;
     finish(path, durability)
