@@ -5,7 +5,7 @@
 use std::{
     ffi::OsStr,
     fs,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal, Read as _, Write},
     num::NonZeroUsize,
     os::unix::{
         ffi::OsStrExt as _,
@@ -19,8 +19,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use sccache_build::{
-    BuildGraph, BuildPath, CommandSpec, PlanAction, PlanCompletion, PlanNode, ScriptCompletion,
-    ScriptOutputs,
+    ArtifactPublication, BuildGraph, BuildPath, CommandSpec, PinnedInput, PlanAction,
+    PlanCompletion, PlanNode, ScriptCompletion, ScriptOutputs,
 };
 
 use crate::commands::{CompileInvocation, CompileSession};
@@ -49,17 +49,48 @@ fn invocation(command: &CommandSpec) -> CompileInvocation<'_> {
     }
 }
 
-fn publish(source: &Path, destination: &Path) -> Result<()> {
-    // Use a sibling temporary file and atomic rename, so consumers never
-    // observe partially installed final artifacts.
-    sccache_atomic_file::replace(
-        destination,
-        sccache_atomic_file::Durability::Atomic,
-        |file| {
-            fs::copy(source, file.path())?;
-            Ok(())
-        },
-    )
+fn stage_publication(artifact: &ArtifactPublication) -> Result<tempfile::NamedTempFile> {
+    let source = artifact.source.as_path();
+    let destination = artifact.destination.as_path();
+    // Pin the completed regular inode, rather than reopening the source
+    // pathname during copy. O_PATH also avoids waiting on special files.
+    let pinned = PinnedInput::open(source, true)
+        .with_context(|| format!("pin publication source {}", source.display()))?;
+    let size = pinned.size()?;
+    let mut input = pinned.open_data()?;
+    let permissions = input.metadata()?.permissions();
+    let parent = destination.parent().context("publication has no parent")?;
+    let mut stage = tempfile::NamedTempFile::new_in(parent)?;
+    // Bound the copy to the observed length, then verify the original
+    // inode after the copy. A growing or truncated input is not a result.
+    let copied = io::copy(&mut (&mut input).take(size), stage.as_file_mut())?;
+    ensure!(
+        copied == size,
+        "incomplete publication source {}",
+        source.display()
+    );
+    pinned.verify()?;
+    stage.as_file().set_permissions(permissions)?;
+    Ok(stage)
+}
+
+/// Stage every output from the original source namespace before replacing
+/// any destination. Each name changes atomically; an unreadable or changed
+/// source cannot leave a partial publication, and source/destination aliases
+/// cannot feed newly published bytes into a later copy.
+fn publish(artifacts: &[ArtifactPublication]) -> Result<()> {
+    let staged = artifacts
+        .iter()
+        .map(stage_publication)
+        .collect::<Result<Vec<_>>>()?;
+    for (artifact, stage) in artifacts.iter().zip(staged) {
+        sccache_atomic_file::replace_from(
+            artifact.destination.as_path(),
+            sccache_atomic_file::Durability::Atomic,
+            stage,
+        )?;
+    }
+    Ok(())
 }
 
 /// Cargo's compiler templates use structured rustc diagnostics. Render the
@@ -249,11 +280,7 @@ pub fn execute_node(
             return execute_script(command, outputs, |process| session.execute_process(process))
                 .map(PlanCompletion::BuildScript);
         }
-        PlanAction::Publish { artifacts } => {
-            for artifact in artifacts {
-                publish(artifact.source.as_path(), artifact.destination.as_path())?;
-            }
-        }
+        PlanAction::Publish { artifacts } => publish(artifacts)?,
     }
     for output in &node.required_outputs {
         ensure!(
@@ -605,8 +632,70 @@ mod tests {
         let output = root.path().join("output");
         fs::write(&input, b"new result")?;
         fs::write(&output, b"old result")?;
-        publish(&input, &output)?;
-        assert_eq!(fs::read(output)?, b"new result");
+        fs::set_permissions(&input, fs::Permissions::from_mode(0o751))?;
+        let original = fs::File::open(&output)?;
+        publish(&[publication(&input, &output)?])?;
+        assert_eq!(fs::read(&output)?, b"new result");
+        assert_eq!(fs::metadata(&output)?.permissions().mode() & 0o777, 0o751);
+        let mut bytes = Vec::new();
+        (&original).read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"old result");
+        Ok(())
+    }
+
+    fn publication(source: &Path, destination: &Path) -> Result<ArtifactPublication> {
+        Ok(ArtifactPublication {
+            source: BuildPath::new(source.as_os_str().as_bytes().to_vec())?,
+            destination: BuildPath::new(destination.as_os_str().as_bytes().to_vec())?,
+        })
+    }
+
+    #[test]
+    fn publication_snapshots_all_sources_before_replacing_destinations() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        fs::write(&first, b"first")?;
+        fs::write(&second, b"second")?;
+        publish(&[publication(&first, &second)?, publication(&second, &first)?])?;
+        assert_eq!(fs::read(&first)?, b"second");
+        assert_eq!(fs::read(&second)?, b"first");
+        assert_eq!(fs::read_dir(root.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn publication_rejects_unavailable_source_before_replacing_any_output() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let missing = root.path().join("missing");
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        fs::write(&source, b"new")?;
+        fs::write(&first, b"old first")?;
+        fs::write(&second, b"old second")?;
+        let artifacts = [
+            publication(&source, &first)?,
+            publication(&missing, &second)?,
+        ];
+        assert!(publish(&artifacts).is_err());
+        assert_eq!(fs::read(&first)?, b"old first");
+        assert_eq!(fs::read(&second)?, b"old second");
+        assert_eq!(fs::read_dir(root.path())?.count(), 3);
+
+        // A FIFO substituted for an output source is not a completed
+        // regular file and must not wait for a writer.
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &missing,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )?;
+        assert!(publish(&artifacts).is_err());
+        assert_eq!(fs::read(&first)?, b"old first");
+        assert_eq!(fs::read(&second)?, b"old second");
+        assert_eq!(fs::read_dir(root.path())?.count(), 4);
         Ok(())
     }
 }
