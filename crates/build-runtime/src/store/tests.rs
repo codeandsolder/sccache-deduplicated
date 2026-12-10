@@ -1837,6 +1837,52 @@ fn garbage_collection_failures_remain_queued() -> Result<()> {
 }
 
 #[test]
+fn garbage_collection_reclaims_healthy_members_of_a_partially_failed_shard() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    // Three distinct payloads with the same digest prefix are guaranteed
+    // within 513 observations. Stage only the selected three.
+    let mut by_shard = BTreeMap::<u8, Vec<[u8; 8]>>::new();
+    let payloads = (0_u64..=512)
+        .find_map(|value| {
+            let bytes = value.to_le_bytes();
+            let candidates = by_shard.entry(ContentId::of(&bytes).0[0]).or_default();
+            candidates.push(bytes);
+            (candidates.len() == 3).then(|| std::mem::take(candidates))
+        })
+        .context("missing same-shard payloads")?;
+    let mut contents = Vec::new();
+    for (index, bytes) in payloads.iter().enumerate() {
+        let stage = store.stage(bytes.as_slice())?;
+        let blob = stage.reference();
+        let published = store.publish(
+            &action(&format!("gc-member-{index}")),
+            &result(blob),
+            vec![stage],
+            ActionMode::Reuse,
+        )?;
+        store.evict(published.action)?;
+        contents.push(blob);
+    }
+    let damaged = contents[0];
+    let path = store.inner.encoded_blob_path(damaged.id);
+    fs::remove_file(&path)?;
+    fs::create_dir(&path)?;
+    let reclaimed = store.collect_garbage(contents.len())?;
+    assert_eq!(reclaimed.blobs, 2);
+    assert_eq!(reclaimed.logical_bytes, 16);
+    assert_eq!(reclaimed.failed, [damaged.id]);
+    assert_eq!(store.stats()?.pending_gc_bytes, damaged.size);
+    for blob in &contents[1..] {
+        assert!(!store.inner.encoded_blob_path(blob.id).exists());
+    }
+    fs::remove_dir(&path)?;
+    assert_eq!(store.collect_garbage(1)?.logical_bytes, damaged.size);
+    assert_eq!(store.stats()?.pending_gc_blobs, 0);
+    Ok(())
+}
+
+#[test]
 fn garbage_collection_reclaims_pending_blobs_after_shard_disappears() -> Result<()> {
     for restart in [false, true] {
         let dir = tempfile::tempdir()?;

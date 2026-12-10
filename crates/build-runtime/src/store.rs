@@ -1227,17 +1227,23 @@ impl Inner {
         Ok(())
     }
 
-    fn remove_blob(&self, id: ContentId) -> Result<()> {
+    fn unlink_blob(&self, id: ContentId) -> Result<PathBuf> {
         let raw = self.physical_blob_path(id, BlobEncoding::Raw);
         let encoded = self.physical_blob_path(id, BlobEncoding::ZstdChunks);
         // Reclaim either representation, including an alternate orphan left
         // by a failed commit. The mutation lock excludes new publication.
         Self::unlink_blob_path(&raw)?;
         Self::unlink_blob_path(&encoded)?;
+        Ok(encoded
+            .parent()
+            .context("invalid blob storage path")?
+            .to_owned())
+    }
+
+    fn sync_removed_shard(&self, shard: &Path) -> Result<()> {
         // Absence alone is not evidence that an earlier unlink is durable.
         // Retrying after a failed sync must sync again before dropping the
         // pending index entry. If the entire shard is absent, sync its parent.
-        let shard = encoded.parent().context("invalid blob storage path")?;
         match File::open(shard) {
             Ok(directory) => directory.sync_all()?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1246,6 +1252,50 @@ impl Inner {
             Err(error) => return Err(error.into()),
         }
         Ok(())
+    }
+
+    // One directory barrier per affected shard, rather than one per blob.
+    // A successful unlink is not a completed reclamation until its shard
+    // barrier succeeds. Unrelated failures do not strand healthy members.
+    fn reclaim_blobs(
+        &self,
+        candidates: Vec<(ContentId, u64)>,
+    ) -> Result<(Vec<ContentId>, GarbageCollected)> {
+        let mut shards = BTreeMap::<PathBuf, Vec<BlobRef>>::new();
+        let mut report = GarbageCollected::default();
+        for (id, size) in candidates {
+            match self.unlink_blob(id) {
+                Ok(shard) => shards.entry(shard).or_default().push(BlobRef { id, size }),
+                Err(error) => {
+                    log::warn!("could not reclaim native content {id:?}: {error:#}");
+                    report.failed.push(id);
+                }
+            }
+        }
+        let mut completed = Vec::new();
+        for (shard, blobs) in shards {
+            match self.sync_removed_shard(&shard) {
+                Ok(()) => {
+                    for blob in blobs {
+                        report.logical_bytes = report
+                            .logical_bytes
+                            .checked_add(blob.size)
+                            .context("GC size overflow")?;
+                        completed.push(blob.id);
+                    }
+                }
+                Err(error) => {
+                    log::warn!(
+                        "could not synchronize reclaimed CAS shard {}: {error:#}",
+                        shard.display()
+                    );
+                    report.failed.extend(blobs.into_iter().map(|blob| blob.id));
+                }
+            }
+        }
+        report.blobs = u64::try_from(completed.len())?;
+        report.failed.sort_unstable();
+        Ok((completed, report))
     }
 
     fn regular_blob_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
@@ -1273,7 +1323,6 @@ impl Inner {
             }
             let blobs = write.open_table(BLOBS)?;
             let layouts = write.open_table(BLOB_LAYOUTS)?;
-            let mut changed = BTreeSet::new();
             let mut shards = BTreeMap::new();
             for entry in layouts.iter()? {
                 let (id, encoding) = entry?;
@@ -1315,10 +1364,6 @@ impl Inner {
                     if legacy_metadata.is_some() {
                         fs::rename(&legacy, &current)?;
                     }
-                    // Synchronize even an earlier, partially completed rename.
-                    if legacy_metadata.is_some() || current_metadata.is_some() {
-                        changed.insert(shard.to_owned());
-                    }
                     legacy_metadata.or(current_metadata)
                 } else {
                     current_metadata
@@ -1334,13 +1379,19 @@ impl Inner {
                     && !self.blob_present(&layouts, blob.id, blob.size)?
                 {
                     Self::unlink_blob_path(&current)?;
-                    changed.insert(shard.to_owned());
                     log::warn!("discarding invalid legacy CAS representation {:?}", blob.id);
                 }
             }
-            for shard in changed {
-                File::open(shard)?.sync_all()?;
+            // The previous attempt may already have removed the last
+            // invalid name before its directory sync failed. Synchronize
+            // every affected existing shard, including now-empty ones,
+            // before recording completion of the migration.
+            for (shard, exists) in shards {
+                if exists {
+                    File::open(shard)?.sync_all()?;
+                }
             }
+            File::open(self.root.join("blobs"))?.sync_all()?;
             format.insert(0, 1)?;
         }
         write.commit()?;
@@ -1360,9 +1411,11 @@ impl Inner {
             self.allocation_policy.settle_recovery()?;
         }
         let mut stale_layouts = Vec::new();
+        let mut stale_shards = [false; 256];
         for entry in layouts.iter()? {
             let (id, _) = entry?;
             if blobs.get(id.value())?.is_none() {
+                stale_shards[usize::from(id.value()[0])] = true;
                 stale_layouts.push(*id.value());
             }
         }
@@ -1372,6 +1425,7 @@ impl Inner {
             let prefix = shard.file_name();
             let prefix = prefix.to_str().context("invalid blob shard name")?;
             ensure!(prefix.len() == 2, "invalid blob shard name");
+            let shard_index = usize::from(u8::from_str_radix(prefix, 16)?);
             let mut removed = false;
             for entry in fs::read_dir(shard.path())? {
                 let entry = entry?;
@@ -1398,9 +1452,14 @@ impl Inner {
             // A previous process may have unlinked a pending blob without
             // successfully syncing its shard. Recovery must make those
             // deletions durable too, even if the scan finds no orphan files.
-            if removed || !stale_layouts.is_empty() {
+            if removed || stale_shards[shard_index] {
                 File::open(shard.path())?.sync_all()?;
             }
+        }
+        // A stale layout can refer to an entirely absent shard. Persist
+        // that namespace observation before retiring its pending deletion.
+        if !stale_layouts.is_empty() {
+            File::open(self.root.join("blobs"))?.sync_all()?;
         }
         // Pending deletions are all unreferenced, and no readers or uploads
         // can survive a process restart. The scan above removed their files.
@@ -3005,23 +3064,7 @@ impl NativeStore {
             drop(pins);
             candidates
         };
-        let mut completed = Vec::new();
-        let mut failed = Vec::new();
-        let mut logical_bytes = 0_u64;
-        for (id, size) in candidates {
-            match self.inner.remove_blob(id) {
-                Ok(()) => {
-                    completed.push(id);
-                    logical_bytes = logical_bytes
-                        .checked_add(size)
-                        .context("GC size overflow")?;
-                }
-                Err(error) => {
-                    log::warn!("could not reclaim native content {id:?}: {error:#}");
-                    failed.push(id);
-                }
-            }
-        }
+        let (completed, report) = self.inner.reclaim_blobs(candidates)?;
         if !completed.is_empty() {
             let write = self.inner.db.begin_write()?;
             {
@@ -3046,18 +3089,14 @@ impl NativeStore {
                 accounting.insert(
                     PENDING_BYTES,
                     queued
-                        .checked_sub(logical_bytes)
+                        .checked_sub(report.logical_bytes)
                         .context("pending GC size underflow")?,
                 )?;
             }
             write.commit()?;
             self.inner.remove_allocations(&completed);
         }
-        Ok(GarbageCollected {
-            blobs: u64::try_from(completed.len())?,
-            logical_bytes,
-            failed,
-        })
+        Ok(report)
     }
 
     /// Return logical and physical accounting from a consistent index snapshot.
