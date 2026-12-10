@@ -1152,11 +1152,11 @@ impl DriverPlan {
             &mut response_files,
             &mut response_budget,
         )?;
-        let (default_search, output_format) = if bfd {
+        let defaults = if bfd {
             gnu_linker_defaults(&linker, &arguments, input, &cwd, &environment)?
         } else {
             // ELF lld uses the explicit search paths supplied by its driver.
-            (Vec::new(), None)
+            BfdSearchDefaults::default()
         };
         let information = if coff {
             closure::InformationOptions::Unknown
@@ -1187,8 +1187,9 @@ impl DriverPlan {
             tools,
             gcc_lto,
             search: closure::LinkerSearch {
-                default_paths: default_search,
-                output_format,
+                default_paths: defaults.paths,
+                default_sysroot: defaults.sysroot,
+                output_format: defaults.format,
                 script_directory,
                 bfd,
                 information,
@@ -1245,13 +1246,58 @@ fn prepare_linker_responses(
     Ok(expanded)
 }
 
+#[derive(Default)]
+struct BfdSearchDefaults {
+    paths: Vec<PathBuf>,
+    sysroot: Option<PathBuf>,
+    format: Option<closure::BfdOutputFormat>,
+}
+
+fn configured_bfd_sysroot(
+    linker: &Path,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    paths: &crate::dist::PathTransformer,
+) -> Result<Option<PathBuf>> {
+    let output = Command::new(linker)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(environment)
+        .arg("--print-sysroot")
+        .output()?;
+    ensure!(output.status.success(), "query configured GNU ld sysroot");
+    let Some(root) = parse_bfd_sysroot(&output.stdout)? else {
+        return Ok(None);
+    };
+    let physical = cwd.join(root);
+    Ok(Some(PathBuf::from(
+        paths
+            .logical_absolute_path(&physical)
+            .context("unrepresentable configured GNU ld sysroot")?,
+    )))
+}
+
+fn parse_bfd_sysroot(stdout: &[u8]) -> Result<Option<PathBuf>> {
+    if stdout.is_empty() {
+        return Ok(None);
+    }
+    let bytes = stdout
+        .strip_suffix(b"\n")
+        .context("unterminated GNU ld sysroot response")?;
+    ensure!(!bytes.contains(&0), "NUL in GNU ld sysroot response");
+    if bytes.is_empty() || bytes == b"/" {
+        return Ok(None);
+    }
+    Ok(Some(PathBuf::from(OsStr::from_bytes(bytes))))
+}
+
 fn gnu_linker_defaults(
     linker: &Path,
     arguments: &[OsString],
     input: &LinkInputs,
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
-) -> Result<(Vec<PathBuf>, Option<closure::BfdOutputFormat>)> {
+) -> Result<BfdSearchDefaults> {
     // GNU ld's default script reflects the selected emulation and
     // sysroot; neither is necessarily the compiler's host default.
     let mut command = Command::new(linker);
@@ -1261,27 +1307,37 @@ fn gnu_linker_defaults(
         .envs(environment)
         .arg("--verbose");
     let selection = closure::BfdDefaults::from_arguments(arguments.to_vec())?;
+    // A configured cross linker can have a nonempty default root even
+    // when there is no sysroot option. Ask the actual selected executable.
+    let default_sysroot = if selection.sysroot.is_none() {
+        configured_bfd_sysroot(linker, cwd, environment, &input.transformer)?
+    } else {
+        None
+    };
     // A selected custom script replaces the built-in script, including
     // its SEARCH_DIR directives. Do not query or inject absent defaults.
     if selection.custom_script {
-        return Ok((
-            Vec::new(),
-            selection.format.map(|name| closure::BfdOutputFormat {
+        return Ok(BfdSearchDefaults {
+            paths: Vec::new(),
+            sysroot: default_sysroot,
+            format: selection.format.map(|name| closure::BfdOutputFormat {
                 name,
                 endian: selection.endian,
             }),
-        ));
+        });
     }
     if let Some(emulation) = selection.emulation {
         command.arg("-m").arg(emulation);
     }
     if let Some(sysroot) = selection.sysroot {
-        let sysroot = if sysroot.is_absolute() {
+        let sysroot = if sysroot.is_absolute() && sysroot != Path::new("/") {
             input.physical(&sysroot)?
         } else {
             sysroot
         };
-        command.arg("--sysroot").arg(sysroot);
+        let mut option = OsString::from("--sysroot=");
+        option.push(sysroot);
+        command.arg(option);
     }
     match selection.endian {
         closure::OutputEndian::Default => {}
@@ -1299,18 +1355,76 @@ fn gnu_linker_defaults(
     } else {
         closure::script_output_formats(&output.stdout, selection.endian)?.pop()
     };
-    Ok((
-        closure::default_search_paths(&output.stdout)?,
-        name.map(|name| closure::BfdOutputFormat {
+    Ok(BfdSearchDefaults {
+        paths: closure::default_search_paths(&output.stdout)?,
+        sysroot: default_sysroot,
+        format: name.map(|name| closure::BfdOutputFormat {
             name,
             endian: selection.endian,
         }),
-    ))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bfd_sysroot_response_preserves_exact_path_bytes() -> Result<()> {
+        assert_eq!(parse_bfd_sysroot(b"")?, None);
+        assert_eq!(parse_bfd_sysroot(b"/\n")?, None);
+        assert_eq!(
+            parse_bfd_sysroot(b"relative/path\n")?,
+            Some("relative/path".into())
+        );
+        let raw = b"/path/with space/line\nbreak/\xff";
+        let output = [raw.as_slice(), b"\n"].concat();
+        assert_eq!(
+            parse_bfd_sysroot(&output)?
+                .context("missing sysroot")?
+                .as_os_str()
+                .as_bytes(),
+            raw
+        );
+        assert!(parse_bfd_sysroot(b"/unterminated").is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed GNU ld"]
+    fn installed_bfd_sysroot_selection_matches_preparser() -> Result<()> {
+        let cwd = tempfile::tempdir()?;
+        let linker = which::which("ld")?;
+        let version = Command::new(&linker).arg("--version").output()?;
+        ensure!(
+            version.stdout.starts_with(b"GNU ld"),
+            "test requires GNU ld"
+        );
+        for (args, expected) in [
+            (
+                &["--sysroot=/tmp", "--sysroot", "/ignored"][..],
+                Some("/tmp"),
+            ),
+            (&["-o", "--sysroot=/operand"][..], Some("/operand")),
+            (&["--sysroot=/first", "--sysroot=/last"][..], Some("/last")),
+            (&["--sysroot=/first", "--sysroot=/"][..], None),
+        ] {
+            let actual = Command::new(&linker)
+                .current_dir(cwd.path())
+                .args(args)
+                .arg("--print-sysroot")
+                .output()?;
+            ensure!(actual.status.success(), "sysroot probe failed");
+            let parsed =
+                closure::BfdDefaults::from_arguments(args.iter().map(OsString::from).collect())?;
+            let parsed = parsed
+                .sysroot
+                .filter(|root| !root.as_os_str().is_empty() && root != Path::new("/"));
+            assert_eq!(parsed, parse_bfd_sysroot(&actual.stdout)?);
+            assert_eq!(parsed.as_deref(), expected.map(Path::new));
+        }
+        Ok(())
+    }
 
     #[test]
     fn bfd_script_directory_trace_preserves_raw_paths_and_absence() -> Result<()> {

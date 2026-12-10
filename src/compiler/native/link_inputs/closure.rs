@@ -106,8 +106,8 @@ pub(super) enum OutputEndian {
     Little,
 }
 
-/// Extract the BFD default-script query from the same semantic parser that
-/// selects linker dependencies. Never interpret another option's operand.
+/// Extract the BFD default-script query from the same parser that selects
+/// linker dependencies, including BFD's early raw sysroot selection.
 pub(super) struct BfdDefaults {
     pub emulation: Option<OsString>,
     pub sysroot: Option<PathBuf>,
@@ -141,6 +141,7 @@ pub(super) struct BfdOutputFormat {
 #[derive(Clone, Default)]
 pub(super) struct LinkerSearch {
     pub default_paths: Vec<PathBuf>,
+    pub default_sysroot: Option<PathBuf>,
     pub output_format: Option<BfdOutputFormat>,
     pub script_directory: Option<std::sync::Arc<super::driver::BfdScriptDirectory>>,
     pub bfd: bool,
@@ -632,13 +633,30 @@ impl CommandInputs {
         phase: ArgumentPhase,
     ) -> Result<(Self, Option<Vec<OsString>>)> {
         let rewrite = cwd.map(|cwd| (cwd, words.clone()));
+        // BFD's get_sysroot runs on the expanded argv before getopt.
+        // Only the last joined form matters, even when it is also an
+        // operand of another option. The separated form is consumed
+        // below, but does not select a root. An empty value is explicit.
+        let bfd = matches!(information, InformationOptions::Bfd);
+        let sysroot = if bfd {
+            words.iter().rev().find_map(|word| {
+                word.as_bytes()
+                    .strip_prefix(b"--sysroot=")
+                    .map(|bytes| PathBuf::from(OsStr::from_bytes(bytes)))
+            })
+        } else {
+            None
+        };
         let mut pending = LinkWords {
             phase,
             pending: VecDeque::from(words),
             next: 0,
             rewrite,
         };
-        let mut result = Self::default();
+        let mut result = Self {
+            sysroot,
+            ..Self::default()
+        };
         let mut states = Vec::new();
         let mut default_script = None;
         let mut end_options = false;
@@ -687,7 +705,9 @@ impl CommandInputs {
             {
                 result.operands.push(Operand::Search(PathBuf::from(path)));
             } else if let Some(path) = value(arg, b"--sysroot", None, &mut pending)? {
-                result.sysroot = Some(PathBuf::from(path));
+                if !bfd {
+                    result.sysroot = Some(PathBuf::from(path));
+                }
             } else if let Some(name) = value(arg, b"--library", Some(b"-l"), &mut pending)? {
                 result
                     .operands
@@ -1259,7 +1279,18 @@ impl LinkClosure {
         physical: &dyn Fn(&Path) -> Result<PathBuf>,
         virtual_file: &dyn Fn(&Path) -> bool,
     ) -> Result<Self> {
-        let command = CommandInputs::parse(expanded, configuration.information)?;
+        let information = if configuration.bfd {
+            InformationOptions::Bfd
+        } else {
+            configuration.information
+        };
+        let mut command = CommandInputs::parse(expanded, information)?;
+        if configuration.bfd {
+            command.sysroot = command
+                .sysroot
+                .or_else(|| configuration.default_sysroot.clone())
+                .filter(|root| !root.as_os_str().is_empty() && root != Path::new("/"));
+        }
         let paths = command.link_paths(cwd);
         let CommandInputs {
             sysroot,
@@ -3389,6 +3420,58 @@ mod tests {
         );
         assert_eq!(defaults.endian, OutputEndian::Little);
         assert_eq!(defaults.sysroot.as_deref(), Some(Path::new("/target")));
+        Ok(())
+    }
+
+    #[test]
+    fn bfd_sysroot_preselection_matches_raw_joined_arguments() -> Result<()> {
+        for (args, root) in [
+            (
+                &["--sysroot=/first", "--sysroot", "/ignored"][..],
+                Some("/first"),
+            ),
+            (&["-o", "--sysroot=/operand"][..], Some("/operand")),
+            (&["--sysroot=/first", "--sysroot=/last"][..], Some("/last")),
+            (&["--sysroot=/first", "--sysroot="][..], Some("")),
+            (&["--sysroot", "/ignored"][..], None),
+        ] {
+            let selected = BfdDefaults::from_arguments(words(args))?;
+            assert_eq!(selected.sysroot.as_deref(), root.map(Path::new));
+        }
+        let lld = CommandInputs::parse(words(&["--sysroot", "/target"]), InformationOptions::Lld)?;
+        assert_eq!(lld.sysroot.as_deref(), Some(Path::new("/target")));
+        Ok(())
+    }
+
+    #[test]
+    fn bfd_configured_sysroot_is_used_unless_explicitly_disabled() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let relative = root.strip_prefix("/")?.join("only-in-configured-root");
+        let selected = root.join("target").join(&relative).join("libwanted.a");
+        fs::create_dir_all(selected.parent().context("missing library parent")?)?;
+        fs::write(&selected, b"!<arch>\n")?;
+        let search = format!("-L=/{}", relative.display());
+        let discover = |args: &[&str]| {
+            LinkClosure::discover(
+                &words(args),
+                &root,
+                LinkerSearch {
+                    bfd: true,
+                    default_sysroot: Some(root.join("target")),
+                    ..Default::default()
+                },
+                &|p| Ok(p.to_owned()),
+                &|_| false,
+            )
+        };
+        let closure = discover(&[&search, "-lwanted"])?;
+        assert_eq!(closure.files, BTreeSet::from([selected.clone()]));
+        for disable in ["--sysroot=", "--sysroot=/"] {
+            assert!(discover(&[disable, &search, "-lwanted"]).is_err());
+        }
+        let closure = discover(&["--sysroot", "/ignored", &search, "-lwanted"])?;
+        assert_eq!(closure.files, BTreeSet::from([selected]));
         Ok(())
     }
 
