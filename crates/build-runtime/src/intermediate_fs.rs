@@ -298,7 +298,7 @@ impl std::ops::Deref for IntermediateFs {
 }
 
 impl IntermediateFs {
-    fn inode_work<T>(
+    fn inode_work<T: Send + 'static>(
         &self,
         ino: INodeNo,
         needs_bytes: bool,
@@ -327,12 +327,14 @@ impl IntermediateFs {
                 drop(guard);
                 reply(result);
             }
-            Ok(LocalContent::Missing(_)) => {
+            Ok(LocalContent::Missing(reference)) => {
                 drop(guard);
-                self.content_work(move |state| {
-                    let result = state.after_fetch(&node, work);
-                    reply(result);
-                });
+                let state = Arc::clone(&self.state);
+                // Async coordination parks aliases without consuming a
+                // blocking worker; only actual spool acquisition uses one.
+                drop(self.content_runtime.spawn(async move {
+                    reply(state.after_fetch(node, reference, work).await);
+                }));
             }
             Err(error) => {
                 drop(guard);
@@ -349,6 +351,11 @@ impl IntermediateFs {
     }
 }
 
+enum InodeProgress<T, F> {
+    Complete(T),
+    Fetch(IntermediateReference, F),
+}
+
 enum LocalContent {
     Ready(Option<Arc<Spool>>),
     Missing(IntermediateReference),
@@ -360,7 +367,7 @@ struct IntermediateState {
     namespace: Mutex<Namespace>,
     // No global lock is held during a network read. One verified file per
     // content identity is shared by all aliases in this mount.
-    spools: spool::Cache,
+    spools: Arc<spool::Cache>,
     scratch: PathBuf,
 }
 impl IntermediateState {
@@ -390,14 +397,17 @@ impl IntermediateState {
             _ => Err(io::Error::from_raw_os_error(libc::EBADF).into()),
         }
     }
-    fn spool(&self, reference: IntermediateReference) -> Result<Arc<Spool>> {
+    async fn spool(&self, reference: IntermediateReference) -> Result<Arc<Spool>> {
         ensure!(
             reference.session == self.session,
             "foreign intermediate reference"
         );
-        self.spools.open(reference.blob, |writer| {
-            self.content.fetch(reference, writer)
-        })
+        let content = Arc::clone(&self.content);
+        self.spools
+            .open(reference.blob, move |writer| {
+                content.fetch(reference, writer)
+            })
+            .await
     }
 
     // The caller holds the inode mutation lock while selecting the exact
@@ -417,35 +427,44 @@ impl IntermediateState {
         Ok(LocalContent::Ready(None))
     }
 
-    fn after_fetch<T>(
-        &self,
-        node: &Arc<Node>,
-        work: impl FnOnce(&Self, &Arc<Node>, Option<Arc<Spool>>) -> Result<T>,
-    ) -> Result<T> {
-        let mut fetched = None;
-        let mut failure = None;
+    async fn after_fetch<T, F>(
+        self: Arc<Self>,
+        node: Arc<Node>,
+        mut reference: IntermediateReference,
+        mut work: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Self, &Arc<Node>, Option<Arc<Spool>>) -> Result<T> + Send + 'static,
+    {
         loop {
-            let guard = lock(&node.mutation)?;
-            match self.local_content(node, true)? {
-                LocalContent::Ready(pin) => {
-                    let result = work(self, node, pin);
-                    drop(fetched);
-                    return result;
-                }
-                LocalContent::Missing(reference) => {
-                    if let Some((failed, error)) = failure.take()
-                        && failed == reference
-                    {
-                        return Err(error);
+            let fetched = self.spool(reference).await;
+            let state = Arc::clone(&self);
+            let inode = Arc::clone(&node);
+            // Mutations and local I/O still run on a blocking worker, but
+            // aliases never park there while a transfer is in progress.
+            let next = tokio::task::spawn_blocking(move || {
+                let guard = lock(&inode.mutation)?;
+                let progress = match state.local_content(&inode, true)? {
+                    LocalContent::Ready(pin) => InodeProgress::Complete(work(&state, &inode, pin)?),
+                    LocalContent::Missing(current) if current == reference => {
+                        // A successful acquisition pins the completed spool;
+                        // therefore a still-missing identical reference must
+                        // be the failed transfer, not an eviction race.
+                        fetched?;
+                        anyhow::bail!("completed intermediate spool unavailable")
                     }
-                    // Fetch the exact current reference without an inode
-                    // lock. Keep the completed spool pinned until rechecking;
-                    // a concurrent truncate can invalidate even a failed fetch.
-                    drop(guard);
-                    match self.spool(reference) {
-                        Ok(pin) => fetched = Some(pin),
-                        Err(error) => failure = Some((reference, error)),
-                    }
+                    LocalContent::Missing(current) => InodeProgress::Fetch(current, work),
+                };
+                drop(guard);
+                Ok::<_, anyhow::Error>(progress)
+            })
+            .await??;
+            match next {
+                InodeProgress::Complete(value) => return Ok(value),
+                InodeProgress::Fetch(current, pending) => {
+                    reference = current;
+                    work = pending;
                 }
             }
         }
@@ -598,7 +617,7 @@ fn mount_with_limits(
         session,
         content,
         scratch: scratch.to_owned(),
-        spools: spool::Cache::new(scratch, limits)?,
+        spools: Arc::new(spool::Cache::new(scratch, limits)?),
         namespace: Mutex::new(Namespace {
             root_inode,
             nodes: BTreeMap::from([(
@@ -614,7 +633,8 @@ fn mount_with_limits(
         }),
     });
     let fs = IntermediateFs {
-        content_runtime: tokio::runtime::Builder::new_current_thread()
+        content_runtime: tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .max_blocking_threads(CONTENT_WORKERS)
             .thread_name("sccache-fuse-content")
             .build()

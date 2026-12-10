@@ -17,6 +17,7 @@ struct Content {
 }
 
 struct FetchGate {
+    only: Option<BlobRef>,
     started: mpsc::Sender<()>,
     released: Mutex<bool>,
     ready: Condvar,
@@ -62,7 +63,9 @@ impl IntermediateContent for Content {
         self.authorize(reference)?;
         self.fetches.fetch_add(1, Ordering::SeqCst);
         let gate = lock(&self.gate)?.clone();
-        if let Some(gate) = gate {
+        if let Some(gate) = gate
+            && gate.only.is_none_or(|blob| blob == reference.blob)
+        {
             gate.wait()?;
         }
         if self.unavailable.load(Ordering::SeqCst) || reference.blob == blob(BAD) {
@@ -297,6 +300,7 @@ fn mounted_local_operations_progress_while_all_content_workers_wait() -> Result<
 
     let (started, waiting) = mpsc::channel();
     let gate = Arc::new(FetchGate {
+        only: None,
         started,
         released: Mutex::new(false),
         ready: Condvar::new(),
@@ -375,6 +379,74 @@ fn mounted_local_operations_progress_while_all_content_workers_wait() -> Result<
         outcome
     })?;
     assert_eq!(content.fetches.load(Ordering::SeqCst), inputs.len() + 1);
+    drop(filesystem);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a real /dev/fuse mount and fusermount3"]
+fn mounted_cold_aliases_do_not_starve_unrelated_cold_reads() -> Result<()> {
+    let session = Ticket([30; 32]);
+    let (_scratch, mount, content, filesystem) = mount_fixture(session)?;
+    for index in 0..12 {
+        publish(&mount.join(format!("alias-{index}")), session, GOOD)?;
+    }
+    let other = mount.join("independent");
+    publish(&other, session, OTHER)?;
+    let (started, waiting) = mpsc::channel();
+    let gate = Arc::new(FetchGate {
+        only: Some(blob(GOOD)),
+        started,
+        released: Mutex::new(false),
+        ready: Condvar::new(),
+    });
+    *lock(&content.gate)? = Some(Arc::clone(&gate));
+    std::thread::scope(|scope| -> Result<()> {
+        let first = mount.join("alias-0");
+        let mut readers = vec![scope.spawn(move || -> Result<()> {
+            ensure!(fs::read(first)? == GOOD);
+            Ok(())
+        })];
+        let outcome = (|| -> Result<()> {
+            waiting.recv_timeout(Duration::from_secs(5))?;
+            let (started, waiting) = mpsc::channel();
+            for index in 1..12 {
+                let path = mount.join(format!("alias-{index}"));
+                let started = started.clone();
+                readers.push(scope.spawn(move || -> Result<()> {
+                    started.send(())?;
+                    ensure!(fs::read(path)? == GOOD);
+                    Ok(())
+                }));
+            }
+            drop(started);
+            for _ in 1..12 {
+                waiting.recv_timeout(Duration::from_secs(5))?;
+            }
+            let (done, receive) = mpsc::channel();
+            scope.spawn(move || {
+                let result = fs::read(other)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|bytes| {
+                        ensure!(bytes == OTHER);
+                        Ok(())
+                    });
+                let _ = done.send(result);
+            });
+            receive
+                .recv_timeout(Duration::from_secs(5))
+                .context("unrelated cold read starved behind aliases")??;
+            Ok(())
+        })();
+        gate.release();
+        for reader in readers {
+            reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("alias reader panicked"))??;
+        }
+        outcome
+    })?;
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 2);
     drop(filesystem);
     Ok(())
 }

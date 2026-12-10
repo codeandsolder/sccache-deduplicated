@@ -1781,6 +1781,10 @@ Cold retrieval is dispatched separately from local inode operations. Network
 waits do not hold inode mutation locks; content is revalidated against the
 current reference before the operation completes. Local metadata, ordinary
 files and already verified data remain accessible while content workers wait.
+Cold aliases of the same immutable identity wait outside the blocking pool,
+leaving worker capacity for independent content. The flight remains owned by
+the actual retrieval until verification completes, even if its initiating
+request is cancelled.
 The daemon coalesces verified exact-content retrievals across independently
 authorized retention sessions, including overlapping IPC readers. The shared
 backing descriptor is held only by live transfers and consumers, not by an
