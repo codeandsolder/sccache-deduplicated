@@ -1004,40 +1004,44 @@ impl NativeCacheClient {
         file.read_to_end(&mut bytes)?;
         let discovery = DependencyDiscovery::decode(&bytes, limits)?;
         drop(delivery);
-        let count = discovery.requests.len();
-        let mut evidence = None;
-        let mut attempt_root = spec.root.id;
-        for (sequence, request) in discovery.requests.into_iter().enumerate() {
-            let demand = DependencyDemand {
-                sequence: u32::try_from(sequence)?,
-                request,
-            };
-            let resolution = match inputs.resolve_dependency(&demand) {
-                Ok(resolution) => resolution,
-                Err(error) => {
-                    debug!("dependency receipt cannot be replayed: {error:#}");
+        match discovery {
+            DependencyDiscovery::Runtime(replay) => {
+                let demand = DependencyDemand {
+                    sequence: 0,
+                    request: crate::build_runtime::wire::DependencyRequest::Replay(replay),
+                };
+                let resolution = inputs.resolve_dependency(&demand)?;
+                let DependencyDecision::Verified(evidence) = resolution.decision else {
                     return Ok(false);
-                }
-            };
-            if let Err(error) = resolution.validate(&demand, &spec.root, attempt_root) {
-                debug!("dependency receipt cannot be replayed: {error:#}");
-                return Ok(false);
+                };
+                spec.root = resolution.root;
+                spec.resolve_dependencies(Some(evidence))?;
             }
-            match resolution.decision {
-                DependencyDecision::Verified(value) if sequence + 1 == count => {
-                    evidence = Some(value);
+            DependencyDiscovery::Link(links) => {
+                let attempt_root = spec.root.id;
+                for (sequence, request) in links.into_iter().enumerate() {
+                    let demand = DependencyDemand {
+                        sequence: u32::try_from(sequence)?,
+                        request: crate::build_runtime::wire::DependencyRequest::Link(Box::new(
+                            request,
+                        )),
+                    };
+                    let resolution = match inputs.resolve_dependency(&demand) {
+                        Ok(resolution) => resolution,
+                        Err(error) => {
+                            debug!("dependency receipt cannot be replayed: {error:#}");
+                            return Ok(false);
+                        }
+                    };
+                    if let Err(error) = resolution.validate(&demand, &spec.root, attempt_root) {
+                        debug!("dependency receipt cannot be replayed: {error:#}");
+                        return Ok(false);
+                    }
+                    spec.root = resolution.root;
                 }
-                DependencyDecision::Verified(_) => return Ok(false),
-                DependencyDecision::Retry if sequence + 1 == count => return Ok(false),
-                DependencyDecision::Retry => attempt_root = resolution.root.id,
-                DependencyDecision::Link(_) => {}
+                spec.resolve_dependencies(None)?;
             }
-            spec.root = resolution.root;
         }
-        if spec.runtime_dependencies.observes() != evidence.is_some() {
-            return Ok(false);
-        }
-        spec.resolve_dependencies(evidence)?;
         Ok(true)
     }
 

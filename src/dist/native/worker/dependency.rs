@@ -153,15 +153,18 @@ impl<'a> DependencyExecution<'a> {
         self,
         evidence: Option<crate::build_runtime::ContentId>,
     ) -> Result<CompletedDiscovery> {
+        let discovery = DependencyDiscovery::from_execution(self.requests, &self.root, |id| {
+            Ok(self
+                .leases
+                .iter()
+                .find(|lease| lease.id() == id)
+                .context("missing discovery input lease")?
+                .manifest())
+        })?;
         let mut final_spec = self.context.spec.clone();
         final_spec.root = self.root;
         final_spec.resolve_dependencies(evidence)?;
-        Ok((
-            final_spec.action_request()?,
-            DependencyDiscovery {
-                requests: self.requests,
-            },
-        ))
+        Ok((final_spec.action_request()?, discovery))
     }
 
     pub(super) fn execute(

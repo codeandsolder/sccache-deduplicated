@@ -4901,6 +4901,9 @@ void payload(void) {
         assert_eq!(origin, "worker");
         fs::write(&fallback, b"speculative-unused-modified")?;
         assert_eq!(run(false)?, (key.clone(), "hit".into()));
+        assert_eq!(run(true)?, (key.clone(), "worker".into()));
+        fs::remove_file(&fallback)?;
+        assert_eq!(run(false)?, (key.clone(), "hit".into()));
         assert_eq!(run(true)?, (key, "worker".into()));
         Ok(())
     })

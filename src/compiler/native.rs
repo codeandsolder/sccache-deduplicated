@@ -957,28 +957,7 @@ impl NativeCompilerClient {
                     let count = current.inputs.len();
                     let decision = match &demand.request {
                         DependencyRequest::Link(request) => {
-                            let inputs = Arc::clone(
-                                current
-                                    .live_link_inputs
-                                    .as_ref()
-                                    .context("missing live linker inputs")?,
-                            );
-                            let capture = link_capture::CapturedInvocation::from_request(request)?;
-                            let generated = current.generated_paths(&capture)?;
-                            let prepared = inputs.prepare_captured(
-                                &capture,
-                                &generated,
-                                &native.client.toolchain_digests,
-                                Some(&native),
-                                link_inputs::ProjectionRequest::default(),
-                            )?;
-                            let command = prepared.live_command(&capture, &current.spec.command)?;
-                            current.runtime_coordinates.push(prepared.coordinates);
-                            current.extend_inputs_inner(
-                                prepared.trees,
-                                TreeLayerKind::Immutable,
-                                false,
-                            )?;
+                            let command = current.resolve_live_link(&native, request)?;
                             DependencyDecision::Link(Box::new(command))
                         }
                         DependencyRequest::Runtime(receipt) => {
@@ -996,6 +975,15 @@ impl NativeCompilerClient {
                             };
                             attempt_root = current.spec.root.id;
                             decision
+                        }
+                        DependencyRequest::Replay(replay) => {
+                            match current.replay_runtime(&native, replay) {
+                                Ok(decision) => decision,
+                                Err(error) => {
+                                    debug!("approved runtime receipt no longer matches caller: {error:#}");
+                                    DependencyDecision::Retry
+                                }
+                            }
                         }
                     };
                     let evidence = match decision {
@@ -1980,6 +1968,47 @@ impl CompilerPlan {
             TreeLayerKind::Immutable,
             self.spec.runtime_dependencies.observes(),
         )
+    }
+
+    fn resolve_live_link(
+        &mut self,
+        native: &NativePreparation,
+        request: &crate::build_runtime::wire::LinkRequest,
+    ) -> Result<CommandSpec> {
+        let inputs = Arc::clone(
+            self.live_link_inputs
+                .as_ref()
+                .context("missing live linker inputs")?,
+        );
+        let capture = link_capture::CapturedInvocation::from_request(request)?;
+        let generated = self.generated_paths(&capture)?;
+        let prepared = inputs.prepare_captured(
+            &capture,
+            &generated,
+            &native.client.toolchain_digests,
+            Some(native),
+            link_inputs::ProjectionRequest::default(),
+        )?;
+        let command = prepared.live_command(&capture, &self.spec.command)?;
+        self.runtime_coordinates.push(prepared.coordinates);
+        self.extend_inputs_inner(prepared.trees, TreeLayerKind::Immutable, false)?;
+        Ok(command)
+    }
+
+    fn replay_runtime(
+        &mut self,
+        native: &NativePreparation,
+        replay: &crate::build_runtime::wire::RuntimeReplay,
+    ) -> Result<crate::build_runtime::wire::DependencyDecision> {
+        ensure!(
+            self.spec.runtime_dependencies.observes(),
+            "runtime replay requires observed action"
+        );
+        for request in &replay.links {
+            self.resolve_live_link(native, request)?;
+        }
+        runtime_dependencies::restore_seed(self, native, &replay.seed)?;
+        runtime_dependencies::resolve(self, Some(native), &replay.receipt)
     }
 
     fn bind_runtime_hardlinks(&mut self) -> Result<()> {

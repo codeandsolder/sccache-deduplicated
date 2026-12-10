@@ -4010,19 +4010,20 @@ fn dependency_publication(observed: bool) -> Result<()> {
     let output = manifest(b"object");
     assert!(service.begin(ticket, worker, output.clone()).is_err());
     service.inputs_staged(ticket, worker)?;
-    let mut discovery = DependencyDiscovery {
-        requests: vec![demand.request],
-    };
+    let mut requests = vec![demand.request];
     let evidence = if observed {
         Some(approve_runtime_attempt(
             &service,
             (ticket, worker, sender),
             &root,
-            &mut discovery,
+            &mut requests,
         )?)
     } else {
         None
     };
+    let discovery = DependencyDiscovery::from_execution(requests, &root, |_| {
+        bail!("unexpected runtime seed in linker test")
+    })?;
     let discovery_receipt = discovery.manifest()?;
     assert!(
         service
@@ -4077,7 +4078,7 @@ fn approve_runtime_attempt(
     service: &TestService,
     (ticket, worker, sender): (Ticket, Publisher, crate::PeerId),
     root: &ExecutionRoot,
-    discovery: &mut crate::wire::DependencyDiscovery,
+    requests: &mut Vec<crate::wire::DependencyRequest>,
 ) -> Result<ContentId> {
     use crate::{
         runtime_receipt::{ObservedPath, RuntimeObservation, RuntimeReceipt},
@@ -4142,7 +4143,7 @@ fn approve_runtime_attempt(
             Some(approved.resolution)
         );
         service.inputs_staged(ticket, worker)?;
-        discovery.requests.push(request.clone());
+        requests.push(request.clone());
     }
     Ok(evidence)
 }

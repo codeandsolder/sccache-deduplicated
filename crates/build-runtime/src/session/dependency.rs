@@ -43,14 +43,23 @@ impl DependencyState {
             })
     }
 
-    fn discovery(&self) -> DependencyDiscovery {
-        DependencyDiscovery {
-            requests: self
-                .requests
+    fn discovery(
+        &self,
+        root: &crate::ExecutionRoot,
+        inputs: &super::ResolvedInputs,
+    ) -> Result<DependencyDiscovery> {
+        DependencyDiscovery::from_execution(
+            self.requests
                 .iter()
-                .map(|(demand, _)| demand.request.clone())
-                .collect(),
-        }
+                .map(|(demand, _)| demand.request.clone()),
+            root,
+            |id| {
+                Ok(inputs
+                    .get(&id)
+                    .context("missing discovery input")?
+                    .manifest())
+            },
+        )
     }
 }
 
@@ -203,8 +212,15 @@ impl NativeSessions {
             "runtime observation has not been approved by the origin"
         );
         ensure!(
-            link.discovery().manifest()? == manifest,
+            link.discovery(&action.request.root, &action.inputs)?
+                .manifest()?
+                == manifest,
             "discovery differs from observed dependency requests"
+        );
+        ensure!(
+            DependencyDiscovery::reference(&manifest)?.size
+                <= u64::try_from(self.limits.max_manifest_cache_bytes)?,
+            "final discovery exceeds metadata limit"
         );
         link.discovery = Some(manifest);
         drop(state);

@@ -392,6 +392,28 @@ impl<'a> Capture<'a> {
         }
         Ok(())
     }
+    fn prepare_trees(
+        mut self,
+        native: Option<&NativePreparation>,
+    ) -> Result<(PreparedTree, PreparedTree)> {
+        let mapping = std::mem::replace(
+            &mut self.mapping,
+            MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
+        );
+        let members = std::mem::replace(
+            &mut self.members,
+            MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
+        )
+        .prepare()?;
+        let tree = if let Some(native) = native {
+            native.prepare_mapping(mapping)
+        } else {
+            mapping.prepare()
+        }
+        .context("capture runtime-discovered caller inputs")?;
+        self.recheck()?;
+        Ok((members, tree))
+    }
 }
 
 impl CallerNamespace for Capture<'_> {
@@ -576,6 +598,35 @@ fn refine(
     Ok(true)
 }
 
+/// Reconstruct only the final attempt's retained caller nodes. No old
+/// provisional lookups or bytes are needed to reproduce a cache identity.
+pub(super) fn restore_seed(
+    plan: &mut CompilerPlan,
+    native: &NativePreparation,
+    seed: &crate::build_runtime::wire::RuntimeSeed,
+) -> Result<()> {
+    let mut capture = Capture::new(plan);
+    for path in &seed.content {
+        let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
+        ensure!(
+            matches!(capture.discover(&path)?, CallerEntry::Present(_)),
+            "retained runtime input disappeared: {path:?}"
+        );
+    }
+    for path in &seed.membership {
+        let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
+        ensure!(
+            matches!(capture.member(&path)?, CallerEntry::Present(_)),
+            "retained directory member disappeared: {path:?}"
+        );
+    }
+    let (members, tree) = capture.prepare_trees(Some(native))?;
+    plan.extend_membership(members)?;
+    plan.extend_inputs_inner(vec![tree], TreeLayerKind::RuntimeContent, true)?;
+    plan.bind_runtime_hardlinks()?;
+    Ok(())
+}
+
 pub(super) fn resolve(
     plan: &mut CompilerPlan,
     native: Option<&NativePreparation>,
@@ -635,22 +686,7 @@ pub(super) fn resolve(
         }
         return Ok(DependencyDecision::Verified(evidence));
     }
-    let mapping = std::mem::replace(
-        &mut capture.mapping,
-        MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
-    );
-    let members = std::mem::replace(
-        &mut capture.members,
-        MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
-    )
-    .prepare()?;
-    let tree = if let Some(native) = native {
-        native.prepare_mapping(mapping)
-    } else {
-        mapping.prepare()
-    }
-    .context("capture runtime-discovered caller inputs")?;
-    capture.recheck()?;
+    let (members, tree) = capture.prepare_trees(native)?;
     let previous = plan.spec.root.id;
     plan.extend_membership(members)?;
     plan.extend_inputs_inner(vec![tree], TreeLayerKind::RuntimeContent, true)?;

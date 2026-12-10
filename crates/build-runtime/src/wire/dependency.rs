@@ -1,10 +1,10 @@
 //! Portable declarations for late-bound native dependency discovery.
 use super::{
-    BTreeMap, BlobRef, ContentId, Deserialize, ExecutionRoot, Result, ResultManifest, Serialize,
-    TreeId, TreeManifest, ensure,
+    BTreeMap, BTreeSet, BlobRef, ContentId, Deserialize, ExecutionRoot, Result, ResultManifest,
+    Serialize, TreeId, TreeManifest, ensure,
 };
 use crate::{
-    Artifact, BuildPath, CommandSpec,
+    Artifact, BuildPath, CommandSpec, TreeEntry, TreePath,
     runtime_receipt::RuntimeReceipt,
     spec::{validate_arguments, validate_environment_entry},
 };
@@ -203,6 +203,9 @@ impl DependencyLimits {
                     attempts += 1;
                     links = 0;
                 }
+                DependencyRequest::Replay(_) => {
+                    anyhow::bail!("origin replay is not a worker request")
+                }
             }
         }
         Ok(())
@@ -214,6 +217,8 @@ impl DependencyLimits {
 pub enum DependencyRequest {
     Link(Box<LinkRequest>),
     Runtime(Box<RuntimeReceipt>),
+    /// Cache lookup only; never accepted from an executing worker.
+    Replay(Box<RuntimeReplay>),
 }
 
 impl DependencyRequest {
@@ -223,6 +228,7 @@ impl DependencyRequest {
         match self {
             Self::Link(request) => request.validate(),
             Self::Runtime(receipt) => receipt.validate(),
+            Self::Replay(_) => anyhow::bail!("origin replay is not a worker request"),
         }
     }
 }
@@ -326,19 +332,129 @@ impl DependencyResolution {
 /// up the complete action identity.
 pub const DEPENDENCY_DISCOVERY_OUTPUT: &str = "dependency-discovery";
 
+/// The retained runtime input coordinates from the approved execution.
+/// Paths, not content digests or caller inode numbers, are replayed against
+/// the current origin. Ancestor directories are implied by selected leaves.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeSeed {
+    pub content: BTreeSet<TreePath>,
+    pub membership: BTreeSet<TreePath>,
+}
+
+impl RuntimeSeed {
+    fn from_root<'a>(
+        root: &ExecutionRoot,
+        mut manifest: impl FnMut(TreeId) -> Result<&'a TreeManifest>,
+    ) -> Result<Self> {
+        let mut seed = Self::default();
+        for layer in &root.recipe.layers {
+            if !layer.kind.is_runtime() {
+                continue;
+            }
+            for (path, entry) in &manifest(layer.tree)?.entries {
+                if layer.kind.is_membership() && matches!(entry, TreeEntry::File { .. }) {
+                    seed.membership.insert(path.clone());
+                } else {
+                    seed.content.insert(path.clone());
+                }
+            }
+        }
+        seed.membership.retain(|path| !seed.content.contains(path));
+        let ancestors = seed
+            .content
+            .iter()
+            .chain(&seed.membership)
+            .flat_map(TreePath::ancestors)
+            .map(|path| TreePath::new(path.to_vec()))
+            .collect::<Result<BTreeSet<_>>>()?;
+        seed.content.retain(|path| !ancestors.contains(path));
+        Ok(seed)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.content.is_disjoint(&self.membership),
+            "overlapping runtime seed entries"
+        );
+        Ok(())
+    }
+}
+
+/// Only the approved attempt is used for runtime replay. Link invocations
+/// retain their separately admitted immutable dependencies and coordinate
+/// mappings; discarded runtime attempts are not part of cache lookup.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DependencyDiscovery {
-    pub requests: Vec<DependencyRequest>,
+pub struct RuntimeReplay {
+    pub links: Vec<LinkRequest>,
+    pub seed: RuntimeSeed,
+    pub receipt: RuntimeReceipt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DependencyDiscovery {
+    Link(Vec<LinkRequest>),
+    Runtime(Box<RuntimeReplay>),
 }
 
 impl DependencyDiscovery {
+    /// Build the same discovery artifact at worker and scheduler from the
+    /// authenticated final root and actual requests.
+    /// # Errors
+    /// Missing manifest, invalid request or absent final observation.
+    pub fn from_execution<'a>(
+        requests: impl IntoIterator<Item = DependencyRequest>,
+        root: &ExecutionRoot,
+        manifest: impl FnMut(TreeId) -> Result<&'a TreeManifest>,
+    ) -> Result<Self> {
+        let mut links = Vec::new();
+        let mut receipt = None;
+        for request in requests {
+            match request {
+                DependencyRequest::Link(link) => {
+                    links.push(*link);
+                    receipt = None;
+                }
+                DependencyRequest::Runtime(observation) => receipt = Some(observation),
+                DependencyRequest::Replay(_) => {
+                    anyhow::bail!("origin replay is not an execution receipt")
+                }
+            }
+        }
+        let discovery = if let Some(receipt) = receipt {
+            Self::Runtime(Box::new(RuntimeReplay {
+                links,
+                seed: RuntimeSeed::from_root(root, manifest)?,
+                receipt: *receipt,
+            }))
+        } else {
+            Self::Link(links)
+        };
+        discovery.validate()?;
+        Ok(discovery)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let links = match self {
+            Self::Link(links) => {
+                ensure!(!links.is_empty(), "empty linker discovery");
+                links
+            }
+            Self::Runtime(replay) => {
+                replay.seed.validate()?;
+                replay.receipt.validate()?;
+                &replay.links
+            }
+        };
+        for link in links {
+            link.validate()?;
+        }
+        Ok(())
+    }
+
     /// # Errors
     /// Invalid or empty discovery.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        ensure!(!self.requests.is_empty(), "empty dependency discovery");
-        for request in &self.requests {
-            request.validate()?;
-        }
+        self.validate()?;
         Ok(sccache_binary_codec::encoding().serialize(self)?)
     }
 
@@ -346,15 +462,23 @@ impl DependencyDiscovery {
     /// Malformed, empty or oversized discovery.
     pub fn decode(bytes: &[u8], limits: DependencyLimits) -> Result<Self> {
         let discovery: Self = sccache_binary_codec::decode(bytes, u64::try_from(bytes.len())?)?;
-        ensure!(
-            u32::try_from(discovery.requests.len())? <= limits.max_requests()?,
-            "too many dependency requests"
-        );
-        ensure!(!discovery.requests.is_empty(), "empty dependency discovery");
-        for request in &discovery.requests {
-            request.validate()?;
+        discovery.validate()?;
+        match &discovery {
+            Self::Link(links) => ensure!(
+                limits.runtime_attempts == 0
+                    && u32::try_from(links.len())? <= limits.links_per_attempt,
+                "unexpected linker discovery"
+            ),
+            Self::Runtime(replay) => ensure!(
+                limits.runtime_attempts > 0
+                    && u32::try_from(replay.links.len())?
+                        <= limits
+                            .links_per_attempt
+                            .checked_mul(limits.runtime_attempts)
+                            .ok_or_else(|| anyhow::anyhow!("dependency request budget overflow"))?,
+                "unexpected runtime discovery"
+            ),
         }
-        limits.validate_requests(&discovery.requests)?;
         Ok(discovery)
     }
 

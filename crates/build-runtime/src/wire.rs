@@ -17,7 +17,7 @@ mod dependency;
 pub use dependency::{
     DEPENDENCY_DISCOVERY_OUTPUT, DependencyDecision, DependencyDemand, DependencyDiscovery,
     DependencyLimits, DependencyRequest, DependencyResolution, DependencySupply, LinkContinuation,
-    LinkRequest, RuntimeDependencies,
+    LinkRequest, RuntimeDependencies, RuntimeReplay, RuntimeSeed,
 };
 
 /// Correlation only; never included in an action fingerprint or execution spec.
@@ -313,7 +313,7 @@ impl ActionRequest {
                     .insert(
                         "native/runtime-dependencies".into(),
                         ContentId(typed_digest(
-                            b"native-runtime-dependencies-v1\0",
+                            b"native-runtime-dependencies-v2\0",
                             &self.runtime_dependencies
                         )?)
                     )
