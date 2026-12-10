@@ -1621,9 +1621,9 @@ mod tests {
             size: data.len() as u64,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
-        let (release, ready) = tokio::sync::oneshot::channel::<()>();
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
         let mut first = Box::pin(reads.retrieve(blob, deadline, || async {
-            ready.await?;
+            gate.await?;
             Ok(Some(retained_fixture(data)?))
         }));
         assert!(futures::poll!(first.as_mut()).is_pending());
