@@ -45,6 +45,7 @@ case "$tier" in
       execution::tests::live_linker_preserves_codegen_and_post_link_processing
       execution::tests::observed_retry_captures_only_the_approved_attempt
       execution::tests::composed_caller_hardlinks_retain_worker_inode_and_write_propagation
+      execution::tests::concurrent_namespace_operations_preserve_observation_order
       execution::tests::process_aliases_resolve_through_caller_symlinks_without_importing_procfs
       compiler::native::tests::native_substituted_assembler_observation_replays_and_invalidates
       compiler::native::link_inputs::closure::tests::bfd_records_skipped_incompatible_candidates

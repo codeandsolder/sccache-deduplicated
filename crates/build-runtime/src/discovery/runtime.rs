@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         mpsc::{self, RecvTimeoutError},
     },
     time::Duration,
@@ -629,11 +629,106 @@ pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
     })
 }
 
+// A ptrace exit stop is not a kernel linearization point: waitpid can
+// deliver stops from different tasks out of order. Serialize short path
+// operations, not reads/writes or the compiler's computation. The permit
+// also spans the independently traced live-linker subprocess.
+#[derive(Default)]
+struct PathGate {
+    held: Mutex<bool>,
+    ready: Condvar,
+}
+
+pub(crate) struct PathPermit(Arc<PathGate>);
+
+impl PathGate {
+    fn acquire(self: &Arc<Self>) -> Result<PathPermit> {
+        let held = self
+            .held
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime path gate poisoned"))?;
+        let mut held = self
+            .ready
+            .wait_while(held, |held| *held)
+            .map_err(|_| anyhow::anyhow!("runtime path gate poisoned"))?;
+        *held = true;
+        drop(held);
+        Ok(PathPermit(Arc::clone(self)))
+    }
+}
+
+impl Drop for PathPermit {
+    fn drop(&mut self) {
+        *self
+            .0
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        self.0.ready.notify_one();
+    }
+}
+
+/// A potentially blocking open of an IPC endpoint must not prevent a
+/// sibling from opening its other end. Ordinary named file operations are
+/// serialized only until their syscall outcome has been recorded.
+pub(super) fn may_block(pid: Pid, pending: &Pending) -> Result<bool> {
+    use std::os::unix::fs::FileTypeExt as _;
+    let Some(flags) = pending.flags.as_ref().ok().copied().flatten() else {
+        return Ok(false);
+    };
+    if flags & (libc::O_NONBLOCK | libc::O_PATH) as u64 != 0
+        || flags & (libc::O_CREAT | libc::O_EXCL) as u64 == (libc::O_CREAT | libc::O_EXCL) as u64
+        || flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64
+    {
+        return Ok(false);
+    }
+    let Ok(Some(path)) = &pending.path else {
+        return Ok(false);
+    };
+    let root = open(
+        format!("/proc/{pid}/root"),
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let probe = openat2(
+        &root,
+        path,
+        OFlags::PATH
+            | OFlags::CLOEXEC
+            | if flags & libc::O_NOFOLLOW as u64 != 0 {
+                OFlags::NOFOLLOW
+            } else {
+                OFlags::empty()
+            },
+        Mode::empty(),
+        ResolveFlags::IN_ROOT,
+    );
+    match probe {
+        Ok(fd) => {
+            let kind = File::from(fd).metadata()?.file_type();
+            Ok(
+                (kind.is_fifo() && flags & libc::O_ACCMODE as u64 != libc::O_RDWR as u64)
+                    || kind.is_char_device()
+                    || kind.is_block_device(),
+            )
+        }
+        // A missing component cannot block while the topology is pinned.
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::ACCESS) => {
+            Ok(false)
+        }
+        // A kernel magic link can refer to an IPC endpoint without a
+        // normal pathname. Do not deadlock such opens on the path gate.
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::XDEV) => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Shared attempt evidence, including separately launched linker processes.
 /// The lock orders observations from all tracer threads and owns their one
 /// aggregate metadata budget.
 pub struct ObservationSession {
     shared: Arc<Mutex<ReceiptData>>,
+    gate: Arc<PathGate>,
 }
 
 struct ReceiptData {
@@ -661,6 +756,7 @@ impl ObservationSession {
     ) -> Result<Self> {
         let header = sccache_binary_codec::encoding().serialized_size(&private_mounts)?;
         Ok(Self {
+            gate: Arc::default(),
             shared: Arc::new(Mutex::new(ReceiptData {
                 observations: Vec::new(),
                 private_mounts,
@@ -670,6 +766,10 @@ impl ObservationSession {
                     .context("runtime receipt limit too small")?,
             })),
         })
+    }
+
+    pub(crate) fn path_permit(&self) -> Result<PathPermit> {
+        self.gate.acquire()
     }
 
     /// Record a successful worker-owned creation before releasing the
@@ -707,6 +807,7 @@ impl ObservationSession {
 
 pub(super) struct Receipt {
     shared: Arc<Mutex<ReceiptData>>,
+    gate: Arc<PathGate>,
     compiler_exec: bool,
     interrupted: bool,
 }
@@ -715,9 +816,14 @@ impl Receipt {
     fn new(session: &ObservationSession) -> Self {
         Self {
             shared: Arc::clone(&session.shared),
+            gate: Arc::clone(&session.gate),
             compiler_exec: false,
             interrupted: false,
         }
+    }
+
+    pub(super) fn path_permit(&self) -> Result<PathPermit> {
+        self.gate.acquire()
     }
 
     fn record(&self, observation: RuntimeObservation) -> Result<()> {
@@ -828,6 +934,29 @@ impl Receipt {
         Ok(LookupOutcome::Success { resolved, link })
     }
 
+    fn syscall_operand(
+        pending: &Pending,
+        result: i64,
+        failed: bool,
+    ) -> Result<Option<ObservedPath>> {
+        match &pending.path {
+            Ok(Some(path)) => Ok(Some(path_bytes(path)?)),
+            // Non-filesystem descriptors (pipes, sockets) are not inputs.
+            Ok(None) if matches!(pending.operation.path(), PathArgument::Descriptor(_)) => Ok(None),
+            // Invalid userspace pointers and invalid descriptors don't
+            // perform a filesystem lookup. Never erase a real ENOENT.
+            _ if failed
+                && (result == -i64::from(libc::EFAULT) || result == -i64::from(libc::EBADF)) =>
+            {
+                Ok(None)
+            }
+            _ => anyhow::bail!(
+                "runtime syscall has no reconstructible pathname: {:?}",
+                pending.path
+            ),
+        }
+    }
+
     pub(super) fn syscall(
         &self,
         pid: Pid,
@@ -849,23 +978,8 @@ impl Receipt {
             );
             return Ok(());
         }
-        let path = match &pending.path {
-            Ok(Some(path)) => path_bytes(path)?,
-            // Non-filesystem descriptors (pipes, sockets) are not inputs.
-            Ok(None) if matches!(pending.operation.path(), PathArgument::Descriptor(_)) => {
-                return Ok(());
-            }
-            // Invalid userspace pointers and invalid descriptors don't
-            // perform a filesystem lookup. Never erase a real ENOENT.
-            _ if failed
-                && (result == -i64::from(libc::EFAULT) || result == -i64::from(libc::EBADF)) =>
-            {
-                return Ok(());
-            }
-            _ => anyhow::bail!(
-                "runtime syscall has no reconstructible pathname: {:?}",
-                pending.path
-            ),
+        let Some(path) = Self::syscall_operand(&pending, result, failed)? else {
+            return Ok(());
         };
         let outcome = self.outcome(pid, &pending, result, failed)?;
         match call.kind {

@@ -969,13 +969,13 @@ fn drain_link_requests(
     relay: &mut link_relay::LinkRelay,
     progress: &mut Checkpoint<'_>,
     resolve: &mut dyn FnMut(&LinkRequest, &mut Checkpoint<'_>) -> Result<LinkReply>,
-    created: &mut dyn FnMut(u64, &str) -> Result<()>,
+    reply: &mut dyn FnMut(link_relay::PendingLink, &LinkReply) -> Result<()>,
 ) -> Result<()> {
     while let Some(pending) = relay.next()? {
         progress()?;
-        let reply = resolve(&pending.request, progress)?;
+        let result = resolve(&pending.request, progress)?;
         progress()?;
-        pending.reply(&reply, created)?;
+        reply(pending, &result)?;
     }
     Ok(())
 }
@@ -1021,7 +1021,9 @@ impl RunningChild {
             ensure!(Instant::now() < deadline, "native execution timed out");
             progress()?;
             if let Some(relay) = relay.as_deref_mut() {
-                drain_link_requests(relay, progress, resolve, &mut |_, _| Ok(()))?;
+                drain_link_requests(relay, progress, resolve, &mut |pending, result| {
+                    pending.reply(result, &mut |_, _| Ok(()))
+                })?;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "native execution timed out");
@@ -1710,12 +1712,17 @@ fn run_observed_attempt(
             &session,
             &mut || {
                 check()?;
-                drain_link_requests(&mut relay, check, &mut resolve, &mut |index, name| {
-                    let suffix = format!("/invocation-{index}/{name}");
-                    session.created_node(
-                        &BuildPath::new([control.as_bytes(), suffix.as_bytes()].concat())?,
-                        libc::S_IFREG,
-                    )
+                drain_link_requests(&mut relay, check, &mut resolve, &mut |pending, result| {
+                    let permit = session.path_permit()?;
+                    pending.reply(result, &mut |index, name| {
+                        let suffix = format!("/invocation-{index}/{name}");
+                        session.created_node(
+                            &BuildPath::new([control.as_bytes(), suffix.as_bytes()].concat())?,
+                            libc::S_IFREG,
+                        )
+                    })?;
+                    drop(permit);
+                    Ok(())
                 })
             },
         )?;

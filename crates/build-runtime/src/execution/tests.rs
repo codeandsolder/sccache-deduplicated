@@ -2301,6 +2301,111 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
 ))]
 #[test]
 #[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
+fn concurrent_namespace_operations_preserve_observation_order() -> Result<()> {
+    use crate::runtime_receipt::{
+        namespace::ManifestNamespace,
+        validation::{CallerEntry, CallerNamespace, Validation, reconcile},
+    };
+    struct EmptyCaller;
+    impl CallerNamespace for EmptyCaller {
+        fn discover(&mut self, _: &BuildPath) -> Result<CallerEntry> {
+            Ok(CallerEntry::Absent)
+        }
+        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
+            Ok(Vec::new())
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let id = shell_root_with_tools(
+        &store,
+        &[
+            "/bin/sh",
+            "/usr/bin/mv",
+            "/usr/bin/mkdir",
+            "/usr/bin/mkfifo",
+        ],
+    )?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        id,
+        ContentId::of(b"concurrent runtime namespace"),
+        br#"set -eu
+/usr/bin/mkdir /tmp/race
+printf 'payload' > /tmp/race/a
+(
+    i=0
+    while [ "$i" -lt 40 ]; do
+        /usr/bin/mv /tmp/race/a /tmp/race/b
+        /usr/bin/mv /tmp/race/b /tmp/race/a
+        i=$((i + 1))
+    done
+) &
+renamer=$!
+(
+    i=0
+    while [ "$i" -lt 5000 ]; do
+        test -f /tmp/race/a || :
+        test -f /tmp/race/b || :
+        i=$((i + 1))
+    done
+) &
+reader=$!
+wait "$renamer"
+wait "$reader"
+/usr/bin/mkfifo /tmp/race/pipe
+(IFS= read -r value < /tmp/race/pipe; test "$value" = "complete") &
+consumer=$!
+printf 'complete\n' > /tmp/race/pipe
+wait "$consumer"
+printf 'complete' > /out/nested/object"#,
+    )?;
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    let leases = acquire_execution_inputs(&spec, &store)?;
+    let root = store.lookup_tree(id)?.context("missing initial tree")?;
+    let ns = ManifestNamespace::new(root.manifest(), BTreeMap::new())?;
+    let result = execute_observed(
+        &spec,
+        &store,
+        &policy,
+        &leases,
+        || Ok(()),
+        |_| {},
+        ObservationAttempt {
+            metadata_limit: 64 << 20,
+            linker: None,
+            approve: &mut |status, receipt, _| {
+                ensure!(status.success(), "concurrent namespace fixture failed");
+                assert!(matches!(
+                    reconcile(
+                        &ns,
+                        &mut EmptyCaller,
+                        &receipt,
+                        &BTreeSet::new(),
+                        &BTreeSet::new()
+                    )?,
+                    Validation::Verified(_)
+                ));
+                Ok(true)
+            },
+        },
+    )?;
+    assert!(
+        result
+            .context("missing result")?
+            .successful_result()
+            .is_some()
+    );
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
 #[expect(
     clippy::too_many_lines,
     reason = "exercise a complete observed attempt and retry with kernel aliases"

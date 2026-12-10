@@ -895,6 +895,29 @@ impl QueryMonitor {
     }
 }
 
+#[cfg(feature = "mapping")]
+#[derive(Default)]
+struct RuntimeQueue {
+    active: Option<(Pid, runtime::PathPermit)>,
+    deferred: std::collections::VecDeque<(Pid, u64, [u64; 6])>,
+}
+
+#[cfg(feature = "mapping")]
+impl RuntimeQueue {
+    fn take(&mut self, pid: Pid) -> Option<runtime::PathPermit> {
+        if self.active.as_ref().is_some_and(|(owner, _)| *owner == pid) {
+            self.active.take().map(|(_, permit)| permit)
+        } else {
+            None
+        }
+    }
+
+    fn remove(&mut self, pid: Pid) {
+        drop(self.take(pid));
+        self.deferred.retain(|(task, _, _)| *task != pid);
+    }
+}
+
 struct Tracees<'a> {
     monitor: &'a QueryMonitor,
     live: BTreeSet<Pid>,
@@ -903,6 +926,8 @@ struct Tracees<'a> {
     // ESRCH from resume is not a terminal wait event or permission to forget it.
     awaiting_exit: BTreeSet<Pid>,
     pending: BTreeMap<Pid, Pending>,
+    #[cfg(feature = "mapping")]
+    runtime_queue: RuntimeQueue,
     completed: bool,
 }
 
@@ -914,6 +939,11 @@ impl<'a> Tracees<'a> {
             newborn: BTreeSet::new(),
             awaiting_exit: BTreeSet::new(),
             pending: BTreeMap::new(),
+            #[cfg(feature = "mapping")]
+            runtime_queue: RuntimeQueue {
+                active: None,
+                deferred: std::collections::VecDeque::new(),
+            },
             completed: false,
         }
     }
@@ -933,6 +963,8 @@ impl<'a> Tracees<'a> {
         self.pending.remove(&pid);
         self.newborn.remove(&pid);
         self.awaiting_exit.remove(&pid);
+        #[cfg(feature = "mapping")]
+        self.runtime_queue.remove(pid);
     }
 
     fn stopped_operation<T>(
@@ -1009,10 +1041,14 @@ impl<'a> Tracees<'a> {
         // SAFETY: the kernel discriminant above identifies this union member.
         let event = unsafe { info.u.seccomp };
         #[cfg(feature = "mapping")]
-        if observations.runtime.is_some() {
-            self.pending
-                .insert(pid, runtime::pending(pid, event.nr, event.args)?);
-            return self.resume(pid, None, true);
+        if let Some(receipt) = &observations.runtime {
+            if self.runtime_queue.active.is_some() {
+                self.runtime_queue
+                    .deferred
+                    .push_back((pid, event.nr, event.args));
+                return Ok(());
+            }
+            return self.enter_runtime(pid, event.nr, event.args, receipt);
         }
         let operation = Operation::decode(event.nr, event.args)
             .context("unhandled discovery syscall filter event")?;
@@ -1053,6 +1089,37 @@ impl<'a> Tracees<'a> {
             },
         );
         self.resume(pid, None, true)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "mapping")]
+    fn enter_runtime(
+        &mut self,
+        pid: Pid,
+        number: u64,
+        args: [u64; 6],
+        receipt: &runtime::Receipt,
+    ) -> Result<()> {
+        self.monitor.check()?;
+        let permit = receipt.path_permit()?;
+        let pending = runtime::pending(pid, number, args)?;
+        if runtime::may_block(pid, &pending)? {
+            drop(permit);
+        } else {
+            self.runtime_queue.active = Some((pid, permit));
+        }
+        self.pending.insert(pid, pending);
+        self.resume(pid, None, true)
+    }
+
+    #[cfg(feature = "mapping")]
+    fn drain_runtime_queue(&mut self, receipt: &runtime::Receipt) -> Result<()> {
+        while self.runtime_queue.active.is_none() {
+            let Some((pid, number, args)) = self.runtime_queue.deferred.pop_front() else {
+                break;
+            };
+            self.enter_runtime(pid, number, args, receipt)?;
+        }
         Ok(())
     }
 
@@ -1165,6 +1232,8 @@ impl<'a> Tracees<'a> {
         let Some(old) = self.event(pid)? else {
             return Ok(());
         };
+        #[cfg(feature = "mapping")]
+        let permit = self.runtime_queue.take(old);
         let operand = match self.pending.remove(&old) {
             Some(Pending {
                 operation: Operation::Execute(_),
@@ -1188,6 +1257,8 @@ impl<'a> Tracees<'a> {
         {
             observations.executed(pid, operand)?;
         }
+        #[cfg(feature = "mapping")]
+        drop(permit);
         self.resume_mode(pid, None, observations.resume_mode())?;
         Ok(())
     }
@@ -1213,6 +1284,8 @@ impl<'a> Tracees<'a> {
             // SAFETY: the kernel reports an exit event.
             let exit = unsafe { info.u.exit };
             observations.syscall(pid, pending, exit.sval, exit.is_error != 0)?;
+            #[cfg(feature = "mapping")]
+            drop(self.runtime_queue.take(pid));
             self.resume(pid, None, false)?;
         } else {
             self.resume(pid, None, true)?;
@@ -1949,6 +2022,10 @@ fn trace(
         }
         if !tracees.awaiting_exit.is_empty() {
             observations.invalidate_witness();
+        }
+        #[cfg(feature = "mapping")]
+        if let Some(receipt) = &observations.runtime {
+            tracees.drain_runtime_queue(receipt)?;
         }
     }
     tracees.monitor.check()?;
