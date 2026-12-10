@@ -208,13 +208,13 @@ LOCK
     printf '#[test] fn call() { retained_worktree_witness::%s(); }\n' "$tree" > "$shared/$tree/tests/api.rs"
 done
 cp "$shared/second/tests/api.rs" "$shared/second/tests/new_api.rs"
-mkdir -p "$shared/target" "$shared/build" "$shared/config/.cargo"
+mkdir -p "$shared/target" "$shared/config/.cargo"
 # Cargo resolves relative paths in an explicitly supplied config file
 # relative to the parent of its containing .cargo directory.
-printf '[build]\nbuild-dir = "../build"\n' > "$shared/config/.cargo/retained.toml"
+printf '[build]\nbuild-dir = "../target"\n' > "$shared/config/.cargo/retained.toml"
 retained() {
     local tree=$1 action=$2 selection=$3
-    local build_root="$shared/build"
+    local build_root="$shared/target"
     local -a config=()
     case "$selection" in
         env) ;;
@@ -224,19 +224,25 @@ retained() {
             ;;
         cli)
             build_root="$shared/unused"
-            config=(--config "build.build-dir=\"$shared/build\"")
+            config=(--config "build.build-dir=\"$shared/target\"")
             ;;
     esac
     (
         cd "$shared/$tree"
-        CARGO_TARGET_DIR="$shared/target" CARGO_BUILD_BUILD_DIR="$build_root" \
-            "$here/run" --image "$image" --project-dir "$shared" --host-toolchain --leased-intermediates --report-actions -- \
-            cargo "+$toolchain" "$action" --locked --offline --all-targets "${config[@]}"
+        if [[ $selection == default ]]; then
+            env -u CARGO_BUILD_BUILD_DIR "$here/run" --image "$image" --project-dir "$shared" \
+                --host-toolchain --leased-intermediates --report-actions -- \
+                sccache --cargo-all -- "+$toolchain" "$action" --locked --offline --all-targets --target-dir "$shared/target"
+        else
+            CARGO_TARGET_DIR="$shared/target" CARGO_BUILD_BUILD_DIR="$build_root" \
+                "$here/run" --image "$image" --project-dir "$shared" --host-toolchain --leased-intermediates --report-actions -- \
+                cargo "+$toolchain" "$action" --locked --offline --all-targets "${config[@]}"
+        fi
     ) > "$root/retained-$tree-$action.log" 2>&1 || { tail -60 "$root/retained-$tree-$action.log"; return 1; }
 }
 retained first clippy env
 retained second test file
-retained second clippy cli
+retained second clippy default
 retained first test cli
 retained first clippy env
 test ! -e "$shared/unused"

@@ -4431,7 +4431,7 @@ fn run_mixed_cargo(
         if let Some(directory) = build_directory {
             command.arg("--config").arg(format!(
                 "build.build-dir={}",
-                serde_json::to_string(&directory.join("{workspace-path-hash}"))?
+                serde_json::to_string(directory)?
             ));
         }
         configure_cargo_fixture_command(&mut command, root)?;
