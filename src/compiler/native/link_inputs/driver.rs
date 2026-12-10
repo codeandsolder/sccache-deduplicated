@@ -289,7 +289,11 @@ fn query_version(
     arguments: &[OsString],
 ) -> Result<Vec<u8>> {
     let mut query = Command::new(program);
-    query.current_dir(cwd).env_clear().envs(environment);
+    query
+        .current_dir(cwd)
+        .env_clear()
+        .envs(environment)
+        .env_remove("LLD_REPRODUCE");
     // rust-lld is a multiplexer. Preserve its leading flavor selector.
     if let Some(pair) = arguments.get(..2).filter(|pair| pair[0] == "-flavor") {
         query.args(pair);
@@ -1089,6 +1093,14 @@ impl DriverPlan {
                 information,
                 coff,
                 coff_library_path: coff_library_path(capture),
+                reproduce: (plugin_loader == PluginLoader::Ignored)
+                    .then(|| {
+                        capture
+                            .environment
+                            .get(OsStr::new("LLD_REPRODUCE"))
+                            .map(PathBuf::from)
+                    })
+                    .flatten(),
                 native,
                 ld_library_path: capture
                     .environment

@@ -888,7 +888,8 @@ impl LinkInputs {
         generated: &dyn Fn(&Path) -> bool,
     ) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
         let mut normalized = BTreeMap::new();
-        if !preserve_search && !closure.archives.is_empty() {
+        if !preserve_search && !closure.paths.preserve_archive_bytes && !closure.archives.is_empty()
+        {
             for path in self.exclusive_archives(driver, closure, generated)? {
                 if let Some(bytes) = super::super::native_archive::normalized_link_archive(&path)? {
                     normalized.insert(path, bytes);
