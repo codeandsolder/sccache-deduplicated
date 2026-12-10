@@ -514,12 +514,8 @@ impl<'a> Capture<'a> {
             );
         } else {
             debug!(
-                "runtime closure negative witnesses: {:?}",
-                self.witnesses
-                    .iter()
-                    .filter_map(|(path, candidate)| (*candidate == Candidate::Absent)
-                        .then_some(host_path(path)))
-                    .collect::<Vec<_>>()
+                "runtime closure keyed negative witnesses: {:?}",
+                self.negative.iter().map(host_path).collect::<Vec<_>>()
             );
         }
     }
@@ -979,7 +975,31 @@ pub(super) fn resolve(
     } else {
         None
     };
+    let prior_usage = (retained.is_some() && log::log_enabled!(log::Level::Debug)).then(|| {
+        (
+            capture.used_content.clone(),
+            capture.used_metadata.clone(),
+            capture.used_topology.clone(),
+            capture.negative.clone(),
+        )
+    });
     let validation = reconcile(&namespace, &mut capture, receipt, &private_mounts, &members)?;
+    if let Some((content, metadata, topology, negative)) = prior_usage {
+        for (role, current, previous) in [
+            ("content", &capture.used_content, &content),
+            ("metadata", &capture.used_metadata, &metadata),
+            ("topology", &capture.used_topology, &topology),
+            ("absence", &capture.negative, &negative),
+        ] {
+            debug!(
+                "warm runtime additional {role}: {:?}",
+                current
+                    .difference(previous)
+                    .map(host_path)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
     capture.log(validation);
     if let Validation::Verified(_) = validation {
         capture.recheck()?;
