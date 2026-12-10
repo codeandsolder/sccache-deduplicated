@@ -109,7 +109,7 @@ sccache_wrapper_main() {
     fi
 
     case "${1:-}" in
-        --cargo-final|--cargo-primary|--cargo-all|--cargo-destination-record|--native-rust|--native-action) whole_build=1 ;;
+        --cargo-final|--cargo-primary|--cargo-all|--cargo-destination-record|--native-rust|--native-rust-primary|--native-action) whole_build=1 ;;
     esac
     if (( whole_build )) || [[ "$mode" == compiler || ${1:-} == --native-runtime-packages || (${1:-} != -* && $# -gt 0) ]]; then
         build_work=1
