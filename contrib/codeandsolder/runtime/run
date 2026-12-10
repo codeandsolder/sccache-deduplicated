@@ -432,7 +432,7 @@ if [[ $managed_cargo == true ]]; then
             mounts+=(--mount "type=bind,src=$session/native-resolution,dst=/run/sccache-native-resolution,readonly")
             handoff_args=(--snapshot /run/sccache-native-resolution)
         fi
-        set -- /usr/local/bin/sccache --native-rust "${handoff_args[@]}" -- "${cargo_args[@]}"
+        set -- /usr/local/bin/sccache --native-rust-primary "${handoff_args[@]}" -- "${cargo_args[@]}"
     else
         # Destination materialization owns explicit, durable Cargo paths.
         # Compilation still runs here, not in the host execution phase.
