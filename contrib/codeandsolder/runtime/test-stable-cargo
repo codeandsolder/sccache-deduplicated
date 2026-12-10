@@ -163,14 +163,13 @@ read -r different_key different_source <<< "$(key concurrent-different)"
 printf '%s %s\n' "$first_key" "$first_source" "$relocated_key" "$relocated_source" \
     "$same_key" "$same_source" "$different_key" "$different_source" > "$root/primary-codegen.keys"
 
-# Explicit caller-owned directories are neither remapped nor reclaimed.
+# Explicit caller-owned roots retain workspace-local artifacts across invocations.
 explicit="$scratch/explicit"
 prepare "$explicit" 705
 cat > "$explicit/primary/build.rs" <<'RUST'
 use std::{env, fs, path::{Path, PathBuf}};
 fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    assert!(output.starts_with(env::var_os("CARGO_BUILD_BUILD_DIR").unwrap()));
     assert!(!Path::new("/.cargo/config.toml").exists());
     fs::write(output.join("generated.rs"), "pub const GENERATED: u64 = 705;").unwrap();
     fs::write("observed-out-dir", output.as_os_str().as_encoded_bytes()).unwrap();
@@ -182,7 +181,9 @@ RUST
         --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" test --locked --offline --lib
 ) > "$root/explicit.log" 2>&1 || { tail -60 "$root/explicit.log"; exit 1; }
 rg -Fq 'test result: ok. 1 passed' "$root/explicit.log"
-test -f "$(cat "$explicit/primary/observed-out-dir")/generated.rs"
+observed=$(cat "$explicit/primary/observed-out-dir")
+[[ $observed == "$explicit/retained/"* ]]
+test -f "$observed/generated.rs"
 # Cargo's persistent check and link fingerprints have different lifetimes.
 # A second checkout can have older sources than the first checkout's check
 # metadata. Its link build must not make that metadata eligible for reuse.
