@@ -204,6 +204,7 @@ async fn maintain(
     let mut sources = Vec::new();
     #[cfg(not(unix))]
     let sources = Vec::new();
+    let mut roster_changed = true;
     loop {
         #[cfg(unix)]
         let refresh_failed = match local_addresses() {
@@ -220,7 +221,19 @@ async fn maintain(
         };
         #[cfg(not(unix))]
         let refresh_failed = false;
-        let desired = candidates(local, &roster.borrow_and_update(), &sources);
+        let desired = {
+            let peers = roster.borrow_and_update();
+            if roster_changed || peers.has_changed() {
+                routes.update_roster_routes(
+                    peers
+                        .iter()
+                        .map(|entry| ((entry.peer, entry.role), entry.routes.clone()))
+                        .collect(),
+                );
+            }
+            roster_changed = false;
+            candidates(local, &peers, &sources)
+        };
         tasks.retain(|candidate, task| desired.contains(candidate) && !task.0.is_finished());
         for candidate in desired {
             tasks.entry(candidate).or_insert_with(|| {
@@ -232,7 +245,7 @@ async fn maintain(
             });
         }
         tokio::select! {
-            result = roster.changed() => result?,
+            result = roster.changed() => { result?; roster_changed = true; }
             () = interfaces.changed() => { interface_changes.send_replace(()); }
             () = tokio::time::sleep(Duration::from_secs(1)), if refresh_failed => {}
         }
@@ -242,14 +255,11 @@ async fn maintain(
 fn scheduler_routes(routes: &ClusterRoutes, peer: &PeerCredentials) -> RouteSet {
     let primary = peer.scheduler_address();
     routes
-        .roster_routes()
-        .and_then(|roster| {
-            roster
-                .borrow()
-                .as_ref()
-                .map(|advertisement| RouteSet::new(primary, advertisement.iter()))
-        })
-        .unwrap_or_else(|| RouteSet::new(primary, []))
+        .advertised_routes(peer.scheduler_id(), Role::Scheduler)
+        .map_or_else(
+            || RouteSet::new(primary, []),
+            |advertisement| RouteSet::new(primary, advertisement.iter()),
+        )
 }
 
 async fn read_roster(
@@ -295,13 +305,13 @@ async fn read_roster(
                     after: page.next,
                 };
                 if query.after.is_none() {
-                    let scheduler = entries
-                        .iter()
-                        .find(|entry| {
-                            entry.peer == peer.scheduler_id() && entry.role == Role::Scheduler
-                        })
-                        .ok_or_else(|| anyhow::anyhow!("mesh roster lacks scheduler endpoints"))?;
-                    routes.update_roster_routes(scheduler.routes.clone());
+                    anyhow::ensure!(
+                        entries.windows(2).all(|pair| pair[0].peer < pair[1].peer)
+                            && entries.iter().any(|entry| {
+                                entry.peer == peer.scheduler_id() && entry.role == Role::Scheduler
+                            }),
+                        "invalid mesh roster membership"
+                    );
                     since = query.since;
                     output.send_if_modified(|previous| {
                         if *previous == entries {
@@ -342,6 +352,7 @@ impl Membership {
         let credential = (routes.current)()?;
         let scheduler = credential.id()?;
         let mesh = credential.mesh()?;
+        routes.enable_roster_routes();
         Ok(Self {
             _task: PathTask(crate::http_client::io_runtime()?.spawn(async move {
                 let result = tokio::select! {

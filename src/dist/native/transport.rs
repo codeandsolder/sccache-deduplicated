@@ -188,10 +188,16 @@ impl NativeCacheClient {
     /// then refresh it independently of the caller's RPC or transfer budget.
     pub(super) fn cache_routes(&self) -> RouteSet {
         let fallback = || RouteSet::new(self.address, []);
-        if let Some(roster) = self.routes.roster_routes() {
-            return roster.borrow().as_ref().map_or_else(fallback, |routes| {
-                RouteSet::new(self.address, routes.iter())
-            });
+        if self.routes.roster_routes().is_some() {
+            return self
+                .routes
+                .advertised_routes(
+                    self.peer.scheduler_id(),
+                    sccache_cluster_identity::Role::Scheduler,
+                )
+                .map_or_else(fallback, |routes| {
+                    RouteSet::new(self.address, routes.iter())
+                });
         }
         let (routes, attempt) = {
             let Ok(mut cached) = self.candidates.lock() else {
@@ -275,7 +281,16 @@ impl NativeCacheClient {
             let _ = deadline
                 .capped(sccache_timing::timeouts().native_route_discovery())
                 .run(async {
-                    drop(roster.wait_for(Option::is_some).await?);
+                    drop(
+                        roster
+                            .wait_for(|snapshot| {
+                                snapshot.contains_key(&(
+                                    self.peer.scheduler_id(),
+                                    sccache_cluster_identity::Role::Scheduler,
+                                ))
+                            })
+                            .await?,
+                    );
                     Ok(())
                 })
                 .await;
@@ -321,10 +336,9 @@ impl NativeCacheClient {
                         .ok()
                         .and_then(|cached| cached.usable_routes(Instant::now()).cloned())
                 },
-                |roster| {
-                    roster
-                        .borrow()
-                        .as_ref()
+                |_| {
+                    self.routes
+                        .advertised_routes(self.peer.scheduler_id(), Role::Scheduler)
                         .map(|routes| RouteSet::new(self.address, routes.iter()))
                 },
             )
@@ -1116,7 +1130,7 @@ mod tests {
         // enable recovery after the configured route fails.
         let (reply, ()) = tokio::join!(biased;
             executor.control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5)),
-            async { origin.routes.update_roster_routes(advertised.clone()); },
+            async { origin.routes.update_roster_routes([((origin.peer.scheduler_id(), Role::Scheduler), advertised.clone())].into()); },
         );
         assert_eq!(reply?, 7);
         assert_eq!(origin.cache_routes(), advertised);
