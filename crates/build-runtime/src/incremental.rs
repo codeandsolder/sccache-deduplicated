@@ -376,8 +376,13 @@ impl ExecutionSpec {
             ),
         )?);
         let disambiguator = ContentId(typed_digest(
-            b"sccache-rust-incremental-disambiguator-v2\0",
-            &(toolchain.tree, stable.metadata, stable.clippy_input),
+            b"sccache-rust-incremental-disambiguator-v3\0",
+            &(
+                toolchain.tree,
+                stable.metadata,
+                stable.clippy_input,
+                self.runtime_dependencies != crate::wire::RuntimeDependencies::Static,
+            ),
         )?);
         Ok(Some(IncrementalIdentity {
             family,

@@ -825,6 +825,29 @@ mod tests {
     }
 
     #[test]
+    fn incremental_sessions_require_the_same_dependency_contract() -> Result<()> {
+        use crate::wire::RuntimeDependencies;
+        let mut action = spec()?;
+        action.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;
+        action
+            .command
+            .arguments
+            .insert(0, crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec());
+        let ordinary = action
+            .rust_incremental_identity()?
+            .context("static session")?;
+        action.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 2 };
+        let observed = action
+            .rust_incremental_identity()?
+            .context("observed session")?;
+        assert_eq!(ordinary.family(), observed.family());
+        assert_ne!(ordinary, observed);
+        action.resolve_dependencies(Some(ContentId::of(b"verified closure")))?;
+        assert_eq!(action.rust_incremental_identity()?, Some(observed));
+        Ok(())
+    }
+
+    #[test]
     fn incremental_family_accepts_native_clippy_driver() -> Result<()> {
         let mut action = spec()?;
         action
