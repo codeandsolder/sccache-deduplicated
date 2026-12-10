@@ -423,6 +423,23 @@ fn mounted_local_operations_progress_while_all_content_workers_wait() -> Result<
                     warm.read_to_end(&mut bytes)?;
                     ensure!(bytes == WARM);
                     ensure!(fs::read(warm_path)? == WARM);
+                    // Publishing a new reference must not wait for blocked
+                    // data transfers, even though it requires authorization.
+                    let published = mount.join("new-retained-reference");
+                    publish(&published, session, WARM)?;
+                    let pinned = crate::PinnedInput::open(&published, false)?;
+                    ensure!(
+                        intermediate_reference(&pinned)?
+                            == Some(IntermediateReference {
+                                session,
+                                blob: blob(WARM)
+                            })
+                    );
+                    ensure!(fs::read(&published)? == WARM);
+                    let rejected = mount.join("foreign-reference");
+                    ensure!(publish(&rejected, Ticket([99; 32]), WARM).is_err());
+                    let pinned = crate::PinnedInput::open(&rejected, false)?;
+                    ensure!(intermediate_reference(&pinned)?.is_none());
                     ensure!(fs::read(ordinary_path)? == b"local data");
                     fs::write(ordinary_path, b"updated local data")?;
                     let new = mount.join("new");
