@@ -1,5 +1,5 @@
-//! Keep stock Cargo's mutable freshness state local to a workspace even
-//! when the caller selects a shared retention root.
+//! Scope stock Cargo's mutable freshness state to a workspace and its
+//! effective final publication directory, even under a shared retention root.
 use super::{cargo_command, runtime_profile::directory_queries};
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
@@ -87,78 +87,81 @@ fn json<T: DeserializeOwned>(
 }
 
 #[derive(serde::Deserialize)]
-struct Configuration {
-    build: Option<Build>,
-}
-
-#[derive(serde::Deserialize)]
-struct Build {
-    #[serde(rename = "build-dir")]
-    directory: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
 struct Metadata {
     build_directory: PathBuf,
+    target_directory: PathBuf,
 }
 
-/// Resolve CLI overrides with Cargo itself. Config files have a different
-/// relative-path origin from inline CLI assignments; do not guess it.
+/// Cargo's freshness fingerprints assume the final target coordinate is
+/// constant, including compile-time CARGO_BIN_EXE values. Hash the actual
+/// absolute path (not its contents or a canonicalized alias) because that
+/// spelling is observable program data. Cargo expands the workspace hash
+/// for this invocation and for recursive stock Cargo in other workspaces.
+fn scope_root(root: &Path, target: &Path) -> PathBuf {
+    let identity = blake3::hash(target.as_os_str().as_encoded_bytes());
+    root.join(".sccache-retained")
+        .join(identity.to_hex().as_str())
+}
+
+/// Install the current scope as an invocation-only CLI selection. Raw
+/// recursive Cargo inherits a distinct workspace-partitioned tree, so it
+/// cannot mutate or lock the caller's current fingerprint state.
+fn install_scope(args: &mut Vec<OsString>, end: usize, root: &Path) -> Result<PathBuf> {
+    let current = root.join(WORKSPACE);
+    let config = config_value("build.build-dir", current.as_os_str())?;
+    args.splice(end..end, ["--config".into(), config]);
+    Ok(root.join("nested").join(WORKSPACE))
+}
+
+/// Resolve the original retention root using Cargo, before replacing the
+/// final target selector. The new target determines the fingerprint scope,
+/// not where the caller's persistent storage is allocated.
 pub(super) fn prepare(
     args: &mut Vec<OsString>,
     leased: bool,
     inherited: Option<&OsStr>,
+    execution: Option<&super::ExecutionRoots>,
 ) -> Result<Option<PathBuf>> {
-    let normal = inherited.map(partition);
-    let managed_default = leased || inherited.is_some();
-    if managed_default
+    // The executing test binaries, build-script outputs and final aliases
+    // must all be private. Even equal literal paths in different runtime
+    // mounts do not make a shared retained test binary invocation-owned.
+    if let Some(roots) = execution {
+        let queries = directory_queries(args)?.context("missing execution directory selectors")?;
+        return install_scope(args, queries.end, &roots.build).map(Some);
+    }
+    // A genuinely invocation-owned lease has no earlier freshness state.
+    if leased
+        && inherited.is_none()
         && !args
             .iter()
             .take_while(|arg| *arg != "--")
             .any(|arg| arg == "--config" || arg.to_string_lossy().starts_with("--config="))
     {
-        return Ok(normal);
+        return Ok(None);
     }
     let Some(queries) = directory_queries(args)? else {
-        return Ok(normal);
+        // Opaque subcommands own any additional configuration they forward.
+        return Ok(inherited.map(partition));
     };
-    if managed_default && !queries.cli_config {
-        return Ok(normal);
-    }
-
-    // Only an actual CLI build-dir override can displace an inherited or
-    // leased directory. A probe distinguishes that case from project config.
-    let configured = if managed_default {
-        // Cargo's aggregate config dump omits env-only keys. Query this
-        // specific key when the probe guarantees that it exists.
+    if leased && inherited.is_none() {
+        if !queries.cli_config {
+            return Ok(None);
+        }
+        // Only a CLI build-directory override can displace an owned lease.
+        // Query the specific key with a probe; aggregate config omits env-only
+        // keys. Cargo resolves relative config files at their actual origin.
         let mut config = queries.config;
         config.push("build.build-dir".into());
-        Some(json::<String>(config, Some(OsStr::new(PROBE)), None)?)
-    } else {
-        let configuration: Configuration = json(queries.config, None, None)?;
-        configuration.build.and_then(|build| build.directory)
-    };
-    if configured.as_deref() == Some(PROBE) {
-        return Ok(normal);
-    }
-    if configured
-        .as_deref()
-        .is_some_and(|value| partitioned(Path::new(value)))
-    {
-        return Ok(normal);
+        if json::<String>(config, Some(OsStr::new(PROBE)), None)? == PROBE {
+            return Ok(None);
+        }
     }
 
     let mut metadata = queries.metadata;
     metadata.push("--no-deps".into());
     let metadata: Metadata = json(metadata, inherited, queries.target_dir.as_deref())?;
-    let directory = partition(metadata.build_directory.as_os_str());
-    if queries.cli_config {
-        // Preserve the actual CLI's precedence, including external Cargo
-        // subcommands which forward their own CLI configuration to Cargo.
-        let config = config_value("build.build-dir", directory.as_os_str())?;
-        args.splice(queries.end..queries.end, ["--config".into(), config]);
-    }
-    Ok(Some(directory))
+    let root = scope_root(&metadata.build_directory, &metadata.target_directory);
+    install_scope(args, queries.end, &root).map(Some)
 }
 
 pub(super) fn configure(command: &mut Command, directory: Option<&Path>) {
@@ -214,7 +217,8 @@ mod tests {
         let resolve = |workspace: &Path,
                        leased: bool,
                        cli: Vec<OsString>,
-                       env: Option<&OsStr>|
+                       env: Option<&OsStr>,
+                       target: Option<&Path>|
          -> Result<PathBuf> {
             let mut args = vec![
                 format!("+{channel}").into(),
@@ -226,7 +230,13 @@ mod tests {
                 workspace.join("Cargo.toml").into_os_string(),
             ];
             args.extend(cli);
-            let dir = prepare(&mut args, leased, env)?;
+            if let Some(target) = target {
+                args.extend([
+                    "--config".into(),
+                    config_value("build.target-dir", target.as_os_str())?,
+                ]);
+            }
+            let dir = prepare(&mut args, leased, env, None)?;
             let mut command = cargo_command(args, None)?;
             command.env_remove(BUILD_DIR);
             configure(&mut command, dir.as_deref());
@@ -247,6 +257,7 @@ mod tests {
                 true,
                 vec!["--config".into(), config_file.clone().into_os_string()],
                 None,
+                None,
             )?;
             assert!(via_file.starts_with(&base));
             let via_cli = resolve(
@@ -257,17 +268,46 @@ mod tests {
                     config_value("build.build-dir", base.as_os_str())?,
                 ],
                 Some(inherited.as_os_str()),
+                None,
             )?;
             assert_eq!(via_cli, via_file);
-            let via_env = resolve(workspace, false, Vec::new(), Some(base.as_os_str()))?;
+            let via_env = resolve(workspace, false, Vec::new(), Some(base.as_os_str()), None)?;
             assert_eq!(via_env, via_file);
             let via_unrelated = resolve(
                 workspace,
                 false,
                 vec!["--config".into(), "net.offline=true".into()],
                 Some(base.as_os_str()),
+                None,
             )?;
             assert_eq!(via_unrelated, via_file);
+            let private = root.join("execution-target");
+            let via_alternate = resolve(
+                workspace,
+                false,
+                Vec::new(),
+                Some(base.as_os_str()),
+                Some(&private),
+            )?;
+            let via_alternate_cli = resolve(
+                workspace,
+                true,
+                vec!["--config".into(), config_file.clone().into_os_string()],
+                None,
+                Some(&private),
+            )?;
+            assert_eq!(via_alternate, via_alternate_cli);
+            assert_ne!(via_alternate, via_file);
+            assert_eq!(
+                via_alternate,
+                resolve(
+                    workspace,
+                    false,
+                    Vec::new(),
+                    Some(base.as_os_str()),
+                    Some(&private)
+                )?
+            );
             selected.push(via_file);
         }
         assert_ne!(selected[0], selected[1]);

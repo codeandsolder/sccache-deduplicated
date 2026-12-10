@@ -32,6 +32,8 @@ use sccache::{
     },
 };
 
+#[path = "harness/cargo_ownership.rs"]
+mod cargo_ownership;
 #[path = "harness/cargo_traffic.rs"]
 mod cargo_traffic;
 #[path = "harness/executable.rs"]
@@ -4602,10 +4604,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         &all_target,
         &all_intermediates,
     )?;
-    let retained = service.stats()?;
-    assert_eq!(retained.dist_errors, 0);
-    assert_eq!(retained.dist_compiles, all.dist_compiles);
-    assert_eq!(retained.cache_hits.all(), all.cache_hits.all());
+    assert_eq!(service.stats()?.dist_errors, 0);
     let start = Instant::now();
     cargo_leased_intermediates_recreate_target(&service, &root)?;
     eprintln!(
@@ -10051,36 +10050,50 @@ fn verify_explicit_cargo_build_directory(
     all_target: &Path,
     all_intermediates: &Path,
 ) -> Result<()> {
-    // A CI transaction explicitly selects the same upstream build-dir for
-    // every Cargo command. The ordinary managed --cargo-final invocation
-    // must not replace it with a new per-command lease. Verify actual Cargo
-    // fingerprint reuse, not merely another distributed compiler cache hit.
-    let mut focused = service.command(executable::sccache());
-    focused
-        .current_dir(workspace)
-        .args([
-            "--cargo-final",
-            "--",
-            "test",
-            "--offline",
-            "-j",
-            "2",
-            "--message-format=json",
-        ])
-        .env("SCCACHE_CONF", root.join("direct.toml"))
-        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-        .env("RUSTC_WRAPPER", executable::sccache())
-        .env("CARGO_TARGET_DIR", all_target)
-        .env("CARGO_BUILD_BUILD_DIR", all_intermediates)
-        .env("TMPDIR", root);
-    configure_cargo_fixture_command(&mut focused, root)?;
-    let result = focused.output()?;
+    // A compile-only CI transaction uses the same durable final target and
+    // retained root via two selection mechanisms. Executing commands own a
+    // different target and must not reuse these mutable fingerprints.
+    let run = |cli: bool| -> Result<std::process::Output> {
+        let mut command = service.command(executable::sccache());
+        command
+            .current_dir(workspace)
+            .args([
+                if cli { "--cargo-all" } else { "--cargo-final" },
+                "--",
+                "test",
+                "--no-run",
+                "--offline",
+                "-j",
+                "2",
+                "--message-format=json",
+            ])
+            .env("SCCACHE_CONF", root.join("direct.toml"))
+            .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+            .env("RUSTC_WRAPPER", executable::sccache())
+            .env("CARGO_TARGET_DIR", all_target)
+            .env("TMPDIR", root);
+        if cli {
+            command.arg("--config").arg(format!(
+                "build.build-dir={}",
+                serde_json::to_string(all_intermediates)?
+            ));
+        } else {
+            command.env("CARGO_BUILD_BUILD_DIR", all_intermediates);
+        }
+        configure_cargo_fixture_command(&mut command, root)?;
+        let result = command.output()?;
+        ensure!(
+            result.status.success(),
+            "retained-directory compile-only test failed: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(result)
+    };
+    run(true)?;
+    let before = service.stats()?;
+    let result = run(false)?;
     let stdout = String::from_utf8_lossy(&result.stdout);
-    ensure!(
-        result.status.success() && stdout.contains("1 passed"),
-        "retained-directory focused test failed: {stdout}\\n{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
     let artifacts: Vec<_> = stdout
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -10093,6 +10106,9 @@ fn verify_explicit_cargo_build_directory(
                 .all(|artifact| artifact["fresh"].as_bool() == Some(true)),
         "explicit build-dir was not reused: {artifacts:?}"
     );
+    let after = service.stats()?;
+    assert_eq!(after.dist_compiles, before.dist_compiles);
+    assert_eq!(after.cache_hits.all(), before.cache_hits.all());
     Ok(())
 }
 

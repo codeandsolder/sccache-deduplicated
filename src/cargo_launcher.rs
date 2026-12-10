@@ -446,17 +446,40 @@ fn command_index_with_directory(
     None
 }
 
+/// Final outputs and mutable compiler state belong to the same execution
+/// transaction. A unique physical target must never leave a retained scope
+/// that can only be reused by an invocation that has already exited.
+struct ExecutionRoots {
+    target: PathBuf,
+    build: PathBuf,
+}
+
+impl ScratchLease {
+    fn execution_roots(&self) -> ExecutionRoots {
+        let intermediates = self.path.join("intermediates");
+        ExecutionRoots {
+            target: intermediates.join("final"),
+            build: intermediates.join("execution"),
+        }
+    }
+}
+
 fn execution_command(
     mut args: Vec<OsString>,
     scratch: Option<&ScratchLease>,
-    target: Option<&Path>,
+    execution: Option<&ExecutionRoots>,
 ) -> Result<Command> {
     let inherited = env::var_os("CARGO_BUILD_BUILD_DIR");
-    let directory = retained::prepare(&mut args, scratch.is_some(), inherited.as_deref())?;
-    if let Some(target) = target {
+    let directory = retained::prepare(
+        &mut args,
+        scratch.is_some(),
+        inherited.as_deref(),
+        execution,
+    )?;
+    if let Some(roots) = execution {
         runtime_profile::ExecutionTarget::select(&args)?
             .context("lost Cargo execution target selection")?
-            .rewrite(&mut args, target);
+            .rewrite(&mut args, &roots.target);
     }
     let mut command = if let Some(fix) = fix::FixInvocation::parse(&args)? {
         let mut command = cargo_command(fix.cargo.clone(), scratch)?;
@@ -466,7 +489,7 @@ fn execution_command(
         cargo_command(args, scratch)?
     };
     retained::configure(&mut command, directory.as_deref());
-    if target.is_some() {
+    if execution.is_some() {
         // --target-dir owns the current invocation. An inherited environment
         // selector is not authoritative and must not expose the shared final
         // alias to the program or bind a nested Cargo to our private target.
@@ -492,8 +515,8 @@ fn run_retained(args: Vec<OsString>, executing: bool, layout: ScratchLayout) -> 
         return Err(execution_command(args, None, None)?.exec()).context("execute upstream Cargo");
     }
     let mut scratch = ScratchLease::create(&scratch_base(layout)?, layout)?;
-    let target = scratch.path.join("final");
-    let result = execute_leased(&scratch, execution_command(args, None, Some(&target))?);
+    let roots = scratch.execution_roots();
+    let result = execute_leased(&scratch, execution_command(args, None, Some(&roots))?);
     scratch.wait_for_descendants()?;
     result
 }
@@ -527,11 +550,11 @@ fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
         }
         with_build_namespace(layout, |namespace| {
             namespace.content()?;
-            let target = executing.then(|| namespace.intermediate().join("final"));
             let scratch = namespace.lease();
+            let roots = executing.then(|| scratch.execution_roots());
             execute_leased(
                 scratch,
-                execution_command(args, Some(scratch), target.as_deref())?,
+                execution_command(args, Some(scratch), roots.as_ref())?,
             )
         })
     }

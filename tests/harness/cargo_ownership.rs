@@ -1,0 +1,243 @@
+//! Exercise real Cargo and Nextest publication and execution lifetimes.
+use super::{
+    Fleet, LocalService, Process, cargo_fixture_service, configure_cargo_fixture_command,
+    executable,
+};
+use anyhow::{Context, Result, ensure};
+use sccache::server::ConnectionLimits;
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    thread,
+    time::{Duration, Instant},
+};
+
+const PACKAGE: &str = "retention-execution-witness";
+
+struct Fixture<'a> {
+    root: &'a Path,
+    service: &'a LocalService,
+    workspace: PathBuf,
+    public: PathBuf,
+    alternate: PathBuf,
+}
+
+impl<'a> Fixture<'a> {
+    fn new(root: &'a Path, service: &'a LocalService) -> Result<Self> {
+        let workspace = root.join("a");
+        for (tree, value) in [(&workspace, "a"), (&root.join("b"), "b")] {
+            fs::create_dir_all(tree.join("src"))?;
+            fs::write(
+                tree.join("Cargo.toml"),
+                format!(
+                    "[package]\nname={PACKAGE:?}\nversion='0.1.0'\nedition='2024'\n[workspace]\n"
+                ),
+            )?;
+            fs::write(
+                tree.join("src/main.rs"),
+                format!("fn main() {{ println!({value:?}); }}"),
+            )?;
+        }
+        fs::create_dir(workspace.join("tests"))?;
+        fs::write(
+            workspace.join("tests/witness.rs"),
+            r#"#[test]
+fn child_is_ours() {
+    use std::{fs, path::Path, thread, time::{Duration, Instant}};
+    let binary = env!("CARGO_BIN_EXE_retention-execution-witness");
+    fs::write("ready.tmp", binary).unwrap();
+    fs::rename("ready.tmp", "ready").unwrap();
+    let start = Instant::now();
+    while !Path::new("release").exists() {
+        assert!(start.elapsed() < Duration::from_secs(120));
+        thread::sleep(Duration::from_millis(50));
+    }
+    let output = std::process::Command::new(binary).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"a\n");
+}
+"#,
+        )?;
+        Ok(Self {
+            root,
+            service,
+            workspace,
+            public: root.join("public"),
+            alternate: root.join("alternate"),
+        })
+    }
+
+    fn command(&self, tree: &Path, args: &[&str], target: Option<&Path>) -> Result<Command> {
+        let mut command = self.service.command(executable::sccache());
+        command
+            .current_dir(tree)
+            .args(["--cargo-final", "--"])
+            .args(args)
+            .env("SCCACHE_CONF", self.root.join("direct.toml"))
+            .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+            .env("RUSTC_WRAPPER", executable::sccache())
+            .env("CARGO_BUILD_BUILD_DIR", self.root.join("retained"))
+            .env("TMPDIR", self.root);
+        if let Some(target) = target {
+            command
+                .env("CARGO_TARGET_DIR", target)
+                .arg("--target-dir")
+                .arg(target);
+        }
+        configure_cargo_fixture_command(&mut command, self.root)?;
+        Ok(command)
+    }
+
+    fn build(&self, tree: &Path, args: &[&str], target: &Path) -> Result<Output> {
+        let output = self.command(tree, args, Some(target))?.output()?;
+        ensure!(
+            output.status.success(),
+            "fixture build {args:?}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output)
+    }
+
+    fn export(&self, target: &Path) -> Result<PathBuf> {
+        let output = self.build(
+            &self.workspace,
+            &[
+                "test",
+                "--no-run",
+                "--test",
+                "witness",
+                "--offline",
+                "--message-format=json",
+            ],
+            target,
+        )?;
+        String::from_utf8(output.stdout)?
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|value| {
+                (value["reason"] == "compiler-artifact" && value["target"]["name"] == "witness")
+                    .then(|| value["executable"].as_str().map(PathBuf::from))
+                    .flatten()
+            })
+            .context("missing integration-test executable")
+    }
+
+    fn binary(target: &Path) -> PathBuf {
+        target.join("debug").join(PACKAGE)
+    }
+
+    fn publish_other(&self) -> Result<()> {
+        self.build(&self.root.join("b"), &["build", "--offline"], &self.public)?;
+        let output = Command::new(Self::binary(&self.public)).output()?;
+        ensure!(
+            output.status.success() && output.stdout == b"b\n",
+            "other workspace did not publish its binary"
+        );
+        Ok(())
+    }
+
+    fn race(&self, label: &str, mut command: Command, expected: Option<&Path>) -> Result<()> {
+        let ready = self.workspace.join("ready");
+        let release = self.workspace.join("release");
+        for path in [&ready, &release] {
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+        }
+        let log = self.root.join(format!("{label}.log"));
+        let output = File::create(&log)?;
+        let mut process = Process {
+            child: command.stdout(output.try_clone()?).stderr(output).spawn()?,
+            log,
+        };
+        let observed = (|| -> Result<PathBuf> {
+            let start = Instant::now();
+            let path = loop {
+                process.check()?;
+                if let Ok(path) = fs::read_to_string(&ready) {
+                    break PathBuf::from(path);
+                }
+                ensure!(
+                    start.elapsed() < Duration::from_secs(120),
+                    "test never reached barrier"
+                );
+                thread::sleep(Duration::from_millis(50));
+            };
+            if let Some(expected) = expected {
+                ensure!(
+                    path == expected,
+                    "wrong publication path: {path:?}, expected {expected:?}"
+                );
+            } else {
+                ensure!(
+                    path.starts_with(self.root)
+                        && path != Self::binary(&self.public)
+                        && path != Self::binary(&self.alternate),
+                    "execution used non-private path: {path:?}"
+                );
+            }
+            self.publish_other()?;
+            Ok(path)
+        })();
+        // Always release the running test even when the publication fails.
+        fs::write(release, b"")?;
+        let status = process.child.wait()?;
+        let observed = observed?;
+        ensure!(
+            status.success(),
+            "{label}: {}",
+            fs::read_to_string(&process.log)?
+        );
+        if expected.is_none() {
+            assert!(!observed.exists(), "execution target was not reclaimed");
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "requires stock Cargo, Nextest and an isolated distributed test fleet"]
+fn retained_cargo_execution_owns_final_target_and_fingerprints() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("native-cargo-ownership-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
+    fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
+    let fixture = Fixture::new(&root, &service)?;
+
+    // Warm a real integration-test fingerprint with an embedded PUBLIC
+    // path. Changing only the final target must invalidate that fingerprint.
+    fixture.export(&fixture.public)?;
+    let alternate = fixture.export(&fixture.alternate)?;
+    let mut prebuilt = Command::new(alternate);
+    prebuilt
+        .current_dir(&fixture.workspace)
+        .args(["--exact", "child_is_ours"]);
+    fixture.race(
+        "alternate-publication",
+        prebuilt,
+        Some(&Fixture::binary(&fixture.alternate)),
+    )?;
+
+    for (label, args) in [
+        ("cargo", vec!["test", "--test", "witness", "--offline"]),
+        (
+            "nextest",
+            vec!["nextest", "run", "--test", "witness", "--offline"],
+        ),
+    ] {
+        fixture.race(
+            label,
+            fixture.command(&fixture.workspace, &args, Some(&fixture.public))?,
+            None,
+        )?;
+    }
+    assert_eq!(service.stats()?.dist_errors, 0);
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}

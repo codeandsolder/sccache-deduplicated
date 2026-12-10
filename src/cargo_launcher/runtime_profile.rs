@@ -110,6 +110,8 @@ enum SelectorValue {
     Manifest,
     Features,
     TargetDirectory,
+    ReuseBuild,
+    CargoMetadata,
     Config,
     Unstable,
     Other,
@@ -125,8 +127,22 @@ fn selector_value(arg: &OsStr) -> Option<(SelectorValue, Option<&OsStr>)> {
             b"config" => SelectorValue::Config,
             b"features" => SelectorValue::Features,
             b"target-dir" => SelectorValue::TargetDirectory,
+            b"archive-file" | b"binaries-metadata" => SelectorValue::ReuseBuild,
+            b"cargo-metadata" => SelectorValue::CargoMetadata,
             b"color" | b"jobs" | b"profile" | b"message-format" | b"artifact-dir" | b"out-dir"
-            | b"exclude" => SelectorValue::Other,
+            | b"exclude" | b"package" | b"bin" | b"test" | b"bench" | b"example" | b"target"
+            // Nextest's own global and run/bench options. They are operands,
+            // not Cargo command or target-directory selectors.
+            | b"config-file" | b"user-config-file" | b"tool-config-file"
+            | b"build-jobs" | b"cargo-profile" | b"cargo-message-format"
+            | b"rerun" | b"run-id" | b"run-ignored" | b"partition"
+            | b"platform-filter" | b"filterset" | b"test-threads" | b"retries"
+            | b"flaky-result" | b"max-fail" | b"debugger" | b"tracer" | b"no-tests"
+            | b"stress-count" | b"stress-duration" | b"failure-output" | b"success-output"
+            | b"status-level" | b"final-status-level" | b"show-progress" | b"max-progress-running"
+            | b"message-format-version" | b"archive-format" | b"extract-to"
+            | b"workspace-remap" | b"target-dir-remap" | b"build-dir-remap"
+            | b"list-type" => SelectorValue::Other,
             _ => return None,
         };
         return Some((
@@ -143,7 +159,7 @@ fn selector_value(arg: &OsStr) -> Option<(SelectorValue, Option<&OsStr>)> {
         b'Z' => SelectorValue::Unstable,
         b'F' => SelectorValue::Features,
         b'm' => SelectorValue::Manifest,
-        b'j' => SelectorValue::Other,
+        b'j' | b'p' | b'P' | b'R' | b'E' => SelectorValue::Other,
         _ => return None,
     };
     let rest = &short[index + 1..];
@@ -182,6 +198,8 @@ struct Selectors {
     target_dir: Option<OsString>,
     target_span: Option<std::ops::Range<usize>>,
     no_run: bool,
+    reused_binaries: Option<PathBuf>,
+    cargo_metadata: Option<PathBuf>,
     cli_config: bool,
     end: usize,
 }
@@ -218,6 +236,8 @@ impl Selectors {
                         selected.target_span =
                             Some(index..index + if inline.is_some() { 1 } else { 2 });
                     }
+                    SelectorValue::ReuseBuild => selected.reused_binaries = Some(value.into()),
+                    SelectorValue::CargoMetadata => selected.cargo_metadata = Some(value.into()),
                     SelectorValue::Config => {
                         selected.cli_config = true;
                         push_selector(&mut selected.common, "--config", value, inline.is_some());
@@ -267,32 +287,84 @@ pub(super) struct DirectoryQueries {
     pub(super) cli_config: bool,
 }
 
+/// Nextest global options can precede its subcommand. Resolve the first
+/// positional after consuming real operands, never a path named "run".
+fn nextest_command(args: &[OsString], command: usize) -> Option<&str> {
+    let mut remaining = args.get(command + 1..)?.iter();
+    while let Some(arg) = remaining.next() {
+        if arg == "--" {
+            return None;
+        }
+        if let Some((_, inline)) = selector_value(arg) {
+            if inline.is_none() {
+                remaining.next()?;
+            }
+        } else if !arg.as_bytes().starts_with(b"-") {
+            return arg.to_str();
+        }
+    }
+    None
+}
+
+fn nextest_builds(args: &[OsString], command: usize, selected: &Selectors) -> bool {
+    match nextest_command(args, command) {
+        // Here --archive-file names the output, not reused inputs.
+        Some("archive") => true,
+        Some("run" | "r" | "bench" | "b" | "list") => selected.reused_binaries.is_none(),
+        _ => false,
+    }
+}
+
+impl Selectors {
+    /// With supplied Cargo metadata, Nextest anchors a fresh build to the
+    /// metadata's workspace rather than the invocation directory. The scope
+    /// query needs the same workspace, but not its default-member selection.
+    fn anchor_nextest_metadata(&mut self) -> Result<()> {
+        if let Some(path) = self.cargo_metadata.as_ref() {
+            #[derive(serde::Deserialize)]
+            struct WorkspaceRoot {
+                workspace_root: PathBuf,
+            }
+            let cwd = resolve_project_directory(&self.directories, None)?;
+            let metadata: WorkspaceRoot = serde_json::from_reader(fs::File::open(cwd.join(path))?)?;
+            self.manifest = Some(metadata.workspace_root.join("Cargo.toml"));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn directory_queries(args: &[OsString]) -> Result<Option<DirectoryQueries>> {
     let Some(command) = command_index(args) else {
         return Ok(None);
     };
+    if matches!(args[command].to_str(), Some("run" | "r")) {
+        return run::directory_queries(args, command);
+    }
+    let Some(mut selected) = Selectors::scan(args).filter(|selected| !selected.informational)
+    else {
+        return Ok(None);
+    };
     match args[command].to_str() {
-        Some("run" | "r") => run::directory_queries(args, command),
         Some(
             "build" | "b" | "check" | "c" | "test" | "t" | "bench" | "clippy" | "doc" | "rustdoc"
-            | "rustc" | "fix" | "clean" | "metadata" | "nextest",
-        ) => Ok(Selectors::scan(args)
-            .filter(|selected| !selected.informational)
-            .map(|selected| {
-                let (metadata, config) = selected.queries();
-                DirectoryQueries {
-                    metadata,
-                    config,
-                    target_dir: selected.target_dir,
-                    end: selected.end,
-                    cli_config: selected.cli_config,
-                }
-            })),
-        _ => Ok(None),
+            | "rustc" | "fix" | "clean" | "metadata",
+        ) => {}
+        Some("nextest") if nextest_builds(args, command, &selected) => {
+            selected.anchor_nextest_metadata()?;
+        }
+        _ => return Ok(None),
     }
+    let (metadata, config) = selected.queries();
+    Ok(Some(DirectoryQueries {
+        metadata,
+        config,
+        target_dir: selected.target_dir,
+        end: selected.end,
+        cli_config: selected.cli_config,
+    }))
 }
 
-/// A built-in command that will execute its compiled artifacts. Cargo run
+/// A supported command that will build and execute its compiled artifacts. Cargo run
 /// permits implicit trailing application arguments; use its actual grammar
 /// to determine where the build selectors end.
 pub(super) struct ExecutionTarget {
@@ -313,10 +385,20 @@ impl ExecutionTarget {
                 queries.end
             }
             Some("test" | "t" | "bench") => args.len(),
+            Some("nextest")
+                if matches!(
+                    nextest_command(args, command),
+                    Some("run" | "r" | "bench" | "b")
+                ) =>
+            {
+                args.len()
+            }
             _ => return Ok(None),
         };
         Ok(Selectors::scan(&args[..end])
-            .filter(|selected| !selected.informational && !selected.no_run)
+            .filter(|selected| {
+                !selected.informational && !selected.no_run && selected.reused_binaries.is_none()
+            })
             .map(|selected| Self {
                 end: selected.end,
                 target_span: selected.target_span,
@@ -507,9 +589,14 @@ pub(super) fn project_directory(args: &[OsString]) -> Result<i32> {
     {
         run::project_directory(args, index)?
     } else {
-        Selectors::scan(args)
-            .context("missing Cargo option operand")?
-            .directory()?
+        let mut selected = Selectors::scan(args).context("missing Cargo option operand")?;
+        if let Some(command) = command_index(args)
+            && args[command] == "nextest"
+            && nextest_builds(args, command, &selected)
+        {
+            selected.anchor_nextest_metadata()?;
+        }
+        selected.directory()?
     };
     let mut output = io::stdout().lock();
     output.write_all(directory.as_os_str().as_bytes())?;
@@ -815,6 +902,39 @@ mod tests {
                 ],
             ),
             (
+                vec![
+                    "nextest",
+                    "--config-file",
+                    "run",
+                    "r",
+                    "--target-dir=shared",
+                    "--",
+                    "--target-dir=filter",
+                ],
+                vec![
+                    "nextest",
+                    "--config-file",
+                    "run",
+                    "r",
+                    "--target-dir",
+                    "/private target",
+                    "--",
+                    "--target-dir=filter",
+                ],
+            ),
+            (
+                vec!["nextest", "-Pci", "bench", "--build-jobs", "2"],
+                vec![
+                    "nextest",
+                    "-Pci",
+                    "bench",
+                    "--build-jobs",
+                    "2",
+                    "--target-dir",
+                    "/private target",
+                ],
+            ),
+            (
                 vec!["bench", "--", "--target-dir=argument"],
                 vec![
                     "bench",
@@ -841,6 +961,12 @@ mod tests {
             vec!["run", "--help"],
             vec!["test", "--unit-graph"],
             vec!["metadata"],
+            vec!["nextest", "list", "--list-type", "binaries-only"],
+            vec!["nextest", "archive", "--archive-file", "archive.tar.zst"],
+            vec!["nextest", "run", "--archive-file", "archive.tar.zst"],
+            vec!["nextest", "r", "--binaries-metadata=metadata.json"],
+            vec!["nextest", "run", "--no-run"],
+            vec!["nextest", "--config-file", "run", "show-config"],
         ] {
             let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
             assert!(ExecutionTarget::select(&args)?.is_none(), "{args:?}");
