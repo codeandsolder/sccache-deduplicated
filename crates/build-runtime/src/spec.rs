@@ -721,6 +721,45 @@ mod tests {
     }
 
     #[test]
+    fn incremental_split_link_versions_the_generated_result_contract() -> Result<()> {
+        let mut action = spec()?;
+        action.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;
+        action.rust_argument_offset = Some(0);
+        action.command.arguments = vec![
+            crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec(),
+            b"-Z".to_vec(),
+            b"no-link".to_vec(),
+            b"input.rs".to_vec(),
+        ];
+        action.compiler_result = Some(CompilerResultIdentity {
+            semantic: ContentId::of(b"compiler semantic inputs"),
+        });
+        let output = action.outputs.get_mut("object").context("test output")?;
+        output.kind = OutputKind::GeneratedTree;
+        let split = action.action_request()?;
+        let key = "output/rust-link-normalization";
+        assert!(split.fingerprint.components.contains_key(key));
+        assert!(split.action_fingerprint()?.components.contains_key(key));
+        let mut legacy = split.clone();
+        legacy.fingerprint.components.remove(key);
+        legacy
+            .result_fingerprint
+            .as_mut()
+            .context("result fingerprint")?
+            .components
+            .remove(key);
+        assert_ne!(
+            split.action_fingerprint()?.key()?,
+            legacy.action_fingerprint()?.key()?
+        );
+        action.command.arguments[2] = b"link-only".to_vec();
+        let link = action.action_request()?;
+        assert!(!link.fingerprint.components.contains_key(key));
+        assert!(!link.action_fingerprint()?.components.contains_key(key));
+        Ok(())
+    }
+
+    #[test]
     fn incremental_family_shares_seeds_not_exact_results() -> Result<()> {
         let mut action = spec()?;
         action.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;

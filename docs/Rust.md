@@ -357,7 +357,9 @@ paths and object bytes remain intact. The downstream link action hashes and
 materializes the actual normalized intermediate tree. Unknown compiler
 schemas, explicit split-debug/save-temps modes and conflicting output
 namespaces retain exact original bytes. Normalization has a scoped action
-and result identity version; unrelated cache entries remain reusable.
+and result identity version; unrelated cache entries remain reusable. The
+release requires a coordinated worker/scheduler/client upgrade so older
+workers cannot publish unnormalized trees under the new contract.
 Patched native Clippy integration, dependency-change workloads and workload
 speedup require further qualification.
 On a local compatible-head miss, the assigned worker can request a remote
