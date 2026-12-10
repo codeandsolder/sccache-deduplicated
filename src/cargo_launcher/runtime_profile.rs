@@ -889,10 +889,26 @@ mod tests {
         Ok(())
     }
 
+    fn assert_execution_rewrites(
+        cases: impl IntoIterator<Item = (Vec<&'static str>, Vec<&'static str>)>,
+    ) -> Result<()> {
+        let target = Path::new("/private target");
+        for (original, expected) in cases {
+            let mut args: Vec<OsString> = original.into_iter().map(OsString::from).collect();
+            ExecutionTarget::select(&args)?
+                .context("missing execution target")?
+                .rewrite(&mut args, target);
+            assert_eq!(
+                args,
+                expected.into_iter().map(OsString::from).collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn execution_target_rewrite_preserves_application_and_test_arguments() -> Result<()> {
-        let target = Path::new("/private target");
-        for (original, expected) in [
+        assert_execution_rewrites([
             (
                 vec![
                     "run",
@@ -930,6 +946,22 @@ mod tests {
                     "--no-run",
                 ],
             ),
+            (
+                vec!["bench", "--", "--target-dir=argument"],
+                vec![
+                    "bench",
+                    "--target-dir",
+                    "/private target",
+                    "--",
+                    "--target-dir=argument",
+                ],
+            ),
+        ])
+    }
+
+    #[test]
+    fn nextest_execution_rewrite_preserves_subcommand_and_filter_arguments() -> Result<()> {
+        assert_execution_rewrites([
             (
                 vec![
                     "nextest",
@@ -981,26 +1013,11 @@ mod tests {
                     "/private target",
                 ],
             ),
-            (
-                vec!["bench", "--", "--target-dir=argument"],
-                vec![
-                    "bench",
-                    "--target-dir",
-                    "/private target",
-                    "--",
-                    "--target-dir=argument",
-                ],
-            ),
-        ] {
-            let mut args: Vec<OsString> = original.into_iter().map(OsString::from).collect();
-            ExecutionTarget::select(&args)?
-                .context("missing execution target")?
-                .rewrite(&mut args, target);
-            assert_eq!(
-                args,
-                expected.into_iter().map(OsString::from).collect::<Vec<_>>()
-            );
-        }
+        ])
+    }
+
+    #[test]
+    fn compile_only_and_prebuilt_commands_keep_publication_targets() -> Result<()> {
         for args in [
             vec!["build", "--target-dir", "shared"],
             vec!["test", "--no-run"],

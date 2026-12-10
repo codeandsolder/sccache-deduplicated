@@ -93,7 +93,7 @@ struct Metadata {
 }
 
 /// Cargo's freshness fingerprints assume the final target coordinate is
-/// constant, including compile-time CARGO_BIN_EXE values. Hash the actual
+/// constant, including compile-time `CARGO_BIN_EXE` values. Hash the actual
 /// absolute path (not its contents or a canonicalized alias) because that
 /// spelling is observable program data. Cargo expands the workspace hash
 /// for this invocation and for recursive stock Cargo in other workspaces.
@@ -188,6 +188,48 @@ mod tests {
         assert_eq!(partition(escaped.as_os_str()), escaped.join(WORKSPACE));
     }
 
+    fn resolve_retention(
+        channel: &str,
+        workspace: &Path,
+        leased: bool,
+        cli: Vec<OsString>,
+        env: Option<&OsStr>,
+        target: &Path,
+    ) -> Result<PathBuf> {
+        // Query a real explicit target selector. CARGO_TARGET_DIR has
+        // higher precedence than build.target-dir, including the CI
+        // job's ambient environment.
+        let target = target.to_owned();
+        let mut args = vec![
+            format!("+{channel}").into(),
+            "check".into(),
+            "--offline".into(),
+            "--manifest-path".into(),
+            workspace.join("Cargo.toml").into_os_string(),
+            "--target-dir".into(),
+            target.clone().into_os_string(),
+        ];
+        args.extend(cli);
+        let dir = prepare(&mut args, leased, env, None)?;
+        // Read Cargo's own interpretation of the resulting config;
+        // metadata accepts CARGO_TARGET_DIR rather than --target-dir.
+        args.drain(5..7);
+        args[1] = "metadata".into();
+        args.extend(["--no-deps".into(), "--format-version=1".into()]);
+        let mut command = cargo_command(args, None)?;
+        command.env_remove(BUILD_DIR);
+        command.env("CARGO_TARGET_DIR", target);
+        configure(&mut command, dir.as_deref());
+        let output = command.output()?;
+        ensure!(
+            output.status.success(),
+            "Cargo metadata: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata: Metadata = serde_json::from_slice(&output.stdout)?;
+        Ok(metadata.build_directory)
+    }
+
     #[test]
     fn stock_cargo_retention_honors_config_origins_and_cli_precedence() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -214,44 +256,20 @@ mod tests {
         let base = root.join("config/shared");
         let inherited = root.join("inherited");
 
+        let public = root.join("public-target");
         let resolve = |workspace: &Path,
                        leased: bool,
                        cli: Vec<OsString>,
                        env: Option<&OsStr>,
-                       target: Option<&Path>|
-         -> Result<PathBuf> {
-            // Query a real explicit target selector. CARGO_TARGET_DIR has
-            // higher precedence than build.target-dir, including the CI
-            // job's ambient environment.
-            let target = target.map_or_else(|| root.join("public-target"), Path::to_owned);
-            let mut args = vec![
-                format!("+{channel}").into(),
-                "check".into(),
-                "--offline".into(),
-                "--manifest-path".into(),
-                workspace.join("Cargo.toml").into_os_string(),
-                "--target-dir".into(),
-                target.clone().into_os_string(),
-            ];
-            args.extend(cli);
-            let dir = prepare(&mut args, leased, env, None)?;
-            // Read Cargo's own interpretation of the resulting config;
-            // metadata accepts CARGO_TARGET_DIR rather than --target-dir.
-            args.drain(5..7);
-            args[1] = "metadata".into();
-            args.extend(["--no-deps".into(), "--format-version=1".into()]);
-            let mut command = cargo_command(args, None)?;
-            command.env_remove(BUILD_DIR);
-            command.env("CARGO_TARGET_DIR", target);
-            configure(&mut command, dir.as_deref());
-            let output = command.output()?;
-            ensure!(
-                output.status.success(),
-                "Cargo metadata: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let metadata: Metadata = serde_json::from_slice(&output.stdout)?;
-            Ok(metadata.build_directory)
+                       target: Option<&Path>| {
+            resolve_retention(
+                channel,
+                workspace,
+                leased,
+                cli,
+                env,
+                target.unwrap_or(&public),
+            )
         };
 
         let mut selected = Vec::new();
