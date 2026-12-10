@@ -170,16 +170,6 @@ impl Drop for Renewal {
 }
 
 fn retryable_renewal_error(error: &anyhow::Error) -> bool {
-    if let Some(status) = error
-        .downcast_ref::<wreq::Error>()
-        .and_then(wreq::Error::status)
-    {
-        return status.is_server_error()
-            || matches!(
-                status,
-                http::StatusCode::TOO_MANY_REQUESTS | http::StatusCode::REQUEST_TIMEOUT
-            );
-    }
     retryable_transport_error(error)
 }
 

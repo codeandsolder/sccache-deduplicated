@@ -363,11 +363,15 @@ impl Seek for BlobReader {
 /// Returns an error if the stream fails or exceeds the stated bound.
 pub fn encode_raw(reader: impl Read, target: &mut File, bound: Option<u64>) -> Result<BlobRef> {
     let mut digest = BlobDigest::new(bound);
-    read_blocks(reader, |bytes| {
-        digest.update(bytes)?;
-        target.write_all(bytes)?;
-        Ok(())
-    })?;
+    read_blocks(
+        reader,
+        |bytes| {
+            digest.update(bytes)?;
+            target.write_all(bytes)?;
+            Ok(())
+        },
+        anyhow::Error::from,
+    )?;
     Ok(digest.finish())
 }
 
@@ -661,9 +665,11 @@ pub fn transfer(
     let mut physical = physical;
     let mut plaintext = plaintext;
     let mut ingest = BlobIngest::new(&mut physical, expected, encoding, encoding)?;
-    read_blocks(reader, |bytes| {
-        ingest.feed(&mut physical, bytes, &mut plaintext)
-    })?;
+    read_blocks(
+        reader,
+        |bytes| ingest.feed(&mut physical, bytes, &mut plaintext),
+        anyhow::Error::from,
+    )?;
     ingest.finish(&mut physical)
 }
 
