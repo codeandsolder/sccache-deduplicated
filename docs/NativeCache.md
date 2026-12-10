@@ -1816,7 +1816,9 @@ uses the fastest predicted placement. New jobs can always proceed normally.
 On Linux, the managed Cargo launcher can use `sccache --cargo-final -- <cargo arguments>`.
 It invokes stock rustup-selected Cargo, with a private per-invocation build directory
 mounted through FUSE (requires access to `/dev/fuse` and `fusermount3`).
-The Cargo target directory is unchanged; durable final outputs are installed normally.
+Compile-only commands install durable final outputs in the selected Cargo
+target directory. Executing built-in commands use a separate invocation-owned
+final target; see the ownership contract below.
 The exclusive top-level managed runtime explicitly invokes
 `sccache --cargo-primary -- <cargo arguments>`. Its private /tmp contains
 the fixed FUSE lease path
@@ -1843,12 +1845,28 @@ under the selected Cargo build or target directory, partitioned by workspace.
 Arbitrary external subcommands inherit an explicitly selected root template
 and remain responsible for their own additional output configuration.
 
-Final target aliases are still caller-owned mutable publication paths. Use
-distinct final target roots for concurrent build/run operations from different
-workspaces: stock Cargo can release its build lock before a configured runner
-opens the final executable, allowing another workspace to replace it
-([#1274](https://github.com/codeandsolder/sccache-deduplicated/issues/1274)).
-Likewise, partitioning intermediates does not change stock Cargo's input
+Final target aliases are caller-owned mutable publication paths, not runtime
+inputs. For built-in `cargo run`, `cargo test` and `cargo bench` that
+execute their artifacts, the managed launcher selects a private final target
+and keeps it alive until all execution descendants exit. The exclusive
+runtime uses a stable private final path even with caller-retained
+intermediates, preserving literal CARGO_BIN_EXE paths across sessions.
+Cargo itself still
+selects and invokes the configured runner; application/test arguments are
+unchanged. This prevents a different workspace from replacing a final
+executable while the runner is waiting to open it. An explicit retained
+build directory remains workspace-local compiler state, including test
+binaries, generated files and build-script outputs. The caller must not
+concurrently mutate or clean the same retained workspace transaction.
+`build`, `test --no-run` and `bench --no-run` retain their publication
+semantics. For durable or hardware-qualified execution outside the invocation,
+use an explicit destination bundle. Raw recursive stock Cargo and arbitrary
+external runners own their own target selection; do not share their mutable
+publication paths. A caller-selected final publication directory is also
+the scope of `cargo clean`; do not share it when independent cleanup is
+required.
+
+Partitioning intermediates does not change stock Cargo's input
 freshness semantics. Its experimental content-fingerprint mode requires both
 checksum freshness and `build.fingerprint = "content"`, and does not detect
 same-mtime changes to build-script rerun-if-changed inputs
