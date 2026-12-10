@@ -631,7 +631,9 @@ mod tests {
     use super::*;
     use std::{fs, io::Cursor, process::Command};
 
-    fn normalize_bytes(bytes: &[u8]) -> Result<Option<(Vec<u8>, BTreeMap<String, String>)>> {
+    type NormalizedBytes = (Vec<u8>, BTreeMap<String, String>);
+
+    fn normalize_bytes(bytes: &[u8]) -> Result<Option<NormalizedBytes>> {
         let mut source = Cursor::new(bytes);
         let Some(normalized) = normalize(&mut source, u64::try_from(bytes.len())?, &mut || Ok(()))?
         else {
