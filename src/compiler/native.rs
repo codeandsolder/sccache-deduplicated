@@ -1105,7 +1105,7 @@ impl NativeCompilerClient {
             .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))?
             .take();
         let key = resolved.as_ref().map_or(Ok(key), |plan| {
-            plan.spec.action_request()?.action_fingerprint()?()
+            plan.spec.action_request()?.action_fingerprint()?.key()
         })?;
         let result = record_completed_provenance(
             result,
