@@ -45,12 +45,13 @@ const GOOD: &[u8] = b"compiled artifact";
 const OTHER: &[u8] = b"other artifact";
 const BAD: &[u8] = b"unavailable artifact";
 const THIRD: &[u8] = b"third artifact";
+const WARM: &[u8] = b"warm artifact";
 const EXECUTABLE: &[u8] = b"#!/bin/sh\nexit 37\n";
 impl IntermediateContent for Content {
     fn authorize(&self, reference: IntermediateReference) -> Result<()> {
         ensure!(reference.session == self.session, "wrong test session");
         ensure!(
-            [GOOD, OTHER, BAD, THIRD, EXECUTABLE]
+            [GOOD, OTHER, BAD, THIRD, EXECUTABLE, WARM]
                 .iter()
                 .any(|bytes| reference.blob == blob(bytes)),
             "unknown test content"
@@ -68,7 +69,7 @@ impl IntermediateContent for Content {
             destination.write_all(b"partial")?;
             anyhow::bail!("lost test lease");
         }
-        let bytes = [GOOD, OTHER, THIRD, EXECUTABLE]
+        let bytes = [GOOD, OTHER, THIRD, EXECUTABLE, WARM]
             .into_iter()
             .find(|bytes| reference.blob == blob(bytes))
             .context("unknown test content")?;
@@ -279,7 +280,7 @@ fn mount_fixture_with_limits(
 
 #[test]
 #[ignore = "requires a real /dev/fuse mount and fusermount3"]
-fn mounted_metadata_progresses_while_all_content_workers_wait() -> Result<()> {
+fn mounted_local_operations_progress_while_all_content_workers_wait() -> Result<()> {
     let session = Ticket([29; 32]);
     let (_scratch, mount, content, filesystem) = mount_fixture(session)?;
     let inputs = [GOOD, OTHER, THIRD, EXECUTABLE];
@@ -288,6 +289,11 @@ fn mounted_metadata_progresses_while_all_content_workers_wait() -> Result<()> {
     }
     let metadata_path = mount.join("metadata-only");
     publish(&metadata_path, session, BAD)?;
+    let warm_path = mount.join("warm");
+    publish(&warm_path, session, WARM)?;
+    let mut warm = File::open(&warm_path)?;
+    let ordinary_path = mount.join("ordinary");
+    fs::write(&ordinary_path, b"local data")?;
 
     let (started, waiting) = mpsc::channel();
     let gate = Arc::new(FetchGate {
@@ -318,6 +324,8 @@ fn mounted_metadata_progresses_while_all_content_workers_wait() -> Result<()> {
             let (send, receive) = mpsc::channel();
             let mount = &mount;
             let metadata_path = &metadata_path;
+            let warm_path = &warm_path;
+            let ordinary_path = &ordinary_path;
             scope.spawn(move || {
                 let result = (|| -> Result<()> {
                     ensure!(fs::metadata(metadata_path)?.len() == BAD.len() as u64);
@@ -329,13 +337,32 @@ fn mounted_metadata_progresses_while_all_content_workers_wait() -> Result<()> {
                             == blob(BAD)
                     );
                     ensure!(intermediate_session(mount)? == Some(session));
+                    // Even the inode of a blocked open remains inspectable.
+                    let pending = mount.join("pending-0");
+                    let pinned = crate::PinnedInput::open(&pending, false)?;
+                    ensure!(
+                        intermediate_reference(&pinned)?
+                            .context("missing pending reference")?
+                            .blob
+                            == blob(GOOD)
+                    );
+                    let mut bytes = Vec::new();
+                    warm.read_to_end(&mut bytes)?;
+                    ensure!(bytes == WARM);
+                    ensure!(fs::read(warm_path)? == WARM);
+                    ensure!(fs::read(ordinary_path)? == b"local data");
+                    fs::write(ordinary_path, b"updated local data")?;
+                    let new = mount.join("new");
+                    fs::write(&new, b"new data")?;
+                    ensure!(fs::read(&new)? == b"new data");
+                    ensure!(fs::read(ordinary_path)? == b"updated local data");
                     Ok(())
                 })();
                 let _ = send.send(result);
             });
             receive
                 .recv_timeout(Duration::from_secs(5))
-                .context("metadata starved by retained content retrieval")??;
+                .context("local operations starved by retained content retrieval")??;
             Ok(())
         })();
         // Always release the gate before joining, even when the regression fails.
@@ -347,7 +374,7 @@ fn mounted_metadata_progresses_while_all_content_workers_wait() -> Result<()> {
         }
         outcome
     })?;
-    assert_eq!(content.fetches.load(Ordering::SeqCst), inputs.len());
+    assert_eq!(content.fetches.load(Ordering::SeqCst), inputs.len() + 1);
     drop(filesystem);
     Ok(())
 }

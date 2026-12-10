@@ -153,6 +153,15 @@ impl Cache {
             .context("spool allocation charge overflow")
     }
 
+    /// Pin only a completed spool. This never waits on the per-content
+    /// fetch lock, allocates a new spool, or initiates a transfer.
+    pub(super) fn ready(&self, blob: BlobRef) -> Result<Option<Arc<Spool>>> {
+        let mut state = lock(&self.state)?;
+        Ok(state
+            .touch((blob.id, blob.size))?
+            .filter(|slot| slot.file.get().is_some()))
+    }
+
     fn reserve(&self, blob: BlobRef) -> Result<Arc<Spool>> {
         let key = (blob.id, blob.size);
         let mut state = lock(&self.state)?;

@@ -298,12 +298,60 @@ impl std::ops::Deref for IntermediateFs {
 }
 
 impl IntermediateFs {
+    fn inode_work<T>(
+        &self,
+        ino: INodeNo,
+        needs_bytes: bool,
+        work: impl FnOnce(&IntermediateState, &Arc<Node>, Option<Arc<Spool>>) -> Result<T>
+        + Send
+        + 'static,
+        reply: impl FnOnce(Result<T>) + Send + 'static,
+    ) {
+        let node = match self.node(ino) {
+            Ok(node) => node,
+            Err(error) => {
+                reply(Err(error));
+                return;
+            }
+        };
+        let guard = match lock(&node.mutation) {
+            Ok(guard) => guard,
+            Err(error) => {
+                reply(Err(error));
+                return;
+            }
+        };
+        match self.local_content(&node, needs_bytes) {
+            Ok(LocalContent::Ready(pin)) => {
+                let result = work(&self.state, &node, pin);
+                drop(guard);
+                reply(result);
+            }
+            Ok(LocalContent::Missing(_)) => {
+                drop(guard);
+                self.content_work(move |state| {
+                    let result = state.after_fetch(&node, work);
+                    reply(result);
+                });
+            }
+            Err(error) => {
+                drop(guard);
+                reply(Err(error));
+            }
+        }
+    }
+
     fn content_work(&self, work: impl FnOnce(&IntermediateState) + Send + 'static) {
         let state = Arc::clone(&self.state);
         // FUSE replies are owned by the job and can be sent from another
         // thread. Never wait for a content slot on a dispatch thread.
         drop(self.content_runtime.spawn_blocking(move || work(&state)));
     }
+}
+
+enum LocalContent {
+    Ready(Option<Arc<Spool>>),
+    Missing(IntermediateReference),
 }
 
 struct IntermediateState {
@@ -352,37 +400,72 @@ impl IntermediateState {
         })
     }
 
-    fn pin_spool(
+    // The caller holds the inode mutation lock while selecting the exact
+    // reference and running the operation. Only cold content leaves the
+    // dispatch lane, and that retrieval never holds the mutation lock.
+    fn local_content(&self, node: &Node, needs_bytes: bool) -> Result<LocalContent> {
+        if needs_bytes && let Some(reference) = node.reference()? {
+            ensure!(
+                reference.session == self.session,
+                "foreign intermediate reference"
+            );
+            return Ok(match self.spools.ready(reference.blob)? {
+                Some(pin) => LocalContent::Ready(Some(pin)),
+                None => LocalContent::Missing(reference),
+            });
+        }
+        Ok(LocalContent::Ready(None))
+    }
+
+    fn after_fetch<T>(
         &self,
-        ino: INodeNo,
-        fh: FileHandle,
-        reference: IntermediateReference,
-    ) -> Result<Arc<Spool>> {
-        {
-            let namespace = lock(&self.namespace)?;
-            match namespace.handles.get(&fh) {
-                Some(Handle::File {
-                    ino: owner,
-                    spool: Some(pin),
-                    ..
-                }) if *owner == ino && pin.blob == reference.blob => return Ok(Arc::clone(pin)),
-                Some(Handle::File { ino: owner, .. }) if *owner == ino => {}
-                _ => return Err(rustix::io::Errno::BADF.into()),
+        node: &Arc<Node>,
+        work: impl FnOnce(&IntermediateState, &Arc<Node>, Option<Arc<Spool>>) -> Result<T>,
+    ) -> Result<T> {
+        let mut fetched = None;
+        let mut failure = None;
+        loop {
+            let guard = lock(&node.mutation)?;
+            match self.local_content(node, true)? {
+                LocalContent::Ready(pin) => {
+                    let result = work(self, node, pin);
+                    drop(fetched);
+                    return result;
+                }
+                LocalContent::Missing(reference) => {
+                    if let Some((failed, error)) = failure.take()
+                        && failed == reference
+                    {
+                        return Err(error);
+                    }
+                    // Fetch the exact current reference without an inode
+                    // lock. Keep the completed spool pinned until rechecking;
+                    // a concurrent truncate can invalidate even a failed fetch.
+                    drop(guard);
+                    match self.spool(reference) {
+                        Ok(pin) => fetched = Some(pin),
+                        Err(error) => failure = Some((reference, error)),
+                    }
+                }
             }
         }
-        let pin = self.spool(reference)?;
+    }
+
+    fn pin_spool(&self, ino: INodeNo, fh: FileHandle, pin: &Arc<Spool>) -> Result<()> {
         match lock(&self.namespace)?.handles.get_mut(&fh) {
             Some(Handle::File {
                 ino: owner, spool, ..
-            }) if *owner == ino => *spool = Some(Arc::clone(&pin)),
+            }) if *owner == ino => {
+                *spool = Some(Arc::clone(pin));
+            }
             _ => return Err(rustix::io::Errno::BADF.into()),
         }
-        Ok(pin)
+        Ok(())
     }
     // Caller holds the inode mutation lock. A write-open detaches before
     // returning to the kernel, so pending mmap writes cannot advertise a
     // stale immutable reference.
-    fn detach(&self, node: &Node, discard: bool) -> Result<()> {
+    fn detach(node: &Node, discard: bool, pin: Option<&Spool>) -> Result<()> {
         let Some(reference) = node.reference()? else {
             return Ok(());
         };
@@ -390,7 +473,9 @@ impl IntermediateState {
         if discard {
             destination.set_len(0)?;
         } else {
-            let source = self.spool(reference)?;
+            let source = pin
+                .filter(|pin| pin.blob == reference.blob)
+                .context("missing verified detach content")?;
             let previous = node.fd.metadata()?;
             let mut offset = 0;
             let mut bytes = vec![0; 128 * 1024];
@@ -411,25 +496,28 @@ impl IntermediateState {
         rfs::removexattr(node.path(), INTERNAL)?;
         Ok(())
     }
-    fn open_file(&self, ino: INodeNo, flags: i32) -> Result<FileHandle> {
-        let node = self.node(ino)?;
-        let guard = lock(&node.mutation)?;
+    fn open_file(
+        &self,
+        ino: INodeNo,
+        node: &Arc<Node>,
+        flags: i32,
+        mut spool: Option<Arc<Spool>>,
+    ) -> Result<FileHandle> {
         if flags & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY {
-            self.detach(&node, flags & libc::O_TRUNC != 0)?;
+            Self::detach(node, flags & libc::O_TRUNC != 0, spool.as_deref())?;
+            spool = None;
         }
         // The FUSE kernel owns the logical file offset. Do not pass append
         // through to pwrite, which ignores its offset on Linux O_APPEND FDs.
         let flags = flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_APPEND | libc::O_NOFOLLOW);
         let file = Arc::new(node.open(OFlags::from_bits_truncate(flags.cast_unsigned()))?);
-        // FUSE read errors during mmap page faults become SIGBUS. Finish
-        // remote retrieval before reporting a successful data open. O_PATH
-        // identity-only opens never invoke this callback.
-        let spool = node
-            .reference()?
-            .map(|reference| self.spool(reference))
-            .transpose()?;
-        drop(guard);
-        lock(&self.namespace)?.handle_with_node(ino, node, Handle::File { ino, file, spool })
+        // FUSE read errors during mmap page faults become SIGBUS. The caller
+        // pins verified content before reporting a successful data open.
+        lock(&self.namespace)?.handle_with_node(
+            ino,
+            Arc::clone(node),
+            Handle::File { ino, file, spool },
+        )
     }
     fn attach(&self, node: &Node, reference: IntermediateReference) -> Result<()> {
         ensure!(
