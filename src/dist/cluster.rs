@@ -276,6 +276,7 @@ impl ClusterRoutes {
             ))
         }
         .await;
+        drop(probe);
         match result {
             Ok((true, path)) => {
                 self.book
@@ -283,7 +284,6 @@ impl ClusterRoutes {
             }
             _ => self.book.probe_failed(peer, role, address),
         }
-        drop(probe);
     }
 
     /// Refresh measurements outside the heartbeat and allocation request pools.
@@ -306,16 +306,44 @@ impl ClusterRoutes {
     }
 
     fn ordered_snapshot(&self, peer: PeerId, role: Role, routes: &RouteSet) -> Vec<Route> {
-        let mut ordered = self.book.ordered(peer, role, routes, None);
-        // An address change may precede the first authenticated RTT sample.
-        // Do not make a freshly advertised worker unreachable until probing.
-        if role == Role::Node && routes.valid() {
-            for route in routes.iter().map(Route::unbound) {
-                if !ordered.contains(&route) {
-                    ordered.push(route);
+        self.book.ordered(peer, role, routes, None)
+    }
+
+    /// Prefer an authenticated ready path without delaying the healthy fast
+    /// path. When no remaining route is measured, share the bounded parallel
+    /// probes rather than serially waiting for dead TCP endpoints.
+    pub(super) async fn ordered_for_request(
+        self: &Arc<Self>,
+        peer: PeerId,
+        role: Role,
+        routes: &RouteSet,
+        transfer: Option<Transfer>,
+        attempted: &[Route],
+        budget: Duration,
+    ) -> Vec<Route> {
+        let routes = self.current_worker_routes(peer, role, routes);
+        let mut changes = self.book.subscribe();
+        let rank = || {
+            let mut ordered = self.book.ordered(peer, role, &routes, transfer);
+            ordered.retain(|route| !attempted.contains(route));
+            ordered
+        };
+        self.prime(peer, role, &routes);
+        let mut ordered = rank();
+        let _ = tokio::time::timeout(budget.min(sccache_timing::timeouts().peer_probe()), async {
+            while ordered.len() > 1
+                && !ordered
+                    .first()
+                    .is_some_and(|&route| self.book.reachable(peer, role, route))
+            {
+                if changes.changed().await.is_err() {
+                    break;
                 }
+                self.prime(peer, role, &routes);
+                ordered = rank();
             }
-        }
+        })
+        .await;
         ordered
     }
 
@@ -478,6 +506,33 @@ impl ClusterRoutes {
 
     pub fn failed(&self, peer: PeerId, role: Role, address: Route) {
         self.book.observe(peer, role, address, None);
+        // Keep surviving interface pools intact. A failed pool may contain
+        // other idle sockets on the same dead route; never reuse those.
+        let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys = paths
+            .iter()
+            .filter_map(|(key, _)| {
+                (key.peer == peer && key.role == role && key.address == address).then_some(*key)
+            })
+            .collect::<Vec<_>>();
+        let retired = keys
+            .iter()
+            .filter_map(|key| paths.pop(key))
+            .collect::<Vec<_>>();
+        drop(paths);
+        drop(retired);
+    }
+
+    pub(super) fn note_http_failure(
+        &self,
+        peer: PeerId,
+        role: Role,
+        address: Route,
+        error: &wreq::Error,
+    ) {
+        if error.status().is_none() && super::native::interrupted_http(error) {
+            self.failed(peer, role, address);
+        }
     }
 
     fn path_slot(
@@ -533,12 +588,7 @@ impl ClusterRoutes {
             return Ok(link);
         }
         let routes = self.current_worker_routes(peer, role, routes);
-        let mut candidates = self.ordered_snapshot(peer, role, &routes);
-        for route in routes.iter().map(Route::unbound) {
-            if !candidates.contains(&route) {
-                candidates.push(route);
-            }
-        }
+        let candidates = self.ordered_snapshot(peer, role, &routes);
         let mut attempts = stream::iter(candidates)
             .map(|route| async move { self.endpoint(peer, role, route)?.mesh_link().await })
             .buffer_unordered(8);

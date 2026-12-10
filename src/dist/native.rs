@@ -1562,7 +1562,7 @@ fn reset_file(mut file: &File) -> Result<()> {
     Ok(())
 }
 
-fn interrupted_http(error: &wreq::Error) -> bool {
+pub(super) fn interrupted_http(error: &wreq::Error) -> bool {
     // Wreq's body stream reports truncated HTTP responses as decode errors.
     // Complete invalid bincode messages are decoded separately and are fatal.
     error.is_timeout()
