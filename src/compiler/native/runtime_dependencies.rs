@@ -1016,6 +1016,21 @@ fn replay_retained(
     }
 }
 
+fn extend_discovered_inputs(
+    plan: &mut CompilerPlan,
+    members: PreparedTree,
+    tree: PreparedTree,
+) -> Result<DependencyDecision> {
+    let previous = plan.spec.root.id;
+    plan.extend_membership(members)?;
+    plan.extend_inputs_inner(vec![tree], TreeLayerKind::RuntimeContent, true)?;
+    ensure!(
+        plan.spec.root.id != previous,
+        "runtime input discovery did not extend the root"
+    );
+    Ok(DependencyDecision::Retry)
+}
+
 pub(super) fn resolve(
     plan: &mut CompilerPlan,
     native: Option<&NativePreparation>,
@@ -1119,14 +1134,7 @@ pub(super) fn resolve(
         });
     }
     let (members, tree) = capture.prepare_trees(native)?;
-    let previous = plan.spec.root.id;
-    plan.extend_membership(members)?;
-    plan.extend_inputs_inner(vec![tree], TreeLayerKind::RuntimeContent, true)?;
-    ensure!(
-        plan.spec.root.id != previous,
-        "runtime input discovery did not extend the root"
-    );
-    Ok(DependencyDecision::Retry)
+    extend_discovered_inputs(plan, members, tree)
 }
 
 #[cfg(test)]
