@@ -1,5 +1,6 @@
 //! Cluster transport shared by the legacy archive and native CAS RPCs.
 use std::{
+    borrow::Cow,
     collections::HashMap,
     num::NonZeroUsize,
     sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
@@ -38,6 +39,7 @@ pub(super) type AsyncResponseReader =
 pub(in crate::dist) mod mesh;
 
 type Current = dyn Fn() -> Result<Arc<TlsCredentials>> + Send + Sync;
+pub(super) type RosterRoutes = HashMap<(PeerId, Role), RouteSet>;
 
 /// Total interface traffic and learned directional path overlap on this host.
 #[must_use = "the report supplies endpoint network forecasts"]
@@ -161,7 +163,7 @@ pub struct ClusterRoutes {
     current: Arc<Current>,
     paths: Mutex<LruCache<PathKey, Arc<TransportPath>>>,
     book: Arc<RouteBook>,
-    roster_routes: OnceLock<tokio::sync::watch::Sender<Option<RouteSet>>>,
+    roster_routes: OnceLock<tokio::sync::watch::Sender<RosterRoutes>>,
 }
 
 impl ClusterRoutes {
@@ -205,29 +207,57 @@ impl ClusterRoutes {
     #[cfg(feature = "dist-server")]
     pub(super) fn enable_roster_routes(&self) {
         self.roster_routes
-            .get_or_init(|| tokio::sync::watch::channel(None).0);
+            .get_or_init(|| tokio::sync::watch::channel(RosterRoutes::new()).0);
     }
 
-    /// Managed nodes discover the scheduler's data endpoints through the
-    /// authenticated membership subscription, not another polling loop.
-    pub(super) fn roster_routes(&self) -> Option<tokio::sync::watch::Receiver<Option<RouteSet>>> {
+    /// Live endpoint snapshots come from authenticated membership, not another
+    /// discovery loop.
+    pub(super) fn roster_routes(&self) -> Option<tokio::sync::watch::Receiver<RosterRoutes>> {
         self.roster_routes
             .get()
             .map(tokio::sync::watch::Sender::subscribe)
     }
 
     #[cfg(feature = "dist-server")]
-    pub(super) fn update_roster_routes(&self, routes: RouteSet) {
+    pub(super) fn update_roster_routes(&self, routes: RosterRoutes) {
         if let Some(sender) = self.roster_routes.get() {
             sender.send_if_modified(|previous| {
-                if previous.as_ref() == Some(&routes) {
+                if *previous == routes {
                     false
                 } else {
-                    *previous = Some(routes);
+                    *previous = routes;
                     true
                 }
             });
         }
+    }
+
+    /// The latest authenticated advertisement for this exact peer and role.
+    /// The route snapshot does not confer any job or blob authorization.
+    pub(super) fn advertised_routes(&self, peer: PeerId, role: Role) -> Option<RouteSet> {
+        self.roster_routes
+            .get()?
+            .borrow()
+            .get(&(peer, role))
+            .cloned()
+    }
+
+    fn current_worker_routes<'a>(
+        &self,
+        peer: PeerId,
+        role: Role,
+        supplied: &'a RouteSet,
+    ) -> Cow<'a, RouteSet> {
+        // A Node's listener handles its mesh and data RPCs. The Scheduler
+        // has separate control/data listeners; callers select that service.
+        // Missing membership is not proof that an active ticket was revoked.
+        if role == Role::Node
+            && supplied.valid()
+            && let Some(current) = self.advertised_routes(peer, role)
+        {
+            return Cow::Owned(current);
+        }
+        Cow::Borrowed(supplied)
     }
 
     async fn probe(&self, peer: PeerId, role: Role, probe: Probe) {
@@ -246,6 +276,7 @@ impl ClusterRoutes {
             ))
         }
         .await;
+        drop(probe);
         match result {
             Ok((true, path)) => {
                 self.book
@@ -253,7 +284,6 @@ impl ClusterRoutes {
             }
             _ => self.book.probe_failed(peer, role, address),
         }
-        drop(probe);
     }
 
     /// Refresh measurements outside the heartbeat and allocation request pools.
@@ -261,7 +291,8 @@ impl ClusterRoutes {
         let Ok(runtime) = io_runtime() else {
             return;
         };
-        for probe in self.book.reserve(peer, role, routes) {
+        let routes = self.current_worker_routes(peer, role, routes);
+        for probe in self.book.reserve(peer, role, &routes) {
             let this = Arc::clone(self);
             runtime.spawn(async move {
                 this.probe(peer, role, probe).await;
@@ -270,7 +301,50 @@ impl ClusterRoutes {
     }
 
     pub fn ordered(&self, peer: PeerId, role: Role, routes: &RouteSet) -> Vec<Route> {
+        let routes = self.current_worker_routes(peer, role, routes);
+        self.ordered_snapshot(peer, role, &routes)
+    }
+
+    fn ordered_snapshot(&self, peer: PeerId, role: Role, routes: &RouteSet) -> Vec<Route> {
         self.book.ordered(peer, role, routes, None)
+    }
+
+    /// Prefer an authenticated ready path without delaying the healthy fast
+    /// path. When no remaining route is measured, share the bounded parallel
+    /// probes rather than serially waiting for dead TCP endpoints.
+    pub(super) async fn ordered_for_request(
+        self: &Arc<Self>,
+        peer: PeerId,
+        role: Role,
+        routes: &RouteSet,
+        transfer: Option<Transfer>,
+        attempted: &[Route],
+        budget: Duration,
+    ) -> Vec<Route> {
+        let routes = self.current_worker_routes(peer, role, routes);
+        let mut changes = self.book.subscribe();
+        let rank = || {
+            let mut ordered = self.book.ordered(peer, role, &routes, transfer);
+            ordered.retain(|route| !attempted.contains(route));
+            ordered
+        };
+        self.prime(peer, role, &routes);
+        let mut ordered = rank();
+        let _ = tokio::time::timeout(budget.min(sccache_timing::timeouts().peer_probe()), async {
+            while ordered.len() > 1
+                && !ordered
+                    .first()
+                    .is_some_and(|&route| self.book.reachable(peer, role, route))
+            {
+                if changes.changed().await.is_err() {
+                    break;
+                }
+                self.prime(peer, role, &routes);
+                ordered = rank();
+            }
+        })
+        .await;
+        ordered
     }
 
     pub(super) fn ordered_transfer(
@@ -280,7 +354,8 @@ impl ClusterRoutes {
         routes: &RouteSet,
         transfer: Transfer,
     ) -> Vec<Route> {
-        self.book.ordered(peer, role, routes, Some(transfer))
+        let routes = self.current_worker_routes(peer, role, routes);
+        self.book.ordered(peer, role, &routes, Some(transfer))
     }
 
     pub(super) fn delivery_allowed(&self, peer: PeerId, role: Role, address: Route) -> bool {
@@ -294,7 +369,8 @@ impl ClusterRoutes {
         routes: &RouteSet,
         transfer: Transfer,
     ) -> Vec<super::cluster_routes::DeliveryRoute> {
-        self.book.delivery_routes(peer, role, routes, transfer)
+        let routes = self.current_worker_routes(peer, role, routes);
+        self.book.delivery_routes(peer, role, &routes, transfer)
     }
 
     pub(super) fn observe_response(
@@ -370,7 +446,8 @@ impl ClusterRoutes {
         routes: &RouteSet,
         transfer: Transfer,
     ) -> Option<crate::build_runtime::wire::CachePathRate> {
-        self.book.best_rate(peer, role, routes, transfer)
+        let routes = self.current_worker_routes(peer, role, routes);
+        self.book.best_rate(peer, role, &routes, transfer)
     }
 
     pub(super) fn transferred(
@@ -429,6 +506,33 @@ impl ClusterRoutes {
 
     pub fn failed(&self, peer: PeerId, role: Role, address: Route) {
         self.book.observe(peer, role, address, None);
+        // Keep surviving interface pools intact. A failed pool may contain
+        // other idle sockets on the same dead route; never reuse those.
+        let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys = paths
+            .iter()
+            .filter_map(|(key, _)| {
+                (key.peer == peer && key.role == role && key.address == address).then_some(*key)
+            })
+            .collect::<Vec<_>>();
+        let retired = keys
+            .iter()
+            .filter_map(|key| paths.pop(key))
+            .collect::<Vec<_>>();
+        drop(paths);
+        drop(retired);
+    }
+
+    pub(super) fn note_http_failure(
+        &self,
+        peer: PeerId,
+        role: Role,
+        address: Route,
+        error: &wreq::Error,
+    ) {
+        if error.status().is_none() && super::native::interrupted_http(error) {
+            self.failed(peer, role, address);
+        }
     }
 
     fn path_slot(
@@ -483,12 +587,8 @@ impl ClusterRoutes {
         if let Some(link) = self.existing_mesh_link(peer, role)? {
             return Ok(link);
         }
-        let mut candidates = self.ordered(peer, role, routes);
-        for route in routes.iter().map(Route::unbound) {
-            if !candidates.contains(&route) {
-                candidates.push(route);
-            }
-        }
+        let routes = self.current_worker_routes(peer, role, routes);
+        let candidates = self.ordered_snapshot(peer, role, &routes);
         let mut attempts = stream::iter(candidates)
             .map(|route| async move { self.endpoint(peer, role, route)?.mesh_link().await })
             .buffer_unordered(8);
@@ -627,6 +727,72 @@ mod tests {
             ClusterHttpClient::new(credentials, peer, Role::Node, ([127, 0, 0, 1], 2).into())
         })?;
         assert!(rebuilt.get(), "old idle route was not evicted");
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn allocated_worker_uses_renumbered_authenticated_routes() -> Result<()> {
+        use sccache_cluster_identity::ClusterListener;
+        let directory = tempfile::tempdir()?;
+        let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+        let origin = credentials(&ca, &directory.path().join("origin.pem"))?;
+        let remote = credentials(&ca, &directory.path().join("worker.pem"))?;
+        let worker = remote.id()?;
+        let current = Arc::clone(&origin);
+        let pool = ClusterRoutes::new(move || Ok(Arc::clone(&current)));
+        let dormant = tokio::net::TcpSocket::new_v4()?;
+        dormant.bind("127.0.0.2:0".parse()?)?;
+        let old_address = dormant.local_addr()?;
+        let allocated = RouteSet::new(old_address, []);
+        pool.enable_roster_routes();
+        pool.update_roster_routes([((worker, Role::Node), allocated.clone())].into());
+        assert_eq!(
+            pool.ordered(worker, Role::Node, &allocated),
+            [Route::unbound(old_address)]
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let new_address = listener.local_addr()?;
+        let advertised = RouteSet::new(new_address, []);
+        let mesh = remote.mesh()?;
+        let _echo = mesh.register(7, |_, body| async move { Ok(body) })?;
+        let tls = ClusterListener::new(&remote)?;
+        let router = tls.worker_router(|_| true, axum::Router::new())?;
+        let _server = crate::util::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            tls.serve(socket, router).await
+        });
+
+        // An existing job or blob plan retains the old address. The latest
+        // roster must drive control and data selection without waiting for RTT.
+        pool.update_roster_routes([((worker, Role::Node), advertised)].into());
+        assert_eq!(
+            pool.ordered(worker, Role::Node, &allocated),
+            [Route::unbound(new_address)]
+        );
+        let delivery =
+            pool.delivery_routes(worker, Role::Node, &allocated, Transfer::DownloadCas(4096));
+        assert_eq!(delivery.len(), 1);
+        assert_eq!(delivery[0].address, Route::unbound(new_address));
+        let link = pool.mesh_link(worker, Role::Node, &allocated).await?;
+        assert_eq!(link.call(7, vec![42]).await?, [42]);
+
+        // Membership never changes an unrelated peer's endpoints or confers
+        // authorization to a different role/service.
+        assert_eq!(
+            pool.ordered(origin.id()?, Role::Node, &allocated),
+            [Route::unbound(old_address)]
+        );
+        assert_eq!(
+            pool.ordered(worker, Role::Scheduler, &allocated),
+            [Route::unbound(old_address)]
+        );
+        pool.update_roster_routes(RosterRoutes::new());
+        assert_eq!(
+            pool.ordered(worker, Role::Node, &allocated),
+            [Route::unbound(old_address)]
+        );
         Ok(())
     }
 
