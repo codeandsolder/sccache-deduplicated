@@ -270,7 +270,7 @@ async fn maintain(
 
 /// Coalesce all outstanding reliable calls to one peer onto the same
 /// event-driven path maintainer, including clients without a listener.
-pub(super) struct Demand {
+pub(in crate::dist) struct Demand {
     hints: watch::Sender<Vec<Advertisement>>,
     _task: PathTask,
 }

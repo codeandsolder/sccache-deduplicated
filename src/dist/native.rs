@@ -526,17 +526,19 @@ impl NativeCacheClient {
         let deadline = transport::RequestDeadline::new(
             sccache_timing::timeouts().cluster_heartbeat_request(),
         )?;
-        let first = self
+        let client = self.unscoped();
+        let first = client
             .reliable_scheduler_control(paths::MESH_OBSERVE_INCARNATION, &(), deadline.remaining()?)
             .await;
         match first {
             Err(error) if error.is::<sccache_cluster_identity::mesh::ReliableSessionLost>() => {
-                self.reliable_scheduler_control(
-                    paths::MESH_OBSERVE_INCARNATION,
-                    &(),
-                    deadline.remaining()?,
-                )
-                .await
+                client
+                    .reliable_scheduler_control(
+                        paths::MESH_OBSERVE_INCARNATION,
+                        &(),
+                        deadline.remaining()?,
+                    )
+                    .await
             }
             result => result,
         }
