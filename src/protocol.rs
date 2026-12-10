@@ -511,9 +511,7 @@ mod tests {
         assert!(!diagnostic.contains("sentinel"));
         assert!(diagnostic.contains("argument_count: 1"));
         assert!(diagnostic.contains("environment_count: 1"));
-        let Request::Compile(decoded) = sccache_binary_codec::encoding()
-            .decode(&sccache_binary_codec::encoding().encode(&request)?)?
-        else {
+        let Request::Compile(decoded) = crate::ipc::decode(&crate::ipc::encode(&request)?)? else {
             anyhow::bail!("unexpected request");
         };
         assert_eq!(decoded.args, compile.args);
@@ -528,21 +526,20 @@ mod tests {
             .collect::<Vec<_>>();
         {
             let request = TransferRequest::NativeWrite(payload.clone());
-            let bytes = sccache_binary_codec::encoding().encode(&Request::Transfer(request))?;
+            let bytes = crate::ipc::encode(&Request::Transfer(request))?;
             assert!(bytes.len() <= payload.len() + 32);
-            match sccache_binary_codec::encoding().decode(&bytes)? {
+            match crate::ipc::decode(&bytes)? {
                 Request::Transfer(TransferRequest::NativeWrite(decoded)) => {
                     assert_eq!(decoded, payload);
                 }
                 _ => anyhow::bail!("unexpected decoded transfer request"),
             }
         }
-        let bytes = sccache_binary_codec::encoding().encode(&Response::Transfer(Ok(
-            TransferReply::Chunk(payload.clone()),
-        )))?;
+        let bytes = crate::ipc::encode(&Response::Transfer(Ok(TransferReply::Chunk(
+            payload.clone(),
+        ))))?;
         assert!(bytes.len() <= payload.len() + 32);
-        let Response::Transfer(Ok(TransferReply::Chunk(decoded))) =
-            sccache_binary_codec::encoding().decode(&bytes)?
+        let Response::Transfer(Ok(TransferReply::Chunk(decoded))) = crate::ipc::decode(&bytes)?
         else {
             anyhow::bail!("unexpected decoded transfer response");
         };

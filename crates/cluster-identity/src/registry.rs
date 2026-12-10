@@ -86,20 +86,20 @@ fn decode_registry(bytes: &[u8]) -> Result<Records> {
 // Its fixed record width allows strict length validation before any allocation.
 fn decode_previous_registry(bytes: &[u8]) -> Result<Records> {
     const WIDTH: usize = 37;
-    let (bytes, unified) = match bytes.strip_prefix(PREVIOUS_NODE_MAGIC) {
-        Some(body) => (body, true),
-        None => (bytes, false),
-    };
+    let (bytes, unified) = bytes
+        .strip_prefix(PREVIOUS_NODE_MAGIC)
+        .map_or((bytes, false), |body| (body, true));
     let (count, payload) = bytes
         .split_first_chunk::<8>()
         .context("truncated previous enrollment registry")?;
     let count = u64::from_le_bytes(*count);
+    let (entries, remainder) = payload.as_chunks::<WIDTH>();
     ensure!(
-        payload.len() % WIDTH == 0 && count == (payload.len() / WIDTH) as u64,
+        remainder.is_empty() && count == entries.len() as u64,
         "invalid previous enrollment registry length"
     );
     let mut records = Records::new();
-    for record in payload.chunks_exact(WIDTH) {
+    for record in entries {
         let id = PeerId::from_digest(record[..32].try_into()?);
         let retired_submission = match u32::from_le_bytes(record[32..36].try_into()?) {
             1 => false,
