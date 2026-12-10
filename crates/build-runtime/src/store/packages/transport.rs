@@ -671,6 +671,49 @@ mod tests {
         Ok(offer)
     }
 
+    fn repair_missing_retained_archive(
+        store: &NativeStore,
+        blob: crate::BlobRef,
+        source: crate::PackageSource,
+        bytes: &[u8],
+        limits: crate::PackageImportLimits,
+        path: &std::path::Path,
+        id: crate::TreeId,
+    ) -> Result<()> {
+        let policy = limits.policy()?;
+        let nonretaining = PackagePolicy {
+            retain_original: false,
+            ..policy
+        };
+        // A missing archive alone must not make expanded content unavailable.
+        std::fs::remove_file(path)?;
+        assert!(
+            store
+                .lookup_package(source.identity, nonretaining)?
+                .is_some()
+        );
+        assert!(store.lookup_package(source.identity, policy)?.is_none());
+        let length = ArchiveLength::Exact(source.size);
+        let preparation = store.prepare_package(source.identity, length, limits, || Ok(()))?;
+        assert!(matches!(preparation, crate::PackagePreparation::Import(_)));
+        drop(preparation);
+        assert_eq!(
+            store
+                .import_package(
+                    source.identity,
+                    length,
+                    policy,
+                    bytes,
+                    PackageDecoder::InProcess
+                )?
+                .tree()
+                .id(),
+            id
+        );
+        drop(assert_original_delivery(store, blob, source, bytes)?);
+        Ok(())
+    }
+
     #[test]
     fn damaged_package_content_can_be_repaired_without_losing_original_delivery() -> Result<()> {
         use crate::{PackageImportLimits, PackagePreparation};
@@ -757,29 +800,7 @@ mod tests {
         assert_eq!(store.stats()?.logical_bytes, logical);
         assert_eq!(store.stats()?.blobs, 3);
 
-        // A missing archive alone must not make expanded content unavailable.
-        fs::remove_file(&path)?;
-        assert!(
-            store
-                .lookup_package(small_source.identity, nonretaining)?
-                .is_some()
-        );
-        assert!(
-            store
-                .lookup_package(small_source.identity, policy)?
-                .is_none()
-        );
-        let preparation =
-            store.prepare_package(small_source.identity, length, limits, || Ok(()))?;
-        assert!(matches!(preparation, PackagePreparation::Import(_)));
-        drop(preparation);
-        assert_eq!(import(small_source, &small, policy)?.tree().id(), id);
-        drop(assert_original_delivery(
-            &store,
-            blob,
-            small_source,
-            &small,
-        )?);
+        repair_missing_retained_archive(&store, blob, small_source, &small, limits, &path, id)?;
         assert_eq!(
             store.evict_tree(id)?,
             crate::Eviction::Removed {
