@@ -21,4 +21,4 @@ requires a new coordinated transition, not unilateral downgrade of an active
 member. Unacknowledged in-memory exchange state cannot survive receiver restart;
 a lost session is explicit and must not automatically replay a mutation.
 
-Schema-change: 0da72c28bc285fc034bff0c7b8bf6016b6779fe653ee8c07a11185b36f463b9e
+Schema-change: f62bec20f5b75e944320fa80e05297547824d13b36f8411f4ad1fd873138d621
