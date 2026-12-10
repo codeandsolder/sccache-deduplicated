@@ -19,6 +19,79 @@ mod execution;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) use execution::{ExecutionProjection, expected_preprocessing};
 
+/// GCC's C-family frontend splits at the last equals sign. Clang and
+/// GNU as split at the first. Map operands are lexical byte strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefixMapDialect {
+    FirstEquals,
+    LastEquals,
+}
+
+impl PrefixMapDialect {
+    const fn compiler(kind: CCompilerKind) -> Option<Self> {
+        match kind {
+            CCompilerKind::Gcc => Some(Self::LastEquals),
+            CCompilerKind::Clang => Some(Self::FirstEquals),
+            _ => None,
+        }
+    }
+
+    const fn debug(kind: CCompilerKind, language: Language) -> Option<Self> {
+        if matches!(kind, CCompilerKind::Gcc)
+            && matches!(
+                language,
+                Language::Assembler | Language::AssemblerToPreprocess
+            )
+        {
+            // GCC forwards the debug map to GNU as for assembly inputs.
+            Some(Self::FirstEquals)
+        } else {
+            Self::compiler(kind)
+        }
+    }
+
+    fn operands(self, value: &[u8]) -> Option<(&[u8], &[u8])> {
+        let separator = match self {
+            Self::LastEquals => memchr::memrchr(b'=', value),
+            Self::FirstEquals => memchr::memchr(b'=', value),
+        }?;
+        Some((&value[..separator], &value[separator + 1..]))
+    }
+}
+
+fn prefix_map_operands(kind: CCompilerKind, value: &[u8]) -> Option<(&[u8], &[u8])> {
+    PrefixMapDialect::compiler(kind)?.operands(value)
+}
+
+pub(super) fn debug_prefix_map_operands<'a>(
+    kind: CCompilerKind,
+    version: Option<&str>,
+    language: Language,
+    value: &'a [u8],
+) -> Option<(&'a [u8], &'a [u8])> {
+    let dialect = PrefixMapDialect::debug(kind, language)?;
+    if dialect == PrefixMapDialect::LastEquals {
+        // GCC's unified file-prefix-map implementation was introduced in
+        // GCC 8. Older debug-only maps used the first delimiter. If the
+        // frontend version is unknown, do not interpret an ambiguous map.
+        match compiler_major(version) {
+            Some(0..=7) => return PrefixMapDialect::FirstEquals.operands(value),
+            Some(_) => {}
+            None => {
+                let (from, to) = PrefixMapDialect::FirstEquals.operands(value)?;
+                return (!to.contains(&b'=')).then_some((from, to));
+            }
+        }
+    }
+    dialect.operands(value)
+}
+
+fn prefix_map_text(kind: CCompilerKind, value: &str) -> Option<(&str, &str)> {
+    let (from, _) = prefix_map_operands(kind, value.as_bytes())?;
+    // The separator is ASCII, so both resulting ranges retain UTF-8 boundaries.
+    Some((&value[..from.len()], &value[from.len() + 1..]))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PrefixMap {
     physical: String,
@@ -27,6 +100,8 @@ struct PrefixMap {
 
 #[derive(Debug)]
 pub(super) struct NativeSourcePaths {
+    kind: CCompilerKind,
+    language: Language,
     // GCC and Clang resolve overlapping maps in favor of the most specific
     // prefix when the longer maps are supplied last.
     maps: Vec<PrefixMap>,
@@ -78,6 +153,8 @@ impl NativeSourcePaths {
             return None;
         }
         let mut paths = Self {
+            kind,
+            language: args.language,
             maps: Vec::new(),
             debug_only: false,
             explicit_prefix_maps: false,
@@ -143,6 +220,8 @@ impl NativeSourcePaths {
             return None;
         }
         let mut paths = Self {
+            kind,
+            language: args.language,
             maps: Vec::new(),
             debug_only: true,
             explicit_prefix_maps: false,
@@ -171,7 +250,7 @@ impl NativeSourcePaths {
                 None
             };
             if let Some(mapping) = mapping {
-                let (from, _) = mapping.split_once('=')?;
+                let (from, _) = prefix_map_text(kind, mapping)?;
                 let root = Path::new(from);
                 if !project_coordinate(root) || !root.is_dir() {
                     continue;
@@ -235,7 +314,7 @@ impl NativeSourcePaths {
         };
         let Some((from, to)) = text
             .strip_prefix(option)
-            .and_then(|map| map.split_once('='))
+            .and_then(|map| prefix_map_text(self.kind, map))
         else {
             return argument.to_owned();
         };
@@ -257,11 +336,12 @@ impl NativeSourcePaths {
             let Some(physical) = alias.to_str() else {
                 continue;
             };
-            // These characters have special meaning in the compiler option or
-            // the escaped filename syntax of its preprocessor output.
-            if physical
-                .bytes()
-                .any(|b| matches!(b, b'=' | b'"' | b'\\' | b'\n' | b'\r'))
+            // The source operand must be representable by the actual
+            // debug-producing stage. Escaping belongs to linemarker
+            // serialization, not to the compiler option itself.
+            if (PrefixMapDialect::debug(self.kind, self.language)
+                != Some(PrefixMapDialect::LastEquals)
+                && physical.contains('='))
                 || self.maps.iter().any(|map| map.physical == physical)
             {
                 continue;
@@ -382,8 +462,7 @@ impl NativeSourcePaths {
                 let mapping = bytes
                     .strip_prefix(b"-fmacro-prefix-map=")
                     .or_else(|| bytes.strip_prefix(b"-ffile-prefix-map="))?;
-                let separator = memchr::memchr(b'=', mapping)?;
-                Some((&mapping[..separator], &mapping[separator + 1..]))
+                prefix_map_operands(kind, mapping)
             })
             .collect::<Vec<_>>();
         let mut digest = CompilerKeyHasher::audited("c-builtin-file-coordinates");
@@ -393,21 +472,22 @@ impl NativeSourcePaths {
         // Its remapped value is already accounted for by the debug key.
         // A later #line directive with the same spelling is a filename.
         let working_directory_marker = (kind == CCompilerKind::Gcc)
-            .then(|| bytes.split(|byte| *byte == b'\n').nth(1))
-            .flatten()
-            .and_then(|line| {
-                let (start, end) = linemarker_filename(line)?;
-                let name = &line[start..end];
-                (line.starts_with(b"# 1 \"")
-                    && name.strip_suffix(b"//") == Some(cwd.as_os_str().as_encoded_bytes()))
-                .then_some(name)
-            });
+            .then(|| gcc_working_directory_marker(bytes, cwd))
+            .flatten();
         // This is a read-only visit of genuine line markers. Never interpret
         // a source literal or a line inside a raw string as a filename.
-        rewrite_linemarkers(bytes, |name| {
-            if working_directory_marker.is_some_and(|marker| std::ptr::eq(marker, name)) {
+        rewrite_linemarkers(bytes, |encoded| {
+            if working_directory_marker.is_some_and(|marker| std::ptr::eq(marker, encoded)) {
                 return None;
             }
+            let Some(marker) = MarkerName::parse(encoded) else {
+                // Unknown filename encodings must not be discarded from
+                // frontend builtin evidence.
+                digest.delimiter(b"opaque-marker");
+                super::c::hash_length_prefixed(&mut digest, encoded);
+                return None;
+            };
+            let name = marker.decoded.as_ref();
             if matches!(self.map_bytes(name), Cow::Owned(_)) {
                 let mut matched = false;
                 for (from, to) in &mappings {
@@ -444,11 +524,28 @@ impl NativeSourcePaths {
         Cow::Borrowed(path)
     }
 
+    /// Substitute the decoded lexical prefix but retain the compiler's
+    /// exact escaping of the suffix. Canonical roots contain no escapes.
+    fn map_marker(&self, marker: &MarkerName<'_>) -> Option<Vec<u8>> {
+        self.maps.iter().rev().find_map(|map| {
+            marker.decoded.strip_prefix(map.physical.as_bytes())?;
+            Some(
+                [
+                    map.canonical.as_bytes(),
+                    marker.encoded_suffix(map.physical.len()),
+                ]
+                .concat(),
+            )
+        })
+    }
+
     /// Compiler line-marker directory spelling is diagnostic/debug metadata;
     /// actual string literals (including expanded __FILE__) are untouched.
     pub(super) fn native_line_marker_identity(bytes: &[u8]) -> Cow<'_, [u8]> {
         rewrite_linemarkers(bytes, |name| {
-            memchr::memrchr(b'/', name).map(|slash| Cow::Borrowed(&name[slash + 1..]))
+            let marker = MarkerName::parse(name)?;
+            memchr::memrchr(b'/', &marker.decoded)
+                .map(|slash| Cow::Borrowed(marker.encoded_suffix(slash + 1)))
         })
     }
 
@@ -866,15 +963,17 @@ fn assembler_may_observe_map(bytes: &[u8]) -> bool {
         .any(|pair| pair[0] == b'\\' && matches!(pair[1], b'0'..=b'7' | b'x' | b'u' | b'U'))
 }
 
+fn compiler_major(version: Option<&str>) -> Option<u32> {
+    version?
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse::<u32>()
+        .ok()
+}
+
 fn supports_file_prefix_map(kind: CCompilerKind, version: Option<&str>) -> bool {
-    let Some(major) = version.and_then(|version| {
-        version
-            .trim_start_matches(|c: char| !c.is_ascii_digit())
-            .split(|c: char| !c.is_ascii_digit())
-            .next()?
-            .parse::<u32>()
-            .ok()
-    }) else {
+    let Some(major) = compiler_major(version) else {
         return false;
     };
     match kind {
@@ -1010,18 +1109,16 @@ impl<'a> PreprocessedAnalysis<'a> {
         let mut relative_parents = 0;
         let key_bytes = if maps.is_some() || relative {
             rewrite_linemarkers(bytes, |name| {
+                let marker = MarkerName::parse(name)?;
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 if relative {
                     use std::os::unix::ffi::OsStrExt as _;
-                    let path = Path::new(std::ffi::OsStr::from_bytes(name));
+                    let path = Path::new(std::ffi::OsStr::from_bytes(&marker.decoded));
                     if path.is_relative() {
                         relative_parents = relative_parents.max(parent_depth(path));
                     }
                 }
-                maps.and_then(|paths| match paths.map_bytes(name) {
-                    Cow::Borrowed(_) => None,
-                    mapped @ Cow::Owned(_) => Some(mapped),
-                })
+                maps.and_then(|paths| paths.map_marker(&marker).map(Cow::Owned))
             })
         } else {
             Cow::Borrowed(bytes)
@@ -1047,6 +1144,95 @@ fn parent_depth(path: &Path) -> usize {
         }
     }
     parents
+}
+
+/// GNU/Clang linemarkers quote filenames using C escapes. Keep the
+/// serialized spelling and a decoded byte coordinate together: replacing a
+/// raw prefix can otherwise confuse a literal backslash-n with a newline.
+struct MarkerName<'a> {
+    encoded: &'a [u8],
+    decoded: Cow<'a, [u8]>,
+    // At each decoded escape end, record the accumulated encoded excess.
+    escape_ends: Vec<(usize, usize)>,
+}
+
+impl<'a> MarkerName<'a> {
+    fn parse(encoded: &'a [u8]) -> Option<Self> {
+        let Some(first) = memchr::memchr(b'\\', encoded) else {
+            return Some(Self {
+                encoded,
+                decoded: Cow::Borrowed(encoded),
+                escape_ends: Vec::new(),
+            });
+        };
+        let mut decoded = encoded[..first].to_vec();
+        let mut escape_ends = Vec::new();
+        let mut at = first;
+        while let Some(&byte) = encoded.get(at) {
+            at += 1;
+            if byte != b'\\' {
+                decoded.push(byte);
+                continue;
+            }
+            let escape = *encoded.get(at)?;
+            at += 1;
+            let value = match escape {
+                b'\\' | b'"' | b'\'' | b'?' => escape,
+                b'a' => 7,
+                b'b' => 8,
+                b'f' => 12,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'v' => 11,
+                b'0'..=b'7' => {
+                    // Clang emits fixed-width three-digit octal escapes.
+                    // Accept shorter C octal spellings too, preserving
+                    // the exact serialized suffix when rewriting.
+                    let mut value = u16::from(escape - b'0');
+                    for _ in 0..2 {
+                        let Some(&digit @ b'0'..=b'7') = encoded.get(at) else {
+                            break;
+                        };
+                        at += 1;
+                        value = value * 8 + u16::from(digit - b'0');
+                    }
+                    u8::try_from(value).ok()?
+                }
+                _ => return None,
+            };
+            if value == 0 {
+                return None;
+            }
+            decoded.push(value);
+            escape_ends.push((decoded.len(), at - decoded.len()));
+        }
+        Some(Self {
+            encoded,
+            decoded: Cow::Owned(decoded),
+            escape_ends,
+        })
+    }
+
+    fn encoded_suffix(&self, offset: usize) -> &'a [u8] {
+        let excess = self
+            .escape_ends
+            .iter()
+            .rev()
+            .find_map(|&(end, excess)| (end <= offset).then_some(excess))
+            .unwrap_or(0);
+        &self.encoded[offset + excess..]
+    }
+}
+
+fn gcc_working_directory_marker<'a>(bytes: &'a [u8], cwd: &Path) -> Option<&'a [u8]> {
+    let line = bytes.split(|byte| *byte == b'\n').nth(1)?;
+    let (start, end) = linemarker_filename(line)?;
+    let encoded = &line[start..end];
+    let marker = MarkerName::parse(encoded)?;
+    (line.starts_with(b"# 1 \"")
+        && marker.decoded.strip_suffix(b"//") == Some(cwd.as_os_str().as_encoded_bytes()))
+    .then_some(encoded)
 }
 
 /// Visit each genuine marker in source order. Copy unchanged spans in bulk
@@ -1213,8 +1399,58 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn escaped_markers_remap_decoded_names_without_rewriting_source_literals() {
+        let paths = NativeSourcePaths {
+            kind: CCompilerKind::Clang,
+            language: Language::C,
+            debug_only: true,
+            explicit_prefix_maps: false,
+            maps: vec![
+                PrefixMap {
+                    physical: "/physical/a\\nb".into(),
+                    canonical: "/literal".into(),
+                },
+                PrefixMap {
+                    physical: "/physical/a\nb".into(),
+                    canonical: "/newline".into(),
+                },
+                PrefixMap {
+                    physical: "/physical/a\"b".into(),
+                    canonical: "/quote".into(),
+                },
+                PrefixMap {
+                    physical: "/physical/a\rb".into(),
+                    canonical: "/carriage".into(),
+                },
+            ],
+        };
+        let input = br#"# 1 "/physical/a\\nb/file\\suffix.c"
+# 1 "/physical/a\nb/file.c"
+# 1 "/physical/a\"b/file.c"
+# 1 "/physical/a\015b/file.c"
+const char *literal = "/physical/a\nb/file.c";
+# 1 "/physical/a\qb/file.c"
+"#;
+        let expected = br#"# 1 "/literal/file\\suffix.c"
+# 1 "/newline/file.c"
+# 1 "/quote/file.c"
+# 1 "/carriage/file.c"
+const char *literal = "/physical/a\nb/file.c";
+# 1 "/physical/a\qb/file.c"
+"#;
+        assert_eq!(
+            PreprocessedAnalysis::new(input, Some(&paths), false)
+                .key_bytes
+                .as_ref(),
+            expected
+        );
+    }
+
+    #[test]
     fn markers_are_not_source_literals_or_comments() {
         let paths = NativeSourcePaths {
+            kind: CCompilerKind::Gcc,
+            language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
             maps: vec![PrefixMap {
@@ -1292,6 +1528,8 @@ char ch = 'a';
     #[test]
     fn combined_source_analysis_preserves_original_marker_coordinates() {
         let paths = NativeSourcePaths {
+            kind: CCompilerKind::Gcc,
+            language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
             maps: vec![PrefixMap {
@@ -1340,6 +1578,8 @@ const char *raw = u8R"raw(
         use std::{hint::black_box, time::Instant};
 
         let paths = NativeSourcePaths {
+            kind: CCompilerKind::Gcc,
+            language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
             maps: vec![PrefixMap {
@@ -1485,6 +1725,8 @@ const char *raw = u8R"raw(
     #[test]
     fn single_object_delivery_path_does_not_partition_result() {
         let paths = NativeSourcePaths {
+            kind: CCompilerKind::Gcc,
+            language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
             maps: vec![PrefixMap {
