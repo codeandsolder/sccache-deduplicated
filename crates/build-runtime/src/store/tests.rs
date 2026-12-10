@@ -1837,6 +1837,42 @@ fn garbage_collection_failures_remain_queued() -> Result<()> {
 }
 
 #[test]
+fn garbage_collection_reclaims_pending_blobs_after_shard_disappears() -> Result<()> {
+    for restart in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let stage = store.stage(&b"data"[..])?;
+        let content = stage.reference();
+        let published = store.publish(
+            &action("remove-shard"),
+            &result(content),
+            vec![stage],
+            crate::ActionMode::Reuse,
+        )?;
+        store.evict(published.action)?;
+        let path = store.inner.encoded_blob_path(content.id);
+        fs::remove_dir_all(path.parent().context("missing shard parent")?)?;
+        let store = if restart {
+            drop(store);
+            NativeStore::open(dir.path())?
+        } else {
+            assert_eq!(store.collect_garbage(1)?.logical_bytes, content.size);
+            store
+        };
+        assert_eq!(store.stats()?.pending_gc_blobs, 0);
+        let stage = store.stage(&b"data"[..])?;
+        store.publish(
+            &action("republish"),
+            &result(content),
+            vec![stage],
+            crate::ActionMode::Reuse,
+        )?;
+        assert!(path.is_file());
+    }
+    Ok(())
+}
+
+#[test]
 fn opening_a_nonempty_unowned_directory_is_rejected() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("unrelated");

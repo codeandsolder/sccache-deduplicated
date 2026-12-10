@@ -95,6 +95,7 @@ impl Integrity {
             self.pending_count
                 .store(state.pending.len(), Ordering::Relaxed);
         }
+        drop(state);
         Ok(())
     }
 
@@ -207,6 +208,7 @@ impl Integrity {
             }
             self.pending_count
                 .store(state.pending.len(), Ordering::Relaxed);
+            drop(state);
             if !all {
                 return Ok(());
             }

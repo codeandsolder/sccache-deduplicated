@@ -1049,10 +1049,10 @@ impl Inner {
         Ok(())
     }
 
-    fn unlink_blob_path(path: &Path) -> Result<bool> {
+    fn unlink_blob_path(path: &Path) -> Result<()> {
         match fs::remove_file(path) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
@@ -1232,10 +1232,18 @@ impl Inner {
         let encoded = self.physical_blob_path(id, BlobEncoding::ZstdChunks);
         // Reclaim either representation, including an alternate orphan left
         // by a failed commit. The mutation lock excludes new publication.
-        let removed_raw = Self::unlink_blob_path(&raw)?;
-        let removed_encoded = Self::unlink_blob_path(&encoded)?;
-        if removed_raw || removed_encoded {
-            File::open(encoded.parent().context("invalid blob storage path")?)?.sync_all()?;
+        Self::unlink_blob_path(&raw)?;
+        Self::unlink_blob_path(&encoded)?;
+        // Absence alone is not evidence that an earlier unlink is durable.
+        // Retrying after a failed sync must sync again before dropping the
+        // pending index entry. If the entire shard is absent, sync its parent.
+        let shard = encoded.parent().context("invalid blob storage path")?;
+        match File::open(shard) {
+            Ok(directory) => directory.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                File::open(self.root.join("blobs"))?.sync_all()?;
+            }
+            Err(error) => return Err(error.into()),
         }
         Ok(())
     }
@@ -1387,7 +1395,10 @@ impl Inner {
                     removed = true;
                 }
             }
-            if removed {
+            // A previous process may have unlinked a pending blob without
+            // successfully syncing its shard. Recovery must make those
+            // deletions durable too, even if the scan finds no orphan files.
+            if removed || !stale_layouts.is_empty() {
                 File::open(shard.path())?.sync_all()?;
             }
         }
