@@ -2,6 +2,7 @@
 //! directional shared-link observations.
 use super::ServerDetails;
 mod cost;
+pub(crate) use cost::DeliveryMix;
 mod delivery;
 use delivery::{DeliveryRates, DirectInputs, InputTraffic};
 mod exploration;
@@ -64,6 +65,8 @@ fn native_missing_inputs(
     )
 }
 
+const LOCAL_CAS_PRIOR: u64 = 128 << 20;
+
 pub struct NativeTransferPlan<'a> {
     packages: Option<&'a PackageCatalog>,
     send: DirectionSnapshot,
@@ -74,7 +77,7 @@ pub struct NativeTransferPlan<'a> {
     worker_interfaces: BTreeMap<Peer, InterfaceReport>,
     receiver: Option<&'a (ServerId, ClientDeliveryRates)>,
     remote_fraction: u64,
-    delivery_fractions: BTreeMap<ServerId, u64>,
+    delivery_fractions: BTreeMap<ServerId, DeliveryMix>,
 }
 
 const fn directional_rate(
@@ -692,26 +695,49 @@ impl<'a> NativeTransferPlan<'a> {
         self
     }
 
-    pub(super) fn with_delivery_fractions(mut self, fractions: BTreeMap<ServerId, u64>) -> Self {
+    pub(super) fn with_delivery_fractions(
+        mut self,
+        fractions: BTreeMap<ServerId, DeliveryMix>,
+    ) -> Self {
         self.delivery_fractions = fractions;
         self
     }
 
-    /// The client fetches the selected result directly from its worker.
-    /// Unknown routes use an explicit neutral prior, not a scheduler relay.
+    fn local_cas(&self, worker: Peer) -> Option<sccache::build_runtime::wire::LocalCasRates> {
+        let (requester, rates) = self.receiver?;
+        (worker.principal() == Peer::Node(*requester))
+            .then_some(rates.local_cas)
+            .flatten()
+    }
+
+    /// The same authenticated node may serve the selected result in process.
+    /// Keep that service time separate from actual peer network traffic.
     fn client_completion(&self, worker: Peer, cost: ActionCost) -> f64 {
         let Some((_, rates)) = self.receiver else {
             return 0.0;
         };
-        let fraction = match worker.principal() {
+        let prior =
+            DeliveryMix::for_candidate(self.remote_fraction, self.local_cas(worker).is_some());
+        let mix = match worker.principal() {
             Peer::Node(producer) => self
                 .delivery_fractions
                 .get(&producer)
                 .copied()
-                .unwrap_or(self.remote_fraction),
-            _ => self.remote_fraction,
+                .unwrap_or(prior),
+            _ => prior,
         };
-        let full = (u128::from(cost.result_bytes) * u128::from(fraction)).div_ceil(1_000_000);
+        let (local, remote) = if rates.local_cas.is_some() {
+            (mix.local, mix.remote)
+        } else {
+            (0, mix.remote + mix.local)
+        };
+        let bytes =
+            |fraction| (u128::from(cost.result_bytes) * u128::from(fraction)).div_ceil(1_000_000);
+        // Explicit unmeasured local prior, never an observed network path.
+        let local_rate = rates
+            .local_cas
+            .and_then(|cas| cas.read_bytes_per_second)
+            .unwrap_or(LOCAL_CAS_PRIOR);
         let direct_rate = match worker.principal() {
             Peer::Node(source) => rates
                 .peers
@@ -727,7 +753,7 @@ impl<'a> NativeTransferPlan<'a> {
                 &rates.interfaces,
             )
         });
-        transfer_seconds(full, rate)
+        transfer_seconds(bytes(remote), rate) + transfer_seconds(bytes(local), local_rate)
     }
 
     fn input_demand(
@@ -792,6 +818,7 @@ pub struct PlacementEstimate {
     missing_input_union_bytes: u128,
     input_wire_bytes: u128,
     direct_input_bytes: u128,
+    local_input_bytes: u128,
     pub(super) archive_bytes: u128,
     pub(super) inputs_ready_at: f64,
     pub(super) ready_at: f64,
@@ -856,6 +883,9 @@ pub fn native_estimate(
             rates.raw = 16 << 20;
         }
     }
+    rates.local = plan
+        .local_cas(peer)
+        .map(|local| local.write_bytes_per_second.unwrap_or(LOCAL_CAS_PRIOR));
     let direct = plan.direct_inputs.get(&peer.principal());
     let initial = pipeline::publication_forecast(forecast, requested, plan.packages, rates, direct);
     let (network, externality) = plan.input_completion(peer, initial.traffic);
@@ -887,6 +917,7 @@ pub fn native_estimate(
         missing_input_union_bytes: bytes,
         input_wire_bytes: adjusted.traffic.wire_bytes,
         direct_input_bytes: adjusted.traffic.direct_bytes,
+        local_input_bytes: adjusted.traffic.local_bytes,
         archive_bytes: adjusted.traffic.archive_bytes,
         cost: action,
         seconds: completion_seconds + externality,
@@ -1255,6 +1286,7 @@ mod tests {
         let path: NetworkPath = "10.1.0.4,198.51.100.7".parse()?;
         let caller: NetworkPath = "10.2.0.9,203.0.113.8".parse()?;
         let mut rates = ClientDeliveryRates {
+            local_cas: None,
             scheduler: Some(CachePathRate {
                 path,
                 caller_path: Some(caller),
@@ -1289,7 +1321,10 @@ mod tests {
         let receiver = (requester, rates);
         let plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, Some(&receiver));
         assert_eq!(plan.client_completion(worker(1), cost), 2.0);
-        let plan = plan.with_delivery_fractions(BTreeMap::from([(server, 250_000)]));
+        let plan = plan.with_delivery_fractions(BTreeMap::from([(
+            server,
+            DeliveryMix::for_candidate(250_000, false),
+        )]));
         assert_eq!(plan.client_completion(worker(1), cost), 0.5);
         assert_eq!(plan.client_completion(worker(2), cost), 6.25);
         let plan = plan
@@ -1303,6 +1338,39 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn only_authenticated_co_resident_node_gets_local_delivery_prior() {
+        use sccache::build_runtime::wire::LocalCasRates;
+        let network = NetworkSnapshot::default();
+        let Peer::Node(requester) = worker(1) else {
+            unreachable!()
+        };
+        let rates = ClientDeliveryRates {
+            local_cas: Some(LocalCasRates {
+                read_bytes_per_second: Some(100 << 20),
+                write_bytes_per_second: Some(200 << 20),
+            }),
+            ..ClientDeliveryRates::default()
+        };
+        let receiver = (requester, rates);
+        let plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, Some(&receiver));
+        let cost = ActionCost {
+            phase: crate::peer::placement::cost::PhaseCost::default(),
+            execution_nanoseconds: 1,
+            result_bytes: 100 << 20,
+        };
+        assert_eq!(plan.client_completion(worker(1), cost), 1.0);
+        assert_eq!(plan.client_completion(worker(2), cost), 6.25);
+        let plan = plan.with_delivery_fractions(BTreeMap::from([(
+            requester,
+            DeliveryMix {
+                local: 500_000,
+                remote: 250_000,
+            },
+        )]));
+        assert_eq!(plan.client_completion(worker(1), cost), 2.0625);
+    }
+
     #[test]
     fn scheduler_constraints_include_candidate_paths_and_interface_aliases() -> anyhow::Result<()> {
         use sccache::build_runtime::wire::{EndpointOverlap, InterfaceDirection, InterfaceTraffic};

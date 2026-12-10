@@ -2668,7 +2668,10 @@ impl NativeSessions {
             .copied()
             .try_fold(0_u64, u64::checked_add)
             .context("result size overflow")?;
-        let bytes = observation.direct_bytes;
+        let bytes = observation
+            .direct_bytes
+            .checked_add(observation.local_bytes)
+            .context("delivery size overflow")?;
         ensure!(
             bytes <= observation.selected_bytes
                 && observation.selected_bytes == selected_size

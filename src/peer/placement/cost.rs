@@ -11,6 +11,7 @@ mod bounded;
 mod checkpoint;
 mod receiver;
 pub use checkpoint::start as start_checkpoint;
+pub(crate) use receiver::DeliveryMix;
 mod history;
 mod overhead;
 pub use history::{CostBook, WorkerScope};

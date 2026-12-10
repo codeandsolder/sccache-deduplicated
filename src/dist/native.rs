@@ -655,6 +655,14 @@ impl NativeCacheClient {
 
     fn delivery_rates(&self) -> crate::build_runtime::wire::ClientDeliveryRates {
         crate::build_runtime::wire::ClientDeliveryRates {
+            #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+            local_cas: self.local_content.as_ref().map(LocalContent::rates),
+            #[cfg(not(all(
+                target_os = "linux",
+                feature = "dist-server",
+                feature = "dist-client"
+            )))]
+            local_cas: None,
             scheduler: self.path_rates().download,
             interfaces: crate::dist::cluster::interface_report(),
             uploads: self.routes.peer_upload_rates(),

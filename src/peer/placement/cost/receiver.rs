@@ -12,17 +12,44 @@ pub(super) const LIMIT: usize = 4096;
 
 pub(super) type Key = (ServerId, ServerId, ContentId);
 
+/// Fractions of the full logical output that require each service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeliveryMix {
+    pub remote: u64,
+    pub local: u64,
+}
+
+impl DeliveryMix {
+    pub(crate) const fn for_candidate(fraction: u64, local: bool) -> Self {
+        if local {
+            Self {
+                remote: 0,
+                local: fraction,
+            }
+        } else {
+            Self {
+                remote: fraction,
+                local: 0,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Sample {
     pub selected: u64,
     pub remote: u64,
+    pub local: u64,
     pub count: u64,
     pub seen: Instant,
 }
 
 impl Sample {
     pub(super) const fn valid(self) -> bool {
-        self.remote <= self.selected && self.selected <= SCALE && self.count > 0
+        self.remote <= self.selected
+            && self.local <= self.selected - self.remote
+            && self.selected <= SCALE
+            && self.count > 0
     }
 }
 
@@ -47,13 +74,17 @@ impl DeliveryHistory {
         let full = receipt.result_bytes;
         let remote = receipt.observation.direct_bytes;
         let selected = receipt.observation.selected_bytes;
-        if full == 0 || remote > selected || selected > full || full > 1 << 40 {
+        let Some(fetched) = remote.checked_add(receipt.observation.local_bytes) else {
+            return false;
+        };
+        if full == 0 || fetched > selected || selected > full || full > 1 << 40 {
             return false;
         }
         let key = (receipt.requester, receipt.worker, receipt.profile);
         let measured = Sample {
             selected: fraction(selected, full),
             remote: fraction(remote, full),
+            local: fraction(fetched, full) - fraction(remote, full),
             count: 1,
             seen: now,
         };
@@ -64,25 +95,31 @@ impl DeliveryHistory {
                 now,
                 sccache_timing::timeouts().scheduler_delivery_sample_lifetime(),
             )
-            .map_or(measured, |sample| Sample {
-                selected: smooth(sample.selected, measured.selected),
-                remote: smooth(sample.remote, measured.remote),
-                count: sample.count.saturating_add(1),
-                seen: now,
+            .map_or(measured, |sample| {
+                let selected = smooth(sample.selected, measured.selected);
+                let remote = smooth(sample.remote, measured.remote).min(selected);
+                Sample {
+                    selected,
+                    remote,
+                    local: smooth(sample.local, measured.local).min(selected - remote),
+                    count: sample.count.saturating_add(1),
+                    seen: now,
+                }
             });
         self.samples.insert(key, sample);
         true
     }
 
-    fn predict(&self, key: Key, now: Instant) -> u64 {
+    fn predict(&self, key: Key, prior: DeliveryMix, now: Instant) -> DeliveryMix {
         self.samples
             .fresh(
                 key,
                 now,
                 sccache_timing::timeouts().scheduler_delivery_sample_lifetime(),
             )
-            .map_or(SCALE, |sample| {
-                blend(SCALE, sample.remote, sample.count.min(4))
+            .map_or(prior, |sample| DeliveryMix {
+                remote: blend(prior.remote, sample.remote, sample.count.min(4)),
+                local: blend(prior.local, sample.local, sample.count.min(4)),
             })
     }
 }
@@ -94,6 +131,19 @@ impl CostBook {
         }
     }
 
+    pub(crate) fn delivery_mix(
+        &self,
+        requester: ServerId,
+        producer: ServerId,
+        profile: ContentId,
+        prior: DeliveryMix,
+        now: Instant,
+    ) -> DeliveryMix {
+        self.receivers
+            .predict((requester, producer, profile), prior, now)
+    }
+
+    #[cfg(test)]
     pub(crate) fn delivery_fraction(
         &self,
         requester: ServerId,
@@ -101,7 +151,14 @@ impl CostBook {
         profile: ContentId,
         now: Instant,
     ) -> u64 {
-        self.receivers.predict((requester, producer, profile), now)
+        let mix = self.delivery_mix(
+            requester,
+            producer,
+            profile,
+            DeliveryMix::for_candidate(SCALE, false),
+            now,
+        );
+        mix.remote + mix.local
     }
 }
 
@@ -129,6 +186,7 @@ mod tests {
             observation: ClientDeliveryObservation {
                 selected_bytes: 400,
                 direct_bytes: 200,
+                local_bytes: 0,
                 unique_blobs: 2,
                 staging_nanoseconds: 0,
             },
