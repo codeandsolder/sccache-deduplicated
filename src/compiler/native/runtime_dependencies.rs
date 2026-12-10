@@ -75,6 +75,35 @@ fn host_path(path: &BuildPath) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()))
 }
 
+/// Kernel-generated objects are resources of the execution namespace, not
+/// immutable caller files. In particular sysfs and cgroupfs report synthetic
+/// sizes and expose the caller's machine rather than the worker's machine.
+/// Classify the actual filesystem of the inode, not its spelling: bind
+/// mounts and symlinks into arbitrary directories obey the same contract.
+fn kernel_managed(path: &Path) -> Result<bool> {
+    use rustix::fs::{Mode, OFlags, fstatfs, open};
+    let descriptor = open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let filesystem = fstatfs(&descriptor)?.f_type;
+    Ok(matches!(
+        filesystem,
+        libc::PROC_SUPER_MAGIC
+            | libc::SYSFS_MAGIC
+            | libc::CGROUP_SUPER_MAGIC
+            | libc::CGROUP2_SUPER_MAGIC
+            | libc::DEVPTS_SUPER_MAGIC
+            | libc::DEBUGFS_MAGIC
+            | libc::TRACEFS_MAGIC
+            | libc::SECURITYFS_MAGIC
+            | libc::SELINUX_MAGIC
+            | libc::BPF_FS_MAGIC
+            | libc::NSFS_MAGIC
+    ))
+}
+
 /// All declared source and toolchain relocations participate. If two
 /// physical roots claim the same logical name, neither is silently chosen.
 struct Coordinates<'a>(&'a [PathLayout]);
@@ -212,6 +241,7 @@ impl<'a> Capture<'a> {
             return Ok(Candidate::Private);
         }
         let mut found = None;
+        let mut kernel_resource = false;
         for physical in candidates {
             let metadata = match fs::symlink_metadata(&physical) {
                 Ok(metadata) => metadata,
@@ -221,6 +251,12 @@ impl<'a> Capture<'a> {
                         .with_context(|| format!("runtime caller path {}", physical.display()));
                 }
             };
+            if kernel_managed(&physical)
+                .with_context(|| format!("classify runtime caller path {}", physical.display()))?
+            {
+                kernel_resource = true;
+                continue;
+            }
             let kind = if metadata.is_dir() {
                 PathKind::Directory
             } else if metadata.is_file() {
@@ -260,7 +296,11 @@ impl<'a> Capture<'a> {
                 });
             }
         }
-        Ok(found.unwrap_or(Candidate::Absent))
+        Ok(found.unwrap_or(if kernel_resource {
+            Candidate::Private
+        } else {
+            Candidate::Absent
+        }))
     }
 
     fn names(&self, path: &BuildPath) -> Result<Vec<Vec<u8>>> {
@@ -269,6 +309,21 @@ impl<'a> Capture<'a> {
         }
         let mut names = BTreeSet::new();
         for physical in self.coordinates.candidates(host_path(path)) {
+            match kernel_managed(&physical) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error)
+                    if error.downcast_ref::<rustix::io::Errno>()
+                        == Some(&rustix::io::Errno::NOENT) =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("classify runtime caller directory {}", physical.display())
+                    });
+                }
+            }
             let entries = match fs::read_dir(&physical) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -390,7 +445,7 @@ pub(super) fn resolve(
                 .witnesses
                 .iter()
                 .filter_map(|(path, candidate)| match candidate {
-                    Candidate::Present { .. } => Some(path),
+                    Candidate::Present { .. } => Some(host_path(path)),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -401,7 +456,8 @@ pub(super) fn resolve(
             capture
                 .witnesses
                 .iter()
-                .filter_map(|(path, candidate)| (*candidate == Candidate::Absent).then_some(path))
+                .filter_map(|(path, candidate)| (*candidate == Candidate::Absent)
+                    .then_some(host_path(path)))
                 .collect::<Vec<_>>()
         );
     }
@@ -434,5 +490,25 @@ pub(super) fn resolve(
             Ok(DependencyDecision::Retry)
         }
         Validation::Verified(evidence) => Ok(DependencyDecision::Verified(evidence)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn caller_kernel_resources_are_not_snapshot_inputs() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let ordinary = directory.path().join("cgroup.controllers");
+        fs::write(&ordinary, b"ordinary project data")?;
+        assert!(!kernel_managed(directory.path())?);
+        assert!(!kernel_managed(&ordinary)?);
+        assert!(kernel_managed(Path::new("/proc"))?);
+        let alias = directory.path().join("alias");
+        std::os::unix::fs::symlink("/proc", &alias)?;
+        // The ordinary filesystem owns this link; traversal of its target
+        // is separately classified. Do not lose caller alias dependencies.
+        assert!(!kernel_managed(&alias)?);
+        Ok(())
     }
 }
