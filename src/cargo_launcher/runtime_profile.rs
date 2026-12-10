@@ -364,10 +364,11 @@ pub(super) fn directory_queries(args: &[OsString]) -> Result<Option<DirectoryQue
     }))
 }
 
-/// A compile-only test command can publish executable paths in its output.
-/// Unlike ordinary cargo build, the reported harnesses live in build-dir,
-/// not target-dir. Their ownership must survive launcher exit.
-pub(super) fn publishes_inventory(args: &[OsString]) -> bool {
+/// Compile-only test commands publish executable paths in build-dir.
+/// Prebuilt Nextest commands consume caller-owned paths without compiling.
+/// Neither should create a disposable intermediate lease.
+#[cfg(feature = "dist-client")]
+pub(super) fn uses_persistent_paths(args: &[OsString]) -> bool {
     let Some(command) = command_index(args) else {
         return false;
     };
@@ -376,13 +377,13 @@ pub(super) fn publishes_inventory(args: &[OsString]) -> bool {
     };
     match args[command].to_str() {
         Some("test" | "t" | "bench") => selected.no_run,
-        Some("nextest") if selected.reused_binaries.is_none() => {
-            match nextest_command(args, command) {
-                Some("list") => true,
-                Some("run" | "r" | "bench" | "b") => selected.no_run,
-                _ => false,
+        Some("nextest") => match nextest_command(args, command) {
+            Some("list") => true,
+            Some("run" | "r" | "bench" | "b") => {
+                selected.no_run || selected.reused_binaries.is_some()
             }
-        }
+            _ => false,
+        },
         _ => false,
     }
 }

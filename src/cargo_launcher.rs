@@ -544,7 +544,7 @@ fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
             );
         }
         if env::var_os("CARGO_BUILD_BUILD_DIR").is_some()
-            || runtime_profile::publishes_inventory(&args)
+            || runtime_profile::uses_persistent_paths(&args)
         {
             // Caller-owned retention and exported inventories use durable
             // publication scopes. Execution always owns its complete lease.

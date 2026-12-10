@@ -59,6 +59,10 @@ fn child_is_ours() {
 }
 "#,
         )?;
+        fs::write(
+            workspace.join("tests/archive.rs"),
+            "#[test] fn archived_test_runs() { assert_eq!(2 + 2, 4); }",
+        )?;
         Ok(Self {
             root,
             service,
@@ -311,12 +315,48 @@ fn retained_cargo_execution_owns_final_target_and_fingerprints() -> Result<()> {
     let inventory = fixture.nextest_inventory(&exported_target)?;
     let mut prebuilt = fixture.command(&fixture.workspace, &["nextest", "run"], None)?;
     // Nextest rejects compilation options alongside reused binaries metadata.
-    prebuilt.arg("--binaries-metadata").arg(inventory);
+    prebuilt
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .arg("--binaries-metadata")
+        .arg(inventory);
     fixture.race(
         "nextest-export",
         prebuilt,
         Some(&Fixture::binary(&exported_target)),
     )?;
+    // Archive creation consumes fresh artifacts, but publishes only its
+    // self-contained archive. It must not replace the other workspace's
+    // durable public binary, and a later archive-only run must succeed.
+    let archive = root.join("tests.tar.zst");
+    let output = fixture
+        .command(
+            &fixture.workspace,
+            &["nextest", "archive", "--test", "archive", "--offline"],
+            Some(&fixture.public),
+        )?
+        .arg("--archive-file")
+        .arg(&archive)
+        .output()?;
+    ensure!(
+        output.status.success() && archive.is_file(),
+        "archive failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let public = Command::new(Fixture::binary(&fixture.public)).output()?;
+    assert!(public.status.success());
+    assert_eq!(public.stdout, b"b\n");
+    let output = fixture
+        .command(&fixture.workspace, &["nextest", "run"], None)?
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .arg("--archive-file")
+        .arg(archive)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "archive execution failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("archived_test_runs"));
     assert_eq!(service.stats()?.dist_errors, 0);
     service.stop()?;
     fleet.finish()?;
