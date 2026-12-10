@@ -38,6 +38,18 @@ impl Evidence {
     }
 }
 
+/// A device-bound socket pool must not outlive the identity of the
+/// interface selected for its local source. Names can change and a deleted
+/// device can be recreated with the same name but a new kernel index.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(in crate::dist) struct Binding {
+    pub name: String,
+    pub index: u32,
+    // Returning to a previously used device is still a new binding after
+    // an observed disappearance or reassignment.
+    pub generation: u64,
+}
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -102,7 +114,7 @@ pub(in crate::dist) const fn extend_bound_routes(
 ) {
 }
 #[cfg(not(target_os = "linux"))]
-pub(in crate::dist) fn binding(_: std::net::IpAddr) -> Option<String> {
+pub(in crate::dist) fn binding(_: std::net::IpAddr) -> Option<Binding> {
     None
 }
 

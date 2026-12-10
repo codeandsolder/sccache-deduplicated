@@ -38,7 +38,11 @@ impl ResponseBudget {
         Self { remaining }
     }
 
-    fn charge(&mut self, bytes: u64) -> Result<()> {
+    pub(super) const fn remaining_bytes(&self) -> u64 {
+        self.remaining
+    }
+
+    pub(super) fn charge(&mut self, bytes: u64) -> Result<()> {
         let Some(remaining) = self.remaining.checked_sub(bytes) else {
             self.remaining = 0;
             anyhow::bail!("compiler response expansion exceeds metadata budget");

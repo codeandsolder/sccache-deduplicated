@@ -31,6 +31,69 @@ use crate::{
 // route/credential scoped, with bounded idle time and route count.
 const IDLE_CONNECTIONS_PER_ROUTE: usize = 8;
 
+// Bound actual outbound handshakes, while preserving capacity for
+// operations with a caller waiting for the result.
+static MESH_DIALS: DialBudget = DialBudget::new(16, 12);
+
+/// Whether a mesh connection serves a waiting operation or proactive discovery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MeshDialPurpose {
+    Active,
+    Background,
+}
+
+struct DialBudget {
+    total: tokio::sync::Semaphore,
+    background: tokio::sync::Semaphore,
+}
+
+struct DialPermit<'a> {
+    _total: tokio::sync::SemaphorePermit<'a>,
+    _background: Option<tokio::sync::SemaphorePermit<'a>>,
+}
+
+impl DialBudget {
+    const fn new(total: usize, background: usize) -> Self {
+        Self {
+            total: tokio::sync::Semaphore::const_new(total),
+            background: tokio::sync::Semaphore::const_new(background),
+        }
+    }
+
+    async fn acquire(&self, demand: &tokio::sync::watch::Sender<usize>) -> Result<DialPermit<'_>> {
+        let mut active = demand.subscribe();
+        // An active waiter can promote the existing single-flight owner
+        // rather than queueing behind its speculative admission request.
+        let background = tokio::select! {
+            biased;
+            result = active.wait_for(|count| *count != 0) => {
+                drop(result?);
+                None
+            }
+            permit = self.background.acquire() => Some(permit?),
+        };
+        Ok(DialPermit {
+            _total: self.total.acquire().await?,
+            _background: background,
+        })
+    }
+}
+
+struct ActiveDial<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl<'a> ActiveDial<'a> {
+    fn new(demand: &'a tokio::sync::watch::Sender<usize>) -> Self {
+        demand.send_modify(|count| *count += 1);
+        Self(demand)
+    }
+}
+
+impl Drop for ActiveDial<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
 /// A pooled HTTPS connection path to one specific cluster service.
 pub struct ClusterHttpClient {
     client: wreq::Client,
@@ -46,6 +109,7 @@ struct MeshConnector {
     source: Option<IpAddr>,
     expires: SystemTime,
     dial: tokio::sync::Mutex<()>,
+    active_dials: tokio::sync::watch::Sender<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -151,6 +215,7 @@ impl ClusterHttpClient {
                 source: source.map(|(ip, _)| ip),
                 expires: credentials.expires,
                 dial: tokio::sync::Mutex::new(()),
+                active_dials: tokio::sync::watch::channel(0).0,
             }),
         };
         Ok(Self {
@@ -164,6 +229,22 @@ impl ClusterHttpClient {
     /// # Errors
     /// Returns an error if the route is unreachable or authentication fails.
     pub async fn mesh_link(&self) -> Result<Arc<Link>> {
+        self.mesh_link_for(MeshDialPurpose::Active).await
+    }
+
+    /// Reuse or establish a mesh link under the specified admission policy.
+    ///
+    /// # Errors
+    /// The route is unreachable or authentication fails.
+    pub async fn mesh_link_for(&self, purpose: MeshDialPurpose) -> Result<Arc<Link>> {
+        self.mesh_link_with_budget(&MESH_DIALS, purpose).await
+    }
+
+    async fn mesh_link_with_budget(
+        &self,
+        budget: &DialBudget,
+        purpose: MeshDialPurpose,
+    ) -> Result<Arc<Link>> {
         let connector = self
             .mesh
             .as_ref()
@@ -179,15 +260,25 @@ impl ClusterHttpClient {
         if let Some(link) = find() {
             return Ok(link);
         }
+        let _active =
+            (purpose == MeshDialPurpose::Active).then(|| ActiveDial::new(&connector.active_dials));
         let _dial = connector.dial.lock().await;
         if let Some(link) = find() {
             return Ok(link);
         }
-        tokio::time::timeout(
+        let permit = budget.acquire(&connector.active_dials).await?;
+        // Another interface, including an inbound connection, may have
+        // installed this exact link while admission was queued.
+        if let Some(link) = find() {
+            return Ok(link);
+        }
+        let result = tokio::time::timeout(
             connector.mesh.policy.handshake,
             self.connect_mesh(connector),
         )
-        .await?
+        .await;
+        drop(permit);
+        result?
     }
 
     async fn connect_mesh(&self, connector: &MeshConnector) -> Result<Arc<Link>> {
@@ -611,6 +702,115 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             assert_eq!(server.accepted.load(Ordering::Relaxed), BATCH_WIDTH);
         }
+        Ok(())
+    }
+
+    fn dial_test_credentials(
+        directory: &std::path::Path,
+        server: &Server,
+    ) -> Result<TlsCredentials> {
+        let identity = Identity::open(&directory.join("dial-client.pem"))?;
+        let (leaf, role) = server
+            .enrollment
+            .authority()
+            .enroll(&EnrollmentRequest::new(&identity)?, |_| Some(Role::Node))?
+            .into_certificate()?;
+        TlsCredentials::new(identity, leaf, server.ca.clone(), role)
+    }
+
+    #[tokio::test]
+    async fn duplicate_waiters_cannot_starve_an_independent_handshake() -> Result<()> {
+        use std::time::Duration;
+        let directory = tempfile::tempdir()?;
+        let server = server(directory.path(), false).await?;
+        let credentials = dial_test_credentials(directory.path(), &server)?;
+        let budget = Arc::new(DialBudget::new(2, 1));
+        // A real socket accepts the TCP connection but never answers TLS.
+        let blackhole = TcpListener::bind("127.0.0.1:0").await?;
+        let stalled = Arc::new(ClusterHttpClient::new(
+            &credentials,
+            server.id,
+            Role::Scheduler,
+            blackhole.local_addr()?,
+        )?);
+        let first = tokio::spawn({
+            let stalled = Arc::clone(&stalled);
+            let budget = Arc::clone(&budget);
+            async move {
+                stalled
+                    .mesh_link_with_budget(&budget, MeshDialPurpose::Active)
+                    .await
+            }
+        });
+        let (socket, _) =
+            tokio::time::timeout(Duration::from_secs(2), blackhole.accept()).await??;
+        let duplicate = stalled.mesh_link_with_budget(&budget, MeshDialPurpose::Active);
+        tokio::pin!(duplicate);
+        assert!(futures::poll!(&mut duplicate).is_pending());
+
+        // The second caller waits for the first route's mutex, rather
+        // than consuming the last physical handshake slot.
+        let healthy =
+            ClusterHttpClient::new(&credentials, server.id, Role::Scheduler, server.address)?;
+        let link = tokio::time::timeout(
+            Duration::from_secs(2),
+            healthy.mesh_link_with_budget(&budget, MeshDialPurpose::Active),
+        )
+        .await??;
+        assert!(!link.closed());
+        first.abort();
+        assert!(first.await.is_err_and(|error| error.is_cancelled()));
+        drop(socket);
+        drop(healthy);
+        drop(server);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_request_promotes_queued_background_dial() -> Result<()> {
+        use std::time::Duration;
+        let directory = tempfile::tempdir()?;
+        let server = server(directory.path(), false).await?;
+        let credentials = dial_test_credentials(directory.path(), &server)?;
+        let budget = Arc::new(DialBudget::new(2, 1));
+        let blackhole = TcpListener::bind("127.0.0.1:0").await?;
+        let stalled = ClusterHttpClient::new(
+            &credentials,
+            server.id,
+            Role::Scheduler,
+            blackhole.local_addr()?,
+        )?;
+        let first = tokio::spawn({
+            let budget = Arc::clone(&budget);
+            async move {
+                stalled
+                    .mesh_link_with_budget(&budget, MeshDialPurpose::Background)
+                    .await
+            }
+        });
+        let (socket, _) =
+            tokio::time::timeout(Duration::from_secs(2), blackhole.accept()).await??;
+        let healthy =
+            ClusterHttpClient::new(&credentials, server.id, Role::Scheduler, server.address)?;
+        // Background capacity is exhausted. This route owns its dial mutex,
+        // waiting for speculative admission. An active caller must promote
+        // that very attempt into reserved capacity, not wait behind it.
+        let background = healthy.mesh_link_with_budget(&budget, MeshDialPurpose::Background);
+        tokio::pin!(background);
+        assert!(futures::poll!(&mut background).is_pending());
+        let (first_link, active_link) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(
+                &mut background,
+                healthy.mesh_link_with_budget(&budget, MeshDialPurpose::Active),
+            )
+        })
+        .await??;
+        assert!(Arc::ptr_eq(&first_link, &active_link));
+        assert!(!active_link.closed());
+        first.abort();
+        assert!(first.await.is_err_and(|error| error.is_cancelled()));
+        drop(socket);
+        drop(server);
         Ok(())
     }
 

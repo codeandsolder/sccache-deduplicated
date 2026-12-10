@@ -41,7 +41,7 @@ use super::{
 mod client;
 mod idle_write;
 mod mesh_upgrade;
-pub use client::{ClusterHttpClient, EnrollmentClient};
+pub use client::{ClusterHttpClient, EnrollmentClient, MeshDialPurpose};
 
 pub const PATH_HEADER: &str = "x-sccache-network-path";
 

@@ -19,7 +19,7 @@ use sccache_cluster_identity::{
 
 pub use super::cluster_routes::Route;
 use super::cluster_routes::{
-    ConnectionPath, MeasuredReader, PROBE_PATH, Probe, RouteBook, Transfer,
+    ConnectionPath, MeasuredReader, PROBE_PATH, Probe, RouteBook, Transfer, interface,
 };
 use sccache_peer_identity::RouteSet;
 
@@ -86,11 +86,13 @@ pub fn open_peer(
     Ok(Arc::new(peer))
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct PathKey {
     peer: PeerId,
     role: Role,
     address: Route,
+    // A source address may survive a device rename, move or recreation.
+    binding: Option<interface::Binding>,
     // The slot owns this exact Arc, so its address cannot be recycled while
     // the key is resident. A stale renewal snapshot cannot replace a newer pool.
     credential_generation: usize,
@@ -513,9 +515,8 @@ impl ClusterRoutes {
         let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
         let keys = paths
             .iter()
-            .filter_map(|(key, _)| {
-                (key.peer == peer && key.role == role && key.address == address).then_some(*key)
-            })
+            .filter(|(key, _)| key.peer == peer && key.role == role && key.address == address)
+            .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         let retired = keys
             .iter()
@@ -542,12 +543,14 @@ impl ClusterRoutes {
         peer: PeerId,
         role: Role,
         address: Route,
+        binding: Option<interface::Binding>,
         credentials: Arc<TlsCredentials>,
     ) -> Result<Arc<TransportPath>> {
         let key = PathKey {
             peer,
             role,
             address,
+            binding,
             credential_generation: Arc::as_ptr(&credentials).addr(),
         };
         let mut paths = self
@@ -673,19 +676,34 @@ impl ClusterRoutes {
         role: Role,
         address: Route,
     ) -> Result<Arc<ClusterHttpClient>> {
-        let path = self.path_slot(peer, role, address, (self.current)()?)?;
+        let binding = address.source.and_then(interface::binding);
+        self.endpoint_with_binding(peer, role, address, binding.as_ref())
+    }
+
+    fn endpoint_with_binding(
+        &self,
+        peer: PeerId,
+        role: Role,
+        address: Route,
+        binding: Option<&interface::Binding>,
+    ) -> Result<Arc<ClusterHttpClient>> {
+        // Use the same immutable topology observation for both indexing and
+        // constructing the client. A concurrent topology refresh cannot
+        // publish a different device under the old path key.
+        let path = self.path_slot(peer, role, address, binding.cloned(), (self.current)()?)?;
         path.client(|credentials| {
-            let binding = address.binding();
-            match binding.as_ref() {
-                Some((ip, name)) => ClusterHttpClient::new_bound(
-                    credentials,
-                    peer,
-                    role,
-                    address.address,
-                    (*ip, name.as_deref()),
-                ),
-                None => ClusterHttpClient::new(credentials, peer, role, address.address),
-            }
+            address.source.map_or_else(
+                || ClusterHttpClient::new(credentials, peer, role, address.address),
+                |ip| {
+                    ClusterHttpClient::new_bound(
+                        credentials,
+                        peer,
+                        role,
+                        address.address,
+                        (ip, binding.map(|device| device.name.as_str())),
+                    )
+                },
+            )
         })
     }
 }
@@ -735,7 +753,7 @@ mod tests {
         renewed.persist(&after)?;
         assert_ne!(std::fs::read(&before)?, std::fs::read(&after)?);
         for (credentials, expected) in [(Arc::clone(&old), before), (Arc::clone(&renewed), after)] {
-            let slot = pool.path_slot(peer, Role::Node, route, credentials)?;
+            let slot = pool.path_slot(peer, Role::Node, route, None, credentials)?;
             let initialized = expected.with_extension("observed");
             slot.client(|actual| {
                 actual.persist(&initialized)?;
@@ -746,9 +764,55 @@ mod tests {
         // A stale request racing renewal must not rebuild either pool or
         // replace the renewed credentials with its older certificate.
         for credentials in [old, renewed] {
-            pool.path_slot(peer, Role::Node, route, credentials)?
+            pool.path_slot(peer, Role::Node, route, None, credentials)?
                 .client(|_| anyhow::bail!("live credential pool was rebuilt"))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_source_moves_to_new_device_without_reusing_old_client() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+        let credential = credentials(&ca, &directory.path().join("key.pem"))?;
+        let peer = credential.id()?;
+        let pool = ClusterRoutes::new(move || Ok(Arc::clone(&credential)));
+        let destination = "192.0.2.99:1234".parse()?;
+        let bound = Route {
+            address: destination,
+            source: Some("192.0.2.10".parse()?),
+        };
+        let unbound = Route::unbound(destination);
+        let unrelated = pool.endpoint(peer, Role::Node, unbound)?;
+        let device = |name: &str, index, generation| {
+            Some(interface::Binding {
+                name: name.into(),
+                index,
+                generation,
+            })
+        };
+        let endpoint = |binding: Option<interface::Binding>| {
+            pool.endpoint_with_binding(peer, Role::Node, bound, binding.as_ref())
+        };
+        let original = endpoint(device("eth0", 3, 1))?;
+        assert!(Arc::ptr_eq(&original, &endpoint(device("eth0", 3, 1))?));
+        let renamed = endpoint(device("lan0", 3, 2))?;
+        assert!(!Arc::ptr_eq(&original, &renamed));
+        let recreated = endpoint(device("lan0", 9, 3))?;
+        assert!(!Arc::ptr_eq(&renamed, &recreated));
+        let no_device = endpoint(None)?;
+        assert!(!Arc::ptr_eq(&recreated, &no_device));
+        assert!(Arc::ptr_eq(&no_device, &endpoint(None)?));
+        assert!(Arc::ptr_eq(&recreated, &endpoint(device("lan0", 9, 3))?));
+        // Returning to the original interface must not revive its stale
+        // connection pool. In-flight users still own their old transport.
+        let returned = endpoint(device("eth0", 3, 4))?;
+        assert!(!Arc::ptr_eq(&original, &returned));
+        assert!(Arc::ptr_eq(&returned, &endpoint(device("eth0", 3, 4))?));
+        assert!(Arc::ptr_eq(
+            &unrelated,
+            &pool.endpoint(peer, Role::Node, unbound)?
+        ));
         Ok(())
     }
 
@@ -765,6 +829,7 @@ mod tests {
                 peer,
                 Role::Node,
                 Route::unbound(([127, 0, 0, 1], port).into()),
+                None,
                 Arc::clone(&credential),
             )
         };
@@ -902,6 +967,7 @@ mod tests {
             peer,
             Role::Node,
             Route::unbound(([127, 0, 0, 1], 1234).into()),
+            None,
             credential,
         )?;
         let guard = blocked
