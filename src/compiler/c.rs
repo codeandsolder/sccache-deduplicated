@@ -530,10 +530,13 @@ fn direct_native_target_flags(
     native_args: &[OsString],
 ) -> Result<DirectTargetState> {
     let mut resolved = DirectTargetState::default();
-    for line in stderr.lines() {
-        let Some(args) = shlex::split(line) else {
+    for record in super::driver_transcript::records(stderr.as_bytes()) {
+        let record = record?;
+        if record.kind != super::driver_transcript::RecordKind::Stage {
             continue;
-        };
+        }
+        let line = std::str::from_utf8(record.bytes)?;
+        let args = shlex::split(line).context("unparseable compiler stage")?;
         let Some(program) = args.first() else {
             continue;
         };
@@ -1063,14 +1066,26 @@ where
         .envs(env_vars.to_vec())
         .current_dir(cwd);
     let output = run_input_output(cmd, Some(Vec::new())).await?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let driver_line = stderr
-        .lines()
-        .find(|line| {
-            shlex::split(line)
-                .is_some_and(|args| args.iter().any(|arg| is_native_driver_frontend(arg)))
-        })
-        .context("compiler did not expose a native CPU frontend expansion")?;
+    let mut driver_line = None;
+    for record in super::driver_transcript::records(&output.stderr) {
+        let record = record?;
+        if record.kind != super::driver_transcript::RecordKind::Stage {
+            continue;
+        }
+        let line = std::str::from_utf8(record.bytes)?;
+        let args = shlex::split(line).context("unparseable compiler stage")?;
+        if args
+            .first()
+            .is_some_and(|arg| is_native_driver_frontend(arg))
+            || args
+                .get(1)
+                .is_some_and(|arg| matches!(arg.as_str(), "-cc1" | "-cc1as"))
+        {
+            driver_line.get_or_insert(line);
+        }
+    }
+    let driver_line =
+        driver_line.context("compiler did not expose a native CPU frontend expansion")?;
     let flags = native_driver_replacement(driver_line, kind, &native_args)?;
     // The resolved effective CPU switches are the input. Driver transcript
     // paths, including -fdebug-compilation-dir, are not CPU information.
@@ -1285,13 +1300,52 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
     fn assembler_digest(&self) -> Option<ContentId> {
         None
     }
-    /// Determine whether `arguments` are supported by this compiler.
-    fn parse_arguments(
+    /// Capture the effective driver argv once, before choosing a planner.
+    ///
+    /// # Errors
+    /// Returns an error when the compiler response-file closure cannot be
+    /// read or interpreted with its established dialect.
+    fn prepare_arguments<'a>(
+        &self,
+        arguments: &'a [OsString],
+        cwd: &Path,
+    ) -> Result<Cow<'a, [OsString]>> {
+        use super::response_files::{Dialect, expand_driver_arguments};
+        if !arguments
+            .iter()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"@") && arg.len() > 1)
+        {
+            return Ok(Cow::Borrowed(arguments));
+        }
+        let dialect = match self.kind() {
+            CCompilerKind::Gcc => Dialect::gcc(self.version().as_deref()),
+            CCompilerKind::Clang => Dialect::clang(arguments, false),
+            _ => return Ok(Cow::Borrowed(arguments)),
+        };
+        expand_driver_arguments(arguments, cwd, dialect)
+    }
+
+    /// Parse the same argument snapshot that the driver planner will execute.
+    fn parse_prepared_arguments(
         &self,
         arguments: &[OsString],
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments>;
+
+    #[cfg(test)]
+    fn parse_arguments(
+        &self,
+        arguments: &[OsString],
+        cwd: &Path,
+        env_vars: &[(OsString, OsString)],
+    ) -> CompilerArguments<ParsedArguments> {
+        let arguments = match self.prepare_arguments(arguments, cwd) {
+            Ok(arguments) => arguments,
+            Err(error) => return CompilerArguments::CannotCache("@", Some(error.to_string())),
+        };
+        self.parse_prepared_arguments(&arguments, cwd, env_vars)
+    }
     /// Clang-CL's include-report prefix, when native source replay is supported.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn clang_cl_includes_prefix(&self) -> Option<&str> {
@@ -1568,18 +1622,15 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
 // actual selected assembler on the worker, but discover the output contract
 // from its stages rather than assuming every -c invocation produces an object.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn assembler_information_query(arguments: &[OsString], cwd: &Path) -> bool {
+fn assembler_information_query(arguments: &[OsString]) -> bool {
     use super::{
         args::{ArgsIter, Argument},
         clang,
         gcc::{self, ArgData},
     };
     let mut forwarded = Vec::new();
-    for arg in ArgsIter::new(
-        gcc::ExpandIncludeFile::new(cwd, arguments),
-        (gcc::ARGS, clang::ARGS),
-    )
-    .with_double_dashes()
+    for arg in
+        ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes()
     {
         let Ok(arg) = arg else { return false };
         match arg {
@@ -1606,10 +1657,7 @@ fn assembler_information_query(arguments: &[OsString], cwd: &Path) -> bool {
 #[test]
 fn forwarded_assembler_queries_distinguish_operands() {
     let query = |args: &[&str]| {
-        assembler_information_query(
-            &args.iter().map(OsString::from).collect::<Vec<_>>(),
-            Path::new("."),
-        )
+        assembler_information_query(&args.iter().map(OsString::from).collect::<Vec<_>>())
     };
     assert!(query(&["-Wa,--version", "-c", "probe.S"]));
     assert!(query(&["-Xassembler", "--help", "-c", "probe.S"]));
@@ -1628,7 +1676,7 @@ fn forwarded_assembler_queries_distinguish_operands() {
 /// Actions whose original driver phase, output naming or positional language
 /// semantics cannot be represented by the single-object compiler contract.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
+fn requires_exact_driver(arguments: &[OsString]) -> bool {
     use super::{
         args::{ArgsIter, Argument},
         clang,
@@ -1637,11 +1685,8 @@ fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
     let mut inputs = 0;
     let mut architecture = None;
     let mut implicit_language = true;
-    for arg in ArgsIter::new(
-        gcc::ExpandIncludeFile::new(cwd, arguments),
-        (gcc::ARGS, clang::ARGS),
-    )
-    .with_double_dashes()
+    for arg in
+        ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes()
     {
         let Ok(arg) = arg else { return false };
         match &arg {
@@ -1709,13 +1754,36 @@ fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
 
 #[cfg(all(test, feature = "dist-client", target_os = "linux"))]
 #[test]
-fn exact_driver_routes_phase_and_stream_operands() {
-    let exact = |args: &[&str]| {
-        requires_exact_driver(
-            &args.iter().map(OsString::from).collect::<Vec<_>>(),
-            Path::new("."),
-        )
+fn prepared_response_snapshot_survives_source_removal_and_keeps_driver_dialect() -> Result<()> {
+    use super::gcc::Gcc;
+    let directory = tempfile::tempdir()?;
+    let cwd = directory.path();
+    let response = cwd.join("args.rsp");
+    fs::write(&response, br"-c '-DVALUE=c\d' sample.c -o result.o")?;
+    let raw = [OsString::from("@args.rsp")];
+    let compiler = Gcc {
+        gplusplus: false,
+        version: Some("16.2.1".into()),
+        assembler_digest: None,
     };
+    let prepared = compiler.prepare_arguments(&raw, cwd)?;
+    fs::remove_file(response)?;
+    let CompilerArguments::Ok(parsed) = compiler.parse_prepared_arguments(&prepared, cwd, &[])
+    else {
+        bail!("prepared GCC invocation was not parsed");
+    };
+    assert_eq!(parsed.preprocessor_args, [OsString::from(r"-DVALUE=c\d")]);
+    assert_eq!(parsed.outputs["obj"].path, Path::new("result.o"));
+    assert!(!requires_exact_driver(&prepared));
+    assert!(!assembler_information_query(&prepared));
+    Ok(())
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn exact_driver_routes_phase_and_stream_operands() {
+    let exact =
+        |args: &[&str]| requires_exact_driver(&args.iter().map(OsString::from).collect::<Vec<_>>());
     for args in [
         &["-c", "-o", "-", "probe.c"][..],
         &["-S", "-c", "probe.c"],
@@ -1753,16 +1821,23 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
         if is_driver_query(kind, arguments) {
             return CompilerArguments::NotCompilation;
         }
-        let parsed = self.compiler.parse_arguments(arguments, cwd, env_vars);
+        let prepared = match self.compiler.prepare_arguments(arguments, cwd) {
+            Ok(arguments) => arguments,
+            Err(error) => return CompilerArguments::CannotCache("@", Some(error.to_string())),
+        };
+        let arguments = prepared.as_ref();
+        let parsed = self
+            .compiler
+            .parse_prepared_arguments(arguments, cwd, env_vars);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if matches!(
             self.compiler.kind(),
             CCompilerKind::Gcc | CCompilerKind::Clang
         ) && (self.script_driver
             || matches!(parsed, CompilerArguments::NotCompilation)
-            || super::native::direct_link::requires_auxiliary_driver(arguments, cwd)
-            || assembler_information_query(arguments, cwd)
-            || requires_exact_driver(arguments, cwd)
+            || super::native::direct_link::requires_auxiliary_driver(arguments)
+            || assembler_information_query(arguments)
+            || requires_exact_driver(arguments)
             || matches!(&parsed, CompilerArguments::Ok(args) if
                     matches!(args.language, Language::Assembler | Language::AssemblerToPreprocess)
                         && args.common_args.iter().any(|arg| is_native_codegen_arg(arg))))
@@ -1771,7 +1846,6 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                 self.executable.clone(),
                 arguments,
                 self.compiler.plusplus(),
-                cwd,
                 kind,
             )));
         }
@@ -2024,6 +2098,9 @@ where
                 &parsed_args,
             )
         };
+        let source_projection_required = canonical_native
+            .as_ref()
+            .is_some_and(NativeSourcePaths::requires_projection);
         if let Some(paths) = &canonical_native {
             parsed_args.common_args.extend(paths.compiler_options());
         }
@@ -2146,7 +2223,8 @@ where
                     | Language::GenericHeader
                     | Language::ObjectiveCHeader
                     | Language::ObjectiveCxxHeader
-            ) || (null_input && parsed_args.language == Language::AssemblerToPreprocess));
+            ) || ((null_input || source_projection_required)
+                && parsed_args.language == Language::AssemblerToPreprocess));
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_source = false;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -2538,7 +2616,6 @@ where
                 self.executable.clone(),
                 &self.original_arguments,
                 self.compiler.plusplus(),
-                &cwd,
                 self.compiler.kind(),
             );
             <super::native::direct_link::LinkHasher as CompilerHasher<T>>::set_stdin(
@@ -2760,9 +2837,9 @@ where
         // hash of normalized source paths. Reuse the same compiler-qualified
         // projection for ordinary relocatable objects and serialized IR.
         let projection = if (gcov_candidate
-            || (relocate_native_object
-                && (!super::canonical_native::serialized_compiler_paths(&parsed_args)
-                    || super::canonical_native::serialized_ir(&parsed_args))))
+            || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args))
+            || ((relocate_native_object || (source_projection_required && relocate_split_dwarf))
+                && !super::canonical_native::serialized_compiler_paths(&parsed_args)))
             && self.stdin.is_none()
             && !super::canonical_native::observes_invocation(&parsed_args)
             && !super::canonical_native::assembly_observes_coordinates(
@@ -2877,7 +2954,8 @@ where
         // deterministic backend options, but cannot alias these receipts.
         let exact_source_coordinates = native_identity
             && (((super::canonical_native::serialized_compiler_paths(&parsed_args)
-                || gcov_candidate)
+                || gcov_candidate
+                || source_projection_required)
                 && !projected)
                 || (canonical_native.is_some()
                     && super::canonical_native::assembly_observes_coordinates(
@@ -2935,7 +3013,8 @@ where
             SourceReplay {
                 paths,
                 stdin: self.stdin.clone(),
-                prefix_maps: projection.is_none().then_some(prefix_maps),
+                prefix_maps: (projection.is_none() && !source_projection_required)
+                    .then_some(prefix_maps),
                 projection,
             }
         });
@@ -4564,7 +4643,9 @@ impl CToolchainPackager {
         )?;
         if self.kind == CCompilerKind::Gcc {
             let frontend = match language {
-                Language::Assembler | Language::AssemblerToPreprocess => None,
+                // Raw assembly bypasses the frontend; assembly-with-cpp
+                // actually executes cc1 during preprocessing and replay.
+                Language::Assembler => None,
                 Language::Cxx
                 | Language::CxxHeader
                 | Language::CxxPreprocessed
@@ -6811,7 +6892,7 @@ ASSEMBLE("nop");
             Ok(MockChild::new(
                 exit_status(0),
                 "",
-                "/usr/lib/gcc/cc1plus -march=znver2 -mtune=znver2 -std=c++20",
+                " /usr/lib/gcc/cc1plus -march=znver2 -mtune=znver2 -std=c++20",
             ))
         });
         let result = single_threaded_runtime().block_on(native_codegen_resolution(
@@ -6858,9 +6939,13 @@ ASSEMBLE("nop");
                 .fingerprint
         }
 
-        let znver2 = fingerprint(r"/usr/lib/gcc/cc1 -march=znver2 -mtune=znver2");
-        let znver2_again = fingerprint(r"/usr/lib/gcc/cc1 -march=znver2 -mtune=znver2");
-        let skylake = fingerprint(r"/usr/lib/gcc/cc1 -march=skylake -mtune=skylake");
+        let znver2 = fingerprint(r" /usr/lib/gcc/cc1 -march=znver2 -mtune=znver2");
+        let znver2_again = fingerprint(r" /usr/lib/gcc/cc1 -march=znver2 -mtune=znver2");
+        assert_eq!(
+            znver2,
+            fingerprint(" /usr/lib/gcc/cc1 \"source\n fake-stage.c\" -march=znver2 -mtune=znver2")
+        );
+        let skylake = fingerprint(r" /usr/lib/gcc/cc1 -march=skylake -mtune=skylake");
 
         assert_eq!(znver2, znver2_again);
         assert_ne!(znver2, skylake);
@@ -6868,21 +6953,21 @@ ASSEMBLE("nop");
         assert_eq!(
             znver2,
             fingerprint(
-                "/other/gcc/cc1 -march=znver2 -mtune=znver2 -fdebug-compilation-dir=/other/worktree"
+                " /other/gcc/cc1 -march=znver2 -mtune=znver2 -fdebug-compilation-dir=/other/worktree"
             )
         );
         // Conversely, an effective ISA change must never alias the cache.
         assert_ne!(
             znver2,
-            fingerprint("/usr/lib/gcc/cc1 -march=znver2 -mtune=znver2 -mno-avx2")
+            fingerprint(" /usr/lib/gcc/cc1 -march=znver2 -mtune=znver2 -mno-avx2")
         );
     }
 
     #[test]
     fn test_native_codegen_fingerprint_rejects_unresolved_driver() {
         for driver_line in [
-            r"/usr/lib/gcc/cc1 -march=native",
-            r"/usr/bin/clang -cc1 -target-cpu native",
+            r" /usr/lib/gcc/cc1 -march=native",
+            r" /usr/bin/clang -cc1 -target-cpu native",
         ] {
             let creator = new_creator();
             next_command(

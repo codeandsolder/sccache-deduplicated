@@ -281,16 +281,133 @@ impl Namespace {
         }
     }
 }
+// Keep kernel request dispatch independent of retained-content waits. The
+// backing state is shared by the dispatcher and the four content workers.
+const CONTENT_WORKERS: usize = 4;
+// Admission is acquired asynchronously, before a blocking job is queued.
+// All daemon-facing operations share these slots; at least one additional
+// blocking worker remains available for local completion work.
+#[derive(Clone)]
+struct ContentLane(Arc<tokio::sync::Semaphore>);
+
+impl ContentLane {
+    fn new(width: usize) -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(width)))
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = Arc::clone(&self.0).acquire_owned().await?;
+        tokio::task::spawn_blocking(move || {
+            let result = work();
+            drop(permit);
+            result
+        })
+        .await?
+    }
+}
+
 struct IntermediateFs {
+    content_runtime: tokio::runtime::Runtime,
+    state: Arc<IntermediateState>,
+}
+
+impl std::ops::Deref for IntermediateFs {
+    type Target = IntermediateState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl IntermediateFs {
+    fn inode_work<T: Send + 'static>(
+        &self,
+        ino: INodeNo,
+        needs_bytes: bool,
+        work: impl FnOnce(&IntermediateState, &Arc<Node>, Option<Arc<Spool>>) -> Result<T>
+        + Send
+        + 'static,
+        reply: impl FnOnce(Result<T>) + Send + 'static,
+    ) {
+        let node = match self.node(ino) {
+            Ok(node) => node,
+            Err(error) => {
+                reply(Err(error));
+                return;
+            }
+        };
+        let guard = match lock(&node.mutation) {
+            Ok(guard) => guard,
+            Err(error) => {
+                reply(Err(error));
+                return;
+            }
+        };
+        match self.local_content(&node, needs_bytes) {
+            Ok(LocalContent::Ready(pin)) => {
+                let result = work(&self.state, &node, pin);
+                drop(guard);
+                reply(result);
+            }
+            Ok(LocalContent::Missing(reference)) => {
+                drop(guard);
+                let state = Arc::clone(&self.state);
+                // Async coordination parks aliases without consuming a
+                // blocking worker; only actual spool acquisition uses one.
+                drop(self.content_runtime.spawn(async move {
+                    reply(state.after_fetch(node, reference, work).await);
+                }));
+            }
+            Err(error) => {
+                drop(guard);
+                reply(Err(error));
+            }
+        }
+    }
+
+    fn content_work(&self, work: impl FnOnce(&IntermediateState) + Send + 'static) {
+        let state = Arc::clone(&self.state);
+        // FUSE replies are owned by the job and can be sent from another
+        // thread. Never wait for a content slot on a dispatch thread.
+        let lane = state.lane.clone();
+        drop(self.content_runtime.spawn(async move {
+            if let Err(error) = lane
+                .run(move || {
+                    work(&state);
+                    Ok(())
+                })
+                .await
+            {
+                log::debug!("intermediate content work: {error:#}");
+            }
+        }));
+    }
+}
+
+enum InodeProgress<T, F> {
+    Complete(T),
+    Fetch(IntermediateReference, F),
+}
+
+enum LocalContent {
+    Ready(Option<Arc<Spool>>),
+    Missing(IntermediateReference),
+}
+
+struct IntermediateState {
     session: Ticket,
     content: Arc<dyn IntermediateContent>,
     namespace: Mutex<Namespace>,
     // No global lock is held during a network read. One verified file per
     // content identity is shared by all aliases in this mount.
-    spools: spool::Cache,
+    spools: Arc<spool::Cache>,
+    lane: ContentLane,
     scratch: PathBuf,
 }
-impl IntermediateFs {
+impl IntermediateState {
     fn node(&self, ino: INodeNo) -> Result<Arc<Node>> {
         lock(&self.namespace)?
             .nodes
@@ -317,47 +434,94 @@ impl IntermediateFs {
             _ => Err(io::Error::from_raw_os_error(libc::EBADF).into()),
         }
     }
-    fn spool(&self, reference: IntermediateReference) -> Result<Arc<Spool>> {
+    async fn spool(&self, reference: IntermediateReference) -> Result<Arc<Spool>> {
         ensure!(
             reference.session == self.session,
             "foreign intermediate reference"
         );
-        self.spools.open(reference.blob, |writer| {
-            self.content.fetch(reference, writer)
-        })
+        let content = Arc::clone(&self.content);
+        self.spools
+            .open(reference.blob, move |writer| {
+                content.fetch(reference, writer)
+            })
+            .await
     }
 
-    fn pin_spool(
-        &self,
-        ino: INodeNo,
-        fh: FileHandle,
-        reference: IntermediateReference,
-    ) -> Result<Arc<Spool>> {
-        {
-            let namespace = lock(&self.namespace)?;
-            match namespace.handles.get(&fh) {
-                Some(Handle::File {
-                    ino: owner,
-                    spool: Some(pin),
-                    ..
-                }) if *owner == ino && pin.blob == reference.blob => return Ok(Arc::clone(pin)),
-                Some(Handle::File { ino: owner, .. }) if *owner == ino => {}
-                _ => return Err(rustix::io::Errno::BADF.into()),
+    // The caller holds the inode mutation lock while selecting the exact
+    // reference and running the operation. Only cold content leaves the
+    // dispatch lane, and that retrieval never holds the mutation lock.
+    fn local_content(&self, node: &Node, needs_bytes: bool) -> Result<LocalContent> {
+        if needs_bytes && let Some(reference) = node.reference()? {
+            ensure!(
+                reference.session == self.session,
+                "foreign intermediate reference"
+            );
+            return Ok(self.spools.ready(reference.blob)?.map_or_else(
+                || LocalContent::Missing(reference),
+                |pin| LocalContent::Ready(Some(pin)),
+            ));
+        }
+        Ok(LocalContent::Ready(None))
+    }
+
+    async fn after_fetch<T, F>(
+        self: Arc<Self>,
+        node: Arc<Node>,
+        mut reference: IntermediateReference,
+        mut work: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Self, &Arc<Node>, Option<Arc<Spool>>) -> Result<T> + Send + 'static,
+    {
+        loop {
+            let fetched = self.spool(reference).await;
+            let state = Arc::clone(&self);
+            let inode = Arc::clone(&node);
+            // Mutations and local I/O still run on a blocking worker, but
+            // aliases never park there while a transfer is in progress.
+            let next = tokio::task::spawn_blocking(move || {
+                let guard = lock(&inode.mutation)?;
+                let progress = match state.local_content(&inode, true)? {
+                    LocalContent::Ready(pin) => InodeProgress::Complete(work(&state, &inode, pin)?),
+                    LocalContent::Missing(current) if current == reference => {
+                        // A successful acquisition pins the completed spool;
+                        // therefore a still-missing identical reference must
+                        // be the failed transfer, not an eviction race.
+                        fetched?;
+                        anyhow::bail!("completed intermediate spool unavailable")
+                    }
+                    LocalContent::Missing(current) => InodeProgress::Fetch(current, work),
+                };
+                drop(guard);
+                Ok::<_, anyhow::Error>(progress)
+            })
+            .await??;
+            match next {
+                InodeProgress::Complete(value) => return Ok(value),
+                InodeProgress::Fetch(current, pending) => {
+                    reference = current;
+                    work = pending;
+                }
             }
         }
-        let pin = self.spool(reference)?;
+    }
+
+    fn pin_spool(&self, ino: INodeNo, fh: FileHandle, pin: &Arc<Spool>) -> Result<()> {
         match lock(&self.namespace)?.handles.get_mut(&fh) {
             Some(Handle::File {
                 ino: owner, spool, ..
-            }) if *owner == ino => *spool = Some(Arc::clone(&pin)),
+            }) if *owner == ino => {
+                *spool = Some(Arc::clone(pin));
+            }
             _ => return Err(rustix::io::Errno::BADF.into()),
         }
-        Ok(pin)
+        Ok(())
     }
     // Caller holds the inode mutation lock. A write-open detaches before
     // returning to the kernel, so pending mmap writes cannot advertise a
     // stale immutable reference.
-    fn detach(&self, node: &Node, discard: bool) -> Result<()> {
+    fn detach(node: &Node, discard: bool, pin: Option<&Spool>) -> Result<()> {
         let Some(reference) = node.reference()? else {
             return Ok(());
         };
@@ -365,7 +529,9 @@ impl IntermediateFs {
         if discard {
             destination.set_len(0)?;
         } else {
-            let source = self.spool(reference)?;
+            let source = pin
+                .filter(|pin| pin.blob == reference.blob)
+                .context("missing verified detach content")?;
             let previous = node.fd.metadata()?;
             let mut offset = 0;
             let mut bytes = vec![0; 128 * 1024];
@@ -386,25 +552,28 @@ impl IntermediateFs {
         rfs::removexattr(node.path(), INTERNAL)?;
         Ok(())
     }
-    fn open_file(&self, ino: INodeNo, flags: i32) -> Result<FileHandle> {
-        let node = self.node(ino)?;
-        let guard = lock(&node.mutation)?;
+    fn open_file(
+        &self,
+        ino: INodeNo,
+        node: &Arc<Node>,
+        flags: i32,
+        mut spool: Option<Arc<Spool>>,
+    ) -> Result<FileHandle> {
         if flags & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY {
-            self.detach(&node, flags & libc::O_TRUNC != 0)?;
+            Self::detach(node, flags & libc::O_TRUNC != 0, spool.as_deref())?;
+            spool = None;
         }
         // The FUSE kernel owns the logical file offset. Do not pass append
         // through to pwrite, which ignores its offset on Linux O_APPEND FDs.
         let flags = flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_APPEND | libc::O_NOFOLLOW);
         let file = Arc::new(node.open(OFlags::from_bits_truncate(flags.cast_unsigned()))?);
-        // FUSE read errors during mmap page faults become SIGBUS. Finish
-        // remote retrieval before reporting a successful data open. O_PATH
-        // identity-only opens never invoke this callback.
-        let spool = node
-            .reference()?
-            .map(|reference| self.spool(reference))
-            .transpose()?;
-        drop(guard);
-        lock(&self.namespace)?.handle_with_node(ino, node, Handle::File { ino, file, spool })
+        // FUSE read errors during mmap page faults become SIGBUS. The caller
+        // pins verified content before reporting a successful data open.
+        lock(&self.namespace)?.handle_with_node(
+            ino,
+            Arc::clone(node),
+            Handle::File { ino, file, spool },
+        )
     }
     fn attach(&self, node: &Node, reference: IntermediateReference) -> Result<()> {
         ensure!(
@@ -481,11 +650,13 @@ fn mount_with_limits(
     .into();
     let metadata = fd.metadata()?;
     let root_inode = metadata.ino();
-    let fs = IntermediateFs {
+    let lane = ContentLane::new(CONTENT_WORKERS);
+    let state = Arc::new(IntermediateState {
         session,
         content,
         scratch: scratch.to_owned(),
-        spools: spool::Cache::new(scratch, limits)?,
+        spools: Arc::new(spool::Cache::new(scratch, limits, lane.clone())?),
+        lane,
         namespace: Mutex::new(Namespace {
             root_inode,
             nodes: BTreeMap::from([(
@@ -499,6 +670,15 @@ fn mount_with_limits(
             handles: BTreeMap::new(),
             next: 1,
         }),
+    });
+    let fs = IntermediateFs {
+        content_runtime: tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(CONTENT_WORKERS + 1)
+            .thread_name("sccache-fuse-content")
+            .build()
+            .context("create intermediate content worker pool")?,
+        state,
     };
     let mut config = Config::default();
     config.mount_options = vec![

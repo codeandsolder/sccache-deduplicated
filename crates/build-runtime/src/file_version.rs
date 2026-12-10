@@ -2,9 +2,12 @@
 #[cfg(target_os = "linux")]
 use rustix::fs::Stat;
 use serde::{Deserialize, Serialize};
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "mapping", feature = "normalized-discovery")
+#[cfg(any(
+    all(unix, feature = "store"),
+    all(
+        target_os = "linux",
+        any(feature = "mapping", feature = "normalized-discovery")
+    )
 ))]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -132,9 +135,12 @@ pub fn version_is_mature(stat: &Stat) -> bool {
     FileVersion::from(stat).is_mature()
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "mapping", feature = "normalized-discovery")
+#[cfg(any(
+    all(unix, feature = "store"),
+    all(
+        target_os = "linux",
+        any(feature = "mapping", feature = "normalized-discovery")
+    )
 ))]
 impl FileVersion {
     /// Whether this observation predates the shared metadata-reuse race window.

@@ -1,7 +1,9 @@
 //! The provisioned immutable runtime's exact canonical package request.
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, io, path::Path};
+#[cfg(test)]
+use std::fs;
+use std::{collections::BTreeMap, path::Path};
 
 pub const SESSION: &str = "/run/sccache-runtime-session";
 
@@ -134,13 +136,9 @@ impl ProfileRequest {
     }
 
     pub fn load_session(path: &Path) -> Result<Option<Self>> {
-        match fs::read_to_string(path) {
-            Ok(contents) => Ok(Some(Self::parse_session(&contents)?)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
-            Err(error) => {
-                Err(error).with_context(|| format!("read runtime session {}", path.display()))
-            }
-        }
+        super::read_optional_text(path)?
+            .map(|contents| Self::parse_session(&contents))
+            .transpose()
     }
 }
 

@@ -132,16 +132,25 @@ pub fn run_if_requested() -> Option<Result<i32>> {
     })())
 }
 
+/// Reaping may encounter a continuously replenished queue of child exits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reap {
+    Empty,
+    Waiting,
+    More,
+}
+
 #[derive(Default)]
 struct Children {
     root_status: Option<i32>,
 }
 
 impl Children {
-    /// Drain all available terminal events. ECHILD, not the root's exit or
-    /// closure of inherited descriptors, is the completion barrier.
-    fn reap(&mut self, root: Pid) -> Result<bool> {
-        loop {
+    /// ECHILD, not the root's exit or closure of inherited descriptors,
+    /// is the completion barrier. Return to the control loop between
+    /// bounded batches even when children continuously exit.
+    fn reap(&mut self, root: Pid) -> Result<Reap> {
+        for _ in 0..256 {
             match waitpid(None, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
                 Ok(WaitStatus::Exited(pid, code)) if pid == root && self.root_status.is_none() => {
                     self.root_status = Some(code);
@@ -151,12 +160,13 @@ impl Children {
                 {
                     self.root_status = Some(128 + signal as i32);
                 }
-                Ok(WaitStatus::StillAlive) => return Ok(false),
-                Err(Errno::ECHILD) => return Ok(true),
+                Ok(WaitStatus::StillAlive) => return Ok(Reap::Waiting),
+                Err(Errno::ECHILD) => return Ok(Reap::Empty),
                 Ok(_) | Err(Errno::EINTR) => {}
                 Err(error) => return Err(error).context("reap build script children"),
             }
         }
+        Ok(Reap::More)
     }
 
     fn terminate() -> Result<()> {
@@ -164,17 +174,20 @@ impl Children {
         // child that exits between listing and signalling remains unreaped,
         // hence its PID cannot identify an unrelated process. Orphaned
         // grandchildren become our children and are handled on the next pass.
+        let mut failure = None;
         for child in fs::read_to_string("/proc/thread-self/children")?.split_whitespace() {
             let pid = Pid::from_raw(child.parse()?);
             match kill(pid, Signal::SIGKILL) {
                 Ok(()) | Err(Errno::ESRCH) => {}
                 Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("terminate build script child {pid}"));
+                    failure.get_or_insert_with(|| {
+                        anyhow::Error::from(error)
+                            .context(format!("terminate build script child {pid}"))
+                    });
                 }
             }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -185,20 +198,20 @@ fn await_event(signals: &SignalFd, duration: Duration) -> Result<Option<Signal>>
         Ok(_) | Err(rustix::io::Errno::INTR) => {}
         Err(error) => return Err(error).context("wait for script child event"),
     }
-    while let Some(event) = signals.read_signal()? {
+    // SIGCHLD is a wakeup, not an inventory. Consume at most one
+    // notification before rechecking the process tree and deadline.
+    signals.read_signal()?.map_or(Ok(None), |event| {
         let signal = Signal::try_from(i32::try_from(event.ssi_signo)?)?;
-        if signal != Signal::SIGCHLD {
-            return Ok(Some(signal));
-        }
-    }
-    Ok(None)
+        Ok((signal != Signal::SIGCHLD).then_some(signal))
+    })
 }
 
 fn wait_for_tree(root: Pid, signals: &SignalFd, deadline: Instant) -> Result<i32> {
     let mut children = Children::default();
     let mut failure = None;
     loop {
-        if children.reap(root)? {
+        let reaped = children.reap(root)?;
+        if reaped == Reap::Empty {
             return failure
                 .or(children.root_status)
                 .context("missing build script root status");
@@ -217,6 +230,14 @@ fn wait_for_tree(root: Pid, signals: &SignalFd, deadline: Instant) -> Result<i32
             Duration::from_millis(50)
         } else {
             deadline.saturating_duration_since(Instant::now())
+        };
+        // SIGCHLD coalesces: a full batch can leave reapable children
+        // without another signal. Do not sleep until they are drained,
+        // but still observe pending cancellation before the next batch.
+        let duration = if reaped == Reap::More {
+            Duration::ZERO
+        } else {
+            duration
         };
         if let Some(signal) = await_event(signals, duration)? {
             failure.get_or_insert(128 + signal as i32);

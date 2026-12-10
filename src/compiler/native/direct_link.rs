@@ -22,7 +22,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -41,7 +41,6 @@ impl LinkHasher {
         executable: PathBuf,
         arguments: &[OsString],
         plusplus: bool,
-        cwd: &Path,
         kind: CCompilerKind,
     ) -> Self {
         use crate::compiler::{
@@ -49,10 +48,9 @@ impl LinkHasher {
             clang,
             gcc::{self, ArgData},
         };
-        // The driver executes these same expanded tokens. Response file
-        // names, quoting, whitespace and nesting are transport syntax,
-        // not an additional compiler dependency or cache-key input.
-        let arguments = gcc::ExpandIncludeFile::new(cwd, arguments).collect::<Vec<_>>();
+        // The caller already captured the effective driver argv. Response
+        // syntax is transport, not a separate action input.
+        let arguments = arguments.to_vec();
         let requires_stdin = ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
             .with_double_dashes()
             .any(|arg| {
@@ -369,18 +367,24 @@ mod tests {
             root.path().join("second.rsp"),
             b"@nested.rsp\n-o \"program\"",
         )?;
-        let hasher = |arguments: &[&str]| {
-            LinkHasher::new(
+        let hasher = |arguments: &[&str]| -> Result<LinkHasher> {
+            use crate::compiler::response_files::{Dialect, expand_driver_arguments};
+            let args = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+            let expanded = expand_driver_arguments(&args, root.path(), Dialect::GccPosix)?;
+            Ok(LinkHasher::new(
                 PathBuf::from("/usr/bin/gcc"),
-                &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
+                &expanded,
                 false,
-                root.path(),
                 CCompilerKind::Gcc,
-            )
+            ))
         };
-        let inline = hasher(&["-x", "c", "-", "-o", "program"]);
-        let first = hasher(&["@first.rsp"]);
-        let second = hasher(&["@second.rsp"]);
+        let inline = hasher(&["-x", "c", "-", "-o", "program"])?;
+        let first = hasher(&["@first.rsp"])?;
+        let second = hasher(&["@second.rsp"])?;
+        std::fs::write(
+            root.path().join("first.rsp"),
+            b"-x c different.c -o changed",
+        )?;
         assert_eq!(inline.arguments, first.arguments);
         assert_eq!(inline.arguments, second.arguments);
         assert!(first.requires_stdin && second.requires_stdin);

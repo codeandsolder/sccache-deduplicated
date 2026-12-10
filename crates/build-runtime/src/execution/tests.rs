@@ -1184,7 +1184,7 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
     assert_eq!(existing.missing(), &[blob]);
     let mut staged = result.seal_staged(existing.missing()).await?;
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
-    store.admit_captured_group(&mut existing, &mut staged)?;
+    store.admit_verified_group(&mut existing, &mut staged)?;
     let lease = store
         .publish_pinned_async(
             ActionFingerprint {
@@ -1334,7 +1334,7 @@ async fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -
     let staged = staged.seal().await?;
     let mut existing = store.reserve_blobs(&BTreeMap::from([(blob.id, blob.size)]))?;
     assert!(
-        matches!(store.admit_captured_group(&mut existing, &mut [staged]), Err(error) if error.is::<crate::StageSpaceTooLarge>())
+        matches!(store.admit_verified_group(&mut existing, &mut [staged]), Err(error) if error.is::<crate::StageSpaceTooLarge>())
     );
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     assert_eq!(store.space_status()?.forecast_bytes, Some(0));
@@ -1442,13 +1442,13 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
     let mut staged = result.seal_staged(existing.missing()).await?;
     assert_eq!(store.space_status()?.staged_bytes, Some(footprint));
     assert!(
-        matches!(store.admit_captured_group(&mut existing, &mut staged),
+        matches!(store.admit_verified_group(&mut existing, &mut staged),
         Err(error) if error.is::<crate::StageSpaceExhausted>())
     );
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     drop(blocker_lease);
     store.maintain_space()?;
-    store.admit_captured_group(&mut existing, &mut staged)?;
+    store.admit_verified_group(&mut existing, &mut staged)?;
     assert_eq!(store.space_status()?.reserved_bytes, Some(footprint));
     let lease = store
         .publish_pinned_async(
