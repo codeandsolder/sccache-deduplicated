@@ -30,6 +30,7 @@ use super::{
 };
 
 mod allocation;
+mod integrity;
 // This is an application-level page cache, in addition to the filesystem
 // cache/ARC. Keep the durable index useful without pinning a GiB per store.
 const INDEX_PAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
@@ -780,6 +781,7 @@ struct Inner {
     publications: publications::PublicationWaits,
     space_policy: Option<SpacePolicy>,
     allocation_policy: allocation::AllocationPolicy,
+    integrity: integrity::Integrity,
     deferred_allocations: Mutex<allocation::Deferred>,
     space: Mutex<space::SpaceState>,
     space_maintenance: Mutex<()>,
@@ -1093,17 +1095,46 @@ impl Inner {
             Err(error) => return Err(error.into()),
         };
         let metadata = file.metadata()?;
-        if !metadata.is_file() {
+        if !metadata.is_file()
+            || metadata.mode() & 0o222 != 0
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+        {
             return Ok(None);
         }
-        let reader = match BlobReader::open_with_length(file, encoding, metadata.len()) {
+        let mut reader = match BlobReader::open_with_length(file, encoding, metadata.len()) {
             Ok(reader) => reader,
             // A malformed or truncated container needs verified replacement,
             // not a transport retry. Preserve real OS and index errors.
             Err(error) if blob_codec::is_invalid_blob_payload(&error) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        Ok((reader.len() == size).then_some((reader, encoding)))
+        if reader.len() != size
+            || !self.integrity.verify(
+                &self.db,
+                &mut reader,
+                BlobRef { id, size },
+                encoding,
+                crate::FileVersion::from(&metadata),
+            )?
+        {
+            return Ok(None);
+        }
+        // Batch new mature observations outside publication exclusion.
+        self.checkpoint_integrity(false)?;
+        Ok(Some((reader, encoding)))
+    }
+
+    fn checkpoint_integrity(&self, maintenance: bool) -> Result<()> {
+        if self.integrity.checkpoint_due(maintenance) {
+            match self.mutations.try_lock() {
+                Ok(_mutation) => self.integrity.checkpoint(&self.db, false)?,
+                Err(std::sync::TryLockError::WouldBlock) => {}
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(anyhow!("native store mutation lock poisoned"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn blob_present(
@@ -1222,32 +1253,11 @@ impl Inner {
         }
     }
 
-    fn verify_migration_blob(
-        &self,
-        layouts: &impl ReadableTable<&'static [u8; 32], u8>,
-        blob: BlobRef,
-    ) -> Result<bool> {
-        let Some((reader, _)) = self.open_checked_reader(layouts, blob.id, blob.size)? else {
-            return Ok(false);
-        };
-        match crate::copy_verified(reader, blob, io::sink()) {
-            Ok(()) => Ok(true),
-            Err(error)
-                if error.is::<crate::BlobIntegrityError>()
-                    || error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(blob_codec::is_invalid_blob_payload) =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     // One-time, exclusively owned store migration. No runtime fallback
     // probes the old raw path. Persist every renamed shard before marking
     // the format current; a restart during migration resumes the same work.
     fn initialize_physical_paths(&self) -> Result<()> {
+        let _mutation = self.lock_mutations()?;
         let write = self.db.begin_write()?;
         {
             let mut format = write.open_table(STORE_PATH_FORMAT)?;
@@ -1315,7 +1325,7 @@ impl Inner {
                 // index could falsely accept a raw replacement only when
                 // its physical length equals the indexed logical length.
                 if (encoding == BlobEncoding::Raw || metadata.len() == blob.size)
-                    && !self.verify_migration_blob(&layouts, blob)?
+                    && !self.blob_present(&layouts, blob.id, blob.size)?
                 {
                     Self::unlink_blob_path(&current)?;
                     changed.insert(shard.to_owned());
@@ -1409,8 +1419,10 @@ impl Inner {
                 )?;
             }
             let mut layouts = write.open_table(BLOB_LAYOUTS)?;
+            let mut attestations = write.open_table(integrity::ATTESTATIONS)?;
             for id in stale_layouts {
                 layouts.remove(&id)?;
+                attestations.remove(&id)?;
             }
             let mut pending = write.open_table(PENDING_DELETIONS)?;
             pending.retain(|_, _| false)?;
@@ -1433,6 +1445,9 @@ impl Drop for Inner {
             .and_then(|pins| persist_usage(&self.db, &pins.usage_snapshot()));
         if let Err(error) = result {
             log::error!("could not persist native usage on shutdown: {error:#}");
+        }
+        if let Err(error) = self.integrity.checkpoint(&self.db, true) {
+            log::error!("could not persist CAS verification observations on shutdown: {error:#}");
         }
     }
 }
@@ -1683,6 +1698,7 @@ impl NativeStore {
         write.delete_table(TableDefinition::<&[u8; 33], &[u8]>::new("usage_v1"))?;
         write.open_table(USAGE)?;
         write.open_table(BLOB_LAYOUTS)?;
+        write.open_table(integrity::ATTESTATIONS)?;
         write.open_multimap_table(RESULT_ACTIONS)?;
         write.open_multimap_table(BLOB_ROOTS)?;
         duplicate_results::initialize(&write, true)?;
@@ -1792,6 +1808,7 @@ impl NativeStore {
             publications: publications::PublicationWaits::default(),
             space_policy,
             allocation_policy,
+            integrity: integrity::Integrity::default(),
             deferred_allocations: Mutex::default(),
             space: Mutex::default(),
             space_maintenance: Mutex::default(),
@@ -3001,6 +3018,7 @@ impl NativeStore {
             {
                 let mut pending = write.open_table(PENDING_DELETIONS)?;
                 let mut layouts = write.open_table(BLOB_LAYOUTS)?;
+                let mut attestations = write.open_table(integrity::ATTESTATIONS)?;
                 let mut accounting = write.open_table(ACCOUNTING)?;
                 let mut allocations = allocation::Ledger::open(&write)?;
                 for id in &completed {
@@ -3010,6 +3028,7 @@ impl NativeStore {
                         layouts.remove(&id.0)?.is_some(),
                         "missing physical encoding for removed blob"
                     );
+                    attestations.remove(&id.0)?;
                 }
                 let queued = accounting
                     .get(PENDING_BYTES)?

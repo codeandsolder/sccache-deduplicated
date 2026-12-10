@@ -1128,6 +1128,9 @@ fn migration_rejects_legacy_cross_encoding_false_hits() -> Result<()> {
     fs::remove_file(&legacy_encoded)?;
     fs::write(&legacy_raw, &physical)?;
     fs::write(&legacy_encoded, &physical)?;
+    for path in [&legacy_raw, &legacy_encoded] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
+    }
     let write = store.inner.db.begin_write()?;
     write.open_table(STORE_PATH_FORMAT)?.remove(0)?;
     write.commit()?;
@@ -1298,6 +1301,244 @@ fn existing_leases_reject_replaced_cas_paths_and_wrong_lengths() -> Result<()> {
     actual.clear();
     result.open_blob(blob.id)?.read_to_end(&mut actual)?;
     assert_eq!(actual, bytes);
+    Ok(())
+}
+
+// Mutate the existing inode, restoring its immutable mode. The alternate
+// payload has valid framing and the same physical and logical length.
+fn rewrite_resident_payload(path: &Path, replacement: &[u8]) -> Result<()> {
+    let before = fs::metadata(path)?;
+    assert_eq!(before.len(), u64::try_from(replacement.len())?);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    fs::write(path, replacement)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
+    assert_eq!(fs::metadata(path)?.ino(), before.ino());
+    Ok(())
+}
+
+#[test]
+fn same_length_resident_corruption_is_a_repairable_miss_for_all_encodings() -> Result<()> {
+    for (encoding, bytes, alternate) in [
+        (
+            BlobEncoding::Raw,
+            b"raw archive bytes".to_vec(),
+            b"bad archive bytes".to_vec(),
+        ),
+        (
+            BlobEncoding::ZstdChunks,
+            b"short object bytes".to_vec(),
+            b"wrong object bytes".to_vec(),
+        ),
+        (
+            BlobEncoding::ZstdChunks,
+            vec![b'a'; 128 * 1024],
+            vec![b'b'; 128 * 1024],
+        ),
+    ] {
+        let directory = tempfile::tempdir()?;
+        let store = NativeStore::open(directory.path())?;
+        let stage = |content: &[u8]| match encoding {
+            BlobEncoding::Raw => stage_raw(&store, content),
+            BlobEncoding::ZstdChunks => store.stage(content),
+        };
+        let original = stage(&bytes)?;
+        let replacement = stage(&alternate)?;
+        let blob = original.reference();
+        assert_ne!(replacement.reference().id, blob.id);
+        assert_eq!(replacement.reference().size, blob.size);
+        let physical = fs::read(&replacement.path)?;
+        assert_eq!(original.metadata.len(), u64::try_from(physical.len())?);
+        if encoding == BlobEncoding::ZstdChunks {
+            if bytes.len() < 100 {
+                assert!(
+                    original.metadata.len() > blob.size,
+                    "fixture must use an uncompressed frame"
+                );
+            } else {
+                assert!(
+                    original.metadata.len() < blob.size,
+                    "fixture must use compression"
+                );
+            }
+        }
+        let mut valid_alternate = BlobReader::open(replacement.open_file()?, encoding)?;
+        let mut actual = Vec::new();
+        valid_alternate.read_to_end(&mut actual)?;
+        assert_eq!(actual, alternate);
+        drop(replacement);
+
+        let fingerprint = action("same-length-corruption");
+        let manifest = result(blob);
+        let lease =
+            store.publish_pinned(&fingerprint, &manifest, vec![original], ActionMode::Reuse)?;
+        let tree =
+            store.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, Vec::new())?;
+        let path = store.inner.physical_blob_path(blob.id, encoding);
+        rewrite_resident_payload(&path, &physical)?;
+        assert!(store.lookup(fingerprint.key()?)?.is_none());
+        assert!(store.lookup_tree(tree.id())?.is_none());
+        assert!(store.open_available_physical(blob)?.is_none());
+        assert!(lease.open_blob(blob.id).is_err());
+        assert!(tree.open_physical(blob.id).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            let scratch = tempfile::tempdir()?;
+            assert!(tree.materialize(scratch.path(), &mut || Ok(())).is_err());
+            assert_eq!(fs::read_dir(scratch.path())?.count(), 0);
+        }
+        let reservation = store.reserve_upload(&manifest)?;
+        assert_eq!(reservation.missing(), &[blob]);
+        let repair = stage(&bytes)?;
+        let repaired =
+            store.publish_pinned(&fingerprint, &manifest, vec![repair], ActionMode::Reuse)?;
+        actual.clear();
+        repaired.open_blob(blob.id)?.read_to_end(&mut actual)?;
+        assert_eq!(actual, bytes);
+        actual.clear();
+        tree.open_blob(blob.id)?.read_to_end(&mut actual)?;
+        assert_eq!(actual, bytes);
+        assert_eq!(store.stats()?.blobs, 1);
+    }
+    Ok(())
+}
+
+fn wait_until_versions_mature(paths: &[&Path]) -> Result<()> {
+    use std::time::Duration;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut mature = true;
+        for path in paths {
+            mature &= crate::FileVersion::from(&fs::metadata(path)?).is_mature();
+        }
+        if mature {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "CAS fixture timestamps did not mature"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn mature_attestations_survive_restart_and_shared_inode_mutations_invalidate_both_stores()
+-> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let source_path = directory.path().join("source");
+    let seed_path = directory.path().join("seed");
+    let bytes = vec![b'a'; 128 * 1024];
+    let alternate = vec![b'b'; bytes.len()];
+    let source = NativeStore::open(&source_path)?;
+    let seed = NativeStore::open(&seed_path)?;
+    let staged = source.stage(bytes.as_slice())?;
+    let blob = staged.reference();
+    let tree = NativeStore::blob_retention_manifest(blob)?;
+    let lease = source.publish_tree_pinned(&tree, vec![staged])?;
+    assert_eq!(seed.seed_input_tree(&lease)?, lease.id());
+    let id = lease.id();
+    let first = source.inner.encoded_blob_path(blob.id);
+    let second = seed.inner.encoded_blob_path(blob.id);
+    assert_eq!(fs::metadata(&first)?.ino(), fs::metadata(&second)?.ino());
+
+    wait_until_versions_mature(&[&first, &second])?;
+    for store in [&source, &seed] {
+        let mut actual = Vec::new();
+        store
+            .open_available_blob(blob)?
+            .context("missing seeded content")?
+            .read_to_end(&mut actual)?;
+        assert_eq!(actual, bytes);
+        store.maintain_space()?;
+        let read = store.inner.db.begin_read()?;
+        assert!(
+            read.open_table(integrity::ATTESTATIONS)?
+                .get(&blob.id.0)?
+                .is_some()
+        );
+    }
+    drop(lease);
+    drop(source);
+    drop(seed);
+    let source = NativeStore::open(&source_path)?;
+    let seed = NativeStore::open(&seed_path)?;
+    for store in [&source, &seed] {
+        assert!(store.lookup_tree(id)?.is_some());
+        // A persisted mature verification avoids a new content hash and
+        // does not generate another checkpoint on ordinary reuse.
+        assert!(!store.inner.integrity.checkpoint_due(true));
+    }
+
+    let replacement = source.stage(alternate.as_slice())?;
+    let physical = fs::read(&replacement.path)?;
+    drop(replacement);
+    rewrite_resident_payload(&first, &physical)?;
+    for store in [&source, &seed] {
+        assert!(store.lookup_tree(id)?.is_none());
+        assert!(store.open_available_blob(blob)?.is_none());
+    }
+    let repair = source.stage(bytes.as_slice())?;
+    source.publish_tree(&tree, vec![repair])?;
+    assert!(source.lookup_tree(id)?.is_some());
+    assert!(
+        seed.lookup_tree(id)?.is_none(),
+        "repair must replace the inode, not modify a shared hardlink"
+    );
+    let repair = seed.stage(bytes.as_slice())?;
+    seed.publish_tree(&tree, vec![repair])?;
+    for store in [&source, &seed] {
+        let mut actual = Vec::new();
+        store
+            .lookup_tree(id)?
+            .context("repaired tree missing")?
+            .open_blob(blob.id)?
+            .read_to_end(&mut actual)?;
+        assert_eq!(actual, bytes);
+        assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+        assert_eq!(store.collect_garbage(8)?.blobs, 1);
+        let read = store.inner.db.begin_read()?;
+        assert!(
+            read.open_table(integrity::ATTESTATIONS)?
+                .get(&blob.id.0)?
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fresh_verified_version_does_not_age_into_a_trusted_hit() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    let staged = stage_raw(&store, b"original raw")?;
+    let blob = staged.reference();
+    let fingerprint = action("fresh-version");
+    store.publish(&fingerprint, &result(blob), vec![staged], ActionMode::Reuse)?;
+    let path = store.inner.physical_blob_path(blob.id, BlobEncoding::Raw);
+    // Refresh ctime immediately before the observation; a fresh verification
+    // may authorize this open but not a future reuse of the same version.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+    assert!(!crate::FileVersion::from(&fs::metadata(&path)?).is_mature());
+    assert!(store.lookup(fingerprint.key()?)?.is_some());
+    store.maintain_space()?;
+    {
+        let read = store.inner.db.begin_read()?;
+        assert!(
+            read.open_table(integrity::ATTESTATIONS)?
+                .get(&blob.id.0)?
+                .is_none()
+        );
+    }
+    rewrite_resident_payload(&path, b"modified raw")?;
+    wait_until_versions_mature(&[&path])?;
+    assert!(store.lookup(fingerprint.key()?)?.is_none());
+    let repair = stage_raw(&store, b"original raw")?;
+    let repaired =
+        store.publish_pinned(&fingerprint, &result(blob), vec![repair], ActionMode::Reuse)?;
+    let mut actual = Vec::new();
+    repaired.open_blob(blob.id)?.read_to_end(&mut actual)?;
+    assert_eq!(actual, b"original raw");
     Ok(())
 }
 
@@ -1486,6 +1727,7 @@ fn malformed_physical_payloads_are_repaired_for_live_and_pending_content() -> Re
         for corruption in [b"short".to_vec(), vec![0u8; 64], bad_frame] {
             fs::remove_file(&path)?;
             fs::write(&path, corruption)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
             assert!(store.lookup(published.action)?.is_none());
             assert!(store.open_available_blob(blob)?.is_none());
             let reservation = store.reserve_upload(&manifest)?;

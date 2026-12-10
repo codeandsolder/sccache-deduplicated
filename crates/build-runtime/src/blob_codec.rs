@@ -303,9 +303,18 @@ impl BlobReader {
         })
     }
 
-    #[cfg(all(target_os = "linux", feature = "store"))]
+    #[cfg(all(unix, feature = "store"))]
     pub(crate) const fn physical_file(&self) -> &File {
         &self.file
+    }
+
+    #[cfg(all(unix, feature = "store"))]
+    pub(crate) fn verify_content(&mut self, expected: BlobRef) -> Result<()> {
+        crate::copy_verified(&mut *self, expected, io::sink())?;
+        // Do not retain a decompressed frame in every newly verified reader.
+        self.current = None;
+        self.rewind()?;
+        Ok(())
     }
 
     #[cfg(all(unix, feature = "store"))]
