@@ -2,9 +2,9 @@
 //! original writable views. Late inputs in writable regions are privately
 //! installed, checked and removed before output capture.
 use super::{
-    Arc, BTreeMap, BlobEncoding, BlobRef, BuildPath, CheckedReader, Checkpoint, Context, Errno,
-    File, Mode, MountedTree, OFlags, OsStr, OsStrExt, Path, PathBuf, PreparedBuild, ResolveFlags,
-    Result, SandboxPlan, Stat, Timespec, TreeEntry, TreeLease, TreePath, backing, ensure, openat2,
+    Arc, BTreeMap, BlobRef, BuildPath, CheckedReader, Checkpoint, Context, Errno, File, Mode,
+    MountedTree, OFlags, OsStr, OsStrExt, Path, PathBuf, PreparedBuild, ResolveFlags, Result,
+    SandboxPlan, Stat, Timespec, TreeEntry, TreeLease, TreePath, backing, ensure, openat2,
     relative, sandbox_plan_from_root,
 };
 use rustix::fs::{
@@ -72,14 +72,12 @@ fn install_file(
         Mode::RUSR | Mode::WUSR,
         RESOLVE,
     )?);
-    let cloned = lease.physical_encoding(blob.id)? == BlobEncoding::Raw
-        && crate::try_reflink(&lease.open_file(blob.id)?, &destination)?;
+    let decoded = lease.open_decoded(blob.id)?;
+    let cloned =
+        !decoded.is_encoded() && crate::try_reflink(decoded.physical_file(), &destination)?;
     if !cloned {
         destination.set_len(0)?;
-        let size = std::io::copy(
-            &mut CheckedReader::new(lease.open_decoded(blob.id)?, check),
-            &mut destination,
-        )?;
+        let size = std::io::copy(&mut CheckedReader::new(decoded, check), &mut destination)?;
         ensure!(size == blob.size, "late input length mismatch");
     }
     ensure!(
