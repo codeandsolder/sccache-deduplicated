@@ -205,6 +205,7 @@ async fn maintain(
     #[cfg(not(unix))]
     let sources = Vec::new();
     let mut roster_changed = true;
+    let mut peers = Vec::new();
     loop {
         #[cfg(unix)]
         let refresh_failed = match local_addresses() {
@@ -221,19 +222,21 @@ async fn maintain(
         };
         #[cfg(not(unix))]
         let refresh_failed = false;
-        let desired = {
-            let peers = roster.borrow_and_update();
-            if roster_changed || peers.has_changed() {
-                routes.update_roster_routes(
-                    peers
-                        .iter()
-                        .map(|entry| ((entry.peer, entry.role), entry.routes.clone()))
-                        .collect(),
-                );
-            }
-            roster_changed = false;
-            candidates(local, &peers, &sources)
+        let updated = {
+            let snapshot = roster.borrow_and_update();
+            (roster_changed || snapshot.has_changed()).then(|| snapshot.clone())
         };
+        roster_changed = false;
+        if let Some(snapshot) = updated {
+            peers = snapshot;
+            routes.update_roster_routes(
+                peers
+                    .iter()
+                    .map(|entry| ((entry.peer, entry.role), entry.routes.clone()))
+                    .collect(),
+            );
+        }
+        let desired = candidates(local, &peers, &sources);
         tasks.retain(|candidate, task| desired.contains(candidate) && !task.0.is_finished());
         for candidate in desired {
             tasks.entry(candidate).or_insert_with(|| {

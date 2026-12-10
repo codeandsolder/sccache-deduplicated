@@ -426,8 +426,8 @@ impl NativeCacheClient {
     ) -> Result<(wreq::Response, crate::dist::cluster_routes::Route)> {
         retry_native(
             deadline.remaining()?,
-            || self.send_to_cache_once(operation, body.clone(), deadline, transfer),
-            |error| error.is::<UnsentControlRequest>(),
+            || Box::pin(self.send_to_cache_once(operation, body.clone(), deadline, transfer)),
+            anyhow::Error::is::<UnsentControlRequest>,
         )
         .await
     }
