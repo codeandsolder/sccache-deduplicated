@@ -16,6 +16,8 @@ case "${1:?expected dependencies, prepare, managed or runtime}" in
         bash -n contrib/codeandsolder/sccache-release-update contrib/codeandsolder/cargo-wrapper contrib/codeandsolder/rustup-wrapper contrib/codeandsolder/test-wrappers
         shellcheck -x contrib/codeandsolder/sccache-release-update contrib/codeandsolder/cargo-wrapper contrib/codeandsolder/rustup-wrapper contrib/codeandsolder/test-wrappers contrib/codeandsolder/build-host-native contrib/codeandsolder/host-native-metadata contrib/codeandsolder/test-host-native-metadata contrib/codeandsolder/test-release-update-plan contrib/codeandsolder/test-release-update-transaction
         contrib/codeandsolder/test-release-update-plan
+        shellcheck -x scripts/ci-release-transition.sh scripts/ci-release-schema.sh contrib/codeandsolder/test-release-migration-policy
+        contrib/codeandsolder/test-release-migration-policy
         scripts/test-repository-rust-toolchain
         shellcheck -x contrib/codeandsolder/verify-release-native-abi.sh contrib/codeandsolder/test-release-native-abi
         contrib/codeandsolder/test-release-native-abi

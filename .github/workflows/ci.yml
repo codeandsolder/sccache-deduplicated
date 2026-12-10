@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   validation-scope:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     outputs:
       dependency: ${{ steps.scope.outputs.dependency }}
@@ -29,7 +29,18 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Validate source migration requirements
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          fi
+          scripts/ci-release-transition.sh "$BASE_SHA"
       - name: Select optional validation from complete PR diff
+        if: github.event_name == 'pull_request'
         id: scope
         shell: bash
         env:

@@ -132,7 +132,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "source SHA: $sha"
 
-      - name: Read release protocol and rollout epoch
+      - name: Read release compatibility identities
         id: protocol
         shell: bash
         run: |
@@ -142,11 +142,11 @@ jobs:
           source contrib/codeandsolder/release-protocol.env
           rust_toolchain=$(scripts/repository-rust-toolchain)
           [[ "$dist_protocol" =~ ^[1-9][0-9]*$ ]]
-          [[ "$rollout_epoch" =~ ^[1-9][0-9]*$ ]]
+          migration_requirements=$(contrib/codeandsolder/host-native-metadata source-contract contrib/codeandsolder | sed -n 's/^migration_requirements=//p')
           [[ "$cache_epoch" =~ ^[1-9][0-9]*$ ]]
           [[ "$glibc_abi_max" =~ ^[0-9]+\.[0-9]+$ ]]
           echo "dist_protocol=$dist_protocol" >> "$GITHUB_OUTPUT"
-          echo "rollout_epoch=$rollout_epoch" >> "$GITHUB_OUTPUT"
+          echo "migration_requirements=$migration_requirements" >> "$GITHUB_OUTPUT"
           echo "cache_epoch=$cache_epoch" >> "$GITHUB_OUTPUT"
           echo "glibc_abi_max=$glibc_abi_max" >> "$GITHUB_OUTPUT"
           [[ "$rust_toolchain" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
@@ -224,7 +224,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "source SHA: $sha"
 
-      - name: Read release protocol and rollout epoch
+      - name: Read release compatibility identities
         id: protocol
         shell: bash
         run: |
@@ -234,11 +234,11 @@ jobs:
           source contrib/codeandsolder/release-protocol.env
           rust_toolchain=$(scripts/repository-rust-toolchain)
           [[ "$dist_protocol" =~ ^[1-9][0-9]*$ ]]
-          [[ "$rollout_epoch" =~ ^[1-9][0-9]*$ ]]
+          migration_requirements=$(contrib/codeandsolder/host-native-metadata source-contract contrib/codeandsolder | sed -n 's/^migration_requirements=//p')
           [[ "$cache_epoch" =~ ^[1-9][0-9]*$ ]]
           [[ "$glibc_abi_max" =~ ^[0-9]+\.[0-9]+$ ]]
           echo "dist_protocol=$dist_protocol" >> "$GITHUB_OUTPUT"
-          echo "rollout_epoch=$rollout_epoch" >> "$GITHUB_OUTPUT"
+          echo "migration_requirements=$migration_requirements" >> "$GITHUB_OUTPUT"
           echo "cache_epoch=$cache_epoch" >> "$GITHUB_OUTPUT"
           echo "glibc_abi_max=$glibc_abi_max" >> "$GITHUB_OUTPUT"
           [[ "$rust_toolchain" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
@@ -292,7 +292,7 @@ jobs:
             echo "lto=fat"
             echo "features=dist-client,dist-server,direct-metrics,scheduler-dashboard"
             echo "dist_protocol=${{ steps.protocol.outputs.dist_protocol }}"
-            echo "rollout_epoch=${{ steps.protocol.outputs.rollout_epoch }}"
+            echo "migration_requirements=${{ steps.protocol.outputs.migration_requirements }}"
             echo "cache_epoch=${{ steps.protocol.outputs.cache_epoch }}"
             echo "glibc_abi_max=${{ steps.protocol.outputs.glibc_abi_max }}"
             echo "tls_backend=boringssl-static"
@@ -337,7 +337,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "source SHA: $sha"
 
-      - name: Read release protocol and rollout epoch
+      - name: Read release compatibility identities
         id: protocol
         shell: bash
         run: |
@@ -347,11 +347,11 @@ jobs:
           source contrib/codeandsolder/release-protocol.env
           rust_toolchain=$(scripts/repository-rust-toolchain)
           [[ "$dist_protocol" =~ ^[1-9][0-9]*$ ]]
-          [[ "$rollout_epoch" =~ ^[1-9][0-9]*$ ]]
+          migration_requirements=$(contrib/codeandsolder/host-native-metadata source-contract contrib/codeandsolder | sed -n 's/^migration_requirements=//p')
           [[ "$cache_epoch" =~ ^[1-9][0-9]*$ ]]
           [[ "$glibc_abi_max" =~ ^[0-9]+\.[0-9]+$ ]]
           echo "dist_protocol=$dist_protocol" >> "$GITHUB_OUTPUT"
-          echo "rollout_epoch=$rollout_epoch" >> "$GITHUB_OUTPUT"
+          echo "migration_requirements=$migration_requirements" >> "$GITHUB_OUTPUT"
           echo "cache_epoch=$cache_epoch" >> "$GITHUB_OUTPUT"
           echo "glibc_abi_max=$glibc_abi_max" >> "$GITHUB_OUTPUT"
           [[ "$rust_toolchain" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]

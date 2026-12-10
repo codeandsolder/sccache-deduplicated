@@ -1,0 +1,18 @@
+[package]
+name = "release-schema"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "3", features = ["full", "visit"] }
+
+[lints]
+workspace = true

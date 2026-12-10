@@ -1,0 +1,23 @@
+Serialization contract review records
+=====================================
+
+The required source-schema check inventories serialized Rust declarations,
+referenced aliases/constants and macro-generated types, manual serializers,
+codec call sites and hand-encoded format modules. It ignores formatting,
+ordinary non-schema derives and test-only modules. The result is conservative:
+a changed inventory is not proof of incompatibility, and a stable inventory
+is not proof of equivalence for arbitrary runtime code.
+
+If the change requires a migration, add the reported "Schema-change: SHA"
+line to a new typed declaration under ../migrations/. The source identity
+check independently requires an appropriate wire/cache version advance.
+
+For a compatible refactoring or a local-only schema change that does not
+require coordinated migration, add a file named SHA.md containing:
+
+    Schema-change: SHA
+    Reason: specific explanation of why the deployed contracts still match
+
+SHA is the exact digest printed by scripts/ci-release-schema.sh BASE_SHA.
+Do not reuse a generic exemption or edit an earlier review. This evidence
+covers the exact structural difference, not unrelated subsequent changes.

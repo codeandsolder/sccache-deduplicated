@@ -62,7 +62,7 @@ cp "$release/sccache-linux-x86_64-v2" "$root/live"
 printf '\n# old client\n' >> "$root/live"
 chmod +x "$root/bin/"* "$root/live"
 jq -n --arg sha "$old_sha" --arg hash "$(sha256sum "$root/live" | cut -d' ' -f1)" \
-    '{schema:2,source_sha:$sha,binary_sha256:$hash,dist_protocol:"3"}' > "$root/state/release.json"
+    '{schema:2,source_sha:$sha,binary_sha256:$hash,dist_protocol:"3",rollout_epoch:"4",build:"dist_protocol=3\ncache_epoch=2\nmigration_requirements=legacy-4\n"}' > "$root/state/release.json"
 cat > "$release/build.txt" <<EOF
 source_sha=$new_sha
 rust_toolchain=nightly-2026-11-20
@@ -70,7 +70,8 @@ rustflags=-C target-cpu=x86-64-v2
 features=dist-client,dist-server,direct-metrics,scheduler-dashboard
 dashboard_generation=sccache-dashboard-generation-v1:0000000000000000000000000000000000000000000000000000000000000000
 dist_protocol=3
-rollout_epoch=4
+migration_requirements=legacy-4
+cache_epoch=2
 capabilities=peer,dashboard-embedded-v1,direct-metrics
 EOF
 checksum() {
@@ -103,7 +104,7 @@ echo 'Same-protocol plan succeeds without consulting scheduler activity or local
     cp "$release/sccache-linux-x86_64-v2" "$root/lineage-binary"
     sed -i "s/echo sccache-test/echo 'sccache-test ($new_sha)'/g" "$release/sccache-linux-x86_64-v2"
     checksum
-    jq '.build = "qualification=operator-authorized-offline\n"' "$root/original-state" > "$root/state/release.json"
+    jq '.build += "qualification=operator-authorized-offline\n"' "$root/original-state" > "$root/state/release.json"
     cp "$root/state/release.json" "$root/lineage-state"
     export MOCK_RELATION=diverged
     result=$("$updater" --plan-only)
@@ -223,7 +224,7 @@ protocol="$(dirname -- "$updater")/release-protocol.env"
 # The release protocol is bumped deliberately for incompatible changes.
 # Validate the contract rather than freezing one historical version.
 rg -xq 'dist_protocol=[1-9][0-9]*' "$protocol"
-rg -xq 'rollout_epoch=[1-9][0-9]*' "$protocol"
+"$(dirname -- "$updater")/host-native-metadata" source-contract "$(dirname -- "$protocol")" >/dev/null
 rg -xq 'cache_epoch=[1-9][0-9]*' "$protocol"
 rg -Fxq 'glibc_abi_max=2.39' "$protocol"
 # Development pushes still run CI, but only an explicit operator action may
