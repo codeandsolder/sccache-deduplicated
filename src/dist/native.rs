@@ -506,7 +506,10 @@ impl NativeCacheClient {
             Role,
             mesh::{decode, encode},
         };
-        let hints = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);
+        let hints = sccache_peer_identity::RouteSet::new(
+            self.peer.scheduler_address(),
+            self.cache_routes().iter(),
+        );
         let bytes = if let Some(known) = known {
             let link = self
                 .routes
@@ -1584,7 +1587,7 @@ fn reset_file(mut file: &File) -> Result<()> {
     Ok(())
 }
 
-fn interrupted_http(error: &wreq::Error) -> bool {
+pub(super) fn interrupted_http(error: &wreq::Error) -> bool {
     // Wreq's body stream reports truncated HTTP responses as decode errors.
     // Complete invalid bincode messages are decoded separately and are fatal.
     error.is_timeout()

@@ -243,6 +243,59 @@ async fn three_node_mesh_preserves_surviving_paths_during_interface_loss() -> Re
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn local_address_removal_retires_only_affected_authenticated_link() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Node)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Node)?;
+    let ipv4 = Endpoint::start(&b).await?;
+    let ipv6 = Endpoint::start_at(&b, "[::1]:0").await?;
+    let a_mesh = a.mesh()?;
+    let b_mesh = b.mesh()?;
+    let _echo = b_mesh.register(7, |_, body| async move { Ok(body) })?;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&entered);
+    let _wait = b_mesh.register(8, move |_, _| {
+        let signal = Arc::clone(&signal);
+        async move {
+            signal.notify_one();
+            std::future::pending().await
+        }
+    })?;
+    let available = [ipv4.address.ip(), ipv6.address.ip()];
+    a_mesh.reconcile_local_addresses(&available);
+    let healthy = ClusterHttpClient::new(&a, b.id()?, Role::Node, ipv4.address)?
+        .mesh_link()
+        .await?;
+    let v6_client = ClusterHttpClient::new(&a, b.id()?, Role::Node, ipv6.address)?;
+    let removed = v6_client.mesh_link().await?;
+    let pending = tokio::spawn({
+        let removed = Arc::clone(&removed);
+        async move { removed.call(8, vec![]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified()).await?;
+    // The TCP socket itself is still alive: this exercises immediate
+    // invalidation by the local topology snapshot, before a heartbeat fails.
+    a_mesh.reconcile_local_addresses(&available[..1]);
+    tokio::time::timeout(Duration::from_secs(1), removed.disconnected()).await?;
+    assert!(pending.await?.is_err());
+    let paths = a_mesh.links_to(b.id()?, Role::Node);
+    assert_eq!(paths.len(), 1);
+    assert!(Arc::ptr_eq(&paths[0], &healthy));
+    assert_eq!(healthy.call(7, vec![1]).await?, [1]);
+    // Even a successful socket handshake cannot resurrect a removed path.
+    assert!(v6_client.mesh_link().await.is_err());
+    a_mesh.reconcile_local_addresses(&available);
+    let restored = v6_client.mesh_link().await?;
+    assert_ne!(restored.info().connection, removed.info().connection);
+    assert_eq!(restored.call(7, vec![2]).await?, [2]);
+    assert_eq!(healthy.call(7, vec![3]).await?, [3]);
+    assert_eq!(a_mesh.links_to(b.id()?, Role::Node).len(), 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn large_rpc_does_not_prevent_independent_small_rpc() -> Result<()> {
     let directory = tempfile::tempdir()?;

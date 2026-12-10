@@ -67,6 +67,18 @@ impl RequestDeadline {
     }
 }
 
+/// Every attempted route failed before the request was sent. This is
+/// stronger than a generic transport failure: even a non-idempotent
+/// control operation may safely try a fresh connection.
+#[derive(Debug)]
+struct UnsentControlRequest;
+
+impl std::fmt::Display for UnsentControlRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("native control request could not establish any route")
+    }
+}
+
 struct Advertisement {
     routes: RouteSet,
     received_at: Instant,
@@ -130,44 +142,37 @@ impl RouteDiscoveryState {
 /// Ordered distinct routes for one operation. Only when all initial routes
 /// have failed safely may the caller wait for one in-flight refresh.
 pub(super) struct RouteAttempts {
-    routes: Vec<Route>,
-    cursor: usize,
+    attempted: Vec<Route>,
     transfer: Option<Transfer>,
     refreshed: bool,
 }
 
 impl RouteAttempts {
-    fn take_next(&mut self) -> Option<Route> {
-        let route = self.routes.get(self.cursor).copied()?;
-        self.cursor += 1;
-        Some(route)
-    }
-
     pub(super) async fn next(
         &mut self,
         client: &NativeCacheClient,
         deadline: RequestDeadline,
     ) -> Result<Option<Route>> {
-        if let Some(route) = self.take_next() {
-            return Ok(Some(route));
-        }
-        if self.refreshed {
-            return Ok(None);
-        }
-        self.refreshed = true;
-        let routes = client.routes_after_failure(deadline).await?;
-        let mut additional = client.order_cache_endpoints(&routes, self.transfer);
-        // A newly authenticated advertisement can precede its RTT probe.
-        // Unmeasured advertised addresses remain eligible for a real TLS
-        // connection after all measured/configured paths have failed.
-        for route in routes.iter().map(Route::unbound) {
-            if !additional.contains(&route) {
-                additional.push(route);
+        let mut routes = client.cache_routes();
+        loop {
+            let ordered = client
+                .order_cache_endpoints(
+                    &routes,
+                    self.transfer,
+                    &self.attempted,
+                    deadline.remaining()?,
+                )
+                .await;
+            if let Some(route) = ordered.first().copied() {
+                self.attempted.push(route);
+                return Ok(Some(route));
             }
+            if self.refreshed {
+                return Ok(None);
+            }
+            self.refreshed = true;
+            routes = client.routes_after_failure(deadline).await?;
         }
-        additional.retain(|route| !self.routes.contains(route));
-        self.routes.extend(additional);
-        Ok(self.take_next())
     }
 }
 
@@ -176,10 +181,16 @@ impl NativeCacheClient {
     /// then refresh it independently of the caller's RPC or transfer budget.
     pub(super) fn cache_routes(&self) -> RouteSet {
         let fallback = || RouteSet::new(self.address, []);
-        if let Some(roster) = self.routes.roster_routes() {
-            return roster.borrow().as_ref().map_or_else(fallback, |routes| {
-                RouteSet::new(self.address, routes.iter())
-            });
+        if self.routes.roster_routes().is_some() {
+            return self
+                .routes
+                .advertised_routes(
+                    self.peer.scheduler_id(),
+                    sccache_cluster_identity::Role::Scheduler,
+                )
+                .map_or_else(fallback, |routes| {
+                    RouteSet::new(self.address, routes.iter())
+                });
         }
         let (routes, attempt) = {
             let Ok(mut cached) = self.candidates.lock() else {
@@ -265,7 +276,16 @@ impl NativeCacheClient {
             let _ = deadline
                 .capped(sccache_timing::timeouts().native_route_discovery())
                 .run(async {
-                    drop(roster.wait_for(Option::is_some).await?);
+                    drop(
+                        roster
+                            .wait_for(|snapshot| {
+                                snapshot.contains_key(&(
+                                    self.peer.scheduler_id(),
+                                    sccache_cluster_identity::Role::Scheduler,
+                                ))
+                            })
+                            .await?,
+                    );
                     Ok(())
                 })
                 .await;
@@ -311,10 +331,9 @@ impl NativeCacheClient {
                         .ok()
                         .and_then(|cached| cached.usable_routes(Instant::now()).cloned())
                 },
-                |roster| {
-                    roster
-                        .borrow()
-                        .as_ref()
+                |_| {
+                    self.routes
+                        .advertised_routes(self.peer.scheduler_id(), Role::Scheduler)
                         .map(|routes| RouteSet::new(self.address, routes.iter()))
                 },
             )
@@ -370,27 +389,31 @@ impl NativeCacheClient {
         Ok(request)
     }
 
-    pub(super) fn cache_attempts(&self, transfer: Option<Transfer>) -> RouteAttempts {
+    pub(super) const fn cache_attempts(transfer: Option<Transfer>) -> RouteAttempts {
         RouteAttempts {
-            routes: self.order_cache_endpoints(&self.cache_routes(), transfer),
-            cursor: 0,
+            attempted: Vec::new(),
             transfer,
             refreshed: false,
         }
     }
 
-    fn order_cache_endpoints(
+    async fn order_cache_endpoints(
         &self,
         routes: &sccache_peer_identity::RouteSet,
         transfer: Option<Transfer>,
-    ) -> Vec<crate::dist::cluster_routes::Route> {
-        let peer = self.peer.scheduler_id();
-        let role = sccache_cluster_identity::Role::Scheduler;
-        self.routes.prime(peer, role, routes);
-        transfer.map_or_else(
-            || self.routes.ordered(peer, role, routes),
-            |transfer| self.routes.ordered_transfer(peer, role, routes, transfer),
-        )
+        attempted: &[Route],
+        budget: Duration,
+    ) -> Vec<Route> {
+        self.routes
+            .ordered_for_request(
+                self.peer.scheduler_id(),
+                sccache_cluster_identity::Role::Scheduler,
+                routes,
+                transfer,
+                attempted,
+                budget,
+            )
+            .await
     }
 
     pub(super) async fn send_to_cache_async(
@@ -400,10 +423,25 @@ impl NativeCacheClient {
         deadline: RequestDeadline,
         transfer: Option<Transfer>,
     ) -> Result<(wreq::Response, crate::dist::cluster_routes::Route)> {
+        retry_native(
+            deadline.remaining()?,
+            || Box::pin(self.send_to_cache_once(operation, body.clone(), deadline, transfer)),
+            anyhow::Error::is::<UnsentControlRequest>,
+        )
+        .await
+    }
+
+    async fn send_to_cache_once(
+        &self,
+        operation: &str,
+        body: bytes::Bytes,
+        deadline: RequestDeadline,
+        transfer: Option<Transfer>,
+    ) -> Result<(wreq::Response, Route)> {
         deadline
             .run(async {
                 let mut last_error = None;
-                let mut routes = self.cache_attempts(transfer);
+                let mut routes = Self::cache_attempts(transfer);
                 while let Some(address) = routes.next(self, deadline).await? {
                     deadline.remaining()?;
                     let request = self.request_at(operation, address)?;
@@ -422,7 +460,9 @@ impl NativeCacheClient {
                                 sccache_cluster_identity::Role::Scheduler,
                                 address,
                             );
-                            last_error = Some(error);
+                            last_error = Some(anyhow::Error::new(error).context(format!(
+                                "native {operation} connection via {address:?} failed"
+                            )));
                         }
                         Ok(response) => {
                             // A real authenticated response is route evidence even
@@ -436,10 +476,20 @@ impl NativeCacheClient {
                             );
                             return Ok((response, address));
                         }
-                        Err(error) => return Err(error.into()),
+                        Err(error) => {
+                            self.routes.note_http_failure(
+                                self.peer.scheduler_id(),
+                                sccache_cluster_identity::Role::Scheduler,
+                                address,
+                                &error,
+                            );
+                            return Err(error.into());
+                        }
                     }
                 }
-                Err(last_error.context("native cache route unavailable")?.into())
+                Err(last_error
+                    .context("native cache route unavailable")?
+                    .context(UnsentControlRequest))
             })
             .await
     }
@@ -478,7 +528,18 @@ impl NativeCacheClient {
         self.action_wait(deadline.run(async {
             let mut backoff = Duration::from_millis(100);
             loop {
-                match self.routes.mesh_link(peer, role, routes).await {
+                // A long-running watch must follow a new scheduler advertisement
+                // after renumbering, not redial the snapshot it started with.
+                let current_routes;
+                let hints = if role == sccache_cluster_identity::Role::Scheduler
+                    && peer == self.peer.scheduler_id()
+                {
+                    current_routes = self.cache_routes();
+                    &current_routes
+                } else {
+                    routes
+                };
+                match self.routes.mesh_link(peer, role, hints).await {
                     Ok(link) => match link.call(method, body.clone()).await {
                         Ok(reply) => {
                             return Ok(codec()
@@ -693,14 +754,25 @@ impl NativeCacheClient {
         Box::pin(async move {
             let result = self
                 .action_wait(deadline.run(async move {
-                    let (response, _) = self
+                    let (response, address) = self
                         .send_to_cache_async(operation, data, deadline, None)
                         .await?;
-                    crate::http_client::read_bounded_bytes_async(
+                    let result = crate::http_client::read_bounded_bytes_async(
                         response.error_for_status()?,
                         usize::try_from(self.metadata_limit)?,
                     )
-                    .await
+                    .await;
+                    if let Err(error) = &result
+                        && let Some(error) = error.downcast_ref::<wreq::Error>()
+                    {
+                        self.routes.note_http_failure(
+                            self.peer.scheduler_id(),
+                            sccache_cluster_identity::Role::Scheduler,
+                            address,
+                            error,
+                        );
+                    }
+                    result
                 }))
                 .await;
             #[cfg(all(target_os = "linux", feature = "dist-client"))]
@@ -879,6 +951,7 @@ mod tests {
         NativeCacheClient,
         RouteSet,
         tokio_util::task::AbortOnDropHandle<()>,
+        tokio::net::TcpSocket,
     )> {
         use sccache_cluster_identity::{
             ClusterCa, ClusterListener, EnrollmentAuthority, Identity, PeerConfig, PeerCredentials,
@@ -937,7 +1010,6 @@ mod tests {
                 .merge(extra),
         )?;
         let server = crate::util::spawn(async move {
-            let _unavailable = unavailable;
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
@@ -970,7 +1042,7 @@ mod tests {
             Duration::from_secs(5),
             1024,
         )?;
-        Ok((client, expected, server))
+        Ok((client, expected, server, unavailable))
     }
 
     #[cfg(feature = "dist-server")]
@@ -979,7 +1051,7 @@ mod tests {
     -> Result<()> {
         let directory = tempfile::tempdir()?;
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        let (client, advertised, _server) = discovery_fixture(
+        let (client, advertised, _server, _unavailable) = discovery_fixture(
             directory.path(),
             std::sync::Arc::clone(&release),
             axum::Router::new(),
@@ -1000,11 +1072,139 @@ mod tests {
 
     #[cfg(feature = "dist-server")]
     #[tokio::test]
+    async fn control_recovers_after_all_initial_connections_fail() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        // Never answer the advisory discovery request: the first pass has
+        // only its configured, non-listening route to try.
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (client, advertised, _server, dormant) =
+            discovery_fixture(directory.path(), release, axum::Router::new()).await?;
+        assert_eq!(client.cache_routes(), RouteSet::new(advertised.primary, []));
+        let mut discovery = client
+            .candidates
+            .lock()
+            .map_err(|_| anyhow::anyhow!("route discovery lock poisoned"))?
+            .pending
+            .clone()
+            .context("missing initial discovery attempt")?;
+        let destination = client.peer.scheduler_address();
+        let recovered = async move {
+            // The refresh timeout completes the initial failed-route pass.
+            // Reopen the original endpoint and forward TCP bytes transparently;
+            // the scheduler still terminates and verifies the real TLS session.
+            let _ = discovery.changed().await;
+            let listener = dormant.listen(128)?;
+            let proxy = crate::util::spawn(async move {
+                let mut connections = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        accepted = listener.accept() => {
+                            let Ok((mut incoming, _)) = accepted else { break; };
+                            connections.spawn(async move {
+                                if let Ok(mut outgoing) = tokio::net::TcpStream::connect(destination).await {
+                                    let _ = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await;
+                                }
+                            });
+                        }
+                        Some(_) = connections.join_next(), if !connections.is_empty() => {},
+                    }
+                }
+            });
+            Ok::<_, anyhow::Error>(proxy)
+        };
+        let (reply, proxy) = tokio::join!(biased;
+            client.control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5)),
+            recovered,
+        );
+        let _proxy = proxy?;
+        assert_eq!(reply?, 7);
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn live_alternate_wins_over_tcp_blackhole_without_waiting_for_connect_timeout()
+    -> Result<()> {
+        use sccache_cluster_identity::Role;
+        let directory = tempfile::tempdir()?;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (client, advertised, _server, dormant) =
+            discovery_fixture(directory.path(), release, axum::Router::new()).await?;
+        // Simulate an interface that still accepts TCP but never completes
+        // TLS; another authenticated interface remains available throughout.
+        let listener = dormant.listen(128)?;
+        let _blackhole = crate::util::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                connections.spawn(async move {
+                    std::future::pending::<()>().await;
+                    drop(socket);
+                });
+            }
+        });
+        client.routes.enable_roster_routes();
+        let peer = client.peer.scheduler_id();
+        client
+            .routes
+            .update_roster_routes([((peer, Role::Scheduler), advertised.clone())].into());
+        let started = tokio::time::Instant::now();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5)),
+        )
+        .await??;
+        assert_eq!(reply, 7);
+        assert!(started.elapsed() < sccache_timing::timeouts().cluster_connect());
+        let selected = client.routes.ordered(peer, Role::Scheduler, &advertised);
+        assert_ne!(selected[0].address, advertised.primary);
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn control_does_not_repeat_a_request_after_response_body_failure() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let directory = tempfile::tempdir()?;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let routes = axum::Router::new().route(
+            "/api/v5/native/client/ambiguous",
+            axum::routing::post(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    axum::body::Body::from_stream(futures::stream::iter([
+                        Ok(bytes::Bytes::from_static(&[7])),
+                        Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+                    ]))
+                }
+            }),
+        );
+        let (client, _, _server, _unavailable) =
+            discovery_fixture(directory.path(), Arc::clone(&release), routes).await?;
+        release.notify_one();
+        client
+            .control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5))
+            .await?;
+        let result = client
+            .control_with_timeout_async::<_, u8>("ambiguous", &(), Duration::from_secs(5))
+            .await;
+        assert!(result.is_err());
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
     async fn managed_node_shares_route_evidence_and_recovers_via_roster() -> Result<()> {
         use sccache_cluster_identity::Role;
         let directory = tempfile::tempdir()?;
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        let (origin, advertised, _server) =
+        let (origin, advertised, _server, _unavailable) =
             discovery_fixture(directory.path(), release, axum::Router::new()).await?;
         let executor = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{}/", advertised.primary))?,
@@ -1021,7 +1221,7 @@ mod tests {
         // enable recovery after the configured route fails.
         let (reply, ()) = tokio::join!(biased;
             executor.control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5)),
-            async { origin.routes.update_roster_routes(advertised.clone()); },
+            async { origin.routes.update_roster_routes([((origin.peer.scheduler_id(), Role::Scheduler), advertised.clone())].into()); },
         );
         assert_eq!(reply?, 7);
         assert_eq!(origin.cache_routes(), advertised);
@@ -1058,7 +1258,7 @@ mod tests {
                 }
             }),
         );
-        let (client, _, _server) =
+        let (client, _, _server, _unavailable) =
             discovery_fixture(directory.path(), release.clone(), routes).await?;
         release.notify_one();
         client

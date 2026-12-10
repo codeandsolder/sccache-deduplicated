@@ -368,6 +368,7 @@ pub(super) struct DeliveryRoute {
 pub struct RouteBook {
     samples: Mutex<HashMap<Key, Sample>>,
     transfers: AtomicUsize,
+    changes: tokio::sync::watch::Sender<()>,
 }
 
 impl RouteBook {
@@ -446,6 +447,8 @@ impl RouteBook {
             };
             sample.pending_until = now + interval;
         }
+        drop(samples);
+        self.changes.send_replace(());
     }
 
     pub fn observe(&self, peer: PeerId, role: Role, address: Route, elapsed: Option<Duration>) {
@@ -512,6 +515,7 @@ impl RouteBook {
                 };
         }
         drop(samples);
+        self.changes.send_replace(());
     }
 
     /// Record completed encoded-body goodput, separately in each direction.
@@ -719,15 +723,59 @@ impl RouteBook {
                 .transfers
                 .fetch_add(1, Ordering::Relaxed)
                 .is_multiple_of(16);
+        let candidates = candidates(routes);
         let mut result = self
-            .ranked(peer, role, routes, transfer, explore)
+            .rank_candidates(peer, role, &candidates, transfer, explore)
             .into_iter()
             .map(|route| route.address)
             .collect::<Vec<_>>();
-        if !result.contains(&Route::unbound(routes.primary)) {
-            result.push(Route::unbound(routes.primary));
+        // A missing measurement is not a failed route. Try every eligible
+        // source/destination pair, with explicit failures last, including the
+        // configured primary. No single preferred interface is mandatory.
+        for route in candidates {
+            if !result.contains(&route) {
+                result.push(route);
+            }
         }
-        result
+        let (mut ready, cold, failed) = {
+            let samples = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            let (mut ready, mut cold, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+            for address in result {
+                match samples.get(&Key {
+                    peer,
+                    role,
+                    address,
+                }) {
+                    Some(sample) if sample.expires > now && sample.measured.is_some() => {
+                        ready.push(address);
+                    }
+                    Some(sample) if sample.suppresses_delivery(now) => failed.push(address),
+                    _ => cold.push(address),
+                }
+            }
+            drop(samples);
+            (ready, cold, failed)
+        };
+        ready.extend(cold);
+        ready.extend(failed);
+        ready
+    }
+
+    pub(super) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    pub(super) fn reachable(&self, peer: PeerId, role: Role, address: Route) -> bool {
+        self.samples
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&Key {
+                peer,
+                role,
+                address,
+            })
+            .is_some_and(|sample| sample.measured.is_some() && sample.expires > Instant::now())
     }
 
     /// Compare alternative sources without consuming an exploration slot.
@@ -826,13 +874,24 @@ impl RouteBook {
         transfer: Option<Transfer>,
         explore: bool,
     ) -> Vec<RankedRoute> {
-        let candidates = candidates(routes);
+        self.rank_candidates(peer, role, &candidates(routes), transfer, explore)
+    }
+
+    fn rank_candidates(
+        &self,
+        peer: PeerId,
+        role: Role,
+        candidates: &[Route],
+        transfer: Option<Transfer>,
+        explore: bool,
+    ) -> Vec<RankedRoute> {
         // Copy only the small requested set; never hold the route book while
         // acquiring interface statistics, computing costs or sorting results.
         let observed = {
             let samples = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
             candidates
-                .into_iter()
+                .iter()
+                .copied()
                 .filter_map(|address| {
                     samples
                         .get(&Key {
@@ -1176,7 +1235,7 @@ mod tests {
         let book = RouteBook::default();
         assert_eq!(
             book.ordered(peer, Role::Node, &routes, None),
-            [Route::unbound(primary)]
+            [Route::unbound(primary), Route::unbound(lan)]
         );
         assert_eq!(
             book.reserve(peer, Role::Node, &routes)
@@ -1204,15 +1263,43 @@ mod tests {
         );
         assert_eq!(
             book.ordered(other, Role::Node, &routes, None),
-            [Route::unbound(primary)]
+            [Route::unbound(primary), Route::unbound(lan)]
         );
         book.observe(peer, Role::Node, Route::unbound(lan), None);
         assert_eq!(
             book.ordered(peer, Role::Node, &routes, None),
-            [Route::unbound(primary)]
+            [Route::unbound(primary), Route::unbound(lan)]
         );
         Ok(())
     }
+    #[test]
+    fn cold_alternate_precedes_failed_primary_for_every_request_class() -> anyhow::Result<()> {
+        let primary = Route::unbound("127.0.0.1:10501".parse()?);
+        let alternate = Route::unbound("127.0.0.2:10501".parse()?);
+        let routes = RouteSet::new(primary.address, [alternate.address]);
+        let peer = PeerId::from_digest([3; 32]);
+        let book = RouteBook::default();
+        for role in [Role::Node, Role::Scheduler] {
+            book.observe(peer, role, primary, None);
+            for transfer in [
+                None,
+                Some(Transfer::UploadWire(4096)),
+                Some(Transfer::DownloadCas(4096)),
+            ] {
+                assert_eq!(
+                    book.ordered(peer, role, &routes, transfer),
+                    [alternate, primary]
+                );
+            }
+            book.observe(peer, role, primary, Some(Duration::from_millis(1)));
+            assert_eq!(
+                book.ordered(peer, role, &routes, None),
+                [primary, alternate]
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "dist-server")]
     #[test]
     fn externally_forwarded_routes_override_listener_discovery() -> anyhow::Result<()> {

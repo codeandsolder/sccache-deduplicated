@@ -5,7 +5,7 @@ use crate::{NetworkPath, PeerId, Role, TlsCredentials};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     net::IpAddr,
     pin::Pin,
@@ -103,13 +103,29 @@ type Identity = (PeerId, Role, [u8; 32]);
 type SharedMeshes = Mutex<HashMap<Identity, Weak<Mesh>>>;
 const MAX_LINKS: usize = 4096;
 
+#[derive(Default)]
+struct LinkTable {
+    paths: BTreeMap<LinkKey, Arc<Link>>,
+    // None until the platform has supplied its first authoritative snapshot.
+    local_addresses: Option<BTreeSet<IpAddr>>,
+}
+
+fn local_address_available(addresses: &BTreeSet<IpAddr>, address: IpAddr) -> bool {
+    addresses.contains(&address)
+        // IPv4 loopback can use the whole routed 127/8, not only the address
+        // returned by getifaddrs. Losing lo still retires all of those paths.
+        || (address.is_ipv4()
+            && address.is_loopback()
+            && addresses.iter().any(|ip| ip.is_ipv4() && ip.is_loopback()))
+}
+
 /// All control consumers of the same enrolled identity share this path table.
 /// A link never owns the mesh; destroying the final owner closes its links.
 pub struct Mesh {
     local: PeerId,
     role: Role,
     pub(crate) policy: Policy,
-    links: Mutex<BTreeMap<LinkKey, Arc<Link>>>,
+    links: Mutex<LinkTable>,
     handlers: Mutex<HashMap<u16, Service>>,
     reliable: reliable::Reliable,
     authorization: OnceLock<Box<PeerGate>>,
@@ -175,7 +191,7 @@ impl Mesh {
     /// Close paths invalidated by an authorization revision immediately.
     pub fn recheck_authorization(&self) {
         let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
-        for link in links.values() {
+        for link in links.paths.values() {
             if !link.closed() && !self.authorized(link.remote.id, link.remote.role) {
                 link.close();
             }
@@ -184,6 +200,32 @@ impl Mesh {
         // Logical exchanges can survive a disconnected physical path.
         // Notify their authorization watches even when no socket remains.
         self.changed();
+    }
+
+    /// Apply a successful snapshot of currently usable local interface addresses.
+    /// Retire only affected sockets, including inbound links, and reject a
+    /// concurrently completing handshake on a removed address. An unrelated
+    /// interface change never tears down surviving sessions.
+    pub fn reconcile_local_addresses(&self, addresses: &[IpAddr]) {
+        let available = addresses.iter().map(IpAddr::to_canonical).collect();
+        let mut table = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        if table.local_addresses.as_ref() == Some(&available) {
+            return;
+        }
+        let before = table.paths.len();
+        table.paths.retain(|_, link| {
+            let keep = local_address_available(&available, link.remote.local_path.local);
+            if !keep {
+                link.close();
+            }
+            keep
+        });
+        let changed = before != table.paths.len();
+        table.local_addresses = Some(available);
+        drop(table);
+        if changed {
+            self.changed();
+        }
     }
 
     /// Register a role-specific bounded RPC handler until the registration is dropped.
@@ -304,6 +346,7 @@ impl Mesh {
         self.links
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .paths
             .values()
             .filter(|link| !link.closed() && self.authorized(link.remote.id, link.remote.role))
             .map(|link| link.info())
@@ -321,6 +364,7 @@ impl Mesh {
         };
         let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
         let visible = links
+            .paths
             .range(start..)
             .take_while(|(key, _)| key.peer == peer)
             .any(|(_, link)| {
@@ -339,6 +383,7 @@ impl Mesh {
         self.links
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .paths
             .values()
             .filter(|link| {
                 !link.closed()
@@ -357,6 +402,7 @@ impl Mesh {
         self.links
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .paths
             .values()
             .filter(|link| {
                 !link.closed()
@@ -380,6 +426,7 @@ impl Mesh {
         self.links
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .paths
             .values()
             .filter(|link| {
                 let remote = link.remote;
@@ -406,15 +453,27 @@ impl Mesh {
         );
         let key = candidate.remote.key();
         let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(current) = links.get(&key) {
+        ensure!(
+            links.local_addresses.as_ref().is_none_or(|addresses| {
+                local_address_available(addresses, candidate.remote.local_path.local)
+            }),
+            std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "mesh handshake completed on a removed local interface address",
+            )
+        );
+        if let Some(current) = links.paths.get(&key) {
             if !current.closed() && current.rank <= candidate.rank {
                 return Ok(Arc::clone(current));
             }
             current.close();
         } else {
-            ensure!(links.len() < MAX_LINKS, "mesh path capacity exhausted");
+            ensure!(
+                links.paths.len() < MAX_LINKS,
+                "mesh path capacity exhausted"
+            );
         }
-        links.insert(key, Arc::clone(&candidate));
+        links.paths.insert(key, Arc::clone(&candidate));
         drop(links);
         self.changed();
         Ok(candidate)
@@ -424,10 +483,11 @@ impl Mesh {
         let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
         let key = link.remote.key();
         if links
+            .paths
             .get(&key)
             .is_some_and(|current| Arc::ptr_eq(current, link))
         {
-            links.remove(&key);
+            links.paths.remove(&key);
             drop(links);
             self.changed();
         }
@@ -440,6 +500,7 @@ impl Drop for Mesh {
             .links
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
+            .paths
             .values()
         {
             link.close();
