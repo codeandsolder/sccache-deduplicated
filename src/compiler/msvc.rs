@@ -30,7 +30,7 @@ use fs_err as fs;
 use log::Level::Debug;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -1471,6 +1471,7 @@ struct ExpandIncludeFile<'a> {
     /// These are also reversed compared to the order in the response file,
     /// so they can be visited in front-to-back order by popping from the end.
     stack: Vec<OsString>,
+    budget: super::response_files::ResponseBudget,
 }
 
 impl<'a> ExpandIncludeFile<'a> {
@@ -1483,6 +1484,7 @@ impl<'a> ExpandIncludeFile<'a> {
                 .map(std::borrow::ToOwned::to_owned)
                 .collect(),
             stack: Vec::new(),
+            budget: super::response_files::ResponseBudget::default(),
             cwd,
         }
     }
@@ -1507,7 +1509,11 @@ impl Iterator for ExpandIncludeFile<'_> {
             };
             let file_path = self.cwd.join(file_arg);
             // Read the contents of the response file, accounting for non-utf8 encodings.
-            let content = match File::open(&file_path).and_then(|mut file| read_text(&mut file)) {
+            let content = match self
+                .budget
+                .read(&file_path)
+                .and_then(|bytes| decode_response_text(&bytes).map_err(Into::into))
+            {
                 Ok(content) => content,
                 Err(err) => {
                     debug!("failed to read @-file `{}`: {err}", file_path.display());
@@ -1523,23 +1529,28 @@ impl Iterator for ExpandIncludeFile<'_> {
 
             // Parse the response file contents, taking into account quote-wrapped strings and new-line separators.
             // Special implementation to account for MSVC response file format.
-            let resp_file_args = SplitMsvcResponseFileArgs::from(&content).collect::<Vec<_>>();
-            // Pump arguments back to the stack, in reverse order so we can `Vec::pop` and visit in original front-to-back order.
-            let rev_args = resp_file_args.iter().rev().map(std::convert::Into::into);
-            self.stack.extend(rev_args);
+            let response_args = match self
+                .budget
+                .collect_arguments(SplitMsvcResponseFileArgs::from(&content).map(OsString::from))
+            {
+                Ok(arguments) => arguments,
+                Err(error) => {
+                    debug!(
+                        "failed to expand @-file `{}`: {error:#}",
+                        file_path.display()
+                    );
+                    return Some(arg);
+                }
+            };
+            // Pump arguments back to the stack in reverse order.
+            self.stack.extend(response_args.into_iter().rev());
         }
     }
 }
 
-/// Reads the text stream as a unicode buffer, prioritizing UTF-8, UTF-16 (big and little endian), and falling back on ISO 8859-1.
-fn read_text<R>(reader: &mut R) -> io::Result<String>
-where
-    R: Read,
-{
-    let mut buf = Vec::new();
-    reader.read_to_end(&mut buf)?;
-
-    let (result, _, has_error) = encoding_rs::WINDOWS_1252.decode(&buf);
+/// Decode BOM-marked UTF-8/UTF-16, otherwise use Windows-1252.
+fn decode_response_text(bytes: &[u8]) -> io::Result<String> {
+    let (result, _, has_error) = encoding_rs::WINDOWS_1252.decode(bytes);
 
     if has_error {
         Err(io::Error::new(

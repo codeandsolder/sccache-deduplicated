@@ -22,7 +22,7 @@ use crate::compiler::c::{
     ParsedArguments, PreprocessMode,
 };
 use crate::compiler::c::{assembler_include_dirs, is_native_codegen_arg};
-use crate::compiler::response_files::ResponseFileExpansion;
+use crate::compiler::response_files::{ResponseBudget, ResponseFileExpansion};
 use crate::compiler::{ColorMode, CompilerArguments, Language, clang};
 use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
@@ -1413,9 +1413,7 @@ impl Iterator for ExpandIncludeFile<'_> {
             // back to invoking the compiler directly.
             //
             // [1]: https://gcc.gnu.org/onlinedocs/gcc/Overall-Options.html#Overall-Options
-            if !self.expansion.expand(&file, |contents| {
-                Some(split_gnu_response_file_args(contents))
-            }) {
+            if !self.expansion.expand(&file, split_gnu_response_file_args) {
                 return Some(arg);
             }
         }
@@ -1440,7 +1438,10 @@ impl Iterator for ExpandIncludeFile<'_> {
 ///
 /// Whitespace is restricted to ASCII, matching the compilers' own tokenizers
 /// (a non-ASCII Unicode space inside a filename must not split an argument).
-fn split_gnu_response_file_args(contents: &str) -> Vec<OsString> {
+fn split_gnu_response_file_args(
+    contents: &str,
+    budget: &mut ResponseBudget,
+) -> Result<Vec<OsString>> {
     let mut args = Vec::new();
     let mut token = String::new();
     let mut token_started = false;
@@ -1450,7 +1451,7 @@ fn split_gnu_response_file_args(contents: &str) -> Vec<OsString> {
         match c {
             c if c.is_ascii_whitespace() => {
                 if token_started {
-                    args.push(OsString::from(std::mem::take(&mut token)));
+                    budget.push_argument(&mut args, OsString::from(std::mem::take(&mut token)))?;
                     token_started = false;
                 }
             }
@@ -1486,10 +1487,10 @@ fn split_gnu_response_file_args(contents: &str) -> Vec<OsString> {
     }
 
     if token_started {
-        args.push(OsString::from(token));
+        budget.push_argument(&mut args, OsString::from(token))?;
     }
 
-    args
+    Ok(args)
 }
 
 #[cfg(test)]
@@ -2808,61 +2809,43 @@ mod test {
     }
 
     #[test]
-    fn test_split_gnu_response_file_args() {
+    fn test_split_gnu_response_file_args() -> Result<()> {
+        let split =
+            |contents: &str| split_gnu_response_file_args(contents, &mut ResponseBudget::default());
         // Plain whitespace separation, including newlines and tabs.
         assert_eq!(
             ovec!["-c", "foo.c", "-o", "foo.o"],
-            split_gnu_response_file_args("-c foo.c\n\t-o  foo.o\n")
+            split("-c foo.c\n\t-o  foo.o\n")?
         );
         // Quotes group an argument and are stripped.
         assert_eq!(
             ovec!["-I", "/a path/with spaces", "-DFOO=bar baz"],
-            split_gnu_response_file_args("-I \"/a path/with spaces\" '-DFOO=bar baz'")
+            split("-I \"/a path/with spaces\" '-DFOO=bar baz'")?
         );
         // Quotes may abut unquoted text.
-        assert_eq!(
-            ovec!["-DA=a b c"],
-            split_gnu_response_file_args("-DA=\"a b c\"")
-        );
+        assert_eq!(ovec!["-DA=a b c"], split("-DA=\"a b c\"")?);
         // Backslash escapes the next character outside quotes.
-        assert_eq!(
-            ovec!["a b", "c\\d"],
-            split_gnu_response_file_args("a\\ b c\\\\d")
-        );
+        assert_eq!(ovec!["a b", "c\\d"], split("a\\ b c\\\\d")?);
         // Backslash escapes inside double quotes but not single quotes.
-        assert_eq!(
-            ovec!["a\"b", "c\\d"],
-            split_gnu_response_file_args("\"a\\\"b\" 'c\\d'")
-        );
+        assert_eq!(ovec!["a\"b", "c\\d"], split("\"a\\\"b\" 'c\\d'")?);
         // Empty quotes represent a real empty argument, not absent input.
-        assert_eq!(
-            ovec!["-c", "", "foo.c"],
-            split_gnu_response_file_args("-c \"\" foo.c")
-        );
+        assert_eq!(ovec!["-c", "", "foo.c"], split("-c \"\" foo.c")?);
         assert_eq!(
             ovec!["-I", "", "-c", "src.c", "-o", "src.o"],
-            split_gnu_response_file_args("-I \"\" -c src.c -o src.o")
+            split("-I \"\" -c src.c -o src.o")?
         );
-        assert_eq!(
-            ovec!["", "", "ab"],
-            split_gnu_response_file_args("'' \"\" a\"\"b")
-        );
+        assert_eq!(ovec!["", "", "ab"], split("'' \"\" a\"\"b")?);
         // Empty or whitespace-only input produces no arguments.
-        assert_eq!(
-            split_gnu_response_file_args(""),
-            [] as [std::ffi::OsString; 0]
-        );
-        assert_eq!(
-            split_gnu_response_file_args("   \n\t"),
-            [] as [std::ffi::OsString; 0]
-        );
+        assert_eq!(split("")?, [] as [std::ffi::OsString; 0]);
+        assert_eq!(split("   \n\t")?, [] as [std::ffi::OsString; 0]);
         // A trailing backslash with nothing to escape is dropped.
-        assert_eq!(ovec!["foo"], split_gnu_response_file_args("foo\\"));
+        assert_eq!(ovec!["foo"], split("foo\\")?);
         // A trailing backslash at the end of a double-quoted string is dropped.
-        assert_eq!(ovec!["x"], split_gnu_response_file_args("\"x\\"));
+        assert_eq!(ovec!["x"], split("\"x\\")?);
         // An unterminated quote consumes the rest of the input as one argument.
-        assert_eq!(ovec!["abc"], split_gnu_response_file_args("\"abc"));
-        assert_eq!(ovec!["a b"], split_gnu_response_file_args("'a b"));
+        assert_eq!(ovec!["abc"], split("\"abc")?);
+        assert_eq!(ovec!["a b"], split("'a b")?);
+        Ok(())
     }
 
     #[test]
