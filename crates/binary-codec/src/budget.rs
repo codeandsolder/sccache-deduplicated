@@ -6,7 +6,7 @@ use std::{cell::Cell, mem::size_of};
 
 const MAX_DEPTH: usize = 128;
 
-pub(super) struct Budget {
+pub struct Budget {
     steps: Cell<u64>,
     allocation: Cell<u64>,
     owned: bool,
@@ -45,7 +45,7 @@ impl Budget {
     }
 }
 
-pub(super) struct Guard<'a, D> {
+pub struct Guard<'a, D> {
     inner: D,
     budget: &'a Budget,
     depth: usize,

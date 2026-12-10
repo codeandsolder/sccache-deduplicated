@@ -715,7 +715,7 @@ impl UploadHeader {
     pub const SIZE: usize = 73;
 
     /// Encode the header independently of the typed metadata codec.
-    #[must_use]
+    #[must_use = "the receiver needs the upload header before the physical body"]
     pub fn to_wire(self) -> [u8; Self::SIZE] {
         let mut bytes = [0; Self::SIZE];
         bytes[..32].copy_from_slice(&self.ticket.0);

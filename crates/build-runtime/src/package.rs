@@ -97,7 +97,7 @@ impl PackageSource {
     pub const SIZE: usize = 44;
 
     /// Encode a fixed archive header independently of the typed codec.
-    #[must_use]
+    #[must_use = "the header precedes the original archive bytes"]
     pub fn to_wire(self) -> [u8; Self::SIZE] {
         let mut bytes = [0; Self::SIZE];
         bytes[..32].copy_from_slice(&self.identity.sha256);
