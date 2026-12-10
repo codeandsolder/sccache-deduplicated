@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Real managed daemon and destination-host acceptance. The device mode
+# validates the actual Vulkan adapter, not merely a readable render node.
+set -euo pipefail
+
+[[ ($# == 2 || $# == 4) && $1 =~ ^sha256:[0-9a-f]{64}$ && ! -e $2 ]] || {
+    echo 'Usage: test-destination IMAGE_ID ABSENT_OUTPUT_DIRECTORY [RENDER_NODE EXPECTED_VULKAN_ADAPTER]' >&2
+    exit 64
+}
+image=$1
+here=$(dirname -- "$(realpath -- "$0")")
+toolchain=$(cd "$here"; rustup show active-toolchain)
+toolchain=${toolchain%% *}
+mkdir -p "$2"
+root=$(realpath -- "$2")
+scratch=$(mktemp -d "$root/fixture.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+mode=(--host)
+if [[ $# == 4 ]]; then
+    mode=(--require-device "$3")
+    [[ -c $3 ]] || exit 69
+else
+    if compgen -G '/dev/dri/renderD*' >/dev/null; then
+        echo 'Software-only acceptance requires a host without a render device' >&2
+        exit 69
+    fi
+fi
+project="$scratch/project with spaces"
+mkdir -p "$project/src" "$project/tests"
+cd "$project"
+cat > Cargo.toml <<'TOML'
+[package]
+name = "destination-probe"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+TOML
+cat > Cargo.lock <<'TOML'
+version = 4
+[[package]]
+name = "destination-probe"
+version = "0.1.0"
+TOML
+cat > build.rs <<'RUST'
+use std::{env, fs, os::unix::fs::PermissionsExt, path::{Path, PathBuf}};
+fn main() {
+    assert!(!Path::new("/dev/dri").exists(), "host GPU leaked into compilation");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("witness"), "generated data").unwrap();
+    let child = out.join("generated-child");
+    fs::write(&child, "#!/bin/sh\nprintf 'generated child: %s\\n' \"$1\"\n").unwrap();
+    fs::set_permissions(child, fs::Permissions::from_mode(0o755)).unwrap();
+}
+RUST
+cat > src/main.rs <<'RUST'
+use std::{env, path::Path, process::{self, Command}};
+fn main() {
+    let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "gpu") {
+        let output = Command::new("vulkaninfo").arg("--summary").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let summary = String::from_utf8(output.stdout).unwrap();
+        assert!(summary.lines().any(|line| line.contains("deviceName") && line.contains(&args[1])), "{summary}");
+        print!("{summary}");
+    } else if args.first().is_some_and(|arg| arg == "software-only") {
+        assert!(!Path::new("/dev/dri").is_dir() || std::fs::read_dir("/dev/dri").unwrap()
+            .all(|entry| !entry.unwrap().file_name().to_string_lossy().starts_with("renderD")));
+        println!("software-only host");
+    } else if args.first().is_some_and(|arg| arg == "exit") {
+        println!("stdout: {}", args[1]);
+        eprintln!("stderr: {}", args[2]);
+        println!("cwd: {}", env::current_dir().unwrap().display());
+        process::exit(37);
+    } else {
+        println!("child: {}", args[0]);
+    }
+}
+RUST
+cat > tests/integration.rs <<'RUST'
+use std::{env, fs, path::Path, process::Command};
+#[test]
+fn nested_outputs_are_native_and_at_their_compiled_paths() {
+    assert_eq!(env::current_dir().unwrap(), Path::new(env!("CARGO_MANIFEST_DIR")));
+    let out = Path::new(env!("OUT_DIR"));
+    assert_eq!(fs::read_to_string(out.join("witness")).unwrap(), "generated data");
+    let child = Command::new(env!("CARGO_BIN_EXE_destination-probe"))
+        .arg("with spaces").output().unwrap();
+    assert!(child.status.success());
+    assert_eq!(child.stdout, b"child: with spaces\n");
+    let generated = Command::new(out.join("generated-child"))
+        .arg("with spaces").output().unwrap();
+    assert!(generated.status.success());
+    assert_eq!(generated.stdout, b"generated child: with spaces\n");
+}
+RUST
+# Ordinary hermetic execution still works with a leased Cargo build directory.
+"$here/run" --image "$image" --host-toolchain --leased-intermediates --offline --report-actions --     cargo "+$toolchain" test --locked --test integration > "$root/managed.log" 2>&1
+rg -q 'test result: ok' "$root/managed.log"
+bundle="$scratch/native test bundle"
+"$here/run" --image "$image" --host-toolchain --destination-artifacts "$bundle" --offline --report-actions --     cargo "+$toolchain" test --locked --test integration --no-run > "$root/materialize.log" 2>&1
+sccache --cargo-destination-list "$bundle" > "$root/manifest.json"
+test_index=$(jq -er '.artifacts | to_entries | map(select(.value.name == "integration" and .value.test)) | if length == 1 then .[0].key else error("missing integration test") end' "$root/manifest.json")
+bin_index=$(jq -er '.artifacts | to_entries | map(select(.value.name == "destination-probe" and (.value.test | not))) | if length == 1 then .[0].key else error("missing child executable") end' "$root/manifest.json")
+sccache --cargo-destination-exec "$bundle" "$test_index" "${mode[@]}" -- --exact nested_outputs_are_native_and_at_their_compiled_paths > "$root/native-test.log" 2>&1
+rg -q 'test result: ok' "$root/native-test.log"
+if [[ $# == 4 ]]; then
+    sccache --cargo-destination-exec "$bundle" "$bin_index" "${mode[@]}" -- gpu "$4" > "$root/hardware.log" 2>&1
+    rg -Fq "$4" "$root/hardware.log"
+    rg -Fq "destination device $3" "$root/hardware.log"
+else
+    sccache --cargo-destination-exec "$bundle" "$bin_index" --host -- software-only > "$root/hardware.log" 2>&1
+    rg -q 'software-only host' "$root/hardware.log"
+fi
+rc=0
+sccache --cargo-destination-exec "$bundle" "$bin_index" "${mode[@]}" --cwd "$root" -- exit "stdout with spaces" "stderr with spaces" > "$root/stdout.log" 2> "$root/stderr.log" || rc=$?
+[[ $rc == 37 ]]
+rg -Fxq 'stdout: stdout with spaces' "$root/stdout.log"
+rg -Fxq "cwd: $root" "$root/stdout.log"
+rg -Fxq 'stderr: stderr with spaces' "$root/stderr.log"
+# No accidental execution on a missing device, and a changed child is
+# rejected even when the selected harness itself has not changed.
+if sccache --cargo-destination-exec "$bundle" "$test_index" --require-device "$scratch/missing-device" -- > "$root/missing-device.log" 2>&1; then
+    exit 1
+fi
+child=$(jq -er --argjson index "$bin_index" '.artifacts[$index].path' "$root/manifest.json")
+printf 'changed' >> "$bundle/$child"
+if sccache --cargo-destination-exec "$bundle" "$test_index" "${mode[@]}" -- > "$root/changed-child.log" 2>&1; then
+    exit 1
+fi
+rg -q 'destination output changed' "$root/changed-child.log"
+# An ordinary run/example is a separate build artifact, not a harness.
+run_bundle="$scratch/native run bundle"
+"$here/run" --image "$image" --host-toolchain --destination-artifacts "$run_bundle" --offline --report-actions --     cargo "+$toolchain" build --locked --bin destination-probe > "$root/materialize-run.log" 2>&1
+run_index=$(sccache --cargo-destination-list "$run_bundle" | jq -er '.artifacts | to_entries | map(select(.value.name == "destination-probe" and (.value.test | not))) | if length == 1 then .[0].key else error("missing run executable") end')
+sccache --cargo-destination-exec "$run_bundle" "$run_index" "${mode[@]}" -- "run argument" > "$root/native-run.log" 2>&1
+rg -Fxq 'child: run argument' "$root/native-run.log"
+echo "Verified managed software execution, retained test/child paths, native run, device admission, identity and exit/stream/cwd/argument behavior: $root"
