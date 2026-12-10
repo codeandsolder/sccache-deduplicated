@@ -3094,7 +3094,7 @@ mod test {
         let expected = super::parse_arguments(&direct, cwd, true, &env);
         assert!(matches!(expected, CompilerArguments::Ok(_)));
         assert_eq!(
-            super::parse_arguments(&ovec!["@args.rsp"], cwd, true, &env),
+            super::parse_arguments(&[OsString::from("@args.rsp")], cwd, true, &env),
             expected
         );
         Ok(())

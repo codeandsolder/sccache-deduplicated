@@ -1741,7 +1741,7 @@ fn prepared_response_snapshot_survives_source_removal_and_keeps_driver_dialect()
     let directory = tempfile::tempdir()?;
     let cwd = directory.path();
     let response = cwd.join("args.rsp");
-    fs::write(&response, br#"-c '-DVALUE=c\d' sample.c -o result.o"#)?;
+    fs::write(&response, br"-c '-DVALUE=c\d' sample.c -o result.o")?;
     let raw = [OsString::from("@args.rsp")];
     let compiler = Gcc {
         gplusplus: false,

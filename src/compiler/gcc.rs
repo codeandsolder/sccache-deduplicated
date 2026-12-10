@@ -2542,8 +2542,12 @@ mod test {
         fs::write(temp.path().join("first.rsp"), b"@second.rsp")?;
         fs::write(temp.path().join("second.rsp"), b"@first.rsp")?;
         assert!(
-            expand_driver_arguments(&ovec!["@first.rsp", "tail"], temp.path(), Dialect::GccPosix)
-                .is_err()
+            expand_driver_arguments(
+                &["@first.rsp", "tail"].map(OsString::from),
+                temp.path(),
+                Dialect::GccPosix
+            )
+            .is_err()
         );
         Ok(())
     }
@@ -2556,7 +2560,7 @@ mod test {
         fs::write(temp.path().join("outer.rsp"), b"@leaf.rsp -c source.c")?;
         assert_eq!(
             expand_driver_arguments(
-                &ovec!["@outer.rsp", "@leaf.rsp"],
+                &["@outer.rsp", "@leaf.rsp"].map(OsString::from),
                 temp.path(),
                 Dialect::GccPosix
             )?
@@ -2565,8 +2569,12 @@ mod test {
         );
         fs::write(temp.path().join("empty.rsp"), b"")?;
         assert_eq!(
-            expand_driver_arguments(&ovec!["@empty.rsp", "tail"], temp.path(), Dialect::GccPosix)?
-                .as_ref(),
+            expand_driver_arguments(
+                &["@empty.rsp", "tail"].map(OsString::from),
+                temp.path(),
+                Dialect::GccPosix
+            )?
+            .as_ref(),
             ovec!["tail"]
         );
         Ok(())
@@ -2581,7 +2589,12 @@ mod test {
         fs::write(temp.path().join("actual.rsp"), b"@alias.rsp")?;
         symlink("actual.rsp", temp.path().join("alias.rsp"))?;
         assert!(
-            expand_driver_arguments(&ovec!["@actual.rsp"], temp.path(), Dialect::GccPosix).is_err()
+            expand_driver_arguments(
+                &["@actual.rsp"].map(OsString::from),
+                temp.path(),
+                Dialect::GccPosix
+            )
+            .is_err()
         );
         Ok(())
     }
@@ -2713,12 +2726,12 @@ mod test {
 
     #[test]
     fn response_file_preserves_empty_include_argument_for_gcc_and_clang() -> Result<()> {
+        use super::super::response_files::{Dialect, expand_driver_arguments};
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("args.rsp");
         fs::write(&path, b"-I \"\" -c source.c -o source.o")?;
         let args = [OsString::from(format!("@{}", path.display()))];
 
-        use super::super::response_files::{Dialect, expand_driver_arguments};
         for (kind, dialect) in [
             (CCompilerKind::Gcc, Dialect::GccPosix),
             (CCompilerKind::Clang, Dialect::LlvmGnu),
