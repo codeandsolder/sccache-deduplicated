@@ -535,14 +535,21 @@ fn validate_success(
 /// # Errors
 /// Malformed or inconsistent receipt, unsupported semantics, or a caller
 /// namespace that cannot establish an input.
-pub fn reconcile(
-    namespace: &ManifestNamespace<'_>,
+pub fn reconcile<'a>(
+    namespace: &'a ManifestNamespace<'a>,
     caller: &mut impl CallerNamespace,
-    receipt: &RuntimeReceipt,
+    receipt: &'a RuntimeReceipt,
+    authorized_private_mounts: &BTreeSet<BuildPath>,
 ) -> Result<Validation> {
     receipt.validate()?;
+    ensure!(
+        receipt.private_mounts.keys().eq(authorized_private_mounts),
+        "runtime receipt private mounts differ from execution contract"
+    );
+    let mut overlay = RuntimeOverlay::new(namespace);
+    overlay.mount_private(&receipt.private_mounts)?;
     let mut replay = Reconciliation {
-        overlay: RuntimeOverlay::new(namespace),
+        overlay,
         caller,
         discovered: BTreeMap::new(),
         enumerated: BTreeSet::new(),
@@ -648,7 +655,10 @@ mod tests {
                 interpreter: None,
             },
         );
-        Ok(RuntimeReceipt { observations })
+        Ok(RuntimeReceipt {
+            observations,
+            private_mounts: BTreeMap::new(),
+        })
     }
 
     fn open(path: &[u8], flags: i32, outcome: LookupOutcome) -> Result<RuntimeObservation> {
@@ -684,7 +694,9 @@ mod tests {
             open(b"/lib/selected", libc::O_RDONLY, opened(b"/lib/selected")?)?,
         ])?;
         let mut caller = Caller::default();
-        let Validation::Verified(initial) = reconcile(&ns, &mut caller, &receipt)? else {
+        let Validation::Verified(initial) =
+            reconcile(&ns, &mut caller, &receipt, &BTreeSet::new())?
+        else {
             anyhow::bail!("absent candidate must permit existing selection");
         };
         assert_eq!(caller.probed, BTreeSet::from([path(b"/src/nested")?]));
@@ -692,11 +704,14 @@ mod tests {
             (path(b"/src/nested")?, PathKind::Directory),
             (path(b"/src/nested/selected")?, PathKind::File),
         ]);
-        assert_eq!(reconcile(&ns, &mut caller, &receipt)?, Validation::Retry);
+        assert_eq!(
+            reconcile(&ns, &mut caller, &receipt, &BTreeSet::new())?,
+            Validation::Retry
+        );
         assert!(caller.probed.contains(&path(b"/src/nested/selected")?));
         caller.nodes.clear();
         assert_eq!(
-            reconcile(&ns, &mut caller, &receipt)?,
+            reconcile(&ns, &mut caller, &receipt, &BTreeSet::new())?,
             Validation::Verified(initial)
         );
         Ok(())
@@ -743,7 +758,7 @@ mod tests {
         ])?;
         let mut caller = Caller::default();
         assert!(matches!(
-            reconcile(&ns, &mut caller, &receipt)?,
+            reconcile(&ns, &mut caller, &receipt, &BTreeSet::new())?,
             Validation::Verified(_)
         ));
         assert_eq!(caller.probed, BTreeSet::from([path(b"/tmp/generated")?]));
@@ -766,9 +781,55 @@ mod tests {
             (path(b"/src/new/file")?, PathKind::File),
             (path(b"/lib/unrelated")?, PathKind::File),
         ]);
-        assert_eq!(reconcile(&ns, &mut caller, &receipt)?, Validation::Retry);
+        assert_eq!(
+            reconcile(&ns, &mut caller, &receipt, &BTreeSet::new())?,
+            Validation::Retry
+        );
         assert_eq!(caller.probed, BTreeSet::from([path(b"/src/new")?]));
         assert_eq!(caller.enumerated, BTreeSet::from([path(b"/src")?]));
+        Ok(())
+    }
+    #[test]
+    fn private_seed_is_verified_without_consulting_or_extending_caller_inputs() -> Result<()> {
+        let manifest = baseline()?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let mut receipt = receipt(vec![
+            open(
+                b"/tmp/worker/seed",
+                libc::O_RDONLY,
+                opened(b"/tmp/worker/seed")?,
+            )?,
+            open(
+                b"/tmp/worker/missing",
+                libc::O_RDONLY,
+                LookupOutcome::Error(libc::ENOENT),
+            )?,
+        ])?;
+        let point = path(b"/tmp/worker")?;
+        let seed = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([(
+                TreePath::new(b"seed".to_vec())?,
+                TreeEntry::File {
+                    blob: BlobRef {
+                        id: ContentId::of(b"worker-local"),
+                        size: 12,
+                    },
+                    metadata: TreeMetadata::compiler_file(0o644),
+                },
+            )]),
+        };
+        receipt.private_mounts.insert(point.clone(), seed);
+        let mut caller = Caller::default();
+        caller
+            .nodes
+            .insert(path(b"/tmp/worker/missing")?, PathKind::File);
+        assert!(reconcile(&ns, &mut caller, &receipt, &BTreeSet::new()).is_err());
+        assert!(matches!(
+            reconcile(&ns, &mut caller, &receipt, &BTreeSet::from([point]))?,
+            Validation::Verified(_)
+        ));
+        assert!(caller.probed.is_empty());
         Ok(())
     }
 }

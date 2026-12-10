@@ -4088,6 +4088,7 @@ fn approve_runtime_attempt(
     };
     let path = ObservedPath::new(b"/cc".to_vec())?;
     let request = DependencyRequest::Runtime(Box::new(RuntimeReceipt {
+        private_mounts: BTreeMap::new(),
         observations: vec![RuntimeObservation::Executed {
             path: path.clone(),
             image: path.clone(),

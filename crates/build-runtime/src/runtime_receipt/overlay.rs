@@ -118,6 +118,7 @@ enum Change {
 pub struct RuntimeOverlay<'a> {
     baseline: &'a ManifestNamespace<'a>,
     changes: Vec<Change>,
+    private_mounts: Option<&'a std::collections::BTreeMap<BuildPath, crate::TreeManifest>>,
     #[cfg(target_os = "linux")]
     process_links: std::collections::BTreeMap<BuildPath, Vec<u8>>,
 }
@@ -128,6 +129,7 @@ impl<'a> RuntimeOverlay<'a> {
         Self {
             baseline,
             changes: Vec::new(),
+            private_mounts: None,
             #[cfg(target_os = "linux")]
             process_links: std::collections::BTreeMap::new(),
         }
@@ -141,6 +143,27 @@ impl<'a> RuntimeOverlay<'a> {
                 .iter()
                 .map(|link| (link.name.clone(), link.target.as_bytes().to_vec())),
         );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub(super) fn mount_private(
+        &mut self,
+        mounts: &'a std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
+    ) -> Result<()> {
+        for path in mounts.keys() {
+            ensure!(
+                self.baseline.object_at(path)?.is_none(),
+                "private runtime mount hides an admitted input"
+            );
+            ensure!(
+                self.baseline
+                    .object_at(&super::namespace::parent(path)?)?
+                    .is_some_and(ManifestObject::is_directory),
+                "missing private runtime mount parent"
+            );
+        }
+        self.private_mounts = Some(mounts);
+        Ok(())
     }
 
     /// Inspect a canonical name after all preceding runtime mutations.
@@ -194,6 +217,24 @@ impl<'a> RuntimeOverlay<'a> {
                     kind,
                 })
             }));
+        }
+        if let Some((point, tree)) = self.private_mounts.and_then(|mounts| {
+            mounts
+                .iter()
+                .find(|(point, _)| path.within(point.as_bytes()))
+        }) {
+            return match ManifestNamespace::object_identity_in_tree(
+                tree,
+                &path,
+                point.as_bytes().len(),
+            )? {
+                Some((object, inode)) => Ok(PathState::Present(RuntimeNode {
+                    origin: None,
+                    kind: PathKind::from_manifest(object)?,
+                    inode: Inode::Immutable(inode),
+                })),
+                None => Ok(PathState::PrivateAbsent),
+            };
         }
         match self.baseline.object_identity_at(&path)? {
             Some((object, inode)) => Ok(PathState::Present(RuntimeNode {
@@ -266,7 +307,7 @@ impl<'a> RuntimeOverlay<'a> {
         };
         let target = self.entry(&destination)?;
         if let PathState::Present(target) = &target
-            && source_node.inode == target.inode
+            && source_node.same_inode(target)
         {
             return Ok(());
         }

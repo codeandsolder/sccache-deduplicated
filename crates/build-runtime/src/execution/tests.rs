@@ -2183,8 +2183,13 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
                 approve: &mut |status, receipt, _| {
                     ensure!(status.success(), "observed fixture failed");
                     // Report exact observations on validation failure.
-                    let validated = reconcile(&ns, &mut caller, &receipt)
-                        .with_context(|| format!("actual receipt: {receipt:?}"))?;
+                    let validated = reconcile(
+                        &ns,
+                        &mut caller,
+                        &receipt,
+                        &std::collections::BTreeSet::new(),
+                    )
+                    .with_context(|| format!("actual receipt: {receipt:?}"))?;
                     decision = Some(validated);
                     Ok(matches!(validated, Validation::Verified(_)))
                 },
@@ -2305,7 +2310,12 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
                         if path.as_bytes() == b"/src/alias" &&
                             process_links.iter().any(|link| link.name.as_bytes() == b"/proc/self/cwd")
                     )));
-                    let decision = reconcile(&ns, &mut caller, &receipt)?;
+                    let decision = reconcile(
+                        &ns,
+                        &mut caller,
+                        &receipt,
+                        &std::collections::BTreeSet::new(),
+                    )?;
                     assert_eq!(decision == Validation::Retry, missing);
                     Ok(!missing)
                 },

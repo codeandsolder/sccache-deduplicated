@@ -171,6 +171,14 @@ impl<'a> ManifestNamespace<'a> {
         path: &BuildPath,
     ) -> Result<Option<(ManifestObject<'a>, BuildPath)>> {
         let (tree, offset) = self.location(path);
+        Self::object_identity_in_tree(tree, path, offset)
+    }
+
+    pub(super) fn object_identity_in_tree(
+        tree: &'a TreeManifest,
+        path: &BuildPath,
+        offset: usize,
+    ) -> Result<Option<(ManifestObject<'a>, BuildPath)>> {
         let suffix = &path.as_bytes()[offset..];
         if suffix.is_empty() || suffix == b"/" {
             return Ok(Some((ManifestObject::Directory(tree.root), path.clone())));

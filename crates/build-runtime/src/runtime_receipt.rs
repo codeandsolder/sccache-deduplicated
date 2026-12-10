@@ -129,6 +129,10 @@ pub struct ProcessLink {
 /// receipt on the worker; validation at the origin is a separate operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeReceipt {
+    /// Initial worker-owned private views. Their topology is needed to
+    /// replay actual operations, but these are not caller input candidates.
+    /// The origin must authorize every mount from the execution spec.
+    pub private_mounts: std::collections::BTreeMap<crate::BuildPath, crate::TreeManifest>,
     pub observations: Vec<RuntimeObservation>,
 }
 
@@ -139,6 +143,17 @@ impl RuntimeReceipt {
     /// Missing execution evidence, malformed directory records, inconsistent
     /// lookup results or malformed mutation operands.
     pub fn validate(&self) -> Result<()> {
+        for (path, manifest) in &self.private_mounts {
+            ensure!(
+                path.as_bytes() != b"/"
+                    && !self
+                        .private_mounts
+                        .keys()
+                        .any(|other| other != path && path.within(other.as_bytes())),
+                "invalid private runtime mount topology"
+            );
+            manifest.validate()?;
+        }
         let mut executed = false;
         for observation in &self.observations {
             match observation {

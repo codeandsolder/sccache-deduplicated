@@ -299,19 +299,11 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
 // symlinks cheaply establishes that no indirect alias could be traversed.
 // Otherwise walk the actual namespace with the same component resolver
 // used by the origin. This also handles caller/generated symlinks into procfs.
-fn process_links(pid: Pid, path: &Path, kind: &LookupKind) -> Result<Vec<ProcessLink>> {
-    use crate::runtime_receipt::{
-        kernel,
-        namespace::{ResolutionPolicy, resolve_path},
-        overlay::PathKind,
-        validation::lookup_policy,
-    };
-    let root = open(
-        format!("/proc/{pid}/root"),
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let policy = lookup_policy(kind).unwrap_or_else(|_| ResolutionPolicy::ordinary(true));
+fn may_traverse_kernel_links(
+    root: &impl std::os::fd::AsFd,
+    path: &Path,
+    policy: crate::runtime_receipt::namespace::ResolutionPolicy<'_>,
+) -> Result<bool> {
     let bytes = path.as_os_str().as_bytes();
     let kernel_component = bytes
         .split(|byte| *byte == b'/')
@@ -325,28 +317,48 @@ fn process_links(pid: Pid, path: &Path, kind: &LookupKind) -> Result<Vec<Process
                 OFlags::NOFOLLOW
             };
         let probe = openat2(
-            &root,
+            root,
             path,
             flags,
             Mode::empty(),
             ResolveFlags::IN_ROOT | ResolveFlags::NO_SYMLINKS,
         );
         if !matches!(probe, Err(rustix::io::Errno::LOOP)) {
-            return Ok(Vec::new());
+            return Ok(false);
         }
         // Common ordinary symlinks (e.g. /lib -> /usr/lib) are still
         // handled entirely by origin replay if the kernel can reach
         // the name without traversing a magic link.
         if let Ok(fd) = openat2(
-            &root,
+            root,
             path,
             flags,
             Mode::empty(),
             ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
         ) && rustix::fs::fstatfs(&fd)?.f_type != rustix::fs::PROC_SUPER_MAGIC
         {
-            return Ok(Vec::new());
+            return Ok(false);
         }
+    }
+
+    Ok(true)
+}
+
+fn process_links(pid: Pid, path: &Path, kind: &LookupKind) -> Result<Vec<ProcessLink>> {
+    use crate::runtime_receipt::{
+        kernel,
+        namespace::{ResolutionPolicy, resolve_path},
+        overlay::PathKind,
+        validation::lookup_policy,
+    };
+    let root = open(
+        format!("/proc/{pid}/root"),
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let policy = lookup_policy(kind).unwrap_or_else(|_| ResolutionPolicy::ordinary(true));
+    if !may_traverse_kernel_links(&root, path, policy)? {
+        return Ok(Vec::new());
     }
 
     let mut links = std::collections::BTreeMap::new();
@@ -480,6 +492,7 @@ pub struct ObservationSession {
 
 struct ReceiptData {
     observations: Vec<RuntimeObservation>,
+    private_mounts: std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
     remaining: u64,
 }
 
@@ -489,11 +502,21 @@ impl ObservationSession {
     /// # Errors
     /// The budget cannot contain even the receipt vector length.
     pub fn new(limit: u64) -> Result<Self> {
+        Self::with_private_mounts(limit, std::collections::BTreeMap::new())
+    }
+
+    pub fn with_private_mounts(
+        limit: u64,
+        private_mounts: std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
+    ) -> Result<Self> {
+        let header = sccache_binary_codec::encoding().serialized_size(&private_mounts)?;
         Ok(Self {
             shared: Arc::new(Mutex::new(ReceiptData {
                 observations: Vec::new(),
+                private_mounts,
                 remaining: limit
-                    .checked_sub(8)
+                    .checked_sub(header)
+                    .and_then(|remaining| remaining.checked_sub(8))
                     .context("runtime receipt limit too small")?,
             })),
         })
@@ -510,6 +533,7 @@ impl ObservationSession {
             .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
         let receipt = RuntimeReceipt {
             observations: data.observations,
+            private_mounts: data.private_mounts,
         };
         receipt.validate()?;
         Ok(receipt)

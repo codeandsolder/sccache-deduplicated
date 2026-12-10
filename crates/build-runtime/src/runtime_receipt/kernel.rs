@@ -3,13 +3,13 @@
 use crate::BuildPath;
 
 #[cfg(target_os = "linux")]
-pub(crate) fn mounted(path: &BuildPath) -> bool {
+pub fn mounted(path: &BuildPath) -> bool {
     path.within(b"/proc") || path.within(b"/dev")
 }
 
 /// Process-relative procfs link names that refer back into the execution
 /// namespace. The actual target is captured in the stopped tracee.
-pub(crate) fn process_link_name(path: &BuildPath) -> bool {
+pub fn process_link_name(path: &BuildPath) -> bool {
     [b"/proc/self/".as_slice(), b"/proc/thread-self/"]
         .iter()
         .filter_map(|prefix| path.as_bytes().strip_prefix(*prefix))
@@ -22,7 +22,7 @@ pub(crate) fn process_link_name(path: &BuildPath) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn fixed_entry(path: &BuildPath) -> Option<super::overlay::PathKind> {
+pub fn fixed_entry(path: &BuildPath) -> Option<super::overlay::PathKind> {
     use super::overlay::PathKind as K;
     Some(match path.as_bytes() {
         b"/proc"

@@ -1,7 +1,8 @@
 //! Lower logical Rust argv only after the worker verifies the declared inputs.
 use crate::{
-    BuildPath, Checkpoint, ContentId, ExecutionSpec, MappedTree, NativeStore, TreeId, TreeLease,
-    TreeMetadata, TreePath, TreeRecipe, rust_response, sandbox::SandboxInvocation,
+    BuildPath, Checkpoint, ContentId, ExecutionSpec, MappedTree, NativeStore, PreparedTree, TreeId,
+    TreeLease, TreeManifest, TreeMetadata, TreePath, TreeRecipe, rust_response,
+    sandbox::SandboxInvocation,
 };
 use anyhow::{Context, Result};
 use std::{
@@ -12,17 +13,23 @@ use std::{
     sync::Arc,
 };
 
-pub(super) fn lower(
+/// Derive worker-generated response files from the exact declared command.
+/// Both the origin validator and worker use this same lowering.
+fn prepare(
     spec: &ExecutionSpec,
-    store: &NativeStore,
-    root: &Arc<TreeLease>,
+    root: &TreeManifest,
     check: &mut Checkpoint<'_>,
-) -> Result<(Arc<TreeLease>, SandboxInvocation)> {
+) -> Result<(SandboxInvocation, Option<PreparedTree>)> {
+    let mut physical;
+    let spec = if let Some(link) = &spec.late_link {
+        physical = spec.clone();
+        physical.command.arguments.clone_from(&link.relay_arguments);
+        &physical
+    } else {
+        spec
+    };
     let Some(offset) = spec.rust_response_offset() else {
-        return Ok((
-            Arc::clone(root),
-            SandboxInvocation::from_spec(&spec.command)?,
-        ));
+        return Ok((SandboxInvocation::from_spec(&spec.command)?, None));
     };
     let mut command = spec.command.clone();
     let executable = if offset == 0 {
@@ -37,7 +44,7 @@ pub(super) fn lower(
         .into_iter()
         .map(OsString::from_vec)
         .collect::<Vec<_>>();
-    let directories = root.manifest().root;
+    let directories = root.root;
     let mut mapping = MappedTree::new(directories);
     let mut names = BTreeMap::<ContentId, TreePath>::new();
     let lowered = rust_response::encode(&executable, &expanded, |bytes| {
@@ -54,7 +61,7 @@ pub(super) fn lower(
                 let overlaps = |region: &BuildPath| {
                     absolute.within(region.as_bytes()) || region.within(absolute.as_bytes())
                 };
-                if !root.manifest().entries.contains_key(&path)
+                if !root.entries.contains_key(&path)
                     && !spec.outputs.values().any(|output| overlaps(&output.path))
                     && !spec.scratch.iter().chain(spec.mounts.keys()).any(overlaps)
                 {
@@ -74,11 +81,40 @@ pub(super) fn lower(
         .arguments
         .extend(lowered.into_iter().map(OsString::into_vec));
     let invocation = SandboxInvocation::from_spec(&command)?;
-    if names.is_empty() {
+    let response = if names.is_empty() {
+        None
+    } else {
+        check()?;
+        Some(mapping.prepare_checked(check)?)
+    };
+    Ok((invocation, response))
+}
+
+/// Reconstruct the physical root topology used by the worker, including
+/// command-derived response files which are not caller inputs.
+///
+/// # Errors
+/// Invalid command, response encoding, or an invalid root composition.
+pub fn runtime_response_tree(
+    spec: &ExecutionSpec,
+    root: &TreeManifest,
+) -> Result<Option<TreeManifest>> {
+    let (_, response) = prepare(spec, root, &mut || Ok(()))?;
+    Ok(response.map(|tree| tree.manifest().clone()))
+}
+
+pub(super) fn lower(
+    spec: &ExecutionSpec,
+    store: &NativeStore,
+    root: &Arc<TreeLease>,
+    check: &mut Checkpoint<'_>,
+) -> Result<(Arc<TreeLease>, SandboxInvocation)> {
+    let (invocation, response) = prepare(spec, root.manifest(), check)?;
+    let Some(response) = response else {
         return Ok((Arc::clone(root), invocation));
-    }
-    check()?;
-    let response = Arc::new(mapping.prepare()?.import(store)?);
+    };
+    let directories = root.manifest().root;
+    let response = Arc::new(response.import(store)?);
     let recipe = TreeRecipe::union(directories, [root.id(), response.id()]);
     let inputs: BTreeMap<TreeId, Arc<TreeLease>> =
         [(root.id(), Arc::clone(root)), (response.id(), response)].into();

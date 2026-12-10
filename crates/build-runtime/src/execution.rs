@@ -43,6 +43,7 @@ mod link_relay;
 mod response;
 pub use cgroup::CompilerCgroup;
 pub use link_relay::{LinkExit, LinkReply, LinkRequest};
+pub use response::runtime_response_tree;
 mod early;
 pub use early::{EarlyArtifact, EarlyArtifactObserver};
 use early::{EarlyCapture, MetadataEvents};
@@ -428,6 +429,12 @@ impl GeneratedBaseline {
 
 struct IncrementalWorkspace {
     tree: crate::MaterializedTree,
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    initial_manifest: TreeManifest,
     _directory: tempfile::TempDir,
     identity: crate::incremental::IncrementalIdentity,
     generation: u64,
@@ -486,9 +493,31 @@ impl IncrementalWorkspace {
                 )?
             }
         };
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let initial_manifest = if seeded {
+            seed.as_ref()
+                .context("missing restored incremental seed")?
+                .manifest()
+                .clone()
+        } else {
+            TreeManifest {
+                root: crate::TreeMetadata::COMPILER_DIRECTORY,
+                entries: BTreeMap::new(),
+            }
+        };
         tree.mark_writable(Path::new(""));
         Ok(Some(Self {
             tree,
+            #[cfg(all(
+                feature = "normalized-discovery",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            initial_manifest,
             _directory: directory,
             identity,
             generation,
@@ -896,18 +925,7 @@ impl PreparedBuild {
         // The relay is a worker-side implementation detail. Derive the
         // incremental family from the original logical command, then lower
         // the actual relay argv using the same response-file machinery.
-        let mut physical_spec;
-        let invocation_spec = if let Some(link) = &spec.late_link {
-            physical_spec = spec.clone();
-            physical_spec
-                .command
-                .arguments
-                .clone_from(&link.relay_arguments);
-            &physical_spec
-        } else {
-            spec
-        };
-        let (physical_root, invocation) = response::lower(invocation_spec, store, &root, check)?;
+        let (physical_root, invocation) = response::lower(spec, store, &root, check)?;
         leases.insert(root_point.clone(), physical_root);
         let writable = writable_locations(spec, &leases)?;
         // Reuse immutable compressed FUSE views. Only output parents
@@ -1653,7 +1671,17 @@ fn run_observed_attempt(
     attempt: ObservationAttempt<'_, '_>,
     check: &mut Checkpoint<'_>,
 ) -> Result<Option<ProcessResult>> {
-    let session = crate::discovery::runtime::ObservationSession::new(attempt.metadata_limit)?;
+    let mut private_mounts = BTreeMap::new();
+    if let Some(incremental) = &build.incremental {
+        private_mounts.insert(
+            BuildPath::new(crate::RUST_INCREMENTAL_DIRECTORY.as_bytes().to_vec())?,
+            incremental.initial_manifest.clone(),
+        );
+    }
+    let session = crate::discovery::runtime::ObservationSession::with_private_mounts(
+        attempt.metadata_limit,
+        private_mounts,
+    )?;
     let result = if let Some(linker) = attempt.linker {
         let mut relay = prepare_link_relay(build, linker)?;
         let context = LinkExecution {

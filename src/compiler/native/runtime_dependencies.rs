@@ -294,8 +294,17 @@ pub(super) fn resolve(
     native: Option<&NativePreparation>,
     receipt: &RuntimeReceipt,
 ) -> Result<DependencyDecision> {
-    let root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
+    let mut root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
     plan.spec.root.verify(root.id()?)?;
+    if let Some(response) = crate::build_runtime::runtime_response_tree(&plan.spec, &root)? {
+        for (path, entry) in response.entries {
+            ensure!(
+                root.entries.insert(path, entry).is_none(),
+                "generated response file shadows immutable input"
+            );
+        }
+        root.validate()?;
+    }
     let mounts = plan
         .spec
         .mounts
@@ -311,7 +320,15 @@ pub(super) fn resolve(
         .collect::<Result<_>>()?;
     let namespace = ManifestNamespace::new(&root, mounts)?;
     let mut capture = Capture::new(plan);
-    let validation = reconcile(&namespace, &mut capture, receipt)?;
+    let mut private_mounts = BTreeSet::new();
+    if plan.spec.rust_incremental_family()?.is_some() {
+        private_mounts.insert(BuildPath::new(
+            crate::build_runtime::RUST_INCREMENTAL_DIRECTORY
+                .as_bytes()
+                .to_vec(),
+        )?);
+    }
+    let validation = reconcile(&namespace, &mut capture, receipt, &private_mounts)?;
     let mapping = std::mem::replace(
         &mut capture.mapping,
         MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
