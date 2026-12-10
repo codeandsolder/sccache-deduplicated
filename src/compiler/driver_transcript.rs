@@ -80,6 +80,39 @@ fn quoted_record_end(bytes: &[u8], kind: RecordKind) -> Result<usize> {
     Ok(bytes.len())
 }
 
+#[cfg(all(unix, any(test, all(feature = "dist-client", target_os = "linux"))))]
+pub(super) fn collect_environment(
+    dry_run: &[u8],
+) -> Result<std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>> {
+    use std::{collections::BTreeMap, ffi::OsStr, os::unix::ffi::OsStrExt};
+    let mut environment = BTreeMap::new();
+    for record in records(dry_run) {
+        let record = record?;
+        if record.kind != RecordKind::Other {
+            continue;
+        }
+        let Some(separator) = memchr::memchr(b'=', record.bytes) else {
+            continue;
+        };
+        let name = &record.bytes[..separator];
+        if !matches!(
+            name,
+            b"COMPILER_PATH" | b"COLLECT_GCC" | b"COLLECT_LTO_WRAPPER" | b"LIBRARY_PATH"
+        ) {
+            continue;
+        }
+        let value = OsStr::from_bytes(&record.bytes[separator + 1..]);
+        let name = OsStr::from_bytes(name);
+        if let Some(previous) = environment.insert(name.to_owned(), value.to_owned()) {
+            ensure!(
+                previous.as_os_str() == value,
+                "ambiguous compiler driver assignment: {name:?}"
+            );
+        }
+    }
+    Ok(environment)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +152,26 @@ COLLECT_GCC_OPTIONS='-o' 'a\b
         assert!(parsed[1].kind == RecordKind::Other);
         assert!(parsed[2].kind == RecordKind::Stage);
         assert!(records(b" cc1 \"unfinished").next().transpose().is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_environment_does_not_read_assignments_inside_quoted_operands() -> Result<()> {
+        let dry_run = b"COLLECT_GCC_OPTIONS='-o' 'out\nCOLLECT_GCC=/fake/options'\n /usr/bin/cc1 \"source\nCOLLECT_LTO_WRAPPER=/fake/wrapper\" -o temp.s\nCOLLECT_GCC=/real/gcc\nCOLLECT_LTO_WRAPPER=/real/wrapper\nLIBRARY_PATH=/real/lib\n";
+        let environment = collect_environment(dry_run)?;
+        assert_eq!(
+            environment,
+            [
+                ("COLLECT_GCC", "/real/gcc"),
+                ("COLLECT_LTO_WRAPPER", "/real/wrapper"),
+                ("LIBRARY_PATH", "/real/lib"),
+            ]
+            .map(|(key, value)| (key.into(), value.into()))
+            .into_iter()
+            .collect()
+        );
+        assert!(collect_environment(b"COLLECT_GCC=/first\nCOLLECT_GCC=/second\n").is_err());
         Ok(())
     }
 }
