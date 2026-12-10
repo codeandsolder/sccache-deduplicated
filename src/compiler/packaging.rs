@@ -39,6 +39,24 @@ pub(super) enum RustResultPolicy {
     Observed { semantic: bool },
 }
 
+impl RustResultPolicy {
+    pub(super) const fn new(observe: bool, semantic: bool, observed_semantic: bool) -> Self {
+        if observe {
+            Self::Observed {
+                semantic: semantic && observed_semantic,
+            }
+        } else if semantic {
+            Self::Semantic
+        } else {
+            Self::Exact
+        }
+    }
+
+    pub(super) const fn observes_runtime(self) -> bool {
+        matches!(self, Self::Observed { .. })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DirectDriverStage {
     Compile,

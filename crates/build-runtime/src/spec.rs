@@ -1300,6 +1300,30 @@ mod tests {
     }
 
     #[test]
+    fn exact_observed_result_identity_is_independent_of_unconsumed_root_bytes() -> Result<()> {
+        use crate::wire::RuntimeDependencies;
+        let mut initial = spec()?;
+        initial.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 16 };
+        let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
+        let mut second = initial.clone();
+        second.root.id = TreeId([9; 32]);
+        second.root.recipe.layers[0].tree = TreeId([12; 32]);
+        assert_ne!(key(&initial)?, key(&second)?);
+        let evidence = ContentId::of(b"same verified namespace");
+        initial.resolve_dependencies(Some(evidence))?;
+        second.resolve_dependencies(Some(evidence))?;
+        assert_eq!(key(&initial)?, key(&second)?);
+        second.command.arguments.push(b"different".to_vec());
+        assert_ne!(key(&initial)?, key(&second)?);
+        second = initial.clone();
+        second.runtime_dependencies = RuntimeDependencies::Verified {
+            evidence: ContentId::of(b"changed namespace"),
+        };
+        assert_ne!(key(&initial)?, key(&second)?);
+        Ok(())
+    }
+
+    #[test]
     fn observed_semantic_identity_requires_matching_execution_context_and_evidence() -> Result<()> {
         use crate::wire::RuntimeDependencies;
         let mut original = spec()?;

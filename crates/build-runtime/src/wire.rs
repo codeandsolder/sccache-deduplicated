@@ -317,7 +317,15 @@ impl ActionRequest {
                 .all(|layer| self.input_trees.contains(&layer.tree)),
             "native root recipe references an undeclared input"
         );
-        if self.result_fingerprint.is_none() {
+        // An observed execution uses the exact root for admission and
+        // attempt approval. A completed receipt instead binds the
+        // selected namespace, including metadata and negative witnesses.
+        if self.result_fingerprint.is_none()
+            && !matches!(
+                self.runtime_dependencies,
+                RuntimeDependencies::Verified { .. }
+            )
+        {
             ensure!(
                 fingerprint
                     .components

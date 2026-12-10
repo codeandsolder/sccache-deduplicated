@@ -681,12 +681,17 @@ pub(super) fn restore_seed(
     Ok(())
 }
 
-// A frontend semantic identity describes selected compiler arguments,
-// sources and dependencies, not an arbitrary execution-time closure.
-// Supplement it with the actual retained namespace, including names,
-// types, bytes, metadata and inode equivalence of observed inputs.
-// Do not bind the incidental root layout or unobserved input bytes.
-fn semantic_runtime_evidence(
+// Keep execution-root identity separate from reusable result identity.
+// The admitted root remains immutable throughout the approved attempt,
+// while the verified closure binds each observed input according to use.
+#[derive(serde::Serialize)]
+enum RuntimeInputEvidence<'a> {
+    Content(&'a TreeEntry),
+    Metadata { size: u64, attributes: TreeMetadata },
+    Member,
+}
+
+fn runtime_evidence(
     root: &TreeManifest,
     content: &BTreeSet<BuildPath>,
     metadata: &BTreeSet<BuildPath>,
@@ -722,34 +727,22 @@ fn semantic_runtime_evidence(
                 metadata: attributes,
             } if !content.contains(path) => {
                 if metadata.contains(path) {
-                    // Preserve the actual admitted attributes, including
-                    // length. A metadata-only observation cannot consume
-                    // regular-file bytes.
-                    TreeEntry::File {
-                        blob: crate::build_runtime::BlobRef {
-                            id: crate::build_runtime::ContentId::of(b""),
-                            size: blob.size,
-                        },
-                        metadata: *attributes,
+                    RuntimeInputEvidence::Metadata {
+                        size: blob.size,
+                        attributes: *attributes,
                     }
                 } else {
-                    TreeEntry::File {
-                        blob: crate::build_runtime::BlobRef {
-                            id: crate::build_runtime::ContentId::of(b""),
-                            size: 0,
-                        },
-                        metadata: TreeMetadata::MEMBERSHIP_FILE,
-                    }
+                    RuntimeInputEvidence::Member
                 }
             }
-            _ => entry.clone(),
+            _ => RuntimeInputEvidence::Content(entry),
         };
         entries.insert(name.clone(), entry);
     }
     let mut digest = crate::util::CompilerKeyHasher::new();
-    digest.delimiter(b"native-semantic-runtime-closure-v2");
+    digest.delimiter(b"native-observed-runtime-closure-v3");
     digest.update(negative.as_bytes());
-    digest.update(&sccache_binary_codec::encoding().serialize(&entries)?);
+    digest.update(&sccache_binary_codec::encoding().serialize(&(root.root, entries))?);
     Ok(digest.finish())
 }
 
@@ -810,27 +803,23 @@ pub(super) fn resolve(
         let used_metadata = std::mem::take(&mut capture.used_metadata);
         let used_topology = std::mem::take(&mut capture.used_topology);
         drop(capture);
-        let semantic = if plan.spec.compiler_result.is_some() {
-            for path in &response_entries {
-                root.entries.remove(path);
-            }
-            Some(semantic_runtime_evidence(
-                &root,
-                &used_content,
-                &used_metadata,
-                &used_topology,
-                evidence,
-            )?)
-        } else {
-            None
-        };
+        for path in &response_entries {
+            root.entries.remove(path);
+        }
+        let evidence = runtime_evidence(
+            &root,
+            &used_content,
+            &used_metadata,
+            &used_topology,
+            evidence,
+        )?;
         // Metadata observations require the actual file attributes on the
         // next attempt, not a zero-size directory membership marker.
         used_content.extend(used_metadata);
         if refine(plan, &root, used_content, used_topology)? {
             return Ok(DependencyDecision::Retry);
         }
-        return Ok(DependencyDecision::Verified(semantic.unwrap_or(evidence)));
+        return Ok(DependencyDecision::Verified(evidence));
     }
     let (members, tree) = capture.prepare_trees(native)?;
     let previous = plan.spec.root.id;
@@ -872,7 +861,7 @@ mod tests {
         };
         let negative = ContentId::of(b"absence");
         let key = |root: &TreeManifest, negative| {
-            semantic_runtime_evidence(root, &content, &metadata, &topology, negative)
+            runtime_evidence(root, &content, &metadata, &topology, negative)
         };
         let before = key(&root, negative)?;
         root.entries.insert(

@@ -244,9 +244,7 @@ pub struct RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     incremental: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    observes_runtime: bool,
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    runtime_semantic: bool,
+    result_policy: super::packaging::RustResultPolicy,
     stdin: Option<Arc<[u8]>>,
     exact_outputs: bool,
     /// The path to the rustc executable, not the rustup proxy.
@@ -5351,15 +5349,17 @@ where
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                observes_runtime: needs_native_libraries
-                    || !archive_requests.is_empty()
-                    || known_opaque
-                    || self.parsed_args.link_mode != RustLinkMode::None,
-                #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                runtime_semantic: !needs_native_libraries
-                    && archive_requests.is_empty()
-                    && !custom_backend
-                    && self.parsed_args.link_mode != RustLinkMode::Whole,
+                result_policy: super::packaging::RustResultPolicy::new(
+                    needs_native_libraries
+                        || !archive_requests.is_empty()
+                        || known_opaque
+                        || self.parsed_args.link_mode != RustLinkMode::None,
+                    !self.parsed_args.exact_outputs,
+                    !needs_native_libraries
+                        && archive_requests.is_empty()
+                        && !custom_backend
+                        && self.parsed_args.link_mode != RustLinkMode::Whole,
+                ),
                 stdin: self.stdin.clone(),
                 exact_outputs: self.parsed_args.exact_outputs,
                 executable: self.executable.clone(),
@@ -5575,17 +5575,8 @@ impl Compilation for RustCompilation {
         self: Box<Self>,
         path_transformer: dist::PathTransformer,
     ) -> Result<NativePackaging> {
-        use super::packaging::RustResultPolicy;
         self.validate_toolchain()?;
-        let policy = if self.observes_runtime {
-            RustResultPolicy::Observed {
-                semantic: self.runtime_semantic && !self.exact_outputs,
-            }
-        } else if self.exact_outputs {
-            RustResultPolicy::Exact
-        } else {
-            RustResultPolicy::Semantic
-        };
+        let policy = self.result_policy;
         let Self {
             inputs,
             generated_files,
@@ -10025,9 +10016,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                observes_runtime: false,
-                #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                runtime_semantic: false,
+                result_policy: super::packaging::RustResultPolicy::Semantic,
                 stdin: None,
                 exact_outputs: false,
                 #[cfg(feature = "dist-client")]
@@ -10324,9 +10313,7 @@ const _: () = {{
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            observes_runtime: false,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            runtime_semantic: false,
+            result_policy: super::packaging::RustResultPolicy::Semantic,
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
@@ -10615,9 +10602,7 @@ const _: () = {{
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            observes_runtime: false,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            runtime_semantic: false,
+            result_policy: super::packaging::RustResultPolicy::Semantic,
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
@@ -10707,9 +10692,7 @@ const _: () = {{
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            observes_runtime: false,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            runtime_semantic: false,
+            result_policy: super::packaging::RustResultPolicy::Semantic,
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
