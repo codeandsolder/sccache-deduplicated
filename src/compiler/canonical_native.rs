@@ -19,6 +19,64 @@ mod execution;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) use execution::{ExecutionProjection, expected_preprocessing};
 
+/// GCC's C-family frontend splits at the last equals sign. Clang and
+/// GNU as split at the first. Map operands are lexical byte strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefixMapDialect {
+    FirstEquals,
+    LastEquals,
+}
+
+impl PrefixMapDialect {
+    const fn compiler(kind: CCompilerKind) -> Option<Self> {
+        match kind {
+            CCompilerKind::Gcc => Some(Self::LastEquals),
+            CCompilerKind::Clang => Some(Self::FirstEquals),
+            _ => None,
+        }
+    }
+
+    const fn debug(kind: CCompilerKind, language: Language) -> Option<Self> {
+        if matches!(kind, CCompilerKind::Gcc)
+            && matches!(
+                language,
+                Language::Assembler | Language::AssemblerToPreprocess
+            )
+        {
+            // GCC forwards the debug map to GNU as for assembly inputs.
+            Some(Self::FirstEquals)
+        } else {
+            Self::compiler(kind)
+        }
+    }
+
+    fn operands(self, value: &[u8]) -> Option<(&[u8], &[u8])> {
+        let separator = match self {
+            Self::LastEquals => memchr::memrchr(b'=', value),
+            Self::FirstEquals => memchr::memchr(b'=', value),
+        }?;
+        Some((&value[..separator], &value[separator + 1..]))
+    }
+}
+
+fn prefix_map_operands(kind: CCompilerKind, value: &[u8]) -> Option<(&[u8], &[u8])> {
+    PrefixMapDialect::compiler(kind)?.operands(value)
+}
+
+pub(super) fn debug_prefix_map_operands(
+    kind: CCompilerKind,
+    language: Language,
+    value: &[u8],
+) -> Option<(&[u8], &[u8])> {
+    PrefixMapDialect::debug(kind, language)?.operands(value)
+}
+
+fn prefix_map_text(kind: CCompilerKind, value: &str) -> Option<(&str, &str)> {
+    let (from, _) = prefix_map_operands(kind, value.as_bytes())?;
+    // The separator is ASCII, so both resulting ranges retain UTF-8 boundaries.
+    Some((&value[..from.len()], &value[from.len() + 1..]))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PrefixMap {
     physical: String,
@@ -27,6 +85,8 @@ struct PrefixMap {
 
 #[derive(Debug)]
 pub(super) struct NativeSourcePaths {
+    kind: CCompilerKind,
+    language: Language,
     // GCC and Clang resolve overlapping maps in favor of the most specific
     // prefix when the longer maps are supplied last.
     maps: Vec<PrefixMap>,
@@ -78,6 +138,8 @@ impl NativeSourcePaths {
             return None;
         }
         let mut paths = Self {
+            kind,
+            language: args.language,
             maps: Vec::new(),
             debug_only: false,
             explicit_prefix_maps: false,
@@ -143,6 +205,8 @@ impl NativeSourcePaths {
             return None;
         }
         let mut paths = Self {
+            kind,
+            language: args.language,
             maps: Vec::new(),
             debug_only: true,
             explicit_prefix_maps: false,
@@ -171,7 +235,7 @@ impl NativeSourcePaths {
                 None
             };
             if let Some(mapping) = mapping {
-                let (from, _) = mapping.split_once('=')?;
+                let (from, _) = prefix_map_text(kind, mapping)?;
                 let root = Path::new(from);
                 if !project_coordinate(root) || !root.is_dir() {
                     continue;
@@ -235,7 +299,7 @@ impl NativeSourcePaths {
         };
         let Some((from, to)) = text
             .strip_prefix(option)
-            .and_then(|map| map.split_once('='))
+            .and_then(|map| prefix_map_text(self.kind, map))
         else {
             return argument.to_owned();
         };
@@ -257,11 +321,15 @@ impl NativeSourcePaths {
             let Some(physical) = alias.to_str() else {
                 continue;
             };
-            // These characters have special meaning in the compiler option or
-            // the escaped filename syntax of its preprocessor output.
-            if physical
-                .bytes()
-                .any(|b| matches!(b, b'=' | b'"' | b'\\' | b'\n' | b'\r'))
+            // GCC accepts '=' in the source operand, but Clang cannot
+            // represent it there. Escaped linemarker paths still require
+            // separate handling before they can participate in identity.
+            if (PrefixMapDialect::debug(self.kind, self.language)
+                != Some(PrefixMapDialect::LastEquals)
+                && physical.contains('='))
+                || physical
+                    .bytes()
+                    .any(|b| matches!(b, b'"' | b'\\' | b'\n' | b'\r'))
                 || self.maps.iter().any(|map| map.physical == physical)
             {
                 continue;
@@ -382,8 +450,7 @@ impl NativeSourcePaths {
                 let mapping = bytes
                     .strip_prefix(b"-fmacro-prefix-map=")
                     .or_else(|| bytes.strip_prefix(b"-ffile-prefix-map="))?;
-                let separator = memchr::memchr(b'=', mapping)?;
-                Some((&mapping[..separator], &mapping[separator + 1..]))
+                prefix_map_operands(kind, mapping)
             })
             .collect::<Vec<_>>();
         let mut digest = CompilerKeyHasher::audited("c-builtin-file-coordinates");
@@ -1215,6 +1282,8 @@ mod tests {
     #[test]
     fn markers_are_not_source_literals_or_comments() {
         let paths = NativeSourcePaths {
+            kind: CCompilerKind::Gcc,
+            language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
             maps: vec![PrefixMap {
@@ -1292,6 +1361,8 @@ char ch = 'a';
     #[test]
     fn combined_source_analysis_preserves_original_marker_coordinates() {
         let paths = NativeSourcePaths {
+            kind: CCompilerKind::Gcc,
+            language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
             maps: vec![PrefixMap {
@@ -1340,6 +1411,8 @@ const char *raw = u8R"raw(
         use std::{hint::black_box, time::Instant};
 
         let paths = NativeSourcePaths {
+            kind: CCompilerKind::Gcc,
+            language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
             maps: vec![PrefixMap {
@@ -1485,6 +1558,8 @@ const char *raw = u8R"raw(
     #[test]
     fn single_object_delivery_path_does_not_partition_result() {
         let paths = NativeSourcePaths {
+            kind: CCompilerKind::Gcc,
+            language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
             maps: vec![PrefixMap {

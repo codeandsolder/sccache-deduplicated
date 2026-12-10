@@ -2402,6 +2402,101 @@ fn verify_native_source_coordinates(fixture: &mut WarmDistFixture) -> anyhow::Re
     Ok(())
 }
 
+#[test]
+#[serial]
+fn test_system_native_prefix_map_dialects() -> anyhow::Result<()> {
+    run_warm_regressions(&[(
+        "compiler-specific prefix-map delimiters",
+        verify_prefix_map_dialects,
+    )])
+}
+
+fn verify_prefix_map_dialects(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    for (name, checkouts, mapped) in [
+        (
+            "gcc",
+            ["checkout=one", "checkout=two", "checkout=three"],
+            "/mapped",
+        ),
+        (
+            "clang",
+            ["checkout-one", "checkout-two", "checkout-three"],
+            "/mapped=target",
+        ),
+    ] {
+        let compiler = which(name)?;
+        zero_stats();
+        let mut objects = Vec::new();
+        for (index, checkout) in checkouts.iter().enumerate() {
+            let cwd = case.root.path().join(name).join(checkout);
+            fs::create_dir_all(&cwd)?;
+            let source = cwd.join("unit.c");
+            fs::write(
+                &source,
+                "const char *name = __FILE__; const char *builtin = __builtin_FILE(); int f(void) { return 7; }\n",
+            )?;
+            let mut command = sccache_command();
+            command
+                .arg(&compiler)
+                .current_dir(&cwd)
+                .arg(format!("-fmacro-prefix-map={}={mapped}", cwd.display()))
+                .args(["-g", "-c"])
+                .arg(&source)
+                .args(["-o", "unit.o"]);
+            if index == 2 {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+            command.assert().success();
+            let object = fs::read(cwd.join("unit.o"))?;
+            let expected = format!("{mapped}/unit.c");
+            assert!(
+                object
+                    .windows(expected.len())
+                    .any(|bytes| bytes == expected.as_bytes())
+            );
+            assert!(
+                !object
+                    .windows(cwd.as_os_str().as_encoded_bytes().len())
+                    .any(|bytes| bytes == cwd.as_os_str().as_encoded_bytes())
+            );
+            objects.push(object);
+            if index == 1 {
+                get_stats(|info| {
+                    assert_eq!(1, info.stats.cache_misses.all());
+                    assert_eq!(1, info.stats.cache_hits.all());
+                });
+            }
+        }
+        assert_eq!(objects[0], objects[1]);
+        assert_eq!(objects[0], objects[2]);
+    }
+    // GCC delegates assembly debug maps to GNU as: this is the first
+    // equals delimiter even though the same driver uses the last for C.
+    let compiler = which("gcc")?;
+    let cwd = case.root.path().join("assembly=source");
+    fs::create_dir_all(&cwd)?;
+    let source = cwd.join("unit.S");
+    fs::write(&source, ".text\n.globl probe\nprobe:\n nop\n")?;
+    sccache_command()
+        .arg(&compiler)
+        .current_dir(&cwd)
+        .arg(format!("-fdebug-prefix-map={}=/canonical", cwd.display()))
+        .args(["-g", "-c"])
+        .arg(&source)
+        .args(["-o", "unit.o"])
+        .assert()
+        .success();
+    let object = fs::read(cwd.join("unit.o"))?;
+    let expected = b"source=/canonical=source";
+    assert!(
+        object
+            .windows(expected.len())
+            .any(|bytes| bytes == expected)
+    );
+    Ok(())
+}
+
 fn verify_unmapped_builtin_file(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     for compiler in ["gcc", "clang"] {
