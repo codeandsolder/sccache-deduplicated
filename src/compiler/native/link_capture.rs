@@ -243,20 +243,40 @@ impl LinkProbeScope {
             })
     }
 
-    fn may_be_writable(&self, path: &Path) -> Result<bool> {
-        // A writable ancestor can replace a symlink during code generation.
-        // Do not infer the final mount solely from the immutable spelling.
-        let namespace = ManifestNamespace::new(
+    fn namespace(&self) -> Result<ManifestNamespace<'_>> {
+        ManifestNamespace::new(
             &self.root,
             self.mounts
                 .iter()
                 .map(|(path, tree)| (path.clone(), tree.manifest()))
                 .collect(),
-        )?;
+        )
+    }
+
+    fn may_be_writable(&self, path: &Path) -> Result<bool> {
+        // A writable ancestor can replace a symlink during code generation.
+        // Do not infer the final mount solely from the immutable spelling.
+        let namespace = self.namespace()?;
         // Inspect every component visited, not just resolved lexical
         // ancestors. A writable intermediate symlink can be replaced even
         // when the entire original chain ends in an immutable directory.
         let observed = ObservedPath::new(path.as_os_str().as_bytes().to_vec())?;
+        namespace.traverses_matching(&observed, |path| self.contains_writable_path(path))
+    }
+
+    /// The spelling itself can be generated even if the worker resolves it
+    /// to an admitted immutable file. Do not try to open that alias in the
+    /// origin namespace or classify its immutable referent as generated.
+    pub(super) fn generated_alias(&self, operand: &Path, resolved: &BuildPath) -> Result<bool> {
+        if operand.as_os_str().as_bytes() == resolved.as_bytes() {
+            return Ok(false);
+        }
+        let observed = ObservedPath::new(operand.as_os_str().as_bytes().to_vec())?;
+        let namespace = self.namespace()?;
+        if matches!(namespace.resolve(&observed, true)?, NamespaceLookup::Present { path, .. } if path == *resolved)
+        {
+            return Ok(false);
+        }
         namespace.traverses_matching(&observed, |path| self.contains_writable_path(path))
     }
 }
@@ -712,6 +732,11 @@ mod tests {
         assert!(scope.may_be_writable(Path::new("/project/alias/input.o"))?);
         assert!(scope.may_be_writable(Path::new("/project/alias/../lib/input.o"))?);
         assert!(!scope.may_be_writable(Path::new("/lib/input.o"))?);
+
+        let admitted = BuildPath::new(b"/lib".to_vec())?;
+        assert!(!scope.generated_alias(Path::new("/project/alias"), &admitted)?);
+        assert!(scope.generated_alias(Path::new("/tmp/new-alias"), &admitted)?);
+        assert!(!scope.generated_alias(Path::new("/project/new-alias"), &admitted)?);
         Ok(())
     }
 

@@ -1766,6 +1766,12 @@ impl CompilerPlan {
         let mut generated = BTreeSet::new();
         for (operand, resolved) in &invocation.existing_paths {
             let path = BuildPath::new(resolved.as_os_str().as_bytes().to_vec())?;
+            if self.spec.runtime_dependencies.observes() && scope.generated_alias(operand, &path)? {
+                // A codegen-created alias can name an admitted immutable
+                // input. The actual lookup receipt binds its referent;
+                // only the alias spelling is private to the worker.
+                generated.insert(operand.clone());
+            }
             if !scope.contains_writable_path(&path) || path.as_bytes() == b"/" {
                 continue;
             }
