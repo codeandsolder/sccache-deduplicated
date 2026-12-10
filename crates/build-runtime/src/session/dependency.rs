@@ -36,6 +36,25 @@ impl DependencyState {
             .and_then(|(demand, resolution)| resolution.is_none().then_some(demand))
     }
 
+    fn validate_link_round(&self, request: &DependencyRequest) -> Result<()> {
+        match (self.requests.last(), request) {
+            (Some((previous, Some(resolution))), DependencyRequest::LinkResponse(response)) => {
+                ensure!(
+                    matches!(&resolution.decision, DependencyDecision::LinkSnapshot(path) if path == &response.path)
+                        && previous.request.link_invocation()? == Some(response.invocation),
+                    "unrequested linker response snapshot"
+                );
+            }
+            (_, DependencyRequest::LinkResponse(_)) => bail!("orphan linker response snapshot"),
+            (Some((_, Some(resolution))), _) => ensure!(
+                !matches!(resolution.decision, DependencyDecision::LinkSnapshot(_)),
+                "linker response snapshot still required"
+            ),
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn authorized_incremental_guard(&self) -> Option<ContentId> {
         let (first, resolution) = self.requests.first()?;
         let DependencyRequest::Incremental(proof) = &first.request else {
@@ -116,7 +135,6 @@ impl NativeSessions {
         }
         ensure!(
             sequence == link.requests.len()
-                && demand.sequence < limits.max_requests()?
                 && link.evidence().is_none()
                 && action.inputs_staged
                 && link.pending_demand().is_none()
@@ -130,6 +148,7 @@ impl NativeSessions {
                 "runtime receipt uses an unapproved retained session"
             );
         }
+        link.validate_link_round(&demand.request)?;
         limits.validate_requests(
             link.requests
                 .iter()
@@ -242,6 +261,18 @@ impl NativeSessions {
         supply
             .resolution
             .validate(demand, &action.request.root, link.attempt_root)?;
+        if matches!(
+            supply.resolution.decision,
+            DependencyDecision::LinkSnapshot(_)
+        ) {
+            ensure!(
+                supply.manifests.is_empty(),
+                "snapshot round supplied unexpected manifests"
+            );
+            *previous = Some(supply.resolution);
+            state.changes.send_replace(());
+            return Ok(());
+        }
         let mut request = action.request.clone();
         request.root = supply.resolution.root.clone();
         ensure!(
@@ -324,6 +355,15 @@ impl NativeSessions {
         ensure!(
             action.inputs_staged && link.pending_demand().is_none(),
             "dependency inputs not ready"
+        );
+        ensure!(
+            !link
+                .requests
+                .last()
+                .is_some_and(|(_, resolution)| resolution.as_ref().is_some_and(
+                    |resolution| matches!(resolution.decision, DependencyDecision::LinkSnapshot(_))
+                )),
+            "cannot publish before completing linker response snapshots"
         );
         ensure!(
             action.request.runtime_dependencies.observes() == link.evidence().is_some(),

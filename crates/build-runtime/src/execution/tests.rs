@@ -2498,6 +2498,9 @@ fn live_linker_preserves_codegen_and_post_link_processing() -> Result<()> {
             "/usr/bin/mkdir",
             "/usr/bin/mkfifo",
             "/usr/bin/cat",
+            "/usr/bin/realpath",
+            "/usr/bin/head",
+            "/usr/bin/ln",
         ],
     )?;
     let (mut spec, policy) = shell_output_fixture(
@@ -2506,6 +2509,10 @@ fn live_linker_preserves_codegen_and_post_link_processing() -> Result<()> {
         ContentId::of(b"live-link"),
         br#"set -eu
 printf 'codegen\n' > /tmp/generated
+printf '@"/tmp/inner with space"\n' > /tmp/outer
+printf 'argument with spaces\n' > '/tmp/inner with space'
+/usr/bin/ln -s '/tmp/inner with space' /tmp/alias
+/usr/bin/mkfifo /tmp/not-regular
 /usr/bin/mkdir /other/invocation-0
 cd /other/invocation-0
 printf '2\0/tmp/generated\0/out/nested/object\0' > argv
@@ -2575,6 +2582,35 @@ printf 'post-link\n' >> /out/nested/object
                        execution: &LinkExecution<'_>,
                        check: &mut Checkpoint<'_>| {
         count += 1;
+        use crate::runtime_receipt::ObservedPath;
+        for (path, resolved, contents) in [
+            (
+                b"/tmp/outer".as_slice(),
+                b"/tmp/outer".as_slice(),
+                b"@\"/tmp/inner with space\"\n".as_slice(),
+            ),
+            (
+                b"/tmp/alias",
+                b"/tmp/inner with space",
+                b"argument with spaces\n",
+            ),
+        ] {
+            let snapshot = execution
+                .snapshot_response(&ObservedPath::new(path.to_vec())?, check)?
+                .context("missing live response snapshot")?;
+            assert_eq!(snapshot.resolved.as_bytes(), resolved);
+            assert_eq!(snapshot.bytes, contents);
+        }
+        assert!(
+            execution
+                .snapshot_response(&ObservedPath::new(b"/tmp/missing".to_vec())?, check)?
+                .is_none()
+        );
+        assert!(
+            execution
+                .snapshot_response(&ObservedPath::new(b"/tmp/not-regular".to_vec())?, check)
+                .is_err()
+        );
         assert_eq!(
             request.arguments,
             [b"/tmp/generated".to_vec(), b"/out/nested/object".to_vec()]

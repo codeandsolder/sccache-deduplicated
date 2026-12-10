@@ -243,6 +243,7 @@ printf '%s' '{"linker-flavor":"gnu-lld","os":"linux","arch":"x86_64"}'
         cwd: cwd.clone(),
         environment: BTreeMap::new(),
         responses: BTreeMap::new(),
+        response_snapshots: None,
         existing_paths: BTreeMap::new(),
     };
     for _ in 0..2 {

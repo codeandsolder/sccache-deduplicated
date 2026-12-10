@@ -157,6 +157,7 @@ impl LinkRequest {
             cwd,
             environment,
             responses,
+            snapshots: BTreeMap::new(),
             existing_paths,
         };
         request.validate()?;

@@ -151,8 +151,15 @@ pub(super) struct CapturedInvocation {
     pub cwd: PathBuf,
     pub environment: BTreeMap<OsString, OsString>,
     pub responses: BTreeMap<usize, Vec<u8>>,
+    pub response_snapshots: Option<BTreeMap<PathBuf, Option<Vec<u8>>>>,
     pub existing_paths: BTreeMap<PathBuf, PathBuf>,
 }
+
+/// The shared response parser needs another pathname from the paused
+/// worker. This is a continuation, not a linker planning failure.
+#[derive(Debug, thiserror::Error)]
+#[error("worker response snapshot required: {0:?}")]
+pub(super) struct NeedLinkResponse(pub crate::build_runtime::runtime_receipt::ObservedPath);
 
 fn relay_script(plan: &CompilerPlan) -> Result<Vec<u8>> {
     // A search root can only be enumerated if it is inside a private
@@ -240,7 +247,7 @@ fn package_relay(
         "/usr/bin/realpath",
     ];
     if live {
-        utilities.push("/usr/bin/mkfifo");
+        utilities.extend(["/usr/bin/mkfifo", "/usr/bin/head"]);
     }
     for path in utilities {
         // These relay utilities are internal, with no caller-specific
@@ -388,6 +395,23 @@ impl CapturedInvocation {
                 );
             }
         }
+        let mut response_snapshots = BTreeMap::new();
+        for (name, snapshot) in &request.snapshots {
+            let path = PathBuf::from(OsStr::from_bytes(name.as_bytes()));
+            if let Some(snapshot) = snapshot {
+                let target = PathBuf::from(OsStr::from_bytes(snapshot.resolved.as_bytes()));
+                if let Some(previous) = existing_paths.insert(path.clone(), target.clone()) {
+                    ensure!(
+                        previous == target,
+                        "linker response resolution changed during capture"
+                    );
+                }
+            }
+            response_snapshots.insert(
+                path,
+                snapshot.as_ref().map(|snapshot| snapshot.bytes.clone()),
+            );
+        }
         Ok(Self {
             arguments: request
                 .arguments
@@ -405,9 +429,25 @@ impl CapturedInvocation {
                 })
                 .collect(),
             responses: request.responses.clone(),
+            response_snapshots: Some(response_snapshots),
             existing_paths,
             cwd,
         })
+    }
+
+    pub(super) fn response_snapshot(&self, path: &Path) -> Result<Option<&[u8]>> {
+        let Some(snapshots) = &self.response_snapshots else {
+            return Ok(None);
+        };
+        match snapshots.get(path) {
+            Some(snapshot) => Ok(snapshot.as_deref()),
+            None => Err(NeedLinkResponse(
+                crate::build_runtime::runtime_receipt::ObservedPath::new(
+                    path.as_os_str().as_bytes().to_vec(),
+                )?,
+            )
+            .into()),
+        }
     }
 
     fn read(path: &Path, limit: u64) -> Result<Self> {
@@ -417,7 +457,11 @@ impl CapturedInvocation {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
         )?);
-        Self::from_request(&crate::build_runtime::LinkRequest::read(&directory, limit)?)
+        let mut capture =
+            Self::from_request(&crate::build_runtime::LinkRequest::read(&directory, limit)?)?;
+        // A completed offline capture cannot perform a live continuation.
+        capture.response_snapshots = None;
+        Ok(capture)
     }
 }
 

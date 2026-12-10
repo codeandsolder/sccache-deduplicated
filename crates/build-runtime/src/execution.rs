@@ -1423,6 +1423,60 @@ impl LinkExecution<'_> {
         &self.build.plan
     }
 
+    /// Read a requested response from the compiler's actual live mount
+    /// namespace. The helper is an ordinary sandboxed process, never an
+    /// open of a compiler-supplied path in the worker's host namespace.
+    ///
+    /// # Errors
+    /// Invalid response, sandbox, budget, cancellation or deadline failure.
+    pub fn snapshot_response(
+        &self,
+        path: &crate::runtime_receipt::ObservedPath,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<Option<crate::wire::LinkResponseSnapshot>> {
+        use std::ffi::OsString;
+        const SCRIPT: &str = r#"
+if [ ! -f "$1" ]; then
+    if [ -e "$1" ]; then exit 2; else exit 3; fi
+fi
+/usr/bin/realpath -e -z -- "$1" || exit 2
+exec /usr/bin/head -c "$2" -- "$1"
+"#;
+        let invocation = SandboxInvocation::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                SCRIPT.into(),
+                "response-snapshot".into(),
+                OsStr::from_bytes(path.as_bytes()).to_owned(),
+                OsString::from(self.diagnostic_limit.saturating_add(1).to_string()),
+            ],
+            Path::new("/"),
+            [],
+            0o022,
+        )?;
+        let mut result = self.run_process(&self.build.plan, &invocation, check)?;
+        if result.status.code() == Some(3) {
+            return Ok(None);
+        }
+        ensure!(
+            result.status.success(),
+            "worker linker response snapshot failed: {path:?}, {}",
+            result.status
+        );
+        result.stdout.rewind()?;
+        let bytes = sccache_bounded_io::read_file(result.stdout, self.diagnostic_limit)?;
+        let split = bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .context("response snapshot has no resolved pathname")?;
+        let resolved = BuildPath::new(bytes[..split].to_vec())?;
+        Ok(Some(crate::wire::LinkResponseSnapshot {
+            resolved,
+            bytes: bytes[split + 1..].to_vec(),
+        }))
+    }
+
     /// Run a resolved linker in the original prepared namespace. The
     /// caller must have verified the complete immutable input closure.
     ///

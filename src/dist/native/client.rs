@@ -1040,6 +1040,9 @@ impl NativeCacheClient {
                             return Ok(false);
                         }
                     };
+                    if !matches!(resolution.decision, DependencyDecision::Link(_)) {
+                        return Ok(false);
+                    }
                     if let Err(error) = resolution.validate(&demand, &spec.root, attempt_root) {
                         debug!("dependency receipt cannot be replayed: {error:#}");
                         return Ok(false);

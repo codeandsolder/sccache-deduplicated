@@ -529,11 +529,98 @@ fn expand_capture(
                 .or_else(|| response_data.get(resolved))
             {
                 Ok(closure::ResponseSource::Captured(bytes))
+            } else if let Some(bytes) = capture.response_snapshot(logical)? {
+                Ok(closure::ResponseSource::Captured(bytes))
             } else {
                 Ok(closure::ResponseSource::File(input.physical(logical)?))
             }
         },
     )
+}
+
+#[test]
+fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result<()> {
+    use crate::build_runtime::{
+        BuildPath,
+        runtime_receipt::ObservedPath,
+        wire::{LinkRequest, LinkResponse, LinkResponseSnapshot},
+    };
+    use crate::compiler::native::link_capture::NeedLinkResponse;
+    let cwd = PathBuf::from("/captured");
+    let transformer = crate::dist::PathTransformer::new();
+    let input = LinkInputs::new(PathBuf::from("/bin/false"), cwd, Vec::new(), &transformer);
+    let mut request = LinkRequest {
+        arguments: vec![b"@outer".to_vec()],
+        cwd: BuildPath::new(b"/captured".to_vec())?,
+        environment: BTreeMap::new(),
+        responses: BTreeMap::from([(0, br#"@"inner with space""#.to_vec())]),
+        snapshots: BTreeMap::new(),
+        existing_paths: BTreeMap::new(),
+    };
+    let syntax = linker_response_syntax(b"LLD 23.1.5 (compatible with GNU linkers)", false, &[])?;
+    let expand = |request: &LinkRequest| {
+        let capture = CapturedInvocation::from_request(request)?;
+        expand_capture(&input, &capture, syntax, &mut ResponseBudget::default())
+    };
+    let err = expand(&request).err().context("missing snapshot demand")?;
+    let need = err
+        .downcast_ref::<NeedLinkResponse>()
+        .context("wrong error for missing snapshot")?;
+    assert_eq!(need.0.as_bytes(), b"/captured/inner with space");
+    let invocation = request.invocation_id()?;
+    request.append_response(LinkResponse {
+        invocation,
+        path: need.0.clone(),
+        snapshot: Some(LinkResponseSnapshot {
+            resolved: BuildPath::new(b"/tmp/generated-inner".to_vec())?,
+            bytes: br#""-Lpath with space" @third"#.to_vec(),
+        }),
+    })?;
+    let err = expand(&request)
+        .err()
+        .context("missing recursive snapshot demand")?;
+    let need = err
+        .downcast_ref::<NeedLinkResponse>()
+        .context("wrong recursive error")?;
+    assert_eq!(need.0.as_bytes(), b"/captured/third");
+    request.append_response(LinkResponse {
+        invocation,
+        path: need.0.clone(),
+        snapshot: Some(LinkResponseSnapshot {
+            resolved: BuildPath::new(b"/tmp/generated-third".to_vec())?,
+            bytes: b"-lselected".to_vec(),
+        }),
+    })?;
+    let (arguments, snapshots) = expand(&request)?;
+    assert_eq!(arguments, ["-Lpath with space", "-lselected"]);
+    assert_eq!(snapshots.len(), 3);
+    let capture = CapturedInvocation::from_request(&request)?;
+    assert_eq!(
+        capture.existing_paths[Path::new("/captured/third")],
+        Path::new("/tmp/generated-third")
+    );
+    // A response passed from the driver to the linker is queried in the
+    // second dialect expansion, not in an independent token scanner.
+    let mut snapshots = snapshots;
+    let error = prepare_linker_responses(
+        &input,
+        &capture,
+        b"LLD 23.1.5 (compatible with GNU linkers)",
+        false,
+        vec!["@forwarded".into()],
+        &mut snapshots,
+        &mut ResponseBudget::default(),
+    )
+    .err()
+    .context("missing forwarded snapshot demand")?;
+    assert_eq!(
+        error
+            .downcast_ref::<NeedLinkResponse>()
+            .context("wrong forwarded error")?
+            .0,
+        ObservedPath::new(b"/captured/forwarded".to_vec())?
+    );
+    Ok(())
 }
 
 struct ResolvedDriver {
@@ -1129,6 +1216,8 @@ fn prepare_linker_responses(
                 .get(logical)
                 .or_else(|| response_files.get(resolved))
             {
+                Ok(closure::ResponseSource::Captured(bytes))
+            } else if let Some(bytes) = capture.response_snapshot(logical)? {
                 Ok(closure::ResponseSource::Captured(bytes))
             } else {
                 Ok(closure::ResponseSource::File(input.physical(logical)?))

@@ -62,6 +62,7 @@ fn observed_and_executed_commands_agree_on_native_byte_inputs() -> Result<()> {
         cwd: spec.cwd.clone(),
         environment: spec.environment.clone(),
         responses: BTreeMap::new(),
+        snapshots: BTreeMap::new(),
         existing_paths: BTreeMap::new(),
     };
     let direct = |spec: &CommandSpec| {

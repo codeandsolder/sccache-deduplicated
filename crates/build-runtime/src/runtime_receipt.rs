@@ -20,7 +20,7 @@ crate::tree::validated_path!(
 );
 
 impl ObservedPath {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             self.as_bytes().starts_with(b"/") && !self.as_bytes().contains(&0),
             "invalid observed absolute path"

@@ -903,6 +903,7 @@ impl NativeCompilerClient {
             let initial = plan.clone();
             let mut current = initial.clone();
             let mut attempt_root = initial.spec.root.id;
+            let mut pending_link = None;
             let mut native = NativePreparation::new(Arc::clone(self));
             native.live_link = true;
             let resolved = Arc::clone(resolved);
@@ -915,6 +916,7 @@ impl NativeCompilerClient {
                         current = initial.clone();
                         attempt_root = current.spec.root.id;
                         native.observed = Arc::default();
+                        pending_link = None;
                         *resolved
                             .lock()
                             .map_err(|_| anyhow::anyhow!("resolved dependency plan poisoned"))? =
@@ -929,8 +931,14 @@ impl NativeCompilerClient {
                         }
 
                         DependencyRequest::Link(request) => {
-                            let command = current.resolve_live_link(&native, request)?;
-                            DependencyDecision::Link(Box::new(command))
+                            ensure!(pending_link.is_none(), "previous linker snapshot still outstanding");
+                            current.resolve_live_link_round(&native, (**request).clone(), &mut pending_link)?
+                        }
+                        DependencyRequest::LinkResponse(response) => {
+                            let (mut request, expected) = pending_link.take().context("unexpected linker response snapshot")?;
+                            ensure!(expected == response.path, "linker response does not match pending path");
+                            request.append_response((**response).clone())?;
+                            current.resolve_live_link_round(&native, request, &mut pending_link)?
                         }
                         DependencyRequest::Runtime(receipt) => {
                             let decision = if current.spec.root.id == attempt_root {
@@ -2015,6 +2023,33 @@ impl CompilerPlan {
         digest.update(&bytes);
         self.runtime_link_contexts.push(digest.finish());
         Ok(())
+    }
+
+    fn resolve_live_link_round(
+        &mut self,
+        native: &NativePreparation,
+        request: crate::build_runtime::wire::LinkRequest,
+        pending: &mut Option<(
+            crate::build_runtime::wire::LinkRequest,
+            crate::build_runtime::runtime_receipt::ObservedPath,
+        )>,
+    ) -> Result<crate::build_runtime::wire::DependencyDecision> {
+        use crate::build_runtime::wire::DependencyDecision;
+        match self.resolve_live_link(native, &request) {
+            Ok(command) => Ok(DependencyDecision::Link(Box::new(command))),
+            Err(error) => {
+                let Some(need) = error.downcast_ref::<link_capture::NeedLinkResponse>() else {
+                    return Err(error);
+                };
+                ensure!(
+                    !request.snapshots.contains_key(&need.0),
+                    "repeated linker response demand"
+                );
+                let path = need.0.clone();
+                *pending = Some((request, path.clone()));
+                Ok(DependencyDecision::LinkSnapshot(path))
+            }
+        }
     }
 
     fn resolve_live_link(

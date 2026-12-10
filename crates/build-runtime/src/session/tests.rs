@@ -4470,6 +4470,7 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
             cwd: BuildPath::new(b"/".to_vec())?,
             environment: BTreeMap::new(),
             responses: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
             existing_paths: BTreeMap::new(),
         };
         let command = CommandSpec {
@@ -4561,7 +4562,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
         BuildPath, CommandSpec,
         wire::{
             DependencyDemand, DependencyDiscovery, DependencyResolution, DependencySupply,
-            LinkContinuation, LinkRequest,
+            LinkContinuation, LinkRequest, LinkResponse, LinkResponseSnapshot,
         },
     };
     let dir = tempfile::tempdir()?;
@@ -4594,6 +4595,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
         cwd: BuildPath::new(b"/".to_vec())?,
         environment: BTreeMap::new(),
         responses: BTreeMap::new(),
+        snapshots: BTreeMap::new(),
         existing_paths: BTreeMap::new(),
     };
     let demand = DependencyDemand {
@@ -4624,6 +4626,60 @@ fn dependency_publication(observed: bool) -> Result<()> {
         );
         Ok::<_, anyhow::Error>(())
     })?;
+    let response_path = crate::runtime_receipt::ObservedPath::new(b"/tmp/nested.rsp".to_vec())?;
+    let snapshot_decision = DependencyResolution {
+        root: initial.root.clone(),
+        decision: DependencyDecision::LinkSnapshot(response_path.clone()),
+    };
+    service.dependency_supply(
+        ticket,
+        sender,
+        DependencySupply {
+            sequence: 0,
+            resolution: snapshot_decision.clone(),
+            manifests: BTreeMap::new(),
+        },
+    )?;
+    assert_eq!(
+        service.dependency_request(ticket, worker, demand.clone())?,
+        Some(snapshot_decision)
+    );
+    let mut answer = LinkResponse {
+        invocation: request.invocation_id()?,
+        path: crate::runtime_receipt::ObservedPath::new(b"/tmp/unrequested".to_vec())?,
+        snapshot: Some(LinkResponseSnapshot {
+            resolved: BuildPath::new(b"/tmp/nested.rsp".to_vec())?,
+            bytes: b"-lselected".to_vec(),
+        }),
+    };
+    let next = |answer: LinkResponse| DependencyDemand {
+        sequence: 1,
+        request: DependencyRequest::LinkResponse(Box::new(answer)),
+    };
+    assert!(
+        service
+            .dependency_request(ticket, worker, next(answer.clone()))
+            .is_err()
+    );
+    assert!(
+        service
+            .dependency_request(
+                ticket,
+                worker,
+                DependencyDemand {
+                    sequence: 1,
+                    request: demand.request.clone(),
+                }
+            )
+            .is_err()
+    );
+    answer.path = response_path;
+    let answer_demand = next(answer);
+    assert_eq!(
+        service.dependency_request(ticket, worker, answer_demand.clone())?,
+        None
+    );
+
     let extension = input_tree(&[("lib.a", b"link dependency")])?;
     let extension_id = extension.id()?;
     let base = empty_root();
@@ -4652,7 +4708,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
         })),
     };
     let supply = DependencySupply {
-        sequence: 0,
+        sequence: 1,
         resolution: resolution.clone(),
         manifests: BTreeMap::from([(extension_id, extension.clone())]),
     };
@@ -4663,7 +4719,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
     );
     run(async {
         use std::{future::poll_fn, task::Poll};
-        let mut waiting = Box::pin(service.wait_dependency(ticket, worker, demand.sequence));
+        let mut waiting = Box::pin(service.wait_dependency(ticket, worker, answer_demand.sequence));
         poll_fn(|cx| {
             assert!(waiting.as_mut().poll(cx).is_pending());
             Poll::Ready(())
@@ -4671,7 +4727,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
         .await;
         assert!(
             service
-                .wait_dependency(ticket, Publisher::Client, demand.sequence)
+                .wait_dependency(ticket, Publisher::Client, answer_demand.sequence)
                 .await
                 .is_err()
         );
@@ -4682,7 +4738,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
         );
         assert_eq!(
             service
-                .wait_dependency(ticket, worker, demand.sequence)
+                .wait_dependency(ticket, worker, answer_demand.sequence)
                 .await?,
             resolution
         );
@@ -4690,7 +4746,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
     })?;
     service.dependency_supply(ticket, sender, supply)?;
     assert_eq!(
-        service.dependency_request(ticket, worker, demand.clone())?,
+        service.dependency_request(ticket, worker, answer_demand.clone())?,
         Some(resolution)
     );
     let tree_read = service.open_tree(extension_id, worker, ticket)?;
@@ -4698,7 +4754,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
     let output = manifest(b"object");
     assert!(service.begin(ticket, worker, output.clone()).is_err());
     service.inputs_staged(ticket, worker)?;
-    let mut requests = vec![demand.request];
+    let mut requests = vec![demand.request, answer_demand.request];
     let evidence = if observed {
         Some(approve_runtime_attempt(
             &service,

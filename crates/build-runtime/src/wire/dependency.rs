@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     Artifact, BuildPath, CommandSpec, TreeEntry, TreePath,
-    runtime_receipt::RuntimeReceipt,
+    runtime_receipt::{ObservedPath, RuntimeReceipt},
     spec::{validate_arguments, validate_environment_entry},
 };
 use anyhow::Context;
@@ -44,10 +44,72 @@ pub struct LinkRequest {
     pub cwd: BuildPath,
     pub environment: BTreeMap<Vec<u8>, Vec<u8>>,
     pub responses: BTreeMap<usize, Vec<u8>>,
+    pub snapshots: BTreeMap<ObservedPath, Option<LinkResponseSnapshot>>,
     pub existing_paths: BTreeMap<Vec<u8>, BuildPath>,
 }
 
+/// Bytes and actual resolved pathname of a response file in the paused
+/// compiler namespace. An absent snapshot is not a caller absence witness:
+/// the origin may still admit a previously unshipped input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkResponseSnapshot {
+    pub resolved: BuildPath,
+    pub bytes: Vec<u8>,
+}
+
+/// One answer to an origin-selected response-file probe.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkResponse {
+    pub invocation: ContentId,
+    pub path: ObservedPath,
+    pub snapshot: Option<LinkResponseSnapshot>,
+}
+
+impl LinkResponse {
+    fn validate(&self) -> Result<()> {
+        self.path.validate()?;
+        if let Some(snapshot) = &self.snapshot {
+            snapshot.resolved.validate()?;
+        }
+        Ok(())
+    }
+}
+
+fn invocation_id(cwd: &BuildPath, arguments: &[Vec<u8>]) -> Result<ContentId> {
+    Ok(ContentId(crate::identity::typed_digest(
+        b"native-link-invocation-v1\0",
+        &(cwd, arguments),
+    )?))
+}
+
 impl LinkRequest {
+    /// Identify the invocation independently of the response-file rounds.
+    ///
+    /// # Errors
+    /// The invocation cannot be serialized.
+    pub fn invocation_id(&self) -> Result<ContentId> {
+        invocation_id(&self.cwd, &self.arguments)
+    }
+
+    /// Retain the answer to one response-file probe without replacing
+    /// earlier observations.
+    ///
+    /// # Errors
+    /// An answer belongs to another invocation or repeats a pathname.
+    pub fn append_response(&mut self, response: LinkResponse) -> Result<()> {
+        response.validate()?;
+        ensure!(
+            response.invocation == self.invocation_id()?,
+            "response belongs to another linker invocation"
+        );
+        ensure!(
+            !self.snapshots.contains_key(&response.path),
+            "repeated linker response snapshot"
+        );
+        self.snapshots.insert(response.path, response.snapshot);
+        Ok(())
+    }
+
     /// Validate metadata received from an authenticated worker.
     /// # Errors
     /// Malformed path, argument, environment or response-file index.
@@ -64,6 +126,12 @@ impl LinkRequest {
                 .is_some_and(|arg| arg.starts_with(b"@"))),
             "invalid linker response-file index"
         );
+        for (path, snapshot) in &self.snapshots {
+            path.validate()?;
+            if let Some(snapshot) = snapshot {
+                snapshot.resolved.validate()?;
+            }
+        }
         for (path, resolved) in &self.existing_paths {
             ensure!(
                 !path.is_empty() && !path.contains(&0),
@@ -160,15 +228,16 @@ impl DependencyLimits {
                 _ => 0,
             },
         };
-        limits.max_requests()?;
+        limits.max_initial_requests()?;
         Ok(limits)
     }
 
-    /// Maximum total number of requests over all attempts.
+    /// Maximum number of invocations and attempt-ending requests.
+    /// Response-file rounds consume the independent aggregate metadata budget.
     ///
     /// # Errors
     /// Overflow in the declared limits.
-    pub fn max_requests(self) -> Result<u32> {
+    fn max_initial_requests(self) -> Result<u32> {
         if self.runtime_attempts == 0 {
             Ok(self.links_per_attempt)
         } else {
@@ -191,6 +260,7 @@ impl DependencyLimits {
         let mut attempts = 0;
         let mut links = 0;
         let mut seed_guard = None;
+        let mut active_link = None;
         for (index, request) in requests.into_iter().enumerate() {
             ensure!(
                 self.runtime_attempts == 0 || attempts < self.runtime_attempts,
@@ -204,14 +274,26 @@ impl DependencyLimits {
                     );
                     seed_guard = Some(proof.guard);
                 }
-                DependencyRequest::Link(_) => {
+                DependencyRequest::Link(request) => {
+                    ensure!(
+                        request.snapshots.is_empty(),
+                        "initial linker invocation contains unrequested snapshots"
+                    );
+                    active_link = Some(request.invocation_id()?);
                     ensure!(
                         links < self.links_per_attempt,
                         "linker request limit exceeded"
                     );
                     links += 1;
                 }
+                DependencyRequest::LinkResponse(response) => {
+                    ensure!(
+                        active_link == Some(response.invocation),
+                        "response outside active linker invocation"
+                    );
+                }
                 DependencyRequest::Runtime(receipt) => {
+                    active_link = None;
                     ensure!(
                         receipt.incremental_guard.is_none()
                             || receipt.incremental_guard == seed_guard,
@@ -240,18 +322,32 @@ pub enum DependencyRequest {
     /// before the worker restores its work products.
     Incremental(Box<IncrementalProof>),
     Link(Box<LinkRequest>),
+    LinkResponse(Box<LinkResponse>),
     Runtime(Box<RuntimeReceipt>),
     /// Cache lookup only; never accepted from an executing worker.
     Replay(Box<RuntimeReplay>),
 }
 
 impl DependencyRequest {
+    /// Return the identity of the active linker invocation, if any.
+    ///
+    /// # Errors
+    /// The invocation cannot be serialized.
+    pub fn link_invocation(&self) -> Result<Option<ContentId>> {
+        match self {
+            Self::Link(request) => Ok(Some(request.invocation_id()?)),
+            Self::LinkResponse(response) => Ok(Some(response.invocation)),
+            _ => Ok(None),
+        }
+    }
+
     /// # Errors
     /// Malformed linker request or runtime observation.
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Incremental(proof) => proof.validate(),
             Self::Link(request) => request.validate(),
+            Self::LinkResponse(response) => response.validate(),
             Self::Runtime(receipt) => receipt.validate(),
             Self::Replay(_) => anyhow::bail!("origin replay is not a worker request"),
         }
@@ -275,6 +371,8 @@ pub enum DependencyDecision {
         reuse: bool,
     },
     Link(Box<CommandSpec>),
+    /// Request the next response file selected by the real linker dialect.
+    LinkSnapshot(ObservedPath),
     Retry,
     /// The observed compiler reused an incremental session whose prior
     /// external dependency proof no longer matches this execution.
@@ -331,7 +429,20 @@ impl DependencyResolution {
                     "incremental preflight replaces a non-runtime input"
                 );
             }
-            (DependencyRequest::Link(request), DependencyDecision::Link(command)) => {
+            (
+                DependencyRequest::Link(_) | DependencyRequest::LinkResponse(_),
+                DependencyDecision::LinkSnapshot(path),
+            ) => {
+                path.validate()?;
+                ensure!(
+                    &self.root == previous,
+                    "response snapshot changes immutable root"
+                );
+            }
+            (
+                DependencyRequest::Link(_) | DependencyRequest::LinkResponse(_),
+                DependencyDecision::Link(command),
+            ) => {
                 ensure!(
                     self.root.recipe.layers.starts_with(&previous.recipe.layers)
                         && self.root.recipe.hardlinks == previous.recipe.hardlinks,
@@ -348,8 +459,8 @@ impl DependencyResolution {
                 command.validate()?;
                 ensure!(
                     command.stdin.is_none()
-                        && command.arguments == request.arguments
-                        && command.cwd == request.cwd,
+                        && Some(invocation_id(&command.cwd, &command.arguments)?)
+                            == demand.request.link_invocation()?,
                     "resolved linker differs from observed invocation"
                 );
             }
@@ -530,6 +641,16 @@ impl DependencyDiscovery {
                         links.clear();
                     }
                     links.push(*link);
+                }
+                DependencyRequest::LinkResponse(response) => {
+                    ensure!(
+                        receipt.is_none(),
+                        "response after completed runtime observation"
+                    );
+                    links
+                        .last_mut()
+                        .context("response without linker invocation")?
+                        .append_response(*response)?;
                 }
                 DependencyRequest::Runtime(observation) => {
                     if receipt.replace(observation).is_some() {

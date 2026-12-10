@@ -7,7 +7,7 @@ use crate::build_runtime::{
     LinkExecution, LinkExit, LinkReply, LiveLinker, TreeId, TreeLease, execute_with_linker,
     wire::{
         ActionRequest, DependencyDecision, DependencyDemand, DependencyDiscovery,
-        DependencyRequest, DependencyResolution, LinkContinuation, LinkRequest,
+        DependencyRequest, DependencyResolution, LinkContinuation, LinkRequest, LinkResponse,
         RuntimeDependencies,
     },
 };
@@ -83,7 +83,9 @@ impl<'a> DependencyExecution<'a> {
     async fn request(&mut self, demand: &DependencyDemand) -> Result<DependencyResolution> {
         let resolution = self.wait_resolution(demand).await?;
         resolution.validate(demand, &self.root, self.attempt_root)?;
-        self.stage_extension(&resolution.root).await?;
+        if !matches!(resolution.decision, DependencyDecision::LinkSnapshot(_)) {
+            self.stage_extension(&resolution.root).await?;
+        }
         Ok(resolution)
     }
 
@@ -155,10 +157,23 @@ impl<'a> DependencyExecution<'a> {
         execution: &LinkExecution<'_>,
         checkpoint: &mut Checkpoint<'_>,
     ) -> Result<LinkReply> {
-        let DependencyDecision::Link(command) =
-            self.resolve(DependencyRequest::Link(Box::new(request.clone())))?
-        else {
-            anyhow::bail!("linker request returned a different dependency decision");
+        let invocation = request.invocation_id()?;
+        let mut decision = self.resolve(DependencyRequest::Link(Box::new(request.clone())))?;
+        let command = loop {
+            match decision {
+                DependencyDecision::Link(command) => break command,
+                DependencyDecision::LinkSnapshot(path) => {
+                    checkpoint()?;
+                    let snapshot = execution.snapshot_response(&path, checkpoint)?;
+                    decision =
+                        self.resolve(DependencyRequest::LinkResponse(Box::new(LinkResponse {
+                            invocation,
+                            path,
+                            snapshot,
+                        })))?;
+                }
+                _ => anyhow::bail!("linker request returned a different dependency decision"),
+            }
         };
         if self.context.spec.runtime_dependencies.observes() {
             if self.root.id != self.attempt_root {
@@ -358,7 +373,9 @@ impl<'a> DependencyExecution<'a> {
                         evidence.set(Some(id));
                         Ok(Some(incremental_guard))
                     }
-                    DependencyDecision::Incremental { .. } | DependencyDecision::Link(_) => {
+                    DependencyDecision::Incremental { .. }
+                    | DependencyDecision::Link(_)
+                    | DependencyDecision::LinkSnapshot(_) => {
                         anyhow::bail!("runtime receipt received a linker decision")
                     }
                 }
