@@ -3708,13 +3708,31 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             }
         );
         // A worker-side lease can disappear while the scheduler's last
-        // positive proof is still live. The origin receives a real HTTP
-        // 410, then the scheduler must observe expiry and issue a new ticket.
+        // positive proof is still live. Verify the actual HTTP rejection
+        // with a complete metadata-only request: a streaming upload can
+        // instead observe an interruption when the unread body is dropped.
         url.ingress.release(offer.ticket)?;
+        let header = codec().serialize(&UploadHeader {
+            ticket: offer.ticket,
+            blob: missing,
+            encoding: BlobEncoding::Raw as u8,
+        })?;
+        let rejected = crate::http_client::io_runtime()?.block_on(
+            url.worker_transport(&url.client)?
+                .request(http::Method::POST, "/api/v1/distserver/tree_upload")?
+                .header("Content-Type", "application/octet-stream")
+                .body(header)
+                .send(),
+        )?;
+        assert_eq!(rejected.status(), http::StatusCode::GONE);
         let error = client
             .upload_origin_input(&offer, missing, Cursor::new(&bytes))
             .expect_err("retired worker ticket must reject the upload");
-        assert!(crate::dist::native::lease_revoked(&error));
+        assert!(
+            crate::dist::native::lease_revoked(&error)
+                || crate::dist::native::retryable_transport_error(&error),
+            "unexpected upload failure: {error:#}"
+        );
         let InputPoll::Demand {
             input: replacement_demand,
             offer: replacement,
