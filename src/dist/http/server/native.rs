@@ -48,7 +48,6 @@ pub(super) mod lease_control;
 mod lifecycle_control;
 mod maintenance;
 mod network;
-mod reservation_control;
 pub(super) use maintenance::MaintenanceGate;
 
 pub(super) type SourcePlanner<'a> = dyn Fn(BlobRef, BlobRecipient, Option<crate::dist::ServerId>) -> Result<Vec<BlobSource>>
@@ -564,8 +563,8 @@ fn register_native_watches(
         register_delegation_watch(tls, sessions)?,
         register_admission_watch(tls, sessions)?,
         lease_control::register(tls, sessions, observe)?,
-        reservation_control::register(tls, sessions, gate)?,
-        lifecycle_control::register(tls, sessions, gate, observe)?,
+        lifecycle_control::register_reservation(tls, sessions, gate)?,
+        lifecycle_control::register_action(tls, sessions, gate, observe)?,
     ])
 }
 

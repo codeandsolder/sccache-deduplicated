@@ -6,7 +6,8 @@ use crate::{
         NativeLeaseRejected,
         wire::{
             ActionLifecycle, ActionLifecycleRequest, ClientDeliveryObservation,
-            LeaseRenewalFailure, MESH_ACTION_LIFECYCLE, Publisher, Ticket,
+            LeaseRenewalFailure, MESH_ACTION_LIFECYCLE, MESH_RESERVATION_CONTROL, Publisher,
+            ReservationControl, Ticket,
         },
     },
     dist::{JobId, NativeLifecycleEvent},
@@ -16,33 +17,92 @@ use sccache_cluster_identity::{
     PeerId, Role,
     mesh::{ReliablePolicy, ServiceRegistration, decode, encode},
 };
+use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 
-pub(super) fn register(
+pub(super) fn register_reservation(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+    gate: &Arc<MaintenanceGate>,
+) -> Result<ServiceRegistration> {
+    register(
+        tls,
+        sessions,
+        gate,
+        MESH_RESERVATION_CONTROL,
+        |sessions, peer, request: ReservationControl| match request {
+            ReservationControl::OpenAdmission => sessions.open_admission(peer).map(Some),
+            ReservationControl::CancelAdmission(ticket) => {
+                sessions.cancel_admission(ticket, peer)?;
+                Ok(None)
+            }
+            ReservationControl::OpenRetention => sessions.open_retention(peer).map(Some),
+            ReservationControl::CloseRetention(ticket) => {
+                sessions.close_retention(ticket, peer)?;
+                Ok(None)
+            }
+        },
+    )
+}
+
+pub(super) fn register_action(
     tls: &ClusterListener,
     sessions: &Arc<NativeSessions>,
     gate: &Arc<MaintenanceGate>,
     observe: &Arc<ResultObserver<'static>>,
 ) -> Result<ServiceRegistration> {
+    let observe = Arc::clone(observe);
+    register(
+        tls,
+        sessions,
+        gate,
+        MESH_ACTION_LIFECYCLE,
+        move |sessions, peer, request: ActionLifecycleRequest| {
+            let publisher = request
+                .job
+                .map_or(Publisher::Client, |job| Publisher::Worker { peer, job });
+            execute(
+                sessions,
+                peer,
+                publisher,
+                request.operation,
+                observe.as_ref(),
+            )
+        },
+    )
+}
+
+fn register<T, R>(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+    gate: &Arc<MaintenanceGate>,
+    method: u16,
+    operation: impl Fn(&NativeSessions, PeerId, T) -> Result<R> + Send + Sync + 'static,
+) -> Result<ServiceRegistration>
+where
+    T: DeserializeOwned + Send + 'static,
+    R: Serialize + Send + 'static,
+{
     let sessions = Arc::downgrade(sessions);
     let gate = Arc::downgrade(gate);
-    let observe = Arc::clone(observe);
+    let operation = Arc::new(operation);
     tls.mesh().register_reliable(
-        MESH_ACTION_LIFECYCLE,
-        ReliablePolicy::control(),
+        method,
+        ReliablePolicy {
+            // Fixed-size tickets and acknowledgements do not carry manifests.
+            max_request: 256,
+            max_reply: 128,
+            ..ReliablePolicy::control()
+        },
         move |peer, body| {
             let sessions = sessions.clone();
             let gate = gate.clone();
-            let observe = Arc::clone(&observe);
+            let operation = Arc::clone(&operation);
             async move {
                 if peer.role != Role::Node {
-                    return encode(&Err::<(), _>(LeaseRenewalFailure::Unauthorized));
+                    return encode(&Err::<R, _>(LeaseRenewalFailure::Unauthorized));
                 }
-                let ActionLifecycleRequest { job, operation } = decode(&body)?;
-                let publisher = job.map_or(Publisher::Client, |job| Publisher::Worker {
-                    peer: peer.id,
-                    job,
-                });
+                let request = decode(&body)?;
                 let sessions = sessions
                     .upgrade()
                     .context("native cache is shutting down")?;
@@ -50,9 +110,7 @@ pub(super) fn register(
                     .upgrade()
                     .context("maintenance gate is shutting down")?;
                 let result = gate
-                    .control(move || {
-                        execute(&sessions, peer.id, publisher, operation, observe.as_ref())
-                    })
+                    .control(move || operation(&sessions, peer.id, request))
                     .await;
                 encode(&result.map_err(|error| lease_control::classify(&error)))
             }
