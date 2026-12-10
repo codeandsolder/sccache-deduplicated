@@ -21,7 +21,7 @@ mod reliable;
 mod session;
 mod wire;
 pub use link::Link;
-pub use reliable::{ReliablePolicy, ReliableSessionLost};
+pub use reliable::{PreparedReply, ReliablePolicy, ReliableSessionLost};
 pub(crate) use wire::{MAX_FRAME, PATH, PROTOCOL};
 pub use wire::{MAX_MESSAGE, decode, encode};
 
@@ -85,7 +85,7 @@ impl Default for Policy {
 }
 
 type PeerGate = dyn Fn(PeerId, Role) -> bool + Send + Sync;
-type HandlerFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
+type HandlerFuture = Pin<Box<dyn Future<Output = Result<PreparedReply>> + Send>>;
 type Handler = dyn Fn(RemotePeer, Vec<u8>) -> HandlerFuture + Send + Sync;
 /// Independent RPC admission lanes; lifecycle traffic retains reserved capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -263,7 +263,7 @@ impl Mesh {
     /// owned by the authenticated logical exchange, not a physical socket.
     /// # Errors
     /// The policy is invalid or the method already has a registration.
-    pub fn register_reliable<F, Fut>(
+    pub fn register_reliable<F, Fut, R>(
         self: &Arc<Self>,
         method: u16,
         policy: ReliablePolicy,
@@ -271,13 +271,14 @@ impl Mesh {
     ) -> Result<ServiceRegistration>
     where
         F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
+        Fut: Future<Output = Result<R>> + Send + 'static,
+        R: Into<PreparedReply> + Send + 'static,
     {
         policy.validate()?;
         self.register_lane(method, handler, policy.lane, Some(policy))
     }
 
-    fn register_lane<F, Fut>(
+    fn register_lane<F, Fut, R>(
         self: &Arc<Self>,
         method: u16,
         handler: F,
@@ -286,7 +287,8 @@ impl Mesh {
     ) -> Result<ServiceRegistration>
     where
         F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
+        Fut: Future<Output = Result<R>> + Send + 'static,
+        R: Into<PreparedReply> + Send + 'static,
     {
         ensure!(
             !reliable::reserved(method),
@@ -300,7 +302,10 @@ impl Mesh {
         handlers.insert(
             method,
             Service {
-                handler: Arc::new(move |peer, bytes| Box::pin(handler(peer, bytes))),
+                handler: Arc::new(move |peer, bytes| {
+                    let future = handler(peer, bytes);
+                    Box::pin(async move { future.await.map(Into::into) })
+                }),
                 lane,
                 reliable,
             },

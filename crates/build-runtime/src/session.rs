@@ -453,6 +453,7 @@ struct Session {
     hit_action: Option<ActionKey>,
     capacity: Option<OwnedSemaphorePermit>,
     admission_owner: Option<crate::PeerId>,
+    admission_claimed: bool,
     admission_wait: Option<crate::FlightObservation>,
     recompute_identity: Option<ContentId>,
     replica_offered: bool,
@@ -866,6 +867,7 @@ impl NativeSessions {
                 hit_action,
                 capacity: Some(capacity),
                 admission_owner,
+                admission_claimed: false,
                 admission_wait: None,
                 recompute_identity: None,
                 replica_offered: false,
@@ -900,6 +902,7 @@ impl NativeSessions {
             return Err(NativeLeaseRejected::Expired.into());
         }
         session.expires = self.deadline();
+        session.admission_claimed = true;
         Ok(())
     }
 
@@ -2734,18 +2737,24 @@ impl NativeSessions {
     /// # Errors
     /// Returns an error for unauthorized tickets or publication already in progress.
     pub fn close(&self, ticket: Ticket, reader: Publisher) -> Result<()> {
-        self.close_checked(ticket, |state| self.authorize_reader(state, reader))
+        self.close_checked(ticket, |state| {
+            self.authorize_reader(state, reader)?;
+            Ok(true)
+        })
+        .map(|_| ())
     }
 
     fn close_checked(
         &self,
         ticket: Ticket,
-        authorize: impl FnOnce(&mut Session) -> Result<()>,
-    ) -> Result<()> {
+        authorize: impl FnOnce(&mut Session) -> Result<bool>,
+    ) -> Result<bool> {
         let session = self.get(ticket)?;
         let previous = {
             let mut state = Self::lock(&session)?;
-            authorize(&mut state)?;
+            if !authorize(&mut state)? {
+                return Ok(false);
+            }
             ensure!(
                 !matches!(state.phase, Phase::Publishing(_)),
                 "native publication in progress"
@@ -2760,7 +2769,7 @@ impl NativeSessions {
         let removed = self.sessions()?.remove(&ticket);
         drop(removed);
         drop(previous);
-        Ok(())
+        Ok(true)
     }
 
     /// Fail an action from its authenticated publisher, releasing its permit.

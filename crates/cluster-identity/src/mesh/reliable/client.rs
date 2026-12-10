@@ -14,7 +14,7 @@ use futures::{
     stream::FuturesUnordered,
 };
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io,
     sync::{Arc, Mutex, PoisonError, Weak},
     time::Duration,
@@ -33,13 +33,18 @@ struct SendWindow {
     next: u64,
     active: BTreeSet<u64>,
     touched: Instant,
-    retired: BTreeSet<u64>,
-    acknowledged: u64,
+    released: BTreeMap<u64, bool>,
+    floor: u64,
+    invalid: bool,
 }
 
 impl SendWindow {
-    fn floor(&self) -> u64 {
-        self.active.first().copied().unwrap_or(self.next)
+    fn advance(&mut self) {
+        self.floor = self.active.first().copied().unwrap_or(self.next).min(
+            self.released
+                .first_key_value()
+                .map_or(self.next, |(&number, _)| number),
+        );
     }
 }
 
@@ -60,8 +65,9 @@ impl SenderSession {
                 next: 0,
                 active: BTreeSet::new(),
                 touched: Instant::now(),
-                retired: BTreeSet::new(),
-                acknowledged: 0,
+                released: BTreeMap::new(),
+                floor: 0,
+                invalid: false,
             }),
             changes: watch::Sender::default(),
             retirement: Mutex::default(),
@@ -70,14 +76,16 @@ impl SenderSession {
 
     fn alive(&self) -> bool {
         let window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        let alive = !window.active.is_empty() || window.touched.elapsed() < idle_lifetime() / 2;
+        let alive = !window.invalid
+            && (!window.active.is_empty() || window.touched.elapsed() < idle_lifetime() / 2);
         drop(window);
         alive
     }
 
     fn allocate(&self) -> Result<Option<u64>> {
         let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        if window.next - window.floor() >= WINDOW {
+        ensure!(!window.invalid, ReliableSessionLost);
+        if window.next - window.floor >= WINDOW {
             return Ok(None);
         }
         let number = window.next;
@@ -90,24 +98,10 @@ impl SenderSession {
         Ok(Some(number))
     }
 
-    fn sequence(&self, receiver: Session, number: u64) -> Sequence {
-        let window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        let acknowledge_before = window.floor().min(number);
-        drop(window);
-        Sequence {
-            session: receiver,
-            number,
-            acknowledge_before,
-        }
-    }
-
-    fn release(&self, number: u64) {
+    fn release(&self, number: u64, accepted: bool) {
         let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        window.active.remove(&number);
-        let floor = window.floor();
-        window.retired.retain(|&number| number >= floor);
-        if number >= floor {
-            window.retired.insert(number);
+        if window.active.remove(&number) && !window.invalid {
+            window.released.insert(number, accepted);
         }
         window.touched = Instant::now();
         drop(window);
@@ -116,32 +110,45 @@ impl SenderSession {
 
     fn retirement_batch(&self, receiver: Session) -> Option<Retirement> {
         let window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        let floor = window.floor();
-        let batch = if floor > window.acknowledged || !window.retired.is_empty() {
-            let mut retired = [0; 4];
-            for &number in &window.retired {
-                let offset = number - floor;
-                let word = usize::try_from(offset / 64).ok()?;
-                retired[word] |= 1 << (offset % 64);
-            }
-            Some(Retirement {
-                session: receiver,
-                floor,
-                retired,
-            })
-        } else {
-            None
+        if window.invalid || window.released.is_empty() {
+            return None;
+        }
+        let mut batch = Retirement {
+            session: receiver,
+            floor: window.floor,
+            accepted: [0; 4],
+            cancelled: [0; 4],
         };
+        for (&number, &accepted) in &window.released {
+            let offset = number - window.floor;
+            let word = usize::try_from(offset / 64).ok()?;
+            let bitmap = if accepted {
+                &mut batch.accepted
+            } else {
+                &mut batch.cancelled
+            };
+            bitmap[word] |= 1 << (offset % 64);
+        }
         drop(window);
-        batch
+        Some(batch)
     }
 
     fn acknowledged(&self, batch: &Retirement) {
         let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        window.acknowledged = window.acknowledged.max(batch.floor);
-        for number in batch.numbers() {
-            window.retired.remove(&number);
+        for (number, _) in batch.numbers() {
+            window.released.remove(&number);
         }
+        window.advance();
+        drop(window);
+        self.changes.send_replace(());
+    }
+
+    fn invalidate(&self) {
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        window.invalid = true;
+        window.released.clear();
+        drop(window);
+        self.changes.send_replace(());
     }
 
     fn start_retirement(self: &Arc<Self>, mesh: &Arc<Mesh>, peer: Principal, receiver: Session) {
@@ -171,6 +178,7 @@ impl SenderSession {
                     session: Arc::clone(self),
                     receiver,
                     number,
+                    accepted: false,
                 });
             }
             changes.changed().await?;
@@ -202,6 +210,9 @@ async fn retire_completed(
         let Some(current) = session.upgrade() else {
             break;
         };
+        if !current.alive() {
+            break;
+        }
         let batch = current.retirement_batch(receiver);
         drop(current);
         if let Some(batch) = batch {
@@ -217,12 +228,22 @@ async fn retire_completed(
             )
             .await;
             drop(mesh);
-            if matches!(result, Ok(Ok(_))) {
-                if let Some(current) = session.upgrade() {
-                    current.acknowledged(&batch);
-                }
-            } else {
-                tokio::time::sleep(RETRY_MAX).await;
+            match result {
+                Ok(Ok(reply)) => match decode::<ExchangeReply>(&reply) {
+                    Ok(ExchangeReply::Complete(_)) => {
+                        if let Some(current) = session.upgrade() {
+                            current.acknowledged(&batch);
+                        }
+                    }
+                    Ok(ExchangeReply::SessionLost) => {
+                        if let Some(current) = session.upgrade() {
+                            current.invalidate();
+                        }
+                        break;
+                    }
+                    _ => tokio::time::sleep(RETRY_MAX).await,
+                },
+                _ => tokio::time::sleep(RETRY_MAX).await,
             }
         } else if changes.changed().await.is_err() {
             break;
@@ -234,11 +255,15 @@ struct Call {
     session: Arc<SenderSession>,
     receiver: Session,
     number: u64,
+    accepted: bool,
 }
 
 impl Call {
     fn sequence(&self) -> Sequence {
-        self.session.sequence(self.receiver, self.number)
+        Sequence {
+            session: self.receiver,
+            number: self.number,
+        }
     }
 }
 
@@ -246,7 +271,7 @@ impl Drop for Call {
     fn drop(&mut self) {
         // Both normal acknowledgement and logical cancellation retire the
         // exact exchange. A shared event-driven worker batches these notices.
-        self.session.release(self.number);
+        self.session.release(self.number, self.accepted);
     }
 }
 
@@ -258,7 +283,7 @@ pub(super) struct Client {
 impl Client {
     fn session(&self, peer: Principal, lane: Lane) -> Result<Arc<SenderSession>> {
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        sessions.retain(|_, session| Arc::strong_count(session) > 1 || session.alive());
+        sessions.retain(|_, session| session.alive());
         if let Some(session) = sessions.get(&(peer, lane)) {
             let session = Arc::clone(session);
             drop(sessions);
@@ -275,6 +300,7 @@ impl Client {
     }
 
     fn invalidate(&self, peer: Principal, lane: Lane, session: &Arc<SenderSession>) {
+        session.invalidate();
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         if sessions
             .get(&(peer, lane))
@@ -357,15 +383,14 @@ impl Mesh {
             })
             .await?;
         session.start_retirement(self, peer, receiver);
-        let call = session.reserve(receiver).await?;
-        let mut request = Invoke {
+        let mut call = session.reserve(receiver).await?;
+        let request = Invoke {
             sequence: call.sequence(),
             method,
             body,
         };
         let mut backoff = RETRY_MIN;
         loop {
-            request.sequence = call.sequence();
             let reply: ExchangeReply = decode(
                 &self
                     .exchange(peer, transport_method, &encode(&request)?)
@@ -377,6 +402,7 @@ impl Mesh {
                     backoff = (backoff * 2).min(RETRY_MAX);
                 }
                 ExchangeReply::Complete(bytes) => {
+                    call.accepted = true;
                     return Ok(bytes);
                 }
                 ExchangeReply::SessionLost => {
@@ -487,7 +513,7 @@ impl Mesh {
                         // A different receiver incarnation may have accepted
                         // another path under the same peer identity. Prefer a
                         // surviving session; never replay in a new session.
-                        if matches!(method, INVOKE | INVOKE_CONTROL) && matches!(decode::<ExchangeReply>(&reply), Ok(ExchangeReply::SessionLost)) {
+                        if matches!(method, INVOKE | INVOKE_CONTROL | RETIRE) && matches!(decode::<ExchangeReply>(&reply), Ok(ExchangeReply::SessionLost)) {
                             lost = Some(reply);
                             hedge = Instant::now();
                         } else {

@@ -69,6 +69,7 @@ enum RetainedObject {
 }
 
 struct Group {
+    claimed: bool,
     owner: crate::PeerId,
     expires: Instant,
     metadata_bytes: u64,
@@ -156,6 +157,7 @@ impl Group {
             NativeLeaseRejected::Expired
         );
         self.expires = deadline;
+        self.claimed = true;
         Ok(())
     }
 
@@ -329,6 +331,7 @@ impl NativeSessions {
         groups.insert(
             ticket,
             Group {
+                claimed: false,
                 owner,
                 expires: self.deadline(),
                 metadata_bytes: 0,
@@ -523,6 +526,27 @@ impl NativeSessions {
         self.with_retention_group(group, owner, |group| {
             blobs.iter().map(|&blob| group.source(blob)).collect()
         })
+    }
+
+    /// Roll back an abandoned open reply only while the group is unclaimed.
+    /// A renewal or any successful authorized use transfers ownership.
+    /// # Errors
+    /// Another owner supplied the ticket or the registry is unavailable.
+    pub fn abandon_retention(&self, ticket: Ticket, owner: PeerId) -> Result<bool> {
+        let removed = {
+            let mut state = self.retained.lock()?;
+            let Some(group) = state.groups.get(&ticket) else {
+                return Ok(false);
+            };
+            ensure!(group.owner == owner, NativeLeaseRejected::Unauthorized);
+            if group.claimed {
+                return Ok(false);
+            }
+            state.groups.remove(&ticket)
+        };
+        let released = removed.is_some();
+        drop(removed);
+        Ok(released)
     }
 
     /// Close a group, releasing all its content pins outside the registry lock.

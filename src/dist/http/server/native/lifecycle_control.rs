@@ -15,7 +15,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use sccache_cluster_identity::{
     PeerId, Role,
-    mesh::{ReliablePolicy, ServiceRegistration, decode, encode},
+    mesh::{PreparedReply, ReliablePolicy, ServiceRegistration, decode, encode},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
@@ -25,22 +25,42 @@ pub(super) fn register_reservation(
     sessions: &Arc<NativeSessions>,
     gate: &Arc<MaintenanceGate>,
 ) -> Result<ServiceRegistration> {
-    register(
+    register::<ReservationControl, Option<Ticket>>(
         tls,
         sessions,
         gate,
         MESH_RESERVATION_CONTROL,
-        |sessions, peer, request: ReservationControl| match request {
-            ReservationControl::OpenAdmission => sessions.open_admission(peer).map(Some),
-            ReservationControl::CancelAdmission(ticket) => {
-                sessions.cancel_admission(ticket, peer)?;
-                Ok(None)
-            }
-            ReservationControl::OpenRetention => sessions.open_retention(peer).map(Some),
-            ReservationControl::CloseRetention(ticket) => {
-                sessions.close_retention(ticket, peer)?;
-                Ok(None)
-            }
+        |sessions, peer, request| {
+            let (ticket, admission) = match request {
+                ReservationControl::OpenAdmission => (sessions.open_admission(peer)?, true),
+                ReservationControl::OpenRetention => (sessions.open_retention(peer)?, false),
+                ReservationControl::CancelAdmission(ticket) => {
+                    sessions.cancel_admission(ticket, peer)?;
+                    return encode(&Ok::<Option<Ticket>, LeaseRenewalFailure>(None))
+                        .map(Into::into);
+                }
+                ReservationControl::CloseRetention(ticket) => {
+                    sessions.close_retention(ticket, peer)?;
+                    return encode(&Ok::<Option<Ticket>, LeaseRenewalFailure>(None))
+                        .map(Into::into);
+                }
+            };
+            let sessions = Arc::downgrade(&sessions);
+            PreparedReply::owned(
+                encode(&Ok::<_, LeaseRenewalFailure>(Some(ticket))),
+                move || {
+                    if let Some(sessions) = sessions.upgrade() {
+                        let result = if admission {
+                            sessions.abandon_admission(ticket, peer)
+                        } else {
+                            sessions.abandon_retention(ticket, peer)
+                        };
+                        if let Err(error) = result {
+                            debug!("abandoned reservation cleanup failed: {error:#}");
+                        }
+                    }
+                },
+            )
         },
     )
 }
@@ -52,22 +72,23 @@ pub(super) fn register_action(
     observe: &Arc<ResultObserver<'static>>,
 ) -> Result<ServiceRegistration> {
     let observe = Arc::clone(observe);
-    register(
+    register::<ActionLifecycleRequest, ()>(
         tls,
         sessions,
         gate,
         MESH_ACTION_LIFECYCLE,
-        move |sessions, peer, request: ActionLifecycleRequest| {
+        move |sessions, peer, request| {
             let publisher = request
                 .job
                 .map_or(Publisher::Client, |job| Publisher::Worker { peer, job });
             execute(
-                sessions,
+                &sessions,
                 peer,
                 publisher,
                 request.operation,
                 observe.as_ref(),
-            )
+            )?;
+            encode(&Ok::<(), LeaseRenewalFailure>(())).map(Into::into)
         },
     )
 }
@@ -77,7 +98,7 @@ fn register<T, R>(
     sessions: &Arc<NativeSessions>,
     gate: &Arc<MaintenanceGate>,
     method: u16,
-    operation: impl Fn(&NativeSessions, PeerId, T) -> Result<R> + Send + Sync + 'static,
+    operation: impl Fn(Arc<NativeSessions>, PeerId, T) -> Result<PreparedReply> + Send + Sync + 'static,
 ) -> Result<ServiceRegistration>
 where
     T: DeserializeOwned + Send + 'static,
@@ -100,7 +121,7 @@ where
             let operation = Arc::clone(&operation);
             async move {
                 if peer.role != Role::Node {
-                    return encode(&Err::<R, _>(LeaseRenewalFailure::Unauthorized));
+                    return encode(&Err::<R, _>(LeaseRenewalFailure::Unauthorized)).map(Into::into);
                 }
                 let request = decode(&body)?;
                 let sessions = sessions
@@ -110,9 +131,14 @@ where
                     .upgrade()
                     .context("maintenance gate is shutting down")?;
                 let result = gate
-                    .control(move || operation(&sessions, peer.id, request))
+                    .control(move || operation(sessions, peer.id, request))
                     .await;
-                encode(&result.map_err(|error| lease_control::classify(&error)))
+                match result {
+                    Ok(reply) => Ok(reply),
+                    Err(error) => {
+                        encode(&Err::<R, _>(lease_control::classify(&error))).map(Into::into)
+                    }
+                }
             }
         },
     )

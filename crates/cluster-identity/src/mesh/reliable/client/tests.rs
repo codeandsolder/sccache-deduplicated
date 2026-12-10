@@ -53,3 +53,33 @@ async fn full_hedge_window_cannot_hide_a_later_reachable_path() -> Result<()> {
     assert!(stalled.iter().all(|(link, _)| !link.has_pending(1)));
     Ok(())
 }
+
+#[test]
+fn lost_cancellation_cannot_be_implicitly_acknowledged_by_window_advancement() -> Result<()> {
+    let session = SenderSession::new()?;
+    let receiver = Session {
+        lane: Lane::Control,
+        client: session.client,
+        receiver: [7; 16],
+    };
+    for number in 0..WINDOW {
+        assert_eq!(session.allocate()?, Some(number));
+        session.release(number, number != 0);
+    }
+    assert_eq!(session.allocate()?, None);
+    let batch = session
+        .retirement_batch(receiver)
+        .context("missing dispositions")?;
+    assert_eq!(batch.cancelled, [1, 0, 0, 0]);
+    assert_eq!(
+        batch.numbers().filter(|(_, accepted)| *accepted).count(),
+        usize::try_from(WINDOW - 1)?
+    );
+    let replay = session
+        .retirement_batch(receiver)
+        .context("lost disposition retry")?;
+    assert_eq!(encode(&replay)?, encode(&batch)?);
+    session.acknowledged(&batch);
+    assert_eq!(session.allocate()?, Some(WINDOW));
+    Ok(())
+}

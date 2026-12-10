@@ -1,6 +1,6 @@
 use super::{
-    ExchangeReply, Invoke, MAX_SESSIONS, Nonce, Retirement, Sequence, Session, WINDOW, encode,
-    idle_lifetime, nonce,
+    ExchangeReply, Invoke, MAX_SESSIONS, Nonce, PreparedReply, Retirement, Rollback, Sequence,
+    Session, WINDOW, encode, idle_lifetime, nonce,
 };
 use crate::{
     PeerId, Role,
@@ -36,12 +36,49 @@ struct Budget {
     _bytes: OwnedSemaphorePermit,
 }
 
+#[derive(Default)]
+enum OwnershipState {
+    #[default]
+    Pending,
+    Prepared(Option<Rollback>),
+    Finalized,
+}
+
+#[derive(Default)]
+struct Ownership(Mutex<OwnershipState>);
+
+impl Ownership {
+    fn prepare(&self, rollback: Option<Rollback>) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, OwnershipState::Pending) {
+            *state = OwnershipState::Prepared(rollback);
+        } else {
+            // Cancellation won the race with completion.
+            drop(state);
+            drop(rollback);
+        }
+    }
+
+    fn finalize(&self, accepted: bool) {
+        let previous = {
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *state, OwnershipState::Finalized)
+        };
+        if let OwnershipState::Prepared(Some(rollback)) = previous
+            && accepted
+        {
+            rollback.accept();
+        }
+    }
+}
+
 struct Live {
     lane: Lane,
     method: u16,
     digest: [u8; 32],
     outcome: Outcome,
     cancel: CancellationToken,
+    ownership: Arc<Ownership>,
 }
 
 enum Entry {
@@ -53,6 +90,7 @@ impl Drop for Entry {
     fn drop(&mut self) {
         if let Self::Live(live) = self {
             live.cancel.cancel();
+            live.ownership.finalize(false);
         }
     }
 }
@@ -74,19 +112,38 @@ impl Window {
         }
     }
 
-    fn advance(&mut self, floor: u64) {
-        self.floor = self.floor.max(floor);
-        self.entries.retain(|number, _| *number >= self.floor);
+    fn accepts(&self, sequence: Sequence) -> bool {
+        sequence.number >= self.floor && sequence.number - self.floor < WINDOW
     }
 
-    fn accepts(&mut self, sequence: Sequence) -> bool {
-        if sequence.acknowledge_before > sequence.number {
+    fn retire(&mut self, retirement: &Retirement) -> bool {
+        if retirement.floor > self.floor || !retirement.valid() {
             return false;
         }
-        // A delayed packet may advertise an old acknowledgement. It may
-        // never move the receiver's retirement boundary backwards.
-        self.advance(sequence.acknowledge_before);
-        sequence.number >= self.floor && sequence.number - self.floor < WINDOW
+        // Validate the entire packet before applying any final disposition.
+        if retirement
+            .numbers()
+            .any(|(number, _)| number >= self.floor && number - self.floor >= WINDOW)
+        {
+            return false;
+        }
+        for (number, accepted) in retirement.numbers() {
+            if number < self.floor {
+                continue;
+            }
+            if let Some(Entry::Live(live)) = self.entries.get(&number) {
+                live.ownership.finalize(accepted);
+            }
+            self.entries.insert(number, Entry::Retired);
+        }
+        while matches!(self.entries.get(&self.floor), Some(Entry::Retired)) {
+            self.entries.remove(&self.floor);
+            let Some(next) = self.floor.checked_add(1) else {
+                break;
+            };
+            self.floor = next;
+        }
+        true
     }
 }
 
@@ -261,21 +318,23 @@ impl Server {
         }))
     }
 
-    pub(super) fn retire(&self, peer: RemotePeer, retirement: Retirement) {
-        if let Some(session) = self.lookup(peer, retirement.session) {
-            let mut window = session
-                .window
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if window.expired {
-                return;
-            }
-            window.advance(retirement.floor);
-            for number in retirement.numbers() {
-                if number >= window.floor && number - window.floor < WINDOW {
-                    window.entries.insert(number, Entry::Retired);
-                }
-            }
+    pub(super) fn retire(&self, peer: RemotePeer, retirement: Retirement) -> ExchangeReply {
+        let Some(session) = self.lookup(peer, retirement.session) else {
+            return ExchangeReply::SessionLost;
+        };
+        let mut window = session
+            .window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if window.expired {
+            return ExchangeReply::SessionLost;
+        }
+        let applied = window.retire(&retirement);
+        drop(window);
+        if applied {
+            ExchangeReply::Complete(Vec::new())
+        } else {
+            ExchangeReply::Rejected("invalid reliable RPC retirement".into())
         }
     }
 
@@ -367,6 +426,7 @@ impl Server {
             _budget: Arc::clone(&budget),
         };
         let cancel = CancellationToken::new();
+        let ownership = Arc::new(Ownership::default());
         window.entries.insert(
             number,
             Entry::Live(Live {
@@ -375,6 +435,7 @@ impl Server {
                 digest,
                 outcome: outcome.clone(),
                 cancel: cancel.clone(),
+                ownership: Arc::clone(&ownership),
             }),
         );
         drop(window);
@@ -400,7 +461,7 @@ impl Server {
                 biased;
                 () = cancel.cancelled() => ExchangeReply::Retired,
                 () = revoked => ExchangeReply::Rejected("reliable RPC authorization revoked".into()),
-                result = tokio::time::timeout(policy.timeout, execute(service, peer, request.body)) => {
+                result = tokio::time::timeout(policy.timeout, execute(service, peer, request.body, &ownership)) => {
                     result.unwrap_or(ExchangeReply::Indeterminate)
                 }
             };
@@ -411,12 +472,20 @@ impl Server {
     }
 }
 
-async fn execute(service: Service, peer: RemotePeer, body: Vec<u8>) -> ExchangeReply {
+async fn execute(
+    service: Service,
+    peer: RemotePeer,
+    body: Vec<u8>,
+    ownership: &Ownership,
+) -> ExchangeReply {
     let Some(policy) = service.reliable else {
         return ExchangeReply::Rejected("method is not a reliable RPC".into());
     };
     match (service.handler)(peer, body).await {
-        Ok(bytes) if bytes.len() <= policy.max_reply => ExchangeReply::Complete(bytes),
+        Ok(PreparedReply { body, rollback }) if body.len() <= policy.max_reply => {
+            ownership.prepare(rollback);
+            ExchangeReply::Complete(body)
+        }
         Ok(_) => ExchangeReply::Rejected("reliable RPC reply exceeds limit".into()),
         Err(error)
             if error

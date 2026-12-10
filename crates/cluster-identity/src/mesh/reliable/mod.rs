@@ -94,30 +94,104 @@ struct Session {
 struct Sequence {
     session: Session,
     number: u64,
-    acknowledge_before: u64,
 }
 
-/// A contiguous acknowledgement and a bounded sparse retirement set.
-/// Both are irrevocable, including when a retirement precedes an invoke.
+/// Explicit final dispositions, covering a bounded window. The sender
+/// advances its window only after the receiver confirms these dispositions;
+/// a lost cancellation packet cannot be silently converted into acceptance.
 #[derive(Serialize, Deserialize)]
 struct Retirement {
     session: Session,
     floor: u64,
-    retired: [u64; 4],
+    accepted: [u64; 4],
+    cancelled: [u64; 4],
 }
 
 impl Retirement {
-    fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
-        self.retired
+    fn valid(&self) -> bool {
+        self.accepted
             .iter()
-            .enumerate()
-            .flat_map(move |(word, &bits)| {
-                (0..64).filter_map(move |bit| {
-                    (bits & (1 << bit) != 0)
-                        .then(|| self.floor.checked_add((word * 64 + bit) as u64))
-                        .flatten()
+            .zip(self.cancelled)
+            .all(|(&accepted, cancelled)| accepted & cancelled == 0)
+    }
+
+    fn numbers(&self) -> impl Iterator<Item = (u64, bool)> + '_ {
+        [(true, &self.accepted), (false, &self.cancelled)]
+            .into_iter()
+            .flat_map(move |(accepted, bitmap)| {
+                bitmap.iter().enumerate().flat_map(move |(word, &bits)| {
+                    (0..64).filter_map(move |bit| {
+                        (bits & (1 << bit) != 0)
+                            .then(|| {
+                                self.floor
+                                    .checked_add((word * 64 + bit) as u64)
+                                    .map(|number| (number, accepted))
+                            })
+                            .flatten()
+                    })
                 })
             })
+    }
+}
+
+/// A reliable result can own a newly created resource until the caller
+/// acknowledges delivery. The cleanup must only revoke unclaimed resources.
+pub struct PreparedReply {
+    pub(super) body: Vec<u8>,
+    pub(super) rollback: Option<Rollback>,
+}
+
+pub(super) struct Rollback {
+    runtime: tokio::runtime::Handle,
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Rollback {
+    pub(super) fn accept(mut self) {
+        self.cleanup.take();
+    }
+}
+
+impl Drop for Rollback {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            // Dropping an exchange can happen under the replay-window lock
+            // or off the runtime. Never run application cleanup there.
+            self.runtime.spawn_blocking(cleanup);
+        }
+    }
+}
+
+impl From<Vec<u8>> for PreparedReply {
+    fn from(body: Vec<u8>) -> Self {
+        Self {
+            body,
+            rollback: None,
+        }
+    }
+}
+
+impl PreparedReply {
+    /// Retain the rollback until acknowledged, including if encoding fails
+    /// or the handler is cancelled after creating a resource on a blocking worker.
+    /// # Errors
+    /// Returns the original body encoding error after scheduling rollback.
+    pub fn owned(body: Result<Vec<u8>>, cleanup: impl FnOnce() + Send + 'static) -> Result<Self> {
+        let rollback = Rollback {
+            runtime: tokio::runtime::Handle::current(),
+            cleanup: Some(Box::new(cleanup)),
+        };
+        Ok(Self {
+            body: body?,
+            rollback: Some(rollback),
+        })
+    }
+
+    pub(super) fn accept(self) -> Vec<u8> {
+        if let Some(rollback) = self.rollback {
+            rollback.accept();
+        }
+        self.body
     }
 }
 
@@ -176,12 +250,10 @@ pub(super) fn service(mesh: &Arc<Mesh>, method: u16) -> Service {
                             )
                             .await
                     }
-                    RETIRE => {
-                        mesh.reliable.server.retire(peer, decode(&body)?);
-                        encode(&())
-                    }
+                    RETIRE => encode(&mesh.reliable.server.retire(peer, decode(&body)?)),
                     _ => anyhow::bail!("unknown reliable RPC transport method"),
                 }
+                .map(Into::into)
             })
         }),
         lane: if method == INVOKE {
