@@ -281,7 +281,32 @@ impl Namespace {
         }
     }
 }
+// Keep kernel request dispatch independent of retained-content waits. The
+// backing state is shared by the dispatcher and the four content workers.
+const CONTENT_WORKERS: usize = 4;
 struct IntermediateFs {
+    content_runtime: tokio::runtime::Runtime,
+    state: Arc<IntermediateState>,
+}
+
+impl std::ops::Deref for IntermediateFs {
+    type Target = IntermediateState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl IntermediateFs {
+    fn content_work(&self, work: impl FnOnce(&IntermediateState) + Send + 'static) {
+        let state = Arc::clone(&self.state);
+        // FUSE replies are owned by the job and can be sent from another
+        // thread. Never wait for a content slot on a dispatch thread.
+        drop(self.content_runtime.spawn_blocking(move || work(&state)));
+    }
+}
+
+struct IntermediateState {
     session: Ticket,
     content: Arc<dyn IntermediateContent>,
     namespace: Mutex<Namespace>,
@@ -290,7 +315,7 @@ struct IntermediateFs {
     spools: spool::Cache,
     scratch: PathBuf,
 }
-impl IntermediateFs {
+impl IntermediateState {
     fn node(&self, ino: INodeNo) -> Result<Arc<Node>> {
         lock(&self.namespace)?
             .nodes
@@ -481,7 +506,7 @@ fn mount_with_limits(
     .into();
     let metadata = fd.metadata()?;
     let root_inode = metadata.ino();
-    let fs = IntermediateFs {
+    let state = Arc::new(IntermediateState {
         session,
         content,
         scratch: scratch.to_owned(),
@@ -499,6 +524,14 @@ fn mount_with_limits(
             handles: BTreeMap::new(),
             next: 1,
         }),
+    });
+    let fs = IntermediateFs {
+        content_runtime: tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(CONTENT_WORKERS)
+            .thread_name("sccache-fuse-content")
+            .build()
+            .context("create intermediate content worker pool")?,
+        state,
     };
     let mut config = Config::default();
     config.mount_options = vec![

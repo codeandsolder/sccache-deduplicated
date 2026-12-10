@@ -1,8 +1,8 @@
 use super::{
     Arc, AtFlags, Context, Errno, File, FileAttr, FileExt, FileHandle, FileType, Generation,
-    Handle, INTERNAL, INodeNo, IntermediateFs, IntermediateReference, MetadataExt, Mode, OFlags,
-    OsStr, Path, PermissionsExt, REFERENCE_XATTR, Result, SESSION_XATTR, SystemTime, TTL, ensure,
-    fs, fs_error, io, lock, missing, rfs,
+    Handle, INTERNAL, INodeNo, IntermediateFs, IntermediateReference, IntermediateState,
+    MetadataExt, Mode, OFlags, OsStr, Path, PermissionsExt, REFERENCE_XATTR, Result, SESSION_XATTR,
+    SystemTime, TTL, ensure, fs, fs_error, io, lock, missing, rfs,
 };
 use fuser::{
     BsdFileFlags, Filesystem, FopenFlags, IoctlFlags, LockOwner, OpenFlags, Owner, RenameFlags,
@@ -67,7 +67,7 @@ fn attr_time(time: Option<TimeOrNow>) -> Result<Timespec> {
         tv_nsec: nano,
     })
 }
-impl IntermediateFs {
+impl IntermediateState {
     fn lookup_attr(&self, parent: INodeNo, name: &OsStr) -> Result<FileAttr> {
         let (ino, _, metadata) = self.child(parent, name)?;
         match super::Node::observed_attr(ino, &metadata) {
@@ -107,6 +107,9 @@ impl IntermediateFs {
     fn read_xattr(&self, ino: INodeNo, name: &OsStr) -> Result<Vec<u8>> {
         let node = self.node(ino)?;
         let _guard = lock(&node.mutation)?;
+        self.read_xattr_locked(&node, name)
+    }
+    fn read_xattr_locked(&self, node: &super::Node, name: &OsStr) -> Result<Vec<u8>> {
         if name == SESSION_XATTR && node.kind.is_dir() {
             return Ok(self.session.0.to_vec());
         }
@@ -201,46 +204,48 @@ impl Filesystem for IntermediateFs {
         kill: bool,
         reply: ReplyAttr,
     ) {
-        let result = (|| {
-            let node = self.node(ino)?;
-            let _guard = lock(&node.mutation)?;
-            if let Some(size) = size {
-                self.detach(&node, size == 0)?;
-                node.open(OFlags::WRONLY)?.set_len(size)?;
+        self.content_work(move |state| {
+            let result = (|| {
+                let node = state.node(ino)?;
+                let _guard = lock(&node.mutation)?;
+                if let Some(size) = size {
+                    state.detach(&node, size == 0)?;
+                    node.open(OFlags::WRONLY)?.set_len(size)?;
+                }
+                if mode.is_some() || kill {
+                    let metadata = node.fd.metadata()?;
+                    ensure!(!metadata.file_type().is_symlink(), "cannot chmod a symlink");
+                    let mode = mode.unwrap_or_else(|| metadata.mode() & !0o6000);
+                    fs::set_permissions(node.path(), fs::Permissions::from_mode(mode & 0o7777))?;
+                }
+                if uid.is_some() || gid.is_some() {
+                    rfs::chownat(
+                        &node.fd,
+                        "",
+                        uid.map(rfs::Uid::from_raw),
+                        gid.map(rfs::Gid::from_raw),
+                        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+                    )?;
+                }
+                if atime.is_some() || mtime.is_some() {
+                    let times = rfs::Timestamps {
+                        last_access: attr_time(atime)?,
+                        last_modification: attr_time(mtime)?,
+                    };
+                    rfs::utimensat(
+                        &node.fd,
+                        "",
+                        &times,
+                        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+                    )?;
+                }
+                node.attr(ino)
+            })();
+            match result {
+                Ok(attr) => reply.attr(&TTL, &attr),
+                Err(error) => reply.error(fs_error(&error)),
             }
-            if mode.is_some() || kill {
-                let metadata = node.fd.metadata()?;
-                ensure!(!metadata.file_type().is_symlink(), "cannot chmod a symlink");
-                let mode = mode.unwrap_or_else(|| metadata.mode() & !0o6000);
-                fs::set_permissions(node.path(), fs::Permissions::from_mode(mode & 0o7777))?;
-            }
-            if uid.is_some() || gid.is_some() {
-                rfs::chownat(
-                    &node.fd,
-                    "",
-                    uid.map(rfs::Uid::from_raw),
-                    gid.map(rfs::Gid::from_raw),
-                    AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
-                )?;
-            }
-            if atime.is_some() || mtime.is_some() {
-                let times = rfs::Timestamps {
-                    last_access: attr_time(atime)?,
-                    last_modification: attr_time(mtime)?,
-                };
-                rfs::utimensat(
-                    &node.fd,
-                    "",
-                    &times,
-                    AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
-                )?;
-            }
-            node.attr(ino)
-        })();
-        match result {
-            Ok(attr) => reply.attr(&TTL, &attr),
-            Err(error) => reply.error(fs_error(&error)),
-        }
+        });
     }
     fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
         match self
@@ -379,10 +384,10 @@ impl Filesystem for IntermediateFs {
         );
     }
     fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
-        match self.open_file(ino, flags.0) {
+        self.content_work(move |state| match state.open_file(ino, flags.0) {
             Ok(fh) => reply.opened(fh, FopenFlags::empty()),
             Err(error) => reply.error(fs_error(&error)),
-        }
+        });
     }
     fn create(
         &self,
@@ -396,38 +401,45 @@ impl Filesystem for IntermediateFs {
         _: Owner,
         reply: ReplyCreate,
     ) {
-        let result = (|| {
-            let permissions = Mode::from_bits_truncate(mode & !umask);
-            let open_flags = OFlags::from_bits_truncate((flags & !libc::O_APPEND).cast_unsigned())
-                | OFlags::CREATE
-                | OFlags::EXCL
-                | OFlags::CLOEXEC;
-            let file = match rfs::openat(&self.node(parent)?.fd, name, open_flags, permissions) {
-                Ok(file) => file,
-                Err(rustix::io::Errno::EXIST) if flags & libc::O_EXCL == 0 => {
-                    let (ino, node, _) = self.child(parent, name)?;
-                    let fh = self.open_file(ino, flags)?;
-                    return Ok((node.attr(ino)?, fh));
-                }
-                Err(error) => return Err(error.into()),
-            };
-            rfs::fchmod(&file, permissions)?;
-            let (ino, _, metadata) = self.child(parent, name)?;
-            let attr = super::Node::observed_attr(ino, &metadata)?;
-            let fh = lock(&self.namespace)?.handle(
-                ino,
-                Handle::File {
+        let name = name.to_owned();
+        self.content_work(move |state| {
+            let result = (|| {
+                let permissions = Mode::from_bits_truncate(mode & !umask);
+                let open_flags =
+                    OFlags::from_bits_truncate((flags & !libc::O_APPEND).cast_unsigned())
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::CLOEXEC;
+                let file =
+                    match rfs::openat(&state.node(parent)?.fd, &name, open_flags, permissions) {
+                        Ok(file) => file,
+                        Err(rustix::io::Errno::EXIST) if flags & libc::O_EXCL == 0 => {
+                            let (ino, node, _) = state.child(parent, &name)?;
+                            let fh = state.open_file(ino, flags)?;
+                            return Ok((node.attr(ino)?, fh));
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                rfs::fchmod(&file, permissions)?;
+                let (ino, _, metadata) = state.child(parent, &name)?;
+                let attr = super::Node::observed_attr(ino, &metadata)?;
+                let fh = lock(&state.namespace)?.handle(
                     ino,
-                    file: Arc::new(file.into()),
-                    spool: None,
-                },
-            )?;
-            Ok((attr, fh))
-        })();
-        match result {
-            Ok((attr, fh)) => reply.created(&TTL, &attr, Generation(0), fh, FopenFlags::empty()),
-            Err(error) => reply.error(fs_error(&error)),
-        }
+                    Handle::File {
+                        ino,
+                        file: Arc::new(file.into()),
+                        spool: None,
+                    },
+                )?;
+                Ok((attr, fh))
+            })();
+            match result {
+                Ok((attr, fh)) => {
+                    reply.created(&TTL, &attr, Generation(0), fh, FopenFlags::empty())
+                }
+                Err(error) => reply.error(fs_error(&error)),
+            }
+        });
     }
     fn read(
         &self,
@@ -440,10 +452,10 @@ impl Filesystem for IntermediateFs {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        match self.read_file(ino, fh, offset, size) {
+        self.content_work(move |state| match state.read_file(ino, fh, offset, size) {
             Ok(bytes) => reply.data(&bytes),
             Err(error) => reply.error(fs_error(&error)),
-        }
+        });
     }
     fn write(
         &self,
@@ -457,10 +469,13 @@ impl Filesystem for IntermediateFs {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.write_file(ino, fh, offset, bytes) {
-            Ok(n) => reply.written(n),
-            Err(error) => reply.error(fs_error(&error)),
-        }
+        let bytes = bytes.to_vec();
+        self.content_work(
+            move |state| match state.write_file(ino, fh, offset, &bytes) {
+                Ok(n) => reply.written(n),
+                Err(error) => reply.error(fs_error(&error)),
+            },
+        );
     }
     fn release(
         &self,
@@ -484,18 +499,20 @@ impl Filesystem for IntermediateFs {
         reply.ok();
     }
     fn fsync(&self, _: &Request, _: INodeNo, fh: FileHandle, datasync: bool, reply: ReplyEmpty) {
-        reply_empty(
-            reply,
-            (|| {
-                let file = self.file(fh)?;
-                if datasync {
-                    file.sync_data()?;
-                } else {
-                    file.sync_all()?;
-                }
-                Ok(())
-            })(),
-        );
+        self.content_work(move |state| {
+            reply_empty(
+                reply,
+                (|| {
+                    let file = state.file(fh)?;
+                    if datasync {
+                        file.sync_data()?;
+                    } else {
+                        file.sync_all()?;
+                    }
+                    Ok(())
+                })(),
+            );
+        });
     }
     fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
         let result = (|| {
@@ -577,15 +594,18 @@ impl Filesystem for IntermediateFs {
         );
     }
     fn fsyncdir(&self, _: &Request, ino: INodeNo, _: FileHandle, _: bool, reply: ReplyEmpty) {
-        reply_empty(
-            reply,
-            (|| {
-                self.node(ino)?
-                    .open(OFlags::RDONLY | OFlags::DIRECTORY)?
-                    .sync_all()?;
-                Ok(())
-            })(),
-        );
+        self.content_work(move |state| {
+            reply_empty(
+                reply,
+                (|| {
+                    state
+                        .node(ino)?
+                        .open(OFlags::RDONLY | OFlags::DIRECTORY)?
+                        .sync_all()?;
+                    Ok(())
+                })(),
+            );
+        });
     }
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
         let stat = match rfs::statvfs(&self.scratch) {
@@ -616,7 +636,23 @@ impl Filesystem for IntermediateFs {
     }
 
     fn getxattr(&self, _: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        xattr_reply(reply, size, self.read_xattr(ino, name));
+        let node = match self.node(ino) {
+            Ok(node) => node,
+            Err(error) => {
+                reply.error(fs_error(&error));
+                return;
+            }
+        };
+        match node.mutation.try_lock() {
+            Ok(_guard) => xattr_reply(reply, size, self.read_xattr_locked(&node, name)),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let name = name.to_owned();
+                self.content_work(move |state| {
+                    xattr_reply(reply, size, state.read_xattr(ino, &name));
+                });
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => reply.error(Errno::EIO),
+        }
     }
     fn setxattr(
         &self,
@@ -628,28 +664,32 @@ impl Filesystem for IntermediateFs {
         position: u32,
         reply: ReplyEmpty,
     ) {
-        reply_empty(
-            reply,
-            (|| {
-                ensure!(position == 0, "unsupported xattr position");
-                let node = self.node(ino)?;
-                if name == REFERENCE_XATTR {
-                    return self.attach(&node, IntermediateReference::decode(value)?);
-                }
-                ensure!(
-                    name != INTERNAL && name != SESSION_XATTR && !node.kind.is_symlink(),
-                    "reserved or unsupported xattr"
-                );
-                let _guard = lock(&node.mutation)?;
-                rfs::setxattr(
-                    node.path(),
-                    name,
-                    value,
-                    rfs::XattrFlags::from_bits_truncate(flags.cast_unsigned()),
-                )?;
-                Ok(())
-            })(),
-        );
+        let name = name.to_owned();
+        let value = value.to_vec();
+        self.content_work(move |state| {
+            reply_empty(
+                reply,
+                (|| {
+                    ensure!(position == 0, "unsupported xattr position");
+                    let node = state.node(ino)?;
+                    if name == REFERENCE_XATTR {
+                        return state.attach(&node, IntermediateReference::decode(&value)?);
+                    }
+                    ensure!(
+                        name != INTERNAL && name != SESSION_XATTR && !node.kind.is_symlink(),
+                        "reserved or unsupported xattr"
+                    );
+                    let _guard = lock(&node.mutation)?;
+                    rfs::setxattr(
+                        node.path(),
+                        &name,
+                        &value,
+                        rfs::XattrFlags::from_bits_truncate(flags.cast_unsigned()),
+                    )?;
+                    Ok(())
+                })(),
+            );
+        });
     }
     fn listxattr(&self, _: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
         xattr_reply(
@@ -675,22 +715,25 @@ impl Filesystem for IntermediateFs {
         );
     }
     fn removexattr(&self, _: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        reply_empty(
-            reply,
-            (|| {
-                let node = self.node(ino)?;
-                ensure!(
-                    name != INTERNAL
-                        && name != SESSION_XATTR
-                        && name != REFERENCE_XATTR
-                        && !node.kind.is_symlink(),
-                    "reserved or unsupported xattr"
-                );
-                let _guard = lock(&node.mutation)?;
-                rfs::removexattr(node.path(), name)?;
-                Ok(())
-            })(),
-        );
+        let name = name.to_owned();
+        self.content_work(move |state| {
+            reply_empty(
+                reply,
+                (|| {
+                    let node = state.node(ino)?;
+                    ensure!(
+                        name != INTERNAL
+                            && name != SESSION_XATTR
+                            && name != REFERENCE_XATTR
+                            && !node.kind.is_symlink(),
+                        "reserved or unsupported xattr"
+                    );
+                    let _guard = lock(&node.mutation)?;
+                    rfs::removexattr(node.path(), &name)?;
+                    Ok(())
+                })(),
+            );
+        });
     }
     fn fallocate(
         &self,
@@ -702,20 +745,22 @@ impl Filesystem for IntermediateFs {
         mode: i32,
         reply: ReplyEmpty,
     ) {
-        reply_empty(
-            reply,
-            (|| {
-                let node = self.node(ino)?;
-                let _guard = lock(&node.mutation)?;
-                self.detach(&node, false)?;
-                rfs::fallocate(
-                    &*self.file(fh)?,
-                    rfs::FallocateFlags::from_bits_truncate(mode.cast_unsigned()),
-                    offset,
-                    length,
-                )?;
-                Ok(())
-            })(),
-        );
+        self.content_work(move |state| {
+            reply_empty(
+                reply,
+                (|| {
+                    let node = state.node(ino)?;
+                    let _guard = lock(&node.mutation)?;
+                    state.detach(&node, false)?;
+                    rfs::fallocate(
+                        &*state.file(fh)?,
+                        rfs::FallocateFlags::from_bits_truncate(mode.cast_unsigned()),
+                        offset,
+                        length,
+                    )?;
+                    Ok(())
+                })(),
+            );
+        });
     }
 }

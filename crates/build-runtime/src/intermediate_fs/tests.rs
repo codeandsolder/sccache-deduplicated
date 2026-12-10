@@ -2,13 +2,44 @@ use super::*;
 use std::{
     io::{Read, Write},
     os::fd::AsRawFd,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Condvar,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
 };
 
 struct Content {
     session: Ticket,
     fetches: AtomicUsize,
     unavailable: AtomicBool,
+    gate: Mutex<Option<Arc<FetchGate>>>,
+}
+
+struct FetchGate {
+    started: mpsc::Sender<()>,
+    released: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl FetchGate {
+    fn wait(&self) -> Result<()> {
+        self.started.send(())?;
+        let guard = lock(&self.released)?;
+        drop(
+            self.ready
+                .wait_while(guard, |released| !*released)
+                .map_err(|_| anyhow::anyhow!("fetch gate poisoned"))?,
+        );
+        Ok(())
+    }
+
+    fn release(&self) {
+        if let Ok(mut released) = self.released.lock() {
+            *released = true;
+            self.ready.notify_all();
+        }
+    }
 }
 const GOOD: &[u8] = b"compiled artifact";
 const OTHER: &[u8] = b"other artifact";
@@ -29,6 +60,10 @@ impl IntermediateContent for Content {
     fn fetch(&self, reference: IntermediateReference, destination: &mut dyn Write) -> Result<()> {
         self.authorize(reference)?;
         self.fetches.fetch_add(1, Ordering::SeqCst);
+        let gate = lock(&self.gate)?.clone();
+        if let Some(gate) = gate {
+            gate.wait()?;
+        }
         if self.unavailable.load(Ordering::SeqCst) || reference.blob == blob(BAD) {
             destination.write_all(b"partial")?;
             anyhow::bail!("lost test lease");
@@ -229,6 +264,7 @@ fn mount_fixture_with_limits(
         session,
         fetches: AtomicUsize::new(0),
         unavailable: AtomicBool::new(false),
+        gate: Mutex::default(),
     });
     let filesystem = mount_with_limits(
         &mount,
@@ -239,6 +275,81 @@ fn mount_fixture_with_limits(
         limits.map_or_else(|| spool::Limits::for_scratch(&spool), Ok)?,
     )?;
     Ok((scratch, mount, content, filesystem))
+}
+
+#[test]
+#[ignore = "requires a real /dev/fuse mount and fusermount3"]
+fn mounted_metadata_progresses_while_all_content_workers_wait() -> Result<()> {
+    let session = Ticket([29; 32]);
+    let (_scratch, mount, content, filesystem) = mount_fixture(session)?;
+    let inputs = [GOOD, OTHER, THIRD, EXECUTABLE];
+    for (index, bytes) in inputs.iter().enumerate() {
+        publish(&mount.join(format!("pending-{index}")), session, bytes)?;
+    }
+    let metadata_path = mount.join("metadata-only");
+    publish(&metadata_path, session, BAD)?;
+
+    let (started, waiting) = mpsc::channel();
+    let gate = Arc::new(FetchGate {
+        started,
+        released: Mutex::new(false),
+        ready: Condvar::new(),
+    });
+    *lock(&content.gate)? = Some(Arc::clone(&gate));
+    std::thread::scope(|scope| -> Result<()> {
+        let readers: Vec<_> = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, expected)| {
+                let path = mount.join(format!("pending-{index}"));
+                scope.spawn(move || -> Result<()> {
+                    ensure!(fs::read(path)? == *expected, "incorrect fetched bytes");
+                    Ok(())
+                })
+            })
+            .collect();
+
+        // Establish saturation before attempting an unrelated metadata request.
+        // On the old mount this request cannot be serviced until a fetch finishes.
+        let outcome = (|| -> Result<()> {
+            for _ in inputs {
+                waiting.recv_timeout(Duration::from_secs(10))?;
+            }
+            let (send, receive) = mpsc::channel();
+            let mount = &mount;
+            let metadata_path = &metadata_path;
+            scope.spawn(move || {
+                let result = (|| -> Result<()> {
+                    ensure!(fs::metadata(metadata_path)?.len() == BAD.len() as u64);
+                    let pinned = crate::PinnedInput::open(metadata_path, false)?;
+                    ensure!(
+                        intermediate_reference(&pinned)?
+                            .context("missing reference")?
+                            .blob
+                            == blob(BAD)
+                    );
+                    ensure!(intermediate_session(mount)? == Some(session));
+                    Ok(())
+                })();
+                let _ = send.send(result);
+            });
+            receive
+                .recv_timeout(Duration::from_secs(5))
+                .context("metadata starved by retained content retrieval")??;
+            Ok(())
+        })();
+        // Always release the gate before joining, even when the regression fails.
+        gate.release();
+        for reader in readers {
+            reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("reader panicked"))??;
+        }
+        outcome
+    })?;
+    assert_eq!(content.fetches.load(Ordering::SeqCst), inputs.len());
+    drop(filesystem);
+    Ok(())
 }
 
 #[test]
