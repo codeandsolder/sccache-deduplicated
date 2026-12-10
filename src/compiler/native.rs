@@ -4598,13 +4598,45 @@ void payload(void) {
         verify_runtime_incremental_input_mutation(true)
     }
 
+    fn check_incremental_assembly_payload(
+        result: &crate::build_runtime::CapturedExecution,
+        expected: &[u8],
+    ) -> Result<()> {
+        use object::{Object, ObjectSection};
+        let manifest = result
+            .successful_result()
+            .context("missing incremental archive")?;
+        for output in manifest.outputs.values() {
+            if let Artifact::File { blob, .. } = output {
+                let mut bytes = Vec::new();
+                result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+                // Inspect the assembler-produced section, not the Rust
+                // include_bytes! copy of the same payload.
+                let Ok(archive) = object::read::archive::ArchiveFile::parse(bytes.as_slice())
+                else {
+                    continue;
+                };
+                for member in archive.members() {
+                    let member = member?;
+                    let Ok(object) = object::File::parse(member.data(bytes.as_slice())?) else {
+                        continue;
+                    };
+                    if let Some(section) = object.section_by_name(".sccache_payload") {
+                        assert_eq!(section.data()?, expected, "stale assembler work product");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        anyhow::bail!("incremental output omitted the actual assembly payload")
+    }
+
     fn verify_runtime_incremental_input_mutation(dual_role: bool) -> Result<()> {
         let _ = env_logger::builder()
             .is_test(true)
             .filter_module("sccache::compiler::native", log::LevelFilter::Debug)
             .filter_module("sccache_build::execution", log::LevelFilter::Debug)
             .try_init();
-        use object::{Object, ObjectSection};
         let rustc = fixture_rustc()?;
         let fixture = CompilerPlanFixture::new()?;
         let cwd = tempfile::tempdir_in(fixture.root.path())?;
@@ -4626,40 +4658,19 @@ pub fn value() -> u32 { 42 }
             incremental_fixture_plan(&fixture, &cwd, &rustc, &args, &environment, &source, false)
                 .map(|(plan, _)| plan)
         };
-        let check_payload = |result: &crate::build_runtime::CapturedExecution,
-                             expected: &[u8]|
-         -> Result<()> {
-            let manifest = result
-                .successful_result()
-                .context("missing incremental archive")?;
-            for output in manifest.outputs.values() {
-                if let Artifact::File { blob, .. } = output {
-                    let mut bytes = Vec::new();
-                    result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
-                    // Inspect the assembler-produced section, not the Rust
-                    // include_bytes! copy of the same payload.
-                    let Ok(archive) = object::read::archive::ArchiveFile::parse(bytes.as_slice())
-                    else {
-                        continue;
-                    };
-                    for member in archive.members() {
-                        let member = member?;
-                        let Ok(object) = object::File::parse(member.data(bytes.as_slice())?) else {
-                            continue;
-                        };
-                        if let Some(section) = object.section_by_name(".sccache_payload") {
-                            assert_eq!(section.data()?, expected, "stale assembler work product");
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-            anyhow::bail!("incremental output omitted the actual assembly payload")
-        };
         std::fs::write(&payload, b"initial-incremental-assembly")?;
         let first = plan()?;
-        let mut baseline = execute_fixture_plan(&first, &fixture.store, &cwd)?;
-        check_payload(&baseline, b"initial-incremental-assembly")?;
+        let policy = ExecutionPolicy {
+            platform: first.spec.platform,
+            bubblewrap: "/usr/bin/bwrap".into(),
+            scratch: cwd.clone(),
+            timeout: Duration::from_secs(60),
+            max_result_bytes: 64 * 1024 * 1024,
+            compiler_cgroup: None,
+        };
+        let (mut baseline, cold_plan, _) =
+            execute_observed_fixture(&first, &fixture.store, &policy)?;
+        check_incremental_assembly_payload(&baseline, b"initial-incremental-assembly")?;
         fixture
             .rt
             .block_on(baseline.retain_incremental(
@@ -4669,25 +4680,52 @@ pub fn value() -> u32 { 42 }
             ))?
             .context("missing retained incremental successor")?;
 
-        let policy = ExecutionPolicy {
-            platform: first.spec.platform,
-            bubblewrap: "/usr/bin/bwrap".into(),
-            scratch: cwd.clone(),
-            timeout: Duration::from_secs(60),
-            max_result_bytes: 64 * 1024 * 1024,
-            compiler_cgroup: None,
+        let select = || {
+            crate::build_runtime::ObservedIncrementalSeed::select(
+                &first.spec,
+                &fixture.store,
+                64 << 20,
+            )?
+            .context("missing retained session proof")
         };
-        let (unchanged, _, receipts) = execute_observed_fixture(&first, &fixture.store, &policy)?;
-        assert!(
-            unchanged.incremental_seed_used(),
-            "unchanged external inputs must permit seed reuse"
-        );
-        assert!(
-            receipts
-                .last()
-                .is_some_and(|receipt| receipt.incremental_guard.is_some())
-        );
-        check_payload(&unchanged, b"initial-incremental-assembly")?;
+        let cold_proof = select()?.proof().clone();
+        let fingerprint = |plan: &CompilerPlan| plan.spec.action_request()?.action_fingerprint();
+        let cold_key = fingerprint(&cold_plan)?;
+        // Execute and retain two successive warm sessions. Neither may lose
+        // the actual external assembly dependency or change result identity.
+        for _ in 0..2 {
+            let (mut unchanged, warm_plan, receipts) =
+                execute_observed_fixture(&first, &fixture.store, &policy)?;
+            assert!(
+                unchanged.incremental_seed_used(),
+                "unchanged external inputs must permit seed reuse"
+            );
+            assert!(
+                receipts
+                    .last()
+                    .is_some_and(|receipt| receipt.incremental_guard.is_some())
+            );
+            check_incremental_assembly_payload(&unchanged, b"initial-incremental-assembly")?;
+            assert_eq!(cold_key, fingerprint(&warm_plan)?);
+            assert_eq!(
+                baseline.successful_result(),
+                unchanged.successful_result(),
+                "warm result differs from the cold reference"
+            );
+            fixture
+                .rt
+                .block_on(unchanged.retain_incremental(
+                    &fixture.store,
+                    Duration::from_secs(60),
+                    Vec::new(),
+                ))?
+                .context("missing retained warm successor")?;
+            assert_eq!(
+                select()?.proof(),
+                &cold_proof,
+                "warm session must retain the complete cold proof"
+            );
+        }
         std::fs::write(&payload, b"changed-incremental-assembly")?;
         let second = plan()?;
         assert_eq!(
@@ -4705,7 +4743,7 @@ pub fn value() -> u32 { 42 }
             !result.incremental_seed_used(),
             "changed external input must invalidate the seed"
         );
-        check_payload(&result, b"changed-incremental-assembly")?;
+        check_incremental_assembly_payload(&result, b"changed-incremental-assembly")?;
         Ok(())
     }
 
