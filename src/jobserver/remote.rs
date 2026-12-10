@@ -161,7 +161,7 @@ mod tests {
             let client = RemoteClient::new(socket)?;
             let mut request = Box::pin(client.acquire());
             tokio::select! {
-                message = peer.read_u8() => assert_eq!(message?, ACQUIRE),
+                message = tokio::time::timeout(Duration::from_secs(5), peer.read_u8()) => assert_eq!(message??, ACQUIRE),
                 result = &mut request => anyhow::bail!("request completed without grant: {}", result.is_ok()),
             }
             drop(request);
@@ -175,7 +175,7 @@ mod tests {
             peer.write_u8(CANCELLED).await?;
             let mut next = Box::pin(client.acquire());
             tokio::select! {
-                message = peer.read_u8() => assert_eq!(message?, ACQUIRE),
+                message = tokio::time::timeout(Duration::from_secs(5), peer.read_u8()) => assert_eq!(message??, ACQUIRE),
                 result = &mut next => anyhow::bail!("request completed before next grant: {}", result.is_ok()),
             }
             peer.write_u8(GRANTED).await?;

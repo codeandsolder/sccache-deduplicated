@@ -39,6 +39,7 @@ type TokenReceiver = oneshot::Receiver<TokenResult>;
 
 #[derive(Default)]
 struct PendingState {
+    closed: bool,
     next_id: u64,
     outstanding: usize,
     waiters: BTreeMap<u64, oneshot::Sender<TokenResult>>,
@@ -59,6 +60,7 @@ impl Pending {
         let (sender, receiver) = oneshot::channel();
         let (id, request) = {
             let mut state = self.lock();
+            anyhow::ensure!(!state.closed, "jobserver helper has exited");
             let id = state.next_id;
             state.next_id = id
                 .checked_add(1)
@@ -100,6 +102,33 @@ impl Pending {
             next = self.lock().waiters.pop_first();
         }
         // No live request owns this grant. Its RAII guard returns it.
+    }
+
+    fn close(&self) {
+        let abandoned = {
+            let mut state = self.lock();
+            state.closed = true;
+            std::mem::take(&mut state.waiters)
+        };
+        // Closing the helper wakes every pending receiver outside the lock.
+        drop(abandoned);
+    }
+}
+
+// The library owns this callback for exactly the helper's lifetime.
+// If the thread exits, including unwinding from a callback, close the
+// receiver side instead of leaving registrations waiting forever.
+struct Delivery(Arc<Pending>);
+
+impl Delivery {
+    fn token(&self, token: TokenResult) {
+        self.0.deliver(token);
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -184,10 +213,10 @@ impl Client {
         };
 
         let pending = Arc::new(Pending::default());
-        let delivery = Arc::clone(&pending);
+        let delivery = Delivery(Arc::clone(&pending));
         let helper = inner
             .clone()
-            .into_helper_thread(move |token| delivery.deliver(token));
+            .into_helper_thread(move |token| delivery.token(token));
 
         let state = match helper {
             Ok(helper) => ClientState::Ready {
@@ -237,7 +266,7 @@ impl Client {
     /// # Errors
     ///
     /// Returns an error if the jobserver failed to initialize, the helper
-    /// request channel is closed, or token acquisition fails.
+    /// has exited, or token acquisition fails.
     pub async fn acquire(&self) -> Result<Acquired> {
         let (helper, pending) = match &self.state {
             ClientState::Ready {
