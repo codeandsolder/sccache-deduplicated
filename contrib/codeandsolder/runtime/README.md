@@ -373,3 +373,52 @@ applying suggestions. Its primary-unit compiler calls use the managed
 workspace wrapper, and nested wrappers collapse to one managed action.
 The real-runtime fix acceptance checks source edits and primary-unit action
 receipts for both Rust and Clippy.
+
+### Explicit destination-host execution
+
+Ordinary managed Cargo runs and tests execute in the immutable image with
+private device and temporary-file namespaces. Use this mode for software
+validation. A host GPU, accelerator, serial device or other native runtime
+dependency is not implicitly made available to compilation.
+
+For hardware-dependent execution, explicitly retain one build in a new,
+caller-owned directory outside the runtime's private `/tmp`:
+
+```sh
+cargo --destination-artifacts "$HOME/build/my-project-native" build --locked --example gpu_probe
+sccache --cargo-destination-list "$HOME/build/my-project-native"
+sccache --cargo-destination-exec "$HOME/build/my-project-native" 0     --require-device /dev/dri/renderD128 -- output.png
+```
+
+For integration tests, use `cargo --destination-artifacts DIR test --locked
+--test gpu_smoke --no-run`, list the artifacts, select the test harness index,
+and pass libtest arguments after the runner's `--` separator. Native
+execution inherits the destination host's environment, system libraries and
+devices. The runner reports the required device's kernel identity and checks
+access; an application which can select a software adapter must still assert
+its actual selected adapter. Use `--host` explicitly when no specific device
+is required. The default working directory is the original build directory
+for run artifacts and package directory for test builds; `--cwd DIR` overrides
+it. The selected executable replaces the runner process, preserving its
+arguments, streams, signals and exit status.
+
+The destination directory deliberately retains the Cargo-owned build and
+target trees, including generated data and executables referenced through
+absolute `OUT_DIR` and `CARGO_BIN_EXE_*` paths. It does not import host system
+libraries or devices into the managed build. The manifest identifies the
+runtime image/profile, selected Rust toolchain, executable artifacts, and
+BLAKE3 content identities of retained executables, dynamic libraries and
+generated output data. Changing identified files or moving the directory
+invalidates execution. Do not treat caller-supplied host files or system
+libraries as immutable build outputs. Delete the explicitly owned directory
+when it is no longer needed. Failed or restarted builds do not publish partial
+bundles; ordinary Cargo retains the existing leased-intermediate behavior.
+
+Real acceptance on a GPU host and a host without render devices:
+
+```sh
+contrib/codeandsolder/runtime/test-destination sha256:FULL_IMAGE_ID /home/jan/build/destination-gpu-acceptance /dev/dri/renderD128 RENOIR
+contrib/codeandsolder/runtime/test-destination sha256:FULL_IMAGE_ID /home/jan/build/destination-software-acceptance
+```
+
+The acceptance fixture removes its build trees and keeps only evidence logs.
