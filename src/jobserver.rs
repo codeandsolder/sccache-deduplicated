@@ -73,6 +73,7 @@ impl Pending {
             if request {
                 state.outstanding += 1;
             }
+            drop(state);
             (id, request)
         };
         if request {
