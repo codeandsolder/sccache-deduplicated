@@ -2,6 +2,7 @@
 authors = ["Ted Mielczarek <ted@mielczarek.org>"]
 name = "test-crate"
 version = "0.1.0"
+edition = "2024"
 
 [dependencies]
 # Arbitrary crate dependency that doesn't pull in any transitive dependencies.
