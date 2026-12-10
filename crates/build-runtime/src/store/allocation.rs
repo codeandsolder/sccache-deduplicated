@@ -5,6 +5,8 @@ use std::{
     fs, io,
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -132,6 +134,17 @@ pub(super) fn is_pressure<T>(result: &Result<T>) -> bool {
 pub(super) struct AllocationPolicy {
     forecast: Forecast,
     clock: Option<PathBuf>,
+    // Serialize observations so a successful read cannot race a stale
+    // failure updating the outage interval.
+    clock_outage: Mutex<Option<Instant>>,
+    clock_timeout: Duration,
+}
+
+/// A transiently interrupted observation is not a storage failure, and
+/// does not provide any evidence of transaction-group completion.
+pub(super) enum ClockObservation {
+    Observed(TxgSnapshot),
+    Interrupted(anyhow::Error),
 }
 
 impl AllocationPolicy {
@@ -141,14 +154,22 @@ impl AllocationPolicy {
         let clock = if rustix::fs::statfs(path)?.f_type == 0x2fc1_2fc1 {
             let mountinfo = fs::read("/proc/self/mountinfo")?;
             let clock = zfs_clock(path, &mountinfo)?;
-            TxgSnapshot::read(&clock)?;
             Some(clock)
         } else {
             None
         };
         #[cfg(not(target_os = "linux"))]
         let clock = None;
-        Ok(Self { forecast, clock })
+        let policy = Self {
+            forecast,
+            clock,
+            clock_outage: Mutex::default(),
+            clock_timeout: sccache_timing::timeouts().zfs_settlement(),
+        };
+        if policy.deferred() {
+            policy.wait_for_snapshot(Instant::now() + policy.clock_timeout)?;
+        }
+        Ok(policy)
     }
 
     pub fn forecast(&self, size: u64, encoding: crate::BlobEncoding) -> Result<u64> {
@@ -183,8 +204,69 @@ impl AllocationPolicy {
         })
     }
 
-    pub fn snapshot(&self) -> Result<Option<TxgSnapshot>> {
-        self.clock.as_deref().map(TxgSnapshot::read).transpose()
+    pub fn snapshot(&self) -> Result<ClockObservation> {
+        let clock = self
+            .clock
+            .as_deref()
+            .context("missing ZFS allocation clock")?;
+        let mut outage = self
+            .clock_outage
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ZFS allocation clock lock poisoned"))?;
+        match TxgSnapshot::read(clock) {
+            Ok(snapshot) => {
+                if let Some(since) = outage.take() {
+                    log::debug!(
+                        "ZFS allocation clock {} recovered after {:?}",
+                        clock.display(),
+                        since.elapsed()
+                    );
+                }
+                Ok(ClockObservation::Observed(snapshot))
+            }
+            Err(error)
+                if error.downcast_ref::<io::Error>().is_some_and(|io| {
+                    io.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error())
+                }) =>
+            {
+                // OpenZFS procfs_list_seq_start returns EIO when the
+                // rolling history removed the previous read's cursor.
+                // Discard the partial observation; the next read opens a
+                // new descriptor. Never advance or reuse a TXG barrier.
+                let now = Instant::now();
+                let since = *outage.get_or_insert_with(|| {
+                    log::debug!("ZFS allocation clock observation interrupted: {error:#}");
+                    now
+                });
+                if now.duration_since(since) >= self.clock_timeout {
+                    return Err(error.context("ZFS allocation clock remained unavailable"));
+                }
+                Ok(ClockObservation::Interrupted(error))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn wait_for_snapshot(&self, deadline: Instant) -> Result<TxgSnapshot> {
+        loop {
+            match self.snapshot()? {
+                ClockObservation::Observed(snapshot) => return Ok(snapshot),
+                ClockObservation::Interrupted(error) => {
+                    if Instant::now() >= deadline {
+                        return Err(error.context(
+                            "ZFS allocation clock unavailable before settlement deadline",
+                        ));
+                    }
+                    Self::pause(deadline);
+                }
+            }
+        }
+    }
+
+    fn pause(deadline: Instant) {
+        std::thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
 
     pub const fn deferred(&self) -> bool {
@@ -201,25 +283,18 @@ impl AllocationPolicy {
     }
 
     pub fn wait_for_completion(&self) -> Result<TxgSnapshot> {
-        let clock = self
-            .clock
-            .as_deref()
-            .context("missing ZFS allocation clock")?;
-        let target = TxgSnapshot::read(clock)?.barrier()?;
-        let deadline = std::time::Instant::now() + sccache_timing::timeouts().zfs_settlement();
+        let deadline = Instant::now() + self.clock_timeout;
+        let target = self.wait_for_snapshot(deadline)?.barrier()?;
         loop {
-            let snapshot = TxgSnapshot::read(clock)?;
+            let snapshot = self.wait_for_snapshot(deadline)?;
             if snapshot.committed >= target {
                 return Ok(snapshot);
             }
             ensure!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "ZFS allocation settlement timed out waiting for transaction group {target}"
             );
-            std::thread::sleep(
-                std::time::Duration::from_millis(100)
-                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
-            );
+            Self::pause(deadline);
         }
     }
 }
@@ -472,11 +547,11 @@ impl super::NativeStore {
         if deferred.is_empty() {
             return Ok(());
         }
-        let snapshot = self
-            .inner
-            .allocation_policy
-            .snapshot()?
-            .context("missing ZFS allocation clock")?;
+        let ClockObservation::Observed(snapshot) = self.inner.allocation_policy.snapshot()? else {
+            // Keep every provisional charge and its existing barrier. A
+            // subsequent maintenance pass will obtain a fresh observation.
+            return Ok(());
+        };
         let ready = deferred.observe(snapshot, limit)?;
         if ready.is_empty() {
             return Ok(());
@@ -827,6 +902,248 @@ mod tests {
             .allocation_policy
             .clock = Some(clock.to_owned());
         Ok(store)
+    }
+
+    // Reading the unmapped address zero through this procfs file returns
+    // real EIO. Switch the fixture's clock path, not the production reader.
+    #[cfg(target_os = "linux")]
+    fn interrupt_clock(clock: &Path) -> Result<()> {
+        let replacement = clock.with_extension("fault");
+        std::os::unix::fs::symlink("/proc/self/mem", &replacement)?;
+        fs::rename(replacement, clock)?;
+        let error = fs::read_to_string(clock).unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(rustix::io::Errno::IO.raw_os_error())
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restore_clock(clock: &Path, snapshot: &str) -> Result<()> {
+        use std::io::Write as _;
+        let mut replacement =
+            tempfile::NamedTempFile::new_in(clock.parent().context("clock directory")?)?;
+        replacement.write_all(snapshot.as_bytes())?;
+        replacement.persist(clock)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn interrupted_clock_retains_verified_transfer_until_fresh_barrier_commits() -> Result<()>
+    {
+        use crate::{BlobEncoding, BlobRef, NativeServiceBusy, transfer::Transfer};
+        let dir = tempfile::tempdir_in("/dev/shm")?;
+        let root = dir.path().join("store");
+        let clock = dir.path().join("txgs");
+        let mut limits = policy();
+        limits.max_resident_bytes = Some(4096);
+        limits.target_resident_bytes = Some(4096);
+        let store = simulated_store(&root, &clock, limits)?;
+        let payload = b"verified destination content";
+        let blob = BlobRef {
+            id: ContentId::of(payload),
+            size: payload.len() as u64,
+        };
+        let mut transfer = Transfer::new(
+            &store,
+            store.reserve_blobs(&BTreeMap::from([(blob.id, blob.size)]))?,
+        )?;
+        transfer.start(blob, 1)?;
+        let mut stage =
+            store.prepare_physical_reserved(blob, BlobEncoding::Raw, transfer.budget())?;
+        stage.read_from(payload.as_slice())?;
+        transfer.attach(&store, stage.finish()?)?;
+
+        interrupt_clock(&clock)?;
+        assert!(
+            transfer
+                .admit(&store)
+                .unwrap_err()
+                .is::<NativeServiceBusy>()
+        );
+        assert!(transfer.complete());
+        assert_eq!(store.stats()?.blobs, 0);
+        let provisional = store.space_status()?.staged_bytes;
+        assert_eq!(provisional, Some(8192));
+        restore_clock(&clock, "txg birth state\n101 1 C\n102 2 O\n")?;
+        // A pre-interruption observation cannot settle these writes.
+        assert!(
+            transfer
+                .admit(&store)
+                .unwrap_err()
+                .is::<NativeServiceBusy>()
+        );
+        assert_eq!(store.space_status()?.staged_bytes, provisional);
+        interrupt_clock(&clock)?;
+        assert!(
+            transfer
+                .admit(&store)
+                .unwrap_err()
+                .is::<NativeServiceBusy>()
+        );
+        assert_eq!(store.space_status()?.staged_bytes, provisional);
+        // Keep the already assigned target across another interrupted read.
+        restore_clock(&clock, "txg birth state\n103 1 C\n104 2 O\n")?;
+        transfer.admit(&store)?;
+        let manifest = real_zfs_group_manifest(&[payload.as_slice()])?;
+        let lease = transfer.publish_async(&store, manifest).await?;
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut lease.open_blob(blob.id)?, &mut decoded)?;
+        assert_eq!(decoded, payload);
+        assert_eq!(
+            store.stats()?.allocated_bytes,
+            measure(&store.inner.blob_path(blob.id))?
+        );
+        assert_eq!(store.space_status()?.staged_bytes, Some(0));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn persistent_clock_failure_keeps_resident_charges_and_recovers() -> Result<()> {
+        let dir = tempfile::tempdir_in("/dev/shm")?;
+        let clock = dir.path().join("txgs");
+        let mut store = simulated_store(&dir.path().join("store"), &clock, policy())?;
+        std::sync::Arc::get_mut(&mut store.inner)
+            .context("unique store")?
+            .allocation_policy
+            .clock_timeout = Duration::from_millis(50);
+        let (action, id) = publish_payload(&store, b"resident across clock failure")?;
+        let initial = store.stats()?.allocated_bytes;
+        let actual = measure(&store.inner.blob_path(id))?;
+        assert!(initial > actual);
+
+        interrupt_clock(&clock)?;
+        store.reconcile_allocations(8)?;
+        assert_eq!(store.stats()?.allocated_bytes, initial);
+        std::thread::sleep(Duration::from_millis(50));
+        let error = store.reconcile_allocations(8).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(rustix::io::Errno::IO.raw_os_error())
+        );
+        assert_eq!(store.stats()?.allocated_bytes, initial);
+        assert!(store.lookup(action)?.is_some());
+        restore_clock(&clock, "txg birth state\n101 1 C\n102 2 O\n")?;
+        store.reconcile_allocations(8)?;
+        assert_eq!(store.stats()?.allocated_bytes, initial);
+        fs::write(&clock, "txg birth state\n103 1 C\n104 2 O\n")?;
+        store.reconcile_allocations(8)?;
+        assert_eq!(store.stats()?.allocated_bytes, actual);
+        // A successful fresh observation clears the previous outage.
+        let _second = publish_payload(&store, b"new publication after recovery")?;
+        interrupt_clock(&clock)?;
+        store.reconcile_allocations(8)?;
+        assert!(store.stats()?.allocated_bytes > actual);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_clock_recovers_standalone_physical_publication() -> Result<()> {
+        use crate::{
+            ActionFingerprint, ActionMode, Artifact, BlobDestinationError, BlobRef, ResultManifest,
+        };
+        let dir = tempfile::tempdir_in("/dev/shm")?;
+        let clock = dir.path().join("txgs");
+        let mut limits = policy();
+        limits.max_resident_bytes = Some(4096);
+        limits.target_resident_bytes = Some(4096);
+        let mut store = simulated_store(&dir.path().join("store"), &clock, limits)?;
+        let allocation_policy = &mut std::sync::Arc::get_mut(&mut store.inner)
+            .context("unique store")?
+            .allocation_policy;
+        allocation_policy.clock_timeout = Duration::from_millis(100);
+        let payload = b"standalone verified physical content";
+        let blob = BlobRef {
+            id: ContentId::of(payload),
+            size: payload.len() as u64,
+        };
+        interrupt_clock(&clock)?;
+        let Err(error) = store.stage_expected_physical(blob, BlobEncoding::Raw, payload.as_slice())
+        else {
+            anyhow::bail!("persistent clock failure admitted unconfirmed physical allocation");
+        };
+        assert!(error.is::<BlobDestinationError>(), "{error:#}");
+        assert_eq!(
+            error
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(rustix::io::Errno::IO.raw_os_error())
+        );
+        assert_eq!(store.stats()?.blobs, 0);
+        assert_eq!(store.space_status()?.staged_bytes, Some(0));
+        assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+
+        // Retry on a new upload, then interrupt the first TXG observation.
+        // The helper uses the internal outage marker only to synchronize
+        // the fixture with the actual physical stager's blocking read.
+        let allocation_policy = &mut std::sync::Arc::get_mut(&mut store.inner)
+            .context("unique store after failed stage")?
+            .allocation_policy;
+        allocation_policy.clock_timeout = Duration::from_secs(10);
+        restore_clock(&clock, "txg birth state\n99 1 C\n100 2 O\n")?;
+        allocation_policy.wait_for_snapshot(Instant::now() + Duration::from_secs(10))?;
+        interrupt_clock(&clock)?;
+        let stage = std::thread::scope(|scope| -> Result<_> {
+            let worker = scope.spawn(|| {
+                store.stage_expected_physical(blob, BlobEncoding::Raw, payload.as_slice())
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while store
+                .inner
+                .allocation_policy
+                .clock_outage
+                .lock()
+                .map_err(|_| anyhow::anyhow!("clock fixture lock poisoned"))?
+                .is_none()
+            {
+                ensure!(
+                    !worker.is_finished() && Instant::now() < deadline,
+                    "physical stager did not wait for interrupted clock"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Publish advancing synthetic TXG observations atomically; the
+            // sealed stage cannot settle until a post-fault target commits.
+            let mut committed = 101;
+            while !worker.is_finished() {
+                restore_clock(
+                    &clock,
+                    &format!("txg birth state\n{committed} 1 C\n{} 2 O\n", committed + 1),
+                )?;
+                committed += 1;
+                ensure!(
+                    Instant::now() < deadline,
+                    "physical stager failed to settle"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("physical stager panicked"))?
+        })?;
+        let actual = measure(&stage.path)?;
+        assert_eq!(stage.allocated_bytes(), actual);
+        assert_eq!(store.stats()?.blobs, 0);
+        let fingerprint = ActionFingerprint {
+            schema: "standalone-clock-recovery-test".into(),
+            components: BTreeMap::from([("content".into(), blob.id)]),
+        };
+        let manifest = ResultManifest {
+            outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
+            stdout: None,
+            stderr: None,
+        };
+        let published = store.publish(&fingerprint, &manifest, vec![stage], ActionMode::Reuse)?;
+        assert!(store.lookup(published.action)?.is_some());
+        assert_eq!(store.stats()?.allocated_bytes, actual);
+        assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

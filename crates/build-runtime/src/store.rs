@@ -2321,11 +2321,12 @@ impl NativeStore {
         if members.peek().is_none() {
             return Ok(true);
         }
-        let snapshot = self
-            .inner
-            .allocation_policy
-            .snapshot()?
-            .context("missing allocation clock")?;
+        let allocation::ClockObservation::Observed(snapshot) =
+            self.inner.allocation_policy.snapshot()?
+        else {
+            // Retain sealed stages and the original reservation for retry.
+            return Ok(false);
+        };
         let mut complete = true;
         for blob in members {
             complete &= blob.settle_allocation(self, snapshot)?;
