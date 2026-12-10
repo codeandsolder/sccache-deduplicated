@@ -45,6 +45,8 @@ struct InputFile {
 pub struct CompilerInputs {
     paths: InputTreePaths,
     files: BTreeMap<String, InputFile>,
+    #[cfg(target_os = "linux")]
+    compiler_projected_dirs: std::collections::BTreeSet<crate::build_runtime::BuildPath>,
 }
 
 impl CompilerInputs {
@@ -52,11 +54,20 @@ impl CompilerInputs {
         Self {
             paths: InputTreePaths::new(transformer),
             files: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            compiler_projected_dirs: std::collections::BTreeSet::new(),
         }
     }
 
     pub fn directory(&mut self, path: &Path) -> Result<String> {
         self.paths.directory(path)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn compiler_projected_directory(&mut self, path: &Path) -> Result<()> {
+        let logical = crate::build_runtime::BuildPath::new(self.directory(path)?.into_bytes())?;
+        self.compiler_projected_dirs.insert(logical);
+        Ok(())
     }
 
     pub fn file(&mut self, path: &Path, generated: Option<Vec<u8>>) -> Result<()> {
@@ -261,6 +272,7 @@ impl CompilerInputs {
             link_archives,
             source_prefix_maps: None,
             verified_tree: None,
+            compiler_projected_dirs: self.compiler_projected_dirs,
         })
     }
 }

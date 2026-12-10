@@ -155,6 +155,7 @@ struct Capture<'a> {
     coordinates: Coordinates<'a>,
     spec: &'a ExecutionSpec,
     private_outputs: &'a BTreeSet<BuildPath>,
+    projected_dirs: &'a BTreeSet<BuildPath>,
     private_roots: &'a BTreeSet<BuildPath>,
     mapping: MappedTree,
     members: MappedTree,
@@ -208,6 +209,7 @@ impl<'a> Capture<'a> {
             coordinates: Coordinates(&plan.runtime_coordinates),
             spec: &plan.spec,
             private_outputs: &plan.runtime_private_outputs,
+            projected_dirs: &plan.runtime_projected_dirs,
             private_roots: &plan.runtime_private_roots,
             mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
             members: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
@@ -325,7 +327,11 @@ impl<'a> Capture<'a> {
     }
 
     fn names(&self, path: &BuildPath) -> Result<Vec<Vec<u8>>> {
-        if self.private(path) {
+        // The compiler selected the exact crate dependency set in its
+        // origin-side, no-codegen query. The worker enumerates that
+        // admitted projection, not unrelated crate candidates. Named
+        // runtime lookups still resolve normally against the caller.
+        if self.private(path) || self.projected_dirs.contains(path) {
             return Ok(Vec::new());
         }
         let mut names = BTreeSet::new();

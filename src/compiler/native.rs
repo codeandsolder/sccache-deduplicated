@@ -1445,6 +1445,7 @@ struct CompilerPlan {
     runtime_link_required: BTreeSet<TreePath>,
     runtime_link_contexts: Vec<ContentId>,
     runtime_private_outputs: BTreeSet<BuildPath>,
+    runtime_projected_dirs: BTreeSet<BuildPath>,
     runtime_private_roots: BTreeSet<BuildPath>,
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
@@ -2234,6 +2235,7 @@ impl CompilerPlan {
             link_archives,
             source_prefix_maps,
             verified_tree,
+            compiler_projected_dirs,
         } = inputs;
         let inputs = prepare_verified_inputs(mapped, native, verified_tree)?;
         let (toolchain, additional_identity, toolchain_coordinates) = {
@@ -2291,6 +2293,7 @@ impl CompilerPlan {
             runtime_link_required: BTreeSet::new(),
             runtime_link_contexts: Vec::new(),
             runtime_private_outputs: BTreeSet::new(),
+            runtime_projected_dirs: compiler_projected_dirs,
             runtime_private_roots: BTreeSet::new(),
             spec,
             inputs,
@@ -2567,6 +2570,9 @@ impl NativeLink {
         // external dependencies, and generated codegen content.
         plan.spec.compiler_result = None;
         plan.spec.runtime_dependencies = runtime_dependencies::policy(true);
+        // Link-only execution can invoke arbitrary external code; the
+        // compiler-selected crate search projection applies to codegen only.
+        plan.runtime_projected_dirs.clear();
         plan.spec.command.arguments = self
             .workspace
             .link_arguments(&artifact)

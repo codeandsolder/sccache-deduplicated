@@ -143,6 +143,7 @@ impl NativePackaging {
                     link_archives: std::collections::BTreeSet::new(),
                     source_prefix_maps: None,
                     verified_tree: None,
+                    compiler_projected_dirs: std::collections::BTreeSet::new(),
                 },
                 DeferredToolchain::DirectDriver(toolchain),
             ),
