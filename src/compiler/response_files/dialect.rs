@@ -136,7 +136,7 @@ impl Dialect {
                 started = true;
             } else if self.whitespace(byte) {
                 if started {
-                    budget.push_argument(&mut args, os_word(std::mem::take(&mut word))?)?;
+                    push_word(budget, &mut args, std::mem::take(&mut word))?;
                     started = false;
                 }
             } else {
@@ -145,26 +145,25 @@ impl Dialect {
             }
         }
         if started {
-            budget.push_argument(&mut args, os_word(word)?)?;
+            push_word(budget, &mut args, word)?;
         }
         Ok(args)
     }
 
     const fn escape_in(self, quote: Option<u8>) -> bool {
-        !matches!(self, Self::GccPosix | Self::Vendor) || !matches!(quote, Some(39))
+        !matches!(self, Self::GccPosix | Self::Vendor) || !matches!(quote, Some(b'\''))
     }
 }
 
-fn os_word(bytes: Vec<u8>) -> Result<OsString> {
+fn push_word(budget: &mut ResponseBudget, args: &mut Vec<OsString>, bytes: Vec<u8>) -> Result<()> {
     #[cfg(unix)]
-    {
+    let word = {
         use std::os::unix::ffi::OsStringExt as _;
-        Ok(OsString::from_vec(bytes))
-    }
+        OsString::from_vec(bytes)
+    };
     #[cfg(windows)]
-    {
-        Ok(String::from_utf8(bytes)?.into())
-    }
+    let word = String::from_utf8(bytes)?.into();
+    budget.push_argument(args, word)
 }
 
 /// LLVM accepts BOM-marked UTF-16 (either byte order) and UTF-8. Otherwise
@@ -243,7 +242,7 @@ fn windows_words(bytes: &[u8], budget: &mut ResponseBudget) -> Result<Vec<OsStri
             }
             next = bytes.next();
         }
-        budget.push_argument(&mut args, os_word(word)?)?;
+        push_word(budget, &mut args, word)?;
     }
     Ok(args)
 }

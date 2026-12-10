@@ -1322,7 +1322,10 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
-        let arguments = try_or_cannot_cache!(self.prepare_arguments(arguments, cwd), "@");
+        let arguments = match self.prepare_arguments(arguments, cwd) {
+            Ok(arguments) => arguments,
+            Err(error) => return CompilerArguments::CannotCache("@", Some(error.to_string())),
+        };
         self.parse_prepared_arguments(&arguments, cwd, env_vars)
     }
     /// Clang-CL's include-report prefix, when native source replay is supported.
@@ -1800,7 +1803,10 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
         if is_driver_query(kind, arguments) {
             return CompilerArguments::NotCompilation;
         }
-        let prepared = try_or_cannot_cache!(self.compiler.prepare_arguments(arguments, cwd), "@");
+        let prepared = match self.compiler.prepare_arguments(arguments, cwd) {
+            Ok(arguments) => arguments,
+            Err(error) => return CompilerArguments::CannotCache("@", Some(error.to_string())),
+        };
         let arguments = prepared.as_ref();
         let parsed = self
             .compiler
