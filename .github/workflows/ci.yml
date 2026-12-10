@@ -29,6 +29,8 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Install source validation prerequisites
+        run: command -v rg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ripgrep; }
       - name: Validate source migration requirements
         shell: bash
         env:
@@ -73,6 +75,8 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Install host validation prerequisites
+        run: command -v rg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ripgrep; }
       - name: Verify PR selection policy
         if: github.event_name == 'pull_request'
         run: |
