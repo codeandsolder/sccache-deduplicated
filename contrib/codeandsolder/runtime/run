@@ -438,9 +438,8 @@ if [[ $managed_cargo == true ]]; then
         # Compilation still runs here, not in the host execution phase.
         if [[ -n "$destination" ]]; then
             set -- /usr/local/bin/sccache --cargo-destination-record "$destination" -- "${cargo_args[@]}"
-        # Only the owning invocation selects the stable primary layout.
-        elif [[ -v CARGO_BUILD_BUILD_DIR ]]; then
-            set -- /usr/local/bin/sccache --cargo-final -- "${cargo_args[@]}"
+        # Only the owning invocation selects the stable primary layout,
+        # including when the caller retains workspace-local intermediates.
         else
             set -- /usr/local/bin/sccache --cargo-primary -- "${cargo_args[@]}"
         fi
