@@ -55,7 +55,7 @@ else
     fi
 fi
 if [[ -n "$protocol_transition" ]]; then
-    [[ "$protocol_transition" =~ ^[1-9][0-9]*:[1-9][0-9]*$ && "${protocol_transition%:*}" != "${protocol_transition#*:}" ]] || usage
+    [[ "$protocol_transition" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || usage
     (( recovering )) || [[ "$tag" =~ ^sccache-ci-[a-f0-9]{40}$ ]] || usage
 fi
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=5 -T)
@@ -107,6 +107,20 @@ record_ack() {
     jq --argjson index "$index" --arg field "$field" '.inventory[$index][$field]=true' "$journal" | persist
 }
 complete() {
+    if [[ "$decision" == commit && -n "$protocol_transition" ]]; then
+        local receipt="$state_dir/migrations/$transaction.json"
+        install -d -m 0700 "$state_dir/migrations"
+        if [[ -e "$receipt" ]]; then
+            cmp -s "$journal" "$receipt" || return 1
+        else
+            local temporary
+            temporary=$(mktemp "$state_dir/migrations/.receipt.XXXXXXXX")
+            cp -- "$journal" "$temporary"
+            sync "$temporary"
+            mv -T -- "$temporary" "$receipt"
+            sync "$state_dir/migrations" "$state_dir"
+        fi
+    fi
     rm -f -- "$journal"
     sync "$state_dir"
 }
@@ -219,16 +233,46 @@ receive() {
 
 # Downloads, config migrations, binary staging and backup snapshots are
 # completed on every host before interrupting any work.
-sha='' changed=0
+sha='' changed=0 previous_epoch='' target_epoch='' previous_contract='' target_contract=''
+contract_pattern='[1-9][0-9]{0,17}:[1-9][0-9]{0,17}:legacy-[1-9][0-9]{0,17}(,(wire|cache|host)-[a-z0-9][a-z0-9-]{0,90})*'
+ready_pattern="^READY ([a-f0-9]{40}) ([01]) (0|[1-9][0-9]{0,17}) ([1-9][0-9]{0,17}) (none|$contract_pattern) ($contract_pattern)$"
+# Read the fixed fields instead of using regex capture indices: the
+# compatibility contract itself contains internal regex groups.
 for i in "${!hosts[@]}"; do
     IFS= read -r -t 840 -u "${outputs[i]}" reply || { echo "fleet-update: preparation failed on ${hosts[i]}" >&2; exit 1; }
-    [[ "$reply" =~ ^READY\ ([a-f0-9]{40})\ ([01])$ ]] || exit 1
-    [[ -z "$sha" || "$sha" == "${BASH_REMATCH[1]}" ]] || { echo 'fleet-update: candidate generations differ; deferring' >&2; exit 75; }
-    sha=${BASH_REMATCH[1]}
-    changed=$((changed + BASH_REMATCH[2]))
+    [[ "$reply" =~ $ready_pattern ]] || exit 1
+    read -r _ candidate update old_epoch new_epoch old_contract new_contract <<< "$reply"
+    if [[ -n "$sha" ]]; then
+        [[ "$sha:$previous_epoch:$target_epoch" == "$candidate:$old_epoch:$new_epoch" &&
+           "$previous_contract" == "$old_contract" && "$target_contract" == "$new_contract" ]] || {
+            echo 'fleet-update: candidate generations or installed compatibility contracts differ; deferring' >&2
+            exit 75
+        }
+    fi
+    if [[ -n "$protocol_transition" ]]; then
+        if [[ "$old_epoch" == 0 || "$old_contract" == none ||
+              "${old_contract%%:*}:${new_contract%%:*}" != "$protocol_transition" ||
+              "$old_contract" == "$new_contract" ]] || (( new_epoch != old_epoch + 1 )); then
+            echo 'fleet-update: invalid allocated migration generation' >&2; exit 75
+        fi
+    elif [[ "$old_epoch" == 0 ]]; then
+        [[ "$old_contract" == none ]] || exit 75
+    else
+        [[ "$old_contract" == "$new_contract" && "$old_epoch" == "$new_epoch" ]] || {
+            echo 'fleet-update: undeclared compatibility transition' >&2; exit 75
+        }
+    fi
+    sha=$candidate
+    previous_epoch=$old_epoch
+    target_epoch=$new_epoch
+    previous_contract=$old_contract
+    target_contract=$new_contract
+    changed=$((changed + update))
     record_ack "$i" prepared
 done
-jq --arg sha "$sha" '.source_sha=$sha' "$journal" | persist
+jq --arg sha "$sha" --arg from "$previous_epoch" --arg to "$target_epoch" \
+    --arg previous "$previous_contract" --arg candidate "$target_contract" \
+    '.source_sha=$sha | .rollout_from=$from | .rollout_to=$to | .previous_contract=$previous | .candidate_contract=$candidate' "$journal" | persist
 if [[ -n "$protocol_transition" && "$changed" != "${#hosts[@]}" ]]; then
     echo 'fleet-update: every origin must change wire generation' >&2
     exit 75

@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Exercise source declarations and deployment allocation without live services.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+metadata="$here/host-native-metadata"
+root=$(mktemp -d)
+trap 'rm -rf -- "$root"' EXIT
+hash=$(printf installed | sha256sum | cut -d ' ' -f1)
+manifest() {
+    printf 'dist_protocol=%s\ncache_epoch=%s\nmigration_requirements=%s\n' "$2" "$3" "$4" > "$1"
+}
+reject() {
+    if "$@" > "$root/output" 2>&1; then
+        printf 'unexpected acceptance: %s\n' "$*" >&2
+        exit 1
+    fi
+}
+receipt() {
+    jq -n --arg hash "$hash" --arg wire "$2" --arg epoch "$3" --rawfile build "$1" \
+        '{schema:2,binary_sha256:$hash,dist_protocol:$wire,rollout_epoch:$epoch,build:$build}' > "$root/receipt.json"
+}
+transition() {
+    "$metadata" deployment-transition "$root/receipt.json" "$1" "$hash" "$2" 999
+}
+manifest "$root/base" 22 17 legacy-25
+manifest "$root/first" 23 17 legacy-25,wire-codec-v2
+manifest "$root/second" 24 17 legacy-25,host-node-config-v2,wire-codec-v2,wire-mesh-v2
+manifest "$root/host-only" 24 17 legacy-25,host-node-config-v2,host-only,wire-codec-v2,wire-mesh-v2
+manifest "$root/cache" 24 18 legacy-25,cache-v2,host-node-config-v2,wire-codec-v2,wire-mesh-v2
+printf 'dist_protocol=22\ncache_epoch=17\nrollout_epoch=25\n' > "$root/legacy"
+"$metadata" source-transition "$root/legacy" "$root/base"
+"$metadata" source-transition "$root/base" "$root/first"
+"$metadata" source-transition "$root/first" "$root/second"
+"$metadata" source-transition "$root/second" "$root/host-only"
+"$metadata" source-transition "$root/second" "$root/cache"
+"$metadata" source-transition "$root/base" "$root/base"
+manifest "$root/bad" 23 17 legacy-25
+reject "$metadata" source-transition "$root/base" "$root/bad"
+manifest "$root/bad" 22 18 legacy-25
+reject "$metadata" source-transition "$root/base" "$root/bad"
+manifest "$root/bad" 24 17 legacy-25,wire-mesh-v2,wire-codec-v2
+reject "$metadata" source-transition "$root/first" "$root/bad"
+manifest "$root/bad" 24 17 legacy-26,wire-codec-v2
+reject "$metadata" source-transition "$root/first" "$root/bad"
+manifest "$root/bad" 24 17 legacy-25,wire-codec-v2,wire-codec-v2
+reject "$metadata" validate-source "$root/bad"
+manifest "$root/bad" 24 17 legacy-25,legacy-26
+reject "$metadata" validate-source "$root/bad"
+cp "$root/base" "$root/bad"
+printf 'dist_protocol=\n' >> "$root/bad"
+reject "$metadata" validate-source "$root/bad"
+cp "$root/base" "$root/bad"
+printf 'rollout_epoch=25\n' >> "$root/bad"
+reject "$metadata" validate-source "$root/bad"
+# Multiple source requirements consume exactly one deployment generation.
+receipt "$root/base" 22 7
+cp "$root/receipt.json" "$root/preimage"
+[[ $(transition "$root/base" '') == '7 7 22:17:legacy-25 22:17:legacy-25' ]]
+reject transition "$root/second" ''
+reject transition "$root/second" 22:23
+[[ $(transition "$root/second" 22:24) == '7 8 22:17:legacy-25 24:17:legacy-25,host-node-config-v2,wire-codec-v2,wire-mesh-v2' ]]
+cmp "$root/receipt.json" "$root/preimage"
+receipt "$root/second" 24 8
+[[ $(transition "$root/second" '') == '8 8 24:17:legacy-25,host-node-config-v2,wire-codec-v2,wire-mesh-v2 24:17:legacy-25,host-node-config-v2,wire-codec-v2,wire-mesh-v2' ]]
+reject transition "$root/host-only" ''
+[[ $(transition "$root/host-only" 24:24) == '8 9 24:17:legacy-25,host-node-config-v2,wire-codec-v2,wire-mesh-v2 24:17:legacy-25,host-node-config-v2,host-only,wire-codec-v2,wire-mesh-v2' ]]
+reject transition "$root/cache" 24:24
+reject transition "$root/first" 24:23
+reject "$metadata" deployment-transition "$root/receipt.json" "$root/second" "$(printf other | sha256sum | cut -d ' ' -f1)" '' 999
+# A previous release receipt may use the old manifest's fixed generation.
+receipt "$root/legacy" 22 999
+jq 'del(.rollout_epoch)' "$root/receipt.json" > "$root/old-receipt"
+mv "$root/old-receipt" "$root/receipt.json"
+[[ $(transition "$root/base" '') == '25 25 22:17:legacy-25 22:17:legacy-25' ]]
+sed 's/dist_protocol=22/dist_protocol=21/;s/rollout_epoch=25/rollout_epoch=24/' "$root/legacy" > "$root/earlier"
+receipt "$root/earlier" 21 24
+jq 'del(.rollout_epoch)' "$root/receipt.json" > "$root/old-receipt"
+mv "$root/old-receipt" "$root/receipt.json"
+[[ $(transition "$root/second" 21:24) == '24 25 21:17:legacy-24 24:17:legacy-25,host-node-config-v2,wire-codec-v2,wire-mesh-v2' ]]
+rm "$root/receipt.json"
+reject transition "$root/base" ''
+reject "$metadata" deployment-transition "$root/receipt.json" "$root/base" '' '' ''
+[[ $("$metadata" deployment-transition "$root/receipt.json" "$root/base" '' '' 25) == '0 25 none 22:17:legacy-25' ]]
+# Exercise actual git-backed source checks, not just synthesized manifest strings.
+(
+    mkdir -p "$root/repo/contrib/codeandsolder/migrations" "$root/repo/scripts"
+    cd "$root/repo"
+    git init -q
+    git config user.name "Migration fixture"
+    git config user.email migration@example.invalid
+    cp "$metadata" contrib/codeandsolder/
+    cp "$here/../../scripts/ci-release-transition.sh" scripts/
+    printf 'dist_protocol=22\ncache_epoch=17\nmigration_baseline=25\n' > contrib/codeandsolder/release-protocol.env
+    printf 'Migration declarations\n' > contrib/codeandsolder/migrations/README
+    git add . && git commit -qm base
+    base=$(git rev-parse HEAD)
+    printf 'Wire change\n' > contrib/codeandsolder/migrations/wire-z.md
+    printf 'Host change\n' > contrib/codeandsolder/migrations/host-a.md
+    reject scripts/ci-release-transition.sh "$base"
+    sed -i 's/dist_protocol=22/dist_protocol=23/' contrib/codeandsolder/release-protocol.env
+    scripts/ci-release-transition.sh "$base"
+    [[ $(contrib/codeandsolder/host-native-metadata source-contract contrib/codeandsolder | sed -n 's/^migration_requirements=//p') == legacy-25,host-a,wire-z ]]
+    git add . && git commit -qm migration
+    base=$(git rev-parse HEAD)
+    printf 'changed declaration\n' > contrib/codeandsolder/migrations/host-a.md
+    reject scripts/ci-release-transition.sh "$base"
+    git restore contrib/codeandsolder/migrations/host-a.md
+    rm contrib/codeandsolder/migrations/wire-z.md
+    reject scripts/ci-release-transition.sh "$base"
+    git restore contrib/codeandsolder/migrations/wire-z.md
+    printf 'Another host change\n' > contrib/codeandsolder/migrations/host-0.md
+    scripts/ci-release-transition.sh "$base"
+)
+echo 'Migration declarations, skipped requirements, exact receipt allocation, legacy import and bootstrap verified'
