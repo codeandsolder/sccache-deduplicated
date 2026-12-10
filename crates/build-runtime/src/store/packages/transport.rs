@@ -245,6 +245,36 @@ mod tests {
         Ok(())
     }
 
+    fn verify_origin_survives_missing_archive(
+        store: &NativeStore,
+        blob: crate::BlobRef,
+        package: &crate::VerifiedPackage,
+    ) -> Result<()> {
+        let archive = store.plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?;
+        assert_eq!(archive.len(), 1);
+        let reference = archive[0].archive().blob;
+        drop(archive);
+        std::fs::remove_file(
+            store
+                .inner
+                .physical_blob_path(reference.id, crate::BlobEncoding::Raw),
+        )?;
+        let catalog = store.package_catalog(&[blob])?;
+        let candidate = catalog
+            .candidates
+            .values()
+            .next()
+            .context("missing surviving upstream route")?;
+        assert!(candidate.archive.is_none());
+        assert_eq!(candidate.origins, store.package_origins(package)?);
+        assert!(
+            store
+                .plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?
+                .is_empty()
+        );
+        Ok(())
+    }
+
     #[test]
     fn verified_origin_only_package_is_discoverable_after_reopen_and_removed_by_eviction()
     -> Result<()> {
@@ -334,28 +364,7 @@ mod tests {
         assert_eq!(offers[0].package.source, source);
         assert_eq!(offers[0].route, PackageRoute::Origin(location));
         verify_retained_upgrade(&store, source, policy, &original, blob, tree)?;
-        let archive = store.plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?;
-        assert_eq!(archive.len(), 1);
-        let reference = archive[0].archive().blob;
-        drop(archive);
-        std::fs::remove_file(
-            store
-                .inner
-                .physical_blob_path(reference.id, crate::BlobEncoding::Raw),
-        )?;
-        let catalog = store.package_catalog(&[blob])?;
-        let candidate = catalog
-            .candidates
-            .values()
-            .next()
-            .context("missing surviving upstream route")?;
-        assert!(candidate.archive.is_none());
-        assert_eq!(candidate.origins, store.package_origins(&package)?);
-        assert!(
-            store
-                .plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?
-                .is_empty()
-        );
+        verify_origin_survives_missing_archive(&store, blob, &package)?;
         assert_eq!(store.evict_tree(tree)?, crate::Eviction::Pinned);
         drop(package);
         assert!(matches!(
@@ -646,6 +655,22 @@ mod tests {
         Ok(())
     }
 
+    fn assert_original_delivery(
+        store: &NativeStore,
+        blob: crate::BlobRef,
+        source: crate::PackageSource,
+        original: &[u8],
+    ) -> Result<super::PackageArchiveLease> {
+        let mut offers = store.plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?;
+        assert_eq!(offers.len(), 1);
+        let offer = offers.pop().context("missing archive offer")?;
+        assert_eq!(offer.archive().source, source);
+        let mut delivered = Vec::new();
+        offer.open_file()?.read_to_end(&mut delivered)?;
+        assert_eq!(delivered, original);
+        Ok(offer)
+    }
+
     #[test]
     fn damaged_package_content_can_be_repaired_without_losing_original_delivery() -> Result<()> {
         use crate::{PackageImportLimits, PackagePreparation};
@@ -691,31 +716,20 @@ mod tests {
                 .lookup_package(small_source.identity, policy)?
                 .is_none()
         );
-        let offers = store.plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?;
-        assert_eq!(offers.len(), 1);
-        assert_eq!(offers[0].archive().source, small_source);
-        let mut delivered = Vec::new();
-        offers[0].open_file()?.read_to_end(&mut delivered)?;
-        assert_eq!(delivered, small);
+        let offer = assert_original_delivery(&store, blob, small_source, &small)?;
         assert_eq!(store.evict_tree(id)?, crate::Eviction::Pinned);
 
         let path = store
             .inner
-            .physical_blob_path(offers[0].archive().blob.id, crate::BlobEncoding::Raw);
+            .physical_blob_path(offer.archive().blob.id, crate::BlobEncoding::Raw);
         fs::remove_file(&path)?;
         fs::write(&path, vec![0; small.len()])?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
-        assert!(offers[0].open_file().is_err());
-        drop(offers);
+        assert!(offer.open_file().is_err());
+        drop(offer);
         let catalog = store.package_catalog(&[blob])?;
         assert_eq!(catalog.candidates.len(), 1);
-        let offers = store.plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?;
-        assert_eq!(offers.len(), 1);
-        assert_eq!(offers[0].archive().source, fast_source);
-        delivered.clear();
-        offers[0].open_file()?.read_to_end(&mut delivered)?;
-        assert_eq!(delivered, fast);
-        drop(offers);
+        drop(assert_original_delivery(&store, blob, fast_source, &fast)?);
 
         let length = ArchiveLength::Exact(small_source.size);
         let preparation =
@@ -760,13 +774,12 @@ mod tests {
         assert!(matches!(preparation, PackagePreparation::Import(_)));
         drop(preparation);
         assert_eq!(import(small_source, &small, policy)?.tree().id(), id);
-        let offers = store.plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?;
-        assert_eq!(offers.len(), 1);
-        assert_eq!(offers[0].archive().source, small_source);
-        delivered.clear();
-        offers[0].open_file()?.read_to_end(&mut delivered)?;
-        assert_eq!(delivered, small);
-        drop(offers);
+        drop(assert_original_delivery(
+            &store,
+            blob,
+            small_source,
+            &small,
+        )?);
         assert_eq!(
             store.evict_tree(id)?,
             crate::Eviction::Removed {
