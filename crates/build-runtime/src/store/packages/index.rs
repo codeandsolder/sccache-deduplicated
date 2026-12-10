@@ -73,6 +73,7 @@ impl NativeStore {
             key,
             source,
             original,
+            retain_original,
             origin,
         } = package;
         let mut packages = write.open_table(PACKAGES)?;
@@ -97,7 +98,7 @@ impl NativeStore {
         let mut record = PackageRecord {
             source,
             tree: id,
-            archive: original.as_ref().map(crate::store::StagedBlob::reference),
+            archive: None,
             expanded_bytes,
             entry_count: u64::try_from(manifest.entries.len())?,
         };
@@ -113,15 +114,17 @@ impl NativeStore {
         } else {
             None
         };
-        if let Some(archive) = old_archive {
-            ensure!(
-                record.archive.is_none_or(|new| new == archive),
-                "conflicting upstream package archive"
-            );
-            record.archive = Some(archive);
-        }
-        if let Some(original) = original {
-            let BlobRef { id, size } = original.reference();
+        // A non-retaining reimport must preserve an earlier retention
+        // decision, including repairing its unavailable archive from the
+        // newly verified original already owned by this transaction.
+        let reference = original.reference();
+        ensure!(
+            old_archive.is_none_or(|archive| archive == reference),
+            "conflicting upstream package archive"
+        );
+        if retain_original || old_archive.is_some() {
+            record.archive = Some(reference);
+            let BlobRef { id, size } = reference;
             let blobs = BTreeMap::from([(id, size)]);
             let staged = self.prepare_staging(&blobs, vec![original])?;
             self.attach_blobs(
@@ -132,8 +135,6 @@ impl NativeStore {
                 old_archive.is_some(),
                 publication,
             )?;
-        } else if let Some(archive) = old_archive {
-            self.inner.check_blob(archive.id, archive.size)?;
         }
         if let Some(origin) = origin {
             origin.validate()?;

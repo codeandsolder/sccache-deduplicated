@@ -269,9 +269,13 @@ impl OwnerLeases {
             let Some(policy) = self.package_policy else {
                 return Ok(None);
             };
-            let Some(package) = self
-                .store
-                .lookup_package(expected.receipt.source.identity, policy)?
+            let Some(package) = self.store.lookup_package(
+                expected.receipt.source.identity,
+                PackagePolicy {
+                    retain_original: false,
+                    ..policy
+                },
+            )?
             else {
                 return Ok(None);
             };

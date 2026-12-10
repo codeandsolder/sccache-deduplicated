@@ -3213,6 +3213,7 @@ dependencies = [
  "gpu-coprocessing-nvcomp",
  "libc",
  "log",
+ "lru",
  "lzma-rust2",
  "nix",
  "object",
