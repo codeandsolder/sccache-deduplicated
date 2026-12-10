@@ -78,55 +78,22 @@ pub(super) async fn send_control<T: serde::de::DeserializeOwned>(
     send(req).await
 }
 
-// An explicit busy reply or body deadline refusal precedes the state
-// transition. Preserve the bounded response body for replayable control.
-#[derive(Debug)]
-struct ControlDeferred(String);
-
-impl std::fmt::Display for ControlDeferred {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ControlDeferred {}
-
 #[cfg(feature = "dist-server")]
 pub(super) fn control_transport_failed(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<wreq::Error>().is_some_and(|error| {
-        // Wreq exposes interrupted response-body streams as decode errors.
-        // Bincode decoding below has a separate error type and is not replayed.
-        error.is_connect()
-            || error.is_timeout()
-            || error.is_body()
-            || error.is_request()
-            || error.is_decode()
-    })
+    use crate::dist::native::failure::NativeFailure;
+    NativeFailure::classify(error) == NativeFailure::Interrupted
+        && error
+            .downcast_ref::<wreq::Error>()
+            .is_some_and(|error| error.status().is_none())
 }
 
 #[cfg(feature = "dist-server")]
 fn control_retryable(error: &anyhow::Error) -> bool {
-    error.is::<ControlDeferred>()
-        || error
-            .downcast_ref::<crate::build_runtime::wire::LeaseRenewalFailure>()
-            .is_some_and(|failure| failure.retryable())
-        || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-            matches!(
-                error.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::WouldBlock
-                    | std::io::ErrorKind::NotConnected
-            )
-        })
-        || error
-            .downcast_ref::<wreq::Error>()
-            .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
-        || control_transport_failed(error)
-        || error.is::<tokio::time::error::Elapsed>()
+    use crate::dist::native::failure::NativeFailure;
+    match NativeFailure::classify(error) {
+        NativeFailure::Terminal => error.is::<tokio::time::error::Elapsed>(),
+        failure => failure.replayable_control(),
+    }
 }
 
 /// Replay only an idempotent control request, with a single overall deadline.
@@ -178,16 +145,18 @@ async fn send<T: serde::de::DeserializeOwned>(req: wreq::RequestBuilder) -> Resu
             status.as_u16(),
             String::from_utf8_lossy(&bytes)
         );
-        if matches!(
-            status,
-            http::StatusCode::SERVICE_UNAVAILABLE | http::StatusCode::REQUEST_TIMEOUT
-        ) {
-            return Err(ControlDeferred(message).into());
-        }
+        use crate::dist::native::failure::ControlHttpFailure;
         if status.is_client_error() {
-            anyhow::bail!(crate::errors::HttpClientError(message));
+            return Err(
+                anyhow::Error::new(crate::errors::HttpClientError(message)).context(
+                    ControlHttpFailure {
+                        status,
+                        message: format!("HTTP {status}"),
+                    },
+                ),
+            );
         }
-        anyhow::bail!(message);
+        return Err(ControlHttpFailure { status, message }.into());
     }
     decode_bincode(&bytes).context("failed to decode distributed HTTP response")
 }
@@ -283,6 +252,62 @@ mod tests {
             .join()
             .expect("conflicting response server");
         Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn assignment_replays_temporary_http_statuses_and_stops_on_unsupported_protocol()
+    -> Result<()> {
+        let responses = [
+            mock_response(429, b"rate limited".to_vec(), None),
+            mock_response(502, b"gateway".to_vec(), None),
+            mock_response(504, b"gateway timeout".to_vec(), None),
+            mock_response(501, b"unsupported".to_vec(), None),
+        ];
+        let client = wreq::Client::builder().no_proxy().build()?;
+        let mut attempts = 0;
+        let result = replay_control::<u8, _, _>(Duration::from_secs(5), |timeout| {
+            let url = &responses[attempts.min(responses.len() - 1)].0;
+            attempts += 1;
+            send_control(client.post(url.as_str()).timeout(timeout))
+        })
+        .await
+        .expect_err("unsupported protocol must be terminal");
+        assert_eq!(attempts, responses.len());
+        assert_eq!(
+            result
+                .downcast_ref::<crate::dist::native::failure::ControlHttpFailure>()
+                .map(|error| error.status),
+            Some(http::StatusCode::NOT_IMPLEMENTED)
+        );
+        for (_, handler) in responses {
+            handler.join().expect("control response server");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test(start_paused = true)]
+    async fn assignment_does_not_replay_local_transport_like_failures() {
+        use crate::build_runtime::{BlobDestinationError, LocalUploadError};
+        use std::io::{Error, ErrorKind};
+        for error in [
+            anyhow::Error::new(Error::from(ErrorKind::BrokenPipe)).context(LocalUploadError),
+            anyhow::Error::new(Error::from(ErrorKind::WouldBlock)).context(BlobDestinationError),
+        ] {
+            let mut error = Some(error);
+            let mut attempts = 0;
+            let result = replay_control::<u8, _, _>(Duration::from_secs(2), |_| {
+                attempts += 1;
+                std::future::ready(Err(error
+                    .take()
+                    .unwrap_or_else(|| anyhow::anyhow!("unexpected replay"))))
+            })
+            .await
+            .expect_err("local IO is terminal");
+            assert_eq!(attempts, 1);
+            assert!(result.is::<LocalUploadError>() || result.is::<BlobDestinationError>());
+        }
     }
 
     #[cfg(feature = "dist-server")]

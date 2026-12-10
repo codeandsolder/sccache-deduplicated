@@ -268,6 +268,16 @@ Scheduling a miss selects a worker whose advertised platform contract
 matches and accounts for capacity in the same pool as ordinary jobs.
 Repeating scheduling for the same pending ticket replays the allocation.
 
+Native control recovery classifies typed failure provenance before interpreting
+nested HTTP statuses or I/O errors. Local source and destination failures,
+authoritative lease rejection, rejected content and protocol conflicts do not
+become transport retries. Only explicit busy admission replies may replay a
+non-idempotent admission; idempotent control requests may also recover
+interrupted transport and explicit transient HTTP statuses (408, 429, 502,
+503, 504). In particular, 500, 501 and 505 are not blanket retryable failures.
+An expired input offer requires a different authoritative reservation;
+temporary transport failures can retry the same live offer under its deadline.
+
 On every worker, generated artifacts and expanded inputs are retained as
 independently compressed level-1 Zstd frames with raw-frame bypass. The
 backing filesystem does not select the CAS encoding. Original package

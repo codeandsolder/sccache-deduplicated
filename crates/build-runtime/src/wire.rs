@@ -151,13 +151,6 @@ pub enum LeaseRenewalFailure {
     Unavailable,
 }
 
-impl LeaseRenewalFailure {
-    #[must_use = "only authoritative rejection proves lease loss"]
-    pub const fn retryable(self) -> bool {
-        matches!(self, Self::Busy | Self::Unavailable)
-    }
-}
-
 impl std::fmt::Display for LeaseRenewalFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {

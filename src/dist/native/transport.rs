@@ -1,8 +1,8 @@
 //! Authenticated native control requests and scheduler route discovery.
 
 use super::{
-    ActionRole, NativeCacheClient, codec, decode_response_async, retry_native,
-    retryable_transport_error,
+    ActionRole, NativeCacheClient, codec, decode_response_async, failure::NativeFailure,
+    retry_native, retryable_busy_error, retryable_transport_error,
 };
 use crate::dist::{
     JobId,
@@ -545,10 +545,10 @@ impl NativeCacheClient {
                                 .deserialize(&reply)?);
                         }
                         Err(error)
-                            if retryable_transport_error(&error)
-                                || error.downcast_ref::<io::Error>().is_some_and(|error| {
-                                    error.kind() == io::ErrorKind::WouldBlock
-                                }) =>
+                            if {
+                                let failure = NativeFailure::classify(&error);
+                                failure.replayable() || failure == NativeFailure::Deferred
+                            } =>
                         {
                             debug!("mesh observation interrupted: {error:#}");
                         }
@@ -741,16 +741,9 @@ impl NativeCacheClient {
             #[cfg(all(target_os = "linux", feature = "dist-client"))]
             if let Some(recovery) = &self.recovery
                 && result.as_ref().is_err_and(|error| {
-                    retryable_transport_error(error)
-                        || error
-                            .downcast_ref::<wreq::Error>()
-                            .and_then(wreq::Error::status)
-                            .is_some_and(|status| {
-                                matches!(
-                                    status,
-                                    http::StatusCode::GONE | http::StatusCode::CONFLICT
-                                )
-                            })
+                    let failure = NativeFailure::classify(error);
+                    failure.replayable()
+                        || matches!(failure, NativeFailure::Expired | NativeFailure::Conflict)
                 })
             {
                 recovery.confirm(self).await;
@@ -788,12 +781,8 @@ impl NativeCacheClient {
         operation: &str,
         value: &T,
     ) -> Result<R> {
-        self.replayable_control_async(operation, value, |error| {
-            error
-                .downcast_ref::<wreq::Error>()
-                .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
-        })
-        .await
+        self.replayable_control_async(operation, value, retryable_busy_error)
+            .await
     }
 
     async fn replayable_control_async<T: Serialize + Sync, R: DeserializeOwned + Send>(
