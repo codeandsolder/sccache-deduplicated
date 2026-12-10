@@ -1795,6 +1795,17 @@ directories. Explicit caller-owned build directories remain unchanged.
 `sccache --cargo-all -- <cargo arguments>` instead uses the regular Cargo build
 directory and retains materialized intermediates.
 
+Hardware-dependent execution is an explicit separate phase. The managed site
+`cargo --destination-artifacts NEW_DIRECTORY build|test ...` materializes
+the complete Cargo-owned output trees in an invocation-owned destination at
+their original absolute paths, records Cargo's executable outputs and runtime
+file identities, and does not execute them in the image. The
+`sccache --cargo-destination-exec` runner executes an identified artifact
+natively on the destination host only after explicit host/device admission.
+This preserves integration-test child and generated-output paths without
+exposing destination hardware or system libraries to compilation. See
+[the runtime guide](../contrib/codeandsolder/runtime/README.md#explicit-destination-host-execution).
+
 The scheduler coordinates exact worker-owned result leases in a build-wide
 retention group, independent of individual compilation tickets. The launcher holds the lease
 through the managed local daemon connection and its inherited scratch lock.

@@ -22,6 +22,8 @@ use std::{
 };
 
 mod fix;
+
+mod destination;
 pub mod runtime_profile;
 
 const PREFIX: &str = "lease-";
@@ -399,6 +401,14 @@ fn cargo_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Res
 
 /// Locate a command after Cargo's global options (including their operands).
 fn command_index(args: &[OsString]) -> Option<usize> {
+    command_index_with_directory(args, |_| {})
+}
+
+/// Share the global-option scan with callers that need Cargo's effective cwd.
+fn command_index_with_directory(
+    args: &[OsString],
+    mut directory: impl FnMut(&OsStr),
+) -> Option<usize> {
     let mut index = usize::from(
         args.first()
             .and_then(|a| a.to_str())
@@ -418,9 +428,17 @@ fn command_index(args: &[OsString]) -> Option<usize> {
             // next argv element; a value must not be mistaken for a command.
             if let Some((offset, flag)) =
                 shorts.char_indices().find(|(_, c)| matches!(c, 'C' | 'Z'))
-                && offset + flag.len_utf8() == shorts.len()
             {
-                index += 1;
+                let inline = &shorts[offset + flag.len_utf8()..];
+                let operand = if inline.is_empty() {
+                    index += 1;
+                    args.get(index)?.as_os_str()
+                } else {
+                    OsStr::new(inline)
+                };
+                if flag == 'C' {
+                    directory(operand);
+                }
             }
         }
         index += 1;
@@ -601,6 +619,14 @@ pub fn with_build_namespace<T>(
 pub fn run_if_requested() -> Option<Result<i32>> {
     let mut args = env::args_os().skip(1);
     let flag = args.next()?;
+    if matches!(
+        flag.to_str(),
+        Some(
+            "--cargo-destination-record" | "--cargo-destination-list" | "--cargo-destination-exec"
+        )
+    ) {
+        return destination::dispatch(&flag, &args.collect::<Vec<_>>());
+    }
     if flag == "--cargo-project-directory" {
         if args.next().as_deref() != Some(OsStr::new("--")) {
             return Some(Err(anyhow::anyhow!(
