@@ -989,7 +989,7 @@ impl NativeCompilerClient {
                         }
                     };
                     let evidence = match decision {
-                        DependencyDecision::Verified(evidence) => Some(Some(evidence)),
+                        DependencyDecision::Verified { evidence, .. } => Some(Some(evidence)),
                         DependencyDecision::Link(_)
                             if !current.spec.runtime_dependencies.observes() =>
                         {
@@ -1446,6 +1446,7 @@ struct CompilerPlan {
     runtime_link_contexts: Vec<ContentId>,
     runtime_private_outputs: BTreeSet<BuildPath>,
     runtime_projected_dirs: BTreeSet<BuildPath>,
+    incremental_tracked_files: BTreeSet<BuildPath>,
     runtime_private_roots: BTreeSet<BuildPath>,
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
@@ -2100,7 +2101,11 @@ impl CompilerPlan {
             self.resolve_live_link(native, request)?;
         }
         runtime_dependencies::restore_seed(self, Some(native), &replay.seed)?;
-        runtime_dependencies::resolve(self, Some(native), &replay.receipt)
+        let mut receipt = replay.receipt.clone();
+        // Replaying an approved result does not restore an incremental
+        // seed. Its original work-product proof was checked at publication.
+        receipt.incremental_guard = None;
+        runtime_dependencies::resolve(self, Some(native), &receipt)
     }
 
     fn bind_runtime_hardlinks(&mut self) -> Result<()> {
@@ -2231,6 +2236,7 @@ impl CompilerPlan {
             source_prefix_maps,
             verified_tree,
             compiler_projected_dirs,
+            compiler_tracked_files,
         } = inputs;
         let inputs = prepare_verified_inputs(mapped, native, verified_tree)?;
         let (toolchain, additional_identity, toolchain_coordinates) = {
@@ -2304,6 +2310,7 @@ impl CompilerPlan {
             runtime_link_contexts: Vec::new(),
             runtime_private_outputs: BTreeSet::new(),
             runtime_projected_dirs: compiler_projected_dirs,
+            incremental_tracked_files: compiler_tracked_files,
             runtime_private_roots: BTreeSet::new(),
             spec,
             inputs,
@@ -3325,6 +3332,7 @@ mod tests {
         };
         let mut current = plan.clone();
         let mut receipts = Vec::new();
+        let mut reuse_incremental = true;
         for _ in 0..max_attempts {
             let active = current.spec.input_trees();
             let leases = current
@@ -3342,16 +3350,25 @@ mod tests {
                 || Ok(()),
                 |_| {},
                 ObservationAttempt {
+                    reuse_incremental,
                     metadata_limit: 64 * 1024 * 1024,
                     linker: None,
                     approve: &mut |_, receipt, _| {
                         let decision = runtime_dependencies::resolve(&mut next, None, &receipt)?;
                         receipts.push(receipt);
-                        if let DependencyDecision::Verified(evidence) = decision {
-                            next.spec.resolve_dependencies(Some(evidence))?;
-                            Ok(true)
-                        } else {
-                            Ok(false)
+                        match decision {
+                            DependencyDecision::Verified {
+                                evidence,
+                                incremental_guard,
+                            } => {
+                                next.spec.resolve_dependencies(Some(evidence))?;
+                                Ok(Some(incremental_guard))
+                            }
+                            DependencyDecision::RetryCold => {
+                                reuse_incremental = false;
+                                Ok(None)
+                            }
+                            _ => Ok(None),
                         }
                     },
                 },
@@ -4050,7 +4067,8 @@ mod tests {
         if let Some(replay) = replay {
             runtime_dependencies::restore_seed(&mut replayed, None, &replay.seed)?;
             let decision = runtime_dependencies::resolve(&mut replayed, None, &replay.receipt)?;
-            let crate::build_runtime::wire::DependencyDecision::Verified(evidence) = decision
+            let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } =
+                decision
             else {
                 anyhow::bail!("relocated C++ runtime receipt is no longer valid");
             };
@@ -4344,7 +4362,7 @@ void payload(void) {
         );
         let replay = |mut current: CompilerPlan| -> Result<CompilerPlan> {
             for receipt in &receipts {
-                if let DependencyDecision::Verified(evidence) =
+                if let DependencyDecision::Verified { evidence, .. } =
                     runtime_dependencies::resolve(&mut current, None, receipt)?
                 {
                     current.spec.resolve_dependencies(Some(evidence))?;
@@ -4487,6 +4505,83 @@ void payload(void) {
     #[ignore = "requires nightly Rust and Linux Bubblewrap"]
     fn native_rust_incremental_split_link_preserves_generated_outputs() -> Result<()> {
         verify_native_incremental(true)
+    }
+
+    #[test]
+    #[ignore = "requires nightly Rust and Linux Bubblewrap"]
+    fn native_runtime_incremental_external_input_mutation() -> Result<()> {
+        let rustc = fixture_rustc()?;
+        let fixture = CompilerPlanFixture::new()?;
+        let cwd = tempfile::tempdir_in(fixture.root.path())?;
+        let cwd = cwd.path().canonicalize()?;
+        std::fs::create_dir(cwd.join("build"))?;
+        let payload = cwd.join("payload.bin");
+        let args = incremental_fixture_arguments(false);
+        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let source = r#"
+core::arch::global_asm!(concat!(".pushsection .rodata\n", ".incbin \"payload.bin\"\n", ".popsection"));
+pub fn value() -> u32 { 42 }
+"#;
+        let plan = || {
+            incremental_fixture_plan(&fixture, &cwd, &rustc, &args, &environment, source, false)
+                .map(|(plan, _)| plan)
+        };
+        let check_payload =
+            |result: &crate::build_runtime::CapturedExecution, expected: &[u8]| -> Result<()> {
+                let manifest = result
+                    .successful_result()
+                    .context("missing incremental archive")?;
+                for output in manifest.outputs.values() {
+                    if let Artifact::File { blob, .. } = output {
+                        let mut bytes = Vec::new();
+                        result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+                        if bytes.windows(expected.len()).any(|part| part == expected) {
+                            return Ok(());
+                        }
+                    }
+                }
+                anyhow::bail!("incremental output omitted the actual assembly payload")
+            };
+        std::fs::write(&payload, b"initial-incremental-assembly")?;
+        let first = plan()?;
+        let mut baseline = execute_fixture_plan(&first, &fixture.store, &cwd)?;
+        check_payload(&baseline, b"initial-incremental-assembly")?;
+        fixture
+            .rt
+            .block_on(baseline.retain_incremental(
+                &fixture.store,
+                Duration::from_secs(60),
+                Vec::new(),
+            ))?
+            .context("missing retained incremental successor")?;
+
+        std::fs::write(&payload, b"changed-incremental-assembly")?;
+        let second = plan()?;
+        assert_eq!(
+            first.spec.rust_incremental_family()?,
+            second.spec.rust_incremental_family()?
+        );
+        let policy = ExecutionPolicy {
+            platform: second.spec.platform,
+            bubblewrap: "/usr/bin/bwrap".into(),
+            scratch: cwd.clone(),
+            timeout: Duration::from_secs(60),
+            max_result_bytes: 64 * 1024 * 1024,
+            compiler_cgroup: None,
+        };
+        let (result, _, receipts) = execute_observed_fixture(&second, &fixture.store, &policy)?;
+        assert!(
+            receipts
+                .iter()
+                .any(|receipt| receipt.incremental_guard.is_some()),
+            "the warm session was never tried"
+        );
+        assert!(
+            !result.incremental_seed_used(),
+            "changed external input must invalidate the seed"
+        );
+        check_payload(&result, b"changed-incremental-assembly")?;
+        Ok(())
     }
 
     fn incremental_fixture_arguments(split_link: bool) -> [OsString; 8] {

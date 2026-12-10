@@ -952,6 +952,7 @@ impl ObservationSession {
             .into_inner()
             .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
         let receipt = RuntimeReceipt {
+            incremental_guard: None,
             observations: data.observations.into_iter().flatten().collect(),
             private_mounts: data.private_mounts,
         };

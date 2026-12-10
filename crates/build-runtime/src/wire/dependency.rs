@@ -246,7 +246,13 @@ pub struct DependencyDemand {
 pub enum DependencyDecision {
     Link(Box<CommandSpec>),
     Retry,
-    Verified(ContentId),
+    /// The observed compiler reused an incremental session whose prior
+    /// external dependency proof no longer matches this execution.
+    RetryCold,
+    Verified {
+        evidence: ContentId,
+        incremental_guard: ContentId,
+    },
 }
 
 /// Root recipe with the origin's authenticated decision.
@@ -315,7 +321,15 @@ impl DependencyResolution {
                     "runtime retry must change the attempt's immutable input closure"
                 );
             }
-            (DependencyRequest::Runtime(_), DependencyDecision::Verified(_)) => {
+            (DependencyRequest::Runtime(receipt), DependencyDecision::RetryCold) => {
+                ensure!(
+                    receipt.incremental_guard.is_some()
+                        && &self.root == previous
+                        && self.root.id == attempt_root,
+                    "cold retry requires a restored session and an unchanged attempt root"
+                );
+            }
+            (DependencyRequest::Runtime(_), DependencyDecision::Verified { .. }) => {
                 ensure!(
                     &self.root == previous && self.root.id == attempt_root,
                     "runtime approval requires one unchanged immutable attempt root"

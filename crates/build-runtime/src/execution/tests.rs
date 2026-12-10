@@ -2243,6 +2243,7 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
             || Ok(()),
             |_| {},
             ObservationAttempt {
+                reuse_incremental: true,
                 metadata_limit: 8 << 20,
                 linker: None,
                 approve: &mut |status, receipt, _| {
@@ -2257,7 +2258,8 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
                     )
                     .with_context(|| format!("actual receipt: {receipt:?}"))?;
                     decision = Some(validated);
-                    Ok(matches!(validated, Validation::Verified(_)))
+                    Ok(matches!(validated, Validation::Verified(_))
+                        .then_some(ContentId::of(b"test guard")))
                 },
             },
         )?;
@@ -2375,6 +2377,7 @@ printf 'complete' > /out/nested/object"#,
         || Ok(()),
         |_| {},
         ObservationAttempt {
+            reuse_incremental: true,
             metadata_limit: 64 << 20,
             linker: None,
             approve: &mut |status, receipt, _| {
@@ -2389,7 +2392,7 @@ printf 'complete' > /out/nested/object"#,
                     )?,
                     Validation::Verified(_)
                 ));
-                Ok(true)
+                Ok(Some(ContentId::of(b"test guard")))
             },
         },
     )?;
@@ -2478,6 +2481,7 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
             || Ok(()),
             |_| {},
             ObservationAttempt {
+                reuse_incremental: true,
                 metadata_limit: 8 << 20,
                 linker: None,
                 approve: &mut |status, receipt, _| {
@@ -2507,7 +2511,7 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
                         &std::collections::BTreeSet::new(),
                     )?;
                     assert_eq!(decision == Validation::Retry, missing);
-                    Ok(!missing)
+                    Ok((!missing).then_some(ContentId::of(b"test guard")))
                 },
             },
         )?;

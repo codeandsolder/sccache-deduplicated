@@ -3898,6 +3898,49 @@ fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> 
 }
 
 #[test]
+fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
+    use crate::{
+        BuildPath,
+        runtime_receipt::{ObservedPath, RuntimeObservation, RuntimeReceipt},
+        wire::{DependencyDecision, DependencyDemand, DependencyRequest, DependencyResolution},
+    };
+    let root = request()?.root;
+    let path = ObservedPath::new(b"/rustc".to_vec())?;
+    let mut receipt = RuntimeReceipt {
+        incremental_guard: Some(ContentId::of(b"retained external dependencies")),
+        private_mounts: BTreeMap::new(),
+        observations: vec![RuntimeObservation::Executed {
+            path: path.clone(),
+            image: path.clone(),
+            chain: vec![path],
+            interpreter: None,
+        }],
+    };
+    assert!(receipt.validate().is_err());
+    receipt.private_mounts.insert(
+        BuildPath::new(crate::RUST_INCREMENTAL_DIRECTORY.as_bytes().to_vec())?,
+        empty_root(),
+    );
+    receipt.validate()?;
+    let demand = |receipt| DependencyDemand {
+        sequence: 0,
+        request: DependencyRequest::Runtime(Box::new(receipt)),
+    };
+    let resolution = DependencyResolution {
+        root: root.clone(),
+        decision: DependencyDecision::RetryCold,
+    };
+    resolution.validate(&demand(receipt.clone()), &root, root.id)?;
+    receipt.incremental_guard = None;
+    assert!(
+        resolution
+            .validate(&demand(receipt), &root, root.id)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn runtime_publication_requires_a_complete_attempt_at_one_root() -> Result<()> {
     dependency_publication(true)
 }
@@ -4028,6 +4071,7 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
     let observation = |number: u32| -> Result<DependencyRequest> {
         let path = ObservedPath::new(format!("/attempt-{number}").into_bytes())?;
         Ok(DependencyRequest::Runtime(Box::new(RuntimeReceipt {
+            incremental_guard: None,
             private_mounts: BTreeMap::new(),
             observations: vec![RuntimeObservation::Executed {
                 path: path.clone(),
@@ -4062,7 +4106,10 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
     submit(request, decision, &refined, BTreeMap::new())?;
     submit(
         observation(2)?,
-        DependencyDecision::Verified(evidence),
+        DependencyDecision::Verified {
+            evidence,
+            incremental_guard: evidence,
+        },
         &refined,
         BTreeMap::new(),
     )?;
@@ -4278,6 +4325,7 @@ fn approve_runtime_attempt(
     };
     let path = ObservedPath::new(b"/cc".to_vec())?;
     let request = DependencyRequest::Runtime(Box::new(RuntimeReceipt {
+        incremental_guard: None,
         private_mounts: BTreeMap::new(),
         observations: vec![RuntimeObservation::Executed {
             path: path.clone(),
@@ -4289,7 +4337,13 @@ fn approve_runtime_attempt(
     let evidence = ContentId::of(b"origin-verified runtime dependency evidence");
     for (sequence, decision) in [
         (1, DependencyDecision::Retry),
-        (2, DependencyDecision::Verified(evidence)),
+        (
+            2,
+            DependencyDecision::Verified {
+                evidence,
+                incremental_guard: evidence,
+            },
+        ),
     ] {
         let demand = DependencyDemand {
             sequence,
@@ -4311,7 +4365,10 @@ fn approve_runtime_attempt(
         // result cannot be published yet. A retry at that already expanded
         // root is valid; a second no-progress retry is not.
         let invalid = if sequence == 1 {
-            DependencyDecision::Verified(evidence)
+            DependencyDecision::Verified {
+                evidence,
+                incremental_guard: evidence,
+            }
         } else {
             DependencyDecision::Retry
         };

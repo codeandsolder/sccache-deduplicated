@@ -40,7 +40,7 @@ impl DependencyState {
         self.requests
             .last()
             .and_then(|(_, resolution)| match &resolution.as_ref()?.decision {
-                DependencyDecision::Verified(evidence) => Some(*evidence),
+                DependencyDecision::Verified { evidence, .. } => Some(*evidence),
                 _ => None,
             })
     }
@@ -189,7 +189,10 @@ impl NativeSessions {
         action.inputs = inputs;
         action.prepared_placement = None;
         action.inputs_staged = false;
-        if matches!(supply.resolution.decision, DependencyDecision::Retry) {
+        if matches!(
+            supply.resolution.decision,
+            DependencyDecision::Retry | DependencyDecision::RetryCold
+        ) {
             link.attempt_root = action.request.root.id;
         }
         *previous = Some(supply.resolution);

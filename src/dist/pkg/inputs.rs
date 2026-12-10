@@ -47,6 +47,8 @@ pub struct CompilerInputs {
     files: BTreeMap<String, InputFile>,
     #[cfg(target_os = "linux")]
     compiler_projected_dirs: std::collections::BTreeSet<crate::build_runtime::BuildPath>,
+    #[cfg(target_os = "linux")]
+    compiler_tracked_files: std::collections::BTreeSet<crate::build_runtime::BuildPath>,
 }
 
 impl CompilerInputs {
@@ -56,6 +58,8 @@ impl CompilerInputs {
             files: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             compiler_projected_dirs: std::collections::BTreeSet::new(),
+            #[cfg(target_os = "linux")]
+            compiler_tracked_files: std::collections::BTreeSet::new(),
         }
     }
 
@@ -67,6 +71,18 @@ impl CompilerInputs {
     pub(crate) fn compiler_projected_directory(&mut self, path: &Path) -> Result<()> {
         let logical = crate::build_runtime::BuildPath::new(self.directory(path)?.into_bytes())?;
         self.compiler_projected_dirs.insert(logical);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn compiler_tracked_file(&mut self, path: &Path) -> Result<()> {
+        let (_, logical) = self.paths.file(path)?;
+        anyhow::ensure!(
+            self.files.contains_key(&logical),
+            "compiler-tracked file is not an admitted input"
+        );
+        self.compiler_tracked_files
+            .insert(crate::build_runtime::BuildPath::new(logical.into_bytes())?);
         Ok(())
     }
 
@@ -273,6 +289,7 @@ impl CompilerInputs {
             source_prefix_maps: None,
             verified_tree: None,
             compiler_projected_dirs: self.compiler_projected_dirs,
+            compiler_tracked_files: self.compiler_tracked_files,
         })
     }
 }

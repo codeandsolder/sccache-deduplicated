@@ -1001,6 +1001,7 @@ mod tests {
             },
         );
         Ok(RuntimeReceipt {
+            incremental_guard: None,
             observations,
             private_mounts: BTreeMap::new(),
         })

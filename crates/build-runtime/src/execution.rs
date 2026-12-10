@@ -6,8 +6,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs::File,
-    io::{Read, Seek, SeekFrom},
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom, Write},
     os::{
         fd::AsRawFd,
         unix::{ffi::OsStrExt, fs::MetadataExt, process::ExitStatusExt},
@@ -131,6 +131,16 @@ impl CapturedExecution {
                 last_space: None,
                 progress: &mut progress,
             };
+            if let Some(guard) = workspace.guard {
+                // Capture an origin-approved dependency proof with the
+                // work products, but never let rustc see the proof file.
+                let path = workspace.tree.root().join(INCREMENTAL_GUARD_FILE);
+                let mut file = fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(path)?;
+                file.write_all(guard.as_bytes())?;
+            }
             let lease =
                 store.capture_tree_checked(workspace.tree.root(), &mut || control.check())?;
             // The capture checked its deadline immediately before publishing.
@@ -427,6 +437,27 @@ impl GeneratedBaseline {
     }
 }
 
+// The proof travels with the CAS tree, including cross-worker seed
+// replication. It is never mounted into rustc's private directory.
+const INCREMENTAL_GUARD_FILE: &str = ".sccache-runtime-guard-v1";
+
+fn incremental_guard(seed: &TreeLease) -> Result<Option<ContentId>> {
+    let Some(entry) = seed
+        .manifest()
+        .entries
+        .get(INCREMENTAL_GUARD_FILE.as_bytes())
+    else {
+        return Ok(None);
+    };
+    let crate::TreeEntry::File { blob, .. } = entry else {
+        anyhow::bail!("invalid retained incremental guard");
+    };
+    ensure!(blob.size == 32, "invalid retained incremental guard length");
+    let mut bytes = [0; 32];
+    seed.open_blob(blob.id)?.read_exact(&mut bytes)?;
+    Ok(Some(ContentId(bytes)))
+}
+
 struct IncrementalWorkspace {
     tree: crate::MaterializedTree,
     #[cfg(all(
@@ -439,6 +470,7 @@ struct IncrementalWorkspace {
     identity: crate::incremental::IncrementalIdentity,
     generation: u64,
     seeded: bool,
+    guard: Option<ContentId>,
 }
 
 impl IncrementalWorkspace {
@@ -447,6 +479,7 @@ impl IncrementalWorkspace {
         store: &NativeStore,
         scratch: &Path,
         root: &TreeLease,
+        reuse_incremental: bool,
         check: &mut Checkpoint<'_>,
     ) -> Result<Option<Self>> {
         let Some(identity) = spec.rust_incremental_identity()? else {
@@ -463,12 +496,29 @@ impl IncrementalWorkspace {
         let directory = tempfile::Builder::new()
             .prefix("build-mutable-rust-incremental-")
             .tempdir_in(scratch)?;
-        let seed = match store.incremental_seed(identity) {
-            Ok(seed) => seed,
-            Err(error) => {
-                log::warn!("incremental candidate lookup failed: {error:#}");
-                None
+        let seed = if reuse_incremental {
+            match store.incremental_seed(identity) {
+                Ok(seed) => seed,
+                Err(error) => {
+                    log::warn!("incremental candidate lookup failed: {error:#}");
+                    None
+                }
             }
+        } else {
+            None
+        };
+        let (seed, guard) = match seed {
+            Some(seed) => match incremental_guard(&seed) {
+                Ok(guard) if !spec.runtime_dependencies.observes() || guard.is_some() => {
+                    (Some(seed), guard)
+                }
+                Ok(_) => (None, None),
+                Err(error) => {
+                    log::warn!("incremental candidate proof unavailable: {error:#}");
+                    (None, None)
+                }
+            },
+            None => (None, None),
         };
         let restored = seed
             .as_ref()
@@ -498,7 +548,7 @@ impl IncrementalWorkspace {
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let initial_manifest = if seeded {
+        let mut initial_manifest = if seeded {
             seed.as_ref()
                 .context("missing restored incremental seed")?
                 .manifest()
@@ -510,6 +560,17 @@ impl IncrementalWorkspace {
             }
         };
         tree.mark_writable(Path::new(""));
+        if seeded && guard.is_some() {
+            fs::remove_file(tree.root().join(INCREMENTAL_GUARD_FILE))?;
+            #[cfg(all(
+                feature = "normalized-discovery",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            initial_manifest
+                .entries
+                .remove(INCREMENTAL_GUARD_FILE.as_bytes());
+        }
         Ok(Some(Self {
             tree,
             #[cfg(all(
@@ -522,6 +583,11 @@ impl IncrementalWorkspace {
             identity,
             generation,
             seeded,
+            guard: if seeded && spec.runtime_dependencies.observes() {
+                guard
+            } else {
+                None
+            },
         }))
     }
 }
@@ -889,6 +955,7 @@ impl PreparedBuild {
         store: &NativeStore,
         scratch: &Path,
         inputs: &[Arc<TreeLease>],
+        reuse_incremental: bool,
         check: &mut Checkpoint<'_>,
     ) -> Result<Self> {
         check()?;
@@ -921,7 +988,8 @@ impl PreparedBuild {
         ]) {
             require_directory(&root, host_path(&path[1..]))?;
         }
-        let incremental = IncrementalWorkspace::prepare(spec, store, scratch, &root, check)?;
+        let incremental =
+            IncrementalWorkspace::prepare(spec, store, scratch, &root, reuse_incremental, check)?;
         // The relay is a worker-side implementation detail. Derive the
         // incremental family from the original logical command, then lower
         // the actual relay argv using the same response-file machinery.
@@ -1585,12 +1653,13 @@ enum ExecutionMode<'a, 'b> {
 ))]
 pub struct ObservationAttempt<'a, 'b> {
     pub metadata_limit: u64,
+    pub reuse_incremental: bool,
     pub linker: Option<&'a mut LiveLinker<'b>>,
     pub approve: &'a mut dyn FnMut(
         ExitStatus,
         crate::runtime_receipt::RuntimeReceipt,
         &mut Checkpoint<'_>,
-    ) -> Result<bool>,
+    ) -> Result<Option<ContentId>>,
 }
 
 /// Run a provisional observed attempt and capture only approved outputs.
@@ -1666,7 +1735,7 @@ fn run_observed_process(
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn run_observed_attempt(
-    build: &PreparedBuild,
+    build: &mut PreparedBuild,
     store: &NativeStore,
     stdin: Stdio,
     policy: &ExecutionPolicy,
@@ -1681,8 +1750,12 @@ fn run_observed_attempt(
             incremental.initial_manifest.clone(),
         );
     }
+    // Reserve room for the guard in addition to the traced evidence.
     let session = crate::discovery::runtime::ObservationSession::with_private_mounts(
-        attempt.metadata_limit,
+        attempt
+            .metadata_limit
+            .checked_sub(33)
+            .context("runtime receipt limit too small")?,
         private_mounts,
     )?;
     let result = if let Some(linker) = attempt.linker {
@@ -1738,8 +1811,15 @@ fn run_observed_attempt(
             check,
         )?
     };
-    let receipt = session.finish()?;
-    if (attempt.approve)(result.status, receipt, check)? {
+    let mut receipt = session.finish()?;
+    receipt.incremental_guard = build
+        .incremental
+        .as_ref()
+        .and_then(|workspace| workspace.guard);
+    if let Some(guard) = (attempt.approve)(result.status, receipt, check)? {
+        if let Some(workspace) = &mut build.incremental {
+            workspace.guard = Some(guard);
+        }
         Ok(Some(result))
     } else {
         Ok(None)
@@ -1818,7 +1898,23 @@ fn execute_inner(
     };
     let mut check = || control.check();
     check()?;
-    let mut build = PreparedBuild::prepare(spec, store, &policy.scratch, inputs, &mut check)?;
+    let reuse_incremental = match &mode {
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        ExecutionMode::Observed(attempt) => attempt.reuse_incremental,
+        _ => true,
+    };
+    let mut build = PreparedBuild::prepare(
+        spec,
+        store,
+        &policy.scratch,
+        inputs,
+        reuse_incremental,
+        &mut check,
+    )?;
     check()?;
     let mut early = early
         .filter(|observer| !observer.outputs.is_empty())
@@ -1867,8 +1963,9 @@ fn execute_inner(
                 early.is_none(),
                 "unvalidated execution cannot publish early artifacts"
             );
-            let Some(result) =
-                run_observed_attempt(&build, store, stdin, policy, deadline, attempt, &mut check)?
+            let Some(result) = run_observed_attempt(
+                &mut build, store, stdin, policy, deadline, attempt, &mut check,
+            )?
             else {
                 return Ok(None);
             };

@@ -1011,7 +1011,7 @@ impl NativeCacheClient {
                     request: crate::build_runtime::wire::DependencyRequest::Replay(replay),
                 };
                 let resolution = inputs.resolve_dependency(&demand)?;
-                let DependencyDecision::Verified(evidence) = resolution.decision else {
+                let DependencyDecision::Verified { evidence, .. } = resolution.decision else {
                     return Ok(false);
                 };
                 spec.root = resolution.root;

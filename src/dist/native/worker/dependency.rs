@@ -28,6 +28,7 @@ pub(super) struct DependencyExecution<'a> {
     attempt_root: TreeId,
     leases: Vec<Arc<TreeLease>>,
     requests: Vec<DependencyRequest>,
+    reuse_incremental: bool,
 }
 
 impl<'a> DependencyExecution<'a> {
@@ -50,6 +51,7 @@ impl<'a> DependencyExecution<'a> {
             attempt_root: context.spec.root.id,
             leases: inputs.to_vec(),
             requests: Vec::new(),
+            reuse_incremental: true,
         })
     }
 
@@ -60,7 +62,10 @@ impl<'a> DependencyExecution<'a> {
         };
         let resolution = crate::http_client::io_runtime()?.block_on(self.request(&demand))?;
         self.root = resolution.root;
-        if matches!(resolution.decision, DependencyDecision::Retry) {
+        if matches!(
+            resolution.decision,
+            DependencyDecision::Retry | DependencyDecision::RetryCold
+        ) {
             self.attempt_root = self.root.id;
         }
         self.requests.push(demand.request);
@@ -290,6 +295,7 @@ impl<'a> DependencyExecution<'a> {
         let deadline = self.deadline;
         let check = self.check;
         let metadata_limit = self.client.metadata_limit;
+        let reuse_incremental = self.reuse_incremental;
         let state = RefCell::new(self);
         let evidence = Cell::new(None);
         let mut resolve = |request: &LinkRequest,
@@ -312,14 +318,21 @@ impl<'a> DependencyExecution<'a> {
         let mut approve =
             |_: ExitStatus, receipt: RuntimeReceipt, checkpoint: &mut Checkpoint<'_>| {
                 checkpoint()?;
-                match state
+                let decision = state
                     .borrow_mut()
-                    .resolve(DependencyRequest::Runtime(Box::new(receipt)))?
-                {
-                    DependencyDecision::Retry => Ok(false),
-                    DependencyDecision::Verified(id) => {
+                    .resolve(DependencyRequest::Runtime(Box::new(receipt)))?;
+                match decision {
+                    DependencyDecision::Retry => Ok(None),
+                    DependencyDecision::RetryCold => {
+                        state.borrow_mut().reuse_incremental = false;
+                        Ok(None)
+                    }
+                    DependencyDecision::Verified {
+                        evidence: id,
+                        incremental_guard,
+                    } => {
                         evidence.set(Some(id));
-                        Ok(true)
+                        Ok(Some(incremental_guard))
                     }
                     DependencyDecision::Link(_) => {
                         anyhow::bail!("runtime receipt received a linker decision")
@@ -341,6 +354,7 @@ impl<'a> DependencyExecution<'a> {
             },
             phase,
             ObservationAttempt {
+                reuse_incremental,
                 metadata_limit,
                 linker: linker.as_mut(),
                 approve: &mut approve,

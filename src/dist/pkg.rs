@@ -60,6 +60,7 @@ pub struct NativeInputPlan {
     /// The compiler qualified exactly this source tree in its projected namespace.
     pub verified_tree: Option<crate::build_runtime::TreeId>,
     pub compiler_projected_dirs: std::collections::BTreeSet<crate::build_runtime::BuildPath>,
+    pub compiler_tracked_files: std::collections::BTreeSet<crate::build_runtime::BuildPath>,
 }
 
 #[cfg(all(
