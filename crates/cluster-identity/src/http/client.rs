@@ -979,6 +979,41 @@ mod worker_tests {
         Ok(())
     }
 
+    async fn verify_rejected_route_credentials(
+        scheduler: &TlsCredentials,
+        ca: &X509,
+        worker_id: PeerId,
+        scheduler_id: PeerId,
+        first_addr: SocketAddr,
+        second_addr: SocketAddr,
+    ) -> Result<()> {
+        let wrong_peer = ClusterHttpClient::new(scheduler, scheduler_id, Role::Node, second_addr)?;
+        assert!(
+            wrong_peer
+                .request(http::Method::GET, "/probe")?
+                .send()
+                .await
+                .is_err()
+        );
+        let anonymous = ClusterHttpClient::with_trust(
+            Trust::Bootstrap(ca),
+            worker_id,
+            Role::Node,
+            first_addr,
+            None,
+        )?;
+        assert!(
+            anonymous
+                .request(http::Method::GET, "/probe")?
+                .send()
+                .await
+                .is_err()
+        );
+        drop(wrong_peer);
+        drop(anonymous);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn one_worker_identity_authenticates_on_two_routes_and_across_renewal() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -1044,28 +1079,15 @@ mod worker_tests {
                 .request(http::Method::GET, "//foreign.invalid/")
                 .is_err()
         );
-        let wrong_peer = ClusterHttpClient::new(&scheduler, scheduler_id, Role::Node, second_addr)?;
-        assert!(
-            wrong_peer
-                .request(http::Method::GET, "/probe")?
-                .send()
-                .await
-                .is_err()
-        );
-        let anonymous = ClusterHttpClient::with_trust(
-            Trust::Bootstrap(&ca),
+        verify_rejected_route_credentials(
+            &scheduler,
+            &ca,
             worker_id,
-            Role::Node,
+            scheduler_id,
             first_addr,
-            None,
-        )?;
-        assert!(
-            anonymous
-                .request(http::Method::GET, "/probe")?
-                .send()
-                .await
-                .is_err()
-        );
+            second_addr,
+        )
+        .await?;
         let wrong_role = ClusterHttpClient::new(&renewed, worker_id, Role::Node, first_addr)?;
         assert_eq!(
             wrong_role
@@ -1079,8 +1101,6 @@ mod worker_tests {
         second_task.abort();
         drop(tls);
         drop(second_path);
-        drop(wrong_peer);
-        drop(anonymous);
         Ok(())
     }
 }
