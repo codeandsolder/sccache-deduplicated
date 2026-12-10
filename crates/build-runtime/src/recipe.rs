@@ -32,11 +32,13 @@ pub enum TreeLayerKind {
 
 impl TreeLayerKind {
     /// Runtime discovery can refine these layers between whole attempts.
+    #[must_use = "runtime layers may be refined between attempts"]
     pub const fn is_runtime(self) -> bool {
         !matches!(self, Self::Immutable)
     }
 
     /// Regular entries are provisional directory-membership witnesses.
+    #[must_use = "membership witnesses require materialization before lookup"]
     pub const fn is_membership(self) -> bool {
         matches!(self, Self::RuntimeMembership)
     }
