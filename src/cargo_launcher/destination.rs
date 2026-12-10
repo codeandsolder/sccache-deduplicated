@@ -51,8 +51,16 @@ enum CargoMessage {
     BuildFinished {
         success: bool,
     },
+    CompilerMessage {
+        message: Diagnostic,
+    },
     #[serde(other)]
     Other,
+}
+
+#[derive(Debug, Deserialize)]
+struct Diagnostic {
+    rendered: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -366,6 +374,11 @@ fn record(root: &Path, mut args: Vec<OsString>) -> Result<i32> {
                     }
                 }
                 CargoMessage::BuildFinished { success: built } => success = built,
+                CargoMessage::CompilerMessage { message } => {
+                    if let Some(rendered) = message.rendered {
+                        io::stderr().write_all(rendered.as_bytes())?;
+                    }
+                }
                 _ => {}
             }
         }
