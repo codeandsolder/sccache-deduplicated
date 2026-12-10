@@ -9,7 +9,7 @@ use std::{
 use crate::remote_ingress::RemoteInputOffer;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bincode::Options;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::{
     ActionKey, BlobRef, ContentId, NativeStore, OwnerCompilePermit, OwnerMissEvidence,
@@ -325,6 +325,7 @@ struct Backfill {
     blob: BlobRef,
     requester: crate::PeerId,
     state: Mutex<BackfillState>,
+    changes: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -452,6 +453,7 @@ struct Session {
     hit_action: Option<ActionKey>,
     capacity: Option<OwnedSemaphorePermit>,
     admission_owner: Option<crate::PeerId>,
+    admission_wait: Option<crate::FlightObservation>,
     recompute_identity: Option<ContentId>,
     replica_offered: bool,
     allocating: Option<Arc<AllocationIntent>>,
@@ -460,6 +462,7 @@ struct Session {
     publisher: Publisher,
     kind: Kind,
     phase: Phase,
+    changes: watch::Sender<()>,
 }
 
 impl Session {
@@ -500,6 +503,7 @@ impl Drop for AllocationClaim {
                 .is_some_and(|current| Arc::ptr_eq(current, &self.intent))
         {
             state.allocating = None;
+            state.changes.send_replace(());
         }
     }
 }
@@ -553,7 +557,6 @@ impl ScheduleReservation {
                 && matches!(state.phase, Phase::Pending(_)),
             "native allocation cancelled before acknowledgement"
         );
-        state.allocating = None;
         if let ScheduleReply::Assigned(allocation) = &reply {
             ensure!(
                 self.recompute
@@ -573,7 +576,9 @@ impl ScheduleReservation {
                 job: allocation.job,
             };
         }
+        state.allocating = None;
         state.expires = Instant::now() + self.idle_timeout;
+        state.changes.send_replace(());
         drop(state);
         Ok(reply)
     }
@@ -816,6 +821,22 @@ impl NativeSessions {
             .ok_or_else(|| NativeLeaseRejected::Expired.into())
     }
 
+    /// Check the authenticated node that admitted an action, independently of
+    /// the delegated executor. Tickets are not bearer authority.
+    ///
+    /// # Errors
+    /// Returns an error when the ticket is missing or belongs to another node.
+    pub fn check_action_origin(&self, ticket: Ticket, owner: crate::PeerId) -> Result<()> {
+        let session = self.get(ticket)?;
+        let state = Self::lock(&session)?;
+        ensure!(
+            state.kind == Kind::Action && state.admission_owner == Some(owner),
+            NativeLeaseRejected::Unauthorized
+        );
+        drop(state);
+        Ok(())
+    }
+
     fn register(
         &self,
         kind: Kind,
@@ -845,6 +866,7 @@ impl NativeSessions {
                 hit_action,
                 capacity: Some(capacity),
                 admission_owner,
+                admission_wait: None,
                 recompute_identity: None,
                 replica_offered: false,
                 allocating: None,
@@ -861,6 +883,7 @@ impl NativeSessions {
                 publisher,
                 kind,
                 phase,
+                changes: watch::channel(()).0,
             })),
         );
         drop(sessions);
@@ -975,9 +998,12 @@ impl NativeSessions {
                     if state.expires <= now
                         && state.allocating.is_none()
                         && !matches!(state.phase, Phase::Publishing(_))
+                        && !(matches!(state.phase, Phase::Admitting(Some(_)))
+                            && state.admission_wait.is_some())
                     {
                         state.capacity.take();
                         expired.push(std::mem::replace(&mut state.phase, Phase::Failed));
+                        state.changes.send_replace(());
                         false
                     } else {
                         true
@@ -988,6 +1014,7 @@ impl NativeSessions {
                     let mut state = error.into_inner();
                     state.capacity.take();
                     expired.push(std::mem::replace(&mut state.phase, Phase::Failed));
+                    state.changes.send_replace(());
                     false
                 }
             });
@@ -1021,6 +1048,7 @@ impl NativeSessions {
             let mut pending = flight.lock()?;
             if pending.claim.as_ref().is_some_and(|claim| !claim.live(now)) {
                 pending.claim = None;
+                flight.changes.send_replace(());
             }
         }
         Ok(())
@@ -1242,8 +1270,7 @@ impl NativeSessions {
         requester: crate::PeerId,
         selection: DeliverySelection,
     ) -> Result<SchedulePreparation> {
-        let declaration =
-            crate::identity::typed_digest(b"sccache-native-allocation-declaration-v1\0", request)?;
+        let declaration = request.declaration_digest()?;
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         if !matches!(state.phase, Phase::Publishing(_)) {
@@ -1344,6 +1371,51 @@ impl NativeSessions {
         Ok(())
     }
 
+    /// Wait for the scheduler's exact assignment transaction to finish.
+    /// A rejected or superseded delegation never authorizes compilation.
+    /// # Errors
+    /// The ticket, publisher or immutable declaration is invalid.
+    pub async fn wait_execution(
+        &self,
+        watch: crate::wire::DelegationWatch,
+        peer: crate::PeerId,
+    ) -> Result<()> {
+        let publisher = Publisher::Worker {
+            peer,
+            job: watch.job,
+        };
+        loop {
+            let mut changes = {
+                let session = self.get(watch.ticket)?;
+                let mut state = Self::lock(&session)?;
+                let Phase::Pending(pending) = &state.phase else {
+                    bail!("native action no longer pending");
+                };
+                if let Some(intent) = &state.allocating {
+                    ensure!(
+                        intent.declaration == watch.declaration,
+                        "execution declaration differs from admission"
+                    );
+                    let changes = state.changes.subscribe();
+                    drop(state);
+                    changes
+                } else {
+                    let declaration = pending.request.declaration_digest()?;
+                    ensure!(
+                        declaration == watch.declaration,
+                        "execution declaration differs from admission"
+                    );
+                    self.authorize(&mut state, publisher)?;
+                    return Ok(());
+                }
+            };
+            changes
+                .changed()
+                .await
+                .map_err(|_| NativeLeaseRejected::Expired)?;
+        }
+    }
+
     /// Renew a live compilation lease from its authenticated publisher.
     ///
     /// # Errors
@@ -1420,6 +1492,7 @@ impl NativeSessions {
                 } else {
                     action.result = Some(manifest);
                     action.early.changed();
+                    state.changes.send_replace(());
                 }
             }
             Phase::Publishing(Some(previous)) => ensure!(
@@ -1829,6 +1902,7 @@ impl NativeSessions {
                 Err(error)
             }
         };
+        state.changes.send_replace(());
         drop(state);
         reply
     }
@@ -1929,6 +2003,103 @@ impl NativeSessions {
             Phase::Admitting(_) => bail!("native admission is not complete"),
             Phase::Failed => NativeStatus::Failed,
         })
+    }
+
+    /// Wait for negotiated metadata or durable publication without polling.
+    /// The watch is read-only and does not renew or retain the ticket. Normal
+    /// lease renewal remains the responsibility of the action owner.
+    /// # Errors
+    /// The ticket is invalid, expired or cannot refer to an action result.
+    pub async fn watch_publication(
+        &self,
+        ticket: Ticket,
+        preview: bool,
+    ) -> Result<crate::wire::PublicationState> {
+        use crate::wire::PublicationState;
+        loop {
+            let mut changes = {
+                let session = self.get(ticket)?;
+                let state = Self::lock(&session)?;
+                ensure!(state.kind == Kind::Action, "native ticket is not an action");
+                ensure!(
+                    state.allocating.is_some()
+                        || matches!(state.phase, Phase::Publishing(_))
+                        || state.expires > Instant::now(),
+                    NativeLeaseRejected::Expired
+                );
+                match &state.phase {
+                    Phase::Ready(Ready::Result(lease)) => {
+                        ensure!(lease.valid(), NativeLeaseRejected::Expired);
+                        return Ok(PublicationState::Ready);
+                    }
+                    Phase::Failed => return Ok(PublicationState::Failed),
+                    Phase::Pending(_) | Phase::Publishing(_)
+                        if preview && state.negotiated_result().is_some() =>
+                    {
+                        return Ok(PublicationState::Negotiated);
+                    }
+                    Phase::Pending(_) | Phase::Publishing(_) => {
+                        let changes = state.changes.subscribe();
+                        drop(state);
+                        changes
+                    }
+                    _ => bail!("native ticket has no action result"),
+                }
+            };
+            // Release both the mutex and the session Arc before waiting, so
+            // this observer cannot keep an expired session or its pins alive.
+            changes
+                .changed()
+                .await
+                .map_err(|_| NativeLeaseRejected::Expired)?;
+        }
+    }
+
+    /// Wait until an exact delegated action no longer owns its worker receipt.
+    /// A failed action still owns its diagnostics; publication, failure and
+    /// worker completion are not a release. Observing does not renew the lease.
+    /// # Errors
+    /// Session access is poisoned or otherwise unavailable.
+    pub async fn wait_receipt_release(
+        &self,
+        claim: crate::wire::ReceiptClaim,
+        worker: crate::PeerId,
+    ) -> Result<()> {
+        let owner = Publisher::Worker {
+            peer: worker,
+            job: claim.job,
+        };
+        loop {
+            let mut changes = {
+                let session = match self.get(claim.ticket) {
+                    Ok(session) => session,
+                    Err(error)
+                        if error.downcast_ref::<NativeLeaseRejected>()
+                            == Some(&NativeLeaseRejected::Expired) =>
+                    {
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                let state = Self::lock(&session)?;
+                if state.kind != Kind::Action
+                    || (state.allocating.is_none()
+                        && (state.publisher != owner
+                            || (state.expires <= Instant::now()
+                                && !matches!(state.phase, Phase::Publishing(_)))))
+                {
+                    return Ok(());
+                }
+                // A failed assignment can finish before the allocation reply
+                // arrives. Wait for that exact scheduling intent to resolve.
+                let changes = state.changes.subscribe();
+                drop(state);
+                changes
+            };
+            if changes.changed().await.is_err() {
+                return Ok(());
+            }
+        }
     }
 
     /// Authorize exact content delivery under a live result or input-tree
@@ -2057,6 +2228,7 @@ impl NativeSessions {
                     blob,
                     requester,
                     state: Mutex::default(),
+                    changes: watch::channel(()).0,
                 });
                 flights.insert(key, Arc::downgrade(&flight));
                 flight
@@ -2064,6 +2236,7 @@ impl NativeSessions {
             action.demands.insert(blob.id, (tree, flight));
         }
         drop(flights);
+        state.changes.send_replace(());
         drop(state);
         Ok(())
     }
@@ -2096,6 +2269,7 @@ impl NativeSessions {
             let mut flight_state = flight.lock()?;
             flight_state.complete = true;
             flight_state.claim = None;
+            flight.changes.send_replace(());
             drop(flight_state);
         }
         drop(state);
@@ -2122,17 +2296,23 @@ impl NativeSessions {
                     .is_some_and(|claim| claim.ticket == ticket)
                 {
                     pending.claim = None;
+                    flight.changes.send_replace(());
                 }
             }
             action.demands.clear();
             action.unavailable.clear();
             action.inputs_staged = true;
+            state.changes.send_replace(());
         }
         drop(state);
         Ok(())
     }
 
     fn authorize_origin(&self, state: &mut Session, sender: crate::PeerId) -> Result<()> {
+        ensure!(
+            state.admission_owner.is_none_or(|owner| owner == sender),
+            NativeLeaseRejected::Unauthorized
+        );
         self.authorize_reader(state, Publisher::Client)?;
         if let Some(allocation) = &state.allocation {
             ensure!(
@@ -2172,6 +2352,7 @@ impl NativeSessions {
             let mut pending = flight.lock()?;
             if pending.claim.as_ref().is_some_and(|claim| !claim.live(now)) {
                 pending.claim = None;
+                flight.changes.send_replace(());
             }
             if pending.complete {
                 continue;
@@ -2271,6 +2452,57 @@ impl NativeSessions {
             input: demand,
             offer: Box::new(routed),
         })
+    }
+
+    fn input_observers(&self, ticket: Ticket) -> Result<Vec<watch::Receiver<()>>> {
+        let session = self.get(ticket)?;
+        let state = Self::lock(&session)?;
+        let mut observers = vec![state.changes.subscribe()];
+        if let Phase::Pending(pending) = &state.phase {
+            observers.extend(
+                pending
+                    .demands
+                    .values()
+                    .map(|(_, flight)| flight.changes.subscribe()),
+            );
+        }
+        drop(state);
+        Ok(observers)
+    }
+
+    /// Wait for a sender-bound input offer or for staging to complete. The
+    /// subscription precedes selection so demand changes, claim release, and
+    /// session closure cannot be lost between the state check and the wait.
+    /// # Errors
+    /// Invalid origin, expired action, or worker ingress failure.
+    pub async fn wait_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputPoll> {
+        use std::{
+            future::{Future, poll_fn},
+            task::Poll,
+        };
+        loop {
+            let mut observers = self.input_observers(ticket)?;
+            let result = self.poll_input(ticket, sender).await?;
+            if !matches!(result, InputPoll::Waiting) {
+                return Ok(result);
+            }
+            // Do not retain the session or shared claim while waiting.
+            let mut changes = observers
+                .iter_mut()
+                .map(|observer| Box::pin(observer.changed()))
+                .collect::<Vec<_>>();
+            poll_fn(|cx| {
+                if changes
+                    .iter_mut()
+                    .any(|change| change.as_mut().poll(cx).is_ready())
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
     }
 
     /// Commit the verified upload on its receiving worker. Replays are
@@ -2402,6 +2634,7 @@ impl NativeSessions {
             .is_some_and(|claim| claim.ticket == ticket)
         {
             pending.claim = None;
+            flight.changes.send_replace(());
         }
         action.unavailable.insert((declined, blob.id));
         if let Some((&alternate, _)) = action.inputs.iter().find(|(id, input)| {
@@ -2411,6 +2644,7 @@ impl NativeSessions {
             *tree = alternate;
         }
         drop(pending);
+        state.changes.send_replace(());
         drop(state);
         Ok(())
     }
@@ -2454,7 +2688,10 @@ impl NativeSessions {
             .copied()
             .try_fold(0_u64, u64::checked_add)
             .context("result size overflow")?;
-        let bytes = observation.direct_bytes;
+        let bytes = observation
+            .direct_bytes
+            .checked_add(observation.local_bytes)
+            .context("delivery size overflow")?;
         ensure!(
             bytes <= observation.selected_bytes
                 && observation.selected_bytes == selected_size
@@ -2512,7 +2749,9 @@ impl NativeSessions {
             state.expires = Instant::now();
             state.allocating = None;
             state.capacity.take();
-            std::mem::replace(&mut state.phase, Phase::Failed)
+            let previous = std::mem::replace(&mut state.phase, Phase::Failed);
+            state.changes.send_replace(());
+            previous
         };
         let removed = self.sessions()?.remove(&ticket);
         drop(removed);
@@ -2533,6 +2772,7 @@ impl NativeSessions {
             "native action already publishing or committed"
         );
         let previous = std::mem::replace(&mut state.phase, Phase::Failed);
+        state.changes.send_replace(());
         drop(state);
         drop(previous);
         Ok(())
