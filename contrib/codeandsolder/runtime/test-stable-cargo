@@ -314,8 +314,9 @@ done
 cat > "$execution/a/tests/witness.rs" <<'RUST'
 #[test]
 fn executable_is_ours() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_retention-execution-witness"))
-        .output().unwrap();
+    let binary = env!("CARGO_BIN_EXE_retention-execution-witness");
+    assert!(binary.starts_with("/tmp/sccache-cargo/lease-primary/final/"));
+    let output = std::process::Command::new(binary).output().unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout, b"a\n");
 }
@@ -373,7 +374,7 @@ for action in run test; do
     if [[ $action == run ]]; then
         test "$(tail -1 "$root/execution-run.log")" = a
         observed=$(cat "$execution/a/runner.ready")
-        [[ $observed != "$execution/target/"* ]]
+        [[ $observed == /tmp/sccache-cargo/lease-primary/final/* ]]
     else
         rg -Fq 'test result: ok. 1 passed' "$root/execution-test.log"
     fi

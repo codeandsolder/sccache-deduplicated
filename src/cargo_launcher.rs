@@ -487,11 +487,10 @@ fn exit_code(status: ExitStatus) -> Result<i32> {
 /// Keep an ordinary private filesystem target alive until the runner and all
 /// descendants exit, without mounting an intermediate filesystem for callers
 /// that deliberately retain their compiler outputs.
-fn run_retained(args: Vec<OsString>, executing: bool) -> Result<i32> {
+fn run_retained(args: Vec<OsString>, executing: bool, layout: ScratchLayout) -> Result<i32> {
     if !executing {
         return Err(execution_command(args, None, None)?.exec()).context("execute upstream Cargo");
     }
-    let layout = ScratchLayout::Unique;
     let mut scratch = ScratchLease::create(&scratch_base(layout)?, layout)?;
     let target = scratch.path.join("final");
     let result = execute_leased(&scratch, execution_command(args, None, Some(&target))?);
@@ -511,19 +510,20 @@ fn execute_leased(scratch: &ScratchLease, command: Command) -> Result<i32> {
 fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
     let executing = runtime_profile::ExecutionTarget::select(&args)?.is_some();
     let Some(layout) = layout else {
-        return run_retained(args, executing);
+        return run_retained(args, executing, ScratchLayout::Unique);
     };
     #[cfg(feature = "dist-client")]
     {
-        if env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
-            // Keep the caller's retention root, partitioned by workspace.
-            return run_retained(args, executing);
-        }
         if matches!(layout, ScratchLayout::RuntimePrimary) {
             ensure!(
                 Path::new("/run/sccache-runtime-session").is_file(),
                 "primary Cargo launcher requires an exclusive managed runtime"
             );
+        }
+        if env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
+            // Keep the caller's retention root, partitioned by workspace.
+            // The exclusive runtime still owns a stable private final path.
+            return run_retained(args, executing, layout);
         }
         with_build_namespace(layout, |namespace| {
             namespace.content()?;

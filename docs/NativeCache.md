@@ -1848,7 +1848,10 @@ and remain responsible for their own additional output configuration.
 Final target aliases are caller-owned mutable publication paths, not runtime
 inputs. For built-in `cargo run`, `cargo test` and `cargo bench` that
 execute their artifacts, the managed launcher selects a private final target
-and keeps it alive until all execution descendants exit. Cargo itself still
+and keeps it alive until all execution descendants exit. The exclusive
+runtime uses a stable private final path even with caller-retained
+intermediates, preserving literal CARGO_BIN_EXE paths across sessions.
+Cargo itself still
 selects and invokes the configured runner; application/test arguments are
 unchanged. This prevents a different workspace from replacing a final
 executable while the runner is waiting to open it. An explicit retained
