@@ -21,7 +21,7 @@ use crate::{
         DescriptorDigestProvider, ExecutionRoot, ExecutionSpec, InvocationDigests,
         MAX_DESCRIPTOR_DIGEST_BATCH, MappedTree, OutputKind, OutputSpec, PreparedTree,
         ReferenceBlobProvider, ResultManifest, SourceDigestCache, TreeEntry, TreeLayer,
-        TreeManifest, TreePath, TreeRecipe,
+        TreeLayerKind, TreeManifest, TreePath, TreeRecipe,
         intermediate_fs::{IntermediateReference, intermediate_reference},
         wire::Ticket,
     },
@@ -974,7 +974,11 @@ impl NativeCompilerClient {
                             )?;
                             let command = prepared.live_command(&capture, &current.spec.command)?;
                             current.runtime_coordinates.push(prepared.coordinates);
-                            current.extend_inputs_inner(prepared.trees, false)?;
+                            current.extend_inputs_inner(
+                                prepared.trees,
+                                TreeLayerKind::Immutable,
+                                false,
+                            )?;
                             DependencyDecision::Link(Box::new(command))
                         }
                         DependencyRequest::Runtime(receipt) => {
@@ -1954,7 +1958,7 @@ impl CompilerPlan {
         let root = root.append(
             TreeLayer {
                 tree: tree.id(),
-                membership_only: true,
+                kind: crate::build_runtime::TreeLayerKind::RuntimeMembership,
                 source: None,
                 destination: None,
             },
@@ -1971,7 +1975,11 @@ impl CompilerPlan {
     /// Require the same content and normalized executable class;
     /// never silently replace a different inode's content or symlink target.
     fn extend_inputs(&mut self, additional: Vec<PreparedTree>) -> Result<()> {
-        self.extend_inputs_inner(additional, self.spec.runtime_dependencies.observes())
+        self.extend_inputs_inner(
+            additional,
+            TreeLayerKind::Immutable,
+            self.spec.runtime_dependencies.observes(),
+        )
     }
 
     fn bind_runtime_hardlinks(&mut self) -> Result<()> {
@@ -1986,6 +1994,7 @@ impl CompilerPlan {
     fn extend_inputs_inner(
         &mut self,
         additional: Vec<PreparedTree>,
+        kind: TreeLayerKind,
         bind_hardlinks: bool,
     ) -> Result<()> {
         if additional.is_empty() {
@@ -2041,7 +2050,7 @@ impl CompilerPlan {
             let prepared = prepared.select_paths(selected)?;
             root = root.append(
                 TreeLayer {
-                    membership_only: false,
+                    kind,
                     tree: prepared.id(),
                     source: None,
                     destination: None,
@@ -2396,7 +2405,7 @@ impl NativeLink {
             let destination =
                 TreePath::new(logical.strip_prefix("/")?.as_os_str().as_bytes().to_vec())?;
             recipe.layers.push(TreeLayer {
-                membership_only: false,
+                kind: crate::build_runtime::TreeLayerKind::Immutable,
                 tree: prepared.id(),
                 source: None,
                 destination: Some(destination.clone()),
@@ -3147,9 +3156,11 @@ mod tests {
         let mut current = plan.clone();
         let mut receipts = Vec::new();
         for _ in 0..max_attempts {
+            let active = current.spec.input_trees();
             let leases = current
                 .inputs
                 .iter()
+                .filter(|tree| active.contains(&tree.id()))
                 .map(|tree| tree.import(store).map(Arc::new))
                 .collect::<Result<Vec<_>>>()?;
             let mut next = current.clone();

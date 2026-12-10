@@ -300,7 +300,7 @@ fn composed_caller_hardlinks_retain_worker_inode_and_write_propagation() -> Resu
         0,
         crate::TreeLayer {
             tree: shell,
-            membership_only: false,
+            kind: crate::TreeLayerKind::Immutable,
             source: None,
             destination: None,
         },
@@ -1322,7 +1322,7 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
     let stage = store.publish_tree(tree, staged)?;
     let mut recipe = codegen.root.recipe.clone();
     recipe.layers.push(TreeLayer {
-        membership_only: false,
+        kind: crate::TreeLayerKind::Immutable,
         tree: stage,
         source: None,
         destination: Some(TreePath::new(b"out".to_vec())?),

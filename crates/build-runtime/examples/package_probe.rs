@@ -67,7 +67,7 @@ mod unix {
             hardlinks: std::collections::BTreeSet::new(),
             directories: policy.directory,
             layers: vec![TreeLayer {
-                membership_only: false,
+                kind: sccache_build::TreeLayerKind::Immutable,
                 tree: id,
                 source: None,
                 destination: Some(TreePath::new(b"toolchain".to_vec())?),

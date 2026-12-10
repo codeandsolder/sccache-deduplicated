@@ -481,7 +481,7 @@ fn codegen_role_requires_the_actual_admitted_output_tree() -> Result<()> {
     consumer_spec.working_inputs.insert(working.clone());
     let mut recipe = consumer_spec.root.recipe.clone();
     recipe.layers.push(TreeLayer {
-        membership_only: false,
+        kind: crate::TreeLayerKind::Immutable,
         tree: generated.id()?,
         source: None,
         destination: Some(working),

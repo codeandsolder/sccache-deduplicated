@@ -3,7 +3,8 @@
 use super::{CompilerPlan, NativePreparation};
 use crate::{
     build_runtime::{
-        BuildPath, ExecutionSpec, MappedMetadata, MappedTree, TreeMetadata, TreePath,
+        BuildPath, ExecutionRoot, ExecutionSpec, MappedMetadata, MappedTree, PreparedTree,
+        TreeEntry, TreeLayer, TreeLayerKind, TreeManifest, TreeMetadata, TreePath,
         runtime_receipt::{
             RuntimeReceipt,
             namespace::ManifestNamespace,
@@ -160,6 +161,8 @@ struct Capture<'a> {
     witnesses: BTreeMap<BuildPath, Candidate>,
     content_paths: BTreeSet<BuildPath>,
     directories: BTreeMap<BuildPath, Vec<Vec<u8>>>,
+    used_content: BTreeSet<BuildPath>,
+    used_topology: BTreeSet<BuildPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +209,8 @@ impl<'a> Capture<'a> {
             witnesses: BTreeMap::new(),
             content_paths: BTreeSet::new(),
             directories: BTreeMap::new(),
+            used_content: BTreeSet::new(),
+            used_topology: BTreeSet::new(),
         }
     }
 
@@ -390,6 +395,14 @@ impl<'a> Capture<'a> {
 }
 
 impl CallerNamespace for Capture<'_> {
+    fn used(&mut self, path: &BuildPath, content: bool) {
+        if content {
+            self.used_content.insert(path.clone());
+        } else {
+            self.used_topology.insert(path.clone());
+        }
+    }
+
     fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
         let candidate = self.candidate(path)?;
         let result = match &candidate {
@@ -451,6 +464,118 @@ impl CallerNamespace for Capture<'_> {
     }
 }
 
+/// Refine only speculative runtime layers, never a frontend or linker
+/// input. A reduced root must execute again before any result is approved.
+fn refine(
+    plan: &mut CompilerPlan,
+    root: &TreeManifest,
+    content: BTreeSet<BuildPath>,
+    topology: BTreeSet<BuildPath>,
+) -> Result<bool> {
+    if !plan
+        .spec
+        .root
+        .recipe
+        .layers
+        .iter()
+        .any(|layer| layer.kind.is_runtime())
+    {
+        return Ok(false);
+    }
+    let relative = |paths: BTreeSet<BuildPath>| -> Result<BTreeSet<TreePath>> {
+        paths
+            .into_iter()
+            .filter(|path| path.as_bytes() != b"/")
+            .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
+            .collect()
+    };
+    let mut content = relative(content)?;
+    let topology = relative(topology)?;
+    // Retain inode equivalence and link counts of all admitted aliases
+    // when an actual access or directory record can observe the group.
+    let mut groups = BTreeMap::<TreePath, Vec<TreePath>>::new();
+    for (path, entry) in &root.entries {
+        if let TreeEntry::Hardlink(target) = entry {
+            groups.entry(target.clone()).or_default().push(path.clone());
+        }
+    }
+    for (target, aliases) in groups {
+        if std::iter::once(&target)
+            .chain(&aliases)
+            .any(|path| content.contains(path) || topology.contains(path))
+        {
+            content.insert(target);
+            content.extend(aliases);
+        }
+    }
+    let mut recipe = plan.spec.root.recipe.clone();
+    let mut layers = Vec::new();
+    let mut added = Vec::<PreparedTree>::new();
+    let mut marker = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+    let mut downgraded = BTreeSet::new();
+    for layer in &recipe.layers {
+        if !layer.kind.is_runtime() {
+            layers.push(layer.clone());
+            continue;
+        }
+        let tree = plan
+            .inputs
+            .iter()
+            .find(|tree| tree.id() == layer.tree)
+            .context("missing runtime layer")?;
+        let mut selected = Vec::new();
+        for (path, entry) in &tree.manifest().entries {
+            if content.contains(path)
+                || (topology.contains(path)
+                    && (layer.kind.is_membership() || !matches!(entry, TreeEntry::File { .. })))
+            {
+                selected.push(path.clone());
+            } else if topology.contains(path)
+                && matches!(entry, TreeEntry::File { .. })
+                && downgraded.insert(path.clone())
+            {
+                marker.add_bytes(path.clone(), Vec::new(), TreeMetadata::MEMBERSHIP_FILE)?;
+            }
+        }
+        if selected.is_empty() {
+            continue;
+        }
+        let projected = tree.select_paths(selected)?;
+        layers.push(TreeLayer {
+            tree: projected.id(),
+            ..layer.clone()
+        });
+        added.push(projected);
+    }
+    let marker = marker.prepare()?;
+    if !marker.manifest().entries.is_empty() {
+        layers.push(TreeLayer {
+            tree: marker.id(),
+            kind: TreeLayerKind::RuntimeMembership,
+            source: None,
+            destination: None,
+        });
+        added.push(marker);
+    }
+    recipe.layers = layers;
+    recipe.hardlinks.clear();
+    let mut packages = plan.inputs.clone();
+    packages.extend(added.iter().cloned());
+    recipe.capture_hardlinks(&packages)?;
+    let refined = ExecutionRoot::resolve_prepared(recipe, &packages)?;
+    if refined.id == plan.spec.root.id {
+        return Ok(false);
+    }
+    debug!(
+        "runtime closure refined from {:?} to {:?}",
+        plan.spec.root.id, refined.id
+    );
+    plan.spec.root = refined;
+    plan.inputs.extend(added);
+    plan.spec.validate()?;
+    Ok(true)
+}
+
 pub(super) fn resolve(
     plan: &mut CompilerPlan,
     native: Option<&NativePreparation>,
@@ -502,6 +627,12 @@ pub(super) fn resolve(
     capture.log(validation);
     if let Validation::Verified(evidence) = validation {
         capture.recheck()?;
+        let used_content = std::mem::take(&mut capture.used_content);
+        let used_topology = std::mem::take(&mut capture.used_topology);
+        drop(capture);
+        if refine(plan, &root, used_content, used_topology)? {
+            return Ok(DependencyDecision::Retry);
+        }
         return Ok(DependencyDecision::Verified(evidence));
     }
     let mapping = std::mem::replace(
@@ -522,7 +653,7 @@ pub(super) fn resolve(
     capture.recheck()?;
     let previous = plan.spec.root.id;
     plan.extend_membership(members)?;
-    plan.extend_inputs(vec![tree])?;
+    plan.extend_inputs_inner(vec![tree], TreeLayerKind::RuntimeContent, true)?;
     ensure!(
         plan.spec.root.id != previous,
         "runtime input discovery did not extend the root"

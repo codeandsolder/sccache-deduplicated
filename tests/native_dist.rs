@@ -4854,6 +4854,59 @@ void payload(void) {
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_runtime_speculation_does_not_bind_unused_bytes() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        // The provisional empty selector causes the assembler to read the
+        // fallback. The real selector chooses the primary in the final run.
+        fs::write(
+            cwd.join("input.c"),
+            r#"
+void payload(void) {
+    asm volatile (".pushsection .rodata\n"
+                  ".set use_primary,0\n"
+                  ".include \"selector%c0.s\"\n"
+                  ".if use_primary\n"
+                  ".incbin \"primary.bin\"\n"
+                  ".else\n"
+                  ".incbin \"fallback.bin\"\n"
+                  ".endif\n.popsection" : : "i"(7));
+}
+"#,
+        )?;
+        fs::write(cwd.join("selector7.s"), b".set use_primary,1\n")?;
+        fs::write(cwd.join("primary.bin"), b"actual-selected-unique")?;
+        let fallback = cwd.join("fallback.bin");
+        fs::write(&fallback, b"speculative-unused-original")?;
+        let args = ["-c", "input.c", "-o", "input.o"];
+        let object = cwd.join("input.o");
+        let run = |force: bool| -> Result<(String, String)> {
+            let output = fixture.run_raw(Path::new("/usr/bin/gcc"), &args, None, |command| {
+                if force {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            })?;
+            let report = action_report(&output)?;
+            let bytes = fs::read(&object)?;
+            assert!(
+                bytes
+                    .windows(b"actual-selected-unique".len())
+                    .any(|part| part == b"actual-selected-unique")
+            );
+            fs::remove_file(&object)?;
+            Ok(report)
+        };
+        let (key, origin) = run(false)?;
+        assert_eq!(origin, "worker");
+        fs::write(&fallback, b"speculative-unused-modified")?;
+        assert_eq!(run(false)?, (key.clone(), "hit".into()));
+        assert_eq!(run(true)?, (key, "worker".into()));
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
 fn native_runtime_ir_dependency_publication_and_replay() -> Result<()> {
     direct_compiler_fixture(None, |fixture| {
@@ -10691,13 +10744,13 @@ fn assembler_fixture_spec(
                 directories: root_tree.manifest().root,
                 layers: vec![
                     TreeLayer {
-                        membership_only: false,
+                        kind: sccache::build_runtime::TreeLayerKind::Immutable,
                         tree: root_tree.id(),
                         source: None,
                         destination: None,
                     },
                     TreeLayer {
-                        membership_only: false,
+                        kind: sccache::build_runtime::TreeLayerKind::Immutable,
                         tree: source_tree.id(),
                         source: None,
                         destination: Some(TreePath::new(b"src".to_vec())?),

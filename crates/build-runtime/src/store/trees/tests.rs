@@ -635,7 +635,7 @@ fn recipe_lease_pins_original_packages_without_creating_an_indexed_root() -> Res
         hardlinks: std::collections::BTreeSet::new(),
         directories: metadata(0o755),
         layers: vec![TreeLayer {
-            membership_only: false,
+            kind: crate::TreeLayerKind::Immutable,
             tree: package,
             source: None,
             destination: Some(TreePath::new(b"toolchain".to_vec())?),

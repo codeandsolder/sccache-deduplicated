@@ -1234,7 +1234,7 @@ mod tests {
         assert_ne!(first, key(&changed)?);
         changed = original.clone();
         changed.root.recipe.layers.push(crate::TreeLayer {
-            membership_only: false,
+            kind: crate::TreeLayerKind::Immutable,
             tree: TreeId([4; 32]),
             source: None,
             destination: Some(TreePath::new(b"layer".to_vec())?),

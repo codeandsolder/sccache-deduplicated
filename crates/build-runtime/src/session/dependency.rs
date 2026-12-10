@@ -115,7 +115,7 @@ impl NativeSessions {
         Ok(None)
     }
 
-    /// Admit an append-only verified root extension from the assigned origin.
+    /// Admit a verified dependency resolution from the assigned origin.
     /// # Errors
     /// Invalid origin, sequence, recipe, manifests or resource bounds.
     pub fn dependency_supply(

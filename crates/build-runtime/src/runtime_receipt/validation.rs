@@ -26,6 +26,10 @@ pub enum CallerEntry {
 /// Lazily capture exactly the caller nodes queried by runtime validation.
 /// No recursion or inventory outside an observed directory is required.
 pub trait CallerNamespace {
+    /// Record an admitted caller node consumed by the actual attempt.
+    /// Directory records require topology; named lookups require content.
+    fn used(&mut self, _path: &BuildPath, _content: bool) {}
+
     /// Record the current immutable input if the caller has this name.
     /// # Errors
     /// The caller namespace cannot establish the exact entry.
@@ -68,6 +72,7 @@ struct Reconciliation<'a, C> {
     discovered_members: BTreeMap<BuildPath, CallerEntry>,
     absence: BTreeSet<BuildPath>,
     enumerated: BTreeSet<BuildPath>,
+    observed_directories: BTreeSet<(BuildPath, usize)>,
     streams: BTreeMap<(i32, i32), DirectoryStream>,
     extended: bool,
     executed_images: Vec<RuntimeNode>,
@@ -141,6 +146,9 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         let observed = resolve_path(path, policy, |path| {
             Ok(match self.overlay.entry(path)? {
                 PathState::Present(node) => {
+                    if let Some(origin) = &node.origin {
+                        self.caller.used(origin, true);
+                    }
                     self.materialize_member(&node)?;
                     Some(node)
                 }
@@ -255,6 +263,20 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 let current = child(&directory, &name)?;
                 if let PathState::CallerAbsent(path) = self.overlay.entry(&current)? {
                     self.discover_member(&path, false)?;
+                }
+            }
+        }
+        // A partial stream still depends on the admitted directory order
+        // and all its immediate members. Do not retain descendant bytes.
+        if self
+            .observed_directories
+            .insert((directory.clone(), self.overlay.revision()))
+        {
+            for name in self.overlay.children(&directory)? {
+                if let PathState::Present(node) = self.overlay.entry(&child(&directory, &name)?)?
+                    && let Some(origin) = &node.origin
+                {
+                    self.caller.used(origin, false);
                 }
             }
         }
@@ -833,6 +855,7 @@ pub fn reconcile<'a>(
         discovered_members: BTreeMap::new(),
         absence: BTreeSet::new(),
         enumerated: BTreeSet::new(),
+        observed_directories: BTreeSet::new(),
         streams: BTreeMap::new(),
         extended: false,
         executed_images: Vec::new(),

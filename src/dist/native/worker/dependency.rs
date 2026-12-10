@@ -260,7 +260,13 @@ impl<'a> DependencyExecution<'a> {
             cell::{Cell, RefCell},
             process::ExitStatus,
         };
-        let inputs = self.leases.clone();
+        let active = spec.input_trees();
+        let inputs = self
+            .leases
+            .iter()
+            .filter(|lease| active.contains(&lease.id()))
+            .cloned()
+            .collect::<Vec<_>>();
         let context = self.context;
         let deadline = self.deadline;
         let check = self.check;

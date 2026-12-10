@@ -14,14 +14,32 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeLayer {
     pub tree: TreeId,
-    /// Regular entries in this layer are directory-membership witnesses.
-    /// They carry no caller bytes and can be superseded only by an ordinary
-    /// immutable input layer. Only observed actions may use them.
-    pub membership_only: bool,
+    pub kind: TreeLayerKind,
     /// None selects the entire tree.
     pub source: Option<TreePath>,
     /// None places the selected directory at the root.
     pub destination: Option<TreePath>,
+}
+
+/// Provenance of a layer within the action's immutable namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TreeLayerKind {
+    Immutable,
+    RuntimeContent,
+    /// Names and types only; actual lookup requires content promotion.
+    RuntimeMembership,
+}
+
+impl TreeLayerKind {
+    /// Runtime discovery can refine these layers between whole attempts.
+    pub const fn is_runtime(self) -> bool {
+        !matches!(self, Self::Immutable)
+    }
+
+    /// Regular entries are provisional directory-membership witnesses.
+    pub const fn is_membership(self) -> bool {
+        matches!(self, Self::RuntimeMembership)
+    }
 }
 
 /// Explicit toolchain or dependency-tree composition.
@@ -50,7 +68,7 @@ impl TreeRecipe {
             layers: trees
                 .into_iter()
                 .map(|tree| TreeLayer {
-                    membership_only: false,
+                    kind: TreeLayerKind::Immutable,
                     tree,
                     source: None,
                     destination: None,
@@ -68,7 +86,7 @@ impl TreeRecipe {
         ensure!(!self.layers.is_empty(), "empty build tree recipe");
         for layer in &self.layers {
             ensure!(
-                !layer.membership_only || (layer.source.is_none() && layer.destination.is_none()),
+                !layer.kind.is_runtime() || (layer.source.is_none() && layer.destination.is_none()),
                 "membership layer must be root-relative"
             );
             for path in layer.source.iter().chain(&layer.destination) {
@@ -215,7 +233,7 @@ impl TreeRecipe {
             .layers
             .iter()
             .filter(|layer| {
-                !layer.membership_only && layer.source.is_none() && layer.destination.is_none()
+                !layer.kind.is_membership() && layer.source.is_none() && layer.destination.is_none()
             })
             .map(|layer| layer.tree)
             .collect::<BTreeSet<_>>();
@@ -315,7 +333,7 @@ impl TreeRecipe {
                     TreeEntry::Directory(_) => TreeEntry::Directory(output.root),
                     other => other.clone(),
                 };
-                if layer.membership_only && !matches!(entry, TreeEntry::Directory(_)) {
+                if layer.kind.is_membership() && !matches!(entry, TreeEntry::Directory(_)) {
                     ensure!(
                         matches!(&entry, TreeEntry::File { blob, metadata } if blob.size == 0 && blob.id == ContentId::of(b"") && *metadata == TreeMetadata::MEMBERSHIP_FILE),
                         "invalid directory membership placeholder"
@@ -518,7 +536,7 @@ impl PreparedComposition {
             path.validate()?;
         }
         ensure!(
-            !layer.membership_only || (layer.source.is_none() && layer.destination.is_none()),
+            !layer.kind.is_runtime() || (layer.source.is_none() && layer.destination.is_none()),
             "membership layer must be root-relative"
         );
         self.recipe.compose_layer(
@@ -770,7 +788,7 @@ mod tests {
             .append(
                 TreeLayer {
                     tree: second.id(),
-                    membership_only: false,
+                    kind: TreeLayerKind::Immutable,
                     source: None,
                     destination: None,
                 },
@@ -878,7 +896,7 @@ mod tests {
                 ..package.root
             },
             layers: vec![TreeLayer {
-                membership_only: false,
+                kind: TreeLayerKind::Immutable,
                 tree: id,
                 source: Some(path(b"component")?),
                 destination: Some(path(b"toolchain/bin")?),
@@ -915,7 +933,7 @@ mod tests {
         let second = prepared(sample()?)?;
         let initial = TreeRecipe::union(first.manifest().root, [first.id()]);
         let layer = TreeLayer {
-            membership_only: false,
+            kind: TreeLayerKind::Immutable,
             tree: second.id(),
             source: Some(path(b"component")?),
             destination: Some(path(b"toolchain/bin")?),
@@ -951,7 +969,7 @@ mod tests {
             hardlinks: BTreeSet::new(),
             directories: package.manifest().root,
             layers: vec![TreeLayer {
-                membership_only: false,
+                kind: TreeLayerKind::Immutable,
                 tree: package.id(),
                 source: Some(path(b"component")?),
                 destination: Some(path(b"toolchain/bin")?),
@@ -1003,7 +1021,7 @@ mod tests {
             .insert(path(b"component/file")?, TreeEntry::Directory(metadata));
         let second = prepared(second)?;
         let layer = |tree| TreeLayer {
-            membership_only: false,
+            kind: TreeLayerKind::Immutable,
             tree,
             source: None,
             destination: None,
@@ -1116,7 +1134,7 @@ mod tests {
         let layers = additional
             .iter()
             .map(|tree| TreeLayer {
-                membership_only: false,
+                kind: TreeLayerKind::Immutable,
                 tree: tree.id(),
                 source: None,
                 destination: None,
@@ -1182,13 +1200,13 @@ mod tests {
             directories: first.root,
             layers: vec![
                 TreeLayer {
-                    membership_only: false,
+                    kind: TreeLayerKind::Immutable,
                     tree: first_id,
                     source: None,
                     destination: None,
                 },
                 TreeLayer {
-                    membership_only: false,
+                    kind: TreeLayerKind::Immutable,
                     tree: second_id,
                     source: None,
                     destination: None,
@@ -1231,24 +1249,24 @@ mod tests {
             (changed_id, &changed),
         ]);
         let mut recipe = TreeRecipe::union(metadata, [member_id, actual_id]);
-        recipe.layers[0].membership_only = true;
+        recipe.layers[0].kind = TreeLayerKind::RuntimeMembership;
         assert_eq!(recipe.compose(&packages)?, actual);
         recipe.layers.push(TreeLayer {
             tree: member_id,
-            membership_only: true,
+            kind: TreeLayerKind::RuntimeMembership,
             source: None,
             destination: None,
         });
         assert_eq!(recipe.compose(&packages)?, actual);
         recipe.layers.push(TreeLayer {
             tree: changed_id,
-            membership_only: false,
+            kind: TreeLayerKind::Immutable,
             source: None,
             destination: None,
         });
         assert!(recipe.compose(&packages).is_err());
         recipe.layers.pop();
-        recipe.layers[1].membership_only = true;
+        recipe.layers[1].kind = TreeLayerKind::RuntimeMembership;
         assert!(
             recipe.compose(&packages).is_err(),
             "a content-bearing file cannot be a membership marker"

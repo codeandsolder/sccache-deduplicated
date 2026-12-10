@@ -4,7 +4,7 @@ use super::{
     TreeId, TreeManifest, ensure,
 };
 use crate::{
-    Artifact, BuildPath, CommandSpec, TreeLayer,
+    Artifact, BuildPath, CommandSpec,
     runtime_receipt::RuntimeReceipt,
     spec::{validate_arguments, validate_environment_entry},
 };
@@ -105,8 +105,13 @@ impl RuntimeDependencies {
     ) -> Result<()> {
         self.validate()?;
         ensure!(
-            self != Self::Static || !root.recipe.layers.iter().any(|layer| layer.membership_only),
-            "static action contains directory membership placeholders"
+            self != Self::Static
+                || !root
+                    .recipe
+                    .layers
+                    .iter()
+                    .any(|layer| layer.kind.is_runtime()),
+            "static action contains runtime-discovered layers"
         );
         if self != Self::Static {
             ensure!(
@@ -238,7 +243,7 @@ pub enum DependencyDecision {
     Verified(ContentId),
 }
 
-/// Append-only root recipe with the origin's authenticated decision.
+/// Root recipe with the origin's authenticated decision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyResolution {
     pub root: ExecutionRoot,
@@ -246,7 +251,7 @@ pub struct DependencyResolution {
 }
 
 impl DependencyResolution {
-    /// Validate the decision and append-only root extension.
+    /// Validate a live extension or a whole-attempt runtime refinement.
     ///
     /// # Errors
     /// Changed previous recipe, unsupported placement, mismatched decision,
@@ -259,36 +264,24 @@ impl DependencyResolution {
     ) -> Result<()> {
         self.root.recipe.validate()?;
         ensure!(
-            self.root.recipe.directories == previous.recipe.directories
-                && self.root.recipe.layers.starts_with(&previous.recipe.layers)
-                && self
-                    .root
-                    .recipe
-                    .hardlinks
-                    .is_superset(&previous.recipe.hardlinks),
-            "dependency root replaces an admitted input layer"
+            self.root.recipe.directories == previous.recipe.directories,
+            "dependency root changes directory metadata"
         );
-        for TreeLayer {
-            source,
-            destination,
-            membership_only,
-            ..
-        } in &self.root.recipe.layers[previous.recipe.layers.len()..]
-        {
-            ensure!(
-                source.is_none()
-                    && destination.is_none()
-                    && (!membership_only
-                        || matches!(demand.request, DependencyRequest::Runtime(_))),
-                "late input is not a root extension"
-            );
-        }
         match (&demand.request, &self.decision) {
             (DependencyRequest::Link(request), DependencyDecision::Link(command)) => {
                 ensure!(
-                    self.root.recipe.hardlinks == previous.recipe.hardlinks,
-                    "live linker cannot change admitted inode equivalences"
+                    self.root.recipe.layers.starts_with(&previous.recipe.layers)
+                        && self.root.recipe.hardlinks == previous.recipe.hardlinks,
+                    "live linker cannot replace admitted layers or inode equivalences"
                 );
+                for layer in &self.root.recipe.layers[previous.recipe.layers.len()..] {
+                    ensure!(
+                        !layer.kind.is_runtime()
+                            && layer.source.is_none()
+                            && layer.destination.is_none(),
+                        "late linker input is not a root extension"
+                    );
+                }
                 command.validate()?;
                 ensure!(
                     command.stdin.is_none()
@@ -299,8 +292,21 @@ impl DependencyResolution {
             }
             (DependencyRequest::Runtime(_), DependencyDecision::Retry) => {
                 ensure!(
+                    self.root
+                        .recipe
+                        .layers
+                        .iter()
+                        .filter(|layer| !layer.kind.is_runtime())
+                        .eq(previous
+                            .recipe
+                            .layers
+                            .iter()
+                            .filter(|layer| !layer.kind.is_runtime())),
+                    "runtime retry replaces a non-runtime input"
+                );
+                ensure!(
                     self.root.id != attempt_root,
-                    "runtime retry must advance the attempt's immutable input closure"
+                    "runtime retry must change the attempt's immutable input closure"
                 );
             }
             (DependencyRequest::Runtime(_), DependencyDecision::Verified(_)) => {
