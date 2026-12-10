@@ -677,22 +677,42 @@ impl std::fmt::Display for NativeInputRejected {
 
 impl std::error::Error for NativeInputRejected {}
 
+/// Whether the receiver consumes a caller-owned reader or a remote body.
+#[derive(Clone, Copy)]
+pub enum NativeInputSource {
+    Local,
+    Transport,
+}
+
 impl NativeInputRejected {
     /// Distinguish invalid source bytes from retryable interrupted ingestion.
     #[must_use = "use the classified error to select retry or rejection"]
-    pub fn classify(error: anyhow::Error) -> anyhow::Error {
+    pub fn classify(error: anyhow::Error, source: NativeInputSource) -> anyhow::Error {
         use crate::BlobIntegrityError;
+        if error.is::<crate::LocalUploadError>() || error.is::<crate::BlobDestinationError>() {
+            return error;
+        }
+        let incomplete = |error: anyhow::Error| match source {
+            NativeInputSource::Local => error.context(crate::LocalUploadError),
+            NativeInputSource::Transport => error.context(NativeServiceBusy),
+        };
         match error.downcast_ref::<BlobIntegrityError>() {
             Some(BlobIntegrityError::Digest) => error.context(Self),
             Some(BlobIntegrityError::Length { expected, actual }) if actual > expected => {
                 error.context(Self)
             }
-            // Short/truncated bodies and local storage failures leave the
-            // claim retryable; another source may still satisfy it.
-            _ => {
-                log::debug!("native backfill publication interrupted: {error:#}");
-                error.context(NativeServiceBusy)
+            Some(BlobIntegrityError::Length { expected, actual }) if actual < expected => {
+                incomplete(error)
             }
+            _ if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof) =>
+            {
+                incomplete(error)
+            }
+            // Only a witnessed interrupted body or short verified length
+            // justifies retry. Unknown receiver failures retain their cause.
+            _ => error,
         }
     }
 }

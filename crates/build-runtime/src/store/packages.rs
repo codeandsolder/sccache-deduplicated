@@ -660,11 +660,15 @@ impl ArchiveStager {
     fn read_from(&mut self, input: impl Read) -> Result<()> {
         // Read at most one byte beyond the declared bound to detect excess.
         let remaining = self.length.maximum() - self.digest.size();
-        crate::blob_digest::read_blocks(input.take(remaining.saturating_add(1)), |bytes| {
-            let offset = self.record(bytes)?;
-            self.file.write_all_at(bytes, offset)?;
-            Ok(())
-        })
+        crate::blob_digest::read_blocks(
+            input.take(remaining.saturating_add(1)),
+            |bytes| {
+                let offset = self.record(bytes)?;
+                self.file.write_all_at(bytes, offset)?;
+                Ok(())
+            },
+            anyhow::Error::from,
+        )
     }
 
     fn verify(&self) -> Result<()> {

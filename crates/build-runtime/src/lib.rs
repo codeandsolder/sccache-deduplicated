@@ -128,7 +128,7 @@ mod tree;
 pub mod wire;
 pub use identity::{
     ActionFingerprint, ActionKey, ActionMode, Artifact, BlobIntegrityError, BlobRef, ContentId,
-    OutputKind, ResultId, ResultManifest, validate_blob_subset,
+    LocalUploadError, OutputKind, ResultId, ResultManifest, validate_blob_subset,
 };
 pub use tree::{TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
 
@@ -197,7 +197,7 @@ mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{
     AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, DeliveryReceipt, MaintenanceLeases,
-    NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
+    NativeInputRejected, NativeInputSource, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
     NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation, SchedulePreparation,
     ScheduleReservation, SessionLimits,
 };

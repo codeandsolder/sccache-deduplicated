@@ -226,7 +226,7 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
             }
             Err(error) => return Err(error),
         };
-        if lease.physical_encoding(blob.id)? != NativeStore::physical_encoding() {
+        if lease.open_physical(blob.id)?.1 != NativeStore::physical_encoding() {
             return Ok(());
         }
         check()?;

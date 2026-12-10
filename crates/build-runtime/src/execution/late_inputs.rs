@@ -3,9 +3,9 @@
 //! installed, checked and removed before output capture.
 use super::{
     Arc, BTreeMap, BlobRef, BuildPath, CheckedReader, Checkpoint, Context, Errno, File, Mode,
-    MountedTree, OFlags, OsStr, OsStrExt, Path, PathBuf, PreparedBuild, ResolveFlags, Result,
-    SandboxPlan, Stat, Timespec, TreeEntry, TreeLease, TreePath, backing, ensure, openat2,
-    relative, sandbox_plan_from_root,
+    MountedTree, NativeStore, OFlags, OsStr, OsStrExt, Path, PathBuf, PreparedBuild, ResolveFlags,
+    Result, SandboxInvocation, SandboxPlan, Stat, Timespec, TreeEntry, TreeLease, TreePath,
+    backing, ensure, openat2, overlay_capacity, relative, sandbox_plan_with_views,
 };
 use rustix::fs::{
     AtFlags, Timestamps, fchmod, futimens, linkat, mkdirat, statat, symlinkat, unlinkat, utimensat,
@@ -107,12 +107,51 @@ impl PreparedBuild {
         )))
     }
 
-    pub(super) fn extended_plan(
+    /// Re-evaluate the optional overlay budget for the actual linker argv.
+    /// Keep the compiler's live writable mounts, and retain exact alternate
+    /// immutable views until the continuation exits.
+    pub(super) fn continuation_plan(
         &self,
-        view: &MountedTree,
+        store: &NativeStore,
+        scratch: &Path,
+        invocation: &SandboxInvocation,
+        extended_root: Option<Arc<TreeLease>>,
         check: &mut Checkpoint<'_>,
-    ) -> Result<SandboxPlan> {
-        let mut plan = sandbox_plan_from_root(&self.views, &self.writable, Some(view), check)?;
+    ) -> Result<(SandboxPlan, BTreeMap<BuildPath, MountedTree>)> {
+        let mut remaining = overlay_capacity(
+            invocation,
+            &self.views,
+            &self.writable,
+            self.incremental.is_some(),
+        );
+        let root = BuildPath::new(b"/".to_vec())?;
+        let mut overrides = BTreeMap::new();
+        for (point, view) in &self.views {
+            check()?;
+            if *point == root && extended_root.is_some() {
+                continue;
+            }
+            let count = view.overlay_bindings().count();
+            if count > remaining {
+                let exact =
+                    store.mount_tree_protected(0, view.target_lease(), scratch, &[], check)?;
+                overrides.insert(point.clone(), exact);
+            } else {
+                remaining -= count;
+            }
+        }
+        if let Some(lease) = extended_root {
+            let protected = self
+                .writable
+                .iter()
+                .chain(self.views.keys().filter(|path| **path != root))
+                .map(|path| super::host_path(&path.as_bytes()[1..]).to_owned())
+                .chain([PathBuf::from("proc"), PathBuf::from("dev")])
+                .collect::<Vec<_>>();
+            let view = store.mount_tree_protected(remaining, lease, scratch, &protected, check)?;
+            overrides.insert(root, view);
+        }
+        let mut plan = sandbox_plan_with_views(&self.views, &self.writable, &overrides, check)?;
         if let Some(workspace) = &self.incremental {
             plan.bind(
                 workspace.tree.root(),
@@ -120,7 +159,7 @@ impl PreparedBuild {
                 super::MountAccess::Writable,
             )?;
         }
-        Ok(plan)
+        Ok((plan, overrides))
     }
 }
 

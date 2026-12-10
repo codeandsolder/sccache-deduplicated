@@ -344,49 +344,96 @@ impl SandboxPlan {
                 Ok(())
             });
         }
-        command.env_clear().args([
-            "--die-with-parent",
-            "--new-session",
-            "--cap-drop",
-            "ALL",
-            "--unshare-user",
-            "--unshare-cgroup",
-            "--unshare-ipc",
-            "--unshare-pid",
-            "--unshare-net",
-            "--unshare-uts",
-            "--uid",
-            "1000",
-            "--gid",
-            "1000",
-            "--hostname",
-            "sccache-build",
-        ]);
-        command
-            .arg(self.root_access.argument())
-            .arg(&self.root)
-            .arg("/");
-        for (destination, mount) in &self.mounts {
-            mount.append(&mut command, destination);
-        }
-        // Mount after the root so the root cannot hide these namespaces.
-        if mount_proc {
-            command.args(["--proc", "/proc"]);
-        }
-        command
-            .args(["--dev", "/dev"])
-            .arg("--chdir")
-            .arg(invocation.cwd.as_path())
-            .arg("--clearenv");
-        for (name, value) in &invocation.environment {
-            command.arg("--setenv").arg(name).arg(value);
-        }
-        command
-            .arg("--")
-            .arg(&invocation.executable)
-            .args(&invocation.arguments);
+        command.env_clear();
+        append_sandbox_arguments(
+            &mut command,
+            invocation,
+            self.root_access,
+            &self.root,
+            mount_proc,
+            |command| {
+                for (destination, mount) in &self.mounts {
+                    mount.append(command, destination);
+                }
+            },
+        );
+        ensure!(
+            command.get_args().count() <= BUBBLEWRAP_MAX_ARGUMENTS,
+            "sandbox arguments exceed Bubblewrap's {BUBBLEWRAP_MAX_ARGUMENTS}-argument limit"
+        );
         Ok(command)
     }
+}
+
+// Bubblewrap enforces this limit after expanding --args files as well.
+const BUBBLEWRAP_MAX_ARGUMENTS: usize = 9000;
+
+fn append_sandbox_arguments(
+    command: &mut Command,
+    invocation: &SandboxInvocation,
+    root_access: MountAccess,
+    root: &Path,
+    mount_proc: bool,
+    mounts: impl FnOnce(&mut Command),
+) {
+    command.args([
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--unshare-user",
+        "--unshare-cgroup",
+        "--unshare-ipc",
+        "--unshare-pid",
+        "--unshare-net",
+        "--unshare-uts",
+        "--uid",
+        "1000",
+        "--gid",
+        "1000",
+        "--hostname",
+        "sccache-build",
+    ]);
+    command.arg(root_access.argument()).arg(root).arg("/");
+    mounts(command);
+    // Mount after the root so the root cannot hide these namespaces.
+    if mount_proc {
+        command.args(["--proc", "/proc"]);
+    }
+    command
+        .args(["--dev", "/dev"])
+        .arg("--chdir")
+        .arg(invocation.cwd.as_path())
+        .arg("--clearenv");
+    for (name, value) in &invocation.environment {
+        command.arg("--setenv").arg(name).arg(value);
+    }
+    command
+        .arg("--")
+        .arg(&invocation.executable)
+        .args(&invocation.arguments);
+}
+
+/// Number of optional bind mounts that fit alongside the actual invocation
+/// and mandatory worker binds. Count launcher arguments using the same builder
+/// used for execution; environment entries and child argv consume the limit.
+#[cfg(feature = "store")]
+pub(crate) fn overlay_binding_capacity(invocation: &SandboxInvocation, mandatory: usize) -> usize {
+    const BIND_ARGUMENTS: usize = 3;
+    let mut command = Command::new("bwrap");
+    command.args(["--json-status-fd", "0", "--disable-userns"]);
+    append_sandbox_arguments(
+        &mut command,
+        invocation,
+        MountAccess::ReadOnly,
+        Path::new("/"),
+        true,
+        |_| {},
+    );
+    BUBBLEWRAP_MAX_ARGUMENTS
+        .saturating_sub(command.get_args().count())
+        .saturating_sub(mandatory.saturating_mul(BIND_ARGUMENTS))
+        / BIND_ARGUMENTS
 }
 
 /// Bubblewrap's exit status alone is not a compiler exit status. Its

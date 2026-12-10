@@ -21,6 +21,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+mod fix;
 pub mod runtime_profile;
 
 const PREFIX: &str = "lease-";
@@ -396,6 +397,47 @@ fn cargo_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Res
     Ok(command)
 }
 
+/// Locate a command after Cargo's global options (including their operands).
+fn command_index(args: &[OsString]) -> Option<usize> {
+    let mut index = usize::from(
+        args.first()
+            .and_then(|a| a.to_str())
+            .is_some_and(|a| a.starts_with('+')),
+    );
+    while let Some(value) = args.get(index)?.to_str() {
+        if value == "--" {
+            return None;
+        }
+        if !value.starts_with('-') {
+            return Some(index);
+        }
+        if matches!(value, "--config" | "--color") {
+            index += 1;
+        } else if let Some(shorts) = value.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+            // In a short-option cluster, -C/-Z consume the remainder or the
+            // next argv element; a value must not be mistaken for a command.
+            if let Some((offset, flag)) =
+                shorts.char_indices().find(|(_, c)| matches!(c, 'C' | 'Z'))
+                && offset + flag.len_utf8() == shorts.len()
+            {
+                index += 1;
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn execution_command(args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Result<Command> {
+    if let Some(fix) = fix::FixInvocation::parse(&args)? {
+        let mut command = cargo_command(fix.cargo.clone(), scratch)?;
+        fix.configure(&mut command)?;
+        Ok(command)
+    } else {
+        cargo_command(args, scratch)
+    }
+}
+
 fn exit_code(status: ExitStatus) -> Result<i32> {
     status
         .code()
@@ -405,14 +447,14 @@ fn exit_code(status: ExitStatus) -> Result<i32> {
 
 fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
     let Some(layout) = layout else {
-        return Err(cargo_command(args, None)?.exec()).context("execute upstream Cargo");
+        return Err(execution_command(args, None)?.exec()).context("execute upstream Cargo");
     };
     #[cfg(feature = "dist-client")]
     {
         if env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
             // Explicit/inherited build-directory ownership remains with the
             // caller. Remote compiler routing remains unchanged.
-            return Err(cargo_command(args, None)?.exec())
+            return Err(execution_command(args, None)?.exec())
                 .context("execute Cargo with explicit intermediate directory");
         }
         if matches!(layout, ScratchLayout::RuntimePrimary) {
@@ -423,7 +465,7 @@ fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
         }
         with_build_namespace(layout, |namespace| {
             namespace.content()?;
-            let command = cargo_command(args, Some(namespace.lease()))?;
+            let command = execution_command(args, Some(namespace.lease()))?;
             exit_code(
                 namespace
                     .lease()
