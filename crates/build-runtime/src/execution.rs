@@ -767,14 +767,14 @@ fn prepare_stdin(
                 "stdin blob is not declared in its input tree"
             );
             let decoded = tree.open_decoded(input.blob.id)?;
-            let file = if !decoded.is_encoded() {
-                decoded.into_file()
-            } else {
+            let file = if decoded.is_encoded() {
                 let mut file = tempfile::tempfile_in(scratch)?;
                 let copied = std::io::copy(&mut CheckedReader::new(decoded, check), &mut file)?;
                 ensure!(copied == input.blob.size, "stdin content length mismatch");
                 file.rewind()?;
                 file
+            } else {
+                decoded.into_file()
             };
             Stdio::from(file)
         }
