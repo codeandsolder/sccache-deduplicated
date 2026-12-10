@@ -1735,14 +1735,14 @@ fn run_observed_process(
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn run_observed_attempt(
-    build: &mut PreparedBuild,
+    build: &PreparedBuild,
     store: &NativeStore,
     stdin: Stdio,
     policy: &ExecutionPolicy,
     deadline: Instant,
     attempt: ObservationAttempt<'_, '_>,
     check: &mut Checkpoint<'_>,
-) -> Result<Option<ProcessResult>> {
+) -> Result<Option<(ProcessResult, ContentId)>> {
     let mut private_mounts = BTreeMap::new();
     if let Some(incremental) = &build.incremental {
         private_mounts.insert(
@@ -1817,10 +1817,7 @@ fn run_observed_attempt(
         .as_ref()
         .and_then(|workspace| workspace.guard);
     if let Some(guard) = (attempt.approve)(result.status, receipt, check)? {
-        if let Some(workspace) = &mut build.incremental {
-            workspace.guard = Some(guard);
-        }
-        Ok(Some(result))
+        Ok(Some((result, guard)))
     } else {
         Ok(None)
     }
@@ -1963,12 +1960,14 @@ fn execute_inner(
                 early.is_none(),
                 "unvalidated execution cannot publish early artifacts"
             );
-            let Some(result) = run_observed_attempt(
-                &mut build, store, stdin, policy, deadline, attempt, &mut check,
-            )?
+            let Some((result, guard)) =
+                run_observed_attempt(&build, store, stdin, policy, deadline, attempt, &mut check)?
             else {
                 return Ok(None);
             };
+            if let Some(workspace) = &mut build.incremental {
+                workspace.guard = Some(guard);
+            }
             result
         }
     };
