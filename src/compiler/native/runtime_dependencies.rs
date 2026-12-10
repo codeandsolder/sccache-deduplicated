@@ -633,7 +633,7 @@ fn refine(
 /// provisional lookups or bytes are needed to reproduce a cache identity.
 pub(super) fn restore_seed(
     plan: &mut CompilerPlan,
-    native: &NativePreparation,
+    native: Option<&NativePreparation>,
     seed: &crate::build_runtime::wire::RuntimeSeed,
 ) -> Result<()> {
     let base = crate::build_runtime::PreparedComposition::new(
@@ -679,7 +679,7 @@ pub(super) fn restore_seed(
             "retained directory member disappeared: {path:?}"
         );
     }
-    let (members, tree) = capture.prepare_trees(Some(native))?;
+    let (members, tree) = capture.prepare_trees(native)?;
     plan.extend_membership(members)?;
     plan.extend_inputs_inner(vec![tree], TreeLayerKind::RuntimeContent, true)?;
     plan.bind_runtime_hardlinks()?;

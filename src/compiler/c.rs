@@ -2687,8 +2687,13 @@ where
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        // Observe the actual normalized execution namespace, not merely a
+        // hash of normalized source paths. Reuse the same compiler-qualified
+        // projection for ordinary relocatable objects and serialized IR.
         let projection = if (gcov_candidate
-            || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args)))
+            || (relocate_native_object
+                && (!super::canonical_native::serialized_compiler_paths(&parsed_args)
+                    || super::canonical_native::serialized_ir(&parsed_args))))
             && self.stdin.is_none()
             && !super::canonical_native::observes_invocation(&parsed_args)
             && !super::canonical_native::assembly_observes_coordinates(
@@ -2772,13 +2777,13 @@ where
                     {
                         Ok(projection) => Some(projection),
                         Err(error) => {
-                            debug!("Canonical IR projection rejected: {error:#}");
+                            debug!("Canonical source projection rejected: {error:#}");
                             None
                         }
                     }
                 }
                 Err(error) => {
-                    debug!("Canonical IR command rejected: {error:#}");
+                    debug!("Canonical source command rejected: {error:#}");
                     None
                 }
             }

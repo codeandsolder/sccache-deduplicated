@@ -2105,7 +2105,7 @@ impl CompilerPlan {
         for request in &replay.links {
             self.resolve_live_link(native, request)?;
         }
-        runtime_dependencies::restore_seed(self, native, &replay.seed)?;
+        runtime_dependencies::restore_seed(self, Some(native), &replay.seed)?;
         runtime_dependencies::resolve(self, Some(native), &replay.receipt)
     }
 
@@ -2249,9 +2249,16 @@ impl CompilerPlan {
                 inputs.manifest(),
             )?
         };
-        if observes_runtime && normalized_environment {
-            // The preprocessor already consumed source-visible environment.
-            // Use an explicitly private, deterministic codegen temp root.
+        if observes_runtime
+            && (normalized_environment
+                || (rust_argument_offset.is_none()
+                    && command
+                        .environment
+                        .get(b"TMPDIR".as_slice())
+                        .is_some_and(|value| value == b"/tmp")))
+        {
+            // Native C driver preparation already establishes its private
+            // temporary namespace. Make that declaration explicit.
             command.environment.insert(
                 b"TMPDIR".to_vec(),
                 runtime_dependencies::TEMP_DIRECTORY.as_bytes().to_vec(),
@@ -3948,8 +3955,47 @@ mod tests {
         plan: &CompilerPlan,
         store: &NativeStore,
         scratch: &Path,
-    ) -> Result<crate::build_runtime::ResultManifest> {
-        let result = execute_fixture_plan(plan, store, scratch)?;
+    ) -> Result<(
+        crate::build_runtime::ResultManifest,
+        crate::build_runtime::ActionFingerprint,
+        Option<Box<crate::build_runtime::wire::RuntimeReplay>>,
+    )> {
+        use crate::build_runtime::wire::{DependencyDiscovery, DependencyRequest};
+        let (result, complete, replay) = if plan.spec.runtime_dependencies.observes() {
+            let policy = ExecutionPolicy {
+                platform: plan.spec.platform,
+                bubblewrap: "/usr/bin/bwrap".into(),
+                scratch: scratch.to_owned(),
+                timeout: Duration::from_secs(60),
+                max_result_bytes: 64 * 1024 * 1024,
+                compiler_cgroup: None,
+            };
+            let (result, complete, receipts) = execute_observed_fixture(plan, store, &policy)?;
+            let discovery = DependencyDiscovery::from_execution(
+                receipts
+                    .into_iter()
+                    .map(|receipt| DependencyRequest::Runtime(Box::new(receipt))),
+                &complete.spec.root,
+                |id| {
+                    Ok(complete
+                        .inputs
+                        .iter()
+                        .find(|tree| tree.id() == id)
+                        .context("missing retained C++ dependency layer")?
+                        .manifest())
+                },
+            )?;
+            let DependencyDiscovery::Runtime(replay) = discovery else {
+                anyhow::bail!("missing runtime discovery");
+            };
+            (result, complete, Some(replay))
+        } else {
+            (
+                execute_fixture_plan(plan, store, scratch)?,
+                plan.clone(),
+                None,
+            )
+        };
         let manifest = result
             .successful_result()
             .context("missing C++ result")?
@@ -3964,13 +4010,9 @@ mod tests {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        store.publish(
-            &plan.spec.action_request()?.action_fingerprint()?,
-            &manifest,
-            staged,
-            ActionMode::Reuse,
-        )?;
-        Ok(manifest)
+        let fingerprint = complete.spec.action_request()?.action_fingerprint()?;
+        store.publish(&fingerprint, &manifest, staged, ActionMode::Reuse)?;
+        Ok((manifest, fingerprint, replay))
     }
 
     #[test]
@@ -4009,13 +4051,27 @@ mod tests {
             fingerprint.differing_components(&other)
         );
         let store = NativeStore::open(&temp.path().join("cas"))?;
-        let first_result = execute_cxx_cargo_plan(&first, &store, temp.path())?;
+        let (first_result, verified, replay) = execute_cxx_cargo_plan(&first, &store, temp.path())?;
+        let mut replayed = second.clone();
+        if let Some(replay) = replay {
+            runtime_dependencies::restore_seed(&mut replayed, None, &replay.seed)?;
+            let decision = runtime_dependencies::resolve(&mut replayed, None, &replay.receipt)?;
+            let crate::build_runtime::wire::DependencyDecision::Verified(evidence) = decision
+            else {
+                anyhow::bail!("relocated C++ runtime receipt is no longer valid");
+            };
+            replayed.spec.resolve_dependencies(Some(evidence))?;
+        }
+        let other = replayed.spec.action_request()?.action_fingerprint()?;
+        assert_eq!(verified, other);
         let hit = store
             .lookup(other.key()?)?
             .context("second root missed the first result")?;
         assert_eq!(hit.manifest(), &first_result);
         drop(hit);
-        let second_result = execute_cxx_cargo_plan(&second, &store, temp.path())?;
+        let (second_result, second_verified, _) =
+            execute_cxx_cargo_plan(&second, &store, temp.path())?;
+        assert_eq!(verified, second_verified);
         assert_eq!(
             first_result, second_result,
             "independent sandbox executions differed"
