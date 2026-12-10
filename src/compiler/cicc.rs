@@ -61,7 +61,7 @@ macro_rules! impl_cuda_stage_compiler {
             fn version(&self) -> Option<String> {
                 self.version.clone()
             }
-            fn parse_arguments(
+            fn parse_prepared_arguments(
                 &self,
                 arguments: &[std::ffi::OsString],
                 cwd: &std::path::Path,

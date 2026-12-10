@@ -58,16 +58,13 @@ impl CCompilerImpl for Msvc {
     fn version(&self) -> Option<String> {
         self.version.clone()
     }
-    fn parse_arguments(
+    fn parse_prepared_arguments(
         &self,
         arguments: &[OsString],
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
-        match effective_arguments(arguments, env_vars) {
-            Ok(arguments) => parse_arguments(&arguments, cwd, self.is_clang),
-            Err(reason) => CompilerArguments::CannotCache(reason, None),
-        }
+        parse_arguments(arguments, cwd, self.is_clang, env_vars)
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -609,7 +606,26 @@ pub fn parse_arguments(
     arguments: &[OsString],
     cwd: &Path,
     is_clang: bool,
+    env_vars: &[(OsString, OsString)],
 ) -> CompilerArguments<ParsedArguments> {
+    // LLVM expands raw argv before inserting CL and _CL_ environment
+    // arguments. These environment tokens must not change its response
+    // quoting selection or themselves be recursively expanded.
+    let expanded;
+    let arguments = if is_clang {
+        use super::response_files::{Dialect, expand_driver_arguments};
+        expanded = try_or_cannot_cache!(
+            expand_driver_arguments(arguments, cwd, Dialect::clang(arguments, true)),
+            "@"
+        );
+        expanded.as_ref()
+    } else {
+        arguments
+    };
+    let arguments = match effective_arguments(arguments, env_vars) {
+        Ok(arguments) => arguments,
+        Err(reason) => return CompilerArguments::CannotCache(reason, None),
+    };
     let mut output_arg = None;
     let mut input_arg = None;
     let mut explicit_language = None;
@@ -633,9 +649,21 @@ pub fn parse_arguments(
     let mut multiple_input = false;
     let mut multiple_input_files = Vec::new();
 
-    // Custom iterator to expand `@` arguments which stand for reading a file
-    // and interpreting it as a list of more arguments.
-    let it = ExpandIncludeFile::new(cwd, arguments);
+    // Stock MSVC expands its effective argv nonrecursively. LLVM has
+    // already expanded the raw driver argv above.
+    let it = if is_clang {
+        // /link consumes tokens through the end of its response-file line;
+        // the ordinary compilation planner cannot preserve that boundary.
+        if arguments.iter().any(|arg| {
+            let bytes = arg.as_encoded_bytes();
+            bytes.eq_ignore_ascii_case(b"/link") || bytes.eq_ignore_ascii_case(b"-link")
+        }) {
+            cannot_cache!("clang-cl /link requires exact driver planning");
+        }
+        itertools::Either::Left(arguments.iter().cloned())
+    } else {
+        itertools::Either::Right(ExpandIncludeFile::new(cwd, &arguments))
+    };
     let mut it = ArgsIter::new(it, (ARGS, SLASH_ARGS));
     if is_clang {
         it = it.with_double_dashes();
@@ -830,7 +858,7 @@ pub fn parse_arguments(
             [xclangs, clangs].iter(),
             &[xclang_append, dash_clang_append],
         ) {
-            let it = gcc::ExpandIncludeFile::new(cwd, args);
+            let it = args.iter().cloned();
             for arg in ArgsIter::new(it, (gcc::ARGS, clang::ARGS)) {
                 let arg = try_or_cannot_cache!(arg, "argument parse");
                 // Eagerly bail if it looks like we need to do more complicated work
@@ -1695,11 +1723,11 @@ mod test {
     }
 
     fn parse_arguments(arguments: &[OsString]) -> CompilerArguments<ParsedArguments> {
-        super::parse_arguments(arguments, &std::env::current_dir().unwrap(), false)
+        super::parse_arguments(arguments, &std::env::current_dir().unwrap(), false, &[])
     }
 
     fn parse_arguments_clang(arguments: &[OsString]) -> CompilerArguments<ParsedArguments> {
-        super::parse_arguments(arguments, &std::env::current_dir().unwrap(), true)
+        super::parse_arguments(arguments, &std::env::current_dir().unwrap(), true, &[])
     }
 
     #[test]
@@ -3054,6 +3082,25 @@ mod test {
     }
 
     #[test]
+    fn clang_cl_response_dialect_is_selected_before_environment_arguments() -> Result<()> {
+        let f = TestFixture::new();
+        let cwd = f.tempdir.path();
+        std::fs::write(
+            cwd.join("args.rsp"),
+            r#"/c "/DVALUE=c\d" sample.c /Fosample.obj"#,
+        )?;
+        let env = vec![("CL".into(), "--rsp-quoting=posix".into())];
+        let direct = ovec!["/c", r"/DVALUE=c\d", "sample.c", "/Fosample.obj"];
+        let expected = super::parse_arguments(&direct, cwd, true, &env);
+        assert!(matches!(expected, CompilerArguments::Ok(_)));
+        assert_eq!(
+            super::parse_arguments(&ovec!["@args.rsp"], cwd, true, &env),
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
     fn cl_environment_is_folded_once_with_driver_precedence() -> Result<()> {
         let f = TestFixture::new();
         let msvc = Msvc {
@@ -3089,7 +3136,7 @@ mod test {
         };
         assert_eq!(
             CompilerArguments::Ok(parsed.clone()),
-            super::parse_arguments(&expected, f.tempdir.path(), true)
+            super::parse_arguments(&expected, f.tempdir.path(), true, &[])
         );
         assert_eq!(parsed.outputs["obj"].path, Path::new("other.obj"));
         let mut transformer = dist::PathTransformer::new();
@@ -3144,7 +3191,7 @@ mod test {
                 "src/m.cppm"
             ],
         ] {
-            let CompilerArguments::Ok(parsed) = super::parse_arguments(&arguments, &cwd, true)
+            let CompilerArguments::Ok(parsed) = super::parse_arguments(&arguments, &cwd, true, &[])
             else {
                 bail!("clang-cl module interface rejected: {arguments:?}");
             };

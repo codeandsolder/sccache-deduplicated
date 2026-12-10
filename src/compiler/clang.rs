@@ -93,7 +93,7 @@ impl CCompilerImpl for Clang {
     fn assembler_digest(&self) -> Option<ContentId> {
         self.assembler_digest
     }
-    fn parse_arguments(
+    fn parse_prepared_arguments(
         &self,
         arguments: &[OsString],
         cwd: &Path,
