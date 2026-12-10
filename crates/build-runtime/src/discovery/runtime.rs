@@ -57,6 +57,7 @@ pub(super) fn additional_syscalls() -> Vec<libc::c_long> {
         libc::SYS_execve,
         libc::SYS_getdents64,
         libc::SYS_memfd_create,
+        libc::SYS_memfd_secret,
         libc::SYS_chdir,
         libc::SYS_fchdir,
         libc::SYS_statfs,
@@ -302,7 +303,9 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
         _ => {}
     }
     match number {
-        libc::SYS_memfd_create => (PathArgument::Descriptor(-1), CallKind::AnonymousFile),
+        libc::SYS_memfd_create | libc::SYS_memfd_secret => {
+            (PathArgument::Descriptor(-1), CallKind::AnonymousFile)
+        }
         libc::SYS_getdents64 => (
             args.fd(0),
             CallKind::Directory {
@@ -567,6 +570,38 @@ fn mutation_kernel_entries(
     Ok(entries)
 }
 
+fn descriptor_link_operand(
+    pid: Pid,
+    number: libc::c_long,
+    args: &SyscallArguments,
+    kind: &mut CallKind,
+) -> Option<PathBuf> {
+    // AT_EMPTY_PATH binds the descriptor inode, not its current pathname.
+    // Normalize this operand to the tracee's procfs descriptor link, which
+    // is resolved using the recorded open identity below.
+    if number == libc::SYS_linkat
+        && args.0[4] & libc::AT_EMPTY_PATH as u64 != 0
+        && read_bytes::<1>(pid, args.address(1)).is_ok_and(|byte| byte == [0])
+    {
+        let fd = args.descriptor(0);
+        let path = if fd == libc::AT_FDCWD {
+            PathBuf::from("/proc/thread-self/cwd")
+        } else {
+            PathBuf::from(format!("/proc/thread-self/fd/{fd}"))
+        };
+        if let CallKind::Mutation {
+            kind: MutationKind::Hardlink { flags },
+            ..
+        } = kind
+        {
+            *flags |= libc::AT_SYMLINK_FOLLOW as u64;
+        }
+        Some(path)
+    } else {
+        None
+    }
+}
+
 pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
     let args = SyscallArguments(raw);
     let number = libc::c_long::try_from(number)?;
@@ -612,26 +647,8 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
                 (operation, path, flags, CallKind::Lookup(kind))
             },
         );
-    // AT_EMPTY_PATH binds the descriptor inode, not its current pathname.
-    // Normalize this operand to the tracee's procfs descriptor link, which
-    // is resolved using the recorded open identity below.
-    if number == libc::SYS_linkat
-        && raw[4] & libc::AT_EMPTY_PATH as u64 != 0
-        && read_bytes::<1>(pid, args.address(1)).is_ok_and(|byte| byte == [0])
-    {
-        let fd = args.descriptor(0);
-        path = Ok(Some(if fd == libc::AT_FDCWD {
-            PathBuf::from("/proc/thread-self/cwd")
-        } else {
-            PathBuf::from(format!("/proc/thread-self/fd/{fd}"))
-        }));
-        if let CallKind::Mutation {
-            kind: MutationKind::Hardlink { flags },
-            ..
-        } = &mut kind
-        {
-            *flags |= libc::AT_SYMLINK_FOLLOW as u64;
-        }
+    if let Some(descriptor) = descriptor_link_operand(pid, number, &args, &mut kind) {
+        path = Ok(Some(descriptor));
     }
     // Descriptor-only metadata and permission operations do not select
     // names: the original open (or the command's declared stdin/stdout
@@ -1270,10 +1287,7 @@ impl Receipt {
             return Ok(());
         }
         if matches!(call.kind, CallKind::AnonymousFile) {
-            if !failed {
-                let opened = self
-                    .register_descriptor(pid, result)?
-                    .context("anonymous file has no regular inode")?;
+            if !failed && let Some(opened) = self.register_descriptor(pid, result)? {
                 self.record(RuntimeObservation::AnonymousFile { opened })?;
             }
             return Ok(());

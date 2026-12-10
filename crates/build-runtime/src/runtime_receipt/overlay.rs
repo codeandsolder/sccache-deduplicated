@@ -114,7 +114,9 @@ enum Inode {
     Immutable(BuildPath),
     Generated(usize),
     KernelDescriptor(Vec<u8>),
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
     Unnamed(u64),
+    #[cfg(target_os = "linux")]
     DescriptorAlias {
         path: BuildPath,
         referent: Box<RuntimeNode>,
@@ -137,6 +139,7 @@ impl RuntimeNode {
         self.inode == other.inode
     }
 
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
     pub(super) fn resolved_spelling<'a>(&'a self, path: &'a BuildPath) -> &'a [u8] {
         self.descriptor_spelling
             .as_deref()
@@ -189,6 +192,7 @@ impl NamespaceEntry for RuntimeNode {
     }
 
     fn direct_target(&self) -> Option<Self> {
+        #[cfg(target_os = "linux")]
         if let (PathKind::DescriptorLink { target, .. }, Inode::DescriptorAlias { referent, .. }) =
             (&self.kind, &self.inode)
         {
@@ -238,6 +242,7 @@ pub struct RuntimeOverlay<'a> {
     baseline: &'a ManifestNamespace<'a>,
     changes: Vec<Change>,
     private_mounts: Option<&'a std::collections::BTreeMap<BuildPath, crate::TreeManifest>>,
+    #[cfg(target_os = "linux")]
     descriptors: BTreeMap<u64, RuntimeNode>,
     #[cfg(target_os = "linux")]
     kernel_entries: std::collections::BTreeMap<BuildPath, PathKind>,
@@ -250,6 +255,7 @@ impl<'a> RuntimeOverlay<'a> {
             baseline,
             changes: Vec::new(),
             private_mounts: None,
+            #[cfg(target_os = "linux")]
             descriptors: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             kernel_entries: std::collections::BTreeMap::new(),
@@ -501,7 +507,8 @@ impl<'a> RuntimeOverlay<'a> {
         self.changes.push(Change::Create { path, node });
     }
 
-    pub(super) fn unnamed_file(opened: u64) -> RuntimeNode {
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub(super) const fn unnamed_file(opened: u64) -> RuntimeNode {
         RuntimeNode {
             origin: None,
             kind: PathKind::File,
@@ -510,7 +517,12 @@ impl<'a> RuntimeOverlay<'a> {
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
     pub(super) fn remember_descriptor(&mut self, opened: u64, mut node: RuntimeNode) -> Result<()> {
+        ensure!(
+            node.kind == PathKind::File || node.kind.symlink_target().is_some(),
+            "open descriptor does not refer to a regular inode or symlink"
+        );
         node.descriptor_spelling = None;
         ensure!(
             self.descriptors.insert(opened, node).is_none(),

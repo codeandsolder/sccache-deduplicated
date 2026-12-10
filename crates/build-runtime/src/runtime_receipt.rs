@@ -110,7 +110,7 @@ pub enum MutationKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RuntimeObservation {
-    /// A file created without a pathname (memfd_create).
+    /// A file created without a pathname by a kernel file constructor.
     AnonymousFile { opened: u64 },
     Lookup {
         path: ObservedPath,
@@ -188,9 +188,13 @@ impl RuntimeReceipt {
             "incremental guard without a private incremental mount"
         );
         let mut executed = false;
+        let mut descriptors = std::collections::BTreeSet::new();
         for observation in &self.observations {
             match observation {
-                RuntimeObservation::AnonymousFile { .. } => {}
+                RuntimeObservation::AnonymousFile { opened } => ensure!(
+                    descriptors.insert(*opened),
+                    "duplicate observed open identity"
+                ),
                 RuntimeObservation::Executed { path, chain, .. } => {
                     ensure!(
                         chain.first() == Some(path) && chain.len() <= 8,
@@ -204,31 +208,17 @@ impl RuntimeReceipt {
                     kernel_entries,
                     ..
                 } => {
-                    validate_kernel_entries(kernel_entries)?;
-                    outcome.validate()?;
+                    validate_kernel_entries(kernel_entries, &descriptors)?;
+                    outcome.validate_lookup(kind)?;
                     if let LookupOutcome::Success {
-                        resolved,
-                        link,
-                        opened,
+                        opened: Some(opened),
+                        ..
                     } = outcome
                     {
                         ensure!(
-                            (resolved.is_none() && opened.is_none())
-                                || matches!(kind, LookupKind::Open { .. }),
-                            "unexpected resolved descriptor"
+                            descriptors.insert(*opened),
+                            "duplicate observed open identity"
                         );
-                        match kind {
-                            LookupKind::Readlink { capacity } => {
-                                let link = link
-                                    .as_ref()
-                                    .ok_or_else(|| anyhow::anyhow!("missing readlink result"))?;
-                                ensure!(
-                                    u64::try_from(link.len())? <= *capacity,
-                                    "readlink result exceeds capacity"
-                                );
-                            }
-                            _ => ensure!(link.is_none(), "unexpected readlink result"),
-                        }
                     }
                 }
                 RuntimeObservation::Directory {
@@ -238,7 +228,7 @@ impl RuntimeReceipt {
                     kernel_entries,
                     ..
                 } => {
-                    validate_kernel_entries(kernel_entries)?;
+                    validate_kernel_entries(kernel_entries, &descriptors)?;
                     validate_directory_page(entries, *cursor, *end)?;
                 }
                 RuntimeObservation::Mutation {
@@ -248,38 +238,8 @@ impl RuntimeReceipt {
                     kernel_entries,
                     ..
                 } => {
-                    validate_kernel_entries(kernel_entries)?;
-                    outcome.validate()?;
-                    if let MutationKind::Symlink { target } = kind {
-                        ensure!(
-                            !target.contains(&0)
-                                && (!matches!(outcome, LookupOutcome::Success { .. })
-                                    || !target.is_empty()),
-                            "invalid generated symlink target"
-                        );
-                    }
-                    ensure!(
-                        target.is_some()
-                            == matches!(
-                                kind,
-                                MutationKind::Rename { .. } | MutationKind::Hardlink { .. }
-                            ),
-                        "invalid mutation operands"
-                    );
-                    ensure!(
-                        !matches!(
-                            outcome,
-                            LookupOutcome::Success {
-                                resolved: Some(_),
-                                ..
-                            } | LookupOutcome::Success { link: Some(_), .. }
-                                | LookupOutcome::Success {
-                                    opened: Some(_),
-                                    ..
-                                }
-                        ),
-                        "unexpected mutation result"
-                    );
+                    validate_kernel_entries(kernel_entries, &descriptors)?;
+                    outcome.validate_mutation(kind, target.as_ref())?;
                 }
             }
         }
@@ -313,6 +273,7 @@ fn validate_directory_page(
 
 fn validate_kernel_entries(
     entries: &std::collections::BTreeMap<crate::BuildPath, overlay::PathKind>,
+    descriptors: &std::collections::BTreeSet<u64>,
 ) -> Result<()> {
     for (path, entry) in entries {
         ensure!(
@@ -320,11 +281,76 @@ fn validate_kernel_entries(
             "kernel evidence outside mounted pseudo-filesystem"
         );
         entry.validate_kernel_entry(path)?;
+        if let overlay::PathKind::DescriptorLink { opened, .. } = entry {
+            ensure!(
+                descriptors.contains(opened),
+                "descriptor link refers to an unobserved open"
+            );
+        }
     }
     Ok(())
 }
 
 impl LookupOutcome {
+    fn validate_lookup(&self, kind: &LookupKind) -> Result<()> {
+        self.validate()?;
+        if let Self::Success {
+            resolved,
+            link,
+            opened,
+        } = self
+        {
+            ensure!(
+                (resolved.is_none() && opened.is_none()) || matches!(kind, LookupKind::Open { .. }),
+                "unexpected resolved descriptor"
+            );
+            match kind {
+                LookupKind::Readlink { capacity } => {
+                    let link = link
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("missing readlink result"))?;
+                    ensure!(
+                        u64::try_from(link.len())? <= *capacity,
+                        "readlink result exceeds capacity"
+                    );
+                }
+                _ => ensure!(link.is_none(), "unexpected readlink result"),
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_mutation(&self, kind: &MutationKind, target: Option<&ObservedPath>) -> Result<()> {
+        self.validate()?;
+        if let MutationKind::Symlink { target } = kind {
+            ensure!(
+                !target.contains(&0)
+                    && (!matches!(self, Self::Success { .. }) || !target.is_empty()),
+                "invalid generated symlink target"
+            );
+        }
+        ensure!(
+            target.is_some()
+                == matches!(
+                    kind,
+                    MutationKind::Rename { .. } | MutationKind::Hardlink { .. }
+                ),
+            "invalid mutation operands"
+        );
+        if let Self::Success {
+            resolved,
+            link,
+            opened,
+        } = self
+        {
+            ensure!(
+                resolved.is_none() && link.is_none() && opened.is_none(),
+                "unexpected mutation result"
+            );
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
         if let Self::Error(errno) = self {
             ensure!((1..=4095).contains(errno), "invalid observed errno");
