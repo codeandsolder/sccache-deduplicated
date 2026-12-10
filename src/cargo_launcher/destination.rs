@@ -249,6 +249,147 @@ fn build_arguments(root: &Path, args: &mut Vec<OsString>) -> Result<(OsString, b
     Ok((selection, test, cwd))
 }
 
+#[derive(Default)]
+struct BuildOutputs {
+    artifacts: Vec<Artifact>,
+    out_dirs: BTreeSet<PathBuf>,
+    library_dirs: BTreeSet<PathBuf>,
+    success: bool,
+}
+
+impl BuildOutputs {
+    fn observe(
+        &mut self,
+        root: &Path,
+        cwd: &Path,
+        test: bool,
+        message: CargoMessage,
+    ) -> Result<()> {
+        match message {
+            CargoMessage::CompilerArtifact {
+                package_id,
+                manifest_path,
+                target,
+                profile,
+                executable: Some(path),
+            } if !target.kind.iter().any(|kind| kind == "custom-build") => {
+                let relative = output_path(root, &path)?;
+                let is_test = profile.test
+                    || target
+                        .kind
+                        .iter()
+                        .any(|kind| matches!(kind.as_str(), "test" | "bench"));
+                let directory = if test {
+                    manifest_path
+                        .parent()
+                        .context("missing test package directory")?
+                        .to_path_buf()
+                } else {
+                    cwd.to_path_buf()
+                };
+                if let Some(parent) = path.parent() {
+                    self.library_dirs.insert(parent.to_path_buf());
+                    if let Some(profile_dir) = parent.parent()
+                        && matches!(
+                            parent.file_name().and_then(OsStr::to_str),
+                            Some("examples" | "deps")
+                        )
+                    {
+                        self.library_dirs.insert(profile_dir.to_path_buf());
+                        self.library_dirs.insert(profile_dir.join("deps"));
+                    }
+                }
+                self.artifacts.push(Artifact {
+                    package: package_id,
+                    name: target.name,
+                    kind: target.kind,
+                    test: is_test,
+                    path: relative,
+                    cwd: directory,
+                });
+            }
+            CargoMessage::BuildScriptExecuted {
+                out_dir,
+                linked_paths,
+            } => {
+                output_path(root, &out_dir)?;
+                self.out_dirs.insert(out_dir);
+                // Cargo only injects generated search paths into the
+                // runtime loader; system library paths belong to the host.
+                for linked in linked_paths {
+                    let path = PathBuf::from(
+                        linked
+                            .split_once('=')
+                            .map_or(linked.as_str(), |(_, path)| path),
+                    );
+                    if path.is_absolute() && path.starts_with(root) {
+                        self.library_dirs.insert(path);
+                    }
+                }
+            }
+            CargoMessage::BuildFinished { success } => self.success = success,
+            CargoMessage::CompilerMessage { message } => {
+                if let Some(rendered) = message.rendered {
+                    io::stderr().write_all(rendered.as_bytes())?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn read(
+        root: &Path,
+        cwd: &Path,
+        test: bool,
+        stdout: impl BufRead,
+        mut log: impl Write,
+    ) -> Result<Self> {
+        let mut outputs = Self::default();
+        for line in stdout.split(b'\n') {
+            let line = line?;
+            log.write_all(&line)?;
+            log.write_all(b"\n")?;
+            if !line.starts_with(b"{") {
+                io::stdout().write_all(&line)?;
+                io::stdout().write_all(b"\n")?;
+                continue;
+            }
+            let message = serde_json::from_slice(&line).context("decode Cargo build message")?;
+            outputs.observe(root, cwd, test, message)?;
+        }
+        Ok(outputs)
+    }
+}
+
+fn capture_build(
+    root: &Path,
+    cwd: &Path,
+    test: bool,
+    args: Vec<OsString>,
+) -> Result<(i32, BuildOutputs)> {
+    let log = File::create(root.join("cargo-messages.jsonl"))?;
+    let mut child = cargo_command(args, None)?
+        // Nested Cargo uses a workspace-partitioned retained directory too.
+        .env(
+            "CARGO_BUILD_BUILD_DIR",
+            root.join("build/nested/{workspace-path-hash}"),
+        )
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("start managed Cargo build")?;
+    let result = child
+        .stdout
+        .take()
+        .context("missing Cargo stdout")
+        .and_then(|stdout| BuildOutputs::read(root, cwd, test, BufReader::new(stdout), log));
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = exit_code(child.wait().context("wait for Cargo build")?)?;
+    Ok((status, result?))
+}
+
 fn record(root: &Path, mut args: Vec<OsString>) -> Result<i32> {
     let runtime = fs::read_to_string(RUNTIME_SESSION)
         .context("destination materialization must run inside the managed immutable runtime")?;
@@ -286,113 +427,16 @@ fn record(root: &Path, mut args: Vec<OsString>) -> Result<i32> {
         "Rust library path is not absolute"
     );
 
-    let mut log = File::create(root.join("cargo-messages.jsonl"))?;
-    let mut child = cargo_command(args, None)?
-        // Nested Cargo uses a workspace-partitioned retained directory too.
-        .env(
-            "CARGO_BUILD_BUILD_DIR",
-            root.join("build/nested/{workspace-path-hash}"),
-        )
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("start managed Cargo build")?;
-    let result = (|| -> Result<_> {
-        let stdout = child.stdout.take().context("missing Cargo stdout")?;
-        let mut artifacts = Vec::new();
-        let mut out_dirs = BTreeSet::new();
-        let mut library_dirs = BTreeSet::new();
-        let mut success = false;
-        for line in BufReader::new(stdout).split(b'\n') {
-            let line = line?;
-            log.write_all(&line)?;
-            log.write_all(b"\n")?;
-            if !line.starts_with(b"{") {
-                io::stdout().write_all(&line)?;
-                io::stdout().write_all(b"\n")?;
-                continue;
-            }
-            match serde_json::from_slice::<CargoMessage>(&line)
-                .context("decode Cargo build message")?
-            {
-                CargoMessage::CompilerArtifact {
-                    package_id,
-                    manifest_path,
-                    target,
-                    profile,
-                    executable: Some(path),
-                } if !target.kind.iter().any(|kind| kind == "custom-build") => {
-                    let relative = output_path(root, &path)?;
-                    let is_test = profile.test
-                        || target
-                            .kind
-                            .iter()
-                            .any(|kind| matches!(kind.as_str(), "test" | "bench"));
-                    let directory = if test {
-                        manifest_path
-                            .parent()
-                            .context("missing test package directory")?
-                            .to_path_buf()
-                    } else {
-                        cwd.clone()
-                    };
-                    if let Some(parent) = path.parent() {
-                        library_dirs.insert(parent.to_path_buf());
-                        if let Some(profile_dir) = parent.parent() {
-                            if parent.file_name() == Some(OsStr::new("examples"))
-                                || parent.file_name() == Some(OsStr::new("deps"))
-                            {
-                                library_dirs.insert(profile_dir.to_path_buf());
-                                library_dirs.insert(profile_dir.join("deps"));
-                            }
-                        }
-                    }
-                    artifacts.push(Artifact {
-                        package: package_id,
-                        name: target.name,
-                        kind: target.kind,
-                        test: is_test,
-                        path: relative,
-                        cwd: directory,
-                    });
-                }
-                CargoMessage::BuildScriptExecuted {
-                    out_dir,
-                    linked_paths,
-                } => {
-                    output_path(root, &out_dir)?;
-                    out_dirs.insert(out_dir);
-                    // Cargo only injects generated search paths into the
-                    // runtime loader; system library paths belong to the host.
-                    for linked in linked_paths {
-                        let path = PathBuf::from(
-                            linked
-                                .split_once('=')
-                                .map_or(linked.as_str(), |(_, path)| path),
-                        );
-                        if path.is_absolute() && path.starts_with(root) {
-                            library_dirs.insert(path);
-                        }
-                    }
-                }
-                CargoMessage::BuildFinished { success: built } => success = built,
-                CargoMessage::CompilerMessage { message } => {
-                    if let Some(rendered) = message.rendered {
-                        io::stderr().write_all(rendered.as_bytes())?;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok((artifacts, out_dirs, library_dirs, success))
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = exit_code(child.wait().context("wait for Cargo build")?)?;
-    let (mut artifacts, out_dirs, mut library_dirs, success) = result?;
+    let (status, outputs) = capture_build(root, &cwd, test, args)?;
     if status != 0 {
         return Ok(status);
     }
+    let BuildOutputs {
+        mut artifacts,
+        out_dirs,
+        mut library_dirs,
+        success,
+    } = outputs;
     ensure!(success, "Cargo did not report a successful build");
     artifacts.sort_by(|a, b| a.path.cmp(&b.path));
     artifacts.dedup_by(|a, b| a.path == b.path);
@@ -601,7 +645,7 @@ fn execute(root: &Path, args: &[OsString]) -> Result<i32> {
     Err(command.exec()).context("execute destination artifact")
 }
 
-pub(super) fn dispatch(flag: &OsStr, args: Vec<OsString>) -> Option<Result<i32>> {
+pub(super) fn dispatch(flag: &OsStr, args: &[OsString]) -> Option<Result<i32>> {
     let run = || -> Result<i32> {
         let (root, args) = args
             .split_first()
@@ -672,7 +716,7 @@ mod tests {
             artifacts,
             files,
             library_dirs: BTreeSet::new(),
-            rust_libdir: root.clone(),
+            rust_libdir: root,
         };
         verify_files(&bundle)?;
         fs::write(&intermediate, b"unrelated intermediate")?;

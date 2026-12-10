@@ -625,7 +625,7 @@ pub fn run_if_requested() -> Option<Result<i32>> {
             "--cargo-destination-record" | "--cargo-destination-list" | "--cargo-destination-exec"
         )
     ) {
-        return destination::dispatch(&flag, args.collect());
+        return destination::dispatch(&flag, &args.collect::<Vec<_>>());
     }
     if flag == "--cargo-project-directory" {
         if args.next().as_deref() != Some(OsStr::new("--")) {
