@@ -95,8 +95,6 @@ pub(super) async fn shutdown_or_inactive(
     use super::ServerMessage;
     use futures::StreamExt as _;
 
-    let deadline = tokio::time::sleep(timeout);
-    tokio::pin!(deadline);
     loop {
         let idle = *active.borrow() == 0;
         tokio::select! {
@@ -110,11 +108,8 @@ pub(super) async fn shutdown_or_inactive(
             result = active.changed() => {
                 if result.is_err() { return; }
             }
-            () = &mut deadline, if idle && !timeout.is_zero() => return,
+            () = async { tokio::time::sleep(timeout).await }, if idle && !timeout.is_zero() => return,
         }
-        deadline
-            .as_mut()
-            .reset(tokio::time::Instant::now() + timeout);
     }
 }
 
@@ -264,6 +259,26 @@ mod tests {
         assert!(!task.is_finished());
         tokio::time::advance(Duration::from_secs(1)).await;
         task.await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_idle_shutdown_accepts_long_and_disabled_timeouts() -> Result<()> {
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            let activity = RequestActivity::default();
+            let (mut tx, rx) = futures::channel::mpsc::channel(1);
+            let task = crate::util::spawn(shutdown_or_inactive(rx, activity.subscribe(), timeout));
+            tokio::task::yield_now().await;
+            tx.try_send(super::super::ServerMessage::Request)?;
+            tokio::task::yield_now().await;
+            let work = activity.begin();
+            tokio::task::yield_now().await;
+            drop(work);
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+            tx.try_send(super::super::ServerMessage::Shutdown)?;
+            task.await?;
+        }
         Ok(())
     }
 

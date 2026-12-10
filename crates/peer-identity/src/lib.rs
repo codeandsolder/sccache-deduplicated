@@ -237,18 +237,22 @@ impl RouteSet {
         primary: std::net::SocketAddr,
         candidates: impl IntoIterator<Item = std::net::SocketAddr>,
     ) -> Self {
-        let candidates = candidates
-            .into_iter()
-            .filter(|&address| address != primary && Self::eligible(address))
-            .collect::<std::collections::BTreeSet<_>>();
-        let mut ipv4 = candidates
-            .iter()
-            .copied()
-            .filter(std::net::SocketAddr::is_ipv4);
-        let mut ipv6 = candidates
-            .iter()
-            .copied()
-            .filter(std::net::SocketAddr::is_ipv6);
+        // Only the lowest MAX_ALTERNATIVES addresses of either family can win.
+        // Keep discovery memory bounded even for a large candidate stream.
+        let mut v4 = std::collections::BTreeSet::new();
+        let mut v6 = std::collections::BTreeSet::new();
+        for address in candidates {
+            if address == primary || !Self::eligible(address) {
+                continue;
+            }
+            let family = if address.is_ipv4() { &mut v4 } else { &mut v6 };
+            family.insert(address);
+            if family.len() > Self::MAX_ALTERNATIVES {
+                let _ = family.pop_last();
+            }
+        }
+        let mut ipv4 = v4.into_iter();
+        let mut ipv6 = v6.into_iter();
         let mut alternatives = Vec::with_capacity(Self::MAX_ALTERNATIVES);
         while alternatives.len() < Self::MAX_ALTERNATIVES {
             let next = if alternatives.len().is_multiple_of(2) {
@@ -271,7 +275,14 @@ impl RouteSet {
     pub fn valid(&self) -> bool {
         Self::eligible(self.primary)
             && self.alternatives.len() <= Self::MAX_ALTERNATIVES
-            && *self == Self::new(self.primary, self.alternatives.iter().copied())
+            && self
+                .alternatives
+                .iter()
+                .all(|&address| address != self.primary && Self::eligible(address))
+            && self
+                .alternatives
+                .iter()
+                .is_sorted_by(|left, right| left < right)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
@@ -283,6 +294,32 @@ impl RouteSet {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn late_candidates_displace_higher_addresses_and_validation_requires_canonical_order() {
+        let primary = SocketAddr::from(([100, 64, 0, 1], 10501));
+        let v4 = |last| SocketAddr::new(Ipv4Addr::new(192, 168, 0, last).into(), 10501);
+        let v6 =
+            |last| SocketAddr::new(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, last).into(), 10501);
+        let candidates = (1..=250)
+            .rev()
+            .map(v4)
+            .chain((1..=4096).rev().map(v6))
+            .chain([v4(1), v6(1), primary]);
+        let routes = RouteSet::new(primary, candidates);
+        let expected = (1..=4).map(v4).chain((1..=4).map(v6)).collect::<Vec<_>>();
+        assert_eq!(routes.alternatives, expected);
+        assert!(routes.valid());
+        let mut malformed = routes;
+        malformed.alternatives.swap(0, 1);
+        assert!(!malformed.valid());
+        let routes = RouteSet::new(primary, (1..=250).rev().map(v4).chain([v6(1)]));
+        assert_eq!(
+            routes.alternatives,
+            (1..=7).map(v4).chain([v6(1)]).collect::<Vec<_>>()
+        );
+        assert!(routes.valid());
+    }
 
     #[test]
     fn candidate_budget_preserves_both_families() {
