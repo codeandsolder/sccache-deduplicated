@@ -85,6 +85,7 @@ impl std::error::Error for ReliableSessionLost {}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Session {
+    lane: Lane,
     client: Nonce,
     receiver: Nonce,
 }
@@ -156,7 +157,10 @@ pub(super) fn service(mesh: &Arc<Mesh>, method: u16) -> Service {
             Box::pin(async move {
                 let mesh = owner.upgrade().ok_or(ReliableSessionLost)?;
                 match method {
-                    OPEN => encode(&mesh.reliable.server.open(&mesh, peer, decode(&body)?)?),
+                    OPEN => {
+                        let (client, lane): (Nonce, Lane) = decode(&body)?;
+                        encode(&mesh.reliable.server.open(&mesh, peer, client, lane)?)
+                    }
                     INVOKE | INVOKE_CONTROL => {
                         mesh.reliable
                             .server

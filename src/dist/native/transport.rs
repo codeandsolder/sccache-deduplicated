@@ -180,21 +180,25 @@ impl NativeCacheClient {
     /// Route discovery is advisory. Return a verified snapshot immediately,
     /// then refresh it independently of the caller's RPC or transfer budget.
     pub(super) fn cache_routes(&self) -> RouteSet {
+        use sccache_peer_identity::Role;
+        let peer = self.peer.scheduler_id();
         let fallback = || RouteSet::new(self.address, []);
         if self.routes.roster_routes().is_some() {
-            return self
-                .routes
-                .advertised_routes(
-                    self.peer.scheduler_id(),
-                    sccache_cluster_identity::Role::Scheduler,
-                )
-                .map_or_else(fallback, |routes| {
-                    RouteSet::new(self.address, routes.iter())
-                });
+            let advertised = self.routes.advertised_routes(peer, Role::Scheduler);
+            let verified = advertised.is_some();
+            let routes = advertised.map_or_else(fallback, |routes| {
+                RouteSet::new(self.address, routes.iter())
+            });
+            self.routes
+                .update_demand(peer, Role::Scheduler, &routes, verified);
+            return routes;
         }
         let (routes, attempt) = {
             let Ok(mut cached) = self.candidates.lock() else {
-                return fallback();
+                let routes = fallback();
+                self.routes
+                    .update_demand(peer, Role::Scheduler, &routes, false);
+                return routes;
             };
             let now = Instant::now();
             let attempt = cached.claim(now).then(|| {
@@ -202,7 +206,13 @@ impl NativeCacheClient {
                 cached.pending = Some(pending);
                 (now, completion)
             });
-            let routes = cached.usable_routes(now).cloned().unwrap_or_else(fallback);
+            let advertised = cached.usable_routes(now);
+            let routes = advertised.cloned().unwrap_or_else(fallback);
+            // Publish while holding the discovery state lock: a concurrent
+            // refresh cannot publish a newer snapshot and then be overwritten
+            // by this older read. Missing discovery only seeds an empty demand.
+            self.routes
+                .update_demand(peer, Role::Scheduler, &routes, advertised.is_some());
             (routes, attempt)
         };
         if let Some((attempt, completion)) = attempt
@@ -259,11 +269,14 @@ impl NativeCacheClient {
             };
             let now = Instant::now();
             cached.finish(attempt, now, fetched);
-            cached.usable_routes(now).cloned()
+            let routes = cached.usable_routes(now).cloned();
+            if let Some(routes) = &routes {
+                self.routes
+                    .update_demand(self.peer.scheduler_id(), Role::Scheduler, routes, true);
+            }
+            routes
         };
         if let Some(routes) = routes {
-            self.routes
-                .update_demand(self.peer.scheduler_id(), Role::Scheduler, &routes);
             self.routes
                 .prime(self.peer.scheduler_id(), Role::Scheduler, &routes);
         }
@@ -653,16 +666,14 @@ impl NativeCacheClient {
         };
         let timeout = self.action_timeout(timeout.min(self.timeout))?;
         self.action_wait(async {
+            let peer = self.peer.scheduler_id();
+            // Register the shared demand before reading the discovery state.
+            // Every subsequent successful refresh publishes to this demand.
+            let _demand = self.routes.demand(peer, Role::Scheduler, None)?;
+            self.cache_routes();
             let reply = self
                 .routes
-                .reliable_control(
-                    self.peer.scheduler_id(),
-                    Role::Scheduler,
-                    Some(&self.cache_routes()),
-                    method,
-                    encode(value)?,
-                    timeout,
-                )
+                .reliable_control(peer, Role::Scheduler, None, method, encode(value)?, timeout)
                 .await?;
             decode(&reply)
         })
@@ -1009,7 +1020,16 @@ mod tests {
                 )
                 .merge(extra),
         )?;
+        let reliable = tls.mesh().register_reliable(
+            20_000,
+            sccache_cluster_identity::mesh::ReliablePolicy::control(),
+            |_, body| async move {
+                sccache_cluster_identity::mesh::decode::<()>(&body)?;
+                sccache_cluster_identity::mesh::encode(&7_u8)
+            },
+        )?;
         let server = crate::util::spawn(async move {
+            let _reliable = reliable;
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
@@ -1063,6 +1083,25 @@ mod tests {
         // the in-flight advertisement, then use an untried authenticated path.
         let (reply, ()) = tokio::join!(biased;
             client.control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5)),
+            async { release.notify_one(); },
+        );
+        assert_eq!(reply?, 7);
+        assert_eq!(client.cache_routes(), advertised);
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn reliable_control_dials_alternate_discovered_during_the_call() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (client, advertised, _server, _unavailable) =
+            discovery_fixture(directory.path(), release.clone(), axum::Router::new()).await?;
+        // The configured data endpoint is deliberately unreachable. An
+        // advisory refresh publishes a verified alternative to the outstanding
+        // logical call, which must dial it without requiring a second RPC.
+        let (reply, ()) = tokio::join!(biased;
+            client.reliable_scheduler_control::<_, u8>(20_000, &(), Duration::from_secs(5)),
             async { release.notify_one(); },
         );
         assert_eq!(reply?, 7);

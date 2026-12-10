@@ -83,7 +83,10 @@ async fn duplicates_join_one_execution_and_do_not_cross_principals() -> Result<(
             }
         }
     })?;
-    let session = mesh.reliable.server.open(&mesh, owner, [4; 16])?;
+    let session = mesh
+        .reliable
+        .server
+        .open(&mesh, owner, [4; 16], Lane::Control)?;
     let first = tokio::spawn({
         let mesh = Arc::clone(&mesh);
         async move { invoke(&mesh, owner, request(session, 0, 0, vec![7])).await }
@@ -137,7 +140,10 @@ async fn sparse_retirement_and_expiry_cannot_resurrect_a_delayed_request() -> Re
             std::future::ready(Ok(body))
         }
     })?;
-    let session = mesh.reliable.server.open(&mesh, owner, [4; 16])?;
+    let session = mesh
+        .reliable
+        .server
+        .open(&mesh, owner, [4; 16], Lane::Control)?;
     // A canceled exchange's retirement can arrive before its first packet.
     mesh.reliable.server.retire(
         owner,
@@ -176,7 +182,10 @@ async fn sparse_retirement_and_expiry_cannot_resurrect_a_delayed_request() -> Re
         ExchangeReply::Retired
     ));
     tokio::time::advance(idle_lifetime() + Duration::from_secs(1)).await;
-    let replacement = mesh.reliable.server.open(&mesh, owner, session.client)?;
+    let replacement = mesh
+        .reliable
+        .server
+        .open(&mesh, owner, session.client, Lane::Control)?;
     assert_ne!(replacement.receiver, session.receiver);
     assert!(matches!(
         invoke(&mesh, owner, request(session, 4, 4, vec![4])).await?,
@@ -194,7 +203,10 @@ async fn acknowledgement_releases_capacity_without_permitting_reexecution() -> R
     let mesh = mesh();
     let owner = peer(2)?;
     let _operation = mesh.register_reliable(19, POLICY, |_, body| std::future::ready(Ok(body)))?;
-    let session = mesh.reliable.server.open(&mesh, owner, [4; 16])?;
+    let session = mesh
+        .reliable
+        .server
+        .open(&mesh, owner, [4; 16], Lane::Control)?;
     // Leave room for just one retained exchange. Busy is a definite
     // transport-level refusal; a retry of the same identity can progress.
     let slots = Arc::clone(&mesh.reliable.server.control_slots);
@@ -223,5 +235,40 @@ async fn acknowledgement_releases_capacity_without_permitting_reexecution() -> R
         invoke(&mesh, owner, request(session, 0, 0, vec![1])).await?,
         ExchangeReply::Retired
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_sessions_cannot_exhaust_lifecycle_admission() -> Result<()> {
+    let mesh = mesh();
+    let owner = peer(2)?;
+    for index in 0..MAX_SESSIONS {
+        let nonce = u128::try_from(index)?.to_le_bytes();
+        mesh.reliable
+            .server
+            .open(&mesh, owner, nonce, Lane::Ordinary)?;
+    }
+    assert!(
+        mesh.reliable
+            .server
+            .open(&mesh, owner, [255; 16], Lane::Ordinary)
+            .is_err()
+    );
+    let session = mesh
+        .reliable
+        .server
+        .open(&mesh, owner, [255; 16], Lane::Control)?;
+    let _operation = mesh.register_reliable(19, POLICY, |_, body| std::future::ready(Ok(body)))?;
+    assert!(
+        matches!(invoke(&mesh, owner, request(session, 0, 0, vec![7])).await?, ExchangeReply::Complete(bytes) if bytes == [7])
+    );
+    let wrong = decode::<ExchangeReply>(
+        &mesh
+            .reliable
+            .server
+            .invoke(&mesh, owner, request(session, 1, 0, vec![]), Lane::Ordinary)
+            .await?,
+    )?;
+    assert!(matches!(wrong, ExchangeReply::Rejected(_)));
     Ok(())
 }

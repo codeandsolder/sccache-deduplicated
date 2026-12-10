@@ -292,15 +292,18 @@ impl Demand {
             })),
         };
         if let Some(hints) = hints {
-            demand.update(peer, role, hints);
+            demand.update(peer, role, hints, true);
         }
         Ok(demand)
     }
 
-    pub(super) fn update(&self, peer: PeerId, role: Role, hints: &RouteSet) {
+    pub(super) fn update(&self, peer: PeerId, role: Role, hints: &RouteSet, verified: bool) {
         if hints.valid() {
             self.hints.send_if_modified(|previous| {
-                if previous.first().is_some_and(|entry| entry.routes == *hints) {
+                if previous
+                    .first()
+                    .is_some_and(|entry| !verified || entry.routes == *hints)
+                {
                     false
                 } else {
                     *previous = vec![Advertisement {

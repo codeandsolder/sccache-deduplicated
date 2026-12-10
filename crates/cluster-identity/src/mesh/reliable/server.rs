@@ -21,8 +21,15 @@ use tokio_util::sync::CancellationToken;
 const MAX_EXCHANGES: usize = 4096;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 const CONTROL_BYTES: usize = 32 * 1024 * 1024;
-type Principal = (PeerId, Role, Nonce);
-type Outcome = watch::Receiver<Option<Arc<ExchangeReply>>>;
+type Principal = (PeerId, Role, Lane, Nonce);
+
+#[derive(Clone)]
+struct Outcome {
+    reply: watch::Receiver<Option<Arc<ExchangeReply>>>,
+    // A concurrent physical waiter can outlive replay-cache retirement.
+    // Charge its reply until the waiter finishes serializing it.
+    _budget: Arc<Budget>,
+}
 
 struct Budget {
     _slot: OwnedSemaphorePermit,
@@ -35,8 +42,6 @@ struct Live {
     digest: [u8; 32],
     outcome: Outcome,
     cancel: CancellationToken,
-    // Retain the reservation while either execution or replay owns the bytes.
-    _budget: Arc<Budget>,
 }
 
 enum Entry {
@@ -147,11 +152,12 @@ impl Server {
         mesh: &Arc<Mesh>,
         peer: RemotePeer,
         client: Nonce,
+        lane: Lane,
     ) -> Result<Session> {
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         sessions.retain(|_, session| !session.expire_if_idle(now));
-        let key = (peer.id, peer.role, client);
+        let key = (peer.id, peer.role, lane, client);
         if let Some(session) = sessions.get(&key) {
             ensure!(
                 session.touch(now),
@@ -159,9 +165,16 @@ impl Server {
             );
             let receiver = session.token;
             drop(sessions);
-            return Ok(Session { client, receiver });
+            return Ok(Session {
+                lane,
+                client,
+                receiver,
+            });
         }
-        ensure!(sessions.len() < MAX_SESSIONS, busy());
+        ensure!(
+            sessions.keys().filter(|key| key.2 == lane).count() < MAX_SESSIONS,
+            busy()
+        );
         let receiver = nonce()?;
         let session = Arc::new(ReceiverSession {
             token: receiver,
@@ -193,7 +206,11 @@ impl Server {
                 }
             }
         });
-        Ok(Session { client, receiver })
+        Ok(Session {
+            lane,
+            client,
+            receiver,
+        })
     }
 
     fn expire(&self, key: Principal, token: Nonce) -> bool {
@@ -216,7 +233,7 @@ impl Server {
     fn lookup(&self, peer: RemotePeer, session: Session) -> Option<Arc<ReceiverSession>> {
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = (peer.id, peer.role, session.client);
+        let key = (peer.id, peer.role, session.lane, session.client);
         let current = sessions.get(&key)?;
         if current.token != session.receiver {
             return None;
@@ -269,6 +286,11 @@ impl Server {
         request: Invoke,
         lane: Lane,
     ) -> Result<Vec<u8>> {
+        if request.sequence.session.lane != lane {
+            return encode(&ExchangeReply::Rejected(
+                "wrong reliable RPC session lane".into(),
+            ));
+        }
         let Some(session) = self.lookup(peer, request.sequence.session) else {
             return encode(&ExchangeReply::SessionLost);
         };
@@ -339,7 +361,11 @@ impl Server {
         let Some(budget) = self.reserve(lane, request.body.len(), policy.max_reply) else {
             return Err(ExchangeReply::Capacity);
         };
-        let (send, outcome) = watch::channel(None);
+        let (send, reply) = watch::channel(None);
+        let outcome = Outcome {
+            reply,
+            _budget: Arc::clone(&budget),
+        };
         let cancel = CancellationToken::new();
         window.entries.insert(
             number,
@@ -349,7 +375,6 @@ impl Server {
                 digest,
                 outcome: outcome.clone(),
                 cancel: cancel.clone(),
-                _budget: Arc::clone(&budget),
             }),
         );
         drop(window);
@@ -410,11 +435,11 @@ async fn execute(service: Service, peer: RemotePeer, body: Vec<u8>) -> ExchangeR
 
 async fn wait(mut outcome: Outcome) -> Result<Vec<u8>> {
     loop {
-        let current = outcome.borrow_and_update().clone();
+        let current = outcome.reply.borrow_and_update().clone();
         if let Some(reply) = current {
             return encode(reply.as_ref());
         }
-        if outcome.changed().await.is_err() {
+        if outcome.reply.changed().await.is_err() {
             // A panicked or stopped executor never grants a second execution.
             return encode(&ExchangeReply::Indeterminate);
         }

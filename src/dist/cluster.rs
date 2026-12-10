@@ -605,7 +605,7 @@ impl ClusterRoutes {
     }
 
     /// Publish current authenticated route hints to a live reliable RPC demand.
-    pub(super) fn update_demand(&self, peer: PeerId, role: Role, hints: &RouteSet) {
+    pub(super) fn update_demand(&self, peer: PeerId, role: Role, hints: &RouteSet, verified: bool) {
         let demand = self
             .demands
             .lock()
@@ -613,11 +613,11 @@ impl ClusterRoutes {
             .get(&(peer, role))
             .and_then(Weak::upgrade);
         if let Some(demand) = demand {
-            demand.update(peer, role, hints);
+            demand.update(peer, role, hints, verified);
         }
     }
 
-    fn demand(
+    pub(super) fn demand(
         self: &Arc<Self>,
         peer: PeerId,
         role: Role,
@@ -628,7 +628,7 @@ impl ClusterRoutes {
         if let Some(demand) = demands.get(&(peer, role)).and_then(Weak::upgrade) {
             drop(demands);
             if let Some(hints) = hints {
-                demand.update(peer, role, hints);
+                demand.update(peer, role, hints, true);
             }
             return Ok(demand);
         }

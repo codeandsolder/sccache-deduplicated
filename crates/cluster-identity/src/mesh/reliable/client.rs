@@ -8,9 +8,13 @@ use crate::{
     mesh::{Lane, Mesh},
 };
 use anyhow::{Context, Result, ensure};
-use futures::{StreamExt as _, stream::FuturesUnordered};
+use futures::{
+    StreamExt as _,
+    future::{AbortHandle, Abortable},
+    stream::FuturesUnordered,
+};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     io,
     sync::{Arc, Mutex, PoisonError, Weak},
     time::Duration,
@@ -248,35 +252,35 @@ impl Drop for Call {
 
 #[derive(Default)]
 pub(super) struct Client {
-    sessions: Mutex<HashMap<(Principal, u16), Arc<SenderSession>>>,
+    sessions: Mutex<HashMap<(Principal, Lane), Arc<SenderSession>>>,
 }
 
 impl Client {
-    fn session(&self, peer: Principal, transport: u16) -> Result<Arc<SenderSession>> {
+    fn session(&self, peer: Principal, lane: Lane) -> Result<Arc<SenderSession>> {
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         sessions.retain(|_, session| Arc::strong_count(session) > 1 || session.alive());
-        if let Some(session) = sessions.get(&(peer, transport)) {
+        if let Some(session) = sessions.get(&(peer, lane)) {
             let session = Arc::clone(session);
             drop(sessions);
             return Ok(session);
         }
         ensure!(
-            sessions.len() < MAX_SESSIONS,
+            sessions.keys().filter(|key| key.1 == lane).count() < MAX_SESSIONS,
             "reliable RPC sender session capacity exhausted"
         );
         let session = Arc::new(SenderSession::new()?);
-        sessions.insert((peer, transport), Arc::clone(&session));
+        sessions.insert((peer, lane), Arc::clone(&session));
         drop(sessions);
         Ok(session)
     }
 
-    fn invalidate(&self, peer: Principal, transport: u16, session: &Arc<SenderSession>) {
+    fn invalidate(&self, peer: Principal, lane: Lane, session: &Arc<SenderSession>) {
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         if sessions
-            .get(&(peer, transport))
+            .get(&(peer, lane))
             .is_some_and(|current| Arc::ptr_eq(current, session))
         {
-            sessions.remove(&(peer, transport));
+            sessions.remove(&(peer, lane));
         }
     }
 }
@@ -313,36 +317,40 @@ impl Mesh {
         body: Vec<u8>,
         timeout: Duration,
     ) -> Result<Vec<u8>> {
-        let (transport_method, limit) = match lane {
-            Lane::Control => (INVOKE_CONTROL, MAX_CONTROL_PAYLOAD),
-            Lane::Ordinary => (INVOKE, MAX_PAYLOAD),
+        let limit = match lane {
+            Lane::Control => MAX_CONTROL_PAYLOAD,
+            Lane::Ordinary => MAX_PAYLOAD,
         };
         ensure!(
             !super::reserved(method) && body.len() <= limit,
             "invalid reliable RPC request"
         );
-        tokio::time::timeout(
-            timeout,
-            self.logical_call((peer, role), transport_method, method, body),
-        )
-        .await?
+        tokio::time::timeout(timeout, self.logical_call((peer, role), lane, method, body))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "reliable RPC deadline expired"))?
     }
 
     async fn logical_call(
         self: &Arc<Self>,
         peer: Principal,
-        transport_method: u16,
+        lane: Lane,
         method: u16,
         body: Vec<u8>,
     ) -> Result<Vec<u8>> {
-        let session = self.reliable.client.session(peer, transport_method)?;
+        let transport_method = match lane {
+            Lane::Control => INVOKE_CONTROL,
+            Lane::Ordinary => INVOKE,
+        };
+        let session = self.reliable.client.session(peer, lane)?;
         let receiver = *session
             .receiver
             .get_or_try_init(|| async {
-                let reply = self.exchange(peer, OPEN, &encode(&session.client)?).await?;
+                let reply = self
+                    .exchange(peer, OPEN, &encode(&(session.client, lane))?)
+                    .await?;
                 let receiver: Session = decode(&reply)?;
                 ensure!(
-                    receiver.client == session.client,
+                    receiver.client == session.client && receiver.lane == lane,
                     "reliable RPC session response mismatch"
                 );
                 Ok::<_, anyhow::Error>(receiver)
@@ -372,9 +380,7 @@ impl Mesh {
                     return Ok(bytes);
                 }
                 ExchangeReply::SessionLost => {
-                    self.reliable
-                        .client
-                        .invalidate(peer, transport_method, &session);
+                    self.reliable.client.invalidate(peer, lane, &session);
                     return Err(ReliableSessionLost.into());
                 }
                 ExchangeReply::ApplicationBusy => {
@@ -397,6 +403,7 @@ impl Mesh {
     async fn exchange(&self, peer: Principal, method: u16, body: &[u8]) -> Result<Vec<u8>> {
         let mut revision = self.subscribe();
         let mut pending = FuturesUnordered::new();
+        let mut active: VecDeque<(Nonce, AbortHandle)> = VecDeque::new();
         let mut attempted = HashSet::new();
         let mut hedge = Instant::now();
         let mut backoff = RETRY_MIN;
@@ -419,20 +426,41 @@ impl Mesh {
             let candidate = links
                 .iter()
                 .find(|link| !attempted.contains(&link.info().connection));
+            let due = pending.is_empty() || Instant::now() >= hedge;
+            // Keep the number of copies bounded, not the number of paths
+            // that can ever be attempted. A full window of stalled physical
+            // waiters must not prevent a later live interface from being used.
+            if candidate.is_some()
+                && due
+                && pending.len() == MAX_HEDGES
+                && active.len() == pending.len()
+                && let Some((_, oldest)) = active.pop_front()
+            {
+                oldest.abort();
+            }
             if let Some(link) = candidate
                 && pending.len() < MAX_HEDGES
-                && (pending.is_empty() || Instant::now() >= hedge)
+                && due
             {
                 let info = link.info();
                 attempted.insert(info.connection);
                 let link = Arc::clone(link);
                 let payload = body.to_vec();
+                let (abort, registration) = AbortHandle::new_pair();
+                active.push_back((info.connection, abort));
                 pending.push(Box::pin(async move {
-                    if method == INVOKE {
-                        link.call(method, payload).await
-                    } else {
-                        link.call_control(method, payload).await
-                    }
+                    let result = Abortable::new(
+                        async move {
+                            if method == INVOKE {
+                                link.call(method, payload).await
+                            } else {
+                                link.call_control(method, payload).await
+                            }
+                        },
+                        registration,
+                    )
+                    .await;
+                    (info.connection, result)
                 }));
                 // A healthy low-latency path completes before any hedge.
                 // A stalled path cannot hold the other paths hostage.
@@ -446,14 +474,16 @@ impl Mesh {
                     );
                 continue;
             }
-            let can_hedge = candidate.is_some() && pending.len() < MAX_HEDGES;
+            let can_hedge = candidate.is_some() && active.len() == pending.len();
             let exhausted = pending.is_empty() && candidate.is_none();
             if exhausted && let Some(reply) = lost.take() {
                 return Ok(reply);
             }
             tokio::select! {
-                Some(result) = pending.next(), if !pending.is_empty() => match result {
-                    Ok(reply) => {
+                Some((connection, result)) = pending.next(), if !pending.is_empty() => {
+                    active.retain(|(id, _)| *id != connection);
+                    match result {
+                    Ok(Ok(reply)) => {
                         // A different receiver incarnation may have accepted
                         // another path under the same peer identity. Prefer a
                         // surviving session; never replay in a new session.
@@ -464,8 +494,10 @@ impl Mesh {
                             return Ok(reply);
                         }
                     }
-                    Err(error) if transient(&error) => hedge = Instant::now(),
-                    Err(error) => return Err(error),
+                    Ok(Err(error)) if transient(&error) => hedge = Instant::now(),
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => {},
+                    }
                 },
                 changed = revision.changed() => { changed?; },
                 () = tokio::time::sleep_until(hedge), if can_hedge => {},
@@ -477,3 +509,6 @@ impl Mesh {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

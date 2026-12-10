@@ -506,39 +506,40 @@ impl NativeCacheClient {
             Role,
             mesh::{decode, encode},
         };
-        let hints = sccache_peer_identity::RouteSet::new(
-            self.peer.scheduler_address(),
-            self.cache_routes().iter(),
-        );
-        let bytes = if let Some(known) = known {
+        if let Some(known) = known {
+            let hints = sccache_peer_identity::RouteSet::new(
+                self.peer.scheduler_address(),
+                self.cache_routes().iter(),
+            );
             let link = self
                 .routes
                 .mesh_link(self.peer.scheduler_id(), Role::Scheduler, &hints)
                 .await?;
-            link.call(paths::MESH_WATCH_INCARNATION, encode(&known)?)
-                .await?
-        } else {
-            // This read-only observation may open a fresh logical session
-            // after the receiver explicitly reports a lost incarnation.
-            let body = encode(&())?;
-            let request = || {
-                self.routes.reliable_control(
-                    self.peer.scheduler_id(),
-                    Role::Scheduler,
-                    Some(&hints),
+            return decode(
+                &link
+                    .call(paths::MESH_WATCH_INCARNATION, encode(&known)?)
+                    .await?,
+            );
+        }
+        // A read-only observation may establish a new session after a remote
+        // incarnation change, but never extend its original time budget.
+        let deadline = transport::RequestDeadline::new(
+            sccache_timing::timeouts().cluster_heartbeat_request(),
+        )?;
+        let first = self
+            .reliable_scheduler_control(paths::MESH_OBSERVE_INCARNATION, &(), deadline.remaining()?)
+            .await;
+        match first {
+            Err(error) if error.is::<sccache_cluster_identity::mesh::ReliableSessionLost>() => {
+                self.reliable_scheduler_control(
                     paths::MESH_OBSERVE_INCARNATION,
-                    body.clone(),
-                    sccache_timing::timeouts().cluster_heartbeat_request(),
+                    &(),
+                    deadline.remaining()?,
                 )
-            };
-            match request().await {
-                Err(error) if error.is::<sccache_cluster_identity::mesh::ReliableSessionLost>() => {
-                    request().await?
-                }
-                result => result?,
+                .await
             }
-        };
-        decode(&bytes)
+            result => result,
+        }
     }
 
     /// Query scheduler status using the same pinned cluster identity as builds.

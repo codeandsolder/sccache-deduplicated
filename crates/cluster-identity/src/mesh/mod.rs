@@ -88,7 +88,7 @@ type PeerGate = dyn Fn(PeerId, Role) -> bool + Send + Sync;
 type HandlerFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
 type Handler = dyn Fn(RemotePeer, Vec<u8>) -> HandlerFuture + Send + Sync;
 /// Independent RPC admission lanes; lifecycle traffic retains reserved capacity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Lane {
     Ordinary,
     Control,
