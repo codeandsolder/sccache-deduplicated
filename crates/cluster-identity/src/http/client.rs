@@ -577,7 +577,6 @@ mod tests {
             request.uri(),
             "https://cluster.invalid:4226/api/v1/cluster/probe?test=%2F"
         );
-        drop(transport);
         Ok(())
     }
 
@@ -871,15 +870,10 @@ mod tests {
         assert!(peer.refresh().await.is_err()); // retry delay, not another enrollment
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         assert!(peer.current()?.renewal_due(std::time::Duration::ZERO));
-        drop(server);
         Ok(())
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "server and transport own the pinned concurrent handshake and request until the response"
-    )]
     async fn handshake_saturation_queues_accepted_socket() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let server = server(directory.path(), true).await?;
@@ -974,10 +968,6 @@ mod tests {
             .send()
             .await;
         assert!(probe.is_err());
-        drop(without_certificate);
-        drop(enrolled);
-        drop(data);
-        drop(server);
         Ok(())
     }
 
@@ -988,7 +978,6 @@ mod tests {
         let bootstrap = EnrollmentClient::new(&server.ca, server.id, server.address, None)?;
         let worker = Identity::open(&directory.path().join("worker.pem"))?;
         let credential = bootstrap.enroll(worker, Role::Node, "worker-token").await?;
-        drop(bootstrap);
         let foreign = ClusterCa::open(&directory.path().join("foreign-ca.pem"))?;
         assert!(
             EnrollmentClient::new(
@@ -1099,10 +1088,6 @@ mod tests {
                 .await
                 .is_err()
         );
-        drop(wrong_scheduler);
-        drop(enrolled);
-        drop(bootstrap);
-        drop(server);
         Ok(())
     }
 }
@@ -1175,42 +1160,6 @@ mod worker_tests {
         assert_eq!(path.remote, source);
         assert_eq!(path.local, first_addr.ip());
         assert_eq!(response.text().await?, scheduler_id.to_string());
-        drop(bound);
-        Ok(())
-    }
-
-    async fn verify_rejected_route_credentials(
-        scheduler: &TlsCredentials,
-        ca: &X509,
-        worker_id: PeerId,
-        scheduler_id: PeerId,
-        first_addr: SocketAddr,
-        second_addr: SocketAddr,
-    ) -> Result<()> {
-        let wrong_peer = ClusterHttpClient::new(scheduler, scheduler_id, Role::Node, second_addr)?;
-        assert!(
-            wrong_peer
-                .request(http::Method::GET, "/probe")?
-                .send()
-                .await
-                .is_err()
-        );
-        let anonymous = ClusterHttpClient::with_trust(
-            Trust::Bootstrap(ca),
-            worker_id,
-            Role::Node,
-            first_addr,
-            None,
-        )?;
-        assert!(
-            anonymous
-                .request(http::Method::GET, "/probe")?
-                .send()
-                .await
-                .is_err()
-        );
-        drop(wrong_peer);
-        drop(anonymous);
         Ok(())
     }
 
@@ -1279,15 +1228,28 @@ mod worker_tests {
                 .request(http::Method::GET, "//foreign.invalid/")
                 .is_err()
         );
-        verify_rejected_route_credentials(
-            &scheduler,
-            &ca,
+        let wrong_peer = ClusterHttpClient::new(&scheduler, scheduler_id, Role::Node, second_addr)?;
+        assert!(
+            wrong_peer
+                .request(http::Method::GET, "/probe")?
+                .send()
+                .await
+                .is_err()
+        );
+        let anonymous = ClusterHttpClient::with_trust(
+            Trust::Bootstrap(&ca),
             worker_id,
-            scheduler_id,
+            Role::Node,
             first_addr,
-            second_addr,
-        )
-        .await?;
+            None,
+        )?;
+        assert!(
+            anonymous
+                .request(http::Method::GET, "/probe")?
+                .send()
+                .await
+                .is_err()
+        );
         let wrong_role = ClusterHttpClient::new(&renewed, worker_id, Role::Node, first_addr)?;
         assert_eq!(
             wrong_role
@@ -1299,8 +1261,6 @@ mod worker_tests {
         );
         first_task.abort();
         second_task.abort();
-        drop(tls);
-        drop(second_path);
         Ok(())
     }
 }

@@ -88,7 +88,6 @@ impl PeerCredentials {
                 let token = enrollment_token()?;
                 let client = EnrollmentClient::new(&ca, config.scheduler_id, scheduler, None)?;
                 let credential = client.enroll(identity, role, &token).await?;
-                drop(client);
                 credential.persist(&path)?;
                 credential
             }

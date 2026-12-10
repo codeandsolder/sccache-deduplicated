@@ -16,10 +16,6 @@ impl Endpoint {
         Self::start_at(credentials, "127.0.0.1:0").await
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "TLS listener is moved into the accept task and owns its lifetime"
-    )]
     async fn start_at(credentials: &TlsCredentials, address: &str) -> Result<Self> {
         let tls = Arc::new(ClusterListener::new(credentials)?);
         let permitted = Arc::new(AtomicBool::new(true));
@@ -71,10 +67,8 @@ async fn authenticated_duplex_links_are_shared_per_actual_interface_pair() -> Re
     let _b_echo = b_mesh.register(7, |_, body| async move { Ok(body) })?;
     let client = ClusterHttpClient::new(&a, b.id()?, Role::Node, endpoint.address)?;
     let link = client.mesh_link().await?;
-    drop(client);
     let another = ClusterHttpClient::new(&a, b.id()?, Role::Node, endpoint.address)?;
     assert!(Arc::ptr_eq(&link, &another.mesh_link().await?));
-    drop(another);
     let remote = await_link(&b_mesh, a.id()?).await?;
     let (a_reply, b_reply) =
         tokio::try_join!(link.call(7, vec![1, 2, 3]), remote.call(7, vec![4, 5, 6]))?;
@@ -92,7 +86,6 @@ async fn authenticated_duplex_links_are_shared_per_actual_interface_pair() -> Re
             ("127.0.0.2".parse()?, None),
         )?;
         let second = alternate.mesh_link().await?;
-        drop(alternate);
         assert_ne!(
             second.info().remote.local_path.local,
             link.info().remote.local_path.local
@@ -127,7 +120,6 @@ async fn outbound_established_link_obeys_local_revocation() -> Result<()> {
     let link = client.mesh_link().await?;
     let b_mesh = b.mesh()?;
     let remote = await_link(&b_mesh, a.id()?).await?;
-    drop(b_mesh);
     assert_eq!(remote.call(7, vec![4]).await?, [4]);
     permitted.store(false, Ordering::Release);
     mesh.recheck_authorization();
@@ -139,8 +131,6 @@ async fn outbound_established_link_obeys_local_revocation() -> Result<()> {
             .is_err()
     );
     assert!(client.mesh_link().await.is_err());
-    drop(client);
-    drop(mesh);
     Ok(())
 }
 
@@ -172,8 +162,6 @@ async fn crossed_connections_converge_to_one_bidirectional_link() -> Result<()> 
     let to_b = ClusterHttpClient::new(&a, b.id()?, Role::Node, b_endpoint.address)?;
     let to_a = ClusterHttpClient::new(&b, a.id()?, Role::Node, a_endpoint.address)?;
     let _ = tokio::try_join!(to_b.mesh_link(), to_a.mesh_link())?;
-    drop(to_b);
-    drop(to_a);
     let from_a = await_link(&a_mesh, b.id()?).await?;
     let from_b = await_link(&b_mesh, a.id()?).await?;
     assert_eq!(a_mesh.links().len(), 1);
@@ -301,7 +289,6 @@ async fn local_address_removal_retires_only_affected_authenticated_link() -> Res
     assert!(v6_client.mesh_link().await.is_err());
     a_mesh.reconcile_local_addresses(&available);
     let restored = v6_client.mesh_link().await?;
-    drop(v6_client);
     assert_ne!(restored.info().connection, removed.info().connection);
     assert_eq!(restored.call(7, vec![2]).await?, [2]);
     assert_eq!(healthy.call(7, vec![3]).await?, [3]);
@@ -327,7 +314,6 @@ async fn large_rpc_does_not_prevent_independent_small_rpc() -> Result<()> {
     .await??;
     assert_eq!(large, payload);
     assert_eq!(small, [42]);
-    drop(client);
     Ok(())
 }
 
@@ -378,7 +364,6 @@ async fn cancelled_wait_does_not_block_independent_rpc() -> Result<()> {
     call.abort();
     tokio::time::timeout(Duration::from_secs(5), done).await??;
     assert!(!link.closed());
-    drop(client);
     Ok(())
 }
 
@@ -457,7 +442,6 @@ async fn lifecycle_rpc_survives_saturated_subscription_capacity() -> Result<()> 
         [43]
     );
     assert!(!link.closed());
-    drop(client);
     Ok(())
 }
 
