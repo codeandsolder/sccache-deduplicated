@@ -47,6 +47,7 @@ case "$tier" in
       execution::tests::composed_caller_hardlinks_retain_worker_inode_and_write_propagation
       execution::tests::concurrent_namespace_operations_preserve_observation_order
       execution::tests::process_aliases_resolve_through_caller_symlinks_without_importing_procfs
+      execution::tests::descriptor_aliases_preserve_unnamed_and_unlinked_inodes
       compiler::native::tests::native_substituted_assembler_observation_replays_and_invalidates
       compiler::native::tests::native_runtime_incremental_external_input_mutation
       compiler::native::tests::native_runtime_incremental_dual_role_input_mutation

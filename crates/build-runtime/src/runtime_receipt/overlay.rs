@@ -23,6 +23,12 @@ pub enum PathKind {
     MagicLink(Vec<u8>),
     /// A procfs descriptor link to a kernel object with no pathname.
     AnonymousLink(Vec<u8>),
+    /// A descriptor magic link to a previously observed open, regardless of
+    /// whether that inode still has a directory entry.
+    DescriptorLink {
+        target: Vec<u8>,
+        opened: u64,
+    },
 }
 
 impl PathKind {
@@ -72,6 +78,12 @@ impl PathKind {
                     && Self::anonymous_target(target).is_some(),
                 "invalid anonymous kernel descriptor link"
             ),
+            Self::DescriptorLink { target, .. } => ensure!(
+                super::kernel::descriptor_link_name(path)
+                    && !target.is_empty()
+                    && !target.contains(&0),
+                "invalid observed descriptor link"
+            ),
             Self::Symlink(target) => ensure!(
                 !target.is_empty() && !target.contains(&0),
                 "invalid kernel symlink"
@@ -102,6 +114,11 @@ enum Inode {
     Immutable(BuildPath),
     Generated(usize),
     KernelDescriptor(Vec<u8>),
+    Unnamed(u64),
+    DescriptorAlias {
+        path: BuildPath,
+        referent: Box<RuntimeNode>,
+    },
 }
 
 /// A current name's original caller coordinate (if any) and actual type.
@@ -111,11 +128,19 @@ pub struct RuntimeNode {
     pub origin: Option<BuildPath>,
     pub kind: PathKind,
     inode: Inode,
+    // The procfs descriptor spelling is not an ordinary namespace path.
+    descriptor_spelling: Option<Vec<u8>>,
 }
 
 impl RuntimeNode {
     pub(super) fn same_inode(&self, other: &Self) -> bool {
         self.inode == other.inode
+    }
+
+    pub(super) fn resolved_spelling<'a>(&'a self, path: &'a BuildPath) -> &'a [u8] {
+        self.descriptor_spelling
+            .as_deref()
+            .unwrap_or(path.as_bytes())
     }
 }
 
@@ -129,17 +154,22 @@ impl NamespaceEntry for PathKind {
             Self::Symlink(target) | Self::MagicLink(target) | Self::AnonymousLink(target) => {
                 Some(target)
             }
+            Self::DescriptorLink { target, .. } => Some(target),
             _ => None,
         }
     }
 
     fn is_magic_link(&self) -> bool {
-        matches!(self, Self::MagicLink(_) | Self::AnonymousLink(_))
+        matches!(
+            self,
+            Self::MagicLink(_) | Self::AnonymousLink(_) | Self::DescriptorLink { .. }
+        )
     }
 
     fn direct_target(&self) -> Option<Self> {
         match self {
             Self::AnonymousLink(target) => Self::anonymous_target(target),
+            Self::DescriptorLink { .. } => Some(Self::File),
             _ => None,
         }
     }
@@ -159,6 +189,13 @@ impl NamespaceEntry for RuntimeNode {
     }
 
     fn direct_target(&self) -> Option<Self> {
+        if let (PathKind::DescriptorLink { target, .. }, Inode::DescriptorAlias { referent, .. }) =
+            (&self.kind, &self.inode)
+        {
+            let mut node = (**referent).clone();
+            node.descriptor_spelling = Some(target.clone());
+            return Some(node);
+        }
         let PathKind::AnonymousLink(target) = &self.kind else {
             return None;
         };
@@ -166,6 +203,7 @@ impl NamespaceEntry for RuntimeNode {
             origin: None,
             kind: self.kind.direct_target()?,
             inode: Inode::KernelDescriptor(target.clone()),
+            descriptor_spelling: None,
         })
     }
 }
@@ -200,6 +238,7 @@ pub struct RuntimeOverlay<'a> {
     baseline: &'a ManifestNamespace<'a>,
     changes: Vec<Change>,
     private_mounts: Option<&'a std::collections::BTreeMap<BuildPath, crate::TreeManifest>>,
+    descriptors: BTreeMap<u64, RuntimeNode>,
     #[cfg(target_os = "linux")]
     kernel_entries: std::collections::BTreeMap<BuildPath, PathKind>,
 }
@@ -211,6 +250,7 @@ impl<'a> RuntimeOverlay<'a> {
             baseline,
             changes: Vec::new(),
             private_mounts: None,
+            descriptors: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             kernel_entries: std::collections::BTreeMap::new(),
         }
@@ -287,12 +327,27 @@ impl<'a> RuntimeOverlay<'a> {
         if super::kernel::mounted(&path) {
             let kind = super::kernel::fixed_entry(&path)
                 .or_else(|| self.kernel_entries.get(&path).cloned());
-            return Ok(kind.map_or(PathState::PrivateAbsent, |kind| {
-                PathState::Present(RuntimeNode {
-                    origin: None,
-                    inode: Inode::Immutable(path),
-                    kind,
-                })
+            let Some(kind) = kind else {
+                return Ok(PathState::PrivateAbsent);
+            };
+            let inode = if let PathKind::DescriptorLink { opened, .. } = &kind {
+                Inode::DescriptorAlias {
+                    path,
+                    referent: Box::new(
+                        self.descriptors
+                            .get(opened)
+                            .context("descriptor link refers to an unobserved open")?
+                            .clone(),
+                    ),
+                }
+            } else {
+                Inode::Immutable(path)
+            };
+            return Ok(PathState::Present(RuntimeNode {
+                origin: None,
+                inode,
+                kind,
+                descriptor_spelling: None,
             }));
         }
         if let Some((point, tree)) = self.private_mounts.and_then(|mounts| {
@@ -309,6 +364,7 @@ impl<'a> RuntimeOverlay<'a> {
                     origin: None,
                     kind: PathKind::from_manifest(object)?,
                     inode: Inode::Immutable(inode),
+                    descriptor_spelling: None,
                 })),
                 None => Ok(PathState::PrivateAbsent),
             };
@@ -318,6 +374,7 @@ impl<'a> RuntimeOverlay<'a> {
                 origin: Some(path),
                 kind: PathKind::from_manifest(object)?,
                 inode: Inode::Immutable(inode),
+                descriptor_spelling: None,
             })),
             None => Ok(PathState::CallerAbsent(path)),
         }
@@ -439,8 +496,27 @@ impl<'a> RuntimeOverlay<'a> {
             origin: None,
             kind,
             inode: Inode::Generated(self.changes.len()),
+            descriptor_spelling: None,
         };
         self.changes.push(Change::Create { path, node });
+    }
+
+    pub(super) fn unnamed_file(opened: u64) -> RuntimeNode {
+        RuntimeNode {
+            origin: None,
+            kind: PathKind::File,
+            inode: Inode::Unnamed(opened),
+            descriptor_spelling: None,
+        }
+    }
+
+    pub(super) fn remember_descriptor(&mut self, opened: u64, mut node: RuntimeNode) -> Result<()> {
+        node.descriptor_spelling = None;
+        ensure!(
+            self.descriptors.insert(opened, node).is_none(),
+            "duplicate observed open identity"
+        );
+        Ok(())
     }
 
     /// A successful unlink or rmdir makes this name private absence.
@@ -455,11 +531,16 @@ impl<'a> RuntimeOverlay<'a> {
         let PathState::Present(node) = self.entry(source)? else {
             anyhow::bail!("successful runtime hardlink has no source inode");
         };
+        self.link_node(node, destination);
+        Ok(())
+    }
+
+    pub(super) fn link_node(&mut self, mut node: RuntimeNode, destination: BuildPath) {
+        node.descriptor_spelling = None;
         self.changes.push(Change::Create {
             path: destination,
             node,
         });
-        Ok(())
     }
 
     /// Move or exchange names (including entire subtrees). A successful

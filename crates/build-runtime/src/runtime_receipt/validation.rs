@@ -326,9 +326,10 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
             let kind = match node.kind {
                 PathKind::Directory => libc::DT_DIR,
                 PathKind::File => libc::DT_REG,
-                PathKind::Symlink(_) | PathKind::MagicLink(_) | PathKind::AnonymousLink(_) => {
-                    libc::DT_LNK
-                }
+                PathKind::Symlink(_)
+                | PathKind::MagicLink(_)
+                | PathKind::AnonymousLink(_)
+                | PathKind::DescriptorLink { .. } => libc::DT_LNK,
                 PathKind::CharacterDevice => libc::DT_CHR,
                 PathKind::Fifo => libc::DT_FIFO,
                 PathKind::Socket => libc::DT_SOCK,
@@ -472,30 +473,55 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 }
                 validate_error(&observed, *errno, kind)
             }
-            LookupOutcome::Success { resolved, link } => match observed {
-                NamespaceLookup::Present { path, object } => {
-                    validate_success(&path, &object, kind, resolved.as_ref(), link.as_deref())
+            LookupOutcome::Success {
+                resolved,
+                link,
+                opened,
+            } => {
+                let node = match observed {
+                    NamespaceLookup::Present { path, object } => {
+                        validate_success(&path, &object, kind, resolved.as_ref(), link.as_deref())?;
+                        if matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64)
+                        {
+                            // An allocation whose descriptor was already closed
+                            // cannot participate in any later descriptor operation.
+                            if let Some(opened) = opened {
+                                RuntimeOverlay::unnamed_file(*opened)
+                            } else {
+                                object
+                            }
+                        } else {
+                            object
+                        }
+                    }
+                    NamespaceLookup::Failed {
+                        path: missing,
+                        reason: LookupFailure::Absent,
+                        final_component: true,
+                    } if matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0) =>
+                    {
+                        let resolved = resolved
+                            .as_ref()
+                            .context("created file has no descriptor path")?;
+                        ensure!(
+                            resolved.as_bytes() == missing.as_bytes(),
+                            "creation did not reach missing component"
+                        );
+                        self.overlay.create(missing.clone(), PathKind::File);
+                        let PathState::Present(node) = self.overlay.entry(&missing)? else {
+                            anyhow::bail!("created inode unavailable")
+                        };
+                        node
+                    }
+                    NamespaceLookup::Failed { .. } => anyhow::bail!(
+                        "successful runtime lookup contradicts admitted topology: {path:?}"
+                    ),
+                };
+                if let Some(opened) = opened {
+                    self.overlay.remember_descriptor(*opened, node)?;
                 }
-                NamespaceLookup::Failed {
-                    path: missing,
-                    reason: LookupFailure::Absent,
-                    final_component: true,
-                } if matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0) =>
-                {
-                    let resolved = resolved
-                        .as_ref()
-                        .context("created file has no descriptor path")?;
-                    ensure!(
-                        resolved.as_bytes() == missing.as_bytes(),
-                        "creation did not reach missing component"
-                    );
-                    self.overlay.create(missing, PathKind::File);
-                    Ok(())
-                }
-                NamespaceLookup::Failed { .. } => anyhow::bail!(
-                    "successful runtime lookup contradicts admitted topology: {path:?}"
-                ),
-            },
+                Ok(())
+            }
         }
     }
 
@@ -611,11 +637,11 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 )?;
             }
             MutationKind::Hardlink { flags } => {
-                let (source, _) =
+                let (_, source) =
                     self.present(path, flags & libc::AT_SYMLINK_FOLLOW as u64 != 0)?;
                 let destination =
                     self.absent_destination(target.context("missing hardlink destination")?)?;
-                self.overlay.link(&source, destination)?;
+                self.overlay.link_node(source, destination);
             }
             MutationKind::Truncate | MutationKind::Metadata { .. } => {
                 self.present(path, mutation_follows(kind))?;
@@ -662,6 +688,9 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
 
     fn observe(&mut self, observation: &RuntimeObservation) -> Result<()> {
         match observation {
+            RuntimeObservation::AnonymousFile { opened } => self
+                .overlay
+                .remember_descriptor(*opened, RuntimeOverlay::unnamed_file(*opened)),
             RuntimeObservation::Lookup {
                 path,
                 kind,
@@ -859,7 +888,7 @@ fn validate_success(
     }
     if let Some(resolved) = resolved {
         ensure!(
-            resolved.as_bytes() == path.as_bytes(),
+            resolved.as_bytes() == node.resolved_spelling(path),
             "descriptor resolved to another inode spelling"
         );
     }
@@ -1067,6 +1096,7 @@ mod tests {
         Ok(LookupOutcome::Success {
             resolved: Some(operand(path)?),
             link: None,
+            opened: None,
         })
     }
 
@@ -1137,6 +1167,7 @@ mod tests {
                 outcome: LookupOutcome::Success {
                     resolved: None,
                     link: None,
+                    opened: None,
                 },
             },
             open(
@@ -1318,6 +1349,7 @@ mod tests {
             outcome: LookupOutcome::Success {
                 resolved: None,
                 link: None,
+                opened: None,
             },
         }])?;
         assert!(
@@ -1611,6 +1643,7 @@ mod tests {
                     outcome: LookupOutcome::Success {
                         resolved: None,
                         link: None,
+                        opened: None,
                     },
                     kernel_entries: BTreeMap::new(),
                 },

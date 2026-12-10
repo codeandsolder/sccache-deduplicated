@@ -71,6 +71,8 @@ pub enum LookupOutcome {
         resolved: Option<ObservedPath>,
         /// The exact readlink bytes, including truncation.
         link: Option<Vec<u8>>,
+        /// Attempt-local identity of a regular inode or symlink opened by the tracee.
+        opened: Option<u64>,
     },
     Error(i32),
 }
@@ -108,6 +110,8 @@ pub enum MutationKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RuntimeObservation {
+    /// A file created without a pathname (memfd_create).
+    AnonymousFile { opened: u64 },
     Lookup {
         path: ObservedPath,
         kind: LookupKind,
@@ -186,6 +190,7 @@ impl RuntimeReceipt {
         let mut executed = false;
         for observation in &self.observations {
             match observation {
+                RuntimeObservation::AnonymousFile { .. } => {}
                 RuntimeObservation::Executed { path, chain, .. } => {
                     ensure!(
                         chain.first() == Some(path) && chain.len() <= 8,
@@ -201,9 +206,15 @@ impl RuntimeReceipt {
                 } => {
                     validate_kernel_entries(kernel_entries)?;
                     outcome.validate()?;
-                    if let LookupOutcome::Success { resolved, link } = outcome {
+                    if let LookupOutcome::Success {
+                        resolved,
+                        link,
+                        opened,
+                    } = outcome
+                    {
                         ensure!(
-                            resolved.is_none() || matches!(kind, LookupKind::Open { .. }),
+                            (resolved.is_none() && opened.is_none())
+                                || matches!(kind, LookupKind::Open { .. }),
                             "unexpected resolved descriptor"
                         );
                         match kind {
@@ -262,6 +273,10 @@ impl RuntimeReceipt {
                                 resolved: Some(_),
                                 ..
                             } | LookupOutcome::Success { link: Some(_), .. }
+                                | LookupOutcome::Success {
+                                    opened: Some(_),
+                                    ..
+                                }
                         ),
                         "unexpected mutation result"
                     );

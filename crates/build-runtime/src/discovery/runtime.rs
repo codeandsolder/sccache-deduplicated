@@ -56,6 +56,7 @@ pub(super) fn additional_syscalls() -> Vec<libc::c_long> {
     let mut calls = vec![
         libc::SYS_execve,
         libc::SYS_getdents64,
+        libc::SYS_memfd_create,
         libc::SYS_chdir,
         libc::SYS_fchdir,
         libc::SYS_statfs,
@@ -117,6 +118,7 @@ enum DirectoryFormat {
 }
 
 enum CallKind {
+    AnonymousFile,
     Lookup(LookupKind),
     Directory {
         buffer: usize,
@@ -300,6 +302,7 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
         _ => {}
     }
     match number {
+        libc::SYS_memfd_create => (PathArgument::Descriptor(-1), CallKind::AnonymousFile),
         libc::SYS_getdents64 => (
             args.fd(0),
             CallKind::Directory {
@@ -423,7 +426,11 @@ fn process_aliases(pid: Pid) -> Result<(Vec<u8>, Vec<u8>)> {
     ))
 }
 
-fn topology_entry(root: &impl std::os::fd::AsFd, logical: &BuildPath) -> Result<Option<PathKind>> {
+fn topology_entry(
+    receipt: &Receipt,
+    root: &impl std::os::fd::AsFd,
+    logical: &BuildPath,
+) -> Result<Option<PathKind>> {
     use std::os::unix::fs::FileTypeExt as _;
     let name = Path::new(std::ffi::OsStr::from_bytes(logical.as_bytes()));
     let fd = match openat2(
@@ -457,7 +464,11 @@ fn topology_entry(root: &impl std::os::fd::AsFd, logical: &BuildPath) -> Result<
             } else {
                 target
             };
-            if target.starts_with(b"/") {
+            if crate::runtime_receipt::kernel::descriptor_link_name(logical)
+                && let Some(opened) = receipt.descriptor_at(root, logical)?
+            {
+                Some(PathKind::DescriptorLink { target, opened })
+            } else if target.starts_with(b"/") {
                 Some(PathKind::MagicLink(target))
             } else {
                 PathKind::anonymous_link(target)
@@ -477,6 +488,7 @@ fn topology_entry(root: &impl std::os::fd::AsFd, logical: &BuildPath) -> Result<
 }
 
 fn kernel_entries(
+    receipt: &Receipt,
     pid: Pid,
     path: &Path,
     kind: &LookupKind,
@@ -500,7 +512,7 @@ fn kernel_entries(
     let mut aliases = None;
     resolve_path(&path_bytes(path)?, policy, |logical| {
         if !kernel::mounted(logical) {
-            return topology_entry(&root, logical);
+            return topology_entry(receipt, &root, logical);
         }
         if let Some(fixed) = kernel::fixed_entry(logical) {
             return Ok(Some(fixed));
@@ -516,7 +528,7 @@ fn kernel_entries(
                 thread.clone()
             }))
         } else {
-            topology_entry(&root, logical)?
+            topology_entry(receipt, &root, logical)?
         };
         if let Some(entry) = &entry {
             entries.insert(logical.clone(), entry.clone());
@@ -527,6 +539,7 @@ fn kernel_entries(
 }
 
 fn mutation_kernel_entries(
+    receipt: &Receipt,
     pid: Pid,
     path: &Path,
     follow: bool,
@@ -540,9 +553,9 @@ fn mutation_kernel_entries(
         },
         mask: 0,
     };
-    let mut entries = kernel_entries(pid, path, &metadata(follow))?;
+    let mut entries = kernel_entries(receipt, pid, path, &metadata(follow))?;
     if let Some(target) = target {
-        for (path, entry) in kernel_entries(pid, target, &metadata(false))? {
+        for (path, entry) in kernel_entries(receipt, pid, target, &metadata(false))? {
             if let Some(previous) = entries.insert(path, entry.clone()) {
                 ensure!(
                     previous == entry,
@@ -554,10 +567,10 @@ fn mutation_kernel_entries(
     Ok(entries)
 }
 
-pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
+pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
     let args = SyscallArguments(raw);
     let number = libc::c_long::try_from(number)?;
-    let (operation, path, flags, kind) = Operation::decode(number.cast_unsigned(), raw)
+    let (operation, mut path, flags, mut kind) = Operation::decode(number.cast_unsigned(), raw)
         .map_or_else(
             || {
                 let (operand, kind) = extra_call(pid, number, &args);
@@ -599,6 +612,27 @@ pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
                 (operation, path, flags, CallKind::Lookup(kind))
             },
         );
+    // AT_EMPTY_PATH binds the descriptor inode, not its current pathname.
+    // Normalize this operand to the tracee's procfs descriptor link, which
+    // is resolved using the recorded open identity below.
+    if number == libc::SYS_linkat
+        && raw[4] & libc::AT_EMPTY_PATH as u64 != 0
+        && read_bytes::<1>(pid, args.address(1)).is_ok_and(|byte| byte == [0])
+    {
+        let fd = args.descriptor(0);
+        path = Ok(Some(if fd == libc::AT_FDCWD {
+            PathBuf::from("/proc/thread-self/cwd")
+        } else {
+            PathBuf::from(format!("/proc/thread-self/fd/{fd}"))
+        }));
+        if let CallKind::Mutation {
+            kind: MutationKind::Hardlink { flags },
+            ..
+        } = &mut kind
+        {
+            *flags |= libc::AT_SYMLINK_FOLLOW as u64;
+        }
+    }
     // Descriptor-only metadata and permission operations do not select
     // names: the original open (or the command's declared stdin/stdout
     // contract) already owns the dependency. In particular a deleted
@@ -623,13 +657,14 @@ pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
     };
     let kernel_entries = match (&path, &kind) {
         (Ok(Some(path)), CallKind::Lookup(kind)) if !descriptor_only => {
-            kernel_entries(pid, path, kind)
+            kernel_entries(receipt, pid, path, kind)
         }
         (Ok(Some(path)), CallKind::Directory { .. }) => {
-            kernel_entries(pid, path, &LookupKind::Enumerate)
+            kernel_entries(receipt, pid, path, &LookupKind::Enumerate)
         }
         (Ok(Some(path)), CallKind::Mutation { kind, target }) if !descriptor_only => {
             mutation_kernel_entries(
+                receipt,
                 pid,
                 path,
                 crate::runtime_receipt::validation::mutation_follows(kind),
@@ -637,7 +672,7 @@ pub(super) fn pending(pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
             )
         }
         (Ok(Some(path)), CallKind::Symlink { .. }) => {
-            mutation_kernel_entries(pid, path, false, None)
+            mutation_kernel_entries(receipt, pid, path, false, None)
         }
         _ => Ok(BTreeMap::new()),
     };
@@ -735,6 +770,7 @@ fn blocking_type(file: &File, flags: u64) -> Result<bool> {
 }
 
 fn blocking_path(
+    receipt: &Receipt,
     root: &impl std::os::fd::AsFd,
     path: &Path,
     call: &Call,
@@ -758,7 +794,7 @@ fn blocking_path(
         if let Some(entry) = kernel::fixed_entry(logical) {
             return Ok(Some(entry));
         }
-        topology_entry(root, logical)
+        topology_entry(receipt, root, logical)
     })?;
     match lookup {
         NamespaceLookup::Present { path, .. } => Ok(Some(path)),
@@ -768,7 +804,7 @@ fn blocking_path(
 
 /// A potentially blocking IPC open must not prevent a sibling from
 /// opening its other end. Ordinary named file operations remain ordered.
-fn blocking_open(pid: Pid, pending: &Pending) -> Result<OpenBlocking> {
+fn blocking_open(receipt: &Receipt, pid: Pid, pending: &Pending) -> Result<OpenBlocking> {
     let Some(flags) = pending.flags.as_ref().ok().copied().flatten() else {
         return Ok(OpenBlocking::No);
     };
@@ -795,7 +831,7 @@ fn blocking_open(pid: Pid, pending: &Pending) -> Result<OpenBlocking> {
         .as_ref()
         .is_ok_and(|entries| !entries.is_empty());
     let canonical = if kernel_alias {
-        let Some(path) = blocking_path(&root, path, call)? else {
+        let Some(path) = blocking_path(receipt, &root, path, call)? else {
             return Ok(OpenBlocking::Unknown);
         };
         Some(path)
@@ -849,7 +885,7 @@ fn blocking_open(pid: Pid, pending: &Pending) -> Result<OpenBlocking> {
     let canonical = if let Some(path) = canonical {
         path
     } else {
-        let Some(path) = blocking_path(&root, path, call)? else {
+        let Some(path) = blocking_path(receipt, &root, path, call)? else {
             return Ok(OpenBlocking::Unknown);
         };
         path
@@ -890,6 +926,8 @@ struct ReceiptData {
     observations: Vec<Option<RuntimeObservation>>,
     private_mounts: std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
     remaining: u64,
+    descriptors: BTreeMap<(u64, u64), u64>,
+    next_descriptor: u64,
 }
 
 impl ObservationSession {
@@ -915,6 +953,8 @@ impl ObservationSession {
             shared: Arc::new(Mutex::new(ReceiptData {
                 observations: Vec::new(),
                 private_mounts,
+                descriptors: BTreeMap::new(),
+                next_descriptor: 0,
                 remaining: limit
                     .checked_sub(header)
                     .and_then(|remaining| remaining.checked_sub(8))
@@ -938,6 +978,7 @@ impl ObservationSession {
             outcome: LookupOutcome::Success {
                 resolved: None,
                 link: None,
+                opened: None,
             },
         })
     }
@@ -987,7 +1028,7 @@ impl Receipt {
         pid: Pid,
         pending: &mut Pending,
     ) -> Result<bool> {
-        match blocking_open(pid, pending)? {
+        match blocking_open(self, pid, pending)? {
             OpenBlocking::No => Ok(false),
             OpenBlocking::Unknown => Ok(true),
             OpenBlocking::Named(file, path) => {
@@ -1083,6 +1124,53 @@ impl Receipt {
         Ok(bytes)
     }
 
+    // The kernel identity is only an attempt-local routing index. Each
+    // successful open gets a fresh token, so recycling a closed inode's
+    // device/inode number cannot refer to an older generation in the receipt.
+    fn register_descriptor(&self, pid: Pid, fd: i64) -> Result<Option<u64>> {
+        let metadata = match fs::metadata(format!("/proc/{pid}/fd/{fd}")) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_file() && !metadata.file_type().is_symlink() {
+            return Ok(None);
+        }
+        let mut data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        let token = data.next_descriptor;
+        data.next_descriptor = token
+            .checked_add(1)
+            .context("runtime descriptor identity overflow")?;
+        data.descriptors
+            .insert((metadata.dev(), metadata.ino()), token);
+        Ok(Some(token))
+    }
+
+    fn descriptor_at(
+        &self,
+        root: &impl std::os::fd::AsFd,
+        logical: &BuildPath,
+    ) -> Result<Option<u64>> {
+        let path = Path::new(std::ffi::OsStr::from_bytes(&logical.as_bytes()[1..]));
+        // Unlike IN_ROOT, ordinary statat follows the kernel's descriptor
+        // jump into the actual tracee inode. Never reopen the readlink text.
+        let stat = match rustix::fs::statat(root, path, rustix::fs::AtFlags::empty()) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::ACCESS) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?
+            .descriptors
+            .get(&(stat.st_dev, stat.st_ino))
+            .copied())
+    }
+
     fn outcome(
         &self,
         pid: Pid,
@@ -1129,7 +1217,19 @@ impl Receipt {
         } else {
             None
         };
-        Ok(LookupOutcome::Success { resolved, link })
+        let opened = if matches!(
+            pending.operation,
+            Operation::Open { .. } | Operation::OpenAt2 { .. }
+        ) {
+            self.register_descriptor(pid, result)?
+        } else {
+            None
+        };
+        Ok(LookupOutcome::Success {
+            resolved,
+            link,
+            opened,
+        })
     }
 
     fn syscall_operand(
@@ -1167,6 +1267,15 @@ impl Receipt {
             .take()
             .context("missing runtime syscall entry")?;
         if call.descriptor_only {
+            return Ok(());
+        }
+        if matches!(call.kind, CallKind::AnonymousFile) {
+            if !failed {
+                let opened = self
+                    .register_descriptor(pid, result)?
+                    .context("anonymous file has no regular inode")?;
+                self.record(RuntimeObservation::AnonymousFile { opened })?;
+            }
             return Ok(());
         }
         if let CallKind::Unsupported(number) = call.kind {
@@ -1258,7 +1367,9 @@ impl Receipt {
                     kernel_entries: call.kernel_entries?,
                 })
             }
-            CallKind::Unsupported(_) => anyhow::bail!("unreachable runtime syscall class"),
+            CallKind::AnonymousFile | CallKind::Unsupported(_) => {
+                anyhow::bail!("unreachable runtime syscall class")
+            }
         }
     }
 

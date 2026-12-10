@@ -598,6 +598,7 @@ impl CallerNamespace for Capture<'_> {
                     PathKind::CharacterDevice
                     | PathKind::MagicLink(_)
                     | PathKind::AnonymousLink(_)
+                    | PathKind::DescriptorLink { .. }
                     | PathKind::Fifo
                     | PathKind::Socket => {
                         anyhow::bail!("kernel resource cannot be captured as a caller input")
