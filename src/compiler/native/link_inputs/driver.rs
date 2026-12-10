@@ -34,7 +34,7 @@ impl PluginLoader {
             Self::Bfd
         } else if version.starts_with(b"GNU gold") {
             Self::Gold
-        } else if lld_version(version) {
+        } else if lld_major(version).is_some() {
             Self::Ignored
         } else {
             Self::Deferred
@@ -44,22 +44,18 @@ impl PluginLoader {
 
 /// LLVM permits arbitrary vendor branding before the LLD version
 /// marker. Distribution builds must not lose the ELF backend contract.
-fn lld_version(version: &[u8]) -> bool {
-    let line = version
-        .split(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
+fn lld_major(version: &[u8]) -> Option<u32> {
+    let line = version.split(|byte| *byte == b'\n').next()?;
     let mut tokens = line
         .split(u8::is_ascii_whitespace)
         .filter(|token| !token.is_empty());
     while let Some(token) = tokens.next() {
         if token == b"LLD" {
-            return tokens
-                .next()
-                .is_some_and(|number| number.first().is_some_and(u8::is_ascii_digit));
+            let number = tokens.next()?.split(|byte| !byte.is_ascii_digit()).next()?;
+            return std::str::from_utf8(number).ok()?.parse().ok();
         }
     }
-    false
+    None
 }
 
 #[test]
@@ -76,7 +72,7 @@ fn vendor_lld_preserves_link_backend_contract() {
         b"mold 2.42.1",
         b"not LLD version",
     ] {
-        assert!(!lld_version(version));
+        assert_eq!(lld_major(version), None);
     }
 }
 
@@ -890,6 +886,19 @@ fn coff_linker(flavor: &str, program: &Path, arguments: &[OsString]) -> bool {
         || crate::compiler::driver_plan::coff_linker_program(program)
 }
 
+/// LLD adds resource libraries relative to its actual executable, before
+/// the caller's LIB list. The COFF grammar omits these in MinGW mode.
+fn coff_default_paths(linker: &Path, major: u32) -> Result<Vec<PathBuf>> {
+    let binary = linker.canonicalize()?;
+    let root = binary
+        .parent()
+        .and_then(Path::parent)
+        .context("COFF linker installation root")?;
+    let lib = root.join("lib");
+    let runtime = lib.join("clang").join(major.to_string()).join("lib");
+    Ok(vec![runtime.join("windows"), runtime, lib])
+}
+
 fn coff_library_path(capture: &CapturedInvocation) -> Vec<PathBuf> {
     capture
         .environment
@@ -911,6 +920,12 @@ pub(super) fn native_arch(arch: &str) -> bool {
 }
 
 impl DriverPlan {
+    /// COFF relocation uses the selected LLD's native object contract.
+    /// Its target architecture need not match the Unix worker's architecture.
+    pub(super) fn relocatable_coff_linker(&self) -> bool {
+        self.search.coff && self.plugin_loader == PluginLoader::Ignored
+    }
+
     pub(super) fn discover(
         input: &LinkInputs,
         capture: &CapturedInvocation,
@@ -1062,6 +1077,8 @@ impl DriverPlan {
         )?;
         let (default_search, output_format) = if bfd {
             gnu_linker_defaults(&linker, &arguments, input, &cwd, &environment)?
+        } else if let Some(major) = lld_major(&version).filter(|_| coff) {
+            (coff_default_paths(&linker, major)?, None)
         } else {
             // ELF lld uses the explicit search paths supplied by its driver.
             (Vec::new(), None)
