@@ -1251,6 +1251,7 @@ impl RetainedReads {
         }
         let slot = Arc::new(RetainedSlot::new(entry.verified.upgrade()));
         entry.pending = Arc::downgrade(&slot);
+        drop(slots);
         Ok(slot)
     }
 
@@ -1276,17 +1277,19 @@ impl RetainedReads {
                 return Ok(Some((DecodeTiming::default(), Arc::clone(file))));
             }
             let result = fetch().await?;
-            if let Some((_, file)) = &result {
-                *guard = Some(Arc::clone(file));
-                // Active consumers keep the verified file alive after the
-                // original transfer slot is gone. The registry owns neither.
-                self.slots
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("retained read registry poisoned"))?
-                    .get_mut(&(blob.id, blob.size))
-                    .context("missing live retained read entry")?
-                    .verified = Arc::downgrade(file);
-            }
+            let Some((_, file)) = &result else {
+                return Ok(result);
+            };
+            *guard = Some(Arc::clone(file));
+            drop(guard);
+            // The slot remains pinned here, so newly arriving readers can
+            // use it before the weak active-consumer entry is published.
+            self.slots
+                .lock()
+                .map_err(|_| anyhow::anyhow!("retained read registry poisoned"))?
+                .get_mut(&(blob.id, blob.size))
+                .context("missing live retained read entry")?
+                .verified = Arc::downgrade(file);
             Ok(result)
         }
         .await;

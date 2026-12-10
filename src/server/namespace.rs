@@ -190,7 +190,7 @@ impl NativeTransfer {
                 // Retrieval already drives asynchronous owner lookup and peer I/O.
                 // Do not occupy a blocking worker while that same runtime needs
                 // its blocking pool to verify the retained bytes.
-                let file = group.read_async(blob).await?;
+                let file = Box::pin(group.read_async(blob)).await?;
                 if blob.size != 0 {
                     let (file, verified) = file.into_parts();
                     self.intermediate_read =
