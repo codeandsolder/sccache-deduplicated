@@ -4931,6 +4931,71 @@ pub fn value() -> u32 { 42 }
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_runtime_generated_assembler_directives() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        // The actual directive does not occur in either source file.
+        // The assembler's parameter substitution creates it at codegen time.
+        fs::write(
+            cwd.join("macro.s"),
+            br#"
+.section .rodata
+.macro embed operation
+.\operation "payload.bin"
+.endm
+embed incbin
+"#,
+        )?;
+        fs::write(cwd.join("macro.c"), br#"
+__asm__(".section .rodata\n.macro embed operation\n.\\operation \"payload.bin\"\n.endm\nembed incbin\n.text");
+int value;
+"#)?;
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            for source in ["macro.s", "macro.c"] {
+                let payload = cwd.join("payload.bin");
+                fs::write(&payload, b"generated-original")?;
+                let args = ["-c", source, "-o", "macro.o"];
+                let compile = |expected: &[u8], refresh: bool| -> Result<(String, String)> {
+                    let output = fixture.run_configured(compiler, &args, None, |command| {
+                        if refresh {
+                            command.env("SCCACHE_RECACHE", "1");
+                        }
+                    })?;
+                    let object = cwd.join("macro.o");
+                    assert!(
+                        fs::read(&object)?
+                            .windows(expected.len())
+                            .any(|part| part == expected)
+                    );
+                    fs::remove_file(object)?;
+                    action_report(&output)
+                };
+                let (key, origin) = compile(b"generated-original", false)?;
+                assert_eq!(origin, "worker");
+                assert_eq!(
+                    compile(b"generated-original", false)?,
+                    (key.clone(), "hit".into())
+                );
+                assert_eq!(
+                    compile(b"generated-original", true)?,
+                    (key.clone(), "worker".into())
+                );
+                fs::write(&payload, b"generated-modified")?;
+                let (changed, origin) = compile(b"generated-modified", false)?;
+                assert_ne!(key, changed);
+                assert_eq!(origin, "worker");
+                assert_eq!(
+                    compile(b"generated-modified", false)?,
+                    (changed, "hit".into())
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_runtime_dependency_publication_and_replay() -> Result<()> {
     direct_compiler_fixture(None, |fixture| {

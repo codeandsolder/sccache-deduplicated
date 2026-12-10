@@ -74,7 +74,7 @@ pub(super) struct SelectedToolchain {
 pub struct NativePackaging(CompilerInventory);
 
 enum CompilerInventory {
-    C(CInputsPackager, CToolchainPackager, CPackagingPolicy),
+    C(CInputsPackager, CToolchainPackager, CPackagingPolicy, bool),
     Rust(RustInputsPackager, RustToolchainPackager, RustResultPolicy),
     DirectDriver(MappedTree, NativeToolchain, DirectDriverStage),
 }
@@ -90,8 +90,9 @@ impl NativePackaging {
         inputs: CInputsPackager,
         toolchain: CToolchainPackager,
         policy: CPackagingPolicy,
+        observe: bool,
     ) -> Self {
-        Self(CompilerInventory::C(inputs, toolchain, policy))
+        Self(CompilerInventory::C(inputs, toolchain, policy, observe))
     }
 
     pub(super) const fn rust(
@@ -121,13 +122,14 @@ impl NativePackaging {
         matches!(
             self.0,
             CompilerInventory::DirectDriver(..)
+                | CompilerInventory::C(_, _, _, true)
                 | CompilerInventory::Rust(_, _, RustResultPolicy::Observed { .. })
         )
     }
 
     pub(super) fn discover_inputs(self) -> Result<(NativeInputPlan, DeferredToolchain)> {
         Ok(match self.0 {
-            CompilerInventory::C(inputs, toolchain, policy) => (
+            CompilerInventory::C(inputs, toolchain, policy, _) => (
                 inputs.native_mapping()?,
                 DeferredToolchain::C(toolchain, policy),
             ),

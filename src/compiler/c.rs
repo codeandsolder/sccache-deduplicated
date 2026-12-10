@@ -4132,6 +4132,15 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         } else {
             CPackagingPolicy::Full
         };
+        // A preprocessor proves source dependencies, not all codegen
+        // dependencies. Assembly macros, inline assembly and compiler-
+        // generated directives can select files without a literal .incbin
+        // token. Keep the existing optimized input preparation, but let
+        // the actual worker execution establish its complete closure.
+        let observe = matches!(
+            self.compiler.kind(),
+            CCompilerKind::Gcc | CCompilerKind::Clang
+        ) && !matches!(self.source, CSourceInput::CanonicalAssembly(_));
         let Self {
             parsed_args,
             cwd,
@@ -4170,6 +4179,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             inputs_packager,
             toolchain_packager,
             policy,
+            observe,
         ))
     }
 

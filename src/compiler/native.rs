@@ -2227,6 +2227,7 @@ impl CompilerPlan {
         let (inputs, toolchain) = packagers.discover_inputs()?;
         let compiler_result = toolchain.compiler_result(key);
         let rust_argument_offset = toolchain.is_rust().then_some(0);
+        let normalized_environment = !toolchain.preserves_environment();
         let mut command = command.into_spec()?;
         let pkg::NativeInputPlan {
             mapping: mapped,
@@ -2248,6 +2249,14 @@ impl CompilerPlan {
                 inputs.manifest(),
             )?
         };
+        if observes_runtime && normalized_environment {
+            // The preprocessor already consumed source-visible environment.
+            // Use an explicitly private, deterministic codegen temp root.
+            command.environment.insert(
+                b"TMPDIR".to_vec(),
+                runtime_dependencies::TEMP_DIRECTORY.as_bytes().to_vec(),
+            );
+        }
         let mut layout = layout.into_native_mapping()?;
         if observes_runtime && runtime_dependencies::private_temp(&command) {
             runtime_dependencies::declare_temp(
