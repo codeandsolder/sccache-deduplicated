@@ -1243,6 +1243,20 @@ impl LinkInputs {
         Ok(())
     }
 
+    fn add_existing_link_directories(
+        &self,
+        inputs: &mut pkg::ToolchainPackageBuilder,
+        directories: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<()> {
+        for directory in directories {
+            let physical = self.physical(&directory)?;
+            if physical.is_dir() {
+                inputs.add_dir(&physical)?;
+            }
+        }
+        Ok(())
+    }
+
     fn prepare_mappings(
         &self,
         mut driver: driver::DriverPlan,
@@ -1305,17 +1319,14 @@ impl LinkInputs {
         )?;
         let mut normalized =
             self.normalize_archives(&driver, &closure, preserve_search, &generated)?;
-        for directory in closure
-            .directories
-            .into_iter()
-            .chain(driver.discovery.directories)
-            .chain(driver.compilation.directories)
-        {
-            let physical = self.physical(&directory)?;
-            if physical.is_dir() {
-                inputs.add_dir(&physical)?;
-            }
-        }
+        self.add_existing_link_directories(
+            &mut inputs,
+            closure
+                .directories
+                .into_iter()
+                .chain(driver.discovery.directories)
+                .chain(driver.compilation.directories),
+        )?;
         let mut files = closure.files;
         for (file, bytes) in driver.response_files {
             files.remove(&file);
