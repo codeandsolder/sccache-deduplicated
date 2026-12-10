@@ -486,6 +486,30 @@ impl CallerNamespace for Capture<'_> {
     }
 }
 
+fn retain_observable_inode_groups(
+    root: &TreeManifest,
+    content: &mut BTreeSet<TreePath>,
+    topology: &BTreeSet<TreePath>,
+) {
+    // Retain inode equivalence and link counts of all admitted aliases
+    // when an actual access or directory record can observe the group.
+    let mut groups = BTreeMap::<TreePath, Vec<TreePath>>::new();
+    for (path, entry) in &root.entries {
+        if let TreeEntry::Hardlink(target) = entry {
+            groups.entry(target.clone()).or_default().push(path.clone());
+        }
+    }
+    for (target, aliases) in groups {
+        if std::iter::once(&target)
+            .chain(&aliases)
+            .any(|path| content.contains(path) || topology.contains(path))
+        {
+            content.insert(target);
+            content.extend(aliases);
+        }
+    }
+}
+
 /// Refine only speculative runtime layers, never a frontend or linker
 /// input. A reduced root must execute again before any result is approved.
 fn refine(
@@ -514,23 +538,7 @@ fn refine(
     let mut content = relative(content)?;
     content.extend(plan.runtime_link_required.iter().cloned());
     let topology = relative(topology)?;
-    // Retain inode equivalence and link counts of all admitted aliases
-    // when an actual access or directory record can observe the group.
-    let mut groups = BTreeMap::<TreePath, Vec<TreePath>>::new();
-    for (path, entry) in &root.entries {
-        if let TreeEntry::Hardlink(target) = entry {
-            groups.entry(target.clone()).or_default().push(path.clone());
-        }
-    }
-    for (target, aliases) in groups {
-        if std::iter::once(&target)
-            .chain(&aliases)
-            .any(|path| content.contains(path) || topology.contains(path))
-        {
-            content.insert(target);
-            content.extend(aliases);
-        }
-    }
+    retain_observable_inode_groups(root, &mut content, &topology);
     let mut recipe = plan.spec.root.recipe.clone();
     let mut layers = Vec::new();
     let mut added = Vec::<PreparedTree>::new();
