@@ -144,14 +144,24 @@ impl NativeCacheClient {
         RequestDeadline::at(deadline).remaining()?;
         // Observation is a small control RPC. Start advisory probes without
         // delaying the first poll or spending the terminal ACK's budget.
-        self.routes.prime(
-            allocation.peer,
-            sccache_cluster_identity::Role::Node,
-            &allocation.routes,
-        );
+        #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+        let local = self.has_local_worker(allocation.peer);
+        #[cfg(not(all(target_os = "linux", feature = "dist-client", feature = "dist-server")))]
+        let local = false;
+        if !local {
+            self.routes.prime(
+                allocation.peer,
+                sccache_cluster_identity::Role::Node,
+                &allocation.routes,
+            );
+        }
         Box::pin(observe_until_terminal(
             deadline,
             |after, deadline| async move {
+                #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+                if let Some((local, sender)) = self.local_worker(allocation.peer)? {
+                    return Ok(local.watch(sender, allocation, after)?.await);
+                }
                 use crate::build_runtime::wire::{JobWatch, MESH_WATCH_JOB};
                 self.mesh_watch(
                     allocation.peer,
@@ -205,6 +215,21 @@ impl NativeCacheClient {
         limit: u64,
         budget: Duration,
     ) -> Result<NativeRunResult> {
+        #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+        if let Some((local, sender)) = self.local_worker(allocation.peer)? {
+            let local = local.clone();
+            let allocation = allocation.clone();
+            return tokio::task::spawn_blocking(move || {
+                let result = local.run(sender, &allocation, operation)?;
+                // Preserve the maximum response budget without allocating a wire buffer.
+                ensure!(
+                    codec().serialized_size(&result)? <= limit,
+                    "native worker response exceeds limit"
+                );
+                Ok(result)
+            })
+            .await?;
+        }
         let role = sccache_cluster_identity::Role::Node;
         let deadline = RequestDeadline::new(budget)?;
         let body = bytes::Bytes::from(codec().serialize(&operation)?);

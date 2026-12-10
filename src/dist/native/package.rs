@@ -130,6 +130,66 @@ pub struct PackageAcquisition<T> {
 
 type PackageWorker = (PeerId, RouteSet);
 
+// Package views have identical semantics for local and network provisioning.
+// Only the transport needs the RPC names or serialized metadata.
+trait PackageView: DeserializeOwned + Send + 'static {
+    const LOOKUP: &'static str;
+    const ACQUIRE: &'static str;
+    #[cfg(all(unix, feature = "native-store"))]
+    const IMPORT: Option<&'static str>;
+
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    fn project(
+        service: &crate::dist::http::PackageService,
+        package: &crate::build_runtime::VerifiedPackage,
+    ) -> Result<Self>;
+}
+
+impl PackageView for PackageReceipt {
+    const LOOKUP: &'static str = "package_lookup";
+    const ACQUIRE: &'static str = "package_acquire";
+    #[cfg(all(unix, feature = "native-store"))]
+    const IMPORT: Option<&'static str> = Some("package_import");
+
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    fn project(
+        _service: &crate::dist::http::PackageService,
+        package: &crate::build_runtime::VerifiedPackage,
+    ) -> Result<Self> {
+        Ok(package.receipt())
+    }
+}
+
+impl PackageView for crate::build_runtime::RetainedPackage {
+    const LOOKUP: &'static str = "package_tree_lookup";
+    const ACQUIRE: &'static str = "package_tree_acquire";
+    #[cfg(all(unix, feature = "native-store"))]
+    const IMPORT: Option<&'static str> = None;
+
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    fn project(
+        _service: &crate::dist::http::PackageService,
+        package: &crate::build_runtime::VerifiedPackage,
+    ) -> Result<Self> {
+        Ok(package.retained_package())
+    }
+}
+
+impl PackageView for InstallationManifest {
+    const LOOKUP: &'static str = "rust_package_lookup";
+    const ACQUIRE: &'static str = "rust_package_acquire";
+    #[cfg(all(unix, feature = "native-store"))]
+    const IMPORT: Option<&'static str> = Some("rust_package_import");
+
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    fn project(
+        service: &crate::dist::http::PackageService,
+        package: &crate::build_runtime::VerifiedPackage,
+    ) -> Result<Self> {
+        service.rust_manifest(package)
+    }
+}
+
 impl NativeCacheClient {
     async fn package_workers(&self, identity: PackageIdentity) -> Result<Vec<PackageWorker>> {
         let workers: BTreeMap<PeerId, RouteSet> =
@@ -194,19 +254,35 @@ impl NativeCacheClient {
         .await
     }
 
-    async fn package_lookup_on_workers<R: DeserializeOwned + Send>(
+    async fn package_lookup<R: PackageView>(
+        &self,
+        worker: &PackageWorker,
+        identity: PackageIdentity,
+    ) -> Result<Option<R>> {
+        #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+        if let Some((local, sender)) = self.local_worker(worker.0)? {
+            let service = local.package(sender)?;
+            return tokio::task::spawn_blocking(move || {
+                service
+                    .lookup(identity)?
+                    .as_ref()
+                    .map(|package| R::project(&service, package))
+                    .transpose()
+            })
+            .await?;
+        }
+        self.package_control(worker, R::LOOKUP, &identity).await
+    }
+
+    async fn package_lookup_on_workers<R: PackageView>(
         &self,
         workers: &[PackageWorker],
-        operation: &str,
         identity: PackageIdentity,
     ) -> Result<(Option<R>, Vec<PackageWorker>)> {
         let mut available = Vec::new();
         let mut last = None;
         for worker in workers {
-            match self
-                .package_control::<_, Option<R>>(worker, operation, &identity)
-                .await
-            {
+            match self.package_lookup::<R>(worker, identity).await {
                 Ok(Some(value)) => return Ok((Some(value), available)),
                 Ok(None) => available.push(worker.clone()),
                 Err(error) => {
@@ -221,15 +297,13 @@ impl NativeCacheClient {
         Ok((None, available))
     }
 
-    async fn acquire_original<R: DeserializeOwned + Send>(
+    async fn acquire_original<R: PackageView>(
         &self,
-        lookup: &str,
-        operation: &str,
         locator: &PackageLocator,
     ) -> Result<PackageAcquisition<R>> {
         let workers = self.package_workers(locator.identity).await?;
         let (cached, available) = self
-            .package_lookup_on_workers(&workers, lookup, locator.identity)
+            .package_lookup_on_workers(&workers, locator.identity)
             .await?;
         if let Some(package) = cached {
             return Ok(PackageAcquisition {
@@ -238,16 +312,27 @@ impl NativeCacheClient {
             });
         }
         let worker = available.first().context("no package worker available")?;
-        self.package_control(worker, operation, locator).await
+        #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+        if let Some((local, sender)) = self.local_worker(worker.0)? {
+            let service = local.package(sender)?;
+            return retry_busy(self.timeout, || async {
+                let (package, reused) = service.acquire(locator.clone()).await?;
+                let service = std::sync::Arc::clone(&service);
+                let package =
+                    tokio::task::spawn_blocking(move || R::project(&service, &package)).await??;
+                Ok(PackageAcquisition { package, reused })
+            })
+            .await;
+        }
+        self.package_control(worker, R::ACQUIRE, locator).await
     }
 
-    async fn lookup_original<R: DeserializeOwned + Send>(
+    async fn lookup_original<R: PackageView>(
         &self,
-        operation: &str,
         identity: PackageIdentity,
     ) -> Result<Option<R>> {
         let workers = self.package_workers(identity).await?;
-        self.package_lookup_on_workers(&workers, operation, identity)
+        self.package_lookup_on_workers(&workers, identity)
             .await
             .map(|(package, _)| package)
     }
@@ -261,9 +346,8 @@ impl NativeCacheClient {
         locator: &PackageLocator,
     ) -> Result<crate::build_runtime::RetainedPackage> {
         locator.validate()?;
-        let result: PackageAcquisition<crate::build_runtime::RetainedPackage> = self
-            .acquire_original("package_tree_lookup", "package_tree_acquire", locator)
-            .await?;
+        let result: PackageAcquisition<crate::build_runtime::RetainedPackage> =
+            self.acquire_original(locator).await?;
         result.package.validate(locator.identity)?;
         ensure!(
             locator
@@ -281,9 +365,8 @@ impl NativeCacheClient {
         &self,
         identity: PackageIdentity,
     ) -> Result<Option<crate::build_runtime::RetainedPackage>> {
-        let result: Option<crate::build_runtime::RetainedPackage> = self
-            .lookup_original("package_tree_lookup", identity)
-            .await?;
+        let result: Option<crate::build_runtime::RetainedPackage> =
+            self.lookup_original(identity).await?;
         if let Some(package) = &result {
             package.validate(identity)?;
         }
@@ -299,9 +382,8 @@ impl NativeCacheClient {
         locator: &PackageLocator,
     ) -> Result<PackageAcquisition<InstallationManifest>> {
         locator.validate()?;
-        let result: PackageAcquisition<InstallationManifest> = self
-            .acquire_original("rust_package_lookup", "rust_package_acquire", locator)
-            .await?;
+        let result: PackageAcquisition<InstallationManifest> =
+            self.acquire_original(locator).await?;
         validate_installation_manifest(locator.identity, &result.package)?;
         ensure!(
             locator
@@ -320,9 +402,7 @@ impl NativeCacheClient {
         locator: &PackageLocator,
     ) -> Result<PackageAcquisition<PackageReceipt>> {
         locator.validate()?;
-        let result: PackageAcquisition<PackageReceipt> = self
-            .acquire_original("package_lookup", "package_acquire", locator)
-            .await?;
+        let result: PackageAcquisition<PackageReceipt> = self.acquire_original(locator).await?;
         ensure!(
             result.package.source.identity == locator.identity
                 && locator
@@ -341,9 +421,7 @@ impl NativeCacheClient {
         &self,
         identity: PackageIdentity,
     ) -> Result<Option<InstallationManifest>> {
-        let manifest: Option<InstallationManifest> = self
-            .lookup_original("rust_package_lookup", identity)
-            .await?;
+        let manifest: Option<InstallationManifest> = self.lookup_original(identity).await?;
         if let Some(manifest) = &manifest {
             validate_installation_manifest(identity, manifest)?;
         }
@@ -357,8 +435,7 @@ impl NativeCacheClient {
         &self,
         identity: PackageIdentity,
     ) -> Result<Option<PackageReceipt>> {
-        let receipt: Option<PackageReceipt> =
-            self.lookup_original("package_lookup", identity).await?;
+        let receipt: Option<PackageReceipt> = self.lookup_original(identity).await?;
         if let Some(receipt) = receipt {
             ensure!(
                 receipt.source.identity == identity,
@@ -377,9 +454,7 @@ impl NativeCacheClient {
         source: PackageSource,
         archive: File,
     ) -> Result<PackageReceipt> {
-        let receipt: PackageReceipt = self
-            .import_original("package_lookup", "package_import", source, archive)
-            .await?;
+        let receipt: PackageReceipt = self.import_original(source, archive).await?;
         ensure!(
             receipt.source == source,
             "incorrect original package provenance"
@@ -396,14 +471,7 @@ impl NativeCacheClient {
         source: PackageSource,
         archive: File,
     ) -> Result<InstallationManifest> {
-        let manifest: InstallationManifest = self
-            .import_original(
-                "rust_package_lookup",
-                "rust_package_import",
-                source,
-                archive,
-            )
-            .await?;
+        let manifest: InstallationManifest = self.import_original(source, archive).await?;
         validate_installation_manifest(source.identity, &manifest)?;
         ensure!(
             manifest.source == source,
@@ -413,21 +481,36 @@ impl NativeCacheClient {
     }
 
     #[cfg(all(unix, feature = "native-store"))]
-    async fn import_original<R: DeserializeOwned + Send>(
+    async fn import_original<R: PackageView>(
         &self,
-        lookup: &str,
-        operation: &str,
         source: PackageSource,
         archive: File,
     ) -> Result<R> {
         let workers = self.package_workers(source.identity).await?;
         let (cached, available) = self
-            .package_lookup_on_workers(&workers, lookup, source.identity)
+            .package_lookup_on_workers(&workers, source.identity)
             .await?;
         if let Some(package) = cached {
             return Ok(package);
         }
         let worker = available.first().context("no package worker available")?;
+        let operation = R::IMPORT.context("unsupported package import view")?;
+        #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+        if let Some((local, sender)) = self.local_worker(worker.0)? {
+            let service = local.package(sender)?;
+            let mut input = tokio::fs::File::from_std(archive);
+            tokio::io::AsyncSeekExt::rewind(&mut input).await?;
+            ensure!(
+                input.metadata().await?.len() == source.size,
+                "incorrect original package length"
+            );
+            let (package, _) = tokio::time::timeout(
+                self.timeout,
+                service.import_source(source, &mut input, None),
+            )
+            .await??;
+            return tokio::task::spawn_blocking(move || R::project(&service, &package)).await?;
+        }
         let path = format!("/api/v1/distserver/{operation}");
         let response = self
             .send_package_file((worker.0, &worker.1), &path, source, archive)

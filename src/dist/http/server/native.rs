@@ -102,7 +102,25 @@ impl PackageService {
         (&self.upstreams, &self.network)
     }
 
-    async fn acquire(&self, locator: PackageLocator) -> Result<(VerifiedPackage, bool)> {
+    pub(in crate::dist) fn lookup(
+        &self,
+        identity: PackageIdentity,
+    ) -> Result<Option<VerifiedPackage>> {
+        self.store.lookup_package(identity, self.limits.policy()?)
+    }
+
+    pub(in crate::dist) fn rust_manifest(
+        &self,
+        package: &VerifiedPackage,
+    ) -> Result<crate::build_runtime::InstallationManifest> {
+        self.store
+            .publish_rust_installer(package, self.limits.policy()?.directory)
+    }
+
+    pub(in crate::dist) async fn acquire(
+        &self,
+        locator: PackageLocator,
+    ) -> Result<(VerifiedPackage, bool)> {
         let request = self.upstreams.resolve(&locator)?;
         let length = locator.expected_size.map_or(
             ArchiveLength::AtMost(self.limits.max_archive_bytes),
@@ -135,6 +153,16 @@ impl PackageService {
         let mut header = [0; 44];
         input.read_exact(&mut header).await?;
         let source: PackageSource = codec().with_limit(44).deserialize(&header)?;
+        self.import_source(source, &mut input, Some(peer)).await
+    }
+
+    // Both transports use the same verified package ingestion and limits.
+    pub(in crate::dist) async fn import_source(
+        &self,
+        source: PackageSource,
+        input: &mut (impl tokio::io::AsyncRead + Unpin + Send),
+        peer: Option<Peer>,
+    ) -> Result<(VerifiedPackage, bool)> {
         let length = ArchiveLength::Exact(source.size);
         let store = self.store.clone();
         let limits = self.limits;
@@ -145,13 +173,12 @@ impl PackageService {
         {
             PackagePreparation::Cached(package) => (*package, true),
             PackagePreparation::Import(upload) => {
-                let meter =
+                let meter = peer.map(|peer| {
                     self.network
-                        .transfer(Direction::Receive, peer, source.size, Some(source.size));
+                        .transfer(Direction::Receive, peer, source.size, Some(source.size))
+                });
                 (
-                    receive_package(upload, &mut input, Some(meter), length)
-                        .await?
-                        .0,
+                    receive_package(upload, input, meter, length).await?.0,
                     false,
                 )
             }
@@ -292,17 +319,11 @@ pub(super) async fn package_response(
                 .context("package identity body")?;
             let identity: PackageIdentity = decode_metadata(&bytes, limit)?;
             return tokio::task::spawn_blocking(move || {
-                let package = service
-                    .store
-                    .lookup_package(identity, service.limits.policy()?)?;
+                let package = service.lookup(identity)?;
                 if rust {
                     let manifest = package
                         .as_ref()
-                        .map(|package| {
-                            service
-                                .store
-                                .publish_rust_installer(package, service.limits.policy()?.directory)
-                        })
+                        .map(|package| service.rust_manifest(package))
                         .transpose()?;
                     encode(&manifest, limit)
                 } else if tree {
@@ -332,9 +353,7 @@ pub(super) async fn package_response(
         // index; only that local work runs on the blocking pool.
         if rust {
             tokio::task::spawn_blocking(move || {
-                let package = service
-                    .store
-                    .publish_rust_installer(&package, service.limits.policy()?.directory)?;
+                let package = service.rust_manifest(&package)?;
                 if acquire {
                     encode(&PackageAcquisition { package, reused }, limit)
                 } else {

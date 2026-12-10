@@ -619,8 +619,10 @@ Linux nodes with both roles run the foreground
 remains independent. Each managed node has one enrolled identity for
 submission, execution, CAS and mesh; zero execution cores disables only
 execution. The offline migration retains the existing worker key, CAS and
-index and retires the former independent submission identity. Authorized local CAS delivery avoids the
-local HTTP path; remote peers retain the same authenticated protocol.
+index and retires the former independent submission identity. Co-resident
+operations use in-process sender-bound tree ingress, exact-grant CAS reads,
+package acquisition and token-authorized job subscriptions and acknowledgement.
+Remote peers retain the authenticated network protocol.
 The primary service reactor drives both listeners, outbound networking and
 worker dispatch. Shutdown stops listeners, waits for admitted HTTP operations,
 revokes local content admission, and drains worker dispatch and maintenance

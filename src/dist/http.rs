@@ -2291,25 +2291,59 @@ mod server {
     ) -> crate::dist::native::LocalContent {
         let worker = Arc::downgrade(handler);
         let authorizer = Arc::clone(authorizer);
+        let run_authorizer = Arc::clone(&authorizer);
+        let watch_authorizer = Arc::clone(&authorizer);
         let revocations = Arc::clone(revocations);
         let worker_identity = Arc::clone(peer);
-        crate::dist::native::LocalContent::new(id, move |blob, recipient, token| {
-            use crate::build_runtime::wire::BlobRecipient;
-            if recipient != BlobRecipient::Node(id) {
-                return Ok(None);
-            }
-            if worker_identity.current()?.renewal_due(Duration::ZERO)
-                || !revocations.permits(id)
-                || authorizer
-                    .verify_blob_token(blob, recipient, token)
-                    .is_err()
+        let admit = Arc::new(move |sender| {
+            if sender != id
+                || worker_identity.current()?.renewal_due(Duration::ZERO)
+                || !revocations.permits(sender)
             {
                 return Ok(None);
             }
-            worker
-                .upgrade()
-                .map_or(Ok(None), |worker| worker.handle_native_blob(blob))
-        })
+            Ok::<_, anyhow::Error>(worker.upgrade())
+        });
+        let ingress = Arc::clone(&admit);
+        let package = Arc::clone(&admit);
+        let run = Arc::clone(&admit);
+        let watch = Arc::clone(&admit);
+        crate::dist::native::LocalContent::new(
+            id,
+            move |blob, recipient, token| {
+                use crate::build_runtime::wire::BlobRecipient;
+                if recipient != BlobRecipient::Node(id)
+                    || authorizer
+                        .verify_blob_token(blob, recipient, token)
+                        .is_err()
+                {
+                    return Ok(None);
+                }
+                admit(id)?.map_or(Ok(None), |worker| worker.handle_native_blob(blob))
+            },
+            Some(Box::new(move |sender| {
+                Ok(ingress(sender)?.map(|worker| worker.tree_ingress()))
+            })),
+            Some(Box::new(move |sender| {
+                Ok(package(sender)?.and_then(|worker| worker.package_service()))
+            })),
+            Some(Box::new(move |sender, allocation, operation| {
+                let worker =
+                    run(sender)?.ok_or(crate::build_runtime::NativeLeaseRejected::Unauthorized)?;
+                let job = JobId(allocation.job);
+                run_authorizer.verify_token(job, &allocation.auth)?;
+                worker.handle_run_native_job(job, operation)
+            })),
+            Some(Box::new(move |sender, allocation, after| {
+                let worker = watch(sender)?
+                    .ok_or(crate::build_runtime::NativeLeaseRejected::Unauthorized)?;
+                let job = JobId(allocation.job);
+                watch_authorizer.verify_token(job, &allocation.auth)?;
+                Ok(Box::pin(async move {
+                    worker.watch_native_job(job, after).await
+                }))
+            })),
+        )
     }
 
     struct ServerRequester {
