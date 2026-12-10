@@ -337,6 +337,26 @@ impl<'a> ManifestNamespace<'a> {
         })
     }
 
+    /// Test every canonical component visited by an operand, including
+    /// symlink targets, intermediate directories and the first missing
+    /// component. A predicate can identify mutable namespace segments even
+    /// when the final resolution lands outside them.
+    ///
+    /// # Errors
+    /// An admitted manifest violates its tree contract.
+    pub fn traverses_matching(
+        &self,
+        path: &ObservedPath,
+        mut matches: impl FnMut(&BuildPath) -> bool,
+    ) -> Result<bool> {
+        let mut matched = false;
+        resolve_path(path, ResolutionPolicy::ordinary(true), |path| {
+            matched |= matches(path);
+            self.object_at(path)
+        })?;
+        Ok(matched)
+    }
+
     /// List only immediate immutable directory entries, not the subtree.
     ///
     /// The caller can compare the observed directory stream against these

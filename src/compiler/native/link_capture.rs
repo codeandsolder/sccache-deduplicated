@@ -15,10 +15,7 @@ use crate::{
     build_runtime::{
         BuildPath, MappedTree, OutputKind, OutputSpec, PreparedTree, SourceDigestCache,
         TreeManifest, TreeMetadata, TreePath,
-        runtime_receipt::{
-            ObservedPath,
-            namespace::{ManifestNamespace, NamespaceLookup},
-        },
+        runtime_receipt::{ObservedPath, namespace::ManifestNamespace},
         wire::{LinkProbe, LinkProbeKind},
     },
     dist::pkg,
@@ -256,20 +253,11 @@ impl LinkProbeScope {
                 .map(|(path, tree)| (path.clone(), tree.manifest()))
                 .collect(),
         )?;
-        // A readonly symlink may enter a writable subtree. Inspect the
-        // actual admitted ancestor traversal rather than guessing by spelling.
-        for ancestor in path.ancestors().take_while(|path| *path != Path::new("/")) {
-            let observed = ObservedPath::new(ancestor.as_os_str().as_bytes().to_vec())?;
-            let resolved = match namespace.resolve(&observed, true)? {
-                NamespaceLookup::Present { path, .. } | NamespaceLookup::Failed { path, .. } => {
-                    path
-                }
-            };
-            if self.contains_writable_path(&resolved) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        // Inspect every component visited, not just resolved lexical
+        // ancestors. A writable intermediate symlink can be replaced even
+        // when the entire original chain ends in an immutable directory.
+        let observed = ObservedPath::new(path.as_os_str().as_bytes().to_vec())?;
+        namespace.traverses_matching(&observed, |path| self.contains_writable_path(path))
     }
 }
 
@@ -679,6 +667,55 @@ mod tests {
     }
 
     #[test]
+    fn writable_intermediate_alias_requires_live_probe() -> Result<()> {
+        use crate::build_runtime::{TreeEntry, TreeTimestamp};
+        let root = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([
+                (
+                    TreePath::new(b"project".to_vec())?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+                (
+                    TreePath::new(b"tmp".to_vec())?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+                (
+                    TreePath::new(b"lib".to_vec())?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+                (
+                    TreePath::new(b"project/alias".to_vec())?,
+                    TreeEntry::Symlink {
+                        target: b"/tmp/mutable".to_vec(),
+                        modified: TreeTimestamp::COMPILER,
+                    },
+                ),
+                (
+                    TreePath::new(b"tmp/mutable".to_vec())?,
+                    TreeEntry::Symlink {
+                        target: b"/lib".to_vec(),
+                        modified: TreeTimestamp::COMPILER,
+                    },
+                ),
+            ]),
+        };
+        root.validate()?;
+        let scope = LinkProbeScope {
+            root,
+            mounts: BTreeMap::new(),
+            writable: BTreeSet::from([BuildPath::new(b"/tmp".to_vec())?]),
+        };
+        // Both existing and absent names can be redirected by replacing
+        // the intermediate symlink. A direct immutable spelling cannot.
+        assert!(scope.may_be_writable(Path::new("/project/alias"))?);
+        assert!(scope.may_be_writable(Path::new("/project/alias/input.o"))?);
+        assert!(scope.may_be_writable(Path::new("/project/alias/../lib/input.o"))?);
+        assert!(!scope.may_be_writable(Path::new("/lib/input.o"))?);
+        Ok(())
+    }
+
+    #[test]
     fn readonly_alias_into_private_mount_demands_generated_file_identity() -> Result<()> {
         use crate::build_runtime::{
             TreeEntry, TreeTimestamp,
@@ -772,6 +809,7 @@ mod tests {
         let args = ["@response", "-L", "libraries", "-l17", "generated.o"];
         let status = std::process::Command::new("/bin/sh")
             .current_dir(&root)
+            .env_clear()
             .arg("-c")
             .arg(relay)
             .arg("relay")
