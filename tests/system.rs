@@ -2591,7 +2591,10 @@ fn verify_projected_root_reuse(
         let cwd = root.join(name).join(filename).join(checkout);
         fs::create_dir_all(&cwd)?;
         let source = cwd.join(filename);
-        let changed = if filename.ends_with(".S") {
+        let changed = if Path::new(filename)
+            .extension()
+            .is_some_and(|ext| ext == "S")
+        {
             ".byte 7\n"
         } else {
             "int changed(void) { return 11; }\n"
@@ -2629,12 +2632,7 @@ fn verify_projected_root_reuse(
                 .any(|bytes| bytes == cwd.as_os_str().as_encoded_bytes())
         );
         if relative {
-            let expected = filename.as_bytes();
-            assert!(
-                object
-                    .windows(expected.len())
-                    .any(|bytes| bytes == expected)
-            );
+            assert!(object_string_data_contains(&object, filename.as_bytes())?);
         }
         objects.push(object);
         if index == 1 {
@@ -2669,11 +2667,7 @@ fn verify_projection_filename_contract(root: &Path, contents: &str) -> anyhow::R
             .success();
         let object = fs::read(cwd.join("unit.o"))?;
         let physical = source.as_os_str().as_encoded_bytes();
-        assert!(
-            object
-                .windows(physical.len())
-                .any(|bytes| bytes == physical)
-        );
+        assert!(object_string_data_contains(&object, physical)?);
         objects.push(object);
     }
     assert_ne!(objects[0], objects[1]);
@@ -2682,6 +2676,26 @@ fn verify_projection_filename_contract(root: &Path, contents: &str) -> anyhow::R
         assert_eq!(0, info.stats.cache_hits.all());
     });
     Ok(())
+}
+
+// DWARF may contain the same spelling independently of a program's
+// filename macro or builtin. Only inspect the actual read-only data.
+fn object_string_data_contains(bytes: &[u8], expected: &[u8]) -> anyhow::Result<bool> {
+    use object::{Object as _, ObjectSection as _, SectionKind};
+    let file = object::File::parse(bytes)?;
+    for section in file.sections() {
+        if matches!(
+            section.kind(),
+            SectionKind::ReadOnlyData | SectionKind::ReadOnlyString
+        ) && section
+            .data()?
+            .windows(expected.len() + 1)
+            .any(|value| value.strip_suffix(&[0]) == Some(expected))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn verify_unmapped_builtin_file(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
