@@ -10,7 +10,7 @@ if [[ ${1:-} == --attempt ]]; then
 fi
 
 usage() {
-    echo 'Usage: sccache-runtime [--image SHA256_IMAGE_ID] [--project-dir DIR] [--update-state PATH] [--scheduler-state PATH] [--bind DIR]... [--offline] [--leased-intermediates] [--report-actions] [--host-toolchain] -- COMMAND [ARG...]' >&2
+    echo 'Usage: sccache-runtime [--image SHA256_IMAGE_ID] [--project-dir DIR] [--update-state PATH] [--scheduler-state PATH] [--bind DIR]... [--offline] [--leased-intermediates] [--report-actions] [--host-toolchain] [--destination-artifacts NEW_DIRECTORY] -- COMMAND [ARG...]' >&2
     exit 64
 }
 
@@ -36,10 +36,9 @@ home=$(realpath -e -- "$HOME")
 cargo_home=$(realpath -e -- "${CARGO_HOME:-$home/.cargo}")
 mounts=()
 seen=()
-bind_dir() {
-    local path
-    path=$(realpath -e -- "$1")
-    [[ -d $path && $path != / && $path != *,* ]] || {
+validate_bind_path() {
+    local path=$1
+    [[ $path != / && $path != *,* ]] || {
         printf 'Invalid runtime bind directory: %s\n' "$path" >&2
         exit 64
     }
@@ -51,6 +50,12 @@ bind_dir() {
         fi
     done
     [[ $path != /tmp ]] || { echo 'Cannot replace private runtime /tmp' >&2; exit 64; }
+}
+bind_dir() {
+    local path
+    path=$(realpath -e -- "$1")
+    [[ -d $path ]] || usage
+    validate_bind_path "$path"
     local existing
     for existing in "${seen[@]}"; do
         [[ $path == "$existing" || $path == "$existing/"* ]] && return 0
@@ -80,6 +85,7 @@ enable_leased_intermediates() {
 report=()
 separator=false
 host_toolchain=false
+destination=
 project_dir=$cwd
 update_state=/etc/sccache/update-state/state
 scheduler_state=/run/sccache-shared/scheduler-state
@@ -101,6 +107,15 @@ while (($#)); do
         --bind)
             (($# >= 2)) || usage
             bind_dir "$2"
+            shift 2 ;;
+        --destination-artifacts)
+            (($# >= 2)) && [[ -z "$destination" ]] || usage
+            if [[ -z "$attempt_root" && ( -e $2 || -L $2 ) ]]; then
+                printf 'Destination already exists: %s\n' "$2" >&2
+                exit 73
+            fi
+            destination=$(realpath -m -- "$2")
+            [[ $destination != / && $destination != *,* ]] || usage
             shift 2 ;;
         --host-toolchain)
             host_toolchain=true
@@ -125,6 +140,14 @@ while (($#)); do
     esac
 done
 if [[ $separator != true ]] || (($# == 0)); then usage; fi
+if [[ -n "$destination" ]]; then
+    [[ $host_toolchain == true && $1 == cargo ]] || usage
+    # Validate the parent before creating anything; the bundle is never
+    # allowed to overlap immutable paths or the session's private /tmp.
+    destination_parent=$(dirname -- "$destination")
+    [[ -d "$destination_parent" && "$destination" != /tmp/* ]] || usage
+    validate_bind_path "$destination"
+fi
 
 # Private session scratch, not a second cache or image overlay. Use the
 # host's configured scratch filesystem rather than forcing large builds into RAM.
@@ -154,14 +177,50 @@ if [[ -z "$attempt_root" ]]; then
     # shellcheck disable=SC2329 # Invoked by EXIT trap and resume_main.
     supervisor_cleanup() {
         local rc=$?
-        if resume_after_attempt; then rm -rf -- "$attempt_root"; else rc=1; fi
+        if resume_after_attempt; then
+            rm -rf -- "$attempt_root"
+            if [[ "$destination_owned" == true ]]; then
+                if (( rc == 0 )); then
+                    # Only the surviving host supervisor publishes the
+                    # manifest after the generation check and container cleanup.
+                    if [[ ! -f "$destination/manifest.pending.json" ]] ||
+                        ! mv -T -- "$destination/manifest.pending.json" "$destination/manifest.json"; then
+                        echo 'Destination build did not publish an artifact manifest' >&2
+                        rc=1
+                    fi
+                fi
+                if (( rc != 0 )); then rm -rf -- "$destination"; fi
+            fi
+        else
+            rc=1
+            if [[ "$destination_owned" == true ]]; then
+                rm -f -- "$destination/manifest.json" "$destination/manifest.pending.json"
+                printf 'Retaining incomplete destination until runtime cleanup: %s\n' "$destination" >&2
+            fi
+        fi
         exit "$rc"
     }
+    # Only the surviving supervisor owns the new destination. A failed
+    # invocation must not publish a partially built bundle.
+    destination_owned=false
+    if [[ -n "$destination" ]]; then
+        mkdir -m 700 -- "$destination" || { rm -rf -- "$attempt_root"; exit 73; }
+        destination_owned=true
+        printf '%s\n' "$destination" > "$attempt_root/destination"
+    fi
     trap supervisor_cleanup EXIT
     resume_main interrupt "$update_state" --scheduler-state "$scheduler_state" -- "$script" --attempt "$attempt_root" "${original_args[@]}"
     exit $?
 fi
 [[ -d "$attempt_root" && -O "$attempt_root" ]] || exit 78
+if [[ -n "$destination" ]]; then
+    [[ -f "$attempt_root/destination" && $(<"$attempt_root/destination") == "$destination" &&
+        -d "$destination" && ! -L "$destination" && -O "$destination" ]] || exit 78
+    # Each recovery attempt starts without outputs from the old image or
+    # daemon generation. The supervisor has already removed its container.
+    find "$destination" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    bind_dir "$destination"
+fi
 attempt_generation=$(<"$update_state")
 [[ $attempt_generation == ready\ * ]] || exit 75
 session=$(mktemp -d -- "$attempt_root/attempt.XXXXXXXX")
@@ -375,8 +434,12 @@ if [[ $managed_cargo == true ]]; then
         fi
         set -- /usr/local/bin/sccache --native-rust "${handoff_args[@]}" -- "${cargo_args[@]}"
     else
+        # Destination materialization owns explicit, durable Cargo paths.
+        # Compilation still runs here, not in the host execution phase.
+        if [[ -n "$destination" ]]; then
+            set -- /usr/local/bin/sccache --cargo-destination-record "$destination" -- "${cargo_args[@]}"
         # Only the owning invocation selects the stable primary layout.
-        if [[ -v CARGO_BUILD_BUILD_DIR ]]; then
+        elif [[ -v CARGO_BUILD_BUILD_DIR ]]; then
             set -- /usr/local/bin/sccache --cargo-final -- "${cargo_args[@]}"
         else
             set -- /usr/local/bin/sccache --cargo-primary -- "${cargo_args[@]}"
