@@ -81,6 +81,9 @@ pub enum NamespaceLookup<T> {
     Failed {
         path: BuildPath,
         reason: LookupFailure,
+        /// True only when the failed component was the final name of
+        /// the fully traversed operand, with no trailing slash.
+        final_component: bool,
     },
 }
 
@@ -293,12 +296,14 @@ pub fn resolve_path<T: NamespaceEntry>(
         return Ok(NamespaceLookup::Failed {
             path: boundary.clone(),
             reason: LookupFailure::BoundaryEscape,
+            final_component: false,
         });
     };
     if boundary.as_bytes() != b"/" && !relative.is_empty() && !relative.starts_with(b"/") {
         return Ok(NamespaceLookup::Failed {
             path: boundary.clone(),
             reason: LookupFailure::BoundaryEscape,
+            final_component: false,
         });
     }
     let relative = relative.strip_prefix(b"/").unwrap_or(relative);
@@ -311,6 +316,7 @@ pub fn resolve_path<T: NamespaceEntry>(
             return Ok(NamespaceLookup::Failed {
                 path: current,
                 reason: LookupFailure::NotDirectory,
+                final_component: false,
             });
         }
         match component.as_ref() {
@@ -321,6 +327,7 @@ pub fn resolve_path<T: NamespaceEntry>(
                         return Ok(NamespaceLookup::Failed {
                             path: current,
                             reason: LookupFailure::BoundaryEscape,
+                            final_component: false,
                         });
                     }
                     continue;
@@ -336,12 +343,14 @@ pub fn resolve_path<T: NamespaceEntry>(
             return Ok(NamespaceLookup::Failed {
                 path: current,
                 reason: LookupFailure::NameTooLong,
+                final_component: false,
             });
         }
         let Some(found) = object_at(&current)? else {
             return Ok(NamespaceLookup::Failed {
                 path: current,
                 reason: LookupFailure::Absent,
+                final_component: pending.is_empty(),
             });
         };
         if let Some(target) = found.symlink_target()
@@ -355,6 +364,7 @@ pub fn resolve_path<T: NamespaceEntry>(
                 return Ok(NamespaceLookup::Failed {
                     path: current,
                     reason: LookupFailure::SymlinkLoop,
+                    final_component: false,
                 });
             }
             current = if target.starts_with(b"/") {
@@ -362,6 +372,7 @@ pub fn resolve_path<T: NamespaceEntry>(
                     return Ok(NamespaceLookup::Failed {
                         path: current,
                         reason: LookupFailure::BoundaryEscape,
+                        final_component: false,
                     });
                 }
                 boundary.clone()
@@ -558,7 +569,8 @@ mod tests {
                 namespace.resolve(&operand, true)?,
                 ManifestLookup::Failed {
                     path: BuildPath::new(expected.to_vec())?,
-                    reason: failure
+                    reason: failure,
+                    final_component: operand.as_bytes() == b"/dangling",
                 }
             );
         }

@@ -111,15 +111,18 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         let NamespaceLookup::Failed {
             path: missing,
             reason: LookupFailure::Absent,
+            ..
         } = self.lookup(path, ResolutionPolicy::ordinary(false))?
         else {
             anyhow::bail!("successful creation does not name an absent entry: {path:?}");
         };
-        // Creation cannot succeed when an intermediate component is
-        // missing. Resolve its parent independently without flattening
-        // symlink / .. traversal.
+        // A missing ancestor may have the same basename as the destination.
+        // Resolve the original parent operand before validating the missing
+        // final component; do not strip traversal or symlink semantics.
+        let (parent, name) = creation_parent(path)?;
+        let (parent, node) = self.present(&parent, true)?;
         ensure!(
-            final_name(path)? == basename(&missing),
+            node.kind.is_directory() && child(&parent, name)? == missing,
             "creation has missing parent: {path:?}"
         );
         Ok(missing)
@@ -189,6 +192,7 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 NamespaceLookup::Failed {
                     path: missing,
                     reason: LookupFailure::Absent,
+                    final_component: true,
                 } if matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0) =>
                 {
                     let resolved = resolved
@@ -385,20 +389,24 @@ fn mutation_follows(kind: &MutationKind) -> bool {
     ) || matches!(kind, MutationKind::Hardlink { flags } if flags & libc::AT_SYMLINK_FOLLOW as u64 != 0)
 }
 
-fn basename(path: &BuildPath) -> &[u8] {
-    path.as_bytes()
-        .rsplit(|byte| *byte == b'/')
-        .next()
-        .unwrap_or_default()
-}
-
-fn final_name(path: &ObservedPath) -> Result<&[u8]> {
-    let name = path
-        .as_bytes()
-        .rsplit(|byte| *byte == b'/')
-        .find(|name| !name.is_empty())
-        .context("missing final pathname component")?;
-    Ok(name)
+fn creation_parent(path: &ObservedPath) -> Result<(ObservedPath, &[u8])> {
+    let bytes = path.as_bytes();
+    let end = bytes
+        .iter()
+        .rposition(|byte| *byte != b'/')
+        .context("creation at filesystem root")?
+        + 1;
+    let prefix = &bytes[..end];
+    let split = prefix
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .context("missing creation parent")?;
+    let name = &prefix[split + 1..];
+    ensure!(
+        !matches!(name, b"." | b".."),
+        "invalid creation destination"
+    );
+    Ok((ObservedPath::new(prefix[..split.max(1)].to_vec())?, name))
 }
 
 pub(crate) fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
@@ -850,6 +858,48 @@ mod tests {
             Validation::Verified(_)
         ));
         assert!(caller.probed.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn only_a_missing_final_name_can_be_created_even_through_symlinks() -> Result<()> {
+        let mut manifest = baseline()?;
+        manifest.entries.insert(
+            TreePath::new(b"src/link".to_vec())?,
+            TreeEntry::Symlink {
+                target: b"target".to_vec(),
+                modified: crate::TreeTimestamp::COMPILER,
+            },
+        );
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let mut caller = Caller::default();
+        let create = libc::O_CREAT | libc::O_WRONLY;
+        let successful = receipt(vec![
+            open(b"/src/link", create, opened(b"/src/target")?)?,
+            open(b"/src/target", libc::O_RDONLY, opened(b"/src/target")?)?,
+        ])?;
+        assert!(matches!(
+            reconcile(&ns, &mut caller, &successful, &BTreeSet::new())?,
+            Validation::Verified(_)
+        ));
+
+        // A missing ancestor sharing the destination's basename must
+        // not be treated as the final component of a successful mkdir.
+        let invalid = receipt(vec![RuntimeObservation::Mutation {
+            path: operand(b"/src/target/target")?,
+            target: None,
+            kind: MutationKind::CreateDirectory,
+            outcome: LookupOutcome::Success {
+                resolved: None,
+                link: None,
+            },
+        }])?;
+        assert!(reconcile(&ns, &mut caller, &invalid, &BTreeSet::new()).is_err());
+        let invalid = receipt(vec![open(
+            b"/src/target/target",
+            create,
+            opened(b"/src/target")?,
+        )?])?;
+        assert!(reconcile(&ns, &mut caller, &invalid, &BTreeSet::new()).is_err());
         Ok(())
     }
 }
