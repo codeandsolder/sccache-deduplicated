@@ -176,10 +176,7 @@ where
 {
     let remaining = deadline.saturating_duration_since(Instant::now());
     ensure!(!remaining.is_zero(), "native publication deadline exceeded");
-    retry_native(remaining, attempt, |error| {
-        !error.is::<upload::LocalUploadError>() && retryable_transport_error(error)
-    })
-    .await
+    retry_native(remaining, attempt, retryable_transport_error).await
 }
 
 async fn retry_native<T, F, Fut>(
@@ -1509,15 +1506,23 @@ pub fn lease_revoked(error: &anyhow::Error) -> bool {
 }
 
 fn retryable_transport_error(error: &anyhow::Error) -> bool {
+    if error.is::<crate::build_runtime::LocalUploadError>()
+        || error.is::<crate::build_runtime::BlobDestinationError>()
+    {
+        return false;
+    }
     if let Some(error) = error.downcast_ref::<wreq::Error>() {
-        return interrupted_http(error)
-            || error.status().is_some_and(|status| {
-                status.is_server_error()
-                    || matches!(
-                        status,
-                        http::StatusCode::TOO_MANY_REQUESTS | http::StatusCode::REQUEST_TIMEOUT
-                    )
-            });
+        return match error.status() {
+            Some(status) => matches!(
+                status,
+                http::StatusCode::REQUEST_TIMEOUT
+                    | http::StatusCode::TOO_MANY_REQUESTS
+                    | http::StatusCode::BAD_GATEWAY
+                    | http::StatusCode::SERVICE_UNAVAILABLE
+                    | http::StatusCode::GATEWAY_TIMEOUT
+            ),
+            None => interrupted_http(error),
+        };
     }
     error.downcast_ref::<io::Error>().is_some_and(|error| {
         matches!(

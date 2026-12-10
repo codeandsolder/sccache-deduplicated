@@ -3,7 +3,7 @@
 use super::{NativeCacheClient, codec, transport::RequestDeadline};
 use crate::{
     build_runtime::{
-        BlobEncoding, BlobRef, BlobWireEncoder,
+        BlobEncoding, BlobRef, BlobWireEncoder, LocalUploadError,
         wire::{RoutedTreeOffer, TreeUploadReply, UploadHeader},
     },
     dist::cluster_routes::Transfer,
@@ -142,21 +142,6 @@ impl FileHeaders {
     }
 }
 
-/// A replayable transport must not retry a broken immutable local source.
-#[cfg(all(unix, feature = "native-store"))]
-#[derive(Debug)]
-pub(super) struct LocalUploadError;
-
-#[cfg(all(unix, feature = "native-store"))]
-impl std::fmt::Display for LocalUploadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("native local upload source failed")
-    }
-}
-
-#[cfg(all(unix, feature = "native-store"))]
-impl std::error::Error for LocalUploadError {}
-
 enum Event {
     Read(oneshot::Sender<io::Result<Option<Bytes>>>),
     Complete(Result<Reply>),
@@ -239,13 +224,24 @@ fn send(
     });
     let mut consumed = 0_u64;
     let mut complete = false;
-    let mut local_error = None;
+    let mut local_error: Option<anyhow::Error> = None;
     loop {
-        match receive
-            .recv()
-            .context("native upload transport terminated")?
-        {
+        let event = match receive.recv() {
+            Ok(event) => event,
+            Err(error) => {
+                return Err(local_error.unwrap_or_else(|| {
+                    anyhow::Error::new(error).context("native upload transport terminated")
+                }));
+            }
+        };
+        match event {
             Event::Read(send) => {
+                if local_error.is_some() {
+                    let _ = send.send(Err(io::Error::other(
+                        "native local upload source already failed",
+                    )));
+                    continue;
+                }
                 let remaining = length.exact.map(|length| length.saturating_sub(consumed));
                 if complete || remaining == Some(0) {
                     complete = true;
@@ -277,14 +273,19 @@ fn send(
                     }
                     Err(error) => Err(error),
                 };
-                if let Err(error) = &result {
-                    local_error = Some(io::Error::new(error.kind(), error.to_string()));
-                }
+                let result = result.map_err(|error| {
+                    // The transport only needs a body failure. Retain the
+                    // original io::Error (including OS errno and source chain)
+                    // for the caller and its retry decision.
+                    let body_error = io::Error::new(error.kind(), error.to_string());
+                    local_error = Some(anyhow::Error::new(error).context(LocalUploadError));
+                    body_error
+                });
                 let _ = send.send(result);
             }
             Event::Complete(result) => {
                 return Ok(Attempt {
-                    result: local_error.map_or(result, |error| Err(error.into())),
+                    result: local_error.map_or(result, Err),
                     consumed,
                     complete,
                 });
@@ -1218,6 +1219,9 @@ mod tests {
                 Some("503 Service Unavailable"),
                 Some("200 OK"),
                 Some("409 Conflict"),
+                Some("501 Not Implemented"),
+                Some("505 HTTP Version Not Supported"),
+                Some("500 Internal Server Error"),
             ] {
                 let (mut stream, _) = listener.accept().await?;
                 receive_request(&mut stream, b"payload").await?;
@@ -1258,6 +1262,24 @@ mod tests {
             .is_err()
         );
         assert_eq!(count.load(Ordering::Relaxed), 4);
+        for expected in [
+            http::StatusCode::NOT_IMPLEMENTED,
+            http::StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+            http::StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let before = count.load(Ordering::Relaxed);
+            let error =
+                super::super::retry_publication(Instant::now() + Duration::from_secs(3), attempt)
+                    .await
+                    .expect_err("deterministic service rejection must not replay");
+            assert_eq!(
+                error
+                    .downcast_ref::<wreq::Error>()
+                    .and_then(wreq::Error::status),
+                Some(expected)
+            );
+            assert_eq!(count.load(Ordering::Relaxed), before + 1);
+        }
         receiver.await??;
         Ok(())
     }
@@ -1367,6 +1389,46 @@ mod tests {
                 start.elapsed().as_secs_f64() * 1000.0
             );
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn synchronous_upload_preserves_original_source_error_without_replay() -> Result<()> {
+        struct BrokenSource(usize);
+        impl Read for BrokenSource {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                Err(io::Error::from_raw_os_error(libc::EPIPE))
+            }
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = listener.local_addr()?;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+            let _ = io::copy(&mut stream, &mut io::sink());
+            Ok::<_, io::Error>(())
+        });
+        let request = wreq::Client::builder()
+            .no_proxy()
+            .build()?
+            .post(format!("http://{address}/upload"))
+            .timeout(std::time::Duration::from_secs(2));
+        let mut source = BrokenSource(0);
+        let error = send(request, BodyLength::new(1, false), 1024, &mut source, None)
+            .and_then(|attempt| attempt.result.map(|_| ()))
+            .expect_err("broken source must fail upload");
+        server.join().expect("upload listener panicked")?;
+        assert_eq!(source.0, 1);
+        assert!(error.is::<LocalUploadError>());
+        assert_eq!(
+            error
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(libc::EPIPE)
+        );
+        assert!(!super::super::retryable_transport_error(&error));
         Ok(())
     }
 
