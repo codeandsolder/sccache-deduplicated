@@ -277,9 +277,9 @@ impl RunCommand for AsyncCommand {
         }
         self.spawned = true;
         let mut inner = std::mem::replace(&mut self.inner, Command::new(""));
-        inner.env_remove("MAKEFLAGS");
-        inner.env_remove("MFLAGS");
-        inner.env_remove("CARGO_MAKEFLAGS");
+        for name in sccache_build::JOBSERVER_ENV {
+            inner.env_remove(name);
+        }
         // `configure` registers a `pre_exec` closure to clear `CLOEXEC` on the
         // jobserver's file descriptors, and any `pre_exec` makes `std` fall
         // back from `posix_spawn` to `fork`+`exec`. Almost nothing sccache
@@ -816,39 +816,48 @@ mod test {
         assert_eq!(exit_status(0), spawn_on_thread(creator, true));
     }
 
-    /// The jobserver reaches a child through `CARGO_MAKEFLAGS`, so reading it
-    /// back out of the child is what "did the child get the jobserver?" means.
+    // Explicitly inject caller values into the command, not the test
+    // process environment. The actual child must see neither transport
+    // when sharing is off, and only the local transport when sharing is on.
     #[cfg(unix)]
-    fn child_sees_cargo_makeflags(share: bool) -> bool {
+    fn child_jobserver_environment(share: bool) -> Result<String> {
         let client = Client::new_num(1);
         let mut creator = <ProcessCommandCreator as CommandCreator>::new(&client);
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = tokio::runtime::Runtime::new()?;
         let mut cmd = creator.new_command("/bin/sh");
-        cmd.args(&["-c", "printf %s \"$CARGO_MAKEFLAGS\""]);
+        cmd.env_clear();
+        for name in sccache_build::JOBSERVER_ENV {
+            cmd.env(name, "--jobserver-auth=fifo:/caller/stale");
+        }
+        cmd.args(&[
+            "-c",
+            r#"printf '%s|%s|%s|%s' "$CARGO_MAKEFLAGS" "$MAKEFLAGS" "$MFLAGS" "$GNUMAKEFLAGS""#,
+        ]);
         if share {
             cmd.share_jobserver();
         }
-        let output: std::process::Output = runtime
-            .block_on(async { crate::util::run_input_output(cmd, None).await })
-            .unwrap();
-        !output.stdout.is_empty()
+        let output = runtime.block_on(crate::util::run_input_output(cmd, None))?;
+        Ok(String::from_utf8(output.stdout)?)
     }
 
     #[test]
     #[cfg(unix)]
-    fn jobserver_is_withheld_by_default() {
-        assert!(
-            !child_sees_cargo_makeflags(false),
-            "a child should not inherit the jobserver unless it asks"
-        );
+    fn jobserver_is_withheld_by_default() -> Result<()> {
+        assert_eq!(child_jobserver_environment(false)?, "|||");
+        Ok(())
     }
 
     #[test]
     #[cfg(unix)]
-    fn share_jobserver_hands_it_over() {
-        assert!(
-            child_sees_cargo_makeflags(true),
-            "share_jobserver() should give the child CARGO_MAKEFLAGS"
-        );
+    fn share_jobserver_hands_it_over() -> Result<()> {
+        let environment = child_jobserver_environment(true)?;
+        let mut values = environment.split('|');
+        let flags = values.next().context("missing Cargo jobserver")?;
+        assert!(flags.contains("--jobserver-auth="));
+        assert_eq!(values.next(), Some(""));
+        assert_eq!(values.next(), Some(""));
+        assert_eq!(values.next(), Some(""));
+        assert!(!environment.contains("/caller/stale"));
+        Ok(())
     }
 }

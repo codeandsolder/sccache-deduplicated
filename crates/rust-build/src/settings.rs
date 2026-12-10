@@ -610,7 +610,7 @@ impl Settings {
         }
         apply_configured_environment(&result.document, &env_origins, &mut result.environment)?;
         // Never inherit another tool's jobserver or incremental policy.
-        for key in sccache_build::PLAN_JOBSERVER_ENV
+        for key in sccache_build::JOBSERVER_ENV
             .into_iter()
             .chain(["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"])
         {

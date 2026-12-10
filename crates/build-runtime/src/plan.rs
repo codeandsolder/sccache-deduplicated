@@ -183,9 +183,10 @@ pub struct ArtifactPublication {
     pub destination: BuildPath,
 }
 
-/// Session-owned resource controls are injected at process launch, never
-/// supplied by the frontend's declared command environment.
-pub const PLAN_JOBSERVER_ENV: [&str; 3] = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
+/// GNU Make and Cargo resource-control variables describe an execution
+/// session, not a transferable compiler or declared plan input. A local
+/// executor may inject its own jobserver when launching a process.
+pub const JOBSERVER_ENV: [&str; 4] = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"];
 
 impl CommandSpec {
     /// Validate an in-process frontend command before it enters the managed
@@ -201,7 +202,7 @@ impl CommandSpec {
             "in-process plan cannot declare CAS-backed stdin"
         );
         ensure!(
-            PLAN_JOBSERVER_ENV
+            JOBSERVER_ENV
                 .iter()
                 .all(|name| !self.environment.contains_key(name.as_bytes())),
             "plan command must not declare jobserver resources"
@@ -464,14 +465,16 @@ mod tests {
             .environment
             .insert(b"OUT_DIR".to_vec(), b"/other".to_vec());
         assert!(wrong.validate().is_err());
-        let mut inherited = node.clone();
-        let PlanAction::BuildScript { command, .. } = &mut inherited.action else {
-            anyhow::bail!("invalid fixture");
-        };
-        command
-            .environment
-            .insert(b"CARGO_MAKEFLAGS".to_vec(), b"stale".to_vec());
-        assert!(inherited.validate().is_err());
+        for name in JOBSERVER_ENV {
+            let mut inherited = node.clone();
+            let PlanAction::BuildScript { command, .. } = &mut inherited.action else {
+                anyhow::bail!("invalid fixture");
+            };
+            command
+                .environment
+                .insert(name.as_bytes().to_vec(), b"stale".to_vec());
+            assert!(inherited.validate().is_err(), "{name}");
+        }
         let mut nested = node;
         let PlanAction::BuildScript { outputs, .. } = &mut nested.action else {
             anyhow::bail!("invalid fixture");
