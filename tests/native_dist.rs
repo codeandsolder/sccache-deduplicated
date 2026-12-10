@@ -5531,6 +5531,96 @@ fn native_linker_plugin_transitive_runtime_closure(
     Ok(())
 }
 
+/// A plugin can perform arbitrary runtime loads that do not appear in
+/// DT_NEEDED, the linker argv, or a compiler dependency query.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_runtime_deferred_plugin_selection() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        let gcc = Path::new("/usr/bin/gcc");
+        fs::create_dir(cwd.join("first"))?;
+        fs::create_dir(cwd.join("second"))?;
+        fs::write(cwd.join("main.c"), b"int main(void) { return 0; }")?;
+        fs::write(
+            cwd.join("plugin.c"),
+            br#"
+#include <dlfcn.h>
+#include <stdio.h>
+int onload(void *unused) {
+    (void)unused;
+    void *handle = dlopen("libdeferred-probe.so", RTLD_NOW | RTLD_LOCAL);
+    if (!handle) return 1;
+    const char *(*message)(void) = dlsym(handle, "message");
+    if (!message) return 1;
+    puts(message());
+    dlclose(handle);
+    return 0;
+}
+"#,
+        )?;
+        fixture.run(
+            gcc,
+            &[
+                "-shared",
+                "-fPIC",
+                "plugin.c",
+                "-Wl,-rpath,$ORIGIN/first:$ORIGIN/second",
+                "-o",
+                "plugin.so",
+            ],
+            None,
+        )?;
+        let build_library = |directory: &str, marker: &str| -> Result<()> {
+            fs::write(
+                cwd.join("deferred.c"),
+                format!("const char *message(void) {{ return \"{marker}\"; }}"),
+            )?;
+            let output = format!("{directory}/libdeferred-probe.so");
+            fixture.run(
+                gcc,
+                &["-shared", "-fPIC", "deferred.c", "-o", &output],
+                None,
+            )?;
+            Ok(())
+        };
+        let plugin = format!("-Wl,--plugin,{}", cwd.join("plugin.so").display());
+        let args = [
+            "-fno-use-linker-plugin",
+            "-fuse-ld=bfd",
+            &plugin,
+            "main.c",
+            "-o",
+            "program",
+        ];
+        let compile = |marker: &str| -> Result<(String, String)> {
+            let result = fixture.run(gcc, &args, None)?;
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains(marker),
+                "runtime plugin output: {:?}",
+                result.stdout
+            );
+            let report = action_report(&result)?;
+            fs::remove_file(cwd.join("program"))?;
+            Ok(report)
+        };
+        build_library("second", "deferred-original")?;
+        let (key, origin) = compile("deferred-original")?;
+        assert_eq!(origin, "worker");
+        assert_eq!(compile("deferred-original")?, (key.clone(), "hit".into()));
+        build_library("second", "deferred-changed")?;
+        let (changed, origin) = compile("deferred-changed")?;
+        assert_ne!(key, changed);
+        assert_eq!(origin, "worker");
+        build_library("first", "deferred-shadow")?;
+        let (shadowed, origin) = compile("deferred-shadow")?;
+        assert_ne!(changed, shadowed);
+        assert_eq!(origin, "worker");
+        assert_eq!(compile("deferred-shadow")?, (shadowed, "hit".into()));
+        Ok(())
+    })
+}
+
 /// GCC's linker plugin must discover its late compiler subprocesses even
 /// when only the archive contents (not the link flags) request LTO.
 fn gcc_lto_link_and_replay(
