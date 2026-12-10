@@ -675,6 +675,55 @@ pub(super) fn restore_seed(
     Ok(())
 }
 
+// A frontend semantic identity describes selected compiler arguments,
+// sources and dependencies, not an arbitrary execution-time closure.
+// Supplement it with the actual retained namespace, including names,
+// types, bytes, metadata and inode equivalence of observed inputs.
+// Do not bind the incidental root layout or unobserved input bytes.
+fn semantic_runtime_evidence(
+    root: &TreeManifest,
+    content: &BTreeSet<BuildPath>,
+    topology: &BTreeSet<BuildPath>,
+    negative: crate::build_runtime::ContentId,
+) -> Result<crate::build_runtime::ContentId> {
+    use bincode::Options as _;
+    let mut content = content
+        .iter()
+        .filter(|path| path.as_bytes() != b"/")
+        .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let topology = topology
+        .iter()
+        .filter(|path| path.as_bytes() != b"/")
+        .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
+        .collect::<Result<BTreeSet<_>>>()?;
+    retain_observable_inode_groups(root, &mut content, &topology);
+    let mut entries = BTreeMap::new();
+    for path in content.union(topology) {
+        let Some((name, entry)) = root.entries.get_key_value(path) else {
+            continue;
+        };
+        let full = content.contains(path);
+        let entry = if !full && matches!(entry, TreeEntry::File { .. }) {
+            TreeEntry::File {
+                blob: crate::build_runtime::BlobRef {
+                    id: crate::build_runtime::ContentId::of(b""),
+                    size: 0,
+                },
+                metadata: TreeMetadata::MEMBERSHIP_FILE,
+            }
+        } else {
+            entry.clone()
+        };
+        entries.insert(name.clone(), entry);
+    }
+    let mut digest = crate::util::CompilerKeyHasher::new();
+    digest.delimiter(b"native-semantic-runtime-closure-v1");
+    digest.update(negative.as_bytes());
+    digest.update(&sccache_binary_codec::encoding().serialize(&entries)?);
+    Ok(digest.finish())
+}
+
 pub(super) fn resolve(
     plan: &mut CompilerPlan,
     native: Option<&NativePreparation>,
@@ -690,8 +739,10 @@ pub(super) fn resolve(
         .map(|path| BuildPath::new([b"/", path.as_bytes()].concat()))
         .collect::<Result<BTreeSet<_>>>()?;
     plan.spec.root.verify(root.id()?)?;
+    let mut response_entries = BTreeSet::new();
     if let Some(response) = crate::build_runtime::runtime_response_tree(&plan.spec, &root)? {
         for (path, entry) in response.entries {
+            response_entries.insert(path.clone());
             ensure!(
                 root.entries.insert(path, entry).is_none(),
                 "generated response file shadows immutable input"
@@ -729,10 +780,23 @@ pub(super) fn resolve(
         let used_content = std::mem::take(&mut capture.used_content);
         let used_topology = std::mem::take(&mut capture.used_topology);
         drop(capture);
+        let semantic = if plan.spec.compiler_result.is_some() {
+            for path in &response_entries {
+                root.entries.remove(path);
+            }
+            Some(semantic_runtime_evidence(
+                &root,
+                &used_content,
+                &used_topology,
+                evidence,
+            )?)
+        } else {
+            None
+        };
         if refine(plan, &root, used_content, used_topology)? {
             return Ok(DependencyDecision::Retry);
         }
-        return Ok(DependencyDecision::Verified(evidence));
+        return Ok(DependencyDecision::Verified(semantic.unwrap_or(evidence)));
     }
     let (members, tree) = capture.prepare_trees(native)?;
     let previous = plan.spec.root.id;
@@ -748,6 +812,49 @@ pub(super) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn semantic_runtime_identity_binds_selected_bytes_and_directory_topology() -> Result<()> {
+        use crate::build_runtime::{BlobRef, ContentId};
+        let entry = |bytes: &[u8]| TreeEntry::File {
+            blob: BlobRef {
+                id: ContentId::of(bytes),
+                size: bytes.len() as u64,
+            },
+            metadata: TreeMetadata::compiler_file(0o644),
+        };
+        let selected = BuildPath::new(b"/selected".to_vec())?;
+        let member = BuildPath::new(b"/member".to_vec())?;
+        let content = BTreeSet::from([selected]);
+        let topology = BTreeSet::from([member]);
+        let mut root = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([
+                (TreePath::new(b"selected".to_vec())?, entry(b"original")),
+                (TreePath::new(b"member".to_vec())?, entry(b"unused")),
+                (TreePath::new(b"unobserved".to_vec())?, entry(b"unobserved")),
+            ]),
+        };
+        let negative = ContentId::of(b"absence");
+        let key = |root: &TreeManifest, negative| {
+            semantic_runtime_evidence(root, &content, &topology, negative)
+        };
+        let before = key(&root, negative)?;
+        root.entries.insert(
+            TreePath::new(b"member".to_vec())?,
+            entry(b"new unused bytes"),
+        );
+        root.entries
+            .insert(TreePath::new(b"unobserved".to_vec())?, entry(b"different"));
+        assert_eq!(before, key(&root, negative)?);
+        assert_ne!(before, key(&root, ContentId::of(b"new absence"))?);
+        root.entries.insert(
+            TreePath::new(b"selected".to_vec())?,
+            entry(b"selected changed"),
+        );
+        assert_ne!(before, key(&root, negative)?);
+        Ok(())
+    }
+
     #[test]
     fn caller_kernel_resources_are_not_snapshot_inputs() -> Result<()> {
         let directory = tempfile::tempdir()?;

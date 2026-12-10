@@ -36,7 +36,7 @@ pub(super) enum CPackagingPolicy {
 pub(super) enum RustResultPolicy {
     Semantic,
     Exact,
-    Observed,
+    Observed { semantic: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,7 +103,7 @@ impl NativePackaging {
         matches!(
             self.0,
             CompilerInventory::DirectDriver(..)
-                | CompilerInventory::Rust(_, _, RustResultPolicy::Observed)
+                | CompilerInventory::Rust(_, _, RustResultPolicy::Observed { .. })
         )
     }
 
@@ -163,7 +163,10 @@ impl DeferredToolchain {
                 CPackagingPolicy::Full
                     | CPackagingPolicy::Preprocessed
                     | CPackagingPolicy::SourceReplay
-            ) | Self::Rust(_, RustResultPolicy::Semantic)
+            ) | Self::Rust(
+                _,
+                RustResultPolicy::Semantic | RustResultPolicy::Observed { semantic: true }
+            )
         )
         .then(|| CompilerResultIdentity { semantic: *key })
     }

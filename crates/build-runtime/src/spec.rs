@@ -478,8 +478,10 @@ impl ExecutionSpec {
             );
         }
         ensure!(
-            self.scratch.is_empty() || self.compiler_result.is_none(),
-            "private scratch requires exact action identity"
+            self.scratch.is_empty()
+                || self.compiler_result.is_none()
+                || self.runtime_dependencies != crate::wire::RuntimeDependencies::Static,
+            "private scratch requires exact or runtime-verified action identity"
         );
         Ok(())
     }
@@ -670,6 +672,20 @@ impl ExecutionSpec {
                 BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
             if let Some(mode) = incremental_mode {
                 result_components.insert("compiler/incremental-mode".into(), mode);
+            }
+            if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
+                // Runtime observations are scoped to this execution platform
+                // and all independently mounted immutable namespaces.
+                result_components.insert("platform".into(), self.platform);
+                result_components.extend(
+                    components
+                        .iter()
+                        .filter(|(name, _)| name.starts_with("mount/"))
+                        .map(|(name, digest)| (name.clone(), *digest)),
+                );
+            }
+            if let Some(scratch) = components.get("output/private-scratch") {
+                result_components.insert("output/private-scratch".into(), *scratch);
             }
             if let Some(stdin) = components.get("command/stdin") {
                 result_components.insert("command/stdin".into(), *stdin);

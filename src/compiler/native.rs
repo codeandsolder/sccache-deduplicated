@@ -1461,16 +1461,12 @@ struct CompilerPlan {
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
 
 fn prepare_compiler_identity(
-    observes_runtime: bool,
     compiler_result: Option<CompilerResultIdentity>,
     source_prefix_maps: Option<pkg::SourcePrefixMaps>,
     key: &ContentId,
     manifest: &TreeManifest,
     additional_identity: Option<ContentId>,
 ) -> Result<Option<CompilerResultIdentity>> {
-    if observes_runtime {
-        return Ok(None);
-    }
     let compiler_result = match source_prefix_maps {
         Some(maps) => {
             let semantic = source_replay_identity(key, manifest, &maps)?;
@@ -2045,7 +2041,6 @@ impl CompilerPlan {
         bind_hardlinks: bool,
     ) -> Result<()> {
         if additional.is_empty() {
-            self.spec.compiler_result = None;
             return self.spec.validate();
         }
         let mut root = crate::build_runtime::PreparedComposition::new(
@@ -2113,7 +2108,9 @@ impl CompilerPlan {
             self.spec.root = root.finish()?;
             self.inputs.extend(added);
         }
-        self.spec.compiler_result = None;
+        if !kind.is_runtime() {
+            self.spec.compiler_result = None;
+        }
         self.spec.validate()
     }
 
@@ -2184,7 +2181,6 @@ impl CompilerPlan {
         }
         let root = ExecutionRoot::resolve_prepared(recipe, &inputs)?;
         let compiler_result = prepare_compiler_identity(
-            observes_runtime,
             compiler_result,
             source_prefix_maps,
             key,
@@ -2486,6 +2482,7 @@ impl NativeLink {
         // Linking uses the exact action contract, including all link arguments,
         // external dependencies, and generated codegen content.
         plan.spec.compiler_result = None;
+        plan.spec.runtime_dependencies = runtime_dependencies::policy(true);
         plan.spec.command.arguments = self
             .workspace
             .link_arguments(&artifact)

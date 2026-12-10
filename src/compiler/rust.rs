@@ -245,6 +245,8 @@ pub struct RustCompilation {
     incremental: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     observes_runtime: bool,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    runtime_semantic: bool,
     stdin: Option<Arc<[u8]>>,
     exact_outputs: bool,
     /// The path to the rustc executable, not the rustup proxy.
@@ -5353,6 +5355,11 @@ where
                     || !archive_requests.is_empty()
                     || known_opaque
                     || self.parsed_args.link_mode != RustLinkMode::None,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                runtime_semantic: !needs_native_libraries
+                    && archive_requests.is_empty()
+                    && !custom_backend
+                    && self.parsed_args.link_mode != RustLinkMode::Whole,
                 stdin: self.stdin.clone(),
                 exact_outputs: self.parsed_args.exact_outputs,
                 executable: self.executable.clone(),
@@ -5571,7 +5578,9 @@ impl Compilation for RustCompilation {
         use super::packaging::RustResultPolicy;
         self.validate_toolchain()?;
         let policy = if self.observes_runtime {
-            RustResultPolicy::Observed
+            RustResultPolicy::Observed {
+                semantic: self.runtime_semantic && !self.exact_outputs,
+            }
         } else if self.exact_outputs {
             RustResultPolicy::Exact
         } else {
@@ -10017,6 +10026,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 incremental: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 observes_runtime: false,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                runtime_semantic: false,
                 stdin: None,
                 exact_outputs: false,
                 #[cfg(feature = "dist-client")]
@@ -10314,6 +10325,8 @@ const _: () = {{
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             observes_runtime: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            runtime_semantic: false,
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
@@ -10603,6 +10616,8 @@ const _: () = {{
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             observes_runtime: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            runtime_semantic: false,
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
@@ -10693,6 +10708,8 @@ const _: () = {{
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             observes_runtime: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            runtime_semantic: false,
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
