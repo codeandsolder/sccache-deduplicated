@@ -19,6 +19,7 @@ use crate::compiler::response_files::{Dialect, ResponseBudget};
 #[derive(Default)]
 pub(super) struct Dependencies {
     pub libraries: BTreeSet<PathBuf>,
+    pub exports: bool,
     pub type_servers: BTreeSet<PathBuf>,
     pub thin_members: Vec<PathBuf>,
     /// Unknown serialized input formats cannot establish a movable
@@ -114,10 +115,7 @@ impl Dependencies {
                 u64::from(size) <= budget.remaining_bytes(),
                 "COFF directives exceed remaining discovery metadata budget"
             );
-            self.libraries.extend(default_libraries(
-                read_range(data, offset.into(), size.into())?,
-                budget,
-            )?);
+            self.read_directives(read_range(data, offset.into(), size.into())?, budget)?;
         }
         if debug
             && !precompiled
@@ -171,16 +169,22 @@ fn section_name<'a, R: ReadRef<'a>, H: CoffHeader>(
 
 /// Directives always use LLVM's Windows command-line tokenizer, even on
 /// Unix and even when the linker's response files use POSIX quoting.
-fn default_libraries(bytes: &[u8], budget: &mut ResponseBudget) -> Result<BTreeSet<PathBuf>> {
-    let words = Dialect::windows_environment_words(OsStr::from_bytes(bytes), budget)?;
-    Ok(words
-        .iter()
-        .filter_map(|word| {
-            let (name, value) = super::joined_option_parts(word.as_bytes())?;
-            name.eq_ignore_ascii_case(b"defaultlib")
-                .then(|| super::library_path(&super::path(value)))
-        })
-        .collect())
+impl Dependencies {
+    fn read_directives(&mut self, bytes: &[u8], budget: &mut ResponseBudget) -> Result<()> {
+        let words = Dialect::windows_environment_words(OsStr::from_bytes(bytes), budget)?;
+        for word in &words {
+            let Some((name, value)) = super::joined_option_parts(word.as_bytes()) else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case(b"defaultlib") {
+                self.libraries
+                    .insert(super::library_path(&super::path(value)));
+            } else if name.eq_ignore_ascii_case(b"export") {
+                self.exports = true;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A `/Zi` object names an external PDB in the first `LF_TYPESERVER2`
@@ -217,12 +221,14 @@ mod tests {
 
     #[test]
     fn directive_libraries_use_windows_quoting_and_case_insensitive_options() -> Result<()> {
-        let libraries = default_libraries(
-            br#" /DeFaUlTlIb:"dir with spaces\dep.lib" -defaultlib:plain /NODEFAULTLIB:ignored /include:symbol "#,
+        let mut dependencies = Dependencies::default();
+        dependencies.read_directives(
+            br#" /DeFaUlTlIb:"dir with spaces\dep.lib" -defaultlib:plain /NODEFAULTLIB:ignored /include:symbol /EXPORT:exported "#,
             &mut ResponseBudget::default(),
         )?;
+        assert!(dependencies.exports);
         assert_eq!(
-            libraries,
+            dependencies.libraries,
             BTreeSet::from([
                 PathBuf::from(r"dir with spaces\dep.lib"),
                 PathBuf::from("plain.lib"),

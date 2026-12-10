@@ -334,16 +334,15 @@ pub(super) struct LinkInputs {
 
 fn combined_driver_outputs(
     mut auxiliary: auxiliary::AuxiliaryOutputs,
-    link_outputs: BTreeSet<PathBuf>,
-    information_exit: bool,
+    link_outputs: BTreeMap<PathBuf, closure::OutputPresence>,
     compile_outputs: BTreeSet<PathBuf>,
 ) -> auxiliary::AuxiliaryOutputs {
     // Information-exit linker invocations can succeed without creating a
     // linked artifact. Still capture any actual side effects (LLD can
     // produce --reproduce archives), and never weaken compiler-stage
     // output requirements for compound driver actions.
-    for path in link_outputs {
-        auxiliary.file(path, !information_exit);
+    for (path, presence) in link_outputs {
+        auxiliary.file(path, presence.required());
     }
     for path in compile_outputs {
         auxiliary.file(path, true);
@@ -354,15 +353,15 @@ fn combined_driver_outputs(
 #[test]
 fn information_exit_keeps_possible_side_outputs_and_required_compile_outputs() {
     let path = PathBuf::from;
-    let outputs = || {
+    let outputs = |presence| {
         [path("program"), path("map"), path("overlap")]
             .into_iter()
+            .map(|path| (path, presence))
             .collect()
     };
     let result = combined_driver_outputs(
         auxiliary::AuxiliaryOutputs::default(),
-        outputs(),
-        true,
+        outputs(closure::OutputPresence::Optional),
         [path("overlap"), path("object.o")].into_iter().collect(),
     );
     assert!(!result.files[&path("program")].required);
@@ -371,8 +370,7 @@ fn information_exit_keeps_possible_side_outputs_and_required_compile_outputs() {
     assert!(result.files[&path("object.o")].required);
     let result = combined_driver_outputs(
         auxiliary::AuxiliaryOutputs::default(),
-        outputs(),
-        false,
+        outputs(closure::OutputPresence::Required),
         BTreeSet::new(),
     );
     assert!(result.files.values().all(|file| file.required));
@@ -432,8 +430,8 @@ fn independent_output_arguments(
     {
         closure
             .outputs
-            .first()
-            .and_then(|output| relocation::independent_output_arguments(capture, output))
+            .first_key_value()
+            .and_then(|(output, _)| relocation::independent_output_arguments(capture, output))
     } else {
         None
     }
@@ -1315,11 +1313,22 @@ impl LinkInputs {
             }
         }
         let mut files = closure.files;
-        for (file, bytes) in driver.response_files {
+        let mut snapshots = driver.response_files;
+        for (path, bytes) in closure.snapshots {
+            if let Some(previous) = snapshots.get(&path) {
+                ensure!(
+                    *previous == bytes,
+                    "linker metadata changed during discovery"
+                );
+            } else {
+                snapshots.insert(path, bytes);
+            }
+        }
+        for (file, bytes) in snapshots {
             files.remove(&file);
-            if !generated(&file) && !closure.outputs.contains(&file) {
-                // Package the exact response bytes used to discover inputs,
-                // not a later read of the same pathname.
+            if !generated(&file) && !closure.outputs.contains_key(&file) {
+                // Package the exact bytes used to establish the execution
+                // contract, not a later read of the same pathname.
                 inputs.add_file_bytes(&self.physical(&file)?, bytes)?;
             }
         }
@@ -1330,7 +1339,7 @@ impl LinkInputs {
             .chain(driver.discovery.executed_files)
             .chain(driver.discovery.interpreter_files)
         {
-            if !generated(&file) && !closure.outputs.contains(&file) {
+            if !generated(&file) && !closure.outputs.contains_key(&file) {
                 let physical = self.physical(&file)?;
                 if !normalized.is_empty()
                     && let Some(bytes) = normalized.remove(&physical.canonicalize()?)
@@ -1351,7 +1360,6 @@ impl LinkInputs {
             outputs: combined_driver_outputs(
                 driver.compilation.auxiliary,
                 closure.outputs,
-                closure.information_exit,
                 driver.compilation.outputs,
             ),
             links: driver.links,

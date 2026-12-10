@@ -3787,6 +3787,214 @@ fn verify_coff_input_closure(fixture: &mut WarmDistFixture) -> anyhow::Result<()
 
 #[test]
 #[serial]
+fn test_system_native_coff_import_library_contract() -> anyhow::Result<()> {
+    run_warm_regressions(&[
+        (
+            "conditional COFF import libraries",
+            verify_coff_import_libraries,
+        ),
+        (
+            "definition-only COFF import libraries",
+            verify_coff_definition_only,
+        ),
+    ])
+}
+
+fn cached_coff_artifacts(
+    compiler: &Path,
+    cwd: &Path,
+    arguments: &[&str],
+    expected: &[&str],
+    absent: &[&str],
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let run = || {
+        sccache_command()
+            .arg(compiler)
+            .current_dir(cwd)
+            .args([
+                "--target=x86_64-pc-windows-msvc",
+                "-fuse-ld=lld",
+                "-nostdlib",
+            ])
+            .args(arguments)
+            .assert()
+            .success();
+        for path in absent {
+            assert!(!cwd.join(path).exists(), "unexpected output {path}");
+        }
+        let mut files = Vec::new();
+        for path in expected {
+            files.push(fs::read(cwd.join(path))?);
+            fs::remove_file(cwd.join(path))?;
+        }
+        Ok::<_, anyhow::Error>(files)
+    };
+    zero_stats();
+    let first = run()?;
+    assert_eq!(first, run()?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+    });
+    Ok(first)
+}
+
+fn verify_coff_import_libraries(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    let ar = which("llvm-ar")?;
+    for (name, source) in [
+        ("plain", "int f(void) { return 7; }"),
+        ("caller", "extern int g(void); int f(void) { return g(); }"),
+        (
+            "exported",
+            "__declspec(dllexport) int g(void) { return 9; }",
+        ),
+    ] {
+        let input = format!("{name}.c");
+        fs::write(cwd.join(&input), source)?;
+        compile_coff_fixture(&compiler, cwd, &input, &format!("{name}.obj"));
+    }
+    Command::new(ar)
+        .current_dir(cwd)
+        .args(["cr", "exports.lib", "exported.obj"])
+        .assert()
+        .success();
+    // A DLL always gets its import library, even without any exports.
+    cached_coff_artifacts(
+        &compiler,
+        cwd,
+        &[
+            "-Wl,/dll,/noentry,/nodefaultlib",
+            "-o",
+            "plain.dll",
+            "plain.obj",
+        ],
+        &["plain.dll", "plain.lib"],
+        &[],
+    )?;
+    // Merely naming an import library does not produce one. The member
+    // carrying /EXPORT is present in the archive but not extracted.
+    cached_coff_artifacts(
+        &compiler,
+        cwd,
+        &[
+            "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/implib:unused.lib",
+            "-o",
+            "unused.exe",
+            "plain.obj",
+            "exports.lib",
+        ],
+        &["unused.exe"],
+        &["unused.lib"],
+    )?;
+    // Pulling that same member changes the actual output set.
+    let artifacts = cached_coff_artifacts(
+        &compiler,
+        cwd,
+        &[
+            "-Wl,/entry:f,/subsystem:console,/nodefaultlib",
+            "-o",
+            "selected.exe",
+            "caller.obj",
+            "exports.lib",
+        ],
+        &["selected.exe", "selected.lib"],
+        &[],
+    )?;
+    fs::write(cwd.join("selected.lib"), &artifacts[1])?;
+    // The returned archive must be usable by a subsequent managed link,
+    // not just have the right extension or magic.
+    fs::write(
+        cwd.join("consumer.c"),
+        "__declspec(dllimport) int g(void); int f(void) { return g(); }",
+    )?;
+    compile_coff_fixture(&compiler, cwd, "consumer.c", "consumer.obj");
+    cached_coff_artifacts(
+        &compiler,
+        cwd,
+        &[
+            "-Wl,/entry:f,/subsystem:console,/nodefaultlib",
+            "-o",
+            "consumer.exe",
+            "consumer.obj",
+            "selected.lib",
+        ],
+        &["consumer.exe"],
+        &["consumer.lib"],
+    )?;
+    // Suppression wins even over an explicit destination and actual export.
+    fs::write(cwd.join("untouched.lib"), b"caller-owned file")?;
+    cached_coff_artifacts(
+        &compiler,
+        cwd,
+        &[
+            "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/implib:untouched.lib,/noimplib",
+            "-o",
+            "suppressed.exe",
+            "caller.obj",
+            "exports.lib",
+        ],
+        &["suppressed.exe"],
+        &["suppressed.lib"],
+    )?;
+    assert_eq!(fs::read(cwd.join("untouched.lib"))?, b"caller-owned file");
+    Ok(())
+}
+
+fn verify_coff_definition_only(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    fs::create_dir(cwd.join("bin"))?;
+    fs::write(
+        cwd.join("module.def"),
+        b"LIBRARY \"bin/named target\"\nEXPORTS\n g\n",
+    )?;
+    // The empty /out overrides clang's default image name; LLD uses
+    // the definition's quoted name and writes only the import archive.
+    let args = [
+        "-Xlinker",
+        "/machine:x64",
+        "-Xlinker",
+        "/def:module.def",
+        "-Xlinker",
+        "/out:",
+        "-o",
+        "ignored.exe",
+    ];
+    let result = cached_coff_artifacts(
+        &compiler,
+        cwd,
+        &args,
+        &["bin/named target.lib"],
+        &["ignored.exe", "bin/named target.dll"],
+    )?;
+    let oracle = Command::new(which("lld-link")?)
+        .current_dir(cwd)
+        .args(["/machine:x64", "/def:module.def"])
+        .output()?;
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    assert_eq!(fs::read(cwd.join("bin/named target.lib"))?, result[0]);
+    fs::remove_file(cwd.join("bin/named target.lib"))?;
+    fs::write(cwd.join("module.def"), b"EXPORTS\n g\n")?;
+    cached_coff_artifacts(
+        &compiler,
+        cwd,
+        &args,
+        &[".lib"],
+        &["ignored.exe", "bin/named target.lib"],
+    )?;
+    Ok(())
+}
+
+#[test]
+#[serial]
 fn test_system_native_coff_link_relocation() -> anyhow::Result<()> {
     run_warm_regressions(&[(
         "COFF link namespace relocation",

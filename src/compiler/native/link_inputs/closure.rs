@@ -993,6 +993,20 @@ fn selection_script(bytes: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
+/// The selected linker can either promise a file on successful exit or
+/// conditionally emit it (e.g. import libraries from lazy COFF exports).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputPresence {
+    Required,
+    Optional,
+}
+
+impl OutputPresence {
+    pub(super) const fn required(self) -> bool {
+        matches!(self, Self::Required)
+    }
+}
+
 /// Resolve a GNU-compatible link command in a caller-supplied logical
 /// filesystem. Absent candidate paths are never captured. A subsequently
 /// created higher-priority candidate changes the resolved path on the next
@@ -1004,7 +1018,10 @@ pub(super) struct LinkClosure {
     pub opaque_files: BTreeSet<PathBuf>,
     pub plugins: Vec<OsString>,
     pub directories: BTreeSet<PathBuf>,
-    pub outputs: BTreeSet<PathBuf>,
+    pub outputs: BTreeMap<PathBuf, OutputPresence>,
+    /// Metadata parsed to establish output names or other execution
+    /// contracts must be packaged from those exact bytes.
+    pub snapshots: BTreeMap<PathBuf, Vec<u8>>,
     pub information_exit: bool,
     pub paths: LinkPaths,
     // Order and selection matter even when the set of accessed files is
@@ -1049,6 +1066,7 @@ impl LinkClosure {
             && self.plugins == other.plugins
             && self.directories == other.directories
             && self.outputs == other.outputs
+            && self.snapshots == other.snapshots
             && self.information_exit == other.information_exit
             && self.needed == other.needed
     }
@@ -1159,10 +1177,20 @@ impl LinkClosure {
                 plugins: Vec::new(),
                 directories: BTreeSet::new(),
                 needed: Vec::new(),
+                snapshots: BTreeMap::new(),
                 outputs: std::iter::once(primary_output)
                     .chain(side_outputs)
                     .chain(report_outputs)
-                    .map(|path| cwd.join(path))
+                    .map(|path| {
+                        (
+                            cwd.join(path),
+                            if information_exit {
+                                OutputPresence::Optional
+                            } else {
+                                OutputPresence::Required
+                            },
+                        )
+                    })
                     .collect(),
                 information_exit,
                 paths,
@@ -1740,13 +1768,14 @@ mod tests {
         ] {
             fs::write(root.join(name), b"opaque bytes")?;
         }
+        fs::write(root.join("module.def"), b"LIBRARY ignored")?;
         fs::write(
             root.join("inner.rsp"),
             br#"/LiBpAtH:first -libpath:second /defaultlib:wanted /defaultlib:missing /NODEFAULTLIB:missing /defaultlib:ambient /order:@"symbols order.txt" /def:module.def /pdbstream:stream="debug stream" stub"#,
         )?;
         fs::write(
             root.join("args.rsp"),
-            b"/NOLOGO /ENTRY:efi_main /SUBSYSTEM:efi_application /WX:NO /debug /OUT:app.efi /PDB:app.pdb /map:app.map @inner.rsp",
+            b"/NOLOGO /ENTRY:efi_main /SUBSYSTEM:efi_application /WX:NO /noimplib /debug /OUT:app.efi /PDB:app.pdb /map:app.map @inner.rsp",
         )?;
         let mut args = words(&["-flavor", "link", "@args.rsp"]);
         args.push(source.clone().into_os_string());
@@ -1781,9 +1810,13 @@ mod tests {
         .collect::<BTreeSet<_>>();
         assert_eq!(closure.files, expected);
         assert_eq!(
+            closure.snapshots.get(&root.join("module.def")),
+            Some(&b"LIBRARY ignored".to_vec())
+        );
+        assert_eq!(
             closure.outputs,
             ["app.efi", "app.pdb", "app.map"]
-                .map(|name| root.join(name))
+                .map(|name| (root.join(name), OutputPresence::Required))
                 .into_iter()
                 .collect()
         );
@@ -2404,7 +2437,10 @@ mod tests {
             &|path| Ok(path.to_owned()),
             &|_| false,
         )?;
-        assert_eq!(closure.outputs, BTreeSet::from([root.join("result")]));
+        assert_eq!(
+            closure.outputs,
+            BTreeMap::from([(root.join("result"), OutputPresence::Required)])
+        );
         assert!(closure.files.contains(&script));
 
         // Values that resemble flags must not change the default-script

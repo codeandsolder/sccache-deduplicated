@@ -1,7 +1,8 @@
 //! COFF linker grammar is independent of GNU ld, even on a Unix host.
-use super::{LinkClosure, LinkerSearch};
+use super::{LinkClosure, LinkerSearch, OutputPresence};
 use crate::compiler::response_files::ResponseBudget;
 
+mod definition;
 mod dependencies;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -14,11 +15,13 @@ use std::{
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Flag {
     NoDefaultLibraries,
+    NoImportLibrary,
     IgnoreEnvironment,
     Dll,
     Driver,
     Manifest,
     Mingw,
+    ExportAll,
 }
 
 /// LLD resolves these selectors only after the ordered debug modes are
@@ -40,7 +43,7 @@ impl PdbInputs {
         self.enabled.then(|| {
             self.destination
                 .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or_else(|| primary.with_extension("pdb"))
+                .unwrap_or_else(|| replace_extension(primary, "pdb"))
         })
     }
 
@@ -57,7 +60,12 @@ impl PdbInputs {
                     .alternate_path
                     .as_ref()
                     .is_some_and(|path| !path.is_empty())
-                    || self.destination.as_deref().unwrap_or(primary).is_absolute()))
+                    || self
+                        .destination
+                        .as_deref()
+                        .filter(|path| !path.as_os_str().is_empty())
+                        .unwrap_or(primary)
+                        .is_absolute()))
     }
 
     fn sources(&mut self) -> impl Iterator<Item = PathBuf> + use<> {
@@ -75,6 +83,11 @@ impl PdbInputs {
 struct CoffInputs {
     files: Vec<PathBuf>,
     direct_files: BTreeSet<PathBuf>,
+    definition: Option<PathBuf>,
+    native_definition: Option<PathBuf>,
+    machine: Option<OsString>,
+    definitions: definition::Definition,
+    explicit_exports: bool,
     default_libraries: Vec<PathBuf>,
     excluded_libraries: Vec<PathBuf>,
     search: Vec<PathBuf>,
@@ -100,6 +113,28 @@ fn joined_option_parts(argument: &[u8]) -> Option<(&[u8], &[u8])> {
 
 fn path(value: &[u8]) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(value))
+}
+
+/// LLVM treats a leading dot as the extension, unlike Rust's Path API.
+/// Return a byte offset into the complete native path.
+fn extension_start(path: &Path) -> Option<usize> {
+    let bytes = path.as_os_str().as_bytes();
+    let name = bytes.rsplit(|byte| *byte == b'/').next()?;
+    if matches!(name, b"." | b"..") {
+        return None;
+    }
+    name.iter()
+        .rposition(|byte| *byte == b'.')
+        .map(|index| bytes.len() - name.len() + index)
+}
+
+fn replace_extension(path: &Path, extension: &str) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes();
+    let end = extension_start(path).unwrap_or(bytes.len());
+    let mut name = OsStr::from_bytes(&bytes[..end]).to_owned();
+    name.push(".");
+    name.push(extension);
+    name.into()
 }
 
 fn library_path(value: &Path) -> PathBuf {
@@ -212,9 +247,11 @@ impl CoffInputs {
                 self.excluded_libraries.push(library_path(&path(value)));
             }
             b"wholearchive" => self.files.push(path(value)),
-            b"def"
-            | b"defarm64native"
-            | b"stub"
+            b"def" => self.definition = Some(path(value)),
+            b"defarm64native" => self.native_definition = Some(path(value)),
+            b"machine" => self.machine = Some(OsStr::from_bytes(value).to_owned()),
+            b"export" => self.explicit_exports = true,
+            b"stub"
             | b"manifestinput"
             | b"call-graph-ordering-file"
             | b"lto-sample-profile"
@@ -339,6 +376,8 @@ impl CoffInputs {
             );
         match name {
             b"nodefaultlib" => self.set(Flag::NoDefaultLibraries, true),
+            b"noimplib" => self.set(Flag::NoImportLibrary, true),
+            b"export-all-symbols" => self.set(Flag::ExportAll, true),
             b"lldignoreenv" => self.set(Flag::IgnoreEnvironment, true),
             b"lldmingw" => self.set(Flag::Mingw, true),
             b"dll" => self.set(Flag::Dll, true),
@@ -382,46 +421,164 @@ impl CoffInputs {
         Ok(search)
     }
 
+    fn read_definitions(
+        &mut self,
+        cwd: &Path,
+        physical: &dyn Fn(&Path) -> Result<PathBuf>,
+        budget: &mut ResponseBudget,
+        snapshots: &mut BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<()> {
+        let Some(definition) = &self.definition else {
+            return Ok(());
+        };
+        let mut read = |file: &Path, budget: &mut ResponseBudget| {
+            let logical = cwd.join(file);
+            let bytes = budget.read(&physical(&logical)?)?;
+            let definition = definition::Definition::parse(&bytes);
+            if let Some(previous) = snapshots.insert(logical, bytes.clone()) {
+                ensure!(
+                    previous == bytes,
+                    "module definition changed during discovery"
+                );
+            }
+            Ok::<_, anyhow::Error>(definition)
+        };
+        self.definitions = read(definition, budget)?;
+        self.direct_files.insert(definition.clone());
+        // LLD consults the second definition only with ARM64X and /def.
+        if self
+            .machine
+            .as_ref()
+            .is_some_and(|machine| machine.as_bytes().eq_ignore_ascii_case(b"arm64x"))
+            && let Some(file) = &self.native_definition
+        {
+            let native = read(file, budget)?;
+            if self.definitions.output.is_none() {
+                self.definitions.output = native.output;
+            }
+            self.definitions.exports |= native.exports;
+            self.direct_files.insert(file.clone());
+        }
+        self.explicit_exports |= self.definitions.exports;
+        Ok(())
+    }
+
+    fn import_only(&self) -> bool {
+        self.files.is_empty() && self.definition.is_some()
+    }
+
     fn primary_output(&self) -> Result<PathBuf> {
         self.outputs
             .get("out")
-            .cloned()
             .filter(|path| !path.as_os_str().is_empty())
+            .cloned()
+            .or_else(|| self.definitions.output.clone())
             .or_else(|| {
                 self.files
                     .first()
                     .and_then(|file| file.file_name())
                     .map(|name| {
-                        PathBuf::from(name).with_extension(if self.flags.contains(&Flag::Dll) {
-                            "dll"
-                        } else if self.flags.contains(&Flag::Driver) {
-                            "sys"
-                        } else {
-                            "exe"
-                        })
+                        replace_extension(
+                            Path::new(name),
+                            if self.flags.contains(&Flag::Dll) {
+                                "dll"
+                            } else if self.flags.contains(&Flag::Driver) {
+                                "sys"
+                            } else {
+                                "exe"
+                            },
+                        )
                     })
             })
+            .or_else(|| self.import_only().then(PathBuf::new))
             .context("COFF linker has no output or positional input")
+    }
+
+    /// The output path and presence are distinct: a DLL or explicitly
+    /// exported image promises an import library, whereas exports from
+    /// lazily extracted members and opaque inputs are conditional.
+    fn import_library(
+        &mut self,
+        primary: &Path,
+        possible_exports: bool,
+    ) -> Option<(PathBuf, OutputPresence)> {
+        let explicit = self
+            .outputs
+            .remove("implib")
+            .filter(|path| !path.as_os_str().is_empty());
+        if self.flags.contains(&Flag::NoImportLibrary)
+            || (!self.import_only() && self.flags.contains(&Flag::Mingw) && explicit.is_none())
+        {
+            return None;
+        }
+        let required =
+            self.import_only() || self.flags.contains(&Flag::Dll) || self.explicit_exports;
+        (required || possible_exports || self.flags.contains(&Flag::ExportAll)).then(|| {
+            (
+                explicit.unwrap_or_else(|| replace_extension(primary, "lib")),
+                if required {
+                    OutputPresence::Required
+                } else {
+                    OutputPresence::Optional
+                },
+            )
+        })
     }
 
     fn output_paths(
         mut self,
         cwd: &Path,
         paths: &mut super::LinkPaths,
-    ) -> Result<BTreeSet<PathBuf>> {
+        possible_exports: bool,
+    ) -> Result<BTreeMap<PathBuf, OutputPresence>> {
         let primary = self.primary_output()?;
         self.outputs.remove("out");
+        let import = self.import_library(&primary, possible_exports);
+        let import_only = self.import_only();
         paths.opaque |= self.observes_namespace
             || !self.pdb.invariant_coordinates(&primary)
             || !self.outputs.is_empty()
             || !self.default_maps.is_empty()
             || self.flags.contains(&Flag::Dll)
-            || self.flags.contains(&Flag::Manifest);
+            || self.flags.contains(&Flag::Manifest)
+            || import.is_some()
+            || import_only;
+        let mut outputs = BTreeMap::new();
+        let mut insert = |file: PathBuf, presence: OutputPresence| {
+            paths.observe(cwd, &file);
+            outputs
+                .entry(cwd.join(file))
+                .and_modify(|previous| {
+                    if presence.required() {
+                        *previous = presence;
+                    }
+                })
+                .or_insert(presence);
+        };
+        if let Some((file, presence)) = import {
+            insert(file, presence);
+        }
+        // LLD returns immediately after writing a DEF-only import
+        // library: /out is an image-name selector, not another artifact.
+        if import_only {
+            return Ok(outputs);
+        }
         for name in self.default_maps {
-            self.outputs.insert(
-                name.clone(),
-                primary.with_extension(if name == "time-trace" { "json" } else { "map" }),
-            );
+            let destination = if name == "time-trace" {
+                replace_extension(&primary, "json")
+            } else {
+                // LLD getMapFile strips the last dot from the complete
+                // output name, not only the filename component.
+                let bytes = primary.as_os_str().as_bytes();
+                let end = bytes
+                    .iter()
+                    .rposition(|byte| *byte == b'.')
+                    .unwrap_or(bytes.len());
+                let mut file = OsStr::from_bytes(&bytes[..end]).to_owned();
+                file.push(".map");
+                PathBuf::from(file)
+            };
+            self.outputs.insert(name, destination);
         }
         if let Some(pdb) = self.pdb.destination(&primary) {
             self.outputs.insert("pdb".into(), pdb);
@@ -435,13 +592,11 @@ impl CoffInputs {
                     manifest.into()
                 });
         }
-        Ok(std::iter::once(primary)
-            .chain(self.outputs.into_values())
-            .map(|file| {
-                paths.observe(cwd, &file);
-                cwd.join(file)
-            })
-            .collect())
+        insert(primary, OutputPresence::Required);
+        for file in self.outputs.into_values() {
+            insert(file, OutputPresence::Required);
+        }
+        Ok(outputs)
     }
 
     fn parse(words: Vec<OsString>) -> Result<Self> {
@@ -500,6 +655,7 @@ struct Resolver<'a> {
     no_default_libraries: bool,
     mingw: bool,
     debug: bool,
+    possible_exports: bool,
     primary: PathBuf,
     closure: LinkClosure,
     pending: VecDeque<(PathBuf, bool)>,
@@ -580,6 +736,7 @@ impl Resolver<'_> {
         let resolved = self.cwd.join(path);
         if (self.virtual_file)(&resolved) {
             self.closure.paths.opaque = true;
+            self.possible_exports = true;
             return Ok(None);
         }
         if !self.exists(path)? {
@@ -628,6 +785,7 @@ impl Resolver<'_> {
             self.budget.charge_argument(resolved.as_os_str())?;
             let physical = (self.physical)(&resolved)?;
             let inputs = dependencies::Dependencies::read(&physical, self.debug, &mut self.budget)?;
+            self.possible_exports |= inputs.exports || inputs.opaque;
             if inputs.opaque {
                 self.closure.paths.opaque = true;
                 self.closure.opaque_files.insert(resolved);
@@ -657,7 +815,9 @@ pub(super) fn discover(
     virtual_file: &dyn Fn(&Path) -> bool,
 ) -> Result<LinkClosure> {
     let mut plan = CoffInputs::parse(words)?;
+    let mut budget = ResponseBudget::default();
     let mut closure = LinkClosure::default();
+    plan.read_definitions(cwd, physical, &mut budget, &mut closure.snapshots)?;
     let search = plan.search_paths(cwd, configuration, physical, &mut closure)?;
     let mut resolver = Resolver {
         cwd,
@@ -668,11 +828,12 @@ pub(super) fn discover(
         no_default_libraries: plan.flags.contains(&Flag::NoDefaultLibraries),
         mingw: plan.flags.contains(&Flag::Mingw),
         debug: plan.pdb.debug,
+        possible_exports: false,
         primary: plan.primary_output()?,
         closure,
         pending: VecDeque::new(),
         visited: BTreeSet::new(),
-        budget: ResponseBudget::default(),
+        budget,
     };
     for file in response_files {
         resolver.closure.paths.opaque = true;
@@ -683,9 +844,11 @@ pub(super) fn discover(
     for file in std::mem::take(&mut plan.direct_files) {
         resolver.record_opaque(&file, true)?;
     }
-    for file in plan.pdb.sources() {
-        // LLD warns and continues when an injected PDB source is absent.
-        resolver.record(&file, false)?;
+    if !plan.import_only() {
+        for file in plan.pdb.sources() {
+            // LLD warns and continues when an injected PDB source is absent.
+            resolver.record(&file, false)?;
+        }
     }
     for name in &plan.excluded_libraries {
         let file = resolver.find_library(name)?;
@@ -700,7 +863,8 @@ pub(super) fn discover(
         resolver.queue_library(name)?;
     }
     resolver.scan_pending()?;
-    resolver.closure.outputs = plan.output_paths(cwd, &mut resolver.closure.paths)?;
+    resolver.closure.outputs =
+        plan.output_paths(cwd, &mut resolver.closure.paths, resolver.possible_exports)?;
     Ok(resolver.closure)
 }
 
@@ -724,8 +888,8 @@ mod tests {
         ])?;
         assert!(disabled.pdb.sources().next().is_none());
         assert_eq!(
-            disabled.output_paths(cwd, &mut super::super::LinkPaths::default())?,
-            BTreeSet::from([cwd.join("app.exe")])
+            disabled.output_paths(cwd, &mut super::super::LinkPaths::default(), false)?,
+            BTreeMap::from([(cwd.join("app.exe"), OutputPresence::Required)])
         );
 
         let mut enabled = parse(&[
@@ -748,8 +912,11 @@ mod tests {
             ])
         );
         assert_eq!(
-            enabled.output_paths(cwd, &mut super::super::LinkPaths::default())?,
-            BTreeSet::from([cwd.join("bin/app.exe"), cwd.join("bin/app.pdb")])
+            enabled.output_paths(cwd, &mut super::super::LinkPaths::default(), false)?,
+            BTreeMap::from([
+                (cwd.join("bin/app.exe"), OutputPresence::Required),
+                (cwd.join("bin/app.pdb"), OutputPresence::Required)
+            ])
         );
         Ok(())
     }

@@ -449,7 +449,7 @@ fn collision_free(
             .files
             .iter()
             .chain(&closure.directories)
-            .chain(&closure.outputs)
+            .chain(closure.outputs.keys())
             .chain(&driver.discovery.files)
             .chain(&driver.discovery.directories)
             .any(|path| collision(path))
@@ -458,7 +458,7 @@ fn collision_free(
             .opened_files
             .iter()
             .any(|path| contains_path(path, root) && !closure.files.contains(path))
-        || closure.outputs.iter().any(|path| !safe_output_parent(path))
+        || closure.outputs.keys().any(|path| !safe_output_parent(path))
     {
         debug!(
             "link relocation rejected: path collision under {}; absolute={absolute:?}; opened={:?}; outputs={:?}",
