@@ -409,10 +409,10 @@ impl IntermediateState {
                 reference.session == self.session,
                 "foreign intermediate reference"
             );
-            return Ok(match self.spools.ready(reference.blob)? {
-                Some(pin) => LocalContent::Ready(Some(pin)),
-                None => LocalContent::Missing(reference),
-            });
+            return Ok(self.spools.ready(reference.blob)?.map_or_else(
+                || LocalContent::Missing(reference),
+                |pin| LocalContent::Ready(Some(pin)),
+            ));
         }
         Ok(LocalContent::Ready(None))
     }
@@ -420,7 +420,7 @@ impl IntermediateState {
     fn after_fetch<T>(
         &self,
         node: &Arc<Node>,
-        work: impl FnOnce(&IntermediateState, &Arc<Node>, Option<Arc<Spool>>) -> Result<T>,
+        work: impl FnOnce(&Self, &Arc<Node>, Option<Arc<Spool>>) -> Result<T>,
     ) -> Result<T> {
         let mut fetched = None;
         let mut failure = None;
