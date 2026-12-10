@@ -11,7 +11,7 @@ use super::{
 use crate::{BuildPath, TreeEntry};
 use anyhow::{Context, Result, ensure};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PathKind {
     Directory,
     File,
@@ -23,6 +23,24 @@ pub enum PathKind {
 }
 
 impl PathKind {
+    pub(super) fn validate_kernel_entry(&self, path: &BuildPath) -> Result<()> {
+        match self {
+            Self::MagicLink(target) => {
+                ensure!(
+                    super::kernel::process_link_name(path),
+                    "unmodeled kernel magic link"
+                );
+                ObservedPath::new(target.clone())?;
+            }
+            Self::Symlink(target) => ensure!(
+                !target.is_empty() && !target.contains(&0),
+                "invalid kernel symlink"
+            ),
+            Self::Directory | Self::File | Self::CharacterDevice | Self::Fifo | Self::Socket => {}
+        }
+        Ok(())
+    }
+
     fn from_manifest(object: ManifestObject<'_>) -> Result<Self> {
         match object {
             ManifestObject::Directory(_) | ManifestObject::Entry(TreeEntry::Directory(_)) => {
@@ -122,7 +140,7 @@ pub struct RuntimeOverlay<'a> {
     changes: Vec<Change>,
     private_mounts: Option<&'a std::collections::BTreeMap<BuildPath, crate::TreeManifest>>,
     #[cfg(target_os = "linux")]
-    process_links: std::collections::BTreeMap<BuildPath, Vec<u8>>,
+    kernel_entries: std::collections::BTreeMap<BuildPath, PathKind>,
 }
 
 impl<'a> RuntimeOverlay<'a> {
@@ -133,18 +151,16 @@ impl<'a> RuntimeOverlay<'a> {
             changes: Vec::new(),
             private_mounts: None,
             #[cfg(target_os = "linux")]
-            process_links: std::collections::BTreeMap::new(),
+            kernel_entries: std::collections::BTreeMap::new(),
         }
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn process_links(&mut self, links: &[super::ProcessLink]) {
-        self.process_links.clear();
-        self.process_links.extend(
-            links
-                .iter()
-                .map(|link| (link.name.clone(), link.target.as_bytes().to_vec())),
-        );
+    pub(super) fn kernel_entries(
+        &mut self,
+        entries: &std::collections::BTreeMap<BuildPath, PathKind>,
+    ) {
+        self.kernel_entries.clone_from(entries);
     }
 
     #[cfg(all(target_os = "linux", feature = "mapping"))]
@@ -208,10 +224,8 @@ impl<'a> RuntimeOverlay<'a> {
         }
         #[cfg(target_os = "linux")]
         if super::kernel::mounted(&path) {
-            let kind = self.process_links.get(&path).map_or_else(
-                || super::kernel::fixed_entry(&path),
-                |target| Some(PathKind::MagicLink(target.clone())),
-            );
+            let kind = super::kernel::fixed_entry(&path)
+                .or_else(|| self.kernel_entries.get(&path).cloned());
             return Ok(kind.map_or(PathState::PrivateAbsent, |kind| {
                 PathState::Present(RuntimeNode {
                     origin: None,

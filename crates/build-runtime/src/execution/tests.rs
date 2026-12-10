@@ -2235,6 +2235,10 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
 ))]
 #[test]
 #[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise a complete observed attempt and retry with kernel aliases"
+)]
 fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() -> Result<()> {
     use crate::runtime_receipt::{
         RuntimeObservation,
@@ -2282,7 +2286,7 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
         dir.path(),
         root,
         ContentId::of(b"process alias"),
-        br#"/usr/bin/readlink /proc/self/exe > /dev/null || exit 4; if test -f alias; then IFS= read -r value < alias; else value=missing; fi; printf '%s' "$value" > /out/nested/object"#,
+        br#"/usr/bin/readlink /proc/self/exe > /dev/null || exit 4; IFS= read -r mapping < /proc/self/maps || exit 5; if test -f alias; then IFS= read -r value < alias; else value=missing; fi; printf '%s' "$value" > /out/nested/object"#,
     )?;
     spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     for missing in [true, false] {
@@ -2302,13 +2306,13 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
                 approve: &mut |status, receipt, _| {
                     ensure!(status.success(), "process alias fixture failed");
                     assert!(receipt.observations.iter().any(|observation| matches!(observation,
-                        RuntimeObservation::Lookup { process_links, .. }
-                        if process_links.iter().any(|link| link.name.as_bytes() == b"/proc/self/exe")
+                        RuntimeObservation::Lookup { kernel_entries, .. }
+                        if kernel_entries.iter().any(|(path, entry)| path.as_bytes().ends_with(b"/exe") && matches!(entry, PathKind::MagicLink(_)))
                     )));
                     assert!(receipt.observations.iter().any(|observation| matches!(observation,
-                        RuntimeObservation::Lookup { path, process_links, .. }
+                        RuntimeObservation::Lookup { path, kernel_entries, .. }
                         if path.as_bytes() == b"/src/alias" &&
-                            process_links.iter().any(|link| link.name.as_bytes() == b"/proc/self/cwd")
+                            kernel_entries.iter().any(|(path, entry)| path.as_bytes().ends_with(b"/cwd") && matches!(entry, PathKind::MagicLink(_)))
                     )));
                     let decision = reconcile(
                         &ns,

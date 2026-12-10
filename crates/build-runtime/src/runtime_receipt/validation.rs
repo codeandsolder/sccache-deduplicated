@@ -315,14 +315,18 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 path,
                 kind,
                 outcome,
-                process_links,
+                kernel_entries,
             } => {
-                self.overlay.process_links(process_links);
+                self.overlay.kernel_entries(kernel_entries);
                 // A magic link target must be an admitted or generated
                 // namespace object, not an arbitrary worker-host filename.
-                for link in process_links {
-                    let (_, target) = self.present(&link.target, true)?;
-                    let name = link.name.as_bytes();
+                for (path, entry) in kernel_entries {
+                    let PathKind::MagicLink(target) = entry else {
+                        continue;
+                    };
+                    let target_path = ObservedPath::new(target.clone())?;
+                    let (_, target) = self.present(&target_path, true)?;
+                    let name = path.as_bytes();
                     if name.ends_with(b"/exe") {
                         ensure!(
                             self.executed_images
@@ -337,13 +341,13 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                         );
                     } else if name.ends_with(b"/root") {
                         ensure!(
-                            link.target.as_bytes() == b"/",
+                            target_path.as_bytes() == b"/",
                             "process root link escaped the execution root"
                         );
                     }
                 }
                 let result = self.lookup_observation(path, kind, outcome);
-                self.overlay.process_links(&[]);
+                self.overlay.kernel_entries(&BTreeMap::new());
                 result
             }
             RuntimeObservation::Directory { path, entries, .. } => self.directory(path, entries),
@@ -686,7 +690,7 @@ mod tests {
                 boundary: None,
             },
             outcome,
-            process_links: Vec::new(),
+            kernel_entries: BTreeMap::new(),
         })
     }
 
