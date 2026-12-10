@@ -68,6 +68,20 @@ pub struct ProjectionReader<R> {
 }
 
 impl<R: Read + Seek> ProjectionReader<R> {
+    /// Construct a checked byte projection for another structured artifact.
+    #[cfg(all(target_os = "linux", feature = "store"))]
+    pub(crate) fn from_segments(
+        source: R,
+        original: u64,
+        length: u64,
+        segments: Vec<Segment>,
+    ) -> Result<Self> {
+        Self::new(
+            source,
+            Arc::new(ProjectionLayout::new(original, length, segments)?),
+        )
+    }
+
     pub(super) fn new(mut source: R, layout: Arc<ProjectionLayout>) -> Result<Self> {
         ensure!(
             source.seek(SeekFrom::End(0))? == layout.original,
