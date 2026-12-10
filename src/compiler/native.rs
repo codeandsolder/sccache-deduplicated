@@ -1753,6 +1753,7 @@ impl CompilerPlan {
     fn generated_paths(
         &self,
         invocation: &link_capture::CapturedInvocation,
+        scope: &link_capture::LinkProbeScope,
     ) -> Result<BTreeSet<PathBuf>> {
         let mut recipe = self.spec.root.recipe.clone();
         recipe.layers.retain(|layer| {
@@ -1762,37 +1763,18 @@ impl CompilerPlan {
                 .is_some_and(|path| self.spec.working_inputs.contains(path))
         });
         let immutable = crate::build_runtime::PreparedPathLookup::new(&recipe, &self.inputs)?;
-        let roots = self
-            .spec
-            .outputs
-            .values()
-            .map(|output| {
-                let path = Path::new(std::ffi::OsStr::from_bytes(output.path.as_bytes()));
-                if output.kind.is_tree() {
-                    Ok(path)
-                } else {
-                    path.parent().context("output has no parent")
-                }
-            })
-            .chain(
-                self.spec
-                    .scratch
-                    .iter()
-                    .map(|path| Ok(Path::new(std::ffi::OsStr::from_bytes(path.as_bytes())))),
-            )
-            .chain(std::iter::once(Ok(Path::new("/tmp"))))
-            .collect::<Result<Vec<_>>>()?;
         let mut generated = BTreeSet::new();
         for (operand, resolved) in &invocation.existing_paths {
-            if !roots.iter().any(|root| resolved.starts_with(root)) {
+            let path = BuildPath::new(resolved.as_os_str().as_bytes().to_vec())?;
+            if !scope.contains_writable_path(&path) || path.as_bytes() == b"/" {
                 continue;
             }
-            let relative = resolved.strip_prefix("/")?;
-            if relative.as_os_str().is_empty() {
-                continue;
-            }
-            let relative = TreePath::new(relative.as_os_str().as_bytes().to_vec())?;
-            if !immutable.contains(&relative)? {
+            let admitted = if let Some(admitted) = scope.explicit_mount_contains(&path) {
+                admitted
+            } else {
+                immutable.contains(&TreePath::new(path.as_bytes()[1..].to_vec())?)?
+            };
+            if !admitted {
                 generated.extend([operand.clone(), resolved.clone()]);
             }
         }
@@ -1843,7 +1825,8 @@ impl CompilerPlan {
         let mut project_metadata = !self.link_metadata.is_empty();
         let mut archives = link_projection::ArchiveRoles::new(!self.link_archives.is_empty());
         for invocation in captures {
-            let generated = self.generated_paths(&invocation)?;
+            let scope = link_capture::LinkProbeScope::new(self)?;
+            let generated = self.generated_paths(&invocation, &scope)?;
             let prepared = inputs.prepare_captured(
                 &invocation,
                 &generated,
@@ -2069,7 +2052,7 @@ impl CompilerPlan {
                 .context("missing live linker inputs")?,
         );
         let mut capture = link_capture::CapturedInvocation::from_request(request)?;
-        let generated = self.generated_paths(&capture)?;
+        let generated = self.generated_paths(&capture, &scope)?;
         capture.configure_live_scope(generated.clone(), scope)?;
         let prepared = inputs.prepare_captured(
             &capture,

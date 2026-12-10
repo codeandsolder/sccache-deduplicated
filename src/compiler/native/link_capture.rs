@@ -210,19 +210,34 @@ impl LinkProbeScope {
         })
     }
 
-    fn may_be_writable(&self, path: &Path) -> Result<bool> {
-        let within = |path: &BuildPath| {
-            self.writable
-                .iter()
-                .any(|root| path.within(root.as_bytes()))
-        };
-        if self
-            .writable
+    pub(super) fn contains_writable_path(&self, path: &BuildPath) -> bool {
+        let immutable_mount = self
+            .mounts
+            .keys()
+            .filter(|mount| path.within(mount.as_bytes()))
+            .map(|mount| mount.as_bytes().len())
+            .max()
+            .unwrap_or(0);
+        self.writable
             .iter()
-            .any(|root| path.starts_with(Path::new(OsStr::from_bytes(root.as_bytes()))))
-        {
-            return Ok(true);
-        }
+            .any(|root| root.as_bytes().len() >= immutable_mount && path.within(root.as_bytes()))
+    }
+
+    /// Explicit mounts replace the root's hidden entries. Working-input
+    /// layer exclusion is only necessary for paths in the composed root.
+    pub(super) fn explicit_mount_contains(&self, path: &BuildPath) -> Option<bool> {
+        self.mounts
+            .iter()
+            .find(|(mount, _)| path.within(mount.as_bytes()))
+            .map(|(mount, tree)| {
+                let suffix = &path.as_bytes()[mount.as_bytes().len()..];
+                suffix.is_empty() || tree.manifest().entries.contains_key(&suffix[1..])
+            })
+    }
+
+    fn may_be_writable(&self, path: &Path) -> Result<bool> {
+        // A writable ancestor can replace a symlink during code generation.
+        // Do not infer the final mount solely from the immutable spelling.
         let namespace = ManifestNamespace::new(
             &self.root,
             self.mounts
@@ -239,7 +254,7 @@ impl LinkProbeScope {
                     path
                 }
             };
-            if within(&resolved) {
+            if self.contains_writable_path(&resolved) {
                 return Ok(true);
             }
         }
@@ -606,6 +621,47 @@ impl CapturedInvocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readonly_nested_mount_masks_writable_parent() -> Result<()> {
+        use crate::build_runtime::TreeEntry;
+        let root = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([
+                (
+                    TreePath::new(b"out".to_vec())?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+                (
+                    TreePath::new(b"out/mounted".to_vec())?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+            ]),
+        };
+        let mut mounted = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+        mounted.add_bytes(
+            TreePath::new(b"input.o".to_vec())?,
+            b"caller".to_vec(),
+            TreeMetadata::compiler_file(0o644),
+        )?;
+        let mount = BuildPath::new(b"/out/mounted".to_vec())?;
+        let input = BuildPath::new(b"/out/mounted/input.o".to_vec())?;
+        let absent = BuildPath::new(b"/out/mounted/missing.o".to_vec())?;
+        let mut scope = LinkProbeScope {
+            root,
+            mounts: BTreeMap::from([(mount.clone(), mounted.prepare()?)]),
+            writable: BTreeSet::from([BuildPath::new(b"/out".to_vec())?]),
+        };
+        assert!(!scope.contains_writable_path(&input));
+        assert!(!scope.contains_writable_path(&absent));
+        assert_eq!(scope.explicit_mount_contains(&input), Some(true));
+        assert_eq!(scope.explicit_mount_contains(&absent), Some(false));
+        scope.writable.insert(mount);
+        assert!(scope.contains_writable_path(&input));
+        assert!(scope.contains_writable_path(&absent));
+        assert_eq!(scope.explicit_mount_contains(&input), Some(true));
+        Ok(())
+    }
 
     #[test]
     fn readonly_alias_into_private_mount_demands_generated_file_identity() -> Result<()> {
