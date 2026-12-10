@@ -332,6 +332,26 @@ pub(super) struct LinkInputs {
     rust_target: Option<RustLinkTarget>,
 }
 
+fn merge_link_snapshots(
+    mut responses: BTreeMap<PathBuf, Vec<u8>>,
+    metadata: BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    for (path, bytes) in metadata {
+        match responses.entry(path) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(bytes);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                ensure!(
+                    *entry.get() == bytes,
+                    "linker metadata changed during discovery"
+                );
+            }
+        }
+    }
+    Ok(responses)
+}
+
 fn combined_driver_outputs(
     mut auxiliary: auxiliary::AuxiliaryOutputs,
     link_outputs: BTreeMap<PathBuf, closure::OutputPresence>,
@@ -1313,17 +1333,7 @@ impl LinkInputs {
             }
         }
         let mut files = closure.files;
-        let mut snapshots = driver.response_files;
-        for (path, bytes) in closure.snapshots {
-            if let Some(previous) = snapshots.get(&path) {
-                ensure!(
-                    *previous == bytes,
-                    "linker metadata changed during discovery"
-                );
-            } else {
-                snapshots.insert(path, bytes);
-            }
-        }
+        let snapshots = merge_link_snapshots(driver.response_files, closure.snapshots)?;
         for (file, bytes) in snapshots {
             files.remove(&file);
             if !generated(&file) && !closure.outputs.contains_key(&file) {

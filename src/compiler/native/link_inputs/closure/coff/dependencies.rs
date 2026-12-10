@@ -59,10 +59,10 @@ impl Dependencies {
         budget.charge(32)?;
         match FileKind::parse(data) {
             Ok(FileKind::Coff) => {
-                self.inspect_coff::<_, pe::ImageFileHeader>(data, debug, budget)?
+                self.inspect_coff::<_, pe::ImageFileHeader>(data, debug, budget)?;
             }
             Ok(FileKind::CoffBig) => {
-                self.inspect_coff::<_, pe::AnonObjectHeaderBigobj>(data, debug, budget)?
+                self.inspect_coff::<_, pe::AnonObjectHeaderBigobj>(data, debug, budget)?;
             }
             Ok(FileKind::CoffImport | FileKind::Pe32 | FileKind::Pe64) => {}
             _ => {
@@ -102,7 +102,7 @@ impl Dependencies {
                 b".drectve" => directives = section.coff_file_range(),
                 b".debug$T" if types.is_none() => types = section.coff_file_range(),
                 b".debug$P" => {
-                    precompiled |= section.coff_file_range().is_some_and(|(_, size)| size > 4)
+                    precompiled |= section.coff_file_range().is_some_and(|(_, size)| size > 4);
                 }
                 // Fat LTO and ARM64 hybrid objects have another interpreted
                 // codegen/dependency representation.

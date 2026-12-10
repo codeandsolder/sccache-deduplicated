@@ -1152,7 +1152,7 @@ impl LinkClosure {
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                     ) =>
                 {
-                    unavailable.push(path.clone())
+                    unavailable.push(path.clone());
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -1161,6 +1161,25 @@ impl LinkClosure {
             self.outputs.remove(&path);
         }
         Ok(())
+    }
+
+    fn elf_outputs(
+        cwd: &Path,
+        primary: PathBuf,
+        side: BTreeSet<PathBuf>,
+        reports: BTreeSet<PathBuf>,
+        information_exit: bool,
+    ) -> BTreeMap<PathBuf, OutputPresence> {
+        let presence = if information_exit {
+            OutputPresence::Optional
+        } else {
+            OutputPresence::Required
+        };
+        std::iter::once(primary)
+            .chain(side)
+            .chain(reports)
+            .map(|path| (cwd.join(path), presence))
+            .collect()
     }
 
     fn discover_elf(
@@ -1200,6 +1219,13 @@ impl LinkClosure {
             && (state.copy_needed
                 || !allow_shlib_undefined.unwrap_or(output == LinkOutput::Shared));
         let default_paths = configuration.default_paths.clone();
+        let outputs = Self::elf_outputs(
+            cwd,
+            primary_output,
+            side_outputs,
+            report_outputs,
+            information_exit,
+        );
         let mut resolver = Resolver {
             cwd,
             physical,
@@ -1207,29 +1233,10 @@ impl LinkClosure {
             search: Vec::new(),
             sysroot,
             closure: Self {
-                files: BTreeSet::new(),
-                archives: BTreeSet::new(),
-                opaque_files: BTreeSet::new(),
-                plugins: Vec::new(),
-                directories: BTreeSet::new(),
-                needed: Vec::new(),
-                snapshots: BTreeMap::new(),
-                outputs: std::iter::once(primary_output)
-                    .chain(side_outputs)
-                    .chain(report_outputs)
-                    .map(|path| {
-                        (
-                            cwd.join(path),
-                            if information_exit {
-                                OutputPresence::Optional
-                            } else {
-                                OutputPresence::Required
-                            },
-                        )
-                    })
-                    .collect(),
+                outputs,
                 information_exit,
                 paths,
+                ..Self::default()
             },
             visited: BTreeSet::new(),
             bfd,

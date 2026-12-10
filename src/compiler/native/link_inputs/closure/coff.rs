@@ -48,7 +48,7 @@ impl PdbInputs {
     }
 
     /// LLD writes the source-path value into the PDB's linker environment
-    /// and uses it to absolutize module names. The PE's default CodeView
+    /// and uses it to absolutize module names. The PE's default `CodeView`
     /// path, independently, is the physical absolute PDB destination.
     fn invariant_coordinates(&self, primary: &Path) -> bool {
         !self.enabled
@@ -227,7 +227,7 @@ impl CoffInputs {
         }
     }
 
-    fn joined_option(&mut self, name: &[u8], value: &[u8], argument: &[u8]) -> Result<bool> {
+    fn observe_joined_option(&mut self, name: &[u8]) {
         self.observes_namespace |= name.starts_with(b"thinlto-")
             || name.starts_with(b"lldlto")
             || matches!(
@@ -240,6 +240,10 @@ impl CoffInputs {
                     | b"lto-cs-profile-file"
                     | b"ltcgout"
             );
+    }
+
+    fn joined_option(&mut self, name: &[u8], value: &[u8], argument: &[u8]) -> Result<bool> {
+        self.observe_joined_option(name);
         match name {
             b"libpath" => self.search.push(path(value)),
             b"defaultlib" => self.default_libraries.push(library_path(&path(value))),
@@ -463,7 +467,7 @@ impl CoffInputs {
         Ok(())
     }
 
-    fn import_only(&self) -> bool {
+    const fn import_only(&self) -> bool {
         self.files.is_empty() && self.definition.is_some()
     }
 
@@ -652,8 +656,7 @@ struct Resolver<'a> {
     virtual_file: &'a dyn Fn(&Path) -> bool,
     search: Vec<PathBuf>,
     excluded: BTreeSet<Vec<u8>>,
-    no_default_libraries: bool,
-    mingw: bool,
+    flags: BTreeSet<Flag>,
     debug: bool,
     possible_exports: bool,
     primary: PathBuf,
@@ -706,7 +709,7 @@ impl Resolver<'_> {
 
     fn find_library(&self, name: &Path) -> Result<PathBuf> {
         let candidate = self.find(name)?;
-        if self.mingw
+        if self.flags.contains(&Flag::Mingw)
             && candidate == name
             && !name.as_os_str().as_bytes().contains(&b'/')
             && !name.as_os_str().as_bytes().contains(&b'\\')
@@ -719,7 +722,7 @@ impl Resolver<'_> {
     }
 
     fn queue_library(&mut self, name: &Path) -> Result<()> {
-        if !self.no_default_libraries {
+        if !self.flags.contains(&Flag::NoDefaultLibraries) {
             let file = self.find_library(name)?;
             if !self
                 .excluded
@@ -825,8 +828,7 @@ pub(super) fn discover(
         virtual_file,
         search,
         excluded: BTreeSet::new(),
-        no_default_libraries: plan.flags.contains(&Flag::NoDefaultLibraries),
-        mingw: plan.flags.contains(&Flag::Mingw),
+        flags: plan.flags.clone(),
         debug: plan.pdb.debug,
         possible_exports: false,
         primary: plan.primary_output()?,
