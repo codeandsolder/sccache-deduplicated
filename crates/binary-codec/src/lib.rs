@@ -14,7 +14,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub const MAX_METADATA_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Domain separator for typed hashes; raw content hashes are unchanged.
-pub const IDENTITY_DOMAIN: &[u8] = b"sccache-typed-postcard-v1\0";
+const IDENTITY_DOMAIN: &[u8] = b"sccache-typed-postcard-v1\0";
 
 #[derive(Clone, Copy)]
 pub struct Codec {
@@ -33,6 +33,19 @@ impl Codec {
     pub const fn with_limit(mut self, limit: u64) -> Self {
         self.limit = limit;
         self
+    }
+
+    /// Hash a typed value in its schema-specific domain without staging the
+    /// serialized payload. All typed identities share the codec generation.
+    ///
+    /// # Errors
+    /// The value cannot be encoded within the configured limit.
+    pub fn digest(self, domain: &[u8], value: &(impl Serialize + ?Sized)) -> Result<[u8; 32]> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(IDENTITY_DOMAIN);
+        hasher.update(domain);
+        self.encode_into(&mut hasher, value)?;
+        Ok(*hasher.finalize().as_bytes())
     }
 
     /// The exact size of the new encoding, without allocating its output.
@@ -371,6 +384,28 @@ mod tests {
     }
 
     #[test]
+    fn typed_digest_is_domain_separated_and_bounded() -> Result<()> {
+        let value = (300_u32, vec![1_u8, 2, 3]);
+        let codec = encoding();
+        let data = codec.encode(&value)?;
+        let expected = blake3::hash(
+            &[
+                b"sccache-typed-postcard-v1\0".as_slice(),
+                b"fixture\0",
+                data.as_slice(),
+            ]
+            .concat(),
+        );
+        assert_eq!(codec.digest(b"fixture\0", &value)?, *expected.as_bytes());
+        assert_ne!(
+            codec.digest(b"fixture\0", &value)?,
+            codec.digest(b"other\0", &value)?
+        );
+        assert!(codec.with_limit(5).digest(b"fixture\0", &value).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn append_rolls_back_on_limit_and_streams_only_within_budget() -> Result<()> {
         let value = vec![42_u8; 10_000];
         let codec = encoding();
@@ -396,7 +431,7 @@ mod tests {
                 .encode_into(&mut streamed, &value)
                 .is_err()
         );
-        assert!(streamed.len() as u64 <= size - 1);
+        assert!((streamed.len() as u64) < size);
         assert!(data.starts_with(&streamed));
         streamed.clear();
         codec.with_limit(size).encode_into(&mut streamed, &value)?;
@@ -411,7 +446,7 @@ mod tests {
         assert!(encoding().decode::<Vec<u8>>(&claim).is_err());
         assert!(encoding().decode::<Vec<()>>(&claim).is_err());
         assert!(encoding().decode::<Vec<[(); 32]>>(&claim).is_err());
-        assert!(encoding().decode::<BTreeMap<u8, ()>>(&claim).is_err());
+        assert!(encoding().decode::<BTreeMap<u8, u8>>(&claim).is_err());
         assert!(encoding().decode::<String>(&claim).is_err());
         assert!(
             encoding()
@@ -424,7 +459,7 @@ mod tests {
     #[test]
     fn excessive_nesting_is_rejected_in_both_decoders() -> Result<()> {
         #[derive(Serialize, Deserialize)]
-        struct Node(Option<Box<Node>>);
+        struct Node(Option<Box<Self>>);
         let mut node = Node(None);
         for _ in 0..200 {
             node = Node(Some(Box::new(node)));

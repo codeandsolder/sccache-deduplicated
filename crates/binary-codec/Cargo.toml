@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Canonical binary encoding for sccache identities and protocols"
 
 [dependencies]
+blake3 = "1"
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 serde = "1"
 

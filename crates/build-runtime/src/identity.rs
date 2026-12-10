@@ -471,13 +471,9 @@ fn insert_blob(blobs: &mut BTreeMap<ContentId, u64>, id: ContentId, size: u64) -
 }
 
 pub fn typed_digest(domain: &[u8], value: &impl Serialize) -> Result<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(sccache_binary_codec::IDENTITY_DOMAIN);
-    hasher.update(domain);
     encoding()
-        .encode_into(&mut hasher, value)
-        .context("encoding native build identity")?;
-    Ok(*hasher.finalize().as_bytes())
+        .digest(domain, value)
+        .context("encoding native build identity")
 }
 
 #[cfg(test)]

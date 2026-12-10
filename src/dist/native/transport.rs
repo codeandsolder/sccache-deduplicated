@@ -479,7 +479,7 @@ impl NativeCacheClient {
                 match self.routes.mesh_link(peer, role, routes).await {
                     Ok(link) => match link.call(method, body.clone()).await {
                         Ok(reply) => {
-                            return Ok(codec().with_limit(reply.len() as u64).decode(&reply)?);
+                            return sccache_cluster_identity::mesh::decode(&reply);
                         }
                         Err(error)
                             if retryable_transport_error(&error)

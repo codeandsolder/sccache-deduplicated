@@ -3183,6 +3183,7 @@ dependencies = [
 name = "sccache-binary-codec"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "postcard",
  "serde",
 ]

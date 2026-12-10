@@ -699,7 +699,7 @@ fn register_publication_watch(
                     .watch_publication(request.ticket, request.preview)
                     .await?;
                 drop(sessions);
-                Ok(codec().encode(&result)?)
+                sccache_cluster_identity::mesh::encode(&result)
             }
         })
 }
@@ -732,7 +732,7 @@ fn register_link_watch(
                 )
                 .await?;
             drop(sessions);
-            Ok(codec().encode(&result)?)
+            sccache_cluster_identity::mesh::encode(&result)
         }
     })
 }
@@ -768,7 +768,7 @@ fn register_input_watch(
                         }
                     })?;
                 drop(sessions);
-                Ok(codec().encode(&result)?)
+                sccache_cluster_identity::mesh::encode(&result)
             }
         },
     )

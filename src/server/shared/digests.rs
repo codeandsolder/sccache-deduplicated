@@ -134,7 +134,8 @@ pub(super) fn scope(peer: &peer::Peer) -> Result<ContentId> {
     let root = peer.root.metadata()?;
     let pid = peer.pid_namespace.metadata()?;
     let credentials = &peer.credentials;
-    Ok(ContentId::of(&sccache_binary_codec::encoding().encode(
+    Ok(ContentId(sccache_binary_codec::encoding().digest(
+        b"sccache-authenticated-file-scope-v1\0",
         &(
             credentials.uid,
             credentials.gid,

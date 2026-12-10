@@ -1106,7 +1106,7 @@ mod server {
                     authorizer.verify_token(id, &request.auth)?;
                     let handler = handler.upgrade().context("worker is shutting down")?;
                     let phase = handler.watch_native_job(id, request.after).await;
-                    Ok(crate::dist::native::codec().encode(&phase)?)
+                    sccache_cluster_identity::mesh::encode(&phase)
                 }
             })
     }

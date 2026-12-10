@@ -17,6 +17,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{ActionProvenance, FrontendEvidence, Origin, ProvenanceGraph};
 use crate::{ContentId, ExecutionSpec, PreparedTree, ResultManifest};
 
+const FORMAT: &[u8] = b"sccache-provenance-postcard-v1\n";
+
 /// A caller-owned directory dedicated to one build observation session.
 ///
 /// This journal contains metadata only. It is not a cache or proof that
@@ -37,7 +39,6 @@ impl ProvenanceJournal {
             limit > 0 && limit < u64::MAX,
             "invalid provenance metadata limit"
         );
-        const FORMAT: &[u8] = b"sccache-provenance-postcard-v1\n";
         fs::create_dir_all(&root)?;
         let marker = root.join("format");
         if !object_exists(&marker, FORMAT.len() as u64)? {

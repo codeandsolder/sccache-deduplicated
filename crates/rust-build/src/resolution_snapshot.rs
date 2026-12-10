@@ -65,7 +65,8 @@ impl ResolutionIdentity {
         // Lockfile serde uses omitted optional fields; its self-describing
         // representation is the exact semantic version/dependency snapshot.
         let lock = blake3::hash(&serde_json::to_vec(sources.lock())?);
-        let registries = blake3::hash(&codec().encode(sources.registries())?);
+        let registries =
+            codec().digest(b"sccache-resolution-registries-v1\0", sources.registries())?;
         Ok(Self {
             workspace: sources.workspace.root.as_path().into(),
             selected: options
@@ -80,7 +81,7 @@ impl ResolutionIdentity {
             host: (&options.host).into(),
             target: (&options.target).into(),
             compiler_version: compiler_version.to_owned(),
-            registries: *registries.as_bytes(),
+            registries,
             lock: *lock.as_bytes(),
         })
     }
@@ -168,7 +169,7 @@ fn resolution_fingerprint(manifest: &Manifest, root: &Path) -> Result<[u8; 32]> 
         &manifest.package.links,
         targets,
     );
-    Ok(*blake3::hash(&codec().encode(&semantics)?).as_bytes())
+    Ok(codec().digest(b"sccache-resolution-semantics-v1\0", &semantics)?)
 }
 
 impl PackageLocator {
