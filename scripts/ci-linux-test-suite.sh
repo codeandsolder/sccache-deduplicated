@@ -79,18 +79,23 @@ case "$tier" in
     ignored=default
     ;;
   focused)
-    binary="${2:?integration test target required}"
+    binary="${2:?test target required}"
     filter="${3:?Nextest filter expression required}"
-    [[ "$binary" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ && -f "tests/$binary.rs" ]] || {
-      echo "Unknown integration test target: $binary" >&2; exit 2;
-    }
-    [[ "$binary" != dashboard_browser ]] || {
-      echo 'Dashboard browser qualification requires the verified production bundle; use the release workflow.' >&2; exit 2;
-    }
-    # Compile only the selected integration binary and its actual application
+    if [[ "$binary" == lib ]]; then
+      target=(--lib)
+    else
+      [[ "$binary" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ && -f "tests/$binary.rs" ]] || {
+        echo "Unknown test target: $binary" >&2; exit 2;
+      }
+      [[ "$binary" != dashboard_browser ]] || {
+        echo 'Dashboard browser qualification requires the verified production bundle; use the release workflow.' >&2; exit 2;
+      }
+      target=(--test "$binary")
+    fi
+    # Compile only the selected test target and its actual application
     # subject. A manual selection never changes the ordinary PR/release gates.
     compile_inventory --locked -p sccache --target x86_64-unknown-linux-gnu \
-      --no-default-features --features dist-tests --cargo-profile ci --test "$binary"
+      --no-default-features --features dist-tests --cargo-profile ci "${target[@]}"
     run_inventory --run-ignored all --success-output immediate -E "$filter"
     exit
     ;;

@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       test_binary:
-        description: Integration test target (e.g. native_dist, system, dist)
+        description: Library tests (lib) or integration test target (e.g. native_dist, system, dist)
         required: true
         type: string
       test_filter:
