@@ -332,18 +332,37 @@ pub(super) struct LinkInputs {
     rust_target: Option<RustLinkTarget>,
 }
 
+fn merge_link_snapshots(
+    mut responses: BTreeMap<PathBuf, Vec<u8>>,
+    metadata: BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    for (path, bytes) in metadata {
+        match responses.entry(path) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(bytes);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                ensure!(
+                    *entry.get() == bytes,
+                    "linker metadata changed during discovery"
+                );
+            }
+        }
+    }
+    Ok(responses)
+}
+
 fn combined_driver_outputs(
     mut auxiliary: auxiliary::AuxiliaryOutputs,
-    link_outputs: BTreeSet<PathBuf>,
-    information_exit: bool,
+    link_outputs: BTreeMap<PathBuf, closure::OutputPresence>,
     compile_outputs: BTreeSet<PathBuf>,
 ) -> auxiliary::AuxiliaryOutputs {
     // Information-exit linker invocations can succeed without creating a
     // linked artifact. Still capture any actual side effects (LLD can
     // produce --reproduce archives), and never weaken compiler-stage
     // output requirements for compound driver actions.
-    for path in link_outputs {
-        auxiliary.file(path, !information_exit);
+    for (path, presence) in link_outputs {
+        auxiliary.file(path, presence.required());
     }
     for path in compile_outputs {
         auxiliary.file(path, true);
@@ -354,15 +373,15 @@ fn combined_driver_outputs(
 #[test]
 fn information_exit_keeps_possible_side_outputs_and_required_compile_outputs() {
     let path = PathBuf::from;
-    let outputs = || {
+    let outputs = |presence| {
         [path("program"), path("map"), path("overlap")]
             .into_iter()
+            .map(|path| (path, presence))
             .collect()
     };
     let result = combined_driver_outputs(
         auxiliary::AuxiliaryOutputs::default(),
-        outputs(),
-        true,
+        outputs(closure::OutputPresence::Optional),
         [path("overlap"), path("object.o")].into_iter().collect(),
     );
     assert!(!result.files[&path("program")].required);
@@ -371,8 +390,7 @@ fn information_exit_keeps_possible_side_outputs_and_required_compile_outputs() {
     assert!(result.files[&path("object.o")].required);
     let result = combined_driver_outputs(
         auxiliary::AuxiliaryOutputs::default(),
-        outputs(),
-        false,
+        outputs(closure::OutputPresence::Required),
         BTreeSet::new(),
     );
     assert!(result.files.values().all(|file| file.required));
@@ -419,10 +437,14 @@ fn independent_output_arguments(
     capture: &super::link_capture::CapturedInvocation,
     ordinary_inputs: &impl Fn() -> bool,
 ) -> Option<Vec<OsString>> {
-    if driver.links
+    if driver.native_elf_linker
+        && driver.links
         && !closure.information_exit
         && closure.outputs.len() == 1
-        && closure.outputs.is_disjoint(&closure.files)
+        && !closure
+            .outputs
+            .keys()
+            .any(|path| closure.files.contains(path))
         && driver.compilation.tools.is_empty()
         && driver.compilation.generated.is_empty()
         && driver.compilation.inputs.is_empty()
@@ -432,8 +454,8 @@ fn independent_output_arguments(
     {
         closure
             .outputs
-            .first()
-            .and_then(|output| relocation::independent_output_arguments(capture, output))
+            .first_key_value()
+            .and_then(|(output, _)| relocation::independent_output_arguments(capture, output))
     } else {
         None
     }
@@ -872,7 +894,7 @@ impl LinkInputs {
             .map(|path| inode(&self.physical(path)?))
             .collect::<Result<BTreeSet<_>>>()?;
         let mut independent = independent;
-        for output in &closure.outputs {
+        for output in closure.outputs.keys() {
             let path = self.physical(output)?;
             if path.is_file() {
                 independent.insert(inode(&path)?);
@@ -1047,6 +1069,12 @@ impl LinkInputs {
         {
             return None;
         }
+        if driver.relocatable_coff_linker() {
+            // The COFF resolver already examined every native object and
+            // archive member; opaque formats and noninvariant PDB policies
+            // are rejected by the shared path-role proof.
+            return relocation::discover(driver, closure, capture, environment, &|| true);
+        }
         let backend = match driver.plugin_loader {
             driver::PluginLoader::Bfd | driver::PluginLoader::Gold
                 if driver.gcc_lto.is_some() && !closure.plugins.is_empty() =>
@@ -1131,7 +1159,10 @@ impl LinkInputs {
             && driver.plugin_loader != driver::PluginLoader::Deferred
             && !driver.opaque_driver
             && !closure.paths.opaque
-            && closure.outputs.is_disjoint(&closure.files)
+            && !closure
+                .outputs
+                .keys()
+                .any(|path| closure.files.contains(path))
             && !capture.environment.iter().any(|(name, value)| {
                 !value.is_empty()
                     && matches!(
@@ -1257,6 +1288,62 @@ impl LinkInputs {
         Ok(())
     }
 
+    fn add_selected_link_inputs(
+        &self,
+        inputs: &mut pkg::ToolchainPackageBuilder,
+        driver: &mut driver::DriverPlan,
+        closure: &mut closure::LinkClosure,
+        generated_paths: &BTreeSet<PathBuf>,
+        mut normalized: BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<()> {
+        let generated = |path: &Path| {
+            generated_paths.contains(path) || driver.compilation.generated.contains(path)
+        };
+        self.add_existing_link_directories(
+            inputs,
+            std::mem::take(&mut closure.directories)
+                .into_iter()
+                .chain(std::mem::take(&mut driver.discovery.directories))
+                .chain(std::mem::take(&mut driver.compilation.directories)),
+        )?;
+        let mut files = std::mem::take(&mut closure.files);
+        let snapshots = merge_link_snapshots(
+            std::mem::take(&mut driver.response_files),
+            std::mem::take(&mut closure.snapshots),
+        )?;
+        for (file, bytes) in snapshots {
+            files.remove(&file);
+            if !generated(&file) {
+                // Package the exact bytes used to establish the execution
+                // contract, not a later read of the same pathname.
+                inputs.add_file_bytes(&self.physical(&file)?, bytes)?;
+            }
+        }
+        for file in files
+            .into_iter()
+            .chain(std::mem::take(&mut driver.compilation.inputs))
+            .chain(
+                std::mem::take(&mut driver.discovery.files)
+                    .into_iter()
+                    .filter(|file| !closure.outputs.contains_key(file)),
+            )
+            .chain(std::mem::take(&mut driver.discovery.executed_files))
+            .chain(std::mem::take(&mut driver.discovery.interpreter_files))
+        {
+            if !generated(&file) {
+                let physical = self.physical(&file)?;
+                if !normalized.is_empty()
+                    && let Some(bytes) = normalized.remove(&physical.canonicalize()?)
+                {
+                    inputs.add_file_bytes(&physical, bytes)?;
+                } else {
+                    inputs.add_file(physical)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn prepare_mappings(
         &self,
         mut driver: driver::DriverPlan,
@@ -1271,7 +1358,7 @@ impl LinkInputs {
         let generated = |path: &Path| {
             generated_paths.contains(path) || driver.compilation.generated.contains(path)
         };
-        let closure =
+        let mut closure =
             self.discover_link_closure(&driver, capture, driver.search.clone(), &generated)?;
         // Share the section-header proof with link relocation; a large
         // archive need not be inspected twice just to classify the inputs.
@@ -1317,49 +1404,14 @@ impl LinkInputs {
             &generated,
             projection.archives && compatible,
         )?;
-        let mut normalized =
-            self.normalize_archives(&driver, &closure, preserve_search, &generated)?;
-        self.add_existing_link_directories(
+        let normalized = self.normalize_archives(&driver, &closure, preserve_search, &generated)?;
+        self.add_selected_link_inputs(
             &mut inputs,
-            closure
-                .directories
-                .into_iter()
-                .chain(driver.discovery.directories)
-                .chain(driver.compilation.directories),
+            &mut driver,
+            &mut closure,
+            generated_paths,
+            normalized,
         )?;
-        let mut files = closure.files;
-        for (file, bytes) in driver.response_files {
-            files.remove(&file);
-            if !generated(&file) {
-                // Package the exact response bytes used to discover inputs,
-                // not a later read of the same pathname.
-                inputs.add_file_bytes(&self.physical(&file)?, bytes)?;
-            }
-        }
-        for file in files
-            .into_iter()
-            .chain(driver.compilation.inputs)
-            .chain(
-                driver
-                    .discovery
-                    .files
-                    .into_iter()
-                    .filter(|file| !closure.outputs.contains(file)),
-            )
-            .chain(driver.discovery.executed_files)
-            .chain(driver.discovery.interpreter_files)
-        {
-            if !generated(&file) {
-                let physical = self.physical(&file)?;
-                if !normalized.is_empty()
-                    && let Some(bytes) = normalized.remove(&physical.canonicalize()?)
-                {
-                    inputs.add_file_bytes(&physical, bytes)?;
-                } else {
-                    inputs.add_file(physical)?;
-                }
-            }
-        }
         let archive_projection = archive_sources
             .as_ref()
             .map(|sources| inputs.selected_native_files(sources))
@@ -1370,7 +1422,6 @@ impl LinkInputs {
             outputs: combined_driver_outputs(
                 driver.compilation.auxiliary,
                 closure.outputs,
-                closure.information_exit,
                 driver.compilation.outputs,
             ),
             links: driver.links,
