@@ -36,7 +36,7 @@ pub enum LookupKind {
     Open {
         flags: u64,
         resolve: u64,
-        /// Canonical starting dirfd for scoped or relative NO_XDEV lookup.
+        /// Canonical starting dirfd for scoped or relative `NO_XDEV` lookup.
         boundary: Option<crate::BuildPath>,
         /// The unrebased operand was absolute. BENEATH rejects it even
         /// when its spelling happens to be inside the descriptor root.
@@ -85,7 +85,8 @@ pub struct DirectoryEntry {
     pub kind: u8,
 }
 
-/// Opaque kernel directory cookies identify contiguous enumeration pages.
+/// Logical entry indices identify pages in canonical directories; kernel
+/// pseudo-filesystem cookies remain opaque.
 /// Task and descriptor identify a stream within this attempt only; they
 /// never participate in persistent action identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

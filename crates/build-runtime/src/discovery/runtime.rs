@@ -4,6 +4,8 @@
 //! The filter starts inside Bubblewrap, after namespace construction, not
 //! before the launcher's exec.
 
+mod directory;
+
 use super::{
     DiscoveryMode, Observations, Operation, PathArgument, Pending, QueryMonitor, SyscallArguments,
     Tracees, descriptor_path, filter, read_bytes, trace,
@@ -56,6 +58,7 @@ pub(super) fn additional_syscalls() -> Vec<libc::c_long> {
     let mut calls = vec![
         libc::SYS_execve,
         libc::SYS_getdents64,
+        libc::SYS_lseek,
         libc::SYS_memfd_create,
         libc::SYS_memfd_secret,
         libc::SYS_chdir,
@@ -120,13 +123,9 @@ enum DirectoryFormat {
 
 enum CallKind {
     AnonymousFile,
+    DirectorySeek,
     Lookup(LookupKind),
-    Directory {
-        buffer: usize,
-        format: DirectoryFormat,
-        descriptor: i32,
-        start: Result<i64>,
-    },
+    Directory(DirectoryCall),
     Mutation {
         kind: MutationKind,
         target: Result<Option<PathBuf>>,
@@ -135,6 +134,97 @@ enum CallKind {
         target: Result<Vec<u8>>,
     },
     Unsupported(u64),
+}
+
+struct DirectoryCall {
+    buffer: usize,
+    format: DirectoryFormat,
+    descriptor: i32,
+    start: Result<i64>,
+    count: u64,
+    canonical: Option<directory::Read>,
+}
+
+impl DirectoryCall {
+    fn new(pid: Pid, args: &SyscallArguments, format: DirectoryFormat) -> Self {
+        let descriptor = args.descriptor(0);
+        Self {
+            buffer: args.address(1),
+            format,
+            descriptor,
+            start: directory_position(pid, descriptor),
+            count: args.0[2],
+            canonical: None,
+        }
+    }
+
+    fn prepare(&mut self, receipt: &Receipt, pid: Pid, path: &Path) -> Result<()> {
+        let path = BuildPath::new(path.as_os_str().as_bytes().to_vec())?;
+        let mut data = receipt
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        if !crate::runtime_receipt::kernel::mounted(&path)
+            && data
+                .writable
+                .as_ref()
+                .is_none_or(|roots| roots.iter().any(|root| path.within(root.as_bytes())))
+        {
+            let limit = data.remaining;
+            self.canonical = directory::Read::prepare(
+                pid,
+                self.descriptor,
+                self.count,
+                &mut data.directory_snapshot,
+                limit,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn observe(
+        self,
+        receipt: &Receipt,
+        pid: Pid,
+        path: ObservedPath,
+        result: i64,
+        kernel_entries: BTreeMap<BuildPath, PathKind>,
+    ) -> Result<()> {
+        let (start, result, bytes) = if let Some(read) = self.canonical {
+            read.complete(pid, self.buffer, self.format)?
+        } else if result < 0 {
+            (0, result, Vec::new())
+        } else {
+            (
+                self.start?,
+                result,
+                receipt.read_tracee(pid, self.buffer, usize::try_from(result)?)?,
+            )
+        };
+        let observation = if result < 0 {
+            RuntimeObservation::Lookup {
+                path,
+                kind: LookupKind::Enumerate,
+                outcome: LookupOutcome::Error(i32::try_from(-result)?),
+                kernel_entries,
+            }
+        } else {
+            let (entries, next) = directory_entries(&bytes, self.format, start)?;
+            RuntimeObservation::Directory {
+                path,
+                entries,
+                end: bytes.is_empty(),
+                cursor: DirectoryCursor {
+                    task: pid.as_raw(),
+                    descriptor: self.descriptor,
+                    start,
+                    next,
+                },
+                kernel_entries,
+            }
+        };
+        receipt.record(observation)
+    }
 }
 
 pub(super) struct Call {
@@ -278,12 +368,7 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
         libc::SYS_getdents => {
             return (
                 args.fd(0),
-                CallKind::Directory {
-                    buffer: args.address(1),
-                    format: DirectoryFormat::Legacy,
-                    descriptor: args.descriptor(0),
-                    start: directory_position(pid, args.descriptor(0)),
-                },
+                CallKind::Directory(DirectoryCall::new(pid, args, DirectoryFormat::Legacy)),
             );
         }
         libc::SYS_mkdir => return single(args.named(0), M::CreateDirectory),
@@ -311,13 +396,9 @@ fn extra_call(pid: Pid, number: libc::c_long, args: &SyscallArguments) -> (PathA
         }
         libc::SYS_getdents64 => (
             args.fd(0),
-            CallKind::Directory {
-                buffer: args.address(1),
-                format: DirectoryFormat::Native64,
-                descriptor: args.descriptor(0),
-                start: directory_position(pid, args.descriptor(0)),
-            },
+            CallKind::Directory(DirectoryCall::new(pid, args, DirectoryFormat::Native64)),
         ),
+        libc::SYS_lseek => (args.fd(0), CallKind::DirectorySeek),
         libc::SYS_chdir => lookup(args.named(0), LookupKind::ChangeDirectory),
         libc::SYS_fchdir => lookup(args.fd(0), LookupKind::ChangeDirectory),
         libc::SYS_statfs => lookup(args.named(0), LookupKind::Filesystem),
@@ -675,11 +756,14 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
             address == 0 || read_bytes::<1>(pid, address).is_ok_and(|byte| byte == [0])
         }
     };
+    if let (Ok(Some(path)), CallKind::Directory(call)) = (&path, &mut kind) {
+        call.prepare(receipt, pid, path)?;
+    }
     let kernel_entries = match (&path, &kind) {
         (Ok(Some(path)), CallKind::Lookup(kind)) if !descriptor_only => {
             kernel_entries(receipt, pid, path, kind)
         }
-        (Ok(Some(path)), CallKind::Directory { .. }) => {
+        (Ok(Some(path)), CallKind::Directory(_)) => {
             kernel_entries(receipt, pid, path, &LookupKind::Enumerate)
         }
         (Ok(Some(path)), CallKind::Mutation { kind, target }) if !descriptor_only => {
@@ -948,6 +1032,8 @@ struct ReceiptData {
     remaining: u64,
     descriptors: BTreeMap<(u64, u64), u64>,
     next_descriptor: u64,
+    writable: Option<BTreeSet<BuildPath>>,
+    directory_snapshot: directory::Snapshot,
 }
 
 impl ObservationSession {
@@ -956,7 +1042,7 @@ impl ObservationSession {
     /// # Errors
     /// The budget cannot contain even the receipt vector length.
     pub fn new(limit: u64) -> Result<Self> {
-        Self::with_private_mounts(limit, std::collections::BTreeMap::new())
+        Self::with_private_mounts(limit, std::collections::BTreeMap::new(), None)
     }
 
     /// Start a bounded receipt with the worker's initial private topology.
@@ -966,7 +1052,11 @@ impl ObservationSession {
     pub fn with_private_mounts(
         limit: u64,
         private_mounts: std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
+        mut writable: Option<BTreeSet<BuildPath>>,
     ) -> Result<Self> {
+        if let Some(writable) = &mut writable {
+            writable.extend(private_mounts.keys().cloned());
+        }
         let header = sccache_binary_codec::encoding().serialized_size(&private_mounts)?;
         Ok(Self {
             gate: Arc::default(),
@@ -975,6 +1065,8 @@ impl ObservationSession {
                 private_mounts,
                 descriptors: BTreeMap::new(),
                 next_descriptor: 0,
+                writable,
+                directory_snapshot: directory::Snapshot::default(),
                 remaining: limit
                     .checked_sub(header)
                     .and_then(|remaining| remaining.checked_sub(8))
@@ -1079,6 +1171,16 @@ impl Receipt {
             .shared
             .lock()
             .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        if matches!(
+            &observation,
+            RuntimeObservation::Mutation {
+                outcome: LookupOutcome::Success { .. },
+                ..
+            }
+        ) || matches!(&observation, RuntimeObservation::Lookup { kind: LookupKind::Open { flags, .. }, outcome: LookupOutcome::Success { .. }, .. } if flags & u64::from(libc::O_CREAT.cast_unsigned()) != 0)
+        {
+            data.directory_snapshot.invalidate();
+        }
         data.remaining = data
             .remaining
             .checked_sub(size)
@@ -1302,7 +1404,7 @@ impl Receipt {
             .runtime
             .take()
             .context("missing runtime syscall entry")?;
-        if call.descriptor_only {
+        if call.descriptor_only || matches!(call.kind, CallKind::DirectorySeek) {
             return Ok(());
         }
         match call.kind {
@@ -1313,6 +1415,9 @@ impl Receipt {
         let Some(path) = Self::syscall_operand(&pending, result, failed)? else {
             return Ok(());
         };
+        if let CallKind::Directory(directory) = call.kind {
+            return directory.observe(self, pid, path, result, call.kernel_entries?);
+        }
         let mut outcome = self.outcome(pid, &pending, result, failed)?;
         let slot = call
             .blocking
@@ -1339,35 +1444,6 @@ impl Receipt {
                     },
                 )
             }
-            CallKind::Directory {
-                buffer,
-                format,
-                descriptor,
-                start,
-            } if !failed => {
-                let bytes = self.read_tracee(pid, buffer, usize::try_from(result)?)?;
-                let start = start?;
-                let (entries, next) = directory_entries(&bytes, format, start)?;
-                let cursor = DirectoryCursor {
-                    task: pid.as_raw(),
-                    descriptor,
-                    start,
-                    next,
-                };
-                self.record(RuntimeObservation::Directory {
-                    path,
-                    entries,
-                    end: bytes.is_empty(),
-                    cursor,
-                    kernel_entries: call.kernel_entries?,
-                })
-            }
-            CallKind::Directory { .. } => self.record(RuntimeObservation::Lookup {
-                path,
-                kind: LookupKind::Enumerate,
-                outcome,
-                kernel_entries: call.kernel_entries?,
-            }),
             CallKind::Mutation { kind, target } => {
                 let target = target?.as_deref().map(path_bytes).transpose()?;
                 self.record(RuntimeObservation::Mutation {
@@ -1392,7 +1468,10 @@ impl Receipt {
                     kernel_entries: call.kernel_entries?,
                 })
             }
-            CallKind::AnonymousFile | CallKind::Unsupported(_) => {
+            CallKind::Directory(_)
+            | CallKind::DirectorySeek
+            | CallKind::AnonymousFile
+            | CallKind::Unsupported(_) => {
                 anyhow::bail!("unreachable runtime syscall class")
             }
         }

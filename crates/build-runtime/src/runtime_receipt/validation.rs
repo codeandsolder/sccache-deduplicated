@@ -76,13 +76,6 @@ pub enum Validation {
     Verified(ContentId),
 }
 
-struct DirectoryStream {
-    inode: RuntimeNode,
-    revision: usize,
-    next: i64,
-    seen: BTreeSet<Vec<u8>>,
-}
-
 struct Reconciliation<'a, C> {
     overlay: RuntimeOverlay<'a>,
     mount_points: &'a BTreeSet<BuildPath>,
@@ -92,8 +85,7 @@ struct Reconciliation<'a, C> {
     discovered_members: BTreeMap<BuildPath, CallerEntry>,
     absence: BTreeSet<BuildPath>,
     enumerated: BTreeSet<BuildPath>,
-    observed_directories: BTreeSet<(BuildPath, usize)>,
-    streams: BTreeMap<(i32, i32), DirectoryStream>,
+    observed_directories: BTreeMap<BuildPath, (usize, Vec<Vec<u8>>)>,
     extended: bool,
     executed_images: Vec<RuntimeNode>,
 }
@@ -297,17 +289,23 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         }
         // A partial stream still depends on the admitted directory order
         // and all its immediate members. Do not retain descendant bytes.
+        let revision = self.overlay.revision();
         if self
             .observed_directories
-            .insert((directory.clone(), self.overlay.revision()))
+            .get(&directory)
+            .is_none_or(|(current, _)| *current != revision)
         {
+            let mut names = vec![b".".to_vec(), b"..".to_vec()];
             for name in self.overlay.children(&directory)? {
                 if let PathState::Present(node) = self.overlay.entry(&child(&directory, &name)?)?
                     && let Some(origin) = &node.origin
                 {
                     self.caller.used(origin, false);
                 }
+                names.push(name);
             }
+            self.observed_directories
+                .insert(directory.clone(), (revision, names));
         }
         for entry in entries {
             if matches!(entry.name.as_slice(), b"." | b"..") {
@@ -340,62 +338,29 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                 "directory entry type changed"
             );
         }
-        self.directory_page(&directory, &node, entries, cursor, end)
-    }
-
-    fn directory_page(
-        &mut self,
-        directory: &BuildPath,
-        node: &RuntimeNode,
-        entries: &[DirectoryEntry],
-        cursor: DirectoryCursor,
-        end: bool,
-    ) -> Result<()> {
-        let key = (cursor.task, cursor.descriptor);
-        let revision = self.overlay.revision();
-        if cursor.start == 0 {
-            self.streams.insert(
-                key,
-                DirectoryStream {
-                    inode: node.clone(),
-                    revision,
-                    next: 0,
-                    seen: BTreeSet::new(),
+        let (_, names) = self
+            .observed_directories
+            .get(&directory)
+            .context("missing observed directory")?;
+        let start = usize::try_from(cursor.start)?;
+        let remaining = names.get(start..).unwrap_or_default();
+        ensure!(
+            cursor.next
+                == cursor
+                    .start
+                    .checked_add(i64::try_from(entries.len())?)
+                    .context("directory cursor overflow")?
+                && if end {
+                    remaining.is_empty()
+                } else {
+                    entries.len() <= remaining.len()
+                        && entries
+                            .iter()
+                            .zip(remaining)
+                            .all(|(entry, name)| entry.name == *name)
                 },
-            );
-        }
-        let Some(mut stream) = self.streams.remove(&key) else {
-            // A partial stream or one continued through another descriptor
-            // still has individually validated records. Do not claim EOF
-            // completeness without having observed its start.
-            return Ok(());
-        };
-        if !stream.inode.same_inode(node)
-            || stream.revision != revision
-            || stream.next != cursor.start
-        {
-            // A seek, descriptor reuse or namespace mutation changed the
-            // stream. Subsequent pages remain valid individual evidence.
-            return Ok(());
-        }
-        for entry in entries {
-            if !matches!(entry.name.as_slice(), b"." | b"..") {
-                ensure!(
-                    stream.seen.insert(entry.name.clone()),
-                    "duplicate directory name in contiguous stream"
-                );
-            }
-        }
-        if end {
-            let expected = self.overlay.children(directory)?;
-            ensure!(
-                stream.seen == expected,
-                "completed directory stream differs from actual admitted membership: {directory:?}"
-            );
-        } else {
-            stream.next = cursor.next;
-            self.streams.insert(key, stream);
-        }
+            "canonical directory page differs from actual admitted membership: {directory:?}"
+        );
         Ok(())
     }
 
@@ -968,8 +933,7 @@ pub fn reconcile<'a>(
         discovered_members: BTreeMap::new(),
         absence: BTreeSet::new(),
         enumerated: BTreeSet::new(),
-        observed_directories: BTreeSet::new(),
-        streams: BTreeMap::new(),
+        observed_directories: BTreeMap::new(),
         extended: false,
         executed_images: Vec::new(),
     };
@@ -1206,7 +1170,7 @@ mod tests {
                 cursor: DirectoryCursor {
                     task: 1,
                     descriptor: 3,
-                    start: 0,
+                    start: 2,
                     next: 3,
                 },
                 kernel_entries: BTreeMap::new(),
@@ -1239,8 +1203,8 @@ mod tests {
             cursor: DirectoryCursor {
                 task: 1,
                 descriptor: 3,
-                start: 0,
-                next: 0,
+                start: 2,
+                next: 2,
             },
             kernel_entries: BTreeMap::new(),
         }])?;
@@ -1418,7 +1382,7 @@ mod tests {
             cursor: DirectoryCursor {
                 task: 1,
                 descriptor: 3,
-                start: 0,
+                start: 2,
                 next: 3,
             },
             kernel_entries: BTreeMap::new(),
@@ -1800,7 +1764,11 @@ mod tests {
                     .iter()
                     .map(|name| DirectoryEntry {
                         name: name.to_vec(),
-                        kind: libc::DT_REG,
+                        kind: if matches!(*name, b"." | b"..") {
+                            libc::DT_DIR
+                        } else {
+                            libc::DT_REG
+                        },
                     })
                     .collect(),
                 end: names.is_empty(),
@@ -1824,26 +1792,32 @@ mod tests {
         };
         assert!(matches!(
             verify(vec![
-                page(3, 0, 7, &[b"a"])?,
-                page(4, 0, 11, &[b"b"])?,
-                page(3, 7, 9, &[b"b"])?,
-                page(3, 9, 9, &[])?,
+                page(3, 0, 3, &[b".", b"..", b"a"])?,
+                page(4, 3, 4, &[b"b"])?,
+                page(3, 3, 4, &[b"b"])?,
+                page(3, 4, 4, &[])?,
             ])?,
             Validation::Verified(_)
         ));
-        assert!(verify(vec![page(3, 0, 7, &[b"a"])?, page(3, 7, 7, &[])?]).is_err());
         assert!(
             verify(vec![
-                page(3, 0, 7, &[b"a"])?,
-                page(3, 7, 9, &[b"a"])?,
-                page(3, 9, 9, &[])?
+                page(3, 0, 3, &[b".", b"..", b"a"])?,
+                page(3, 3, 3, &[])?
+            ])
+            .is_err()
+        );
+        assert!(
+            verify(vec![
+                page(3, 0, 3, &[b".", b"..", b"a"])?,
+                page(3, 3, 4, &[b"a"])?,
+                page(3, 4, 4, &[])?
             ])
             .is_err()
         );
         // A stream beginning at an independently seeked offset is not a
         // complete directory inventory.
         assert!(matches!(
-            verify(vec![page(3, 7, 9, &[b"b"])?, page(3, 9, 9, &[])?])?,
+            verify(vec![page(3, 3, 4, &[b"b"])?, page(3, 4, 4, &[])?])?,
             Validation::Verified(_)
         ));
         Ok(())

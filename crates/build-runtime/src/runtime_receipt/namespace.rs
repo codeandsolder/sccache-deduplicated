@@ -430,17 +430,9 @@ pub fn resolve_path_with_parent<T: NamespaceEntry>(
     mut object_at: impl FnMut(&BuildPath, Option<&BuildPath>) -> Result<Option<T>>,
 ) -> Result<NamespaceLookup<T>> {
     let root = BuildPath::new(b"/".to_vec())?;
-    let boundary = match policy.boundary {
-        Some(Boundary::Rooted(path) | Boundary::Beneath(path)) => path,
-        Some(Boundary::BeneathAbsolute(path)) => {
-            return Ok(failed(path.clone(), LookupFailure::BoundaryEscape, false));
-        }
-        None => &root,
-    };
-    let start = policy.start.unwrap_or(boundary);
-    let Some(relative) = relative_to(path, start).filter(|_| start.within(boundary.as_bytes()))
-    else {
-        return Ok(failed(start.clone(), LookupFailure::BoundaryEscape, false));
+    let (boundary, start, relative) = match traversal_scope(path, policy, &root) {
+        Ok(scope) => scope,
+        Err(at) => return Ok(failed(at.clone(), LookupFailure::BoundaryEscape, false)),
     };
     let mut pending = VecDeque::from_iter(relative.split(|byte| *byte == b'/').map(Cow::Borrowed));
     let mut current = start.clone();
@@ -535,6 +527,23 @@ pub fn resolve_path_with_parent<T: NamespaceEntry>(
         path: current,
         object,
     })
+}
+
+fn traversal_scope<'a>(
+    path: &'a ObservedPath,
+    policy: ResolutionPolicy<'a>,
+    root: &'a BuildPath,
+) -> std::result::Result<(&'a BuildPath, &'a BuildPath, &'a [u8]), &'a BuildPath> {
+    let boundary = match policy.boundary {
+        Some(Boundary::Rooted(path) | Boundary::Beneath(path)) => path,
+        Some(Boundary::BeneathAbsolute(path)) => return Err(path),
+        None => root,
+    };
+    let start = policy.start.unwrap_or(boundary);
+    let relative = relative_to(path, start)
+        .filter(|_| start.within(boundary.as_bytes()))
+        .ok_or(start)?;
+    Ok((boundary, start, relative))
 }
 
 fn relative_to<'a>(path: &'a ObservedPath, start: &BuildPath) -> Option<&'a [u8]> {

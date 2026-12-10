@@ -1087,6 +1087,15 @@ impl<'a> Tracees<'a> {
         let event = unsafe { info.u.seccomp };
         #[cfg(feature = "mapping")]
         if let Some(receipt) = &observations.runtime {
+            if event.nr == libc::SYS_lseek.cast_unsigned()
+                && !fs::metadata(format!(
+                    "/proc/{pid}/fd/{}",
+                    SyscallArguments(event.args).descriptor(0)
+                ))
+                .is_ok_and(|metadata| metadata.is_dir())
+            {
+                return self.resume(pid, None, false);
+            }
             if self.runtime_queue.active.is_some() {
                 self.runtime_queue
                     .deferred

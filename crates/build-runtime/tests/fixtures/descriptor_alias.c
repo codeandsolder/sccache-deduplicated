@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <stdint.h>
 #include <unistd.h>
 static int read_value(int fd, const char *expected) {
     char name[128], bytes[64] = {0};
@@ -53,7 +55,54 @@ static int check_mount_crossings(void) {
     close(tmp); close(dev); close(proc); close(out);
     return success;
 }
+struct record64 {
+    uint64_t ino;
+    int64_t next;
+    unsigned short length;
+    unsigned char type;
+    char name[];
+};
+static int directory_entry(int fd, const char *expected, int64_t cookie) {
+    union { uint64_t align; char bytes[24]; } buffer;
+    long n = syscall(SYS_getdents64, fd, buffer.bytes, sizeof(buffer.bytes));
+    if (expected == NULL) return n == 0;
+    struct record64 *r = (struct record64 *) buffer.bytes;
+    if (n != 24 || r->length != 24 || r->next != cookie || strcmp(r->name, expected)) {
+        fprintf(stderr, "getdents expected %s at %ld, got %ld bytes\n", expected, (long)cookie, n);
+        return 0;
+    }
+    return 1;
+}
+static int check_directory_order(void) {
+    if (mkdir("/tmp/ordered", 0700)) return 0;
+    const char *names[] = {"z", "a", "m", "!"};
+    int dir = open("/tmp/ordered", O_RDONLY | O_DIRECTORY);
+    if (dir < 0) return 0;
+    for (unsigned i = 0; i < sizeof(names)/sizeof(*names); ++i) {
+        int f = openat(dir, names[i], O_CREAT | O_WRONLY, 0600);
+        if (f < 0 || close(f)) return 0;
+    }
+    int alias = dup(dir);
+    int ok = alias >= 0 &&
+        directory_entry(dir, ".", 1) &&
+        directory_entry(alias, "..", 2) &&
+        directory_entry(dir, "!", 3) &&
+        directory_entry(alias, "a", 4) &&
+        directory_entry(dir, "m", 5) &&
+        directory_entry(dir, "z", 6) &&
+        directory_entry(alias, NULL, 0) &&
+        lseek(alias, 3, SEEK_SET) == 3 &&
+        directory_entry(dir, "a", 4) &&
+        unlinkat(dir, "m", 0) == 0 &&
+        directory_entry(alias, "z", 5) &&
+        directory_entry(dir, NULL, 0) &&
+        lseek(dir, 0, SEEK_SET) == 0 &&
+        directory_entry(alias, ".", 1);
+    close(alias); close(dir);
+    return ok;
+}
 int main(void) {
+    if (!check_directory_order()) return 12;
     if (!check_mount_crossings()) return 11;
     int fd = open("/tmp", O_TMPFILE | O_RDWR, 0600);
     if (fd < 0 || write(fd, "anonymous", 9) != 9) return 1;

@@ -1820,6 +1820,7 @@ fn run_observed_attempt(
             .checked_sub(33)
             .context("runtime receipt limit too small")?,
         private_mounts,
+        Some(build.writable.clone()),
     )?;
     let result = if let Some(linker) = attempt.linker {
         let mut relay = prepare_link_relay(build, linker)?;
