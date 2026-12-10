@@ -512,11 +512,33 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
         outcome: &LookupOutcome,
     ) -> Result<()> {
         if let LookupOutcome::Error(errno) = outcome {
-            let lookup = self.lookup(path, ResolutionPolicy::ordinary(mutation_follows(kind)))?;
+            let creates_path = matches!(
+                kind,
+                MutationKind::CreateDirectory
+                    | MutationKind::CreateNode { .. }
+                    | MutationKind::Symlink { .. }
+            );
+            let lookup = self.lookup_with_creation(
+                path,
+                ResolutionPolicy::ordinary(mutation_follows(kind)),
+                creates_path,
+            )?;
             if let Some(target) = target {
-                // Both operands can influence a failed operation. A missing
-                // source and an absent destination must not mask shadowing.
-                self.lookup(target, ResolutionPolicy::ordinary(false))?;
+                // A failed output allocation still checks the caller for
+                // shadowing, but its final destination name is not an
+                // independent negative search. In particular a cross-mount
+                // hardlink can fail before the compiler copies the same
+                // bytes to a freshly allocated output.
+                let creates_target = match kind {
+                    MutationKind::Hardlink { .. } => true,
+                    MutationKind::Rename { flags } => flags & u64::from(libc::RENAME_EXCHANGE) == 0,
+                    _ => false,
+                };
+                self.lookup_with_creation(
+                    target,
+                    ResolutionPolicy::ordinary(false),
+                    creates_target,
+                )?;
             }
             // Mutation errors may depend on both operands and write policy;
             // the immutable root, recorded predecessors and operation
@@ -1433,6 +1455,85 @@ mod tests {
         assert_eq!(verify(&mut caller, &first)?, Validation::Retry);
         Ok(())
     }
+    #[test]
+    fn failed_cross_mount_allocation_rechecks_destination_without_keying_its_name() -> Result<()> {
+        let manifest = baseline()?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let point = path(b"/tmp/worker")?;
+        let seed = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([(
+                TreePath::new(b"seed".to_vec())?,
+                TreeEntry::File {
+                    blob: BlobRef {
+                        id: ContentId::of(b"saved"),
+                        size: 5,
+                    },
+                    metadata: TreeMetadata::compiler_file(0o644),
+                },
+            )]),
+        };
+        let build = |name: &[u8], explicit_probe: bool| -> Result<RuntimeReceipt> {
+            let mut observations = Vec::new();
+            if explicit_probe {
+                observations.push(open(
+                    name,
+                    libc::O_RDONLY,
+                    LookupOutcome::Error(libc::ENOENT),
+                )?);
+            }
+            observations.extend([
+                RuntimeObservation::Mutation {
+                    path: operand(b"/tmp/worker/seed")?,
+                    target: Some(operand(name)?),
+                    kind: MutationKind::Hardlink { flags: 0 },
+                    outcome: LookupOutcome::Error(libc::EXDEV),
+                    kernel_entries: BTreeMap::new(),
+                },
+                open(
+                    b"/tmp/worker/seed",
+                    libc::O_RDONLY,
+                    opened(b"/tmp/worker/seed")?,
+                )?,
+                open(
+                    name,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                    opened(name)?,
+                )?,
+            ]);
+            let mut receipt = receipt(observations)?;
+            receipt.private_mounts.insert(point.clone(), seed.clone());
+            Ok(receipt)
+        };
+        let verify = |caller: &mut Caller, receipt: &RuntimeReceipt| {
+            reconcile(
+                &ns,
+                caller,
+                receipt,
+                &BTreeSet::from([point.clone()]),
+                &BTreeSet::new(),
+            )
+        };
+        let first = build(b"/src/generated-a", false)?;
+        let second = build(b"/src/generated-b", false)?;
+        let explicit = build(b"/src/generated-a", true)?;
+        let mut caller = Caller::default();
+        assert_eq!(verify(&mut caller, &first)?, verify(&mut caller, &second)?);
+        assert_ne!(
+            verify(&mut caller, &first)?,
+            verify(&mut caller, &explicit)?
+        );
+        assert_eq!(
+            caller.probed,
+            BTreeSet::from([path(b"/src/generated-a")?, path(b"/src/generated-b")?])
+        );
+        caller
+            .nodes
+            .insert(path(b"/src/generated-a")?, PathKind::File);
+        assert_eq!(verify(&mut caller, &first)?, Validation::Retry);
+        Ok(())
+    }
+
     #[test]
     fn rename_creation_preconditions_do_not_bind_generated_destination_names() -> Result<()> {
         let manifest = baseline()?;
