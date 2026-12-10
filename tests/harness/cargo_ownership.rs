@@ -100,8 +100,8 @@ fn child_is_ours() {
         Ok(output)
     }
 
-    fn export(&self, target: &Path) -> Result<PathBuf> {
-        let output = self.build(
+    fn export(&self, target: &Path, explicit_retention: bool) -> Result<PathBuf> {
+        let mut command = self.command(
             &self.workspace,
             &[
                 "test",
@@ -111,9 +111,18 @@ fn child_is_ours() {
                 "--offline",
                 "--message-format=json",
             ],
-            target,
+            Some(target),
         )?;
-        String::from_utf8(output.stdout)?
+        if !explicit_retention {
+            command.env_remove("CARGO_BUILD_BUILD_DIR");
+        }
+        let output = command.output()?;
+        ensure!(
+            output.status.success(),
+            "export failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let executable = String::from_utf8(output.stdout)?
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .find_map(|value| {
@@ -121,7 +130,57 @@ fn child_is_ours() {
                     .then(|| value["executable"].as_str().map(PathBuf::from))
                     .flatten()
             })
-            .context("missing integration-test executable")
+            .context("missing integration-test executable")?;
+        ensure!(
+            executable.is_file(),
+            "reported test executable did not survive launcher exit: {executable:?}"
+        );
+        Ok(executable)
+    }
+
+    fn nextest_inventory(&self, target: &Path) -> Result<PathBuf> {
+        let output = self
+            .command(
+                &self.workspace,
+                &[
+                    "nextest",
+                    "list",
+                    "--list-type",
+                    "binaries-only",
+                    "--message-format",
+                    "json",
+                    "--test",
+                    "witness",
+                    "--offline",
+                ],
+                Some(target),
+            )?
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "Nextest inventory failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let inventory: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let binaries = inventory["rust-binaries"]
+            .as_object()
+            .context("missing Nextest binaries")?;
+        ensure!(!binaries.is_empty(), "empty Nextest binary inventory");
+        for binary in binaries.values() {
+            let path = Path::new(
+                binary["binary-path"]
+                    .as_str()
+                    .context("missing binary path")?,
+            );
+            ensure!(
+                path.is_file(),
+                "Nextest reported a deleted test binary: {path:?}"
+            );
+        }
+        let metadata = self.root.join("binaries.json");
+        fs::write(&metadata, output.stdout)?;
+        Ok(metadata)
     }
 
     fn binary(target: &Path) -> PathBuf {
@@ -211,8 +270,8 @@ fn retained_cargo_execution_owns_final_target_and_fingerprints() -> Result<()> {
 
     // Warm a real integration-test fingerprint with an embedded PUBLIC
     // path. Changing only the final target must invalidate that fingerprint.
-    fixture.export(&fixture.public)?;
-    let alternate = fixture.export(&fixture.alternate)?;
+    fixture.export(&fixture.public, true)?;
+    let alternate = fixture.export(&fixture.alternate, true)?;
     let mut prebuilt = Command::new(alternate);
     prebuilt
         .current_dir(&fixture.workspace)
@@ -236,6 +295,28 @@ fn retained_cargo_execution_owns_final_target_and_fingerprints() -> Result<()> {
             None,
         )?;
     }
+    // Exports without an explicit retained directory must survive, too.
+    // Nextest consumes its actual exported inventory in a later invocation.
+    let exported_target = root.join("exported");
+    let exported = fixture.export(&exported_target, false)?;
+    let mut prebuilt = Command::new(exported);
+    prebuilt
+        .current_dir(&fixture.workspace)
+        .args(["--exact", "child_is_ours"]);
+    fixture.race(
+        "cargo-export",
+        prebuilt,
+        Some(&Fixture::binary(&exported_target)),
+    )?;
+    let inventory = fixture.nextest_inventory(&exported_target)?;
+    let mut prebuilt = fixture.command(&fixture.workspace, &["nextest", "run"], None)?;
+    // Nextest rejects compilation options alongside reused binaries metadata.
+    prebuilt.arg("--binaries-metadata").arg(inventory);
+    fixture.race(
+        "nextest-export",
+        prebuilt,
+        Some(&Fixture::binary(&exported_target)),
+    )?;
     assert_eq!(service.stats()?.dist_errors, 0);
     service.stop()?;
     fleet.finish()?;

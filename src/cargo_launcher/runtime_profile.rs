@@ -142,7 +142,7 @@ fn selector_value(arg: &OsStr) -> Option<(SelectorValue, Option<&OsStr>)> {
             | b"status-level" | b"final-status-level" | b"show-progress" | b"max-progress-running"
             | b"message-format-version" | b"archive-format" | b"extract-to"
             | b"workspace-remap" | b"target-dir-remap" | b"build-dir-remap"
-            | b"list-type" => SelectorValue::Other,
+            | b"list-type" | b"zstd-level" => SelectorValue::Other,
             _ => return None,
         };
         return Some((
@@ -159,7 +159,7 @@ fn selector_value(arg: &OsStr) -> Option<(SelectorValue, Option<&OsStr>)> {
         b'Z' => SelectorValue::Unstable,
         b'F' => SelectorValue::Features,
         b'm' => SelectorValue::Manifest,
-        b'j' | b'p' | b'P' | b'R' | b'E' => SelectorValue::Other,
+        b'j' | b'p' | b'P' | b'R' | b'E' | b'T' => SelectorValue::Other,
         _ => return None,
     };
     let rest = &short[index + 1..];
@@ -364,7 +364,31 @@ pub(super) fn directory_queries(args: &[OsString]) -> Result<Option<DirectoryQue
     }))
 }
 
-/// A supported command that will build and execute its compiled artifacts. Cargo run
+/// A compile-only test command can publish executable paths in its output.
+/// Unlike ordinary cargo build, the reported harnesses live in build-dir,
+/// not target-dir. Their ownership must survive launcher exit.
+pub(super) fn publishes_inventory(args: &[OsString]) -> bool {
+    let Some(command) = command_index(args) else {
+        return false;
+    };
+    let Some(selected) = Selectors::scan(args).filter(|selected| !selected.informational) else {
+        return false;
+    };
+    match args[command].to_str() {
+        Some("test" | "t" | "bench") => selected.no_run,
+        Some("nextest") if selected.reused_binaries.is_none() => {
+            match nextest_command(args, command) {
+                Some("list") => true,
+                Some("run" | "r" | "bench" | "b") => selected.no_run,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// A supported command that will build and consume its compiled artifacts.
+/// Cargo run
 /// permits implicit trailing application arguments; use its actual grammar
 /// to determine where the build selectors end.
 pub(super) struct ExecutionTarget {
@@ -388,16 +412,20 @@ impl ExecutionTarget {
             Some("nextest")
                 if matches!(
                     nextest_command(args, command),
-                    Some("run" | "r" | "bench" | "b")
+                    Some("run" | "r" | "bench" | "b" | "archive")
                 ) =>
             {
                 args.len()
             }
             _ => return Ok(None),
         };
+        let archive =
+            args[command] == "nextest" && nextest_command(args, command) == Some("archive");
         Ok(Selectors::scan(&args[..end])
             .filter(|selected| {
-                !selected.informational && !selected.no_run && selected.reused_binaries.is_none()
+                !selected.informational
+                    && !selected.no_run
+                    && (archive || selected.reused_binaries.is_none())
             })
             .map(|selected| Self {
                 end: selected.end,
@@ -935,6 +963,24 @@ mod tests {
                 ],
             ),
             (
+                vec![
+                    "nextest",
+                    "archive",
+                    "--archive-file",
+                    "archive.tar.zst",
+                    "--target-dir",
+                    "shared",
+                ],
+                vec![
+                    "nextest",
+                    "archive",
+                    "--archive-file",
+                    "archive.tar.zst",
+                    "--target-dir",
+                    "/private target",
+                ],
+            ),
+            (
                 vec!["bench", "--", "--target-dir=argument"],
                 vec![
                     "bench",
@@ -962,7 +1008,6 @@ mod tests {
             vec!["test", "--unit-graph"],
             vec!["metadata"],
             vec!["nextest", "list", "--list-type", "binaries-only"],
-            vec!["nextest", "archive", "--archive-file", "archive.tar.zst"],
             vec!["nextest", "run", "--archive-file", "archive.tar.zst"],
             vec!["nextest", "r", "--binaries-metadata=metadata.json"],
             vec!["nextest", "run", "--no-run"],

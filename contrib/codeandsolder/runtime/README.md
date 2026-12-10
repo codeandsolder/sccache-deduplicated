@@ -133,8 +133,11 @@ final target coordinate. Managed Cargo run/test/bench and fresh Nextest executio
 final target for the lifetime of the invocation and its descendants; a
 different workspace cannot replace the final executable while a configured
 runner waits. Compile-only invocations (including --no-run) retain the
-selected final publication directory. Prebuilt Nextest inputs retain their
-explicit locations. Execution leases also own and reclaim intermediate state;
+selected final publication directory. Test harness exports and Nextest list
+retain their scoped build directory even when no explicit root was provided;
+the returned paths remain usable after the runtime exits. Nextest archive
+creation owns private inputs and publishes the archive. Prebuilt Nextest
+inputs retain their explicit locations. Execution leases also own and reclaim intermediate state;
 stable exclusive runtime paths permit compiler CAS reuse. Avoid concurrent
 mutation or cleanup of the same retained transaction. External subcommands and raw recursive Cargo own
 their additional target selection.

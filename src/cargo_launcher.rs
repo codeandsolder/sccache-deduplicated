@@ -543,9 +543,11 @@ fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
                 "primary Cargo launcher requires an exclusive managed runtime"
             );
         }
-        if env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
-            // Keep the caller's retention root, partitioned by workspace.
-            // The exclusive runtime still owns a stable private final path.
+        if env::var_os("CARGO_BUILD_BUILD_DIR").is_some()
+            || runtime_profile::publishes_inventory(&args)
+        {
+            // Caller-owned retention and exported inventories use durable
+            // publication scopes. Execution always owns its complete lease.
             return run_retained(args, executing, layout);
         }
         with_build_namespace(layout, |namespace| {

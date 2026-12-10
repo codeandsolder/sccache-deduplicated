@@ -1849,8 +1849,8 @@ Arbitrary external subcommands inherit an explicitly selected root template
 and remain responsible for their own additional output configuration.
 
 Final target aliases are caller-owned mutable publication paths, not runtime
-inputs. For `cargo run`, `cargo test`, `cargo bench` and fresh Nextest run/bench commands that
-execute their artifacts, the managed launcher selects a private final target
+inputs. For `cargo run`, `cargo test`, `cargo bench`, fresh Nextest run/bench, and
+Nextest archive creation, the managed launcher selects a private final target
 and keeps it alive until all execution descendants exit. The exclusive
 runtime uses a stable private final path even with caller-retained
 intermediates, preserving literal CARGO_BIN_EXE paths across sessions.
@@ -1863,9 +1863,14 @@ private final target. Even two exclusive runtimes with equal literal target
 paths must not share those mutable execution inputs. Stable runtime paths
 permit compiler CAS reuse without sharing mutable execution fingerprints. The caller must not
 concurrently mutate or clean the same retained workspace transaction.
-`build`, `test --no-run`, `bench --no-run`, Nextest list/archive, and
-compile-only Nextest commands retain publication semantics. Nextest runs
-from prebuilt metadata or archives retain their explicitly supplied inputs. For durable or hardware-qualified execution outside the invocation,
+`build`, `test --no-run`, `bench --no-run`, and compile-only Nextest
+commands retain publication semantics. Test harness paths reported by
+`--no-run` and Nextest list are durable even without an explicit retained
+root: the launcher uses the scoped configured build/target directory rather
+than a temporary lease. These intentionally exported inputs belong to the
+caller; use distinct publication targets for concurrently used inventories.
+Nextest archive creation publishes only the archive from a private transaction.
+Nextest runs from prebuilt metadata or archives retain their explicitly supplied inputs. For durable or hardware-qualified execution outside the invocation,
 use an explicit destination bundle. Raw recursive stock Cargo and arbitrary
 external runners own their own target selection; do not share their mutable
 publication paths. A caller-selected final publication directory is also
