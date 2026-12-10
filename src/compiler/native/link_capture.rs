@@ -294,6 +294,28 @@ impl std::fmt::Display for NeedLinkProbe {
 
 impl std::error::Error for NeedLinkProbe {}
 
+/// Collect independent pathname demands without swallowing an actual
+/// planning error or speculating about later search candidates.
+pub(super) fn collect_probes<T>(
+    operands: impl IntoIterator<Item = T>,
+    mut probe: impl FnMut(T) -> Result<()>,
+) -> Result<()> {
+    let mut pending = BTreeSet::new();
+    for operand in operands {
+        if let Err(error) = probe(operand) {
+            let Some(need) = error.downcast_ref::<NeedLinkProbe>() else {
+                return Err(error);
+            };
+            pending.extend(need.0.iter().cloned());
+        }
+    }
+    if pending.is_empty() {
+        Ok(())
+    } else {
+        Err(NeedLinkProbe(pending).into())
+    }
+}
+
 fn need_probe(path: &Path, kind: LinkProbeKind) -> Result<NeedLinkProbe> {
     Ok(NeedLinkProbe(BTreeSet::from([LinkProbe {
         path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,

@@ -829,6 +829,16 @@ pub(super) fn discover(
     let mut closure = LinkClosure::default();
     plan.read_definitions(cwd, read_contents, &mut budget, &mut closure.snapshots)?;
     let search = plan.search_paths(cwd, configuration, physical, &mut closure)?;
+    // Direct names and the initial cwd candidate of positional files do
+    // not depend on archive extraction or ordered fallback searches.
+    super::preflight_paths(
+        cwd,
+        plan.direct_files
+            .iter()
+            .chain(&plan.files)
+            .map(PathBuf::as_path),
+        virtual_file,
+    )?;
     let mut resolver = Resolver {
         cwd,
         physical,

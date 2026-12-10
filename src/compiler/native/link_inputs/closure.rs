@@ -1255,6 +1255,19 @@ impl LinkClosure {
         for directory in search.into_iter().chain(default_paths) {
             resolver.add_search(&directory)?;
         }
+        // The first pathname candidate of each explicit file is independent.
+        // Leave fallback directories and transitive script/archive selection
+        // to the ordered resolver below.
+        preflight_paths(
+            cwd,
+            operands.iter().filter_map(|operand| match operand {
+                Operand::File(path) | Operand::Script(path) | Operand::OpaqueFile(path) => {
+                    Some(path.as_path())
+                }
+                _ => None,
+            }),
+            virtual_file,
+        )?;
         resolver.infer_target(&operands)?;
         for response in response_files {
             resolver.record_opaque(&cwd.join(response))?;
@@ -1284,6 +1297,16 @@ impl LinkClosure {
         }
         Ok(resolver.closure)
     }
+}
+
+fn preflight_paths<'a>(
+    cwd: &Path,
+    paths: impl IntoIterator<Item = &'a Path>,
+    virtual_file: &dyn Fn(&Path) -> Result<bool>,
+) -> Result<()> {
+    super::super::link_capture::collect_probes(paths, |path| {
+        virtual_file(&cwd.join(path)).map(|_| ())
+    })
 }
 
 impl Resolver<'_> {
@@ -1885,6 +1908,90 @@ mod tests {
         assert!(suppressed.files.contains(&source));
         args.push("/missing/absolute.obj".into());
         assert!(discover(args).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_linkers_batch_initial_candidates_without_speculative_search() -> Result<()> {
+        use super::super::super::link_capture::NeedLinkProbe;
+        use crate::build_runtime::{
+            runtime_receipt::ObservedPath,
+            wire::{LinkProbe, LinkProbeKind},
+        };
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for coff in [false, true] {
+            let arguments = if coff {
+                words(&[
+                    "/out:result.exe",
+                    "/libpath:fallback",
+                    "one.obj",
+                    "two.obj",
+                    "one.obj",
+                ])
+            } else {
+                words(&[
+                    "-o",
+                    "result",
+                    "-Lfallback",
+                    "one.obj",
+                    "two.obj",
+                    "one.obj",
+                ])
+            };
+            let expected = ["one.obj", "two.obj"]
+                .into_iter()
+                .map(|name| {
+                    Ok(LinkProbe {
+                        path: ObservedPath::new(root.join(name).as_os_str().as_bytes().to_vec())?,
+                        kind: LinkProbeKind::RegularFile,
+                    })
+                })
+                .collect::<Result<BTreeSet<_>>>()?;
+            let error = LinkClosure::discover_prepared(
+                arguments.clone(),
+                root,
+                LinkerSearch {
+                    coff,
+                    ..Default::default()
+                },
+                BTreeSet::new(),
+                &|path| Ok(path.to_owned()),
+                &|path| {
+                    Err(NeedLinkProbe(BTreeSet::from([LinkProbe {
+                        path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
+                        kind: LinkProbeKind::RegularFile,
+                    }]))
+                    .into())
+                },
+                &|path, budget| budget.read(path),
+            )
+            .expect_err("unobserved linker operands");
+            assert_eq!(
+                error
+                    .downcast_ref::<NeedLinkProbe>()
+                    .context("missing batch")?
+                    .0,
+                expected
+            );
+            let closure = LinkClosure::discover_prepared(
+                arguments,
+                root,
+                LinkerSearch {
+                    coff,
+                    ..Default::default()
+                },
+                BTreeSet::new(),
+                &|path| Ok(path.to_owned()),
+                &|path| {
+                    assert!(path == root.join("one.obj") || path == root.join("two.obj"));
+                    Ok(true)
+                },
+                &|path, budget| budget.read(path),
+            )?;
+            assert!(closure.files.is_empty());
+        }
         Ok(())
     }
 

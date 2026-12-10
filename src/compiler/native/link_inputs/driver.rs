@@ -967,24 +967,13 @@ impl DriverProbeOperands {
             probe,
         } = mode
         {
-            let mut pending = BTreeSet::new();
-            for arg in args.iter().filter(|arg| !arg.as_bytes().starts_with(b"-")) {
-                let path = logical_cwd.join(arg);
-                if generated.contains(&path) {
-                    continue;
-                }
-                if let Err(error) = probe(&path) {
-                    let Some(need) =
-                        error.downcast_ref::<super::super::link_capture::NeedLinkProbe>()
-                    else {
-                        return Err(error);
-                    };
-                    pending.extend(need.0.iter().cloned());
-                }
-            }
-            if !pending.is_empty() {
-                return Err(super::super::link_capture::NeedLinkProbe(pending).into());
-            }
+            super::super::link_capture::collect_probes(
+                args.iter()
+                    .filter(|arg| !arg.as_bytes().starts_with(b"-"))
+                    .map(|arg| logical_cwd.join(arg))
+                    .filter(|path| !generated.contains(path)),
+                |path| probe(&path),
+            )?;
         }
         args.iter()
             .map(|arg| {
