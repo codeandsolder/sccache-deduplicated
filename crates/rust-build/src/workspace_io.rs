@@ -1,12 +1,13 @@
 //! Filesystem observations made by the native workspace reader. A snapshot
 //! validates content and namespace queries, never inode timestamps.
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Borrow,
     collections::BTreeMap,
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, Read as _},
     path::{Path, PathBuf},
 };
 use toml::Table;
@@ -81,18 +82,26 @@ struct PathState {
     resolved: PortablePath,
 }
 
+fn missing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
 fn path_state(path: &Path) -> Result<Option<PathState>> {
-    let metadata = match fs::metadata(path) {
+    // Resolve the pathname first, then inspect that resolution. Recording
+    // kind from one symlink target and identity from another makes a
+    // namespace observation that never actually existed.
+    let resolved = match path.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(error) if missing(&error) => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("resolve {}", path.display())),
+    };
+    let metadata = match fs::metadata(&resolved) {
         Ok(metadata) => metadata,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+        Err(error) if missing(&error) => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", resolved.display())),
     };
     let kind = if metadata.is_file() {
         PathKind::File
@@ -103,14 +112,30 @@ fn path_state(path: &Path) -> Result<Option<PathState>> {
     };
     Ok(Some(PathState {
         kind,
-        resolved: path.canonicalize()?.into(),
+        resolved: resolved.into(),
     }))
 }
 
-fn directory_entries(path: &Path) -> Result<Vec<OsString>> {
+fn read_bytes(mut file: fs::File) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_document(path: &Path) -> io::Result<Vec<u8>> {
+    read_bytes(sccache_bounded_io::open_regular(path)?)
+}
+
+pub fn read_optional_document(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    sccache_bounded_io::open_optional_regular(path)?
+        .map(read_bytes)
+        .transpose()
+}
+
+fn directory_entries(path: &Path) -> io::Result<Vec<OsString>> {
     let mut entries = fs::read_dir(path)?
-        .map(|entry| Ok(entry?.file_name()))
-        .collect::<Result<Vec<_>>>()?;
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
     entries.sort_unstable();
     Ok(entries)
 }
@@ -171,23 +196,27 @@ pub struct WorkspaceInputs {
     globs: BTreeMap<(PortablePath, String), Vec<PortablePath>>,
 }
 
-fn merge_observations<K: Ord + Clone + std::fmt::Debug, V: Eq + Clone>(
-    target: &mut BTreeMap<K, V>,
+fn validate_merge<K: Ord + std::fmt::Debug, V: Eq>(
+    target: &BTreeMap<K, V>,
     source: &BTreeMap<K, V>,
 ) -> Result<()> {
     for (key, value) in source {
-        match target.entry(key.clone()) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(value.clone());
-            }
-            std::collections::btree_map::Entry::Occupied(entry) => anyhow::ensure!(
-                entry.get() == value,
-                "workspace input changed during resolution: {:?}",
-                entry.key()
-            ),
-        }
+        ensure!(
+            target.get(key).is_none_or(|previous| previous == value),
+            "workspace input changed during resolution: {key:?}"
+        );
     }
     Ok(())
+}
+
+fn insert_missing<K: Ord + Clone, V: Clone>(target: &mut BTreeMap<K, V>, source: &BTreeMap<K, V>) {
+    // Shared snapshots often contain the same large directory/glob lists.
+    // Do not clone and replace an already validated observation.
+    for (key, value) in source {
+        if !target.contains_key(key) {
+            target.insert(key.clone(), value.clone());
+        }
+    }
 }
 
 impl WorkspaceInputs {
@@ -196,10 +225,18 @@ impl WorkspaceInputs {
     /// # Errors
     /// A shared input was observed with two different values.
     pub fn merge(&mut self, other: &Self) -> Result<()> {
-        merge_observations(&mut self.files, &other.files)?;
-        merge_observations(&mut self.paths, &other.paths)?;
-        merge_observations(&mut self.directories, &other.directories)?;
-        merge_observations(&mut self.globs, &other.globs)
+        // Validate every observation category before modifying any of
+        // them. A rejected snapshot must not leak a partial observation
+        // into a later resolution attempt.
+        validate_merge(&self.files, &other.files)?;
+        validate_merge(&self.paths, &other.paths)?;
+        validate_merge(&self.directories, &other.directories)?;
+        validate_merge(&self.globs, &other.globs)?;
+        insert_missing(&mut self.files, &other.files);
+        insert_missing(&mut self.paths, &other.paths);
+        insert_missing(&mut self.directories, &other.directories);
+        insert_missing(&mut self.globs, &other.globs);
+        Ok(())
     }
 
     /// Content-bearing manifest and configuration inputs.
@@ -244,24 +281,46 @@ impl WorkspaceInputs {
             }
         }
         for (path, expected) in &self.files {
-            let bytes = match fs::read(path.as_path()) {
-                Ok(bytes) => bytes,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-                {
+            let Some(state) = self
+                .paths
+                .get(path)
+                .and_then(Option::as_ref)
+                .filter(|state| state.kind == PathKind::File)
+            else {
+                return Ok(false);
+            };
+            // Use the recorded resolution rather than opening a possibly
+            // retargeted alias. Revalidate the alias after reading as well.
+            let file = match sccache_bounded_io::open_regular(state.resolved.as_path()) {
+                Ok(file) => file,
+                Err(error) if missing(&error) || error.kind() == io::ErrorKind::InvalidData => {
                     return Ok(false);
                 }
                 Err(error) => return Err(error.into()),
             };
-            if blake3::hash(&bytes).as_bytes() != expected {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(file)?;
+            if hasher.finalize().as_bytes() != expected
+                || path_state(path.as_path())?.as_ref() != Some(state)
+            {
                 return Ok(false);
             }
         }
         for (path, expected) in &self.directories {
-            if directory_entries(path.as_path())? != *expected {
+            let Some(state) = self
+                .paths
+                .get(path)
+                .and_then(Option::as_ref)
+                .filter(|state| state.kind == PathKind::Directory)
+            else {
+                return Ok(false);
+            };
+            let observed = match directory_entries(state.resolved.as_path()) {
+                Ok(entries) => entries,
+                Err(error) if missing(&error) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            if observed != *expected || path_state(path.as_path())?.as_ref() != Some(state) {
                 return Ok(false);
             }
         }
@@ -321,8 +380,18 @@ impl Reader {
         if let Some(document) = self.documents.get(path) {
             return Ok(document.clone());
         }
-        self.canonicalize(path)?;
-        let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let state = self
+            .state(path)?
+            .filter(|state| state.kind == PathKind::File)
+            .with_context(|| format!("workspace input is not a regular file: {}", path.display()))?
+            .clone();
+        let bytes = read_document(state.resolved.as_path())
+            .with_context(|| format!("read {}", path.display()))?;
+        ensure!(
+            path_state(path)?.as_ref() == Some(&state),
+            "workspace document changed resolution while reading: {}",
+            path.display()
+        );
         let document: Table = toml::from_str(std::str::from_utf8(&bytes)?)
             .with_context(|| format!("parse {}", path.display()))?;
         self.inputs
@@ -333,11 +402,21 @@ impl Reader {
     }
 
     pub(crate) fn entries(&mut self, path: &Path) -> Result<Vec<PathBuf>> {
-        self.canonicalize(path)?;
+        let state = self
+            .state(path)?
+            .filter(|state| state.kind == PathKind::Directory)
+            .with_context(|| format!("workspace input is not a directory: {}", path.display()))?
+            .clone();
         let entries = match self.inputs.directories.entry(path.into()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(directory_entries(path)?)
+                let entries = directory_entries(state.resolved.as_path())?;
+                ensure!(
+                    path_state(path)?.as_ref() == Some(&state),
+                    "workspace directory changed resolution while reading: {}",
+                    path.display()
+                );
+                entry.insert(entries)
             }
         };
         Ok(entries.iter().map(|name| path.join(name)).collect())
@@ -374,4 +453,96 @@ pub fn relative_path(base: &Path, path: &Path) -> PathBuf {
         }
     }
     path.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflicting_namespace_merge_does_not_add_unrelated_documents() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let later = root.join("later");
+        let manifest = root.join("Cargo.toml");
+        let mut first = Reader::default();
+        assert!(!first.exists(&later)?);
+        fs::write(&manifest, "[package]\nname='example'\n")?;
+        fs::write(&later, "")?;
+        let mut second = Reader::default();
+        second.document(&manifest)?;
+        assert!(second.exists(&later)?);
+
+        assert!(first.inputs.merge(&second.inputs).is_err());
+        assert_eq!(first.inputs.files().count(), 0);
+        fs::remove_file(later)?;
+        assert!(first.inputs.validate()?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_document_resolution_cannot_be_substituted_by_a_fifo() -> Result<()> {
+        use std::{os::unix::fs::symlink, process::Command};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("Cargo.toml");
+        let target = directory.path().join("real.toml");
+        fs::write(&target, "[package]\nname='original'\n")?;
+        symlink(&target, &path)?;
+        let mut first = Reader::default();
+        first.document(&path)?;
+        let mut second = Reader::default();
+        assert!(second.is_file(&path)?);
+        fs::remove_file(&target)?;
+        ensure!(
+            Command::new("mkfifo").arg(&target).status()?.success(),
+            "create FIFO"
+        );
+        // Neither the fresh read, the previously observed file read, nor
+        // validation may wait for a FIFO writer.
+        assert!(Reader::default().document(&path).is_err());
+        assert!(second.document(&path).is_err());
+        assert!(!first.inputs.validate()?);
+        assert!(crate::Lockfile::load(&path).is_err());
+        fs::remove_file(&target)?;
+        // A missing optional document is valid, a dangling declaration
+        // is not. Do not silently substitute an empty lockfile.
+        assert!(read_optional_document(&target)?.is_none());
+        assert!(read_optional_document(&path).is_err());
+        assert!(crate::Lockfile::load(&path).is_err());
+        fs::write(&target, "[package]\nname='original'\n")?;
+        assert!(first.inputs.validate()?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_and_directory_reads_reject_changed_alias_resolution() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let first = root.join("first");
+        let second = root.join("second");
+        for (path, name) in [(&first, "first"), (&second, "second")] {
+            fs::create_dir(path)?;
+            fs::write(
+                path.join("Cargo.toml"),
+                format!("[package]\nname='{name}'\n"),
+            )?;
+        }
+        let alias = root.join("selected");
+        symlink(&first, &alias)?;
+        let mut reader = Reader::default();
+        assert!(reader.is_dir(&alias)?);
+        assert!(reader.is_file(&alias.join("Cargo.toml"))?);
+        fs::remove_file(&alias)?;
+        symlink(&second, &alias)?;
+        assert!(reader.entries(&alias).is_err());
+        assert!(reader.document(&alias.join("Cargo.toml")).is_err());
+        let mut new_reader = Reader::default();
+        let document = new_reader.document(&alias.join("Cargo.toml"))?;
+        assert_eq!(document["package"]["name"].as_str(), Some("second"));
+        assert!(new_reader.inputs.validate()?);
+        Ok(())
+    }
 }
