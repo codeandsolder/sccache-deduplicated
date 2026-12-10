@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io,
     os::unix::{ffi::OsStrExt, fs::symlink},
     path::{Path, PathBuf},
@@ -194,12 +194,10 @@ impl TreeLease {
         check: &mut crate::Checkpoint<'_>,
     ) -> Result<()> {
         check()?;
-        let source = File::open(self.inner.blob_path(blob.id))?;
-        let decoded =
-            crate::BlobReader::open(source.try_clone()?, self.inner.blob_encoding(blob.id)?)?;
+        let decoded = self.open_decoded(blob.id)?;
         let mut destination = OpenOptions::new().write(true).create_new(true).open(path)?;
         let cloned = !decoded.is_encoded()
-            && crate::try_reflink(&source, &destination)
+            && crate::try_reflink(decoded.physical_file(), &destination)
                 .context("clone native content into build tree")?;
         if cloned {
             stats.cloned_files = stats
@@ -236,6 +234,7 @@ impl TreeLease {
 mod cleanup_tests {
     use super::*;
     use crate::{NativeStore, TreeEntry, TreePath};
+    use std::fs::File;
 
     #[test]
     fn cancelled_materialization_removes_partially_copied_tree() -> Result<()> {

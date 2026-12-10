@@ -358,19 +358,7 @@ impl Filesystem for VirtualFs {
             reply.error(Errno::EISDIR);
             return;
         };
-        let path = self.lease.inner.blob_path(blob.id);
-        let opened = self
-            .lease
-            .inner
-            .blob_encoding(blob.id)
-            .and_then(|encoding| {
-                let reader = BlobReader::open(File::open(path)?, encoding)?;
-                ensure!(
-                    reader.len() == blob.size,
-                    "virtual CAS file length mismatch"
-                );
-                Ok(reader)
-            });
+        let opened = self.lease.open_decoded(blob.id);
         match opened {
             Ok(reader) => {
                 let Ok(mut handles) = self.handles.lock() else {

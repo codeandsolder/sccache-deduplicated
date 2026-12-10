@@ -766,14 +766,12 @@ fn prepare_stdin(
                 tree.blobs().get(&input.blob.id) == Some(&input.blob.size),
                 "stdin blob is not declared in its input tree"
             );
-            let file = if tree.physical_encoding(input.blob.id)? == BlobEncoding::Raw {
-                tree.open_file(input.blob.id)?
+            let decoded = tree.open_decoded(input.blob.id)?;
+            let file = if !decoded.is_encoded() {
+                decoded.into_file()
             } else {
                 let mut file = tempfile::tempfile_in(scratch)?;
-                let copied = std::io::copy(
-                    &mut CheckedReader::new(tree.open_decoded(input.blob.id)?, check),
-                    &mut file,
-                )?;
+                let copied = std::io::copy(&mut CheckedReader::new(decoded, check), &mut file)?;
                 ensure!(copied == input.blob.size, "stdin content length mismatch");
                 file.rewind()?;
                 file

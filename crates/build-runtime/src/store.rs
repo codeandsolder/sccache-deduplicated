@@ -813,7 +813,11 @@ where
     P: ReadableTable<&'static [u8; 32], u64>,
     E: ReadableTable<&'static [u8; 32], u8>,
 {
-    fn open_available(&self, inner: &Inner, blob: BlobRef) -> Result<Option<(File, BlobEncoding)>> {
+    fn open_available(
+        &self,
+        inner: &Inner,
+        blob: BlobRef,
+    ) -> Result<Option<(BlobReader, BlobEncoding)>> {
         let live = self.live.get(&blob.id.0)?.map(|entry| entry.value());
         let size = if live.is_some() {
             live
@@ -824,7 +828,7 @@ where
             return Ok(None);
         };
         ensure!(size == blob.size, "inconsistent indexed blob length");
-        inner.open_checked_blob(self.layouts, blob.id, blob.size)
+        inner.open_checked_reader(self.layouts, blob.id, blob.size)
     }
 
     fn inspect(
@@ -1010,12 +1014,12 @@ impl Inner {
     // Validate the same opened inode that will be returned to the caller.
     // NOFOLLOW excludes symlinks, and NONBLOCK prevents an unexpected FIFO
     // from pinning a cache thread. The index snapshot describes its encoding.
-    fn open_checked_blob(
+    fn open_checked_reader(
         &self,
         layouts: &impl ReadableTable<&'static [u8; 32], u8>,
         id: ContentId,
         size: u64,
-    ) -> Result<Option<(File, BlobEncoding)>> {
+    ) -> Result<Option<(BlobReader, BlobEncoding)>> {
         use rustix::fs::{Mode, OFlags};
         let file = match rustix::fs::open(
             self.blob_path(id),
@@ -1032,7 +1036,7 @@ impl Inner {
         }
         let encoding = Self::indexed_encoding(layouts, id)?;
         let reader = BlobReader::open_with_length(file, encoding, metadata.len())?;
-        Ok((reader.len() == size).then(|| (reader.into_file(), encoding)))
+        Ok((reader.len() == size).then_some((reader, encoding)))
     }
 
     fn blob_present(
@@ -1041,7 +1045,7 @@ impl Inner {
         id: ContentId,
         size: u64,
     ) -> Result<bool> {
-        Ok(self.open_checked_blob(layouts, id, size)?.is_some())
+        Ok(self.open_checked_reader(layouts, id, size)?.is_some())
     }
 
     fn check_blob(&self, id: ContentId, size: u64) -> Result<()> {
@@ -1053,12 +1057,21 @@ impl Inner {
         Ok(())
     }
 
-    fn open_declared(&self, blobs: &BTreeMap<ContentId, u64>, id: ContentId) -> Result<File> {
-        ensure!(
-            blobs.contains_key(&id),
-            "content {id:?} is not part of the leased manifest"
-        );
-        Ok(File::open(self.blob_path(id))?)
+    fn open_reference(&self, blob: BlobRef) -> Result<(BlobReader, BlobEncoding)> {
+        let read = self.db.begin_read()?;
+        self.open_checked_reader(&read.open_table(BLOB_LAYOUTS)?, blob.id, blob.size)?
+            .with_context(|| format!("missing or invalid native store content {:?}", blob.id))
+    }
+
+    fn open_declared(
+        &self,
+        blobs: &BTreeMap<ContentId, u64>,
+        id: ContentId,
+    ) -> Result<(BlobReader, BlobEncoding)> {
+        let size = *blobs
+            .get(&id)
+            .with_context(|| format!("content {id:?} is not part of the leased manifest"))?;
+        self.open_reference(BlobRef { id, size })
     }
 
     fn install_blob(
@@ -3026,7 +3039,7 @@ impl ResultLease {
     /// # Errors
     /// Returns an error for undeclared content or filesystem failure.
     pub fn open_file(&self, id: ContentId) -> Result<File> {
-        self.content.inner.open_declared(self.blobs(), id)
+        Ok(self.open_owned_blob(id)?.into_file())
     }
 
     /// The immutable physical CAS encoding of a declared result blob.
@@ -3044,7 +3057,7 @@ impl ResultLease {
     /// # Errors
     /// Undeclared content, invalid encoding or filesystem failure fails.
     pub(crate) fn open_owned_blob(&self, id: ContentId) -> Result<BlobReader> {
-        BlobReader::open(self.open_file(id)?, self.content.inner.blob_encoding(id)?)
+        Ok(self.content.inner.open_declared(self.blobs(), id)?.0)
     }
 
     /// Open a blob belonging to this result. The reader borrows the lease and

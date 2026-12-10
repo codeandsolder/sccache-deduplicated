@@ -899,6 +899,63 @@ fn missing_content_is_not_returned_as_a_hit() -> Result<()> {
 }
 
 #[test]
+fn existing_leases_reject_replaced_cas_paths_and_wrong_lengths() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let bytes = b"leased content";
+    let staged = store.stage(bytes.as_slice())?;
+    let blob = staged.reference();
+    let result = store.publish_pinned(
+        &action("checked-open"),
+        &result(blob),
+        vec![staged],
+        ActionMode::Reuse,
+    )?;
+    let tree =
+        store.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, Vec::new())?;
+    let path = store.inner.blob_path(blob.id);
+    let backup = dir.path().join("retained-inode");
+    fs::rename(&path, &backup)?;
+    let reject = || {
+        assert!(result.open_file(blob.id).is_err());
+        assert!(result.open_blob(blob.id).is_err());
+        assert!(tree.open_file(blob.id).is_err());
+        assert!(tree.open_decoded(blob.id).is_err());
+        assert!(tree.open_physical(blob.id).is_err());
+    };
+    // A replacement symlink to the original valid inode is still not
+    // an admissible CAS pathname.
+    std::os::unix::fs::symlink(&backup, &path)?;
+    reject();
+    fs::remove_file(&path)?;
+    fs::create_dir(&path)?;
+    reject();
+    fs::remove_dir(&path)?;
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR)?;
+        // Keep a writer open so even a regressed blocking open returns.
+        let writer = open(&path, OFlags::RDWR | OFlags::NONBLOCK, Mode::empty())?;
+        reject();
+        drop(writer);
+        fs::remove_file(&path)?;
+    }
+    let wrong = store.stage(&b"wrong length"[..])?;
+    fs::copy(&wrong.path, &path)?;
+    reject();
+    fs::remove_file(&path)?;
+    fs::rename(&backup, &path)?;
+    let mut actual = Vec::new();
+    tree.open_decoded(blob.id)?.read_to_end(&mut actual)?;
+    assert_eq!(actual, bytes);
+    actual.clear();
+    result.open_blob(blob.id)?.read_to_end(&mut actual)?;
+    assert_eq!(actual, bytes);
+    Ok(())
+}
+
+#[test]
 fn foreign_staged_content_is_rejected_and_keeps_owner_alive() -> Result<()> {
     let first_dir = tempfile::tempdir()?;
     let second_dir = tempfile::tempdir()?;

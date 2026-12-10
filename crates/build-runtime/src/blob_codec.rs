@@ -243,6 +243,11 @@ impl BlobReader {
     }
 
     #[cfg(all(unix, feature = "store"))]
+    pub(crate) const fn physical_file(&self) -> &File {
+        &self.file
+    }
+
+    #[cfg(all(unix, feature = "store"))]
     pub(crate) fn into_file(self) -> File {
         self.file
     }
