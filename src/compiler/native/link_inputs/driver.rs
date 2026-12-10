@@ -1021,8 +1021,8 @@ impl DriverPlan {
         native: bool,
         mode: DriverMode<'_>,
     ) -> Result<Self> {
-        let opaque_driver =
-            super::super::super::c_driver_environment::opaque_driver_extension(&expanded);
+        let opaque_driver = flavor.ends_with("-cc")
+            && super::super::super::c_driver_environment::opaque_driver_extension(&expanded);
         let ResolvedDriver {
             linker,
             arguments,
@@ -1069,6 +1069,9 @@ impl DriverPlan {
             &mut response_files,
             &mut response_budget,
         )?;
+        let opaque_driver = opaque_driver
+            || (!flavor.ends_with("-cc")
+                && super::super::super::c_driver_environment::opaque_driver_extension(&arguments));
         let (default_search, output_format) = if bfd {
             gnu_linker_defaults(&linker, &arguments, input, &cwd, &environment)?
         } else {

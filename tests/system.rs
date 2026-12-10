@@ -3757,6 +3757,8 @@ fn test_system_native_coff_link_environment() -> anyhow::Result<()> {
 }
 
 fn verify_coff_link_environment(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    use object::Object as _;
+
     let case = fixture.case()?;
     let cwd = case.root.path();
     let compiler = which("clang")?;
@@ -3833,7 +3835,6 @@ fn verify_coff_link_environment(fixture: &mut WarmDistFixture) -> anyhow::Result
     // A raw ignore option suppresses even an absent environment response.
     fs::remove_file(response)?;
     command(true).assert().success();
-    use object::Object as _;
     let exe = fs::read(cwd.join("unit.exe"))?;
     assert!(object::File::parse(exe.as_slice())?.pdb_info()?.is_none());
     assert!(!cwd.join("unit.pdb").exists());
