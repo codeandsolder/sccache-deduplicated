@@ -4402,3 +4402,46 @@ async fn abandoned_reservations_release_only_unclaimed_resources() -> Result<()>
     service.close_retention(used, owner)?;
     Ok(())
 }
+
+#[test]
+fn retention_capacity_and_origin_index_recover_after_abandoned_opens() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let stranger = test_peer(4);
+    let slots = (0..service.limits.max_sessions)
+        .map(|_| service.open_retention(owner))
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        service
+            .open_retention(owner)
+            .unwrap_err()
+            .is::<NativeServiceBusy>()
+    );
+    assert_eq!(service.retained.count()?, slots.len());
+    for ticket in slots {
+        assert!(service.abandon_retention(ticket, owner)?);
+    }
+    assert_eq!(service.retained.count()?, 0);
+    // Closed capabilities must not accumulate stale entries in the origin
+    // index, which is scanned for each authorized input-source lookup.
+    assert_eq!(service.retained.indexed_count()?, 0);
+    let ticket = service.open_retention(owner)?;
+    assert_eq!(
+        service
+            .close_retention(ticket, stranger)
+            .unwrap_err()
+            .downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Unauthorized)
+    );
+    service.close_retention(ticket, owner)?;
+    assert_eq!(
+        service
+            .close_retention(ticket, owner)
+            .unwrap_err()
+            .downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Expired)
+    );
+    assert_eq!(service.retained.indexed_count()?, 0);
+    Ok(())
+}

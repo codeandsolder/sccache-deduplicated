@@ -2,8 +2,8 @@
 //! the original action lease, so GC never observes a pin gap.
 use super::{
     Arc, BTreeMap, BlobRef, ContentId, Context, HashMap, Instant, Mutex, MutexGuard,
-    NativeLeaseRejected, NativeSessions, Phase, Publisher, Ready, RemoteResult, Result, Ticket,
-    anyhow, bail, ensure,
+    NativeLeaseRejected, NativeServiceBusy, NativeSessions, Phase, Publisher, Ready, RemoteResult,
+    Result, Ticket, anyhow, bail, ensure,
 };
 use bincode::Options as _;
 use std::collections::BTreeSet;
@@ -91,6 +91,11 @@ impl RetentionGroups {
 
     pub(super) fn count(&self) -> Result<usize> {
         Ok(self.lock()?.groups.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn indexed_count(&self) -> Result<usize> {
+        Ok(self.lock()?.by_owner.values().map(BTreeSet::len).sum())
     }
 
     pub(super) fn reap(&self, now: Instant) -> Result<usize> {
@@ -318,9 +323,14 @@ impl NativeSessions {
     /// Returns an error if the retention group limit is exhausted.
     pub fn open_retention(&self, owner: crate::PeerId) -> Result<Ticket> {
         let mut groups = self.retained.lock()?;
+        if groups.groups.len() >= self.limits.max_sessions {
+            drop(groups);
+            self.retained.reap(Instant::now())?;
+            groups = self.retained.lock()?;
+        }
         ensure!(
             groups.groups.len() < self.limits.max_sessions,
-            "native retention group capacity exceeded"
+            NativeServiceBusy
         );
         let ticket = loop {
             let ticket = Ticket(rand::random());
@@ -542,7 +552,7 @@ impl NativeSessions {
             if group.claimed {
                 return Ok(false);
             }
-            state.groups.remove(&ticket)
+            state.remove(&ticket)
         };
         let released = removed.is_some();
         drop(removed);
@@ -558,11 +568,8 @@ impl NativeSessions {
             let current = groups
                 .groups
                 .get(&group)
-                .context("unknown native retention group")?;
-            ensure!(
-                current.owner == owner,
-                "native retention group belongs to another peer"
-            );
+                .ok_or(NativeLeaseRejected::Expired)?;
+            ensure!(current.owner == owner, NativeLeaseRejected::Unauthorized);
             groups.remove(&group)
         };
         drop(removed);

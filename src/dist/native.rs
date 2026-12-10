@@ -438,8 +438,16 @@ impl NativeCacheClient {
         }
     }
 
+    async fn lifecycle_until(&self, operation: ActionLifecycle, timeout: Duration) -> Result<()> {
+        let timeout = self.action_timeout(timeout.min(self.timeout))?;
+        self.action_wait(retry_busy(timeout, || {
+            self.lifecycle_control(operation, timeout)
+        }))
+        .await
+    }
+
     fn lifecycle(&self, operation: ActionLifecycle) -> Result<()> {
-        crate::http_client::io_runtime()?.block_on(self.lifecycle_control(operation, self.timeout))
+        crate::http_client::io_runtime()?.block_on(self.lifecycle_until(operation, self.timeout))
     }
 
     fn cleanup_lifecycle(&self, operation: ActionLifecycle) -> Result<()> {
@@ -450,13 +458,13 @@ impl NativeCacheClient {
             self.timeout
         };
         crate::http_client::io_runtime()?
-            .block_on(self.unscoped().lifecycle_control(operation, timeout))
+            .block_on(self.unscoped().lifecycle_until(operation, timeout))
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
     async fn cleanup_lifecycle_async(&self, operation: ActionLifecycle) -> Result<()> {
         self.unscoped()
-            .lifecycle_control(
+            .lifecycle_until(
                 operation,
                 self.timeout
                     .min(sccache_timing::timeouts().native_cleanup()),
@@ -1691,8 +1699,7 @@ where
             Ok(()) => return Ok(warm),
             Err(error)
                 if retryable_transport_error(&error)
-                    || error.downcast_ref::<crate::build_runtime::wire::LeaseRenewalFailure>()
-                        == Some(&crate::build_runtime::wire::LeaseRenewalFailure::Busy) =>
+                    || error.is::<crate::build_runtime::NativeServiceBusy>() =>
             {
                 warm = false;
                 let remaining = deadline.saturating_duration_since(Instant::now());

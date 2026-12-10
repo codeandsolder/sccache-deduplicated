@@ -176,6 +176,17 @@ impl RouteAttempts {
     }
 }
 
+// Explicit capacity refusals are safe to retry; preserve the typed wire
+// failure for lease classification and the common local busy marker.
+fn control_failure(error: crate::build_runtime::wire::LeaseRenewalFailure) -> anyhow::Error {
+    use crate::build_runtime::{NativeServiceBusy, wire::LeaseRenewalFailure};
+    if error == LeaseRenewalFailure::Busy {
+        anyhow::Error::from(error).context(NativeServiceBusy)
+    } else {
+        error.into()
+    }
+}
+
 impl NativeCacheClient {
     /// Route discovery is advisory. Return a verified snapshot immediately,
     /// then refresh it independently of the caller's RPC or transfer budget.
@@ -685,20 +696,11 @@ impl NativeCacheClient {
         request: crate::build_runtime::wire::ReservationControl,
         timeout: Duration,
     ) -> Result<Option<crate::build_runtime::wire::Ticket>> {
-        use crate::build_runtime::{
-            NativeServiceBusy,
-            wire::{LeaseRenewalFailure, MESH_RESERVATION_CONTROL},
-        };
+        use crate::build_runtime::wire::{LeaseRenewalFailure, MESH_RESERVATION_CONTROL};
         let reply: std::result::Result<_, LeaseRenewalFailure> = self
             .reliable_scheduler_control(MESH_RESERVATION_CONTROL, &request, timeout)
             .await?;
-        reply.map_err(|error| {
-            if error == LeaseRenewalFailure::Busy {
-                anyhow::Error::from(error).context(NativeServiceBusy)
-            } else {
-                error.into()
-            }
-        })
+        reply.map_err(control_failure)
     }
 
     pub(super) async fn lifecycle_control(
@@ -720,7 +722,7 @@ impl NativeCacheClient {
             timeout,
         )
         .await?
-        .map_err(Into::into)
+        .map_err(control_failure)
     }
 
     pub(super) const fn action_renewal_request(
@@ -1373,6 +1375,80 @@ mod tests {
         assert!(
             matches!(body.operation, ActionLifecycle::Close { ticket: closed, delivery: None } if closed == ticket)
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn lifecycle_retries_explicit_capacity_not_uncertain_application_failure() -> Result<()> {
+        use crate::build_runtime::wire::{
+            ActionLifecycle, ActionLifecycleRequest, LeaseRenewalFailure, MESH_ACTION_LIFECYCLE,
+            Ticket,
+        };
+        use sccache_cluster_identity::mesh::{ReliablePolicy, decode, encode};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let directory = tempfile::tempdir()?;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let ticket = Ticket([7; 32]);
+        let (client, _, _server, _unavailable) = discovery_fixture_with_services(
+            directory.path(),
+            Arc::clone(&release),
+            axum::Router::new(),
+            |mesh| {
+                let attempts = Arc::clone(&attempts);
+                Ok(vec![mesh.register_reliable(
+                    MESH_ACTION_LIFECYCLE,
+                    ReliablePolicy::control(),
+                    move |_, body| {
+                        let attempts = Arc::clone(&attempts);
+                        async move {
+                            let request: ActionLifecycleRequest = decode(&body)?;
+                            let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                            let result = match request.operation {
+                                ActionLifecycle::Fail(actual) if actual == ticket => {
+                                    if attempt == 0 {
+                                        Err(LeaseRenewalFailure::Busy)
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                                ActionLifecycle::Close {
+                                    ticket: actual,
+                                    delivery: None,
+                                } if actual == ticket => Err(LeaseRenewalFailure::Unavailable),
+                                _ => anyhow::bail!("unexpected action lifecycle request"),
+                            };
+                            encode(&result)
+                        }
+                    },
+                )?])
+            },
+        )
+        .await?;
+        release.notify_one();
+        client
+            .lifecycle_until(ActionLifecycle::Fail(ticket), Duration::from_secs(5))
+            .await?;
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        let error = client
+            .lifecycle_until(
+                ActionLifecycle::Close {
+                    ticket,
+                    delivery: None,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<LeaseRenewalFailure>(),
+            Some(&LeaseRenewalFailure::Unavailable)
+        );
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
         Ok(())
     }
 
