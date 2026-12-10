@@ -1052,16 +1052,13 @@ fn main() {{
         staged.publish(&root.join("out"))?;
         let replay = Command::new(&self.rustc)
             .current_dir(root)
-            .args([
-                "--crate-name=input",
-                "--crate-type=bin",
-                "--edition=2024",
-                "--emit=link,dep-info",
-                "--out-dir=out",
-                "-Ccodegen-units=16",
-                "-Zlink-only",
-                "out/input.rlink",
-            ])
+            .arg("-Zlink-only")
+            .args(
+                self.spec.command.arguments[3..self.spec.command.arguments.len() - 1]
+                    .iter()
+                    .map(|arg| OsStr::from_bytes(arg)),
+            )
+            .arg("out/input.rlink")
             .output()?;
         ensure!(
             replay.status.success(),
@@ -1092,6 +1089,45 @@ fn incremental_split_link_capture_has_identical_complete_results() -> Result<()>
     let cold = fixture.codegen(None)?;
     assert_eq!(warm.successful_result(), cold.successful_result());
     assert_ne!(first.successful_result(), warm.successful_result());
+    assert_eq!(warm_link, fixture.replay(&cold)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires qualified nightly rustc and host linker"]
+fn incremental_split_link_capture_preserves_explicit_auxiliary_outputs() -> Result<()> {
+    let mut fixture = SplitLinkCaptureFixture::new()?;
+    for arg in &mut fixture.spec.command.arguments {
+        match arg.as_slice() {
+            b"--emit=link,dep-info" => *arg = b"--emit=link,dep-info,llvm-ir,asm,llvm-bc".to_vec(),
+            b"-Ccodegen-units=16" => *arg = b"-Ccodegen-units=1".to_vec(),
+            _ => {}
+        }
+    }
+    fixture.source(42)?;
+    fixture.codegen(None)?;
+    fixture.clear_output()?;
+    fixture.source(43)?;
+    let warm = fixture.codegen(None)?;
+    let manifest = warm
+        .successful_result()
+        .context("missing generated result")?;
+    let Artifact::GeneratedTree(tree) = &manifest.outputs["generated"] else {
+        anyhow::bail!("missing generated tree");
+    };
+    for name in ["input.bc", "input.ll", "input.s", "input.d"] {
+        let TreeEntry::File { blob, .. } = &tree.entries[name.as_bytes()] else {
+            anyhow::bail!("missing explicit emit {name}");
+        };
+        assert_eq!(
+            blob.id,
+            ContentId::of(&fs::read(fixture.root.path().join("out").join(name))?)
+        );
+    }
+    let warm_link = fixture.replay(&warm)?;
+    fs::remove_dir_all(fixture.root.path().join("state"))?;
+    let cold = fixture.codegen(None)?;
+    assert_eq!(warm.successful_result(), cold.successful_result());
     assert_eq!(warm_link, fixture.replay(&cold)?);
     Ok(())
 }

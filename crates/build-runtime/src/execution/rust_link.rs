@@ -78,15 +78,15 @@ fn plan_renames(
     spec: &ExecutionSpec,
     locations: &BTreeMap<String, OutputLocation>,
     outputs: &BTreeMap<String, Artifact>,
-    paths: &BTreeMap<String, String>,
+    paths: &BTreeMap<String, codec::ModuleRename>,
 ) -> Result<Option<Renames>> {
     let cwd = host_path(spec.command.cwd.as_bytes());
     let mut renames = Renames::new();
-    for (old, new) in paths {
+    for (old, rename) in paths {
         let Some(old) = logical_path(cwd, old) else {
             return Ok(None);
         };
-        let Some(new) = logical_path(cwd, new) else {
+        let Some(new) = logical_path(cwd, &rename.destination) else {
             return Ok(None);
         };
         let Some((name, old)) = output_path(spec, &old) else {
@@ -99,22 +99,27 @@ fn plan_renames(
         let Some(Artifact::GeneratedTree(tree)) = outputs.get(&name) else {
             return Ok(None);
         };
-        if !matches!(
-            tree.entries.get(&old),
-            Some(TreeEntry::File { .. } | TreeEntry::Hardlink(_))
-        ) {
-            // A compiler may already have consumed an auxiliary artifact.
-            // Keep its exact spelling rather than asserting ownership.
-            return Ok(None);
-        }
+        let baseline = locations
+            .get(&name)
+            .and_then(|location| location.baseline.as_ref());
         if tree.entries.contains_key(&new)
-            || locations
-                .get(&name)
-                .and_then(|location| location.baseline.as_ref())
-                .is_some_and(|baseline| baseline.tree.entries.contains_key(&new))
+            || baseline.is_some_and(|baseline| baseline.tree.entries.contains_key(&new))
         {
             // A user-owned file at the canonical path must never be replaced.
             return Ok(None);
+        }
+        match tree.entries.get(&old) {
+            Some(TreeEntry::File { .. } | TreeEntry::Hardlink(_)) => {}
+            None if !rename.link_input
+                && baseline.is_none_or(|baseline| !baseline.tree.entries.contains_key(&old)) =>
+            {
+                // With one codegen unit rustc moves the explicitly emitted
+                // IR, assembly and bitcode to their final names before
+                // serializing. Link-only ignores these stale module fields;
+                // normalize the metadata without inventing a generated file.
+                continue;
+            }
+            _ => return Ok(None),
         }
         let previous = renames.entry(name).or_default().insert(old, new.clone());
         ensure!(
@@ -122,24 +127,12 @@ fn plan_renames(
             "inconsistent rlink path alias"
         );
     }
-    for (name, paths) in &renames {
+    for paths in renames.values() {
         let destinations = paths.values().collect::<BTreeSet<_>>();
         ensure!(
             destinations.len() == paths.len(),
             "colliding canonical rlink paths"
         );
-        let Some(Artifact::GeneratedTree(tree)) = outputs.get(name) else {
-            unreachable!()
-        };
-        // Symbolic links are opaque path bytes, unlike manifest hardlinks.
-        // Do not change their referents without a proven typed ownership.
-        if tree
-            .entries
-            .values()
-            .any(|entry| matches!(entry, TreeEntry::Symlink { .. }))
-        {
-            return Ok(None);
-        }
     }
     Ok(Some(renames))
 }

@@ -44,6 +44,7 @@ case "$tier" in
       compiler::native::tests::native_relative_link_namespace_is_relocatable
       execution::tests::live_linker_preserves_codegen_and_post_link_processing
       execution::tests::incremental_split_link_capture_has_identical_complete_results
+      execution::tests::incremental_split_link_capture_preserves_explicit_auxiliary_outputs
       execution::tests::split_link_capture_preserves_colliding_immutable_input
       execution::rust_link::codec::tests::metadata_bearing_rlink_preserves_link_and_consumer
       compiler::native::link_inputs::closure::tests::bfd_records_skipped_incompatible_candidates

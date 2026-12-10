@@ -27,13 +27,18 @@ pub(super) struct NormalizedLink {
     pub changed: bool,
     pub nonce_changed: bool,
     segments: Vec<Segment>,
-    pub renames: BTreeMap<String, String>,
+    pub renames: BTreeMap<String, ModuleRename>,
 }
 
 impl NormalizedLink {
     pub(super) fn reader<R: Read + Seek>(self, source: R) -> Result<ProjectionReader<R>> {
         ProjectionReader::from_segments(source, self.original_size, self.size, self.segments)
     }
+}
+
+pub(super) struct ModuleRename {
+    pub destination: String,
+    pub link_input: bool,
 }
 
 struct Edit {
@@ -493,7 +498,7 @@ impl<'a, 'b, R: Read + Seek> Decoder<'a, 'b, R> {
 
     fn finish(
         mut self,
-        renames: BTreeMap<String, String>,
+        renames: BTreeMap<String, ModuleRename>,
         nonce_changed: bool,
     ) -> Result<NormalizedLink> {
         self.edits.sort_unstable_by_key(|edit| edit.range.start);
@@ -604,12 +609,22 @@ pub(super) fn normalize(
     } in &d.paths
     {
         let suffix = format!(".{original}.rcgu.{extension}");
-        let stem = path
-            .strip_suffix(&suffix)
-            .context("rlink module path does not match invocation nonce")?;
+        let Some(stem) = path.strip_suffix(&suffix) else {
+            // A valid compiler backend may use an alternative spelling.
+            // Do not change the serialized nonce without owning its paths.
+            return Ok(None);
+        };
         let replacement = format!("{stem}.{CANONICAL_NONCE}.rcgu.{extension}");
         if replacement != *path {
-            renames.insert(path.clone(), replacement);
+            renames.insert(
+                path.clone(),
+                ModuleRename {
+                    destination: replacement,
+                    // The qualified link stage reads and removes only object,
+                    // global assembly object and (excluded) DWARF files.
+                    link_input: matches!(*extension, "o" | "asm.o" | "dwo"),
+                },
+            );
             let start = range.start + u64::try_from(stem.len() + 1)?;
             d.edits.push(Edit {
                 range: start..start + 7,
@@ -639,7 +654,11 @@ mod tests {
         else {
             return Ok(None);
         };
-        let renames = normalized.renames.clone();
+        let renames = normalized
+            .renames
+            .iter()
+            .map(|(old, rename)| (old.clone(), rename.destination.clone()))
+            .collect();
         let mut output = Vec::new();
         normalized.reader(source)?.read_to_end(&mut output)?;
         Ok(Some((output, renames)))
