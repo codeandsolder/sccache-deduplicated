@@ -180,6 +180,8 @@ struct Selectors {
     features: Vec<OsString>,
     informational: bool,
     target_dir: Option<OsString>,
+    target_span: Option<std::ops::Range<usize>>,
+    no_run: bool,
     cli_config: bool,
     end: usize,
 }
@@ -211,7 +213,11 @@ impl Selectors {
                         value,
                         inline.is_some(),
                     ),
-                    SelectorValue::TargetDirectory => selected.target_dir = Some(value.to_owned()),
+                    SelectorValue::TargetDirectory => {
+                        selected.target_dir = Some(value.to_owned());
+                        selected.target_span =
+                            Some(index..index + if inline.is_some() { 1 } else { 2 });
+                    }
                     SelectorValue::Config => {
                         selected.cli_config = true;
                         push_selector(&mut selected.common, "--config", value, inline.is_some());
@@ -227,6 +233,7 @@ impl Selectors {
                 b"--help" | b"-h" | b"--version" | b"-V" | b"--list" | b"--unit-graph"
                 | b"--explain" => selected.informational = true,
                 b"--all-features" | b"--no-default-features" => selected.features.push(arg.clone()),
+                b"--no-run" => selected.no_run = true,
                 b"--locked" | b"--offline" | b"--frozen" => selected.common.push(arg.clone()),
                 _ => {}
             }
@@ -282,6 +289,46 @@ pub(super) fn directory_queries(args: &[OsString]) -> Result<Option<DirectoryQue
                 }
             })),
         _ => Ok(None),
+    }
+}
+
+/// A built-in command that will execute its compiled artifacts. Cargo run
+/// permits implicit trailing application arguments; use its actual grammar
+/// to determine where the build selectors end.
+pub(super) struct ExecutionTarget {
+    end: usize,
+    target_span: Option<std::ops::Range<usize>>,
+}
+
+impl ExecutionTarget {
+    pub(super) fn select(args: &[OsString]) -> Result<Option<Self>> {
+        let Some(command) = command_index(args) else {
+            return Ok(None);
+        };
+        let end = match args[command].to_str() {
+            Some("run" | "r") => {
+                let Some(queries) = run::directory_queries(args, command)? else {
+                    return Ok(None);
+                };
+                queries.end
+            }
+            Some("test" | "t" | "bench") => args.len(),
+            _ => return Ok(None),
+        };
+        Ok(Selectors::scan(&args[..end])
+            .filter(|selected| !selected.informational && !selected.no_run)
+            .map(|selected| Self {
+                end: selected.end,
+                target_span: selected.target_span,
+            }))
+    }
+
+    pub(super) fn rewrite(self, args: &mut Vec<OsString>, target: &Path) {
+        // Cargo rejects repeated --target-dir rather than taking the last.
+        // Replace the real selector, never an application/test argument or
+        // another option's operand.
+        let span = self.target_span.unwrap_or(self.end..self.end);
+        args.splice(span, ["--target-dir".into(), target.as_os_str().to_owned()]);
     }
 }
 
@@ -723,6 +770,81 @@ mod tests {
             )?,
             BTreeSet::from(["liboptional-dev".to_owned(), "ripgrep".to_owned()])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn execution_target_rewrite_preserves_application_and_test_arguments() -> Result<()> {
+        let target = Path::new("/private target");
+        for (original, expected) in [
+            (
+                vec![
+                    "run",
+                    "--target-dir=shared",
+                    "payload",
+                    "--target-dir=argument",
+                ],
+                vec![
+                    "run",
+                    "--target-dir",
+                    "/private target",
+                    "payload",
+                    "--target-dir=argument",
+                ],
+            ),
+            (
+                vec!["r", "--", "--target-dir", "argument"],
+                vec![
+                    "r",
+                    "--target-dir",
+                    "/private target",
+                    "--",
+                    "--target-dir",
+                    "argument",
+                ],
+            ),
+            (
+                vec!["test", "--target-dir", "shared", "filter", "--", "--no-run"],
+                vec![
+                    "test",
+                    "--target-dir",
+                    "/private target",
+                    "filter",
+                    "--",
+                    "--no-run",
+                ],
+            ),
+            (
+                vec!["bench", "--", "--target-dir=argument"],
+                vec![
+                    "bench",
+                    "--target-dir",
+                    "/private target",
+                    "--",
+                    "--target-dir=argument",
+                ],
+            ),
+        ] {
+            let mut args: Vec<OsString> = original.into_iter().map(OsString::from).collect();
+            ExecutionTarget::select(&args)?
+                .context("missing execution target")?
+                .rewrite(&mut args, target);
+            assert_eq!(
+                args,
+                expected.into_iter().map(OsString::from).collect::<Vec<_>>()
+            );
+        }
+        for args in [
+            vec!["build", "--target-dir", "shared"],
+            vec!["test", "--no-run"],
+            vec!["bench", "--no-run"],
+            vec!["run", "--help"],
+            vec!["test", "--unit-graph"],
+            vec!["metadata"],
+        ] {
+            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+            assert!(ExecutionTarget::select(&args)?.is_none(), "{args:?}");
+        }
         Ok(())
     }
 
