@@ -4083,6 +4083,7 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
                 incremental_guard: guard,
             },
         )?;
+        drop(service);
         let discovery = DependencyDiscovery::from_execution(
             [prior, final_demand.request],
             &initial.root,

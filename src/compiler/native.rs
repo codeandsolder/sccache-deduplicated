@@ -2300,38 +2300,21 @@ impl CompilerPlan {
                 inputs.manifest(),
             )?
         };
-        if observes_runtime
-            && (normalized_environment
-                || (rust_argument_offset.is_none()
-                    && command
-                        .environment
-                        .get(b"TMPDIR".as_slice())
-                        .is_some_and(|value| value == b"/tmp")))
-        {
-            // Native C driver preparation already establishes its private
-            // temporary namespace. Make that declaration explicit.
-            command.environment.insert(
-                b"TMPDIR".to_vec(),
-                runtime_dependencies::TEMP_DIRECTORY.as_bytes().to_vec(),
-            );
-        }
-        let mut layout = layout.into_native_mapping()?;
-        if observes_runtime && runtime_dependencies::private_temp(&command) {
-            runtime_dependencies::declare_temp(
-                &mut layout,
-                &mut scratch,
-                &[toolchain.manifest(), inputs.manifest()],
-                &paths,
-            )?;
-        }
-        let layout = layout.prepare()?;
-        let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
-        let inputs = vec![toolchain, inputs, layout];
-        let mut recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
-        if observes_runtime {
-            recipe.capture_hardlinks(&inputs)?;
-        }
-        let root = ExecutionRoot::resolve_prepared(recipe, &inputs)?;
+        runtime_dependencies::configure_temp(
+            &mut command,
+            observes_runtime,
+            normalized_environment,
+            rust_argument_offset.is_some(),
+        );
+        let (inputs, root) = prepare_execution_layout(
+            layout,
+            &mut scratch,
+            &paths,
+            &command,
+            observes_runtime,
+            toolchain,
+            inputs,
+        )?;
         let compiler_result = prepare_compiler_identity(
             compiler_result,
             source_prefix_maps,
@@ -2376,6 +2359,35 @@ impl CompilerPlan {
             gcov_delivery: None,
         })
     }
+}
+
+fn prepare_execution_layout(
+    layout: pkg::CompilerInputs,
+    scratch: &mut BTreeSet<BuildPath>,
+    paths: &BTreeMap<String, OutputSpec>,
+    command: &crate::build_runtime::CommandSpec,
+    observes_runtime: bool,
+    toolchain: PreparedTree,
+    inputs: PreparedTree,
+) -> Result<(Vec<PreparedTree>, ExecutionRoot)> {
+    let mut layout = layout.into_native_mapping()?;
+    if observes_runtime && runtime_dependencies::private_temp(command) {
+        runtime_dependencies::declare_temp(
+            &mut layout,
+            scratch,
+            &[toolchain.manifest(), inputs.manifest()],
+            paths,
+        )?;
+    }
+    let layout = layout.prepare()?;
+    let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
+    let inputs = vec![toolchain, inputs, layout];
+    let mut recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
+    if observes_runtime {
+        recipe.capture_hardlinks(&inputs)?;
+    }
+    let root = ExecutionRoot::resolve_prepared(recipe, &inputs)?;
+    Ok((inputs, root))
 }
 
 fn prepare_verified_inputs(
@@ -4631,6 +4643,62 @@ void payload(void) {
         anyhow::bail!("incremental output omitted the actual assembly payload")
     }
 
+    fn verify_warm_incremental_successors(
+        fixture: &CompilerPlanFixture,
+        first: &CompilerPlan,
+        policy: &ExecutionPolicy,
+        baseline: &crate::build_runtime::CapturedExecution,
+        cold_plan: &CompilerPlan,
+    ) -> Result<()> {
+        let select = || {
+            crate::build_runtime::ObservedIncrementalSeed::select(
+                &first.spec,
+                &fixture.store,
+                64 << 20,
+            )?
+            .context("missing retained session proof")
+        };
+        let cold_proof = select()?.proof().clone();
+        let fingerprint = |plan: &CompilerPlan| plan.spec.action_request()?.action_fingerprint();
+        let cold_key = fingerprint(cold_plan)?;
+        // Execute and retain two successive warm sessions. Neither may lose
+        // the actual external assembly dependency or change result identity.
+        for _ in 0..2 {
+            let (mut unchanged, warm_plan, receipts) =
+                execute_observed_fixture(first, &fixture.store, policy)?;
+            assert!(
+                unchanged.incremental_seed_used(),
+                "unchanged external inputs must permit seed reuse"
+            );
+            assert!(
+                receipts
+                    .last()
+                    .is_some_and(|receipt| receipt.incremental_guard.is_some())
+            );
+            check_incremental_assembly_payload(&unchanged, b"initial-incremental-assembly")?;
+            assert_eq!(cold_key, fingerprint(&warm_plan)?);
+            assert_eq!(
+                baseline.successful_result(),
+                unchanged.successful_result(),
+                "warm result differs from the cold reference"
+            );
+            fixture
+                .rt
+                .block_on(unchanged.retain_incremental(
+                    &fixture.store,
+                    Duration::from_secs(60),
+                    Vec::new(),
+                ))?
+                .context("missing retained warm successor")?;
+            assert_eq!(
+                select()?.proof(),
+                &cold_proof,
+                "warm session must retain the complete cold proof"
+            );
+        }
+        Ok(())
+    }
+
     fn verify_runtime_incremental_input_mutation(dual_role: bool) -> Result<()> {
         let _ = env_logger::builder()
             .is_test(true)
@@ -4680,52 +4748,7 @@ pub fn value() -> u32 { 42 }
             ))?
             .context("missing retained incremental successor")?;
 
-        let select = || {
-            crate::build_runtime::ObservedIncrementalSeed::select(
-                &first.spec,
-                &fixture.store,
-                64 << 20,
-            )?
-            .context("missing retained session proof")
-        };
-        let cold_proof = select()?.proof().clone();
-        let fingerprint = |plan: &CompilerPlan| plan.spec.action_request()?.action_fingerprint();
-        let cold_key = fingerprint(&cold_plan)?;
-        // Execute and retain two successive warm sessions. Neither may lose
-        // the actual external assembly dependency or change result identity.
-        for _ in 0..2 {
-            let (mut unchanged, warm_plan, receipts) =
-                execute_observed_fixture(&first, &fixture.store, &policy)?;
-            assert!(
-                unchanged.incremental_seed_used(),
-                "unchanged external inputs must permit seed reuse"
-            );
-            assert!(
-                receipts
-                    .last()
-                    .is_some_and(|receipt| receipt.incremental_guard.is_some())
-            );
-            check_incremental_assembly_payload(&unchanged, b"initial-incremental-assembly")?;
-            assert_eq!(cold_key, fingerprint(&warm_plan)?);
-            assert_eq!(
-                baseline.successful_result(),
-                unchanged.successful_result(),
-                "warm result differs from the cold reference"
-            );
-            fixture
-                .rt
-                .block_on(unchanged.retain_incremental(
-                    &fixture.store,
-                    Duration::from_secs(60),
-                    Vec::new(),
-                ))?
-                .context("missing retained warm successor")?;
-            assert_eq!(
-                select()?.proof(),
-                &cold_proof,
-                "warm session must retain the complete cold proof"
-            );
-        }
+        verify_warm_incremental_successors(&fixture, &first, &policy, &baseline, &cold_plan)?;
         std::fs::write(&payload, b"changed-incremental-assembly")?;
         let second = plan()?;
         assert_eq!(

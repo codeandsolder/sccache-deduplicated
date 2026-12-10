@@ -485,11 +485,7 @@ impl<C: CallerNamespace> Reconciliation<'_, C> {
                         {
                             // An allocation whose descriptor was already closed
                             // cannot participate in any later descriptor operation.
-                            if let Some(opened) = opened {
-                                RuntimeOverlay::unnamed_file(*opened)
-                            } else {
-                                object
-                            }
+                            opened.map_or(object, RuntimeOverlay::unnamed_file)
                         } else {
                             object
                         }

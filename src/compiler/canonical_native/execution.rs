@@ -62,11 +62,11 @@ impl ExecutionProjection {
             let from = alias.to_str()?;
             for map in &mut self.maps {
                 if let Ok(suffix) = Path::new(&map.physical).strip_prefix(alias) {
-                    map.canonical = logical_root
+                    logical_root
                         .join(suffix)
                         .to_str()?
                         .trim_end_matches('/')
-                        .to_owned();
+                        .clone_into(&mut map.canonical);
                 }
             }
             if !self.maps.iter().any(|map| map.physical == from) {
@@ -441,7 +441,9 @@ fn verify_file_placements<'a>(
         ) {
             ensure!(
                 !(mapped || previous_mapped) || previous == placement,
-                "mapped alias would change source file identity: {previous:?} vs {placement:?}"
+                "mapped alias would change source file identity: {} vs {}",
+                previous.display(),
+                placement.display()
             );
         }
     }

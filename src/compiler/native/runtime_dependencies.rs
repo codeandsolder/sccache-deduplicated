@@ -27,6 +27,26 @@ use std::{
 /// location is deliberately empty at admission and has no caller counterpart.
 pub(in crate::compiler) const TEMP_DIRECTORY: &str = "/tmp/sccache-runtime-temp";
 
+pub(super) fn configure_temp(
+    command: &mut crate::build_runtime::CommandSpec,
+    observes: bool,
+    normalized_environment: bool,
+    rust: bool,
+) {
+    if observes
+        && (normalized_environment
+            || (!rust
+                && command
+                    .environment
+                    .get(b"TMPDIR".as_slice())
+                    .is_some_and(|value| value == b"/tmp")))
+    {
+        command
+            .environment
+            .insert(b"TMPDIR".to_vec(), TEMP_DIRECTORY.as_bytes().to_vec());
+    }
+}
+
 pub(super) fn private_temp(command: &crate::build_runtime::CommandSpec) -> bool {
     command
         .environment
@@ -906,11 +926,9 @@ fn incremental_evidence(
     Ok(digest.finish())
 }
 
-pub(super) fn resolve(
-    plan: &mut CompilerPlan,
-    native: Option<&NativePreparation>,
-    receipt: &RuntimeReceipt,
-) -> Result<DependencyDecision> {
+type ReceiptNamespace = (TreeManifest, BTreeSet<BuildPath>, BTreeSet<TreePath>);
+
+fn receipt_namespace(plan: &CompilerPlan) -> Result<ReceiptNamespace> {
     let (mut root, members) = plan
         .spec
         .root
@@ -932,6 +950,78 @@ pub(super) fn resolve(
         }
         root.validate()?;
     }
+    Ok((root, members, response_entries))
+}
+
+fn reconcile_attempt(
+    namespace: &ManifestNamespace<'_>,
+    capture: &mut Capture<'_>,
+    receipt: &RuntimeReceipt,
+    private_mounts: &BTreeSet<BuildPath>,
+    members: &BTreeSet<BuildPath>,
+    warm: bool,
+) -> Result<Validation> {
+    let prior_usage = (warm && log::log_enabled!(log::Level::Debug)).then(|| {
+        (
+            capture.used_content.clone(),
+            capture.used_metadata.clone(),
+            capture.used_topology.clone(),
+            capture.negative.clone(),
+        )
+    });
+    let validation = reconcile(namespace, capture, receipt, private_mounts, members)?;
+    if let Some((content, metadata, topology, negative)) = prior_usage {
+        for (role, current, previous) in [
+            ("content", &capture.used_content, &content),
+            ("metadata", &capture.used_metadata, &metadata),
+            ("topology", &capture.used_topology, &topology),
+            ("absence", &capture.negative, &negative),
+        ] {
+            debug!(
+                "warm runtime additional {role}: {:?}",
+                current
+                    .difference(previous)
+                    .map(host_path)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    Ok(validation)
+}
+
+fn replay_retained(
+    prior: &RetainedRuntimeProof,
+    current_contexts: &[ContentId],
+    namespace: &ManifestNamespace<'_>,
+    capture: &mut Capture<'_>,
+    private_mounts: &BTreeSet<BuildPath>,
+    members: &BTreeSet<BuildPath>,
+) -> bool {
+    if !current_contexts.is_empty() && current_contexts != prior.link_contexts {
+        return false;
+    }
+    match reconcile(
+        namespace,
+        capture,
+        &prior.proof.replay.receipt,
+        private_mounts,
+        members,
+    ) {
+        Ok(Validation::Verified(_)) => true,
+        Ok(Validation::Retry) => false,
+        Err(error) => {
+            debug!("retained dependency proof changed during execution: {error:#}");
+            false
+        }
+    }
+}
+
+pub(super) fn resolve(
+    plan: &mut CompilerPlan,
+    native: Option<&NativePreparation>,
+    receipt: &RuntimeReceipt,
+) -> Result<DependencyDecision> {
+    let (mut root, members, response_entries) = receipt_namespace(plan)?;
     let namespace = manifest_namespace(plan, &root)?;
     let mut capture = Capture::new(plan);
     let mut private_mounts = BTreeSet::new();
@@ -954,53 +1044,28 @@ pub(super) fn resolve(
             prior.proof.guard == guard,
             "incremental proof changed after preflight"
         );
-        if !plan.runtime_link_contexts.is_empty()
-            && plan.runtime_link_contexts != prior.link_contexts
-        {
-            return Ok(DependencyDecision::RetryCold);
-        }
-        match reconcile(
+        if !replay_retained(
+            prior,
+            &plan.runtime_link_contexts,
             &namespace,
             &mut capture,
-            &prior.proof.replay.receipt,
             &private_mounts,
             &members,
         ) {
-            Ok(Validation::Verified(_)) => Some(prior),
-            Ok(Validation::Retry) => return Ok(DependencyDecision::RetryCold),
-            Err(error) => {
-                debug!("retained dependency proof changed during execution: {error:#}");
-                return Ok(DependencyDecision::RetryCold);
-            }
+            return Ok(DependencyDecision::RetryCold);
         }
+        Some(prior)
     } else {
         None
     };
-    let prior_usage = (retained.is_some() && log::log_enabled!(log::Level::Debug)).then(|| {
-        (
-            capture.used_content.clone(),
-            capture.used_metadata.clone(),
-            capture.used_topology.clone(),
-            capture.negative.clone(),
-        )
-    });
-    let validation = reconcile(&namespace, &mut capture, receipt, &private_mounts, &members)?;
-    if let Some((content, metadata, topology, negative)) = prior_usage {
-        for (role, current, previous) in [
-            ("content", &capture.used_content, &content),
-            ("metadata", &capture.used_metadata, &metadata),
-            ("topology", &capture.used_topology, &topology),
-            ("absence", &capture.negative, &negative),
-        ] {
-            debug!(
-                "warm runtime additional {role}: {:?}",
-                current
-                    .difference(previous)
-                    .map(host_path)
-                    .collect::<Vec<_>>()
-            );
-        }
-    }
+    let validation = reconcile_attempt(
+        &namespace,
+        &mut capture,
+        receipt,
+        &private_mounts,
+        &members,
+        retained.is_some(),
+    )?;
     capture.log(validation);
     if let Validation::Verified(_) = validation {
         capture.recheck()?;

@@ -224,6 +224,7 @@ impl TreeRecipe {
     /// but must preserve the partition of already admitted immutable
     /// inodes. Canonical hardlink names may change when a discovered alias
     /// sorts before an immutable name; compare equivalence, not spelling.
+    #[cfg(any(test, all(unix, feature = "store")))]
     pub(crate) fn validate_immutable_inode_refinement(
         &self,
         packages: &BTreeMap<TreeId, &TreeManifest>,
@@ -615,6 +616,7 @@ impl PreparedComposition {
     }
 }
 
+#[cfg(any(test, all(unix, feature = "store")))]
 fn inode_name<'a>(manifest: &'a TreeManifest, path: &'a TreePath) -> Result<&'a TreePath> {
     Ok(
         match manifest

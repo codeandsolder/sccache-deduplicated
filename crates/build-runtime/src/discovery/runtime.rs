@@ -1163,6 +1163,7 @@ impl Receipt {
             .context("runtime descriptor identity overflow")?;
         data.descriptors
             .insert((metadata.dev(), metadata.ino()), token);
+        drop(data);
         Ok(Some(token))
     }
 
@@ -1272,6 +1273,21 @@ impl Receipt {
         }
     }
 
+    fn anonymous_file(&self, pid: Pid, result: i64, failed: bool) -> Result<()> {
+        if !failed && let Some(opened) = self.register_descriptor(pid, result)? {
+            self.record(RuntimeObservation::AnonymousFile { opened })?;
+        }
+        Ok(())
+    }
+
+    fn unsupported_syscall(number: u64, failed: bool) -> Result<()> {
+        ensure!(
+            failed,
+            "unmodeled runtime filesystem syscall succeeded: {number}"
+        );
+        Ok(())
+    }
+
     pub(super) fn syscall(
         &self,
         pid: Pid,
@@ -1286,18 +1302,10 @@ impl Receipt {
         if call.descriptor_only {
             return Ok(());
         }
-        if matches!(call.kind, CallKind::AnonymousFile) {
-            if !failed && let Some(opened) = self.register_descriptor(pid, result)? {
-                self.record(RuntimeObservation::AnonymousFile { opened })?;
-            }
-            return Ok(());
-        }
-        if let CallKind::Unsupported(number) = call.kind {
-            ensure!(
-                failed,
-                "unmodeled runtime filesystem syscall succeeded: {number}"
-            );
-            return Ok(());
+        match call.kind {
+            CallKind::AnonymousFile => return self.anonymous_file(pid, result, failed),
+            CallKind::Unsupported(number) => return Self::unsupported_syscall(number, failed),
+            _ => {}
         }
         let Some(path) = Self::syscall_operand(&pending, result, failed)? else {
             return Ok(());

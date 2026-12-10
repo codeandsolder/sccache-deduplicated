@@ -2559,6 +2559,31 @@ printf 'complete' > /out/nested/object"#,
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+fn descriptor_fixture(dir: &Path) -> Result<PathBuf> {
+    let source = dir.join("descriptor.c");
+    let helper = dir.join("descriptor");
+    fs::write(
+        &source,
+        include_bytes!("../../tests/fixtures/descriptor_alias.c"),
+    )?;
+    let build = Command::new("/usr/bin/gcc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&helper)
+        .output()?;
+    ensure!(
+        build.status.success(),
+        "descriptor fixture compiler: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    Ok(helper)
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 #[ignore = "requires Linux Bubblewrap, ptrace, GCC and ldd"]
 fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
@@ -2588,22 +2613,7 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
         }
     }
     let dir = tempfile::tempdir()?;
-    let source = dir.path().join("descriptor.c");
-    let helper = dir.path().join("descriptor");
-    fs::write(
-        &source,
-        include_bytes!("../../tests/fixtures/descriptor_alias.c"),
-    )?;
-    let build = Command::new("/usr/bin/gcc")
-        .arg(&source)
-        .arg("-o")
-        .arg(&helper)
-        .output()?;
-    ensure!(
-        build.status.success(),
-        "descriptor fixture compiler: {}",
-        String::from_utf8_lossy(&build.stderr)
-    );
+    let helper = descriptor_fixture(dir.path())?;
     let store = NativeStore::open(&dir.path().join("store"))?;
     let helper_name = helper.to_str().context("fixture path is not UTF-8")?;
     let base = shell_root_with_tools(&store, &[helper_name])?;
