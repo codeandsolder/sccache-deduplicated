@@ -329,10 +329,21 @@ impl DependencyResolution {
                     "cold retry requires a restored session and an unchanged attempt root"
                 );
             }
-            (DependencyRequest::Runtime(_), DependencyDecision::Verified { .. }) => {
+            (
+                DependencyRequest::Runtime(receipt),
+                DependencyDecision::Verified {
+                    incremental_guard, ..
+                },
+            ) => {
                 ensure!(
                     &self.root == previous && self.root.id == attempt_root,
                     "runtime approval requires one unchanged immutable attempt root"
+                );
+                ensure!(
+                    receipt
+                        .incremental_guard
+                        .is_none_or(|guard| guard == *incremental_guard),
+                    "runtime approval cannot change a restored incremental proof"
                 );
             }
             _ => anyhow::bail!("dependency decision does not match the observed request"),

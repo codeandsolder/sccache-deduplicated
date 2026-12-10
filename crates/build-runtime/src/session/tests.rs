@@ -3931,6 +3931,22 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
         decision: DependencyDecision::RetryCold,
     };
     resolution.validate(&demand(receipt.clone()), &root, root.id)?;
+    let guard = receipt.incremental_guard.context("missing proof")?;
+    for (proof, valid) in [(guard, true), (ContentId::of(b"different proof"), false)] {
+        let approval = DependencyResolution {
+            root: root.clone(),
+            decision: DependencyDecision::Verified {
+                evidence: ContentId::of(b"verified result"),
+                incremental_guard: proof,
+            },
+        };
+        assert_eq!(
+            approval
+                .validate(&demand(receipt.clone()), &root, root.id)
+                .is_ok(),
+            valid
+        );
+    }
     receipt.incremental_guard = None;
     assert!(
         resolution

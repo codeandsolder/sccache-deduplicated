@@ -1446,7 +1446,6 @@ struct CompilerPlan {
     runtime_link_contexts: Vec<ContentId>,
     runtime_private_outputs: BTreeSet<BuildPath>,
     runtime_projected_dirs: BTreeSet<BuildPath>,
-    incremental_tracked_files: BTreeSet<BuildPath>,
     runtime_private_roots: BTreeSet<BuildPath>,
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
@@ -2236,7 +2235,6 @@ impl CompilerPlan {
             source_prefix_maps,
             verified_tree,
             compiler_projected_dirs,
-            compiler_tracked_files,
         } = inputs;
         let inputs = prepare_verified_inputs(mapped, native, verified_tree)?;
         let (toolchain, additional_identity, toolchain_coordinates) = {
@@ -2310,7 +2308,6 @@ impl CompilerPlan {
             runtime_link_contexts: Vec::new(),
             runtime_private_outputs: BTreeSet::new(),
             runtime_projected_dirs: compiler_projected_dirs,
-            incremental_tracked_files: compiler_tracked_files,
             runtime_private_roots: BTreeSet::new(),
             spec,
             inputs,
@@ -4513,6 +4510,17 @@ void payload(void) {
     #[test]
     #[ignore = "requires nightly Rust and Linux Bubblewrap"]
     fn native_runtime_incremental_external_input_mutation() -> Result<()> {
+        verify_runtime_incremental_input_mutation(false)
+    }
+
+    #[test]
+    #[ignore = "requires nightly Rust and Linux Bubblewrap"]
+    fn native_runtime_incremental_dual_role_input_mutation() -> Result<()> {
+        verify_runtime_incremental_input_mutation(true)
+    }
+
+    fn verify_runtime_incremental_input_mutation(dual_role: bool) -> Result<()> {
+        use object::{Object, ObjectSection};
         let rustc = fixture_rustc()?;
         let fixture = CompilerPlanFixture::new()?;
         let cwd = tempfile::tempdir_in(fixture.root.path())?;
@@ -4522,29 +4530,48 @@ void payload(void) {
         let args = incremental_fixture_arguments(false);
         let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
         let source = r#"
-core::arch::global_asm!(concat!(".pushsection .rodata\n", ".incbin \"payload.bin\"\n", ".popsection"));
+core::arch::global_asm!(concat!(".pushsection .sccache_payload,\"a\"\n", ".incbin \"payload.bin\"\n", ".popsection"));
 pub fn value() -> u32 { 42 }
 "#;
+        let source = if dual_role {
+            format!("{source}\npub static FRONTEND: &[u8] = include_bytes!(\"payload.bin\");\n")
+        } else {
+            source.to_owned()
+        };
         let plan = || {
-            incremental_fixture_plan(&fixture, &cwd, &rustc, &args, &environment, source, false)
+            incremental_fixture_plan(&fixture, &cwd, &rustc, &args, &environment, &source, false)
                 .map(|(plan, _)| plan)
         };
-        let check_payload =
-            |result: &crate::build_runtime::CapturedExecution, expected: &[u8]| -> Result<()> {
-                let manifest = result
-                    .successful_result()
-                    .context("missing incremental archive")?;
-                for output in manifest.outputs.values() {
-                    if let Artifact::File { blob, .. } = output {
-                        let mut bytes = Vec::new();
-                        result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
-                        if bytes.windows(expected.len()).any(|part| part == expected) {
+        let check_payload = |result: &crate::build_runtime::CapturedExecution,
+                             expected: &[u8]|
+         -> Result<()> {
+            let manifest = result
+                .successful_result()
+                .context("missing incremental archive")?;
+            for output in manifest.outputs.values() {
+                if let Artifact::File { blob, .. } = output {
+                    let mut bytes = Vec::new();
+                    result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+                    // Inspect the assembler-produced section, not the Rust
+                    // include_bytes! copy of the same payload.
+                    let Ok(archive) = object::read::archive::ArchiveFile::parse(bytes.as_slice())
+                    else {
+                        continue;
+                    };
+                    for member in archive.members() {
+                        let member = member?;
+                        let Ok(object) = object::File::parse(member.data(bytes.as_slice())?) else {
+                            continue;
+                        };
+                        if let Some(section) = object.section_by_name(".sccache_payload") {
+                            assert_eq!(section.data()?, expected, "stale assembler work product");
                             return Ok(());
                         }
                     }
                 }
-                anyhow::bail!("incremental output omitted the actual assembly payload")
-            };
+            }
+            anyhow::bail!("incremental output omitted the actual assembly payload")
+        };
         std::fs::write(&payload, b"initial-incremental-assembly")?;
         let first = plan()?;
         let mut baseline = execute_fixture_plan(&first, &fixture.store, &cwd)?;

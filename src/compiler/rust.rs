@@ -249,8 +249,6 @@ pub struct RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     standalone_source_projection: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    incremental_tracked_files: BTreeSet<PathBuf>,
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     projected_dependency_dirs: BTreeSet<PathBuf>,
     stdin: Option<Arc<[u8]>>,
     exact_outputs: bool,
@@ -5404,19 +5402,6 @@ where
                         && self.parsed_args.link_mode != RustLinkMode::Whole,
                 ),
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                incremental_tracked_files: if binary_dependencies
-                    && !opaque
-                    && !custom_backend
-                    && !is_clippy_driver(&self.executable)
-                {
-                    dep_info_rules(&dep_info_text)?
-                        .source_paths(&cwd)
-                        .into_iter()
-                        .collect()
-                } else {
-                    BTreeSet::new()
-                },
-                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 projected_dependency_dirs: if binary_dependencies
                     && !opaque
                     && !needs_native_libraries
@@ -5679,7 +5664,6 @@ impl Compilation for RustCompilation {
             inputs,
             generated_files,
             crate_link_paths,
-            incremental_tracked_files,
             projected_dependency_dirs,
             clippy_policy_dirs,
             observed_dirs,
@@ -5733,7 +5717,6 @@ impl Compilation for RustCompilation {
             });
         let inputs_packager = RustInputsPackager {
             input_dirs,
-            incremental_tracked_files,
             projected_dependency_dirs,
 
             inputs,
@@ -5890,7 +5873,6 @@ fn rust_input_directories(
 pub(super) struct RustInputsPackager {
     input_dirs: Vec<PathBuf>,
     projected_dependency_dirs: BTreeSet<PathBuf>,
-    incremental_tracked_files: BTreeSet<PathBuf>,
 
     inputs: Vec<PathBuf>,
     codegen_only: std::collections::BTreeSet<PathBuf>,
@@ -5942,7 +5924,6 @@ inputs = ["wayland.xml"]
 
     let packager = RustInputsPackager {
         projected_dependency_dirs: BTreeSet::new(),
-        incremental_tracked_files: BTreeSet::new(),
         codegen_only: std::collections::BTreeSet::new(),
         link_metadata: std::collections::BTreeSet::new(),
         link_archives: std::collections::BTreeSet::new(),
@@ -5996,7 +5977,6 @@ fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result
         transformer.add_root_mapping(policy.clone(), "/clippy-config");
         let packager = RustInputsPackager {
             projected_dependency_dirs: BTreeSet::new(),
-            incremental_tracked_files: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
             link_archives: std::collections::BTreeSet::new(),
@@ -6243,7 +6223,6 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     transformer.add_root_mapping(source, "/work");
     let packager = RustInputsPackager {
         projected_dependency_dirs: BTreeSet::new(),
-        incremental_tracked_files: BTreeSet::new(),
         codegen_only: std::collections::BTreeSet::new(),
         link_metadata: std::collections::BTreeSet::new(),
         link_archives: std::collections::BTreeSet::new(),
@@ -6312,7 +6291,6 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         transformer.add_root_mapping(generated, "/intermediate");
         let packager = RustInputsPackager {
             projected_dependency_dirs: BTreeSet::new(),
-            incremental_tracked_files: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
             link_archives: std::collections::BTreeSet::new(),
@@ -6387,7 +6365,6 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
         let transformer = dist::PathTransformer::new();
         let packager = RustInputsPackager {
             projected_dependency_dirs: BTreeSet::new(),
-            incremental_tracked_files: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
             link_archives: std::collections::BTreeSet::new(),
@@ -6434,7 +6411,6 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
     let capture = || -> Result<_> {
         let packager = RustInputsPackager {
             projected_dependency_dirs: BTreeSet::new(),
-            incremental_tracked_files: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
             link_archives: std::collections::BTreeSet::new(),
@@ -6479,7 +6455,6 @@ impl RustInputsPackager {
             path_transformer,
             input_dirs,
             projected_dependency_dirs,
-            incremental_tracked_files,
             ..
         } = self;
         let mut plan = pkg::CompilerInputs::new(path_transformer);
@@ -6520,9 +6495,6 @@ impl RustInputsPackager {
                     |resolved| generated_files.get(resolved).cloned(),
                     role,
                 )?;
-                if incremental_tracked_files.contains(&input_path) {
-                    plan.compiler_tracked_file(&input_path)?;
-                }
             }
         }
         for directory in input_dirs {
@@ -10181,8 +10153,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 projected_dependency_dirs: BTreeSet::new(),
-                #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                incremental_tracked_files: BTreeSet::new(),
                 stdin: None,
                 exact_outputs: false,
                 #[cfg(feature = "dist-client")]
@@ -10484,8 +10454,6 @@ const _: () = {{
             result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             projected_dependency_dirs: BTreeSet::new(),
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            incremental_tracked_files: BTreeSet::new(),
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
@@ -10779,8 +10747,6 @@ const _: () = {{
             result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             projected_dependency_dirs: BTreeSet::new(),
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            incremental_tracked_files: BTreeSet::new(),
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
@@ -10875,8 +10841,6 @@ const _: () = {{
             result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             projected_dependency_dirs: BTreeSet::new(),
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            incremental_tracked_files: BTreeSet::new(),
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]

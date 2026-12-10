@@ -49,6 +49,7 @@ case "$tier" in
       execution::tests::process_aliases_resolve_through_caller_symlinks_without_importing_procfs
       compiler::native::tests::native_substituted_assembler_observation_replays_and_invalidates
       compiler::native::tests::native_runtime_incremental_external_input_mutation
+      compiler::native::tests::native_runtime_incremental_dual_role_input_mutation
       compiler::native::link_inputs::closure::tests::bfd_records_skipped_incompatible_candidates
       compiler::native::link_inputs::closure::tests::bfd_skips_wrong_format_script_without_opening_its_children
       compiler::native::link_inputs::closure::tests::thin_archive_references_are_part_of_the_closure

@@ -868,34 +868,22 @@ fn runtime_evidence(
     Ok(digest.finish())
 }
 
-/// Rustc owns the dependency graph for its explicitly reported compiler
-/// inputs. It cannot certify arbitrary filesystem operations performed by
-/// assembler codegen or compiler extensions. Require the exact external
-/// proof to agree across the retained and current sessions; if a warm
-/// compiler omits an old external read, the differing proof forces cold
-/// execution instead of approving stale work products.
+/// A dep-info entry describes a compiler input, not every use of that
+/// input by a reused work product. In particular the assembler can consume
+/// an ordinary Rust source dependency independently. Until the compiler can
+/// provide a work-product-level dependency proof, bind a retained observed
+/// session to the complete verified action, including its command context.
 fn incremental_evidence(
-    plan: &CompilerPlan,
-    root: &TreeManifest,
-    content: &BTreeSet<BuildPath>,
-    metadata: &BTreeSet<BuildPath>,
-    topology: &BTreeSet<BuildPath>,
-    negative: crate::build_runtime::ContentId,
+    spec: &ExecutionSpec,
+    evidence: crate::build_runtime::ContentId,
 ) -> Result<crate::build_runtime::ContentId> {
-    let external = |paths: &BTreeSet<BuildPath>| {
-        paths
-            .difference(&plan.incremental_tracked_files)
-            .cloned()
-            .collect()
-    };
-    runtime_evidence(
-        root,
-        &external(content),
-        &external(metadata),
-        topology,
-        negative,
-        &plan.runtime_link_contexts,
-    )
+    let mut resolved = spec.clone();
+    resolved.resolve_dependencies(Some(evidence))?;
+    let key = resolved.action_request()?.action_fingerprint()?.key()?;
+    let mut digest = crate::util::CompilerKeyHasher::new();
+    digest.delimiter(b"native-observed-incremental-approval-v2");
+    digest.update(&key.0);
+    Ok(digest.finish())
 }
 
 pub(super) fn resolve(
@@ -958,18 +946,6 @@ pub(super) fn resolve(
         for path in &response_entries {
             root.entries.remove(path);
         }
-        let incremental_guard = if plan.spec.rust_incremental_family()?.is_some() {
-            Some(incremental_evidence(
-                plan,
-                &root,
-                &used_content,
-                &used_metadata,
-                &used_topology,
-                evidence,
-            )?)
-        } else {
-            None
-        };
         let evidence = runtime_evidence(
             &root,
             &used_content,
@@ -978,13 +954,17 @@ pub(super) fn resolve(
             evidence,
             &plan.runtime_link_contexts,
         )?;
-        let incremental_guard = incremental_guard.unwrap_or(evidence);
         // Metadata observations require the actual file attributes on the
         // next attempt, not a zero-size directory membership marker.
         used_content.extend(used_metadata);
         if refine(plan, &root, used_content, used_topology)? {
             return Ok(DependencyDecision::Retry);
         }
+        let incremental_guard = if plan.spec.rust_incremental_family()?.is_some() {
+            incremental_evidence(&plan.spec, evidence)?
+        } else {
+            evidence
+        };
         if receipt
             .incremental_guard
             .is_some_and(|previous| previous != incremental_guard)
