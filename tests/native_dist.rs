@@ -4870,6 +4870,67 @@ pub fn count_names(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
+fn native_runtime_rust_global_assembly_dependency() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("probe.rs"), br#"
+macro_rules! embed {
+    ($name:literal) => {
+        core::arch::global_asm!(concat!(".pushsection .rodata\n.global payload\npayload:\n.incbin \"", $name, "\"\n.popsection"));
+    };
+}
+embed!("payload.bin");
+pub fn value() -> u32 { 42 }
+"#)?;
+        let payload = cwd.join("payload.bin");
+        fs::write(&payload, b"rust-global-asm-original")?;
+        let args = [
+            "--crate-name",
+            "probe",
+            "--crate-type=rlib",
+            "--edition=2024",
+            "--emit=link",
+            "probe.rs",
+        ];
+        let compile = |expected: &[u8], refresh: bool| -> Result<(String, String)> {
+            let output = fixture.run_configured(&fixture.rustc, &args, None, |command| {
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            })?;
+            let artifact = cwd.join("libprobe.rlib");
+            assert!(
+                fs::read(&artifact)?
+                    .windows(expected.len())
+                    .any(|part| part == expected)
+            );
+            fs::remove_file(artifact)?;
+            action_report(&output)
+        };
+        let (key, origin) = compile(b"rust-global-asm-original", false)?;
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            compile(b"rust-global-asm-original", false)?,
+            (key.clone(), "hit".into())
+        );
+        assert_eq!(
+            compile(b"rust-global-asm-original", true)?,
+            (key.clone(), "worker".into())
+        );
+        fs::write(&payload, b"rust-global-asm-modified")?;
+        let (changed, origin) = compile(b"rust-global-asm-modified", false)?;
+        assert_ne!(key, changed);
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            compile(b"rust-global-asm-modified", false)?,
+            (changed, "hit".into())
+        );
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_runtime_dependency_publication_and_replay() -> Result<()> {
     direct_compiler_fixture(None, |fixture| {

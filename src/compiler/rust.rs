@@ -5359,10 +5359,14 @@ where
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 result_policy: super::packaging::RustResultPolicy::new(
-                    needs_native_libraries
-                        || !archive_requests.is_empty()
+                    // A no-codegen query cannot prove the external closure
+                    // of assembly or a backend that selects native files.
+                    self.parsed_args
+                        .emit
+                        .iter()
+                        .any(|kind| !matches!(kind.as_str(), "metadata" | "dep-info"))
                         || opaque
-                        || self.parsed_args.link_mode != RustLinkMode::None,
+                        || custom_backend,
                     !self.parsed_args.exact_outputs,
                     !needs_native_libraries
                         && archive_requests.is_empty()
