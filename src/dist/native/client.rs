@@ -17,10 +17,9 @@ use anyhow::{Context, Result, bail, ensure};
 use futures::{StreamExt as _, stream::FuturesUnordered};
 mod input_recovery;
 mod input_sources;
-mod staged_file;
+use crate::output_staging::{StageDirectories, StagedFile};
 use input_recovery::{DemandAttempt, InputFailure, InputRecovery, rejected_source};
 use input_sources::InputSources;
-use staged_file::{StageDirectories, StagedFile};
 
 #[cfg(test)]
 use super::copy_verified;
