@@ -78,6 +78,27 @@ impl LinkProbe {
         }
         Ok(())
     }
+
+    fn validate_consistency(
+        &self,
+        snapshot: Option<&LinkResponseSnapshot>,
+        prior: &BTreeMap<LinkProbe, Option<LinkResponseSnapshot>>,
+    ) -> Result<()> {
+        let other = Self {
+            path: self.path.clone(),
+            kind: match self.kind {
+                LinkProbeKind::Contents => LinkProbeKind::RegularFile,
+                LinkProbeKind::RegularFile => LinkProbeKind::Contents,
+            },
+        };
+        if let Some(previous) = prior.get(&other) {
+            ensure!(
+                snapshot.map(|file| &file.resolved) == previous.as_ref().map(|file| &file.resolved),
+                "linker operand changed between probe kinds"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Actual resolved pathname and optional bytes of a file in the paused
@@ -101,6 +122,7 @@ impl LinkResponse {
         ensure!(!self.snapshots.is_empty(), "empty linker response batch");
         for (probe, snapshot) in &self.snapshots {
             probe.validate_snapshot(snapshot.as_ref())?;
+            probe.validate_consistency(snapshot.as_ref(), &self.snapshots)?;
         }
         Ok(())
     }
@@ -131,7 +153,8 @@ impl LinkRequest {
     /// Retain a complete probe batch without replacing earlier observations.
     ///
     /// # Errors
-    /// An answer belongs to another invocation or repeats a pathname.
+    /// An answer belongs to another invocation, repeats a probe, or conflicts
+    /// with a previously observed resolution.
     pub fn append_response(&mut self, response: LinkResponse) -> Result<()> {
         response.validate()?;
         ensure!(
@@ -145,6 +168,9 @@ impl LinkRequest {
                 .all(|probe| !self.snapshots.contains_key(probe)),
             "repeated linker response snapshot"
         );
+        for (probe, snapshot) in &response.snapshots {
+            probe.validate_consistency(snapshot.as_ref(), &self.snapshots)?;
+        }
         self.snapshots.extend(response.snapshots);
         Ok(())
     }
@@ -167,6 +193,7 @@ impl LinkRequest {
         );
         for (probe, snapshot) in &self.snapshots {
             probe.validate_snapshot(snapshot.as_ref())?;
+            probe.validate_consistency(snapshot.as_ref(), &self.snapshots)?;
         }
         for (path, resolved) in &self.existing_paths {
             ensure!(
@@ -815,4 +842,79 @@ pub struct DependencySupply {
     pub sequence: u32,
     pub resolution: DependencyResolution,
     pub manifests: BTreeMap<TreeId, TreeManifest>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linker_probe_kinds_agree_on_presence_and_resolution() -> Result<()> {
+        let mut request = LinkRequest {
+            arguments: vec![b"@generated.rsp".to_vec()],
+            cwd: BuildPath::new(b"/work".to_vec())?,
+            environment: BTreeMap::new(),
+            responses: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
+            existing_paths: BTreeMap::new(),
+        };
+        let path = ObservedPath::new(b"/work/generated.rsp".to_vec())?;
+        let regular = LinkProbe {
+            path: path.clone(),
+            kind: LinkProbeKind::RegularFile,
+        };
+        let contents = LinkProbe {
+            path,
+            kind: LinkProbeKind::Contents,
+        };
+        let resolved = BuildPath::new(b"/tmp/generated.rsp".to_vec())?;
+        let invocation = request.invocation_id()?;
+        request.append_response(LinkResponse {
+            invocation,
+            snapshots: BTreeMap::from([(
+                regular.clone(),
+                Some(LinkResponseSnapshot {
+                    resolved: resolved.clone(),
+                    bytes: None,
+                }),
+            )]),
+        })?;
+        let wrong = Some(LinkResponseSnapshot {
+            resolved: BuildPath::new(b"/tmp/replaced.rsp".to_vec())?,
+            bytes: Some(b"new.o".to_vec()),
+        });
+        let correct = Some(LinkResponseSnapshot {
+            resolved,
+            bytes: Some(b"generated.o".to_vec()),
+        });
+        for conflicting in [None, wrong] {
+            let previous = request.clone();
+            assert!(
+                request
+                    .append_response(LinkResponse {
+                        invocation,
+                        snapshots: BTreeMap::from([(contents.clone(), conflicting)]),
+                    })
+                    .is_err()
+            );
+            assert_eq!(
+                request, previous,
+                "rejected snapshot changed the active request"
+            );
+        }
+        request.append_response(LinkResponse {
+            invocation,
+            snapshots: BTreeMap::from([(contents.clone(), correct.clone())]),
+        })?;
+        request.validate()?;
+
+        let contradictory = LinkResponse {
+            invocation,
+            snapshots: BTreeMap::from([(regular.clone(), None), (contents.clone(), correct)]),
+        };
+        assert!(contradictory.validate().is_err());
+        request.snapshots.insert(regular, None);
+        assert!(request.validate().is_err());
+        Ok(())
+    }
 }
