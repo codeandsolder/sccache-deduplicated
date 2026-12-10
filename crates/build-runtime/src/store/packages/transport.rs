@@ -50,6 +50,11 @@ impl NativeStore {
                     if excluded.contains(&key) {
                         continue;
                     }
+                    // Bound expensive archive validation as well as the
+                    // number of advertised candidates, including misses.
+                    if bounded && candidates.len() + excluded.len() >= MAX_CATALOG_CANDIDATES {
+                        return Ok(PackageCatalog::default());
+                    }
                     let record = packages.get(&key.0)?.context("missing indexed package")?;
                     let record: PackageRecord = encoding().deserialize(record.value())?;
                     let locations = super::index::load_origins(&origins, key)?;
@@ -69,9 +74,6 @@ impl NativeStore {
                         if archive.is_none() && locations.is_empty() {
                             excluded.insert(key);
                             continue;
-                        }
-                        if bounded && candidates.len() >= MAX_CATALOG_CANDIDATES {
-                            return Ok(PackageCatalog::default());
                         }
                         candidates.insert(
                             key,
@@ -144,6 +146,7 @@ impl NativeStore {
             if self.inner.open_reference_if_present(blob)?.is_none() {
                 continue;
             }
+            self.record_indexed_usage(crate::store::space::UsageRoot::Tree(record.tree))?;
             for id in candidate.covers {
                 remaining.remove(&id);
             }
@@ -331,6 +334,28 @@ mod tests {
         assert_eq!(offers[0].package.source, source);
         assert_eq!(offers[0].route, PackageRoute::Origin(location));
         verify_retained_upgrade(&store, source, policy, &original, blob, tree)?;
+        let archive = store.plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?;
+        assert_eq!(archive.len(), 1);
+        let reference = archive[0].archive().blob;
+        drop(archive);
+        std::fs::remove_file(
+            store
+                .inner
+                .physical_blob_path(reference.id, crate::BlobEncoding::Raw),
+        )?;
+        let catalog = store.package_catalog(&[blob])?;
+        let candidate = catalog
+            .candidates
+            .values()
+            .next()
+            .context("missing surviving upstream route")?;
+        assert!(candidate.archive.is_none());
+        assert_eq!(candidate.origins, store.package_origins(&package)?);
+        assert!(
+            store
+                .plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?
+                .is_empty()
+        );
         assert_eq!(store.evict_tree(tree)?, crate::Eviction::Pinned);
         drop(package);
         assert!(matches!(
