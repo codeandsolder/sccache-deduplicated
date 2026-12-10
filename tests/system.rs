@@ -2425,51 +2425,7 @@ fn verify_prefix_map_dialects(fixture: &mut WarmDistFixture) -> anyhow::Result<(
             "/mapped=target",
         ),
     ] {
-        let compiler = which(name)?;
-        zero_stats();
-        let mut objects = Vec::new();
-        for (index, checkout) in checkouts.iter().enumerate() {
-            let cwd = case.root.path().join(name).join(checkout);
-            fs::create_dir_all(&cwd)?;
-            let source = cwd.join("unit.c");
-            fs::write(
-                &source,
-                "const char *name = __FILE__; const char *builtin = __builtin_FILE(); int f(void) { return 7; }\n",
-            )?;
-            let mut command = sccache_command();
-            command
-                .arg(&compiler)
-                .current_dir(&cwd)
-                .arg(format!("-fmacro-prefix-map={}={mapped}", cwd.display()))
-                .args(["-g", "-c"])
-                .arg(&source)
-                .args(["-o", "unit.o"]);
-            if index == 2 {
-                command.env("SCCACHE_RECACHE", "1");
-            }
-            command.assert().success();
-            let object = fs::read(cwd.join("unit.o"))?;
-            let expected = format!("{mapped}/unit.c");
-            assert!(
-                object
-                    .windows(expected.len())
-                    .any(|bytes| bytes == expected.as_bytes())
-            );
-            assert!(
-                !object
-                    .windows(cwd.as_os_str().as_encoded_bytes().len())
-                    .any(|bytes| bytes == cwd.as_os_str().as_encoded_bytes())
-            );
-            objects.push(object);
-            if index == 1 {
-                get_stats(|info| {
-                    assert_eq!(1, info.stats.cache_misses.all());
-                    assert_eq!(1, info.stats.cache_hits.all());
-                });
-            }
-        }
-        assert_eq!(objects[0], objects[1]);
-        assert_eq!(objects[0], objects[2]);
+        verify_prefix_map_reuse(case.root.path(), name, &checkouts, mapped)?;
     }
     // GCC delegates assembly debug maps to GNU as: this is the first
     // equals delimiter even though the same driver uses the last for C.
@@ -2495,6 +2451,77 @@ fn verify_prefix_map_dialects(fixture: &mut WarmDistFixture) -> anyhow::Result<(
             .any(|bytes| bytes == expected)
     );
     Ok(())
+}
+
+fn verify_prefix_map_reuse(
+    root: &Path,
+    name: &str,
+    checkouts: &[&str],
+    mapped: &str,
+) -> anyhow::Result<()> {
+    let compiler = which(name)?;
+    zero_stats();
+    let mut objects = Vec::new();
+    for (index, checkout) in checkouts.iter().enumerate() {
+        let cwd = root.join(name).join(checkout);
+        fs::create_dir_all(&cwd)?;
+        let source = cwd.join("unit.c");
+        fs::write(
+            &source,
+            "const char *name = __FILE__; const char *builtin = __builtin_FILE(); int f(void) { return 7; }\n",
+        )?;
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(&cwd)
+            .arg(format!("-fmacro-prefix-map={}={mapped}", cwd.display()))
+            .args(["-g", "-c"])
+            .arg(&source)
+            .args(["-o", "unit.o"]);
+        if index == 2 {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        let object = fs::read(cwd.join("unit.o"))?;
+        let expected = format!("{mapped}/unit.c");
+        assert!(
+            object
+                .windows(expected.len())
+                .any(|bytes| bytes == expected.as_bytes())
+        );
+        assert!(
+            !object
+                .windows(cwd.as_os_str().as_encoded_bytes().len())
+                .any(|bytes| bytes == cwd.as_os_str().as_encoded_bytes())
+        );
+        objects.push(object);
+        if index == 1 {
+            get_stats(|info| {
+                assert_eq!(1, info.stats.cache_misses.all());
+                assert_eq!(1, info.stats.cache_hits.all());
+            });
+        }
+    }
+    assert_eq!(objects[0], objects[1]);
+    assert_eq!(objects[0], objects[2]);
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_escaped_prefix_maps() -> anyhow::Result<()> {
+    run_warm_regressions(&[("escaped compiler filename coordinates", |fixture| {
+        let case = fixture.case()?;
+        for name in ["gcc", "clang"] {
+            verify_prefix_map_reuse(
+                case.root.path(),
+                name,
+                &["quote\"one", "backslash\\two", "tab\tthree"],
+                "/escaped-mapped",
+            )?;
+        }
+        Ok(())
+    })])
 }
 
 fn verify_unmapped_builtin_file(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {

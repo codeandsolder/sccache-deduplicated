@@ -2,8 +2,8 @@
 //! than pretending serialized compiler state has already remapped filenames.
 use super::CCompilerKind;
 use super::{
-    NativeSourcePaths, PrefixMap, PreprocessedAnalysis, prefix_map_operands, prefix_map_text,
-    rewrite_linemarkers,
+    MarkerName, NativeSourcePaths, PrefixMap, PreprocessedAnalysis, gcc_working_directory_marker,
+    prefix_map_operands, prefix_map_text, rewrite_linemarkers,
 };
 use crate::build_runtime::TreeId;
 use crate::compiler::{NativeCommand, args::ArgsIter, clang, gcc};
@@ -219,7 +219,7 @@ impl ExecutionProjection {
         };
         let mut matches = check(physical_cwd.as_os_str().as_encoded_bytes(), false);
         rewrite_linemarkers(original, |name| {
-            matches &= check(name, true);
+            matches &= MarkerName::parse(name).is_some_and(|marker| check(&marker.decoded, true));
             None
         });
         matches
@@ -249,19 +249,15 @@ impl ExecutionProjection {
     /// absolute path outside the projected build namespace. Never treat a
     /// source coordinate as debug-only merely because prefix maps exist.
     pub(in crate::compiler) fn gcov_source_names_match(&self, bytes: &[u8], cwd: &Path) -> bool {
-        let cwd_marker = bytes.split(|byte| *byte == b'\n').nth(1).and_then(|line| {
-            let (start, end) = super::linemarker_filename(line)?;
-            let name = &line[start..end];
-            (line.starts_with(b"# 1 \"")
-                && name.strip_suffix(b"//") == Some(cwd.as_os_str().as_encoded_bytes()))
-            .then_some(name)
-        });
+        let cwd_marker = gcc_working_directory_marker(bytes, cwd);
         let mut unchanged = true;
         rewrite_linemarkers(bytes, |name| {
             if !cwd_marker.is_some_and(|marker| std::ptr::eq(marker, name)) {
-                unchanged &= self.maps.iter().all(|map| {
-                    !name.starts_with(map.physical.as_bytes())
-                        && !name.starts_with(map.canonical.as_bytes())
+                unchanged &= MarkerName::parse(name).is_some_and(|marker| {
+                    self.maps.iter().all(|map| {
+                        !marker.decoded.starts_with(map.physical.as_bytes())
+                            && !marker.decoded.starts_with(map.canonical.as_bytes())
+                    })
                 });
             }
             None
