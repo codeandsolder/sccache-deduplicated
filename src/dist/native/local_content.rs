@@ -99,7 +99,7 @@ impl LocalContent {
             (u128::from(bytes) * 1_000_000_000 / duration.as_nanos()).clamp(1, 1_000_000_000_000),
         )
         .unwrap_or(1_000_000_000_000);
-        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
             Some(if old == 0 {
                 rate
             } else {

@@ -842,11 +842,10 @@ impl NativeCacheClient {
             .filter(|id| !existing.contains(id))
             .collect::<std::collections::BTreeSet<_>>();
         for id in added {
-            let cached = store.lookup_resident_tree(id)?;
             let (lease, hit) = self
                 .acquire_worker_input(
                     ticket,
-                    (id, cached),
+                    (id, None),
                     store,
                     delivery,
                     (deadline, check),
