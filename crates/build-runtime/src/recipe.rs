@@ -196,7 +196,7 @@ impl TreeRecipe {
                 };
                 if layer.membership_only && !matches!(entry, TreeEntry::Directory(_)) {
                     ensure!(
-                        matches!(&entry, TreeEntry::File { blob, metadata } if blob.size == 0 && blob.id == ContentId::of(b"") && metadata.mode == 0),
+                        matches!(&entry, TreeEntry::File { blob, metadata } if blob.size == 0 && blob.id == ContentId::of(b"") && *metadata == TreeMetadata::MEMBERSHIP_FILE),
                         "invalid directory membership placeholder"
                     );
                     if let Some(existing) = output.entries.get(path) {
@@ -863,7 +863,7 @@ mod tests {
                 )]),
             })
         };
-        let membership = manifest(b"", 0)?;
+        let membership = manifest(b"", TreeMetadata::MEMBERSHIP_FILE.mode)?;
         let actual = manifest(b"real", 0o644)?;
         let changed = manifest(b"new!", 0o644)?;
         let (member_id, actual_id, changed_id) = (membership.id()?, actual.id()?, changed.id()?);

@@ -427,14 +427,8 @@ impl CallerNamespace for Capture<'_> {
             }
         ) {
             let destination = TreePath::new(path.as_bytes()[1..].to_vec())?;
-            self.members.add_bytes(
-                destination,
-                Vec::new(),
-                TreeMetadata {
-                    mode: 0,
-                    modified: TreeMetadata::COMPILER_DIRECTORY.modified,
-                },
-            )?;
+            self.members
+                .add_bytes(destination, Vec::new(), TreeMetadata::MEMBERSHIP_FILE)?;
             self.witnesses.insert(path.clone(), candidate);
             Ok(CallerEntry::Present(PathKind::File))
         } else {

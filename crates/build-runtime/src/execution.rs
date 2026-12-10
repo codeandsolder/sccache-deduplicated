@@ -969,12 +969,13 @@ fn drain_link_requests(
     relay: &mut link_relay::LinkRelay,
     progress: &mut Checkpoint<'_>,
     resolve: &mut dyn FnMut(&LinkRequest, &mut Checkpoint<'_>) -> Result<LinkReply>,
+    created: &mut dyn FnMut(u64, &str) -> Result<()>,
 ) -> Result<()> {
     while let Some(pending) = relay.next()? {
         progress()?;
         let reply = resolve(&pending.request, progress)?;
         progress()?;
-        pending.reply(&reply)?;
+        pending.reply(&reply, created)?;
     }
     Ok(())
 }
@@ -1020,7 +1021,7 @@ impl RunningChild {
             ensure!(Instant::now() < deadline, "native execution timed out");
             progress()?;
             if let Some(relay) = relay.as_deref_mut() {
-                drain_link_requests(relay, progress, resolve)?;
+                drain_link_requests(relay, progress, resolve, &mut |_, _| Ok(()))?;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "native execution timed out");
@@ -1684,6 +1685,11 @@ fn run_observed_attempt(
     )?;
     let result = if let Some(linker) = attempt.linker {
         let mut relay = prepare_link_relay(build, linker)?;
+        let control = linker.control.clone();
+        session.created_node(
+            BuildPath::new([control.as_bytes(), b"/requests"].concat())?,
+            libc::S_IFIFO,
+        )?;
         let context = LinkExecution {
             build,
             store,
@@ -1704,7 +1710,13 @@ fn run_observed_attempt(
             &session,
             &mut || {
                 check()?;
-                drain_link_requests(&mut relay, check, &mut resolve)
+                drain_link_requests(&mut relay, check, &mut resolve, &mut |index, name| {
+                    let suffix = format!("/invocation-{index}/{name}");
+                    session.created_node(
+                        BuildPath::new([control.as_bytes(), suffix.as_bytes()].concat())?,
+                        libc::S_IFREG,
+                    )
+                })
             },
         )?;
         context.late.into_inner().finish(check)?;

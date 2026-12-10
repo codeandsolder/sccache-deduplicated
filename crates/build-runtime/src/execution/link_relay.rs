@@ -228,6 +228,7 @@ impl LinkRelay {
                 return Ok(Some(PendingLink {
                     directory,
                     request,
+                    index,
                     limit: self.limit,
                 }));
             }
@@ -247,11 +248,16 @@ impl LinkRelay {
 pub struct PendingLink {
     directory: File,
     pub(crate) request: LinkRequest,
+    index: u64,
     limit: u64,
 }
 
 impl PendingLink {
-    pub(crate) fn reply(self, result: &LinkReply) -> Result<()> {
+    pub(crate) fn reply(
+        self,
+        result: &LinkReply,
+        created: &mut dyn FnMut(u64, &str) -> Result<()>,
+    ) -> Result<()> {
         let length = result
             .stdout
             .len()
@@ -270,6 +276,7 @@ impl PendingLink {
                 RESOLUTION,
             )?);
             file.write_all(bytes)?;
+            created(self.index, name)?;
         }
         // The relay opens its private FIFO RDWR before notifying us; this
         // open must never block if the compiler has already exited.
@@ -339,11 +346,14 @@ mod tests {
             pending.request.existing_paths[b"/tmp/generated.o".as_slice()].as_bytes(),
             b"/tmp/generated.o"
         );
-        pending.reply(&LinkReply {
-            status: LinkExit::Code(17),
-            stdout: b"link output".to_vec(),
-            stderr: b"link error".to_vec(),
-        })?;
+        pending.reply(
+            &LinkReply {
+                status: LinkExit::Code(17),
+                stdout: b"link output".to_vec(),
+                stderr: b"link error".to_vec(),
+            },
+            &mut |_, _| Ok(()),
+        )?;
         let mut status = [0; 8];
         response.read_exact(&mut status)?;
         assert_eq!(&status, b"exit 17\n");

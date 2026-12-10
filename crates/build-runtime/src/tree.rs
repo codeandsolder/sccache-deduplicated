@@ -184,6 +184,13 @@ impl TreeMetadata {
         modified: TreeTimestamp::COMPILER,
     };
 
+    /// Readable provisional inode for a directory-only membership witness.
+    /// Distinct from normalized compiler files, including empty inputs.
+    pub const MEMBERSHIP_FILE: Self = Self {
+        mode: 0o400,
+        modified: TreeTimestamp::COMPILER,
+    };
+
     #[must_use = "use the normalized compiler file metadata for the snapshot"]
     pub const fn compiler_file(mode: u32) -> Self {
         Self {

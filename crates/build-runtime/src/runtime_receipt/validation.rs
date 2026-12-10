@@ -1173,10 +1173,7 @@ mod tests {
                     id: ContentId::of(b""),
                     size: 0,
                 },
-                metadata: TreeMetadata {
-                    mode: 0,
-                    ..TreeMetadata::COMPILER_DIRECTORY
-                },
+                metadata: TreeMetadata::MEMBERSHIP_FILE,
             },
         );
         let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
