@@ -341,6 +341,8 @@ impl LinkCapture {
                 kind: OutputKind::GeneratedTree,
             },
         );
+        plan.runtime_private_roots
+            .insert(BuildPath::new(CAPTURE_OUTPUT.as_bytes().to_vec())?);
         let destination = scratch.join("link-invocation");
         plan.destinations = BTreeMap::from([(OUTPUT_NAME.into(), destination.clone())]);
         plan.spec.validate()?;

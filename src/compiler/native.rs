@@ -1442,6 +1442,8 @@ struct CompilerPlan {
     live_link_inputs: Option<Arc<link_inputs::LinkInputs>>,
     runtime_coordinates: Vec<dist::PathLayout>,
     runtime_link_required: BTreeSet<TreePath>,
+    runtime_private_outputs: BTreeSet<BuildPath>,
+    runtime_private_roots: BTreeSet<BuildPath>,
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
     destinations: BTreeMap<String, PathBuf>,
@@ -2208,6 +2210,8 @@ impl CompilerPlan {
             live_link_inputs: None,
             runtime_coordinates: vec![source_coordinates, toolchain_coordinates],
             runtime_link_required: BTreeSet::new(),
+            runtime_private_outputs: BTreeSet::new(),
+            runtime_private_roots: BTreeSet::new(),
             spec,
             inputs,
             destinations,
@@ -2312,6 +2316,7 @@ struct NativeLink {
     workspace: super::rust_link::NativeLinkWorkspace,
     layout: super::rust_link::NativeLinkLayout,
     expected: Vec<FileObjectSource>,
+    private_outputs: BTreeSet<BuildPath>,
     physical_cwd: PathBuf,
     _scratch: tempfile::TempDir,
 }
@@ -2386,11 +2391,28 @@ impl NativeLink {
                     .map_err(|_| anyhow::anyhow!("non-UTF8 native argument"))
             })
             .collect::<Result<_>>()?;
+        let private_outputs = expected
+            .iter()
+            .map(|output| physical_cwd.join(&output.path))
+            .chain(layout.dep_info.iter().cloned())
+            .map(|path| {
+                let parent = path
+                    .parent()
+                    .context("missing output parent")?
+                    .canonicalize()?;
+                let name = path.file_name().context("missing output name")?;
+                let logical = transformer
+                    .logical_absolute_path(&parent.join(name))
+                    .context("missing split-stage output coordinate")?;
+                BuildPath::new(logical.into_bytes())
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
         Ok(Self {
             inputs,
             workspace,
             layout,
             expected,
+            private_outputs,
             physical_cwd,
             _scratch: scratch,
         })
@@ -2745,6 +2767,9 @@ async fn execute_split_link(
     let client = &native.client;
     let stage_start = Instant::now();
     let lease = client.stage_lease(pool).await?;
+    let mut plan = plan;
+    plan.runtime_private_outputs
+        .extend(link.private_outputs.iter().cloned());
     let mut codegen = plan.clone();
     codegen.destinations.clear();
     codegen.codegen_provenance = true;
@@ -3406,7 +3431,7 @@ mod tests {
         }
         let layout = transformer.fork_layout();
         let platform = ContentId::of(b"test");
-        let plan = CompilerPlan::prepare(
+        let mut plan = CompilerPlan::prepare(
             remote,
             cwd,
             (outputs, compilation.native_scratch_directories()),
@@ -3415,6 +3440,10 @@ mod tests {
             (platform, &hashed.key),
             (digests, None),
         )?;
+        if let Some(link) = &replay {
+            plan.runtime_private_outputs
+                .extend(link.private_outputs.iter().cloned());
+        }
         Ok((plan, replay))
     }
 

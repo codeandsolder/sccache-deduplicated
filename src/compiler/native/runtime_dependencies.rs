@@ -154,6 +154,8 @@ impl Coordinates<'_> {
 struct Capture<'a> {
     coordinates: Coordinates<'a>,
     spec: &'a ExecutionSpec,
+    private_outputs: &'a BTreeSet<BuildPath>,
+    private_roots: &'a BTreeSet<BuildPath>,
     mapping: MappedTree,
     members: MappedTree,
     /// Recheck all lookup witnesses after hashing. A path appearing during
@@ -204,6 +206,8 @@ impl<'a> Capture<'a> {
         Self {
             coordinates: Coordinates(&plan.runtime_coordinates),
             spec: &plan.spec,
+            private_outputs: &plan.runtime_private_outputs,
+            private_roots: &plan.runtime_private_roots,
             mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
             members: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
             witnesses: BTreeMap::new(),
@@ -220,10 +224,16 @@ impl<'a> Capture<'a> {
         // previously unadmitted caller input can still be selected there.
         // Generated inode provenance is established by observed mutations,
         // not by the fact that its parent directory is writable.
-        self.spec
-            .late_link
-            .as_ref()
-            .is_some_and(|link| path.within(link.control.as_bytes()))
+        self.private_outputs.contains(path)
+            || self
+                .private_roots
+                .iter()
+                .any(|root| path.within(root.as_bytes()))
+            || self
+                .spec
+                .late_link
+                .as_ref()
+                .is_some_and(|link| path.within(link.control.as_bytes()))
             || self
                 .spec
                 .outputs
