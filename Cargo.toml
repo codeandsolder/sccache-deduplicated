@@ -220,7 +220,7 @@ publish = false
 
 [workspace.dependencies]
 bincode = "1"
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "2a8b979c26f9e13a87771895190d9ce877a6f607" }
+lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "b08ee065d40be56320557e1ab16b9aec4b4e46a8" }
 jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "a7cb6e41dffac109793446db070bac124c391956" }
 btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "a7cb6e41dffac109793446db070bac124c391956" }
 tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "a7cb6e41dffac109793446db070bac124c391956" }
