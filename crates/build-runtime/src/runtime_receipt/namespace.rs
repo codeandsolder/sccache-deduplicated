@@ -275,6 +275,18 @@ impl<'a> ManifestNamespace<'a> {
     }
 }
 
+const fn failed<T>(
+    path: BuildPath,
+    reason: LookupFailure,
+    final_component: bool,
+) -> NamespaceLookup<T> {
+    NamespaceLookup::Failed {
+        path,
+        reason,
+        final_component,
+    }
+}
+
 /// Resolve an observed operand against a lazily supplied topology.
 ///
 /// The callback receives only the canonical path of the next component, so
@@ -293,18 +305,18 @@ pub fn resolve_path<T: NamespaceEntry>(
         None => &root,
     };
     let Some(relative) = path.as_bytes().strip_prefix(boundary.as_bytes()) else {
-        return Ok(NamespaceLookup::Failed {
-            path: boundary.clone(),
-            reason: LookupFailure::BoundaryEscape,
-            final_component: false,
-        });
+        return Ok(failed(
+            boundary.clone(),
+            LookupFailure::BoundaryEscape,
+            false,
+        ));
     };
     if boundary.as_bytes() != b"/" && !relative.is_empty() && !relative.starts_with(b"/") {
-        return Ok(NamespaceLookup::Failed {
-            path: boundary.clone(),
-            reason: LookupFailure::BoundaryEscape,
-            final_component: false,
-        });
+        return Ok(failed(
+            boundary.clone(),
+            LookupFailure::BoundaryEscape,
+            false,
+        ));
     }
     let relative = relative.strip_prefix(b"/").unwrap_or(relative);
     let mut pending = VecDeque::from_iter(relative.split(|byte| *byte == b'/').map(Cow::Borrowed));
@@ -313,22 +325,14 @@ pub fn resolve_path<T: NamespaceEntry>(
     let mut followed = 0;
     while let Some(component) = pending.pop_front() {
         if !object.is_directory() {
-            return Ok(NamespaceLookup::Failed {
-                path: current,
-                reason: LookupFailure::NotDirectory,
-                final_component: false,
-            });
+            return Ok(failed(current, LookupFailure::NotDirectory, false));
         }
         match component.as_ref() {
             b"" | b"." => continue,
             b".." => {
                 if current == *boundary {
                     if matches!(policy.boundary, Some(Boundary::Beneath(_))) {
-                        return Ok(NamespaceLookup::Failed {
-                            path: current,
-                            reason: LookupFailure::BoundaryEscape,
-                            final_component: false,
-                        });
+                        return Ok(failed(current, LookupFailure::BoundaryEscape, false));
                     }
                     continue;
                 }
@@ -340,18 +344,10 @@ pub fn resolve_path<T: NamespaceEntry>(
         }
         current = child(&current, &component)?;
         if component.len() > 255 {
-            return Ok(NamespaceLookup::Failed {
-                path: current,
-                reason: LookupFailure::NameTooLong,
-                final_component: false,
-            });
+            return Ok(failed(current, LookupFailure::NameTooLong, false));
         }
         let Some(found) = object_at(&current)? else {
-            return Ok(NamespaceLookup::Failed {
-                path: current,
-                reason: LookupFailure::Absent,
-                final_component: pending.is_empty(),
-            });
+            return Ok(failed(current, LookupFailure::Absent, pending.is_empty()));
         };
         if let Some(target) = found.symlink_target()
             && (policy.follow_final || !pending.is_empty())
@@ -361,19 +357,11 @@ pub fn resolve_path<T: NamespaceEntry>(
                 || policy.no_symlinks
                 || (policy.no_magic_links && found.is_magic_link())
             {
-                return Ok(NamespaceLookup::Failed {
-                    path: current,
-                    reason: LookupFailure::SymlinkLoop,
-                    final_component: false,
-                });
+                return Ok(failed(current, LookupFailure::SymlinkLoop, false));
             }
             current = if target.starts_with(b"/") {
                 if matches!(policy.boundary, Some(Boundary::Beneath(_))) {
-                    return Ok(NamespaceLookup::Failed {
-                        path: current,
-                        reason: LookupFailure::BoundaryEscape,
-                        final_component: false,
-                    });
+                    return Ok(failed(current, LookupFailure::BoundaryEscape, false));
                 }
                 boundary.clone()
             } else {

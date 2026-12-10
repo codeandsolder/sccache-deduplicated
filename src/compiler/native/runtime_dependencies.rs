@@ -33,6 +33,36 @@ pub(super) fn private_temp(command: &crate::build_runtime::CommandSpec) -> bool 
         .is_some_and(|value| value == TEMP_DIRECTORY.as_bytes())
 }
 
+pub(super) fn declare_temp(
+    layout: &mut MappedTree,
+    scratch: &mut BTreeSet<BuildPath>,
+    inputs: &[&crate::build_runtime::TreeManifest],
+    outputs: &BTreeMap<String, crate::build_runtime::OutputSpec>,
+) -> Result<()> {
+    let temp = BuildPath::new(TEMP_DIRECTORY.as_bytes().to_vec())?;
+    let relative = TreePath::new(temp.as_bytes()[1..].to_vec())?;
+    // This is a new private namespace, not a mount hiding caller files.
+    // Refuse collisions with any admitted input or output.
+    ensure!(
+        inputs.iter().all(|tree| {
+            !tree.entries.keys().any(|entry| {
+                entry == &relative
+                    || entry
+                        .as_bytes()
+                        .strip_prefix(relative.as_bytes())
+                        .is_some_and(|tail| tail.starts_with(b"/"))
+            })
+        }) && outputs
+            .values()
+            .all(|output| !output.path.within(TEMP_DIRECTORY.as_bytes())
+                && !temp.within(output.path.as_bytes())),
+        "reserved runtime temporary directory overlaps admitted inputs or outputs"
+    );
+    layout.add_directory(relative)?;
+    scratch.insert(temp);
+    Ok(())
+}
+
 pub(super) const fn policy(observe: bool) -> RuntimeDependencies {
     if observe {
         RuntimeDependencies::Observe { max_attempts: 16 }
@@ -161,7 +191,13 @@ impl<'a> Capture<'a> {
                 .outputs
                 .values()
                 .any(|output| output.path == *path && !output.kind.is_tree())
-            || (private_temp(&self.spec.command) && path.within(TEMP_DIRECTORY.as_bytes()))
+            || (private_temp(&self.spec.command)
+                && path.within(TEMP_DIRECTORY.as_bytes())
+                && self
+                    .spec
+                    .scratch
+                    .iter()
+                    .any(|scratch| scratch.as_bytes() == TEMP_DIRECTORY.as_bytes()))
             || path.within(b"/proc")
             || path.within(b"/dev")
             || path.within(b"/out")

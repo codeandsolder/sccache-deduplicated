@@ -2041,29 +2041,12 @@ impl CompilerPlan {
         };
         let mut layout = layout.into_native_mapping()?;
         if observes_runtime && runtime_dependencies::private_temp(&command) {
-            let path = runtime_dependencies::TEMP_DIRECTORY;
-            let relative = TreePath::new(path.as_bytes()[1..].to_vec())?;
-            // This is a new private namespace, not a mount hiding caller
-            // files. Refuse collisions with any admitted input or output.
-            ensure!(
-                [toolchain.manifest(), inputs.manifest()]
-                    .iter()
-                    .all(|tree| {
-                        !tree.entries.keys().any(|entry| {
-                            entry == &relative
-                                || entry
-                                    .as_bytes()
-                                    .strip_prefix(relative.as_bytes())
-                                    .is_some_and(|tail| tail.starts_with(b"/"))
-                        })
-                    })
-                    && paths
-                        .values()
-                        .all(|output| !output.path.within(path.as_bytes())),
-                "reserved runtime temporary directory overlaps admitted inputs or outputs"
-            );
-            layout.add_directory(relative)?;
-            scratch.insert(BuildPath::new(path.as_bytes().to_vec())?);
+            runtime_dependencies::declare_temp(
+                &mut layout,
+                &mut scratch,
+                &[toolchain.manifest(), inputs.manifest()],
+                &paths,
+            )?;
         }
         let layout = layout.prepare()?;
         let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
