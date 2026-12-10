@@ -81,34 +81,32 @@ rm "$root/receipt.json"
 reject transition "$root/base" ''
 reject "$metadata" deployment-transition "$root/receipt.json" "$root/base" '' '' ''
 [[ $("$metadata" deployment-transition "$root/receipt.json" "$root/base" '' '' 25) == '0 25 none 22:17:legacy-25' ]]
-# Exercise actual git-backed source checks, not just synthesized manifest strings.
-(
-    mkdir -p "$root/repo/contrib/codeandsolder/migrations" "$root/repo/scripts"
-    cd "$root/repo"
-    git init -q
-    git config user.name "Migration fixture"
-    git config user.email migration@example.invalid
-    cp "$metadata" contrib/codeandsolder/
-    cp "$here/../../scripts/ci-release-transition.sh" scripts/
-    printf 'dist_protocol=22\ncache_epoch=17\nmigration_baseline=25\n' > contrib/codeandsolder/release-protocol.env
-    printf 'Migration declarations\n' > contrib/codeandsolder/migrations/README
-    git add . && git commit -qm base
-    base=$(git rev-parse HEAD)
-    printf 'Wire change\n' > contrib/codeandsolder/migrations/wire-z.md
-    printf 'Host change\n' > contrib/codeandsolder/migrations/host-a.md
-    reject scripts/ci-release-transition.sh "$base"
-    sed -i 's/dist_protocol=22/dist_protocol=23/' contrib/codeandsolder/release-protocol.env
-    scripts/ci-release-transition.sh "$base"
-    [[ $(contrib/codeandsolder/host-native-metadata source-contract contrib/codeandsolder | sed -n 's/^migration_requirements=//p') == legacy-25,host-a,wire-z ]]
-    git add . && git commit -qm migration
-    base=$(git rev-parse HEAD)
-    printf 'changed declaration\n' > contrib/codeandsolder/migrations/host-a.md
-    reject scripts/ci-release-transition.sh "$base"
-    git restore contrib/codeandsolder/migrations/host-a.md
-    rm contrib/codeandsolder/migrations/wire-z.md
-    reject scripts/ci-release-transition.sh "$base"
-    git restore contrib/codeandsolder/migrations/wire-z.md
-    printf 'Another host change\n' > contrib/codeandsolder/migrations/host-0.md
-    scripts/ci-release-transition.sh "$base"
-)
+# Exercise actual git-backed source checks without changing the caller's
+# working directory or copying the checked-in validator into the fixture.
+repo="$root/repo"
+mkdir -p "$repo/contrib/codeandsolder/migrations"
+git -C "$repo" init -q
+git -C "$repo" config user.name "Migration fixture"
+git -C "$repo" config user.email migration@example.invalid
+cp "$metadata" "$repo/contrib/codeandsolder/"
+printf 'dist_protocol=22\ncache_epoch=17\nmigration_baseline=25\n' > "$repo/contrib/codeandsolder/release-protocol.env"
+printf 'Migration declarations\n' > "$repo/contrib/codeandsolder/migrations/README"
+git -C "$repo" add . && git -C "$repo" commit -qm base
+base=$(git -C "$repo" rev-parse HEAD)
+printf 'Wire change\n' > "$repo/contrib/codeandsolder/migrations/wire-z.md"
+printf 'Host change\n' > "$repo/contrib/codeandsolder/migrations/host-a.md"
+reject scripts/ci-release-transition.sh "$base" "$repo"
+sed -i 's/dist_protocol=22/dist_protocol=23/' "$repo/contrib/codeandsolder/release-protocol.env"
+scripts/ci-release-transition.sh "$base" "$repo"
+[[ $("$metadata" source-contract "$repo/contrib/codeandsolder" | sed -n 's/^migration_requirements=//p') == legacy-25,host-a,wire-z ]]
+git -C "$repo" add . && git -C "$repo" commit -qm migration
+base=$(git -C "$repo" rev-parse HEAD)
+printf 'changed declaration\n' > "$repo/contrib/codeandsolder/migrations/host-a.md"
+reject scripts/ci-release-transition.sh "$base" "$repo"
+git -C "$repo" restore contrib/codeandsolder/migrations/host-a.md
+rm "$repo/contrib/codeandsolder/migrations/wire-z.md"
+reject scripts/ci-release-transition.sh "$base" "$repo"
+git -C "$repo" restore contrib/codeandsolder/migrations/wire-z.md
+printf 'Another host change\n' > "$repo/contrib/codeandsolder/migrations/host-0.md"
+scripts/ci-release-transition.sh "$base" "$repo"
 echo 'Migration declarations, skipped requirements, exact receipt allocation, legacy import and bootstrap verified'
