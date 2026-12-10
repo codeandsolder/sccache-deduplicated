@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -473,7 +473,8 @@ impl PhysicalStager {
         )
     }
 
-    /// Finish an immutable verified staging file.
+    /// Seal an immutable verified staging file without resident admission.
+    /// A shared transfer reconciles its own reservation when attaching the stage.
     ///
     /// # Errors
     /// Returns an error for failed validation or storage errors.
@@ -499,7 +500,7 @@ impl PhysicalStager {
             .allocation_policy
             .stage(&metadata)
             .context(BlobDestinationError)?;
-        let mut stage = StagedBlob {
+        let stage = StagedBlob {
             path: self.path,
             metadata,
             allocation,
@@ -511,9 +512,6 @@ impl PhysicalStager {
         if !self.shared_reservation {
             stage
                 .reconcile_shared_reservation(&self.store)
-                .context(BlobDestinationError)?;
-            stage
-                .admit_standalone(&self.store)
                 .context(BlobDestinationError)?;
         }
         Ok(stage)
@@ -1914,12 +1912,27 @@ impl NativeStore {
         encoding: BlobEncoding,
         reader: impl Read,
     ) -> Result<StagedBlob> {
+        let mut stage = self.seal_expected_physical(expected, encoding, reader)?;
+        stage.admit_standalone(self).context(BlobDestinationError)?;
+        Ok(stage)
+    }
+
+    /// Verify and seal physical input while retaining only its staging charge.
+    /// The acquisition flight owns resident admission and publication.
+    /// # Errors
+    /// Returns an error for corruption, truncation or staging I/O failure.
+    pub fn seal_expected_physical(
+        &self,
+        expected: BlobRef,
+        encoding: BlobEncoding,
+        reader: impl Read,
+    ) -> Result<StagedBlob> {
         let mut stager = self.prepare_physical(expected, encoding)?;
         stager.read_from(reader)?;
         stager.finish()
     }
 
-    /// Reserve storage and begin incremental verified physical ingestion.
+    /// Reserve filesystem headroom and begin incremental verified physical ingestion.
     ///
     /// # Errors
     /// Returns an error for invalid metadata or insufficient storage.
@@ -2333,15 +2346,13 @@ impl NativeStore {
         Ok(complete)
     }
 
-    /// Atomically admit a complete group of sealed compiler captures. Pin
-    /// independently published duplicates before measuring the resident
-    /// delta. A failed admission leaves both captures and original pins
-    /// available to retry without compression or compilation.
+    /// Atomically admit a complete group of independently reserved sealed
+    /// stages. Pin newly published duplicates before measuring the resident
+    /// delta. On refusal retain stages and original pins for retry.
     ///
     /// # Errors
     /// Returns an error for an incomplete group, storage pressure or I/O failure.
-    #[cfg(target_os = "linux")]
-    pub fn admit_captured_group(
+    pub fn admit_verified_group(
         &self,
         existing: &mut UploadReservation,
         staged: &mut [StagedBlob],
@@ -2357,7 +2368,7 @@ impl NativeStore {
             .collect();
         ensure!(
             staged.len() == candidates.len(),
-            "incomplete captured group"
+            "incomplete verified group"
         );
         let mut seen = BTreeSet::new();
         for blob in &*staged {
@@ -2365,10 +2376,10 @@ impl NativeStore {
                 Arc::ptr_eq(&blob.owner, &self.inner)
                     && candidates.get(&blob.reference.id) == Some(&blob.reference.size)
                     && seen.insert(blob.reference.id),
-                "invalid captured group"
+                "invalid verified group"
             );
         }
-        let result = self.admit_capture_members(
+        let result = self.admit_verified_members(
             existing,
             staged,
             !staged.iter().any(|blob| blob.allocation.provisional()),
@@ -2379,11 +2390,10 @@ impl NativeStore {
         if !self.settle_staging_pressure(staged.iter_mut())? {
             return Err(crate::NativeServiceBusy.into());
         }
-        self.admit_capture_members(existing, staged, true)
+        self.admit_verified_members(existing, staged, true)
     }
 
-    #[cfg(target_os = "linux")]
-    fn admit_capture_members(
+    fn admit_verified_members(
         &self,
         existing: &mut UploadReservation,
         staged: &[StagedBlob],
@@ -2409,6 +2419,60 @@ impl NativeStore {
             record_pressure,
         );
         pending.finish(admission, record_pressure)
+    }
+
+    /// Admit verified stages under the caller's phase deadline, retaining
+    /// their physical reservation and avoiding repeated reads or compression.
+    /// Cancellation drops the stages and pins (or the bounded in-flight
+    /// blocking admission attempt owns them until it returns).
+    /// # Errors
+    /// Returns an error for cancellation, timeout, permanent capacity or
+    /// destination storage errors.
+    pub async fn admit_verified_group_until(
+        &self,
+        mut existing: UploadReservation,
+        mut staged: Vec<StagedBlob>,
+        deadline: Instant,
+        check: impl Fn() -> Result<()> + Send,
+    ) -> Result<(UploadReservation, Vec<StagedBlob>)> {
+        let mut delay = Duration::from_millis(10);
+        loop {
+            check()?;
+            ensure!(
+                Instant::now() < deadline,
+                "resident admission deadline exceeded"
+            );
+            let store = self.clone();
+            let (pins, sealed, admission) = tokio::task::spawn_blocking(move || {
+                let admission = store.admit_verified_group(&mut existing, &mut staged);
+                (existing, staged, admission)
+            })
+            .await?;
+            existing = pins;
+            staged = sealed;
+            match admission {
+                Ok(()) => {
+                    check()?;
+                    ensure!(
+                        Instant::now() < deadline,
+                        "resident admission deadline exceeded"
+                    );
+                    return Ok((existing, staged));
+                }
+                Err(error)
+                    if error.is::<StageSpaceExhausted>()
+                        || error.is::<crate::NativeServiceBusy>() =>
+                {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(error.context("resident admission deadline exceeded"));
+                    }
+                    tokio::time::sleep(delay.min(remaining)).await;
+                    delay = (delay * 2).min(Duration::from_millis(200));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn prepare_staging(
