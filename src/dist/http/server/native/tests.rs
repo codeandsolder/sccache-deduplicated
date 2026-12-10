@@ -3392,6 +3392,7 @@ fn full_width_blob_reference_reaches_authenticated_content_lookup() -> Result<()
             },
             original,
         )?;
+        drop(request);
         assert!(opened);
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }

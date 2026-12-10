@@ -77,7 +77,7 @@ archive execution fallback.
 See [NativeCache.md](NativeCache.md) for the action, storage, transport,
 provisioning and placement contracts. The scheduler's control plane retains
 worker route discovery, status, job state updates and native allocation.
-Worker state updates advertise native execution capacity. Protocol 23 includes
+Worker state updates advertise native execution capacity. Protocol 24 includes
 an authenticated duplex WebSocket control plane at `/codec/postcard-v1/api/v1/cluster/mesh`.
 The scheduler publishes revisioned endpoint advertisements, owned by the
 node's complete authenticated connection set. Losing one interface does not
@@ -345,7 +345,7 @@ If third parties can see traffic to the servers, source code can be leaked. If t
 parties can modify traffic to and from the servers or the scheduler, they can cause
 the client to receive malicious compiled objects.
 
-Protocol 23 uses native mutual TLS for scheduler RPCs and all node services. The scheduler acts as the local CA. Bootstrap tokens authorize
+Protocol 24 uses native mutual TLS for scheduler RPCs and all node services. The scheduler acts as the local CA. Bootstrap tokens authorize
 initial enrollment and recovery of expired leaves only; subsequent requests
 authenticate the node-bound leaf. A still-valid persisted identity does not
 require a bootstrap token. Existing clusters refuse to start without their
@@ -354,7 +354,7 @@ creating an empty registry under an established CA.
 
 Cluster RPCs use the `/codec/postcard-v1` path prefix (applied centrally by the authenticated client and listener); previous unversioned paths are not dispatched. Local IPC frames carry the `SCIPCPC1` format tag before the typed payload.
 
-For the protocol 23 / rollout epoch 26 / cache epoch 18 transition, stop the scheduler and
+For the protocol 24 / rollout epoch 27 / cache epoch 18 transition, stop the scheduler and
 back up its enrollment registry before invoking the new binary as the
 scheduler service account:
 `sccache --peer cluster-migrate-registry --directory /var/lib/sccache-cluster/scheduler`.
@@ -418,7 +418,7 @@ authenticated JSON status for token-configured clients.
 
 ### Coordinated upgrade from split enrollment
 
-Protocol 22 introduced unified node identities; protocol 23 also changes the
+Protocol 22 introduced unified node identities; protocol 24 also changes the
 registry encoding. The same offline command migrates either prior registry format. During the
 coordinated, drained cutover, stop all old services and retain a consistent
 backup of the registry, configurations, keys and leaves. Use the candidate
