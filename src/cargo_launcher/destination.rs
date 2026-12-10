@@ -1,6 +1,6 @@
 //! Explicitly retained Cargo output trees for execution outside the build image.
 
-use super::{cargo_command, exit_code, toolchain};
+use super::{cargo_command, command_index_with_directory, exit_code, toolchain};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -192,17 +192,19 @@ fn runtime_files(
     Ok(files)
 }
 
-fn build_arguments(root: &Path, args: &mut Vec<OsString>) -> Result<(OsString, bool)> {
+fn build_arguments(root: &Path, args: &mut Vec<OsString>) -> Result<(OsString, bool, PathBuf)> {
     let selection = toolchain(args)?;
-    let command = args
-        .iter()
-        .find(|arg| !matches!(arg.to_str(), Some("--offline" | "--locked" | "--frozen")))
+    let mut cwd = env::current_dir()?;
+    let index = command_index_with_directory(args, |path| cwd.push(path))
         .context("missing Cargo build or test command")?;
-    let test = command == "test";
+    let command = args[index].as_os_str();
+    let test = matches!(command.to_str(), Some("test" | "t"));
     ensure!(
-        test || command == "build",
+        test || matches!(command.to_str(), Some("build" | "b")),
         "destination materialization accepts only cargo build or cargo test --no-run"
     );
+    let cwd = fs::canonicalize(cwd).context("resolve Cargo working directory")?;
+    ensure!(cwd.is_dir(), "Cargo working directory is not a directory");
     for arg in args.iter() {
         let value = arg.to_str().context("non-Unicode Cargo argument")?;
         ensure!(
@@ -244,7 +246,7 @@ fn build_arguments(root: &Path, args: &mut Vec<OsString>) -> Result<(OsString, b
         .into(),
         "--message-format=json-render-diagnostics".into(),
     ]);
-    Ok((selection, test))
+    Ok((selection, test, cwd))
 }
 
 fn record(root: &Path, mut args: Vec<OsString>) -> Result<i32> {
@@ -258,8 +260,7 @@ fn record(root: &Path, mut args: Vec<OsString>) -> Result<i32> {
         fs::read_dir(root)?.next().is_none(),
         "destination is not empty"
     );
-    let (selection, test) = build_arguments(root, &mut args)?;
-    let cwd = env::current_dir()?;
+    let (selection, test, cwd) = build_arguments(root, &mut args)?;
     let toolchain = selection
         .to_str()
         .context("non-Unicode Rust toolchain")?
@@ -700,10 +701,46 @@ mod tests {
         let mut args = ["+fixture", "--offline", "test", "--test", "integration"]
             .map(OsString::from)
             .to_vec();
-        let (_, test) = build_arguments(root, &mut args)?;
+        let (_, test, _) = build_arguments(root, &mut args)?;
         assert!(test);
         assert!(args.contains(&OsString::from("--no-run")));
         assert!(args.contains(&OsString::from("/destination/target")));
+        Ok(())
+    }
+
+    #[test]
+    fn destination_build_preserves_global_options_aliases_and_effective_cwd() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let project = root.join("project with spaces");
+        fs::create_dir(&project)?;
+        let mut args = vec![
+            "+fixture".into(),
+            "--config".into(),
+            "net.offline=true".into(),
+            "-Zunstable-options".into(),
+            "-C".into(),
+            project.clone().into_os_string(),
+            "--color".into(),
+            "never".into(),
+            "t".into(),
+            "--test".into(),
+            "integration".into(),
+        ];
+        let (_, test, cwd) = build_arguments(&root, &mut args)?;
+        assert!(test);
+        assert_eq!(cwd, project);
+        assert!(args.contains(&OsString::from("--no-run")));
+        let mut args = vec![
+            "+fixture".into(),
+            "-Zunstable-options".into(),
+            format!("-C{}", project.display()).into(),
+            "b".into(),
+        ];
+        let (_, test, cwd) = build_arguments(&root, &mut args)?;
+        assert!(!test);
+        assert_eq!(cwd, project);
+        assert!(!args.contains(&OsString::from("--no-run")));
         Ok(())
     }
 

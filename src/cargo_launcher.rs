@@ -401,6 +401,14 @@ fn cargo_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Res
 
 /// Locate a command after Cargo's global options (including their operands).
 fn command_index(args: &[OsString]) -> Option<usize> {
+    command_index_with_directory(args, |_| {})
+}
+
+/// Share the global-option scan with callers that need Cargo's effective cwd.
+fn command_index_with_directory(
+    args: &[OsString],
+    mut directory: impl FnMut(&OsStr),
+) -> Option<usize> {
     let mut index = usize::from(
         args.first()
             .and_then(|a| a.to_str())
@@ -420,9 +428,17 @@ fn command_index(args: &[OsString]) -> Option<usize> {
             // next argv element; a value must not be mistaken for a command.
             if let Some((offset, flag)) =
                 shorts.char_indices().find(|(_, c)| matches!(c, 'C' | 'Z'))
-                && offset + flag.len_utf8() == shorts.len()
             {
-                index += 1;
+                let inline = &shorts[offset + flag.len_utf8()..];
+                let operand = if inline.is_empty() {
+                    index += 1;
+                    args.get(index)?.as_os_str()
+                } else {
+                    OsStr::new(inline)
+                };
+                if flag == 'C' {
+                    directory(operand);
+                }
             }
         }
         index += 1;

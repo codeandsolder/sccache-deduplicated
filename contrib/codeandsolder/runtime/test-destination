@@ -130,8 +130,18 @@ fi
 rg -q 'destination output changed' "$root/changed-child.log"
 # An ordinary run/example is a separate build artifact, not a harness.
 run_bundle="$scratch/native run bundle"
-"$here/run" --image "$image" --host-toolchain --destination-artifacts "$run_bundle" --offline --report-actions --     cargo "+$toolchain" build --locked --bin destination-probe > "$root/materialize-run.log" 2>&1
+(
+    cd "$scratch"
+    "$here/run" --image "$image" --project-dir "$project" --host-toolchain \
+        --destination-artifacts "$run_bundle" --offline --report-actions -- \
+        cargo "+$toolchain" -Zunstable-options -C "$project" --color never b --locked --bin destination-probe
+) > "$root/materialize-run.log" 2>&1
 run_index=$(sccache --cargo-destination-list "$run_bundle" | jq -er '.artifacts | to_entries | map(select(.value.name == "destination-probe" and (.value.test | not))) | if length == 1 then .[0].key else error("missing run executable") end')
 sccache --cargo-destination-exec "$run_bundle" "$run_index" "${mode[@]}" -- "run argument" > "$root/native-run.log" 2>&1
 rg -Fxq 'child: run argument' "$root/native-run.log"
+rc=0
+sccache --cargo-destination-exec "$run_bundle" "$run_index" "${mode[@]}" -- exit "stdout" "stderr" > "$root/default-cwd.log" 2>&1 || rc=$?
+[[ $rc == 37 ]]
+rg -Fxq "cwd: $project" "$root/default-cwd.log"
+
 echo "Verified managed software execution, retained test/child paths, native run, device admission, identity and exit/stream/cwd/argument behavior: $root"
