@@ -183,45 +183,16 @@ impl ArtifactGrace {
             .context("failed execution cannot be retained")?
             .clone();
         let staging_store = store.clone();
-        let (manifest, mut existing) = tokio::task::spawn_blocking(move || {
+        let (manifest, existing) = tokio::task::spawn_blocking(move || {
             let existing = staging_store.reserve_upload(&manifest)?;
             Ok::<_, anyhow::Error>((manifest, existing))
         })
         .await??;
-        let mut staged = captured.seal_staged(existing.missing()).await?;
-        let mut delay = Duration::from_millis(10);
-        loop {
-            check()?;
-            ensure!(
-                Instant::now() < publication_deadline,
-                "worker result resident admission deadline exceeded"
-            );
-            let admission_store = store.clone();
-            let (pins, staged_group, admitted) = tokio::task::spawn_blocking(move || {
-                let admitted = admission_store.admit_captured_group(&mut existing, &mut staged);
-                (existing, staged, admitted)
-            })
-            .await?;
-            existing = pins;
-            staged = staged_group;
-            match admitted {
-                Ok(()) => break,
-                Err(error)
-                    if error.is::<crate::build_runtime::StageSpaceExhausted>()
-                        || error.is::<crate::build_runtime::NativeServiceBusy>() =>
-                {
-                    let remaining = publication_deadline.saturating_duration_since(Instant::now());
-                    ensure!(
-                        !remaining.is_zero(),
-                        "worker result resident admission deadline exceeded"
-                    );
-                    tokio::time::sleep(delay.min(remaining)).await;
-                    delay = (delay * 2).min(Duration::from_millis(200));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        check()?;
+        let staged = captured.seal_staged(existing.missing()).await?;
+        let (existing, staged) = store
+            .admit_verified_group_until(existing, staged, publication_deadline, check)
+            .await
+            .context("worker result resident admission")?;
         let lease = Arc::new(
             store
                 .publish_pinned_async(fingerprint, manifest, staged, ActionMode::Refresh, existing)

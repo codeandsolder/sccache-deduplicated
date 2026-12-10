@@ -109,7 +109,7 @@ fn acquire_local_content(
         reader
             .map(|reader| {
                 store
-                    .stage_expected_physical(blob, BlobEncoding::Raw, reader)
+                    .seal_expected_physical(blob, BlobEncoding::Raw, reader)
                     .map(BlobAcquisition::staged)
             })
             .transpose()
