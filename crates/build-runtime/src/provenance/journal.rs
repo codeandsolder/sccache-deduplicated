@@ -37,6 +37,33 @@ impl ProvenanceJournal {
             limit > 0 && limit < u64::MAX,
             "invalid provenance metadata limit"
         );
+        const FORMAT: &[u8] = b"sccache-provenance-postcard-v1\n";
+        fs::create_dir_all(&root)?;
+        let marker = root.join("format");
+        if !object_exists(&marker, FORMAT.len() as u64)? {
+            for kind in ["trees", "results", "actions"] {
+                match fs::read_dir(root.join(kind)) {
+                    Ok(mut entries) => ensure!(
+                        entries.next().is_none() || object_exists(&marker, FORMAT.len() as u64)?,
+                        "unversioned provenance journal: use a new directory"
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            sccache_atomic_file::create_if_absent(
+                &marker,
+                sccache_atomic_file::Durability::Atomic,
+                |temporary| {
+                    temporary.as_file_mut().write_all(FORMAT)?;
+                    Ok(())
+                },
+            )?;
+        }
+        ensure!(
+            sccache_bounded_io::read_file(File::open(&marker)?, FORMAT.len() as u64)? == FORMAT,
+            "unsupported provenance journal format"
+        );
         for kind in ["trees", "results", "actions"] {
             fs::create_dir_all(root.join(kind))?;
         }

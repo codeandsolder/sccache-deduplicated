@@ -107,9 +107,8 @@ impl Content {
             return Ok(false);
         };
         let mut reader = RetainedReader::started(connection, length);
-        let package: RetainedPackage = sccache_binary_codec::encoding()
-            .with_limit(length)
-            .decode_from(&mut reader, length)?;
+        let package: RetainedPackage =
+            sccache_binary_codec::encoding().decode_from(&mut reader, length)?;
         ensure!(reader.unread() == 0, "trailing package tree metadata");
         ensure!(
             locator

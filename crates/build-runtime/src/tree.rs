@@ -21,7 +21,7 @@ macro_rules! validated_path {
         $(#[$doc])*
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
         #[serde(transparent)]
-        pub struct $name(Vec<u8>);
+        pub struct $name(#[serde(with = "serde_bytes")] Vec<u8>);
 
         impl $name {
             /// Construct an exact canonical path.
@@ -44,7 +44,7 @@ macro_rules! validated_path {
             fn deserialize<D: serde::Deserializer<'de>>(
                 deserializer: D,
             ) -> std::result::Result<Self, D::Error> {
-                Self::new(<Vec<u8> as serde::Deserialize>::deserialize(deserializer)?)
+                Self::new(<serde_bytes::ByteBuf as serde::Deserialize>::deserialize(deserializer)?.into_vec())
                     .map_err(serde::de::Error::custom)
             }
         }
@@ -208,6 +208,7 @@ pub enum TreeEntry {
         metadata: TreeMetadata,
     },
     Symlink {
+        #[serde(with = "serde_bytes")]
         target: Vec<u8>,
         modified: TreeTimestamp,
     },

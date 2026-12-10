@@ -589,3 +589,17 @@ fn projected_archive_edges_retain_original_producer_without_aliasing_equal_bytes
     assert!(invalid.verify(&trees, &output).is_err());
     Ok(())
 }
+
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+#[test]
+fn journal_rejects_an_unversioned_nonempty_directory() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("journal");
+    std::fs::create_dir_all(root.join("actions"))?;
+    std::fs::write(root.join("actions/previous"), b"old format")?;
+    assert!(ProvenanceJournal::open(root.clone(), 1024).is_err());
+    std::fs::remove_file(root.join("actions/previous"))?;
+    ProvenanceJournal::open(root.clone(), 1024)?;
+    ProvenanceJournal::open(root, 1024)?;
+    Ok(())
+}

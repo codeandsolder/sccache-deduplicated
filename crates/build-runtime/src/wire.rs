@@ -1186,7 +1186,9 @@ pub enum NativeRunResult {
     Failed {
         code: Option<i32>,
         signal: Option<i32>,
+        #[serde(with = "serde_bytes")]
         stdout: Vec<u8>,
+        #[serde(with = "serde_bytes")]
         stderr: Vec<u8>,
     },
     JobNotFound,

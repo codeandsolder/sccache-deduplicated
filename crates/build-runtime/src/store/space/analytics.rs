@@ -1,10 +1,9 @@
 //! Read-only distinct-blob accounting. Never hold the mutation lock or invoke
 //! eviction while inspecting the store.
 use super::{
-    ActionKey, BLOB_ROOTS, BTreeMap, ContentId, Duration, NativeStore, Options, PACKAGES,
-    PackageRecord, RESULT_ACTIONS, RESULTS, ReadableDatabase, ReadableMultimapTable, ReadableTable,
-    Result, Root, TREES, TreeId, UsageRecord, UsageRoot, anyhow, encoding, ensure, now_ms,
-    reuse_utility,
+    ActionKey, BLOB_ROOTS, BTreeMap, ContentId, Duration, NativeStore, PACKAGES, PackageRecord,
+    RESULT_ACTIONS, RESULTS, ReadableDatabase, ReadableMultimapTable, ReadableTable, Result, Root,
+    TREES, TreeId, UsageRecord, UsageRoot, anyhow, encoding, ensure, now_ms, reuse_utility,
 };
 use crate::analytics::CacheDistribution;
 use anyhow::Context as _;

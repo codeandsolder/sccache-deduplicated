@@ -285,7 +285,7 @@ impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for GuardSeed<'_, S> {
         self.budget.enter::<D::Error>(self.depth)?;
         if self.dynamic {
             self.budget
-                .charge_allocation::<D::Error>(size_of::<Self::Value>().max(1))?;
+                .charge_allocation::<D::Error>(size_of::<Self::Value>().max(1).saturating_mul(2))?;
         }
         self.inner.deserialize(Guard {
             inner,

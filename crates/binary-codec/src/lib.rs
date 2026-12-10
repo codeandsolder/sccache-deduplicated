@@ -5,7 +5,7 @@ mod budget;
 
 use budget::{Budget, Guard};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 
 pub use postcard::Error;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -39,18 +39,24 @@ impl Codec {
     /// # Errors
     /// The value cannot be encoded within the configured limit.
     pub fn encoded_size(self, value: &(impl Serialize + ?Sized)) -> Result<u64> {
-        let size = postcard::experimental::serialized_size(value)? as u64;
-        if size > self.limit {
-            return Err(Error::SerializeBufferFull);
-        }
-        Ok(size)
+        postcard::serialize_with_flavor(
+            value,
+            SizeCounter {
+                size: 0,
+                limit: self.limit,
+            },
+        )
     }
 
     /// # Errors
     /// The value cannot be encoded within the configured limit.
     pub fn encode(self, value: &(impl Serialize + ?Sized)) -> Result<Vec<u8>> {
+        let size = self.encoded_size(value)?;
         let mut bytes = Vec::new();
-        self.encode_into(&mut bytes, value)?;
+        bytes
+            .try_reserve_exact(usize::try_from(size).map_err(|_| Error::SerializeBufferFull)?)
+            .map_err(|_| Error::SerializeBufferFull)?;
+        Self::write_sized(&mut bytes, value, size)?;
         Ok(bytes)
     }
 
@@ -60,15 +66,19 @@ impl Codec {
     /// # Errors
     /// Encoding, the byte budget, or the destination write failed.
     pub fn encode_into(self, writer: impl Write, value: &(impl Serialize + ?Sized)) -> Result<()> {
-        self.encoded_size(value)?;
-        postcard::to_io(
+        Self::write_sized(writer, value, self.encoded_size(value)?)
+    }
+
+    fn write_sized(writer: impl Write, value: &(impl Serialize + ?Sized), size: u64) -> Result<()> {
+        postcard::serialize_with_flavor(
             value,
-            LimitedWriter {
+            BufferedWriter {
                 writer,
-                remaining: self.limit,
+                remaining: size,
+                buffer: [0; 4096],
+                used: 0,
             },
-        )?;
-        Ok(())
+        )
     }
 
     /// Decode exactly one bounded value from an existing frame.
@@ -118,23 +128,89 @@ pub fn decode<'de, T: Deserialize<'de>>(bytes: &'de [u8], limit: u64) -> Result<
     Ok(value)
 }
 
-struct LimitedWriter<W> {
-    writer: W,
-    remaining: u64,
+struct SizeCounter {
+    size: u64,
+    limit: u64,
 }
 
-impl<W: Write> Write for LimitedWriter<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() as u64 > self.remaining {
-            return Err(io::Error::other("native codec output limit"));
-        }
-        let written = self.writer.write(bytes)?;
-        self.remaining -= written as u64;
-        Ok(written)
+impl postcard::ser_flavors::Flavor for SizeCounter {
+    type Output = u64;
+
+    fn try_push(&mut self, _: u8) -> Result<()> {
+        self.add(1)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
+    fn try_extend(&mut self, bytes: &[u8]) -> Result<()> {
+        self.add(bytes.len() as u64)
+    }
+
+    fn finalize(self) -> Result<Self::Output> {
+        Ok(self.size)
+    }
+}
+
+impl SizeCounter {
+    fn add(&mut self, count: u64) -> Result<()> {
+        self.size = self
+            .size
+            .checked_add(count)
+            .filter(|&size| size <= self.limit)
+            .ok_or(Error::SerializeBufferFull)?;
+        Ok(())
+    }
+}
+
+/// Coalesce scalar writes for files and digest sinks without a heap allocation.
+/// The preflight size also prevents partial writes for oversized values.
+struct BufferedWriter<W> {
+    writer: W,
+    remaining: u64,
+    buffer: [u8; 4096],
+    used: usize,
+}
+
+impl<W: Write> BufferedWriter<W> {
+    fn drain(&mut self) -> Result<()> {
+        self.writer
+            .write_all(&self.buffer[..self.used])
+            .map_err(|_| Error::SerializeBufferFull)?;
+        self.used = 0;
+        Ok(())
+    }
+}
+
+impl<W: Write> postcard::ser_flavors::Flavor for BufferedWriter<W> {
+    type Output = ();
+
+    fn try_push(&mut self, byte: u8) -> Result<()> {
+        self.try_extend(&[byte])
+    }
+
+    fn try_extend(&mut self, bytes: &[u8]) -> Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or(Error::SerializeBufferFull)?;
+        if bytes.len() > self.buffer.len() - self.used {
+            self.drain()?;
+        }
+        if bytes.len() >= self.buffer.len() {
+            self.writer
+                .write_all(bytes)
+                .map_err(|_| Error::SerializeBufferFull)?;
+        } else {
+            let end = self.used + bytes.len();
+            self.buffer[self.used..end].copy_from_slice(bytes);
+            self.used = end;
+        }
+        Ok(())
+    }
+
+    fn finalize(mut self) -> Result<()> {
+        if self.remaining != 0 {
+            return Err(Error::SerializeBufferFull);
+        }
+        self.drain()
     }
 }
 
@@ -232,6 +308,39 @@ mod tests {
             encoding()
                 .decode_from::<String>(claim.as_slice(), claim.len() as u64)
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn excessive_nesting_is_rejected_in_both_decoders() -> Result<()> {
+        #[derive(Serialize, Deserialize)]
+        struct Node(Option<Box<Node>>);
+        let mut node = Node(None);
+        for _ in 0..200 {
+            node = Node(Some(Box::new(node)));
+        }
+        let codec = encoding();
+        let bytes = codec.encode(&node)?;
+        assert!(codec.decode::<Node>(&bytes).is_err());
+        assert!(
+            codec
+                .decode_from::<Node>(bytes.as_slice(), bytes.len() as u64)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn allocation_amplification_is_bounded_even_for_zero_width_elements() -> Result<()> {
+        let codec = encoding();
+        let valid = vec![[[(); 32]; 32]; 200];
+        let bytes = codec.encode(&valid)?;
+        assert!(codec.decode::<Vec<[[(); 32]; 32]>>(&bytes).is_err());
+        let ordinary = vec![(); 20];
+        assert_eq!(
+            codec.decode::<Vec<()>>(&codec.encode(&ordinary)?)?,
+            ordinary
         );
         Ok(())
     }

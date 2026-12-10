@@ -144,7 +144,7 @@ impl LinkDiscovery {
     /// # Errors
     /// Malformed, empty or oversized discovery.
     pub fn decode(bytes: &[u8], max_requests: u32) -> Result<Self> {
-        let discovery: Self = sccache_binary_codec::decode(bytes, u64::try_from(bytes.len())?)?;
+        let discovery: Self = sccache_binary_codec::encoding().decode(bytes)?;
         ensure!(
             u32::try_from(discovery.requests.len())? <= max_requests,
             "too many linker requests"

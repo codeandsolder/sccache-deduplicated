@@ -3217,6 +3217,7 @@ dependencies = [
  "sccache-peer-identity",
  "sccache-timing",
  "serde",
+ "serde_bytes",
  "serde_json",
  "sha2 0.11.3",
  "tar",
