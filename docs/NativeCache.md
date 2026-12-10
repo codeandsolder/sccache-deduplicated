@@ -61,7 +61,7 @@ and unselected operands; optional archive identities are explicitly tagged.
 Package checksums retain their separate SHA-256 representation.
 
 The compiler semantic schema is deliberately incompatible with the former
-text-digest grammar (C 20, Rust 25). No old-key lookup or alternate encoding
+text-digest grammar (C 21, Rust 29). No old-key lookup or alternate encoding
 is supported. A coordinated rollout is necessary for consistent action
 identity; raw CAS blob identity and representation are unchanged.
 
@@ -77,7 +77,17 @@ invalidates the entire cache index in a durable transaction under the exclusive
 store lock. Startup completes orphan blob removal before accepting requests.
 Interrupted cleanup resumes on the next open. The root binding is retained;
 an index associated with a different content directory is rejected rather
-than cleared. Cache epoch transitions require a coordinated fleet restart.
+than cleared. Cache epoch transitions require a coordinated fleet restart. The independent
+metadata encoding revision is checked even when an unmanaged store is opened
+or a caller supplies its own cache epoch.
+
+Typed metadata uses postcard's compact, little-endian/varint Serde format.
+The shared codec checks exact frame size, bounds collection traversal,
+decoded storage estimates and nesting, rejects trailing data and supports
+incremental reader/writer I/O. Typed BLAKE3 identities include a codec domain
+separator. Raw content digests are unchanged. The fixed 73-byte CAS upload
+and 44-byte original-package headers are separate explicit little-endian
+formats; archive or blob bytes follow without being encoded as metadata.
 
 ## Action and storage contract
 

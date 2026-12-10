@@ -387,7 +387,7 @@ impl ResultCatalog {
             .set_cache_size(RESULT_CATALOG_PAGE_CACHE_BYTES)
             .create(&path)?;
         File::open(&directory)?.sync_all()?;
-        NativeStore::initialize_epoch(&db, epoch)?;
+        NativeStore::initialize_epoch(&db, Some(epoch))?;
         let write = db.begin_write()?;
         initialize(&write)?;
         duplicate_results::initialize(&write, false)?;

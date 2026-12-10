@@ -113,6 +113,92 @@ fn tree(namespace: u32, files: u32) -> Result<TreeManifest> {
     Ok(TreeManifest { root, entries })
 }
 
+fn output_manifest(files: u32) -> Result<ResultManifest> {
+    Ok(ResultManifest {
+        outputs: (1..=4)
+            .map(|i| Ok((format!("output-{i}"), Artifact::Tree(tree(i, files)?))))
+            .collect::<Result<_>>()?,
+        stdout: None,
+        stderr: None,
+    })
+}
+
+#[test]
+fn representative_metadata_round_trip() -> Result<()> {
+    let codec = sccache_binary_codec::encoding();
+    let toolchain = tree(0, 1000)?;
+    let result = output_manifest(250)?;
+    let tree_bytes = codec.encode(&toolchain)?;
+    let result_bytes = codec.encode(&result)?;
+    assert_eq!(codec.encoded_size(&toolchain)?, tree_bytes.len() as u64);
+    assert_eq!(codec.encoded_size(&result)?, result_bytes.len() as u64);
+
+    let received_tree: TreeManifest = codec.decode(&tree_bytes)?;
+    assert_eq!(received_tree, toolchain);
+    assert_eq!(received_tree.id()?, toolchain.id()?);
+    let received_result: ResultManifest =
+        codec.decode_from(result_bytes.as_slice(), result_bytes.len() as u64)?;
+    assert_eq!(received_result, result);
+    assert_eq!(received_result.id()?, result.id()?);
+    assert_eq!(codec.encode(&received_result)?, result_bytes);
+    assert_eq!(codec.encode(&received_tree)?, tree_bytes);
+    assert!(
+        codec
+            .decode::<TreeManifest>(&tree_bytes[..tree_bytes.len() - 1])
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "isolated representative codec benchmark"]
+fn benchmark_typed_metadata_codec() -> Result<()> {
+    const N: usize = 8;
+    let codec = sccache_binary_codec::encoding();
+    let tree = tree(0, 20_000)?;
+    let result = output_manifest(5_000)?;
+    fn benchmark<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq>(
+        label: &str,
+        value: &T,
+    ) -> Result<()> {
+        let codec = sccache_binary_codec::encoding();
+        let data = codec.encode(value)?;
+        let size = codec.encoded_size(value)?;
+        ensure!(size == data.len() as u64);
+        measure(&format!("{label} encode"), N, size, || {
+            for _ in 0..N {
+                std::hint::black_box(codec.encode(std::hint::black_box(value))?);
+            }
+            Ok(())
+        })?;
+        measure(&format!("{label} decode"), N, size, || {
+            for _ in 0..N {
+                let decoded: T = codec.decode(std::hint::black_box(&data))?;
+                std::hint::black_box(decoded);
+            }
+            Ok(())
+        })?;
+        measure(&format!("{label} streaming decode"), N, size, || {
+            for _ in 0..N {
+                let decoded: T = codec.decode_from(std::io::Cursor::new(&data), size)?;
+                std::hint::black_box(decoded);
+            }
+            Ok(())
+        })?;
+        ensure!(codec.decode::<T>(&data)? == *value);
+        Ok(())
+    }
+    benchmark("20k-entry toolchain", &tree)?;
+    benchmark("four 5k-entry output trees", &result)?;
+    ensure!(
+        codec
+            .decode::<ResultManifest>(&codec.encode(&result)?)?
+            .id()?
+            == result.id()?
+    );
+    Ok(())
+}
+
 struct Transport {
     peers: Vec<PeerId>,
     tree: TreeId,
@@ -203,13 +289,7 @@ fn benchmark_manifest_metadata() -> Result<()> {
         .enable_all()
         .build()?;
     let toolchain = tree(0, 20_000)?;
-    let result = ResultManifest {
-        outputs: (1..=4)
-            .map(|i| Ok((format!("output-{i}"), Artifact::Tree(tree(i, 5_000)?))))
-            .collect::<Result<_>>()?,
-        stdout: None,
-        stderr: None,
-    };
+    let result = output_manifest(5_000)?;
     let transport = Arc::new(Transport {
         peers: (1..=8).map(|i| PeerId::from_digest([i; 32])).collect(),
         tree: toolchain.id()?,

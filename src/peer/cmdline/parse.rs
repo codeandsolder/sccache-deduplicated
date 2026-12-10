@@ -237,6 +237,15 @@ fn identity_commands(
                 ),
         )
         .subcommand(
+            ClapCommand::new("cluster-migrate-registry")
+                .about("Convert the stopped scheduler enrollment registry to the current metadata format")
+                .arg(
+                    flag_infer_long("directory")
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .required(true),
+                ),
+        )
+        .subcommand(
             ClapCommand::new("cluster-revoke")
                 .about("Permanently revoke a peer in the offline scheduler registry")
                 .arg(
@@ -377,6 +386,12 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
             directory: matches
                 .get_one::<PathBuf>("directory")
                 .context("missing member directory")?
+                .clone(),
+        },
+        Some(("cluster-migrate-registry", matches)) => Command::ClusterMigrateRegistry {
+            directory: matches
+                .get_one::<PathBuf>("directory")
+                .context("missing cluster directory")?
                 .clone(),
         },
         Some(("cluster-revoke", matches)) => Command::ClusterRevoke {

@@ -92,7 +92,7 @@ impl BaselineArchive {
             })
             .collect();
         Ok(Self {
-            version: 1,
+            version: 2,
             scope: inventory.scope,
             attempt: inventory.attempt,
             cases: inventory.cases.values().cloned().collect(),
@@ -121,7 +121,7 @@ impl BaselineArchive {
             "baseline metadata exceeds limit"
         );
         let archive: Self = sccache_binary_codec::decode(bytes, limit)?;
-        ensure!(archive.version == 1, "unsupported baseline archive version");
+        ensure!(archive.version == 2, "unsupported baseline archive version");
         Ok(archive)
     }
 
@@ -131,7 +131,7 @@ impl BaselineArchive {
     /// # Errors
     /// Any inconsistent identity, missing dependency or invalid coverage fails.
     pub fn restore(self, source: &SourceSnapshot<'_>) -> Result<ShadowBaseline> {
-        ensure!(self.version == 1, "unsupported baseline archive version");
+        ensure!(self.version == 2, "unsupported baseline archive version");
         let inventory = TestInventory::from_scope(self.scope, self.attempt, self.cases)?;
         ensure!(
             source.id() == self.attempt.source,

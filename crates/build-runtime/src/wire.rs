@@ -1197,6 +1197,52 @@ mod owner_object_tests {
     use super::*;
     use crate::{PackageCompression, PackageIdentity, PackageReceipt, PackageSource, TreeMetadata};
 
+    #[test]
+    fn upload_and_package_headers_have_explicit_wire_layouts() -> Result<()> {
+        let upload = UploadHeader {
+            ticket: Ticket([0xab; 32]),
+            blob: BlobRef {
+                id: ContentId([0xcd; 32]),
+                size: 0x0807_0605_0403_0201,
+            },
+            encoding: 1,
+        };
+        let mut bytes = [0; 73];
+        bytes[..32].fill(0xab);
+        bytes[32..64].fill(0xcd);
+        bytes[64..73].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 1]);
+        assert_eq!(upload.to_wire(), bytes);
+        assert_eq!(UploadHeader::from_wire(bytes)?, upload);
+        bytes[72] = 2;
+        assert!(UploadHeader::from_wire(bytes).is_err());
+        for (tag, compression) in [
+            PackageCompression::Tar,
+            PackageCompression::Gzip,
+            PackageCompression::Xz,
+            PackageCompression::Zstd,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = PackageSource {
+                identity: PackageIdentity {
+                    sha256: [0xef; 32],
+                    compression,
+                },
+                size: 0x0807_0605_0403_0201,
+            };
+            let mut bytes = [0; 44];
+            bytes[..32].fill(0xef);
+            bytes[32] = u8::try_from(tag)?;
+            bytes[36..44].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(source.to_wire(), bytes);
+            assert_eq!(PackageSource::from_wire(bytes)?, source);
+            bytes[33] = 1;
+            assert!(PackageSource::from_wire(bytes).is_err());
+        }
+        Ok(())
+    }
+
     // The wire contract remains the value encoding, not an Arc identity.
     #[derive(Serialize)]
     enum ValueEncoding<'a> {

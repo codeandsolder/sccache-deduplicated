@@ -353,6 +353,14 @@ unsafe fn run(command: Command) -> Result<i32> {
         } => audit_index(&index, schema.as_deref(), &without, action_key.as_deref()),
         Command::ClusterInit { directory } => cluster_init(&directory),
         Command::ClusterId { directory } => cluster_id(&directory),
+        Command::ClusterMigrateRegistry { directory } => {
+            anyhow::ensure!(
+                directory.is_absolute(),
+                "cluster directory must be absolute"
+            );
+            sccache_cluster_identity::Registry::migrate_offline(&directory.join("registry.bin"))?;
+            Ok(0)
+        }
         Command::ClusterRevoke { directory, peer } => cluster_revoke(&directory, peer),
         Command::ClusterStatus {
             client_config,

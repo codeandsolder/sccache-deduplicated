@@ -40,6 +40,9 @@ pub enum Command {
     ClusterId {
         directory: std::path::PathBuf,
     },
+    ClusterMigrateRegistry {
+        directory: std::path::PathBuf,
+    },
     ClusterRevoke {
         directory: std::path::PathBuf,
         peer: ServerId,

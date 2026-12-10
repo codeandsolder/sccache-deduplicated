@@ -300,6 +300,16 @@ authenticate the role-bound leaf. A still-valid persisted identity does not
 require a bootstrap token. Existing clusters refuse to start without their
 durable enrollment registry; restore it from a consistent backup rather than
 creating an empty registry under an established CA.
+
+For the protocol 22 / cache epoch 18 transition, stop the scheduler and
+back up its enrollment registry before invoking the new binary as the
+scheduler service account:
+`sccache --peer cluster-migrate-registry --directory /var/lib/sccache-cluster/scheduler`.
+The explicit offline operation validates and atomically converts the previous
+registry, preserving enrolled roles and permanent revocations. It is
+idempotent for a valid current-format registry; ordinary startup accepts
+only the new format. Keep the backup for rollback before restarting the
+fleet. The coordinated wire-only updater is not a cache-format migration.
 Each peer's persistent P-256 public-key SHA-256 digest is its identity, not its
 address or current leaf. Leaves renew with the same key, and TLS contexts reload
 without stopping in-flight transfers. Job and exact-content capabilities still

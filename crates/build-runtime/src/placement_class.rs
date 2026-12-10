@@ -45,6 +45,7 @@ impl ExecutionSpec {
             stable.push(arg.as_slice());
         }
         let mut hash = blake3::Hasher::new();
+        hash.update(sccache_binary_codec::IDENTITY_DOMAIN);
         hash.update(b"sccache-placement-command-v2\0");
         let outputs = self
             .outputs

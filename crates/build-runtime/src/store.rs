@@ -35,6 +35,9 @@ mod allocation;
 const INDEX_PAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 const STORE_ROOT: TableDefinition<'static, u8, &[u8]> = TableDefinition::new("store_root_v1");
+// Separate local metadata encoding revision: unmanaged stores and callers
+// providing their own cache epoch must also reject the previous index layout.
+const STORE_CODEC_EPOCH: u64 = 1;
 const STORE_EPOCH: TableDefinition<'static, u8, u64> = TableDefinition::new("store_epoch_v1");
 const STORE_PATH_FORMAT: TableDefinition<'static, u8, u8> =
     TableDefinition::new("store_path_format");
@@ -1639,14 +1642,18 @@ impl NativeStore {
     // all index tables and setting the new epoch is one durable transaction.
     // If initialization or physical orphan recovery is interrupted, the next
     // open sees the new empty index and completes recovery before admission.
-    fn initialize_epoch(db: &Database, epoch: u64) -> Result<()> {
-        ensure!(epoch != 0, "native store epoch must be nonzero");
+    fn initialize_epoch(db: &Database, requested: Option<u64>) -> Result<()> {
         let write = db.begin_write()?;
-        let previous = {
+        let (previous, previous_codec) = {
             let state = write.open_table(STORE_EPOCH)?;
-            state.get(0)?.map(|value| value.value())
+            (
+                state.get(0)?.map(|value| value.value()),
+                state.get(1)?.map(|value| value.value()),
+            )
         };
-        if previous == Some(epoch) {
+        let epoch = requested.or(previous).unwrap_or(1);
+        ensure!(epoch != 0, "native store epoch must be nonzero");
+        if previous == Some(epoch) && previous_codec == Some(STORE_CODEC_EPOCH) {
             return Ok(());
         }
         let tables = write.list_tables()?.collect::<Vec<_>>();
@@ -1659,9 +1666,15 @@ impl NativeStore {
         for table in multimaps {
             write.delete_multimap_table(table)?;
         }
-        write.open_table(STORE_EPOCH)?.insert(0, epoch)?;
+        {
+            let mut state = write.open_table(STORE_EPOCH)?;
+            state.insert(0, epoch)?;
+            state.insert(1, STORE_CODEC_EPOCH)?;
+        }
         write.commit()?;
-        log::info!("native cache epoch changed from {previous:?} to {epoch}; cleared index");
+        log::info!(
+            "native cache epoch changed from {previous:?}/{previous_codec:?} to {epoch}/{STORE_CODEC_EPOCH}; cleared index"
+        );
         Ok(())
     }
 
@@ -1762,9 +1775,7 @@ impl NativeStore {
             File::open(&index_directory)?.sync_all()?;
         }
         // Validate the physical directories before changing durable cache state.
-        if let Some((_, epoch)) = managed {
-            Self::initialize_epoch(&db, epoch)?;
-        }
+        Self::initialize_epoch(&db, managed.map(|(_, epoch)| epoch))?;
         Self::initialize_index(&db)?;
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
