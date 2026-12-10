@@ -17,7 +17,7 @@ pub(super) struct FixInvocation {
 
 impl FixInvocation {
     /// Stock cargo-clippy implements --fix by selecting cargo fix, setting
-    /// the workspace driver, and passing lint flags via CLIPPY_ARGS.
+    /// the workspace driver, and passing lint flags via `CLIPPY_ARGS`.
     /// Keep Cargo's own fix proxy, not a local imitation of rustfix.
     pub(super) fn parse(args: &[OsString]) -> Result<Option<Self>> {
         let Some(command) = command_index(args) else {
@@ -150,8 +150,8 @@ impl FixInvocation {
         graph
     }
 
-    /// Cargo's primary-unit fix proxy does not use RUSTC_WRAPPER. It
-    /// invokes RUSTC_WORKSPACE_WRAPPER itself, so that entrypoint must route
+    /// Cargo's primary-unit fix proxy does not use `RUSTC_WRAPPER`. It
+    /// invokes `RUSTC_WORKSPACE_WRAPPER` itself, so that entrypoint must route
     /// to the same daemon. Non-primary units retain the outer wrapper.
     pub(super) fn configure(&self, command: &mut Command) -> Result<()> {
         let workspace = if self.clippy.is_some() {
