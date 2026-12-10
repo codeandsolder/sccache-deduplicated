@@ -229,15 +229,31 @@ impl BlobReader {
     /// Returns an error if the on-disk file or its chunk directory is malformed.
     pub fn open(file: File, encoding: BlobEncoding) -> Result<Self> {
         let stored_len = file.metadata()?.len();
-        Ok(Self::open_with_length(file, encoding, stored_len)?)
+        Ok(Self::open_with_length(file, encoding, stored_len, None)?)
     }
 
-    pub(crate) fn open_with_length(
+    /// The durable index, not the physical file's header, owns the logical
+    /// size. Reject an incompatible declaration before walking its frames.
+    #[cfg(all(unix, feature = "store"))]
+    pub(crate) fn open_indexed(
         file: File,
         encoding: BlobEncoding,
         stored_len: u64,
+        expected_len: u64,
+    ) -> io::Result<Self> {
+        Self::open_with_length(file, encoding, stored_len, Some(expected_len))
+    }
+
+    fn open_with_length(
+        file: File,
+        encoding: BlobEncoding,
+        stored_len: u64,
+        expected_len: Option<u64>,
     ) -> io::Result<Self> {
         if encoding == BlobEncoding::Raw {
+            if expected_len.is_some_and(|expected| expected != stored_len) {
+                return Err(invalid_blob_data("raw CAS logical length mismatch"));
+            }
             return Ok(Self {
                 file,
                 parts: Vec::new(),
@@ -254,6 +270,15 @@ impl BlobReader {
         let mut header = [0_u8; 32];
         read_at(&file, &mut header, 0)?;
         let (plain_len, count) = parse_header(&header).map_err(invalid_blob_data)?;
+        if expected_len.is_some_and(|expected| expected != plain_len) {
+            return Err(invalid_blob_data("encoded CAS logical length mismatch"));
+        }
+        // Every canonical frame has at most its plaintext length plus
+        // eight framing bytes. Reject trailing/excess payload before any
+        // allocation or per-frame positional I/O.
+        if stored_len > physical_bound(plain_len, encoding).map_err(invalid_blob_data)? {
+            return Err(invalid_blob_data("encoded CAS exceeds physical size bound"));
+        }
         if u64::from(count) > (stored_len - HEADER) / 9 {
             return Err(invalid_blob_data(
                 "CAS chunk index exceeds physical payload bounds",
@@ -303,9 +328,18 @@ impl BlobReader {
         })
     }
 
-    #[cfg(all(target_os = "linux", feature = "store"))]
+    #[cfg(all(unix, feature = "store"))]
     pub(crate) const fn physical_file(&self) -> &File {
         &self.file
+    }
+
+    #[cfg(all(unix, feature = "store"))]
+    pub(crate) fn verify_content(&mut self, expected: BlobRef) -> Result<()> {
+        crate::copy_verified(&mut *self, expected, io::sink())?;
+        // Do not retain a decompressed frame in every newly verified reader.
+        self.current = None;
+        self.rewind()?;
+        Ok(())
     }
 
     #[cfg(all(unix, feature = "store"))]
@@ -1002,6 +1036,35 @@ mod tests {
         assert_eq!(&bytes[..10], &input[CHUNK - 10..CHUNK]);
         reader.seek(SeekFrom::Start(0))?;
         assert_eq!(reader.read(&mut bytes[..10])?, 10);
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "store"))]
+    #[test]
+    fn indexed_reader_rejects_wrong_logical_lengths_in_both_encodings() -> Result<()> {
+        let bytes = b"actual content";
+        for encoding in [BlobEncoding::Raw, BlobEncoding::ZstdChunks] {
+            let mut file = tempfile::tempfile()?;
+            match encoding {
+                BlobEncoding::Raw => file.write_all(bytes)?,
+                BlobEncoding::ZstdChunks => {
+                    encode(bytes.as_slice(), &mut file, None)?;
+                }
+            }
+            let physical = file.metadata()?.len();
+            let size = u64::try_from(bytes.len())?;
+            for invalid in [size - 1, size + 1, u64::MAX] {
+                let error =
+                    BlobReader::open_indexed(file.try_clone()?, encoding, physical, invalid)
+                        .err()
+                        .context("wrong indexed logical size accepted")?;
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            }
+            let mut reader = BlobReader::open_indexed(file, encoding, physical, size)?;
+            let mut content = Vec::new();
+            reader.read_to_end(&mut content)?;
+            assert_eq!(content, bytes);
+        }
         Ok(())
     }
 

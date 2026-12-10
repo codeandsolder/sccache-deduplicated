@@ -7,6 +7,9 @@
 
 use anyhow::{Context, Result, ensure};
 use log::debug;
+
+mod dialect;
+pub(super) use dialect::Dialect;
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
@@ -19,19 +22,22 @@ use std::{
 /// cumulative file reads and decoded argument storage, not merely one file.
 const RESPONSE_BUDGET: u64 = 64 * 1024 * 1024;
 
+#[derive(Clone)]
 pub(super) struct ResponseBudget {
     remaining: u64,
 }
 
 impl Default for ResponseBudget {
     fn default() -> Self {
-        Self {
-            remaining: RESPONSE_BUDGET,
-        }
+        Self::new(RESPONSE_BUDGET)
     }
 }
 
 impl ResponseBudget {
+    pub(super) const fn new(remaining: u64) -> Self {
+        Self { remaining }
+    }
+
     fn charge(&mut self, bytes: u64) -> Result<()> {
         let Some(remaining) = self.remaining.checked_sub(bytes) else {
             self.remaining = 0;
@@ -41,14 +47,18 @@ impl ResponseBudget {
         Ok(())
     }
 
-    fn open(&mut self, path: &Path) -> Result<(File, Metadata)> {
+    fn charge_path(&mut self, path: &Path) -> Result<()> {
         // Charge even empty and missing files so expansion cannot perform
         // unbounded repeated opens without consuming the request budget.
         self.charge(
             u64::try_from(path.as_os_str().len())?
                 .checked_add(size_of::<Metadata>() as u64)
                 .context("response path size overflow")?,
-        )?;
+        )
+    }
+
+    fn open(&mut self, path: &Path) -> Result<(File, Metadata)> {
+        self.charge_path(path)?;
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -122,15 +132,19 @@ impl ResponseBudget {
 /// File identity is obtained from the descriptor we read, not a separately
 /// canonicalized pathname. Hardlinks and symlinks name the same active file.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct ResponseIdentity {
-    volume: u64,
-    id: [u8; 16],
+enum ResponseIdentity {
+    File {
+        volume: u64,
+        id: [u8; 16],
+    },
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    Captured(blake3::Hash),
 }
 
 #[cfg(unix)]
 fn response_identity(metadata: &Metadata) -> ResponseIdentity {
     use std::os::unix::fs::MetadataExt as _;
-    ResponseIdentity {
+    ResponseIdentity::File {
         volume: metadata.dev(),
         id: u128::from(metadata.ino()).to_le_bytes(),
     }
@@ -156,7 +170,7 @@ fn response_identity(file: &File) -> Result<ResponseIdentity> {
     if success == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    Ok(ResponseIdentity {
+    Ok(ResponseIdentity::File {
         volume: info.VolumeSerialNumber,
         id: info.FileId.Identifier,
     })
@@ -175,11 +189,25 @@ pub(super) struct ResponseFileExpansion {
 
 impl ResponseFileExpansion {
     pub(super) fn new(args: &[OsString]) -> Self {
+        Self::with_budget(args, ResponseBudget::default())
+    }
+
+    pub(super) fn with_budget(args: &[OsString], budget: ResponseBudget) -> Self {
         Self {
             pending: args.iter().rev().cloned().map(Entry::Argument).collect(),
             active: HashSet::new(),
-            budget: ResponseBudget::default(),
+            budget,
         }
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn into_budget(self) -> ResponseBudget {
+        self.budget
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn depth(&self) -> usize {
+        self.active.len()
     }
 
     pub(super) fn next_argument(&mut self) -> Option<OsString> {
@@ -200,10 +228,10 @@ impl ResponseFileExpansion {
     pub(super) fn expand(
         &mut self,
         file: &Path,
-        split: impl FnOnce(&str, &mut ResponseBudget) -> Result<Vec<OsString>>,
+        split: impl FnOnce(&[u8], &mut ResponseBudget) -> Result<Vec<OsString>>,
     ) -> bool {
         match self.expand_checked(file, split) {
-            Ok(()) => true,
+            Ok(_) => true,
             Err(error) => {
                 debug!(
                     "failed to expand response file {}: {error:#}",
@@ -214,11 +242,11 @@ impl ResponseFileExpansion {
         }
     }
 
-    fn expand_checked(
+    pub(super) fn expand_checked(
         &mut self,
         path: &Path,
-        split: impl FnOnce(&str, &mut ResponseBudget) -> Result<Vec<OsString>>,
-    ) -> Result<()> {
+        split: impl FnOnce(&[u8], &mut ResponseBudget) -> Result<Vec<OsString>>,
+    ) -> Result<Vec<u8>> {
         let (file, metadata) = self.budget.open(path)?;
         #[cfg(unix)]
         let identity = response_identity(&metadata);
@@ -229,7 +257,37 @@ impl ResponseFileExpansion {
             "cyclic response file reference"
         );
         let contents = self.budget.read_opened(file, &metadata)?;
-        let contents = std::str::from_utf8(&contents)?;
+        self.push_response(identity, &contents, split)?;
+        Ok(contents)
+    }
+
+    /// Replay bytes captured in another execution namespace. Identical
+    /// active bytes expand to identical cwd-relative directives, so a
+    /// content identity detects recursion through captured path aliases
+    /// without requiring a file to exist on the planning host.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn expand_captured(
+        &mut self,
+        path: &Path,
+        contents: &[u8],
+        split: impl FnOnce(&[u8], &mut ResponseBudget) -> Result<Vec<OsString>>,
+    ) -> Result<()> {
+        self.budget.charge_path(path)?;
+        self.budget.charge(u64::try_from(contents.len())?)?;
+        let identity = ResponseIdentity::Captured(blake3::hash(contents));
+        self.push_response(identity, contents, split)
+    }
+
+    fn push_response(
+        &mut self,
+        identity: ResponseIdentity,
+        contents: &[u8],
+        split: impl FnOnce(&[u8], &mut ResponseBudget) -> Result<Vec<OsString>>,
+    ) -> Result<()> {
+        ensure!(
+            !self.active.contains(&identity),
+            "cyclic response file reference"
+        );
         let arguments = split(contents, &mut self.budget)?;
         self.active.insert(identity);
         self.pending.push(Entry::EndFile(identity));
@@ -239,11 +297,73 @@ impl ResponseFileExpansion {
     }
 }
 
+/// Form one immutable argument snapshot before classification or hashing.
+/// No caller may independently expand response files after this step.
+pub(super) fn expand_driver_arguments<'a>(
+    arguments: &'a [OsString],
+    cwd: &Path,
+    dialect: Dialect,
+) -> Result<std::borrow::Cow<'a, [OsString]>> {
+    use crate::util::OsStrExt as _;
+    if !arguments
+        .iter()
+        .any(|arg| arg.as_encoded_bytes().starts_with(b"@") && arg.len() > 1)
+    {
+        return Ok(std::borrow::Cow::Borrowed(arguments));
+    }
+    let mut expanded = Vec::new();
+    let mut remaining_files = dialect.max_response_files();
+    let mut expansion = ResponseFileExpansion::new(arguments);
+    while let Some(argument) = expansion.next_argument() {
+        if let Some(path) = argument.split_prefix("@").filter(|path| !path.is_empty()) {
+            remaining_files = remaining_files
+                .checked_sub(1)
+                .context("compiler response-file count limit exceeded")?;
+            let path = cwd.join(path);
+            drop(
+                expansion
+                    .expand_checked(&path, |bytes, budget| dialect.words(bytes, budget))
+                    .with_context(|| format!("expand compiler response {}", path.display()))?,
+            );
+        } else {
+            expanded.push(argument);
+        }
+    }
+    Ok(std::borrow::Cow::Owned(expanded))
+}
+
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 // GNU response files support backslash quoting and either quote style.
 // Unlike a shell, '#' is not a comment delimiter and there is no expansion.
 pub(super) fn gnu_response_words(bytes: &[u8]) -> anyhow::Result<Vec<OsString>> {
+    gnu_response_words_bounded(bytes, &mut ResponseBudget::default())
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn gnu_response_words_bounded(
+    bytes: &[u8],
+    budget: &mut ResponseBudget,
+) -> Result<Vec<OsString>> {
+    strict_gnu_response_words(bytes, budget, GnuQuoteMode::Joined)
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GnuQuoteMode {
+    Joined,
+    Separate,
+}
+
+// mold <2.40.3 recognized quotes only at the beginning of a token and
+// ended that token at the closing quote. Newer mold joins quoted segments.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn strict_gnu_response_words(
+    bytes: &[u8],
+    budget: &mut ResponseBudget,
+    mode: GnuQuoteMode,
+) -> Result<Vec<OsString>> {
     use std::os::unix::ffi::OsStringExt;
+    ensure!(!bytes.contains(&0), "NUL in linker response file");
     let mut result = Vec::new();
     let mut word = Vec::new();
     let mut started = false;
@@ -260,15 +380,22 @@ pub(super) fn gnu_response_words(bytes: &[u8]) -> anyhow::Result<Vec<OsString>> 
         } else if let Some(delimiter) = quote {
             if byte == delimiter {
                 quote = None;
+                if mode == GnuQuoteMode::Separate {
+                    budget.push_argument(
+                        &mut result,
+                        OsString::from_vec(std::mem::take(&mut word)),
+                    )?;
+                    started = false;
+                }
             } else {
                 word.push(byte);
             }
-        } else if matches!(byte, b'\'' | b'"') {
+        } else if matches!(byte, b'\'' | b'"') && (!started || mode == GnuQuoteMode::Joined) {
             quote = Some(byte);
             started = true;
-        } else if byte.is_ascii_whitespace() {
+        } else if byte.is_ascii_whitespace() || byte == b'\x0b' {
             if started {
-                result.push(OsString::from_vec(std::mem::take(&mut word)));
+                budget.push_argument(&mut result, OsString::from_vec(std::mem::take(&mut word)))?;
                 started = false;
             }
         } else {
@@ -281,7 +408,7 @@ pub(super) fn gnu_response_words(bytes: &[u8]) -> anyhow::Result<Vec<OsString>> 
         "unterminated GNU response-file quoting"
     );
     if started {
-        result.push(OsString::from_vec(word));
+        budget.push_argument(&mut result, OsString::from_vec(word))?;
     }
     Ok(result)
 }
@@ -291,8 +418,12 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn words(contents: &str, budget: &mut ResponseBudget) -> Result<Vec<OsString>> {
-        budget.collect_arguments(contents.split_whitespace().map(OsString::from))
+    fn words(contents: &[u8], budget: &mut ResponseBudget) -> Result<Vec<OsString>> {
+        budget.collect_arguments(
+            std::str::from_utf8(contents)?
+                .split_whitespace()
+                .map(OsString::from),
+        )
     }
 
     #[test]
@@ -325,11 +456,11 @@ mod tests {
         fs::write(&first, b"@alias.rsp tail")?;
         fs::hard_link(&first, &alias)?;
         let args = [OsString::from("@first.rsp"), OsString::from("@alias.rsp")];
-        let result =
-            super::super::gcc::ExpandIncludeFile::new(directory.path(), &args).collect::<Vec<_>>();
+        assert!(expand_driver_arguments(&args, directory.path(), Dialect::GccPosix).is_err());
+        fs::write(&first, b"-DVALUE=1")?;
         assert_eq!(
-            result,
-            ["@alias.rsp", "tail", "@alias.rsp", "tail"].map(OsString::from)
+            expand_driver_arguments(&args, directory.path(), Dialect::GccPosix)?.as_ref(),
+            ["-DVALUE=1", "-DVALUE=1"].map(OsString::from)
         );
         Ok(())
     }
@@ -349,7 +480,7 @@ mod tests {
             let cwd = directory.path();
             let args = &args;
             scope.spawn(move || {
-                let gcc = super::super::gcc::ExpandIncludeFile::new(cwd, args).collect::<Vec<_>>();
+                let gcc = expand_driver_arguments(args, cwd, Dialect::GccPosix);
                 let rust = super::super::rust_response::expand(args, cwd);
                 let _ = send.send((gcc, rust));
             });
@@ -361,7 +492,7 @@ mod tests {
                 drop(receive.recv_timeout(Duration::from_secs(2))?);
             }
             let (gcc, rust) = result?;
-            assert_eq!(gcc, *args);
+            assert!(gcc.is_err());
             assert!(rust.is_err());
             Ok(())
         })?;

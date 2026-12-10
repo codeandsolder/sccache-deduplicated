@@ -53,14 +53,22 @@ impl CCompilerImpl for Nvhpc {
     fn version(&self) -> Option<String> {
         self.version.clone()
     }
-    fn parse_arguments(
+    fn parse_prepared_arguments(
         &self,
         arguments: &[OsString],
         cwd: &Path,
         _env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
+        let arguments = try_or_cannot_cache!(
+            super::response_files::expand_driver_arguments(
+                arguments,
+                cwd,
+                super::response_files::Dialect::Vendor
+            ),
+            "@"
+        );
         gcc::parse_arguments(
-            arguments,
+            &arguments,
             cwd,
             (gcc::ARGS, ARGS),
             self.nvcplusplus,

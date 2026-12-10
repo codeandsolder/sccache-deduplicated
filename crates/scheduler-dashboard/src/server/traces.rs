@@ -124,10 +124,13 @@ impl TraceService {
             quoted = serde_json::to_string(&id)?,
             limit = SPAN_LIMIT + 1
         );
-        let mut rows = self
-            .source()?
-            .rows(&query, SPAN_LIMIT + 1, Window::recent(604_800))
-            .await?;
+        let mut rows = tokio::time::timeout(
+            sccache_timing::timeouts().dashboard_trace_search(),
+            self.source()?
+                .rows(&query, SPAN_LIMIT + 1, Window::recent(604_800)),
+        )
+        .await
+        .context("trace detail exceeded its time budget")??;
         let truncated = rows.len() > SPAN_LIMIT;
         rows.truncate(SPAN_LIMIT);
         let root = rows.iter().find(|row| {
@@ -248,10 +251,10 @@ impl Source {
     }
 
     async fn rows(&self, query: &str, limit: usize, window: Window) -> Result<Vec<Row>> {
-        let _permit = self
-            .queries
-            .try_acquire()
-            .context("trace query capacity exhausted")?;
+        // The enclosing search/detail deadline includes queue time.
+        // A busy backend is not an error: wait for a permit instead of
+        // making concurrent dashboard users discard otherwise valid data.
+        let _permit = self.queries.acquire().await?;
         let start = jiff::Timestamp::from_nanosecond(window.start)?.to_string();
         let end = jiff::Timestamp::from_nanosecond(window.end)?.to_string();
         let response = self
@@ -420,6 +423,42 @@ fn span(mut row: Row) -> Result<TraceSpan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_trace_query_waits_for_backend_capacity_and_resumes() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let router = axum::Router::new().route(
+            "/select/logsql/query",
+            axum::routing::post(|| async { concat!(r#"{"count":"3"}"#, "\n") }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        // Keep ownership of the mock backend explicit, even on test failure.
+        let result = async {
+            let service = TraceService::new(Some(&url))?;
+            let source = service.source()?;
+            let held = source.queries.acquire_many(4).await?;
+            let window = Window { start: 17, end: 22 };
+            let mut query = Box::pin(source.rows("fixture", 1, window));
+            assert!(futures::poll!(&mut query).is_pending());
+
+            // Cancellation while queued does not leave a phantom permit.
+            let mut cancelled = Box::pin(source.rows("cancelled", 1, window));
+            assert!(futures::poll!(&mut cancelled).is_pending());
+            drop(cancelled);
+            drop(held);
+
+            let mut rows = tokio::time::timeout(std::time::Duration::from_secs(5), query).await??;
+            assert_eq!(rows.len(), 1);
+            let mut row = rows.pop().context("missing trace count")?;
+            assert_eq!(integer(&mut row, "count")?, 3);
+            assert_eq!(source.queries.available_permits(), 4);
+            Ok(())
+        }
+        .await;
+        server.abort();
+        result
+    }
 
     #[test]
     fn search_is_bounded_and_filter_is_literal() -> Result<()> {

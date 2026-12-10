@@ -11,6 +11,14 @@ use tokio::{
 const ACQUIRE: u8 = 1;
 const GRANTED: u8 = 2;
 const RELEASE: u8 = 3;
+const CANCEL: u8 = 4;
+const CANCELLED: u8 = 5;
+
+// A one-byte read is cancellation safe. EOF is distinct from a message.
+async fn read_message(stream: &mut UnixStream) -> Result<Option<u8>> {
+    let mut message = [0];
+    Ok((stream.read(&mut message).await? != 0).then_some(message[0]))
+}
 
 pub struct RemotePermit {
     // Dropping the sender releases the grant even when a command is cancelled.
@@ -50,16 +58,35 @@ async fn client_loop(
     mut stream: UnixStream,
     mut requests: mpsc::Receiver<oneshot::Sender<RemotePermit>>,
 ) -> Result<()> {
-    while let Some(request) = requests.recv().await {
+    while let Some(mut request) = requests.recv().await {
         // Cancellation before the request was serviced does not consume a grant.
         if request.is_closed() {
             continue;
         }
         stream.write_u8(ACQUIRE).await?;
-        ensure!(
-            stream.read_u8().await? == GRANTED,
-            "invalid compiler permit grant"
-        );
+        let granted = tokio::select! {
+            biased;
+            () = request.closed() => false,
+            message = read_message(&mut stream) => {
+                ensure!(message? == Some(GRANTED), "invalid compiler permit grant");
+                true
+            }
+        };
+        if !granted {
+            stream.write_u8(CANCEL).await?;
+            // The broker may have acquired a token and sent GRANTED just
+            // before receiving CANCEL. Consume that response too; the
+            // cancellation acknowledgement is the actual reuse barrier.
+            let mut response = read_message(&mut stream).await?;
+            if response == Some(GRANTED) {
+                response = read_message(&mut stream).await?;
+            }
+            ensure!(
+                response == Some(CANCELLED),
+                "invalid compiler permit cancellation acknowledgement"
+            );
+            continue;
+        }
         let (release, released) = oneshot::channel();
         // On a cancelled acquisition the permit is immediately dropped.
         drop(request.send(RemotePermit { _release: release }));
@@ -89,27 +116,34 @@ async fn serve_with<T, F: Future<Output = Result<T>>>(
     stream.set_nonblocking(true)?;
     let mut stream = UnixStream::from_std(stream)?;
     loop {
-        let mut message = [0];
-        if stream.read(&mut message).await? == 0 {
+        let Some(message) = read_message(&mut stream).await? else {
             return Ok(());
-        }
-        ensure!(message[0] == ACQUIRE, "invalid compiler permit request");
-        // If the executor dies in the admission queue, cancel the pending
-        // acquisition rather than waiting for an unrelated compiler to finish.
+        };
+        ensure!(message == ACQUIRE, "invalid compiler permit request");
+        // A cancelled or disconnected executor must leave the admission
+        // queue even when a running compiler holds every available permit.
         let token = tokio::select! {
-            result = stream.read(&mut message) => {
-                ensure!(result? == 0, "unexpected pending compiler permit message");
-                return Ok(());
+            message = read_message(&mut stream) => {
+                match message? {
+                    None => return Ok(()),
+                    Some(CANCEL) => {
+                        stream.write_u8(CANCELLED).await?;
+                        continue;
+                    }
+                    _ => anyhow::bail!("unexpected pending compiler permit message"),
+                }
             }
             result = acquire() => result?,
         };
         stream.write_u8(GRANTED).await?;
-        let read = stream.read(&mut message).await?;
+        let message = read_message(&mut stream).await?;
         drop(token);
-        if read == 0 {
-            return Ok(());
+        match message {
+            None => return Ok(()),
+            Some(RELEASE) => {}
+            Some(CANCEL) => stream.write_u8(CANCELLED).await?,
+            _ => anyhow::bail!("invalid compiler permit release"),
         }
-        ensure!(message[0] == RELEASE, "invalid compiler permit release");
     }
 }
 
@@ -117,6 +151,79 @@ async fn serve_with<T, F: Future<Output = Result<T>>>(
 mod tests {
     use super::*;
     use std::{os::unix::net::UnixStream as StdStream, time::Duration};
+
+    #[tokio::test]
+    async fn client_cancels_pending_grant_and_reuses_connection_after_race() -> Result<()> {
+        for raced_grant in [false, true] {
+            let (socket, peer) = StdStream::pair()?;
+            peer.set_nonblocking(true)?;
+            let mut peer = UnixStream::from_std(peer)?;
+            let client = RemoteClient::new(socket)?;
+            let mut request = Box::pin(client.acquire());
+            tokio::select! {
+                message = tokio::time::timeout(Duration::from_secs(5), peer.read_u8()) => assert_eq!(message??, ACQUIRE),
+                result = &mut request => anyhow::bail!("request completed without grant: {}", result.is_ok()),
+            }
+            drop(request);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), peer.read_u8()).await??,
+                CANCEL
+            );
+            if raced_grant {
+                peer.write_u8(GRANTED).await?;
+            }
+            peer.write_u8(CANCELLED).await?;
+            let mut next = Box::pin(client.acquire());
+            tokio::select! {
+                message = tokio::time::timeout(Duration::from_secs(5), peer.read_u8()) => assert_eq!(message??, ACQUIRE),
+                result = &mut next => anyhow::bail!("request completed before next grant: {}", result.is_ok()),
+            }
+            peer.write_u8(GRANTED).await?;
+            let permit = tokio::time::timeout(Duration::from_secs(5), next).await??;
+            drop(permit);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), peer.read_u8()).await??,
+                RELEASE
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn broker_cancels_before_or_after_grant_without_consuming_permit() -> Result<()> {
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let held = permits.acquire().await?;
+        let (socket, peer) = StdStream::pair()?;
+        socket.set_nonblocking(true)?;
+        let mut socket = UnixStream::from_std(socket)?;
+        let broker_permits = permits.clone();
+        let broker = crate::util::spawn(async move {
+            serve_with(peer, || async { Ok(broker_permits.acquire().await?) }).await
+        });
+        socket.write_u8(ACQUIRE).await?;
+        socket.write_u8(CANCEL).await?;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), socket.read_u8()).await??,
+            CANCELLED
+        );
+        assert_eq!(permits.available_permits(), 0);
+        drop(held);
+        socket.write_u8(ACQUIRE).await?;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), socket.read_u8()).await??,
+            GRANTED
+        );
+        assert_eq!(permits.available_permits(), 0);
+        socket.write_u8(CANCEL).await?;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), socket.read_u8()).await??,
+            CANCELLED
+        );
+        assert_eq!(permits.available_permits(), 1);
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(5), broker).await???;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn disconnected_executor_cannot_leak_a_cpu_permit() -> Result<()> {
