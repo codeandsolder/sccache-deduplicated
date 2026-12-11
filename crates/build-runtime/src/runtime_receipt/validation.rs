@@ -30,6 +30,13 @@ pub trait CallerNamespace {
     /// Directory records require topology; named lookups require content.
     fn used(&mut self, _path: &BuildPath, _content: bool) {}
 
+    /// Content consumed inside a qualified compiler source-loader scope.
+    /// The default retains the ordinary dependency. A consumer which
+    /// distinguishes roles must still retain independent opaque uses.
+    fn used_compiler_source(&mut self, path: &BuildPath) {
+        self.used(path, true);
+    }
+
     /// A named lookup consumes the inode's metadata, not necessarily
     /// its regular-file contents. The default retains full content for
     /// callers which do not support separate dependency identities.
@@ -462,6 +469,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         path: &ObservedPath,
         kind: &LookupKind,
         outcome: &LookupOutcome,
+        source_access: Option<super::source_protocol::SourceAccess>,
     ) -> Result<()> {
         let mut policy = lookup_policy(kind)?;
         if matches!(kind, LookupKind::Open { resolve, .. } if resolve & libc::RESOLVE_NO_XDEV != 0)
@@ -486,7 +494,11 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             && let NamespaceLookup::Present { object, .. } = &observed
             && let Some(origin) = &object.origin
         {
-            self.caller.used(origin, true);
+            if source_access.is_some() {
+                self.caller.used_compiler_source(origin);
+            } else {
+                self.caller.used(origin, true);
+            }
         }
 
         match outcome {
@@ -775,12 +787,12 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             RuntimeObservation::Lookup {
                 path,
                 kind,
+                source_access,
                 outcome,
                 kernel_entries,
-                ..
             } => {
                 self.install_kernel_entries(kernel_entries)?;
-                let result = self.lookup_observation(path, kind, outcome);
+                let result = self.lookup_observation(path, kind, outcome, *source_access);
                 self.overlay.kernel_entries(&BTreeMap::new());
                 result
             }

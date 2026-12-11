@@ -296,6 +296,8 @@ struct Capture<'a> {
     content_paths: BTreeSet<BuildPath>,
     directories: BTreeMap<BuildPath, Vec<Vec<u8>>>,
     used_content: BTreeSet<BuildPath>,
+    compiler_source_content: BTreeSet<BuildPath>,
+    opaque_content: BTreeSet<BuildPath>,
     used_metadata: BTreeSet<BuildPath>,
     used_topology: BTreeSet<BuildPath>,
     negative: BTreeSet<BuildPath>,
@@ -349,6 +351,8 @@ impl<'a> Capture<'a> {
             content_paths: BTreeSet::new(),
             directories: BTreeMap::new(),
             used_content: BTreeSet::new(),
+            compiler_source_content: BTreeSet::new(),
+            opaque_content: BTreeSet::new(),
             used_metadata: BTreeSet::new(),
             used_topology: BTreeSet::new(),
             negative: BTreeSet::new(),
@@ -583,9 +587,15 @@ impl CallerNamespace for Capture<'_> {
     fn used(&mut self, path: &BuildPath, content: bool) {
         if content {
             self.used_content.insert(path.clone());
+            self.opaque_content.insert(path.clone());
         } else {
             self.used_topology.insert(path.clone());
         }
+    }
+
+    fn used_compiler_source(&mut self, path: &BuildPath) {
+        self.used_content.insert(path.clone());
+        self.compiler_source_content.insert(path.clone());
     }
 
     fn used_metadata(&mut self, path: &BuildPath) {
@@ -1122,6 +1132,7 @@ fn resolve_attempt(
     receipt: &RuntimeReceipt,
     scope: ValidationScope,
 ) -> Result<DependencyDecision> {
+    receipt.validate_source_authority(plan.spec.source_driver.is_some())?;
     let (mut root, members, response_entries) = receipt_namespace(plan)?;
     let namespace = manifest_namespace(plan, &root)?.with_execution_layout(&plan.spec)?;
     let mut capture = Capture::new(plan);
@@ -1160,6 +1171,20 @@ fn resolve_attempt(
         &members,
         retained.is_some(),
     )?;
+    if plan.spec.source_driver.is_some() {
+        debug!(
+            "compiler source provenance: {} loader-only content names, {} dual-role content names, {} opaque content names",
+            capture
+                .compiler_source_content
+                .difference(&capture.opaque_content)
+                .count(),
+            capture
+                .compiler_source_content
+                .intersection(&capture.opaque_content)
+                .count(),
+            capture.opaque_content.len()
+        );
+    }
     capture.log(validation);
     if let Validation::Verified(_) = validation {
         capture.recheck()?;

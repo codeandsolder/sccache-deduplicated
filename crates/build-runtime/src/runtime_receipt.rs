@@ -209,6 +209,26 @@ impl RuntimeReceipt {
         })
     }
 
+    /// The declaration must explicitly authorize the compiler that
+    /// generated source provenance. Untagged receipts are always valid.
+    ///
+    /// # Errors
+    /// The receipt carries source roles without an admitted source driver.
+    pub fn validate_source_authority(&self, authorized: bool) -> Result<()> {
+        ensure!(
+            authorized
+                || !self.observations.iter().any(|entry| matches!(
+                    entry,
+                    RuntimeObservation::Lookup {
+                        source_access: Some(_),
+                        ..
+                    }
+                )),
+            "unqualified compiler source provenance"
+        );
+        Ok(())
+    }
+
     fn validate_private_mounts(&self) -> Result<()> {
         for (path, manifest) in &self.private_mounts {
             ensure!(
@@ -272,7 +292,7 @@ impl RuntimeReceipt {
                     kernel_entries,
                     ..
                 } => {
-                    if source_access.is_some() {
+                    if let Some(access) = source_access {
                         ensure!(
                             matches!(
                                 kind,
@@ -282,6 +302,17 @@ impl RuntimeReceipt {
                             ),
                             "source access must describe a loader lookup"
                         );
+                        if let LookupKind::Open { flags, .. } = kind {
+                            ensure!(
+                                *access != source_protocol::SourceAccess::Exists,
+                                "existence probe cannot claim file content"
+                            );
+                            // Linux native open flags (both supported ABIs).
+                            ensure!(
+                                flags & 0x0040_0243 == 0,
+                                "source loader cannot claim a writable open"
+                            );
+                        }
                     }
                     validate_kernel_entries(kernel_entries, &descriptors)?;
                     outcome.validate_lookup(kind)?;
