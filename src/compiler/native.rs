@@ -208,7 +208,7 @@ fn retained_authorization_groups_exact_content_by_session() -> Result<()> {
 #[test]
 fn retained_authorization_batches_ipc_and_rechecks_later_requests() -> Result<()> {
     use crate::protocol::{MAX_INTERMEDIATE_AUTHORIZATION_BLOBS, TransferReply, TransferRequest};
-    use std::{io::Read, os::unix::net::UnixStream};
+    use std::os::unix::net::UnixStream;
 
     let session = Ticket([1; 32]);
     let other = Ticket([2; 32]);
@@ -234,12 +234,8 @@ fn retained_authorization_batches_ipc_and_rechecks_later_requests() -> Result<()
     server.set_read_timeout(Some(Duration::from_secs(5)))?;
     let worker = std::thread::spawn(move || -> Result<()> {
         let read_request = |server: &mut UnixStream| -> Result<(Ticket, Vec<BlobRef>)> {
-            let mut header = [0; 4];
-            server.read_exact(&mut header)?;
-            let mut bytes = vec![0; usize::try_from(u32::from_be_bytes(header))?];
-            server.read_exact(&mut bytes)?;
             let Request::Transfer(TransferRequest::IntermediateAuthorize { session, blobs }) =
-                bincode::deserialize(&bytes)?
+                crate::ipc::read_sync(server)?
             else {
                 anyhow::bail!("unexpected authorization request");
             };
@@ -260,7 +256,7 @@ fn retained_authorization_batches_ipc_and_rechecks_later_requests() -> Result<()
             }
             requests += 1;
             assert!(requests <= 6, "authorization regressed to excessive IPC");
-            crate::util::write_length_prefixed_bincode(
+            crate::util::write_length_prefixed_metadata(
                 &mut server,
                 Response::Transfer(Ok(TransferReply::Ack)),
             )?;
@@ -276,7 +272,7 @@ fn retained_authorization_batches_ipc_and_rechecks_later_requests() -> Result<()
                 size: 0
             }]
         );
-        crate::util::write_length_prefixed_bincode(
+        crate::util::write_length_prefixed_metadata(
             &mut server,
             Response::Transfer(Err("closed intermediate session".into())),
         )?;

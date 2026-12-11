@@ -9,13 +9,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use serde::{Deserialize, Serialize};
 
 use super::{PeerId, Role};
 
 const REGISTRY_LIMIT: u64 = 16 * 1024 * 1024;
-const FORMAT: &[u8; 8] = b"SCCREG02";
+const REGISTRY_MAGIC: &[u8] = b"SCCACHE-REGISTRY-POSTCARD-1\0";
+const PREVIOUS_NODE_MAGIC: &[u8] = b"SCCREG02";
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Record {
@@ -25,8 +26,8 @@ struct Record {
 
 type Records = BTreeMap<PeerId, Record>;
 
-fn codec() -> impl Options {
-    sccache_binary_codec::encoding().with_limit(REGISTRY_LIMIT)
+const fn codec() -> sccache_binary_codec::Codec {
+    sccache_binary_codec::encoding().with_limit(REGISTRY_LIMIT - REGISTRY_MAGIC.len() as u64)
 }
 
 fn publish(
@@ -35,13 +36,13 @@ fn publish(
     updated: Records,
     revocations: Option<&tokio::sync::watch::Sender<u64>>,
 ) -> Result<()> {
-    let bytes = codec().serialize(&updated)?;
+    let bytes = codec().encode(&updated)?;
     ensure!(
-        bytes.len() as u64 <= REGISTRY_LIMIT - FORMAT.len() as u64,
+        bytes.len() as u64 <= REGISTRY_LIMIT - REGISTRY_MAGIC.len() as u64,
         "enrollment registry too large"
     );
     sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
-        file.write_all(FORMAT)?;
+        file.write_all(REGISTRY_MAGIC)?;
         Ok(file.write_all(&bytes)?)
     })?;
     // Readers see the previous committed state until the in-memory publication.
@@ -58,6 +59,73 @@ fn publish(
     }
     sccache_atomic_file::sync_parent(path)?;
     Ok(())
+}
+
+fn lock_registry(path: &Path) -> Result<fs::File> {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    lock.try_lock()
+        .context("enrollment registry already in use")?;
+    Ok(lock)
+}
+
+fn decode_registry(bytes: &[u8]) -> Result<Records> {
+    let payload = bytes
+        .strip_prefix(REGISTRY_MAGIC)
+        .context("unsupported enrollment registry format; offline migration required")?;
+    Ok(codec().decode(payload)?)
+}
+
+// Only the explicit offline upgrade command understands the previous layout.
+// Its fixed record width allows strict length validation before any allocation.
+fn decode_previous_registry(bytes: &[u8]) -> Result<Records> {
+    const WIDTH: usize = 37;
+    let (bytes, unified) = bytes
+        .strip_prefix(PREVIOUS_NODE_MAGIC)
+        .map_or((bytes, false), |body| (body, true));
+    let (count, payload) = bytes
+        .split_first_chunk::<8>()
+        .context("truncated previous enrollment registry")?;
+    let count = u64::from_le_bytes(*count);
+    let (entries, remainder) = payload.as_chunks::<WIDTH>();
+    ensure!(
+        remainder.is_empty() && count == entries.len() as u64,
+        "invalid previous enrollment registry length"
+    );
+    let mut records = Records::new();
+    for record in entries {
+        let id = PeerId::from_digest(record[..32].try_into()?);
+        let retired_submission = match u32::from_le_bytes(record[32..36].try_into()?) {
+            1 => false,
+            2 if !unified => true,
+            _ => anyhow::bail!("invalid previous enrollment role"),
+        };
+        let revoked = match record[36] {
+            0 => false,
+            1 => true,
+            _ => anyhow::bail!("invalid previous enrollment revocation flag"),
+        };
+        ensure!(
+            records
+                .last_key_value()
+                .is_none_or(|(previous, _)| *previous < id),
+            "previous enrollment registry is not strictly ordered"
+        );
+        records.insert(
+            id,
+            Record {
+                role: Role::Node,
+                revoked: revoked || retired_submission,
+            },
+        );
+    }
+    Ok(records)
 }
 
 /// One scheduler-owned registry; its persistent tombstones prevent re-enrollment
@@ -90,80 +158,31 @@ impl Registry {
         Self::open_inner(path, false)
     }
 
-    fn lock(path: &Path) -> Result<fs::File> {
-        let mut lock_path = path.as_os_str().to_owned();
-        lock_path.push(".lock");
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)?;
-        lock.try_lock()
-            .context("enrollment registry already in use")?;
-        Ok(lock)
-    }
-
-    fn read(file: fs::File) -> Result<Vec<u8>> {
-        sccache_bounded_io::read_file(file, REGISTRY_LIMIT).context("read enrollment registry")
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Records> {
-        let body = bytes
-            .strip_prefix(FORMAT)
-            .context("registry requires offline cluster-migrate-registry")?;
-        Ok(codec().deserialize(body)?)
-    }
-
-    /// Convert the retired split-role registry while the scheduler is stopped.
-    /// Preserve existing executor identities and all revocation tombstones;
-    /// retire the separate submission identities. Never interpret old records
-    /// in the serving runtime.
-    ///
+    /// Convert either the retired split-role registry or the marked unified
+    /// node registry while the scheduler is stopped. Preserve executor keys
+    /// and all tombstones; permanently retire separate submission identities.
     /// # Errors
     /// Returns an error for a locked, missing, invalid or unwritable registry.
     pub fn migrate(path: &Path) -> Result<bool> {
-        #[derive(Deserialize)]
-        enum LegacyRole {
-            Scheduler,
-            Worker,
-            Client,
-        }
-        #[derive(Deserialize)]
-        struct LegacyRecord {
-            role: LegacyRole,
-            revoked: bool,
-        }
-
-        let _lock = Self::lock(path)?;
-        let bytes = Self::read(fs::File::open(path)?)?;
-        if bytes.starts_with(FORMAT) {
-            Self::decode(&bytes)?;
+        let _lock = lock_registry(path)?;
+        let bytes = sccache_bounded_io::read_file(fs::File::open(path)?, REGISTRY_LIMIT)
+            .context("read offline enrollment registry")?;
+        if bytes.starts_with(REGISTRY_MAGIC) {
+            decode_registry(&bytes)?;
             return Ok(false);
         }
-        let legacy: BTreeMap<PeerId, LegacyRecord> = codec().deserialize(&bytes)?;
-        let mut updated = Records::new();
-        for (id, record) in legacy {
-            ensure!(
-                !matches!(record.role, LegacyRole::Scheduler),
-                "unexpected scheduler enrollment record"
-            );
-            updated.insert(
-                id,
-                Record {
-                    role: Role::Node,
-                    revoked: record.revoked || matches!(record.role, LegacyRole::Client),
-                },
-            );
-        }
+        let updated = decode_previous_registry(&bytes)?;
         publish(path, &RwLock::new(Records::new()), updated, None)?;
         Ok(true)
     }
 
     fn open_inner(path: &Path, initialize: bool) -> Result<Self> {
-        let lock = Self::lock(path)?;
+        let lock = lock_registry(path)?;
         let records = match fs::File::open(path) {
-            Ok(file) => RwLock::new(Self::decode(&Self::read(file)?)?),
+            Ok(file) => RwLock::new(decode_registry(&sccache_bounded_io::read_file(
+                file,
+                REGISTRY_LIMIT,
+            )?)?),
             Err(error) if initialize && error.kind() == std::io::ErrorKind::NotFound => {
                 let records = RwLock::new(Records::new());
                 publish(path, &records, Records::new(), None)?;
@@ -299,14 +318,19 @@ mod tests {
         let revoked = PeerId::from_digest([2; 32]);
         let client = PeerId::from_digest([3; 32]);
         // Original fixed-int layout: peer -> (role discriminant, revoked).
-        let original = codec().serialize(&BTreeMap::from([
-            (worker, (1_u32, false)),
-            (revoked, (1_u32, true)),
-            (client, (2_u32, false)),
-        ]))?;
+        let mut original = 3_u64.to_le_bytes().to_vec();
+        for (id, role, revoked) in [
+            (worker, 1_u32, false),
+            (revoked, 1, true),
+            (client, 2, false),
+        ] {
+            original.extend_from_slice(id.digest());
+            original.extend_from_slice(&role.to_le_bytes());
+            original.push(u8::from(revoked));
+        }
         fs::write(&path, &original)?;
         assert!(Registry::open(&path).is_err());
-        let lock = Registry::lock(&path)?;
+        let lock = lock_registry(&path)?;
         assert!(Registry::migrate(&path).is_err());
         drop(lock);
         assert!(Registry::migrate(&path)?);
@@ -318,6 +342,35 @@ mod tests {
             assert!(registry.register(id, Role::Node).is_err());
         }
         assert_eq!(registry.revoked()?, vec![revoked, client]);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_preserves_unified_node_registry_and_rejects_split_roles_in_it() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("registry.bin");
+        let active = PeerId::from_digest([4; 32]);
+        let revoked = PeerId::from_digest([5; 32]);
+        let mut previous = PREVIOUS_NODE_MAGIC.to_vec();
+        previous.extend_from_slice(&2_u64.to_le_bytes());
+        for (id, tombstone) in [(active, false), (revoked, true)] {
+            previous.extend_from_slice(id.digest());
+            previous.extend_from_slice(&1_u32.to_le_bytes());
+            previous.push(u8::from(tombstone));
+        }
+        let mut corrupt = previous.clone();
+        corrupt[PREVIOUS_NODE_MAGIC.len() + 8 + 32] = 2;
+        fs::write(&path, &corrupt)?;
+        assert!(Registry::migrate(&path).is_err());
+        assert_eq!(fs::read(&path)?, corrupt);
+        fs::write(&path, &previous)?;
+        assert!(Registry::open(&path).is_err());
+        assert!(Registry::migrate(&path)?);
+        assert!(!Registry::migrate(&path)?);
+        let registry = Registry::open(&path)?;
+        assert!(registry.is_active(active, Role::Node)?);
+        assert_eq!(registry.revoked()?, vec![revoked]);
+        assert!(registry.register(revoked, Role::Node).is_err());
         Ok(())
     }
 

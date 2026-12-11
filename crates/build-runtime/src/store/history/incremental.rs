@@ -3,7 +3,7 @@
 use super::{ResultCatalog, encoding};
 use crate::{ContentId, IncrementalHead, IncrementalPredecessor, IncrementalSupersession, PeerId};
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use redb::{
     MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
     ReadableTableMetadata, TableDefinition, WriteTransaction,
@@ -40,7 +40,7 @@ struct Record {
 
 fn digest(peer: PeerId) -> Result<Digest> {
     encoding()
-        .serialize(&peer)?
+        .encode(&peer)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid peer digest"))
 }
@@ -78,7 +78,7 @@ fn read_record(
 ) -> Result<Option<Record>> {
     table
         .get(key)?
-        .map(|value| encoding().deserialize(value.value()))
+        .map(|value| encoding().decode(value.value()))
         .transpose()
         .map_err(Into::into)
 }
@@ -132,7 +132,7 @@ fn upsert(
         retirement,
         age,
     };
-    table.insert(&key, encoding().serialize(&record)?.as_slice())?;
+    table.insert(&key, encoding().encode(&record)?.as_slice())?;
     write.open_table(AGE)?.insert(age, &key)?;
     write
         .open_multimap_table(FAMILIES)?

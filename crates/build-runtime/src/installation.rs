@@ -4,7 +4,7 @@ use crate::{
     BlobRef, PackageIdentity, PackageSource, TreeEntry, TreeId, TreeManifest, TreePath, TreeRecipe,
 };
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use sccache_binary_codec::encoding;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,8 +12,8 @@ use std::{
     io::{Read, Write},
 };
 
-const MANIFEST_MAGIC: &[u8] = b"sccache-installation-manifest-v2\0";
-const RECIPE_MAGIC: &[u8] = b"sccache-installation-recipe-v1\0";
+const MANIFEST_MAGIC: &[u8] = b"sccache-installation-manifest-v3\0";
+const RECIPE_MAGIC: &[u8] = b"sccache-installation-recipe-v2\0";
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A portable manifest derived from an original verified package. It contains
@@ -42,9 +42,7 @@ pub fn write_document<T: Serialize>(
     magic: &[u8],
     document: &T,
 ) -> Result<()> {
-    let encoded = encoding()
-        .with_limit(MAX_METADATA_BYTES)
-        .serialize(document)?;
+    let encoded = encoding().with_limit(MAX_METADATA_BYTES).encode(document)?;
     ensure!(
         u64::try_from(encoded.len())? <= MAX_METADATA_BYTES,
         "installation metadata exceeds limit"

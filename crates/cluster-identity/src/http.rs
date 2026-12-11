@@ -17,7 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{MethodRouter, any, get},
 };
-use bincode::Options;
+
 use btls::{
     asn1::Asn1Time,
     ssl::{
@@ -45,13 +45,18 @@ pub use client::{ClusterHttpClient, EnrollmentClient, MeshDialPurpose};
 
 pub const PATH_HEADER: &str = "x-sccache-network-path";
 
+// All cluster RPCs, including enrollment, share the same metadata format
+// generation. Old clients cannot reach a new endpoint, and new clients
+// never send the new codec to a previous endpoint.
+const CODEC_PREFIX: &str = "/codec/postcard-v1";
+
 const CONTROL_LIMIT: usize = 64 * 1024;
 const HTTP_HEADER_LIMIT: usize = 64 * 1024;
 const ENROLL_NODE: &str = "/api/v1/cluster/enroll/node";
 const RENEW: &str = "/api/v1/cluster/renew";
 const PROBE: &str = "/api/v1/cluster/probe";
 
-fn codec() -> impl Options {
+const fn codec() -> sccache_binary_codec::Codec {
     sccache_binary_codec::encoding().with_limit(CONTROL_LIMIT as u64)
 }
 
@@ -335,7 +340,7 @@ impl ClusterListener {
 
     fn bind_router(&self, router: Router, authorize: PeerAuthorization) -> ClusterRouter {
         ClusterRouter {
-            router,
+            router: Router::new().nest_service(CODEC_PREFIX, router),
             authorize,
             id: self.id,
             role: self.role,
@@ -553,7 +558,7 @@ fn issue_result(
     result: std::result::Result<Result<EnrollmentResponse>, tokio::task::JoinError>,
 ) -> Response {
     match result {
-        Ok(Ok(issued)) => codec().serialize(&issued).map_or_else(
+        Ok(Ok(issued)) => codec().encode(&issued).map_or_else(
             |_| {
                 response(
                     StatusCode::INTERNAL_SERVER_ERROR,

@@ -56,7 +56,9 @@ const fn response_limit(success: bool) -> usize {
 }
 
 /// Decode exactly one complete control-plane reply or request.
-pub(super) fn decode_bincode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> bincode::Result<T> {
+pub(super) fn decode_metadata<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> sccache_binary_codec::Result<T> {
     sccache_binary_codec::decode(bytes, bytes.len() as u64)
 }
 
@@ -196,7 +198,7 @@ async fn send<T: serde::de::DeserializeOwned>(req: wreq::RequestBuilder) -> Resu
         }
         return Err(ControlHttpFailure { status, message }.into());
     }
-    decode_bincode(&bytes).context("failed to decode distributed HTTP response")
+    decode_metadata(&bytes).context("failed to decode distributed HTTP response")
 }
 
 #[cfg(test)]
@@ -394,7 +396,7 @@ mod tests {
             send_control(client.post(invalid.as_str()).timeout(timeout))
         })
         .await;
-        assert!(result.is_err_and(|error| error.is::<bincode::Error>()));
+        assert!(result.is_err_and(|error| error.is::<sccache_binary_codec::Error>()));
         assert_eq!(attempts, 1);
         handler.join().expect("invalid response server");
         Ok(())
@@ -466,16 +468,20 @@ mod tests {
     }
 
     #[test]
-    fn bincode_decoder_rejects_claimed_lengths_beyond_received_bytes() {
-        let reported_length = 1_000_000_u64.to_le_bytes();
-        assert!(decode_bincode::<Vec<u8>>(&reported_length).is_err());
-        let encoded = bincode::serialize(&vec![1_u8, 2, 3]).expect("encode");
+    fn metadata_decoder_rejects_claimed_lengths_beyond_received_bytes() {
+        let reported_length = sccache_binary_codec::encoding()
+            .encode(&1_000_000_u64)
+            .expect("encode length");
+        assert!(decode_metadata::<Vec<u8>>(&reported_length).is_err());
+        let encoded = sccache_binary_codec::encoding()
+            .encode(&vec![1_u8, 2, 3])
+            .expect("encode");
         assert_eq!(
-            decode_bincode::<Vec<u8>>(&encoded).expect("valid bincode"),
+            decode_metadata::<Vec<u8>>(&encoded).expect("valid metadata"),
             vec![1, 2, 3]
         );
         let mut trailing = encoded;
         trailing.push(0);
-        assert!(decode_bincode::<Vec<u8>>(&trailing).is_err());
+        assert!(decode_metadata::<Vec<u8>>(&trailing).is_err());
     }
 }

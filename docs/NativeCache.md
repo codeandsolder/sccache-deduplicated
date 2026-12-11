@@ -91,7 +91,7 @@ and unselected operands; optional archive identities are explicitly tagged.
 Package checksums retain their separate SHA-256 representation.
 
 The compiler semantic schema is deliberately incompatible with the former
-text-digest grammar (C 20, Rust 25). No old-key lookup or alternate encoding
+text-digest grammar (C 21, Rust 29). No old-key lookup or alternate encoding
 is supported. A coordinated rollout is necessary for consistent action
 identity; raw CAS blob identity and representation are unchanged.
 
@@ -107,7 +107,20 @@ invalidates the entire cache index in a durable transaction under the exclusive
 store lock. Startup completes orphan blob removal before accepting requests.
 Interrupted cleanup resumes on the next open. The root binding is retained;
 an index associated with a different content directory is rejected rather
-than cleared. Cache epoch transitions require a coordinated fleet restart.
+than cleared. Cache epoch transitions require a coordinated fleet restart. The independent
+metadata encoding revision is checked even when an unmanaged store is opened
+or a caller supplies its own cache epoch. Offline index audits refuse
+an unmarked or incompatible metadata encoding without modifying the index.
+For rollback or historical analysis, retain a consistent offline snapshot
+before the first start of the new cache generation.
+
+Typed metadata uses postcard's compact, little-endian/varint Serde format.
+The shared codec checks exact frame size, bounds collection traversal,
+decoded storage estimates and nesting, rejects trailing data and supports
+incremental reader/writer I/O. Typed BLAKE3 identities include a codec domain
+separator. Raw content digests are unchanged. The fixed 73-byte CAS upload
+and 44-byte original-package headers are separate explicit little-endian
+formats; archive or blob bytes follow without being encoded as metadata.
 
 ## Action and storage contract
 
@@ -1360,7 +1373,7 @@ generation changes are needed, and the durable byte budget remains unchanged.
 After restart, insertion order applies until new live hits rebuild the index.
 
 
-The scheduler-authenticated `/api/v1/distserver/owner_lease` control endpoint acquires exact result manifests. First acquisition creates a scheduler-generated group and pins the exact closure in one RPC; unavailable content does not leave an empty group. Subsequent acquisition adds results to the same group, renewal covers the whole group, and release is idempotent. Acquisition validates ResultId and pins every physically available declared blob before replying. Content need not retain the original action alias; refresh or eviction does not invalidate acquired pins. An absent blob returns Unavailable. A restart invalidates outstanding worker tickets.
+The scheduler-authenticated `/codec/postcard-v1/api/v1/distserver/owner_lease` control endpoint acquires exact result manifests. First acquisition creates a scheduler-generated group and pins the exact closure in one RPC; unavailable content does not leave an empty group. Subsequent acquisition adds results to the same group, renewal covers the whole group, and release is idempotent. Acquisition validates ResultId and pins every physically available declared blob before replying. Content need not retain the original action alias; refresh or eviction does not invalidate acquired pins. An absent blob returns Unavailable. A restart invalidates outstanding worker tickets.
 
 Each group retains compact blob pin sets, exact object identities and an indexed expiry. Verified packages retain only their indexed root pins, not decoded package manifests. The worker request timeout sets the lease lifetime; conservative fixed group/object and distinct-blob charges bound retained metadata growth. Renewals do not traverse the result or blob closure. Expiry and release free the pins for ordinary garbage collection. Peer transfers still require exact recipient-specific blob capabilities.
 

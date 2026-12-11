@@ -1,7 +1,7 @@
 //! Transactional cross-key duplicate detection, indexed over live actions
 //! and the existing bounded evicted-result receipts. No payload scans or pins.
 use anyhow::{Context, Result};
-use bincode::Options;
+
 use redb::{
     MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
     TableDefinition, WriteTransaction,
@@ -87,8 +87,8 @@ pub(super) fn initialize(write: &WriteTransaction, live_actions: bool) -> Result
         let results = write.open_table(RESULTS)?;
         for item in actions.iter()? {
             let (key, value) = item?;
-            let record: ActionRecord = encoding().deserialize(value.value())?;
-            let manifest: ResultManifest = encoding().deserialize(
+            let record: ActionRecord = encoding().decode(value.value())?;
+            let manifest: ResultManifest = encoding().decode(
                 results
                     .get(&record.result.0)?
                     .context("missing indexed result")?

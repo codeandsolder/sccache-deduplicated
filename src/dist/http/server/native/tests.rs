@@ -245,7 +245,7 @@ impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
                         crate::dist::http::paths::WORKER_ARCHIVE_PROJECTION,
                     )?
                     .header("Content-Type", "application/octet-stream")
-                    .body(codec().serialize(&request)?)
+                    .body(codec().encode(&request)?)
                     .send()
                     .await?
                     .error_for_status()?;
@@ -354,7 +354,7 @@ impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
                 let response = transport
                     .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
                     .header("Content-Type", "application/octet-stream")
-                    .body(codec().serialize(&request)?)
+                    .body(codec().encode(&request)?)
                     .send()
                     .await?
                     .error_for_status()?;
@@ -998,7 +998,7 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
             assert!(result.is_err_and(|error| error.is::<NativeServiceBusy>()));
         }
         assert_eq!(
-            control("tree_offer", codec().serialize(&tree)?)?.status(),
+            control("tree_offer", codec().encode(&tree)?)?.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
 
@@ -1694,11 +1694,13 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
             };
             let offer = client.offer_tree(&tree)?;
             assert_eq!(offer.missing, vec![blob]);
-            let header = codec().serialize(&UploadHeader {
+            let header = UploadHeader {
                 ticket: offer.ticket,
                 blob,
                 encoding: BlobEncoding::Raw as u8,
-            })?;
+            }
+            .to_wire()
+            .to_vec();
             let (resume, paused) = tokio::sync::oneshot::channel::<()>();
             let stream = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(header)) })
                 .chain(stream::once(async move {
@@ -1817,7 +1819,7 @@ fn authenticated_peer_content_reports_service_timing_without_changing_bytes() ->
                 .request(http::Method::POST, crate::dist::http::paths::WORKER_BLOB)?
                 .bearer_auth(token)
                 .header("Content-Type", "application/octet-stream")
-                .body(sccache_binary_codec::encoding().serialize(&blob)?)
+                .body(sccache_binary_codec::encoding().encode(&blob)?)
                 .timeout(Duration::from_secs(5))
                 .send()
                 .await?
@@ -2870,7 +2872,7 @@ impl DirectUploadFixture<'_> {
                 transport
                     .request(http::Method::POST, "/api/v5/native/client/blob_sources")?
                     .header("Content-Type", "application/octet-stream")
-                    .body(codec().serialize(&BlobSourceRequest { ticket, blobs })?)
+                    .body(codec().encode(&BlobSourceRequest { ticket, blobs })?)
                     .timeout(Duration::from_secs(10))
                     .send(),
             )?)
@@ -3465,23 +3467,71 @@ fn raw_physical_transport_preserves_original_magic_prefixed_bytes() -> Result<()
 }
 
 #[test]
+fn full_width_blob_reference_reaches_authenticated_content_lookup() -> Result<()> {
+    let blob = BlobRef {
+        id: ContentId::of(b"not present"),
+        size: u64::MAX,
+    };
+    let address = "127.0.0.1:0".parse()?;
+    let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+    let body = codec().encode(&blob)?;
+    for (path, original) in [
+        (crate::dist::http::paths::WORKER_BLOB, false),
+        (crate::dist::http::paths::WORKER_ARCHIVE, true),
+    ] {
+        let token = authorizer
+            .generate_blob_token(blob, BlobRecipient::Node(ServerId::from_digest([1; 32])))?;
+        let request = Request::fake_http_from(
+            address,
+            "POST",
+            path,
+            vec![("Authorization".into(), format!("Bearer {token}"))],
+            body.clone(),
+        );
+        let mut opened = false;
+        let response = serve_peer_content(
+            &request,
+            &*authorizer,
+            None,
+            |actual| {
+                assert_eq!(actual, blob);
+                opened = true;
+                Ok(None)
+            },
+            original,
+        )?;
+        drop(request);
+        assert!(opened);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    Ok(())
+}
+
+#[test]
 fn metadata_is_bounded_and_rejects_trailing_bytes() -> Result<()> {
-    let request = Request::fake_http_from(
-        "127.0.0.1:0".parse()?,
-        "POST",
-        "/api/v5/native/client/status",
-        Vec::new(),
-        vec![0; 34],
-    );
-    assert!(metadata::<StatusRequest>(&request, 33).is_err());
-    let request = Request::fake_http_from(
-        "127.0.0.1:0".parse()?,
-        "POST",
-        "/api/v5/native/client/status",
-        Vec::new(),
-        vec![0; 34],
-    );
-    assert!(metadata::<StatusRequest>(&request, 64).is_err());
+    let status = StatusRequest {
+        ticket: crate::build_runtime::wire::Ticket([7; 32]),
+        preview: true,
+    };
+    let bytes = codec().encode(&status)?;
+    let len = bytes.len();
+    let address = "127.0.0.1:0".parse()?;
+    let request = |body| {
+        Request::fake_http_from(
+            address,
+            "POST",
+            "/api/v5/native/client/status",
+            Vec::new(),
+            body,
+        )
+    };
+    let decoded: StatusRequest = metadata(&request(bytes.clone()), len)?;
+    assert_eq!(decoded.ticket, status.ticket);
+    assert_eq!(decoded.preview, status.preview);
+    assert!(metadata::<StatusRequest>(&request(bytes.clone()), len - 1).is_err());
+    let mut trailing = bytes;
+    trailing.push(0);
+    assert!(metadata::<StatusRequest>(&request(trailing), len + 1).is_err());
     let header = UploadHeader {
         ticket: crate::build_runtime::wire::Ticket([7; 32]),
         blob: BlobRef {
@@ -3490,8 +3540,9 @@ fn metadata_is_bounded_and_rejects_trailing_bytes() -> Result<()> {
         },
         encoding: crate::build_runtime::BlobEncoding::ZstdChunks as u8,
     };
-    let encoded = codec().serialize(&header)?;
+    let encoded = header.to_wire();
     assert_eq!(encoded.len(), 73);
+    assert_eq!(UploadHeader::from_wire(encoded)?, header);
     Ok(())
 }
 
@@ -3795,11 +3846,13 @@ fn replace_expired_http_offer(
     // with a complete metadata-only request: a streaming upload can
     // instead observe an interruption when the unread body is dropped.
     endpoint.ingress.release(offer.ticket)?;
-    let header = codec().serialize(&UploadHeader {
+    let header = UploadHeader {
         ticket: offer.ticket,
         blob: missing,
         encoding: BlobEncoding::Raw as u8,
-    })?;
+    }
+    .to_wire()
+    .to_vec();
     let rejected = crate::http_client::io_runtime()?.block_on(
         endpoint
             .worker_transport(&endpoint.client)?
@@ -4075,7 +4128,7 @@ fn verify_pending_prefetch(
                 .bearer_auth("worker-token")
                 .header("Content-Type", "application/octet-stream")
                 .header("X-Sccache-Native-Job", "42")
-                .body(codec().serialize(&prefetch)?)
+                .body(codec().encode(&prefetch)?)
                 .timeout(Duration::from_secs(10))
                 .send(),
         )?
@@ -4086,7 +4139,7 @@ fn verify_pending_prefetch(
             .bearer_auth("worker-token")
             .header("Content-Type", "application/octet-stream")
             .header("X-Sccache-Native-Job", "42")
-            .body(codec().serialize(&(ticket, missing.id))?)
+            .body(codec().encode(&(ticket, missing.id))?)
             .timeout(Duration::from_secs(10))
             .send(),
     )?;

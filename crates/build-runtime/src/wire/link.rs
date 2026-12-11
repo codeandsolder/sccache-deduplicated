@@ -7,7 +7,6 @@ use crate::{
     Artifact, BuildPath, CommandSpec, TreeLayer,
     spec::{validate_arguments, validate_environment_entry},
 };
-use bincode::Options as _;
 
 /// Worker execution uses the relay arguments; the ordinary command is the
 /// equivalent direct-link invocation used for the fully resolved action key.
@@ -139,13 +138,13 @@ impl LinkDiscovery {
         for request in &self.requests {
             request.validate()?;
         }
-        Ok(sccache_binary_codec::encoding().serialize(self)?)
+        Ok(sccache_binary_codec::encoding().encode(self)?)
     }
 
     /// # Errors
     /// Malformed, empty or oversized discovery.
     pub fn decode(bytes: &[u8], max_requests: u32) -> Result<Self> {
-        let discovery: Self = sccache_binary_codec::decode(bytes, u64::try_from(bytes.len())?)?;
+        let discovery: Self = sccache_binary_codec::encoding().decode(bytes)?;
         ensure!(
             u32::try_from(discovery.requests.len())? <= max_requests,
             "too many linker requests"

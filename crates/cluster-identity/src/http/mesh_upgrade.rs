@@ -45,7 +45,8 @@ pub(super) fn service(
         let path = path.clone();
         let upgrade = Arc::clone(&upgrade);
         async move {
-            let mut reply = if request.uri().path() == PATH {
+            let mut reply = if request.uri().path().strip_prefix(super::CODEC_PREFIX) == Some(PATH)
+            {
                 if peer.is_some_and(|peer| peer.valid() && (router.authorize)(peer)) {
                     upgrade_response(&mut request, &upgrade)
                 } else {

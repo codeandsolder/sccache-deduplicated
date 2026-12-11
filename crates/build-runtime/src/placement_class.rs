@@ -44,15 +44,13 @@ impl ExecutionSpec {
             }
             stable.push(arg.as_slice());
         }
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"sccache-placement-command-v2\0");
         let outputs = self
             .outputs
             .iter()
             .map(|(name, output)| (name, output.kind, output.required))
             .collect::<Vec<_>>();
-        bincode::serialize_into(
-            &mut hash,
+        Ok(ContentId(crate::identity::typed_digest(
+            b"sccache-placement-command-v2\0",
             &(
                 self.platform,
                 &command.executable,
@@ -60,8 +58,7 @@ impl ExecutionSpec {
                 stable,
                 outputs,
             ),
-        )?;
-        Ok(ContentId(*hash.finalize().as_bytes()))
+        )?))
     }
 }
 

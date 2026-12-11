@@ -2895,6 +2895,32 @@ fn epoch_change_clears_live_cache_evicted_receipts_and_duplicate_counters() -> R
 }
 
 #[test]
+fn unmanaged_store_rejects_previous_codec_and_reopens_current_metadata() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("content");
+    let fingerprint = action("codec epoch");
+    let key = fingerprint.key()?;
+    let store = NativeStore::open(&root)?;
+    let blob = store.stage(&b"codec transition"[..])?;
+    let manifest = result(blob.reference());
+    store.publish(&fingerprint, &manifest, vec![blob], ActionMode::Reuse)?;
+    // Simulate an old store format, independently of its cache epoch.
+    let write = store.inner.db.begin_write()?;
+    write.open_table(STORE_EPOCH)?.remove(1)?;
+    write.commit()?;
+    drop(store);
+    let store = NativeStore::open(&root)?;
+    assert!(store.lookup(key)?.is_none());
+    assert_eq!(store.stats()?.blobs, 0);
+    let blob = store.stage(&b"codec transition"[..])?;
+    store.publish(&fingerprint, &manifest, vec![blob], ActionMode::Reuse)?;
+    drop(store);
+    let store = NativeStore::open(&root)?;
+    assert!(store.lookup(key)?.is_some());
+    Ok(())
+}
+
+#[test]
 fn separate_index_survives_reopen_and_rejects_wrong_content_root() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("content");

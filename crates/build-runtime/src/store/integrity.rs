@@ -12,7 +12,6 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use bincode::Options;
 use lru::LruCache;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -146,7 +145,7 @@ impl Integrity {
             let table = read.open_table(ATTESTATIONS)?;
             table
                 .get(&blob.id.0)?
-                .map(|entry| attestation_encoding().deserialize::<Attestation>(entry.value()))
+                .map(|entry| attestation_encoding().decode::<Attestation>(entry.value()))
                 .transpose()?
         };
         if persisted == Some(attestation) {
@@ -204,7 +203,7 @@ impl Integrity {
                     if size == Some(attestation.size) && encoding == Some(attestation.encoding) {
                         table.insert(
                             &id.0,
-                            attestation_encoding().serialize(attestation)?.as_slice(),
+                            attestation_encoding().encode(attestation)?.as_slice(),
                         )?;
                     }
                 }
@@ -229,8 +228,10 @@ impl Integrity {
     }
 }
 
-fn attestation_encoding() -> impl Options {
-    super::encoding().with_varint_encoding()
+const fn attestation_encoding() -> sccache_binary_codec::Codec {
+    // FileVersion has ten i128 fields (at most 19 bytes each), plus
+    // the logical u64 size and one physical encoding byte.
+    super::encoding().with_limit(10 * 19 + 10 + 1)
 }
 
 fn observed_verdict(

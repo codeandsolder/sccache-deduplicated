@@ -838,7 +838,8 @@ impl RemoteTreeOffers {
     ) -> Result<(RoutedTreeOffer, Arc<Entry>)> {
         let id = manifest.id();
         let blobs = manifest.blobs();
-        let charge = bincode::serialized_size(manifest.manifest())?
+        let charge = sccache_binary_codec::encoding()
+            .encoded_size(manifest.manifest())?
             .checked_add(u64::try_from(blobs.len())?.saturating_mul(128))
             .and_then(|bytes| bytes.checked_add(512))
             .context("remote tree metadata overflow")?;

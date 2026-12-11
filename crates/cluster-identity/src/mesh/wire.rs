@@ -1,12 +1,11 @@
 //! Bounded binary control messages, separate from the bulk CAS transport.
 use crate::{NetworkPath, PeerId, Role};
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
 use bytes::Bytes;
 use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub const PROTOCOL: &str = "sccache-mesh-v1";
+pub const PROTOCOL: &str = "sccache-mesh-postcard-v1";
 pub const PATH: &str = "/api/v1/cluster/mesh";
 pub const MAX_FRAME: usize = 256 * 1024;
 pub(super) const MAX_BODY: usize = MAX_FRAME - 4096;
@@ -30,6 +29,29 @@ pub(super) enum Fault {
 
 pub(super) type Reply = std::result::Result<Vec<u8>, Fault>;
 
+// Keep successful nested payloads opaque and use a bulk byte read/write.
+mod reply_bytes {
+    use super::{Fault, Reply};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_bytes::{ByteBuf, Bytes};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Reply,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value
+            .as_ref()
+            .map(|bytes| Bytes::new(bytes))
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Reply, D::Error> {
+        Ok(Result::<ByteBuf, Fault>::deserialize(deserializer)?.map(ByteBuf::into_vec))
+    }
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) enum FragmentKind {
     Call(u16),
@@ -46,10 +68,12 @@ pub(super) enum Frame {
     Call {
         id: u64,
         method: u16,
+        #[serde(with = "serde_bytes")]
         body: Vec<u8>,
     },
     Reply {
         id: u64,
+        #[serde(with = "reply_bytes")]
         reply: Reply,
     },
     Cancel(u64),
@@ -63,37 +87,29 @@ pub(super) enum Frame {
     Part {
         id: u64,
         reply: bool,
+        #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
 }
 
-fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(MAX_FRAME as u64)
-        .reject_trailing_bytes()
+const fn codec() -> sccache_binary_codec::Codec {
+    sccache_binary_codec::encoding().with_limit(MAX_FRAME as u64)
 }
 
 /// Encode a bounded application message before fragmenting it.
 /// # Errors
 /// Serialization failed or the message exceeds the mesh budget.
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    Ok(bincode::DefaultOptions::new()
-        .with_fixint_encoding()
+    Ok(sccache_binary_codec::encoding()
         .with_limit(MAX_MESSAGE as u64)
-        .serialize(value)?)
+        .encode(value)?)
 }
 
 /// Decode exactly one application message within its actual received budget.
 /// # Errors
 /// Invalid, oversized, truncated or trailing data.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    ensure!(bytes.len() <= MAX_MESSAGE, "mesh message exceeds limit");
-    Ok(bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(bytes.len() as u64)
-        .reject_trailing_bytes()
-        .deserialize(bytes)?)
+    Ok(sccache_binary_codec::decode(bytes, MAX_MESSAGE as u64)?)
 }
 
 pub trait WireMessage {
@@ -125,7 +141,7 @@ where
         let message = socket.next().await.context("mesh connection closed")??;
         if let Some(bytes) = message.into_binary()? {
             ensure!(bytes.len() <= MAX_FRAME, "mesh frame exceeds limit");
-            return Ok(codec().deserialize(&bytes)?);
+            return Ok(codec().decode(&bytes)?);
         }
     }
 }
@@ -137,7 +153,7 @@ where
     M: WireMessage,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let bytes = codec().serialize(value)?;
+    let bytes = codec().encode(value)?;
     socket.send(M::binary(Bytes::from(bytes))).await?;
     Ok(())
 }
@@ -145,6 +161,44 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_payloads_use_bounded_bulk_frames() -> Result<()> {
+        let payload = vec![0xa5; MAX_BODY];
+        let call = Frame::Call {
+            id: 1,
+            method: 7,
+            body: payload.clone(),
+        };
+        let reply = Frame::Reply {
+            id: 1,
+            reply: Ok(payload.clone()),
+        };
+        for frame in [call, reply] {
+            let bytes = codec().encode(&frame)?;
+            assert!(bytes.len() <= MAX_FRAME);
+            match codec().decode::<Frame>(&bytes)? {
+                Frame::Call {
+                    id: 1,
+                    method: 7,
+                    body,
+                }
+                | Frame::Reply {
+                    id: 1,
+                    reply: Ok(body),
+                } => assert_eq!(body, payload),
+                _ => anyhow::bail!("unexpected frame"),
+            }
+            assert!(codec().decode::<Frame>(&bytes[..bytes.len() - 1]).is_err());
+        }
+        let bad = Frame::Call {
+            id: 1,
+            method: 7,
+            body: vec![0; MAX_FRAME],
+        };
+        assert!(codec().encode(&bad).is_err());
+        Ok(())
+    }
 
     #[test]
     fn application_decode_rejects_trailing_or_truncated_payloads() -> Result<()> {

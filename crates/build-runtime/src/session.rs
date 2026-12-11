@@ -8,7 +8,6 @@ use std::{
 
 use crate::remote_ingress::RemoteInputOffer;
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use bincode::Options;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::{
@@ -1105,8 +1104,7 @@ impl NativeSessions {
         }
         let blobs = input.blobs();
         self.limits.check_blobs(Kind::Tree, blobs)?;
-        let serialized =
-            usize::try_from(sccache_binary_codec::encoding().serialized_size(manifest)?)?;
+        let serialized = usize::try_from(sccache_binary_codec::encoding().encoded_size(manifest)?)?;
         let bytes = serialized
             .saturating_add(size_of::<InputManifest>())
             .saturating_add(size_of::<TreeManifest>())

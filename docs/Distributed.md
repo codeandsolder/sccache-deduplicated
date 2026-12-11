@@ -408,7 +408,7 @@ authenticated JSON status for token-configured clients.
 
 ### Coordinated upgrade from split enrollment
 
-Protocol 22 changes the enrollment registry and leaf format. For a managed
+Protocol 22 introduced unified enrollment identities and leaf formats; protocol 26 changes the registry encoding to bounded Postcard metadata. The offline registry migration supports both earlier registry formats. For a managed
 fleet, install the matching release updater on every host and use the explicit
 coordinated protocol transition. It reads enrollment directories using the
 candidate's validated configuration, captures the registry and leaves after

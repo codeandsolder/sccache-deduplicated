@@ -15,7 +15,7 @@ use crate::{
     protocol::{TransferReply, TransferRequest},
 };
 use anyhow::{Context, Result, ensure};
-use bincode::Options as _;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Cursor, Read, Write},
@@ -107,9 +107,8 @@ impl Content {
             return Ok(false);
         };
         let mut reader = RetainedReader::started(connection, length);
-        let package: RetainedPackage = sccache_binary_codec::encoding()
-            .with_limit(length)
-            .deserialize_from(&mut reader)?;
+        let package: RetainedPackage =
+            sccache_binary_codec::encoding().decode_from(&mut reader, length)?;
         ensure!(reader.unread() == 0, "trailing package tree metadata");
         ensure!(
             locator
@@ -499,7 +498,7 @@ mod tests {
                         crate::ipc::read_sync::<Request>(&mut server)?,
                         Request::Transfer(TransferRequest::IntermediateChunk)
                     ));
-                    crate::util::write_length_prefixed_bincode(
+                    crate::util::write_length_prefixed_metadata(
                         &mut server,
                         Response::Transfer(Ok(TransferReply::Chunk(chunk.to_vec()))),
                     )?;

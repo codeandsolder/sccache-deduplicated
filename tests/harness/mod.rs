@@ -1005,7 +1005,9 @@ impl DistSystem {
         let bytes = runtime
             .block_on(res.bytes())
             .map_err(|error| error.to_string())?;
-        bincode::deserialize(&bytes).map_err(|error| error.to_string())
+        sccache_binary_codec::encoding()
+            .decode(&bytes)
+            .map_err(|error| error.to_string())
     }
 }
 

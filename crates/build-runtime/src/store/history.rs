@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use redb::{
     Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
     WriteTransaction,
@@ -128,7 +128,7 @@ pub(super) fn forget(write: &WriteTransaction, action: ActionKey) -> Result<()> 
     let Some(value) = manifests.remove(&action.0)? else {
         return Ok(());
     };
-    let receipt: Receipt = encoding().deserialize(value.value())?;
+    let receipt: Receipt = encoding().decode(value.value())?;
     let removed = charge(value.value().len())?;
     ensure!(
         write.open_table(AGE)?.remove(receipt.sequence)?.is_some(),
@@ -220,7 +220,7 @@ pub(super) fn remember(
         .get(NEXT)?
         .context("missing result history sequence")?
         .value();
-    let bytes = encoding().serialize(&Receipt {
+    let bytes = encoding().encode(&Receipt {
         sequence,
         manifest,
         producer,
@@ -261,7 +261,7 @@ fn lookup_receipt(
 ) -> Result<Option<Receipt>> {
     manifests
         .get(&action.0)?
-        .map(|value| Ok(encoding().deserialize(value.value())?))
+        .map(|value| Ok(encoding().decode(value.value())?))
         .transpose()
 }
 
@@ -269,7 +269,7 @@ pub(super) fn seed_duplicate_index(write: &WriteTransaction) -> Result<()> {
     let receipts = write.open_table(MANIFESTS)?;
     for item in receipts.iter()? {
         let (key, value) = item?;
-        let receipt: Receipt = encoding().deserialize(value.value())?;
+        let receipt: Receipt = encoding().decode(value.value())?;
         duplicate_results::record_existing(write, ActionKey(*key.value()), &receipt.manifest)?;
     }
     Ok(())
@@ -300,13 +300,13 @@ impl NativeStore {
         let read = self.inner.db.begin_read()?;
         let actions = read.open_table(ACTIONS)?;
         if let Some(record) = actions.get(&action.0)? {
-            let record: ActionRecord = encoding().deserialize(record.value())?;
+            let record: ActionRecord = encoding().decode(record.value())?;
             ensure!(
                 record.fingerprint.key()? == action,
                 "invalid indexed action fingerprint"
             );
             let results = read.open_table(RESULTS)?;
-            let manifest: ResultManifest = encoding().deserialize(
+            let manifest: ResultManifest = encoding().decode(
                 results
                     .get(&record.result.0)?
                     .context("missing indexed result")?
@@ -387,7 +387,7 @@ impl ResultCatalog {
             .set_cache_size(RESULT_CATALOG_PAGE_CACHE_BYTES)
             .create(&path)?;
         File::open(&directory)?.sync_all()?;
-        NativeStore::initialize_epoch(&db, epoch)?;
+        NativeStore::initialize_epoch(&db, Some(epoch))?;
         let write = db.begin_write()?;
         initialize(&write)?;
         duplicate_results::initialize(&write, false)?;
@@ -541,9 +541,9 @@ impl ResultCatalog {
                 return Ok(());
             }
             ensure!(receipt.producer.is_some(), "missing result producer");
-            let previous = encoding().serialized_size(&receipt)?;
+            let previous = encoding().encoded_size(&receipt)?;
             receipt.producer = Some(producer);
-            let bytes = encoding().serialize(&receipt)?;
+            let bytes = encoding().encode(&receipt)?;
             ensure!(
                 u64::try_from(bytes.len())? == previous,
                 "producer update changed receipt charge"

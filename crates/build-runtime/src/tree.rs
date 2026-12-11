@@ -12,7 +12,7 @@ use crate::{BlobRef, ContentId, identity::typed_digest};
 /// Identity of a complete tree, including its directory and inode metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct TreeId(pub [u8; 32]);
+pub struct TreeId(#[serde(with = "serde_bytes")] pub [u8; 32]);
 
 // Keep construction and wire decoding coupled to the path type's own
 // validation, so neither kind can accidentally derive unchecked decoding.
@@ -21,7 +21,7 @@ macro_rules! validated_path {
         $(#[$doc])*
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
         #[serde(transparent)]
-        pub struct $name(Vec<u8>);
+        pub struct $name(#[serde(with = "serde_bytes")] Vec<u8>);
 
         impl $name {
             /// Construct an exact canonical path.
@@ -44,7 +44,7 @@ macro_rules! validated_path {
             fn deserialize<D: serde::Deserializer<'de>>(
                 deserializer: D,
             ) -> std::result::Result<Self, D::Error> {
-                Self::new(<Vec<u8> as serde::Deserialize>::deserialize(deserializer)?)
+                Self::new(<serde_bytes::ByteBuf as serde::Deserialize>::deserialize(deserializer)?.into_vec())
                     .map_err(serde::de::Error::custom)
             }
         }
@@ -208,6 +208,7 @@ pub enum TreeEntry {
         metadata: TreeMetadata,
     },
     Symlink {
+        #[serde(with = "serde_bytes")]
         target: Vec<u8>,
         modified: TreeTimestamp,
     },
@@ -353,8 +354,12 @@ mod tests {
             b"a\0b",
         ] {
             assert!(TreePath::new(invalid.to_vec()).is_err());
-            let raw = bincode::serialize(&invalid.to_vec())?;
-            assert!(bincode::deserialize::<TreePath>(&raw).is_err());
+            let raw = sccache_binary_codec::encoding().encode(&invalid.to_vec())?;
+            assert!(
+                sccache_binary_codec::encoding()
+                    .decode::<TreePath>(&raw)
+                    .is_err()
+            );
             let tree = TreeManifest {
                 root: metadata(),
                 entries: BTreeMap::from([(
@@ -367,9 +372,15 @@ mod tests {
         }
         for valid in [b"ordinary/path".as_slice(), b"non-utf8/\xff"] {
             let path = TreePath::new(valid.to_vec())?;
-            let encoded = bincode::serialize(&path)?;
-            assert_eq!(encoded, bincode::serialize(&valid.to_vec())?);
-            assert_eq!(bincode::deserialize::<TreePath>(&encoded)?, path);
+            let encoded = sccache_binary_codec::encoding().encode(&path)?;
+            assert_eq!(
+                encoded,
+                sccache_binary_codec::encoding().encode(&valid.to_vec())?
+            );
+            assert_eq!(
+                sccache_binary_codec::encoding().decode::<TreePath>(&encoded)?,
+                path
+            );
         }
         Ok(())
     }

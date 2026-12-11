@@ -146,16 +146,21 @@ fn projection_preserves_wrapper_properties_and_index_for_both_classes_and_endian
                 derive(&archive(wide, big, b"small metadata", 124)?)?.projected()
             );
             verify_projected_archive(&first, &a)?;
-            let encoded = bincode::serialize(&a)?;
+            let encoded = sccache_binary_codec::encoding().encode(&a)?;
             assert!(
                 encoded.len() < 2048,
                 "recipe copied the large object member"
             );
             assert_eq!(
                 encoded,
-                bincode::serialize(&(a.version, a.original, a.projected, &a.layout.segments))?
+                sccache_binary_codec::encoding().encode(&(
+                    a.version,
+                    a.original,
+                    a.projected,
+                    &a.layout.segments
+                ))?
             );
-            let decoded: ArchiveProjection = bincode::deserialize(&encoded)?;
+            let decoded: ArchiveProjection = sccache_binary_codec::encoding().decode(&encoded)?;
             assert_eq!(a, decoded);
         }
     }
@@ -227,13 +232,17 @@ fn recipe_rejects_wrong_source_and_corrupted_ranges() -> Result<()> {
             .materialize(incorrect, &mut Cursor::new(&source), &mut io::sink())
             .is_err()
     );
-    let invalid_version = bincode::serialize(&(
+    let invalid_version = sccache_binary_codec::encoding().encode(&(
         2_u8,
         original,
         projection.projected(),
         &projection.layout.segments,
     ))?;
-    assert!(bincode::deserialize::<ArchiveProjection>(&invalid_version).is_err());
+    assert!(
+        sccache_binary_codec::encoding()
+            .decode::<ArchiveProjection>(&invalid_version)
+            .is_err()
+    );
     let Segment::Original { offset, .. } = projection
         .layout
         .segments
@@ -255,8 +264,17 @@ fn recipe_rejects_wrong_source_and_corrupted_ranges() -> Result<()> {
         offset: u64::MAX,
         length: 1,
     });
-    let encoded = bincode::serialize(&(1_u8, original, projection.projected(), invalid_segments))?;
-    assert!(bincode::deserialize::<ArchiveProjection>(&encoded).is_err());
+    let encoded = sccache_binary_codec::encoding().encode(&(
+        1_u8,
+        original,
+        projection.projected(),
+        invalid_segments,
+    ))?;
+    assert!(
+        sccache_binary_codec::encoding()
+            .decode::<ArchiveProjection>(&encoded)
+            .is_err()
+    );
     Ok(())
 }
 
@@ -644,7 +662,7 @@ fn large_symbol_name_stream_is_an_original_range() -> Result<()> {
         segment, Segment::Original { offset, length } if
             *offset == names_offset && *length == range_length
     )));
-    let encoded = bincode::serialize(&recipe)?;
+    let encoded = sccache_binary_codec::encoding().encode(&recipe)?;
     eprintln!(
         "symbol names: {names_len} bytes, entire recipe: {} bytes",
         encoded.len()

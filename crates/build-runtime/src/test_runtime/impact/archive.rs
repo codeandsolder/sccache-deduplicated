@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -25,6 +25,8 @@ use crate::{
 mod cas;
 #[cfg(feature = "store")]
 pub use cas::{BaselineHandle, StoredBaseline};
+
+const ARCHIVE_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct Observation {
@@ -92,7 +94,7 @@ impl BaselineArchive {
             })
             .collect();
         Ok(Self {
-            version: 1,
+            version: ARCHIVE_VERSION,
             scope: inventory.scope,
             attempt: inventory.attempt,
             cases: inventory.cases.values().cloned().collect(),
@@ -108,7 +110,11 @@ impl BaselineArchive {
     /// # Errors
     /// Serialization failure or exceeding the bound rejects publication.
     pub fn encode(&self, limit: u64) -> Result<Vec<u8>> {
-        Ok(encoding().with_limit(limit).serialize(self)?)
+        ensure!(
+            self.version == ARCHIVE_VERSION,
+            "unsupported baseline archive version"
+        );
+        Ok(encoding().with_limit(limit).encode(self)?)
     }
 
     /// Decode versioned archive payload only after authenticating its digest.
@@ -121,7 +127,10 @@ impl BaselineArchive {
             "baseline metadata exceeds limit"
         );
         let archive: Self = sccache_binary_codec::decode(bytes, limit)?;
-        ensure!(archive.version == 1, "unsupported baseline archive version");
+        ensure!(
+            archive.version == ARCHIVE_VERSION,
+            "unsupported baseline archive version"
+        );
         Ok(archive)
     }
 
@@ -131,7 +140,10 @@ impl BaselineArchive {
     /// # Errors
     /// Any inconsistent identity, missing dependency or invalid coverage fails.
     pub fn restore(self, source: &SourceSnapshot<'_>) -> Result<ShadowBaseline> {
-        ensure!(self.version == 1, "unsupported baseline archive version");
+        ensure!(
+            self.version == ARCHIVE_VERSION,
+            "unsupported baseline archive version"
+        );
         let inventory = TestInventory::from_scope(self.scope, self.attempt, self.cases)?;
         ensure!(
             source.id() == self.attempt.source,

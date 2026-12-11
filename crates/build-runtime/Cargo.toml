@@ -15,9 +15,9 @@ object = { version = "0.41", default-features = false, features = ["read", "std"
 sccache-peer-identity = { path = "../peer-identity" }
 sccache-timing = { path = "../timing" }
 anyhow = "1"
-bincode.workspace = true
 blake3 = "1"
 serde = { version = "1", features = ["derive", "rc"] }
+serde_bytes = "0.11.19"
 zstd = { version = "0.14", optional = true }
 gpu-coprocessing = { git = "https://github.com/codeandsolder/gpu-coprocessing-rs", rev = "ddeb70850d01119f080f0ca1dfea5d0d774d2a4e", optional = true }
 gpu-coprocessing-nvcomp = { git = "https://github.com/codeandsolder/gpu-coprocessing-rs", rev = "ddeb70850d01119f080f0ca1dfea5d0d774d2a4e", optional = true }

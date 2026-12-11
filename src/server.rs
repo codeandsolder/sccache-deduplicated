@@ -75,7 +75,7 @@ type StartupRunner = Box<
 type ByteTransport<I> = tokio_util::codec::Framed<I, LengthDelimitedCodec>;
 type ResponseSink<I> = futures::sink::SinkErrInto<ByteTransport<I>, Bytes, Error>;
 type RequestStream<I> = futures::stream::ErrInto<ResponseSink<I>, Error>;
-type BincodeTransport<I> = Framed<RequestStream<I>, Request, Response, BincodeCodec>;
+type MetadataTransport<I> = Framed<RequestStream<I>, Request, Response, MetadataCodec>;
 
 const NONCACHEABLE_LOG_ENV: &str = "SCCACHE_NONCACHEABLE_LOG";
 
@@ -190,7 +190,7 @@ fn get_idle_timeout() -> Duration {
 }
 
 fn notify_server_startup_internal<W: Write>(mut w: W, status: ServerStartup) -> Result<()> {
-    util::write_length_prefixed_bincode(&mut w, status)
+    util::write_length_prefixed_metadata(&mut w, status)
 }
 
 #[cfg(unix)]
@@ -1206,7 +1206,7 @@ where
             .new_framed(socket);
 
         let (sink, mut stream) = SccacheTransport {
-            inner: Framed::new(io.sink_err_into().err_into(), BincodeCodec),
+            inner: Framed::new(io.sink_err_into().err_into(), MetadataCodec),
         }
         .split();
         let mut sink = sink.sink_err_into::<Error>();
@@ -2651,8 +2651,8 @@ impl<R, B> Message<R, B> {
     }
 }
 
-struct BincodeCodec;
-impl<T> tokio_serde::Serializer<T> for BincodeCodec
+struct MetadataCodec;
+impl<T> tokio_serde::Serializer<T> for MetadataCodec
 where
     T: serde::Serialize,
 {
@@ -2663,7 +2663,7 @@ where
     }
 }
 
-impl<T> tokio_serde::Deserializer<T> for BincodeCodec
+impl<T> tokio_serde::Deserializer<T> for MetadataCodec
 where
     T: serde::de::DeserializeOwned,
 {
@@ -2682,15 +2682,15 @@ where
 ///   `AsyncWrite`
 /// * Next that's framed using the `length_delimited` module in tokio-io giving
 ///   us a `Sink` and `Stream` of `BytesMut`.
-/// * Next that sink/stream is wrapped in `ReadBincode` which will cause the
+/// * Next that sink/stream is wrapped in `ReadMetadata` which will cause the
 ///   `Stream` implementation to switch from `BytesMut` to `Request` by parsing
-///   the bytes  bincode.
-/// * Finally that sink/stream is wrapped in `WriteBincode` which will cause the
+///   the native metadata bytes.
+/// * Finally that sink/stream is wrapped in `WriteMetadata` which will cause the
 ///   `Sink` implementation to switch from `BytesMut` to `Response` meaning that
 ///   all `Response` types pushed in will be converted to `BytesMut` and pushed
 ///   below.
 struct SccacheTransport<I: AsyncRead + AsyncWrite + Unpin> {
-    inner: BincodeTransport<I>,
+    inner: MetadataTransport<I>,
 }
 
 impl<I: AsyncRead + AsyncWrite + Unpin> Stream for SccacheTransport<I> {
@@ -2946,8 +2946,8 @@ mod tests {
             bail!("missing stats");
         };
         let handshake: NamespaceHandshakeInfo =
-            bincode::deserialize(&bincode::serialize(&handshake)?)?;
-        let info: ServerInfo = bincode::deserialize(&bincode::serialize(&info)?)?;
+            crate::ipc::decode(&crate::ipc::encode(&handshake)?)?;
+        let info: ServerInfo = crate::ipc::decode(&crate::ipc::encode(&info)?)?;
         assert_eq!(
             handshake.namespace_protocol,
             crate::protocol::NAMESPACE_PROTOCOL_VERSION
@@ -2982,19 +2982,19 @@ mod tests {
         let handler = util::spawn(service.clone().bind(server));
         let mut client = tokio_util::codec::Framed::new(client, LengthDelimitedCodec::new());
         client
-            .send(Bytes::from(bincode::serialize(&Request::ActiveCompiles)?))
+            .send(Bytes::from(crate::ipc::encode(&Request::ActiveCompiles)?))
             .await?;
         let frame = time::timeout(Duration::from_secs(2), client.next())
             .await?
             .context("active list closed")??;
-        let Response::ActiveCompiles(active) = bincode::deserialize::<Response>(&frame)? else {
+        let Response::ActiveCompiles(active) = crate::ipc::decode::<Response>(&frame)? else {
             bail!("not an activity listing");
         };
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].client_pid, 123);
         assert_eq!(active[0].phase, Phase::WriteCache);
         client
-            .send(Bytes::from(bincode::serialize(&Request::CancelCompile(
+            .send(Bytes::from(crate::ipc::encode(&Request::CancelCompile(
                 active[0].id.clone(),
             ))?))
             .await?;
@@ -3002,7 +3002,7 @@ mod tests {
             .await?
             .context("cancel reply missing")??;
         assert!(matches!(
-            bincode::deserialize::<Response>(&frame)?,
+            crate::ipc::decode::<Response>(&frame)?,
             Response::CompileCancellationRequested(true)
         ));
         assert!(registration.activity.snapshot().cancellation_requested);
@@ -3089,7 +3089,7 @@ mod tests {
         let handler = util::spawn(service.clone().bind(peer));
         let mut client = tokio_util::codec::Framed::new(socket, LengthDelimitedCodec::new());
         client
-            .send(Bytes::from(bincode::serialize(&Request::ObserveCompile(
+            .send(Bytes::from(crate::ipc::encode(&Request::ObserveCompile(
                 identity.clone(),
             ))?))
             .await?;
@@ -3097,7 +3097,7 @@ mod tests {
             .next()
             .await
             .context("observer registration missing")??;
-        let Response::CompileObserved(id) = bincode::deserialize::<Response>(&frame)? else {
+        let Response::CompileObserved(id) = crate::ipc::decode::<Response>(&frame)? else {
             bail!("unexpected observer registration");
         };
         let local =
@@ -3105,13 +3105,13 @@ mod tests {
         local.phase(Phase::RunDistributed);
         time::advance(Duration::from_secs(15)).await;
         client
-            .send(Bytes::from(bincode::serialize(&Request::ObservePhase(
+            .send(Bytes::from(crate::ipc::encode(&Request::ObservePhase(
                 Box::new(local.snapshot()),
             ))?))
             .await?;
         let frame = client.next().await.context("observer update missing")??;
         assert!(matches!(
-            bincode::deserialize::<Response>(&frame)?,
+            crate::ipc::decode::<Response>(&frame)?,
             Response::ObservationAccepted
         ));
         let snapshot = service
@@ -3125,7 +3125,7 @@ mod tests {
         assert_eq!(snapshot.phase_age_ms, 15000);
         assert!(service.activities.cancel(&id));
         client
-            .send(Bytes::from(bincode::serialize(&Request::ObservePhase(
+            .send(Bytes::from(crate::ipc::encode(&Request::ObservePhase(
                 Box::new(local.snapshot()),
             ))?))
             .await?;
@@ -3133,7 +3133,7 @@ mod tests {
             .next()
             .await
             .context("observer cancel response missing")??;
-        let Response::RequestAborted(reason) = bincode::deserialize::<Response>(&frame)? else {
+        let Response::RequestAborted(reason) = crate::ipc::decode::<Response>(&frame)? else {
             bail!("observer cancellation did not abort");
         };
         assert!(reason.contains("cancellation requested"));
@@ -3347,7 +3347,7 @@ mod tests {
         let handler = util::spawn(service.clone().bind(server));
         let mut client = tokio_util::codec::Framed::new(client, LengthDelimitedCodec::new());
         client
-            .send(Bytes::from(bincode::serialize(&Request::CompileStdinEnd)?))
+            .send(Bytes::from(crate::ipc::encode(&Request::CompileStdinEnd)?))
             .await?;
         // Keep the client's write half alive while waiting for a reply.
         // Previously the server's reader retained the socket after its writer
@@ -3370,13 +3370,13 @@ mod tests {
         let handler = util::spawn(service.bind(server));
         let mut client = tokio_util::codec::Framed::new(client, LengthDelimitedCodec::new());
         client
-            .send(Bytes::from(bincode::serialize(&Request::ZeroStats)?))
+            .send(Bytes::from(crate::ipc::encode(&Request::ZeroStats)?))
             .await?;
         let frame = time::timeout(Duration::from_secs(2), client.next())
             .await?
             .context("healthy connection closed")??;
         assert!(matches!(
-            bincode::deserialize::<Response>(&frame)?,
+            crate::ipc::decode::<Response>(&frame)?,
             Response::ZeroStats
         ));
         drop(client);

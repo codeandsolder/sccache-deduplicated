@@ -9,7 +9,6 @@ use crate::dist::{
     cluster_routes::{Route, Transfer},
 };
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
 use sccache_peer_identity::RouteSet;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -548,7 +547,7 @@ impl NativeCacheClient {
         value: &T,
         deadline: RequestDeadline,
     ) -> Result<R> {
-        let body = codec().with_limit(8192).serialize(value)?;
+        let body = codec().with_limit(8192).encode(value)?;
         self.action_wait(deadline.run(async {
             let mut backoff = Duration::from_millis(100);
             loop {
@@ -566,9 +565,7 @@ impl NativeCacheClient {
                 match self.routes.mesh_link(peer, role, hints).await {
                     Ok(link) => match link.call(method, body.clone()).await {
                         Ok(reply) => {
-                            return Ok(codec()
-                                .with_limit(reply.len() as u64)
-                                .deserialize(&reply)?);
+                            return sccache_cluster_identity::mesh::decode(&reply);
                         }
                         Err(error)
                             if {
@@ -773,7 +770,7 @@ impl NativeCacheClient {
         deadline: RequestDeadline,
     ) -> Result<R> {
         deadline.remaining()?;
-        let data = codec().with_limit(self.metadata_limit).serialize(value)?;
+        let data = codec().with_limit(self.metadata_limit).encode(value)?;
         let bytes = self.control_bytes(operation, data.into(), deadline).await?;
         Ok(sccache_binary_codec::decode(&bytes, self.metadata_limit)?)
     }
@@ -864,7 +861,7 @@ impl NativeCacheClient {
         retryable: fn(&anyhow::Error) -> bool,
     ) -> Result<R> {
         let deadline = RequestDeadline::new(self.action_timeout(self.timeout)?)?;
-        let data = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(value)?);
+        let data = bytes::Bytes::from(codec().with_limit(self.metadata_limit).encode(value)?);
         self.action_wait(retry_native(
             deadline.remaining()?,
             || async {
@@ -1024,7 +1021,7 @@ mod tests {
             address,
             [std::net::SocketAddr::from(([127, 0, 0, 2], address.port()))],
         );
-        let reply = codec().serialize(&advertised)?;
+        let reply = codec().encode(&advertised)?;
         // Reserve a non-listening port for the entire fixture so parallel
         // tests cannot turn the deliberately unreachable route into a listener.
         let unavailable = tokio::net::TcpSocket::new_v4()?;

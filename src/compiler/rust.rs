@@ -303,7 +303,7 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| ["link", "metadata", "dep-info"].iter().copied().collect());
 
 /// Version number for cache key.
-const CACHE_VERSION: &[u8] = b"28";
+const CACHE_VERSION: &[u8] = b"29";
 
 #[derive(Clone, Copy)]
 enum DependencyProbe {
