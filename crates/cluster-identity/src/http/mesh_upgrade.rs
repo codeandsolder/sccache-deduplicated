@@ -98,6 +98,7 @@ pub(super) async fn serve(
     peer: AuthenticatedPeer,
     local_expiry: SystemTime,
     authorize: PeerAuthorization,
+    epoch: u64,
 ) -> Result<()> {
     let socket = WebSocketStream::from_raw_socket(
         TokioIo::new(upgrade.await?),
@@ -111,6 +112,7 @@ pub(super) async fn serve(
         peer.role(),
         peer.path(),
         Arc::new(move || SystemTime::now() < local_expiry && peer.valid() && authorize(peer)),
+        epoch,
     )
     .await
 }

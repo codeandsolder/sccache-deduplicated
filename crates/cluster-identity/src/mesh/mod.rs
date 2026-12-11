@@ -5,7 +5,7 @@ use crate::{NetworkPath, PeerId, Role, TlsCredentials};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     future::Future,
     net::IpAddr,
     pin::Pin,
@@ -16,11 +16,14 @@ use tokio::sync::watch;
 
 mod fragments;
 mod link;
+mod local_topology;
 mod queue;
 mod reliable;
 mod session;
 mod wire;
 pub use link::Link;
+use local_topology::LocalTopology;
+pub use local_topology::MeshInterfaceAddress;
 pub use reliable::{PreparedReply, ReliablePolicy, ReliableSessionLost};
 pub(crate) use wire::{MAX_FRAME, PATH, PROTOCOL};
 pub use wire::{MAX_MESSAGE, decode, encode};
@@ -106,17 +109,7 @@ const MAX_LINKS: usize = 4096;
 #[derive(Default)]
 struct LinkTable {
     paths: BTreeMap<LinkKey, Arc<Link>>,
-    // None until the platform has supplied its first authoritative snapshot.
-    local_addresses: Option<BTreeSet<IpAddr>>,
-}
-
-fn local_address_available(addresses: &BTreeSet<IpAddr>, address: IpAddr) -> bool {
-    addresses.contains(&address)
-        // IPv4 loopback can use the whole routed 127/8, not only the address
-        // returned by getifaddrs. Losing lo still retires all of those paths.
-        || (address.is_ipv4()
-            && address.is_loopback()
-            && addresses.iter().any(|ip| ip.is_ipv4() && ip.is_loopback()))
+    topology: LocalTopology,
 }
 
 /// All control consumers of the same enrolled identity share this path table.
@@ -202,30 +195,49 @@ impl Mesh {
         self.changed();
     }
 
-    /// Apply a successful snapshot of currently usable local interface addresses.
-    /// Retire only affected sockets, including inbound links, and reject a
-    /// concurrently completing handshake on a removed address. An unrelated
-    /// interface change never tears down surviving sessions.
-    pub fn reconcile_local_addresses(&self, addresses: &[IpAddr]) {
-        let available = addresses.iter().map(IpAddr::to_canonical).collect();
+    /// Reconcile an authoritative local topology observation. Enumeration
+    /// and publication are serialized across all maintainers of this mesh,
+    /// so an old snapshot cannot overwrite a newer observation. Retire only
+    /// paths whose local address disappeared or changed device identity.
+    ///
+    /// # Errors
+    /// The interface observation failed; the prior snapshot is retained.
+    pub fn reconcile_local_interfaces(
+        &self,
+        observe: impl FnOnce() -> Result<Vec<MeshInterfaceAddress>>,
+    ) -> Result<Vec<IpAddr>> {
         let mut table = self.links.lock().unwrap_or_else(PoisonError::into_inner);
-        if table.local_addresses.as_ref() == Some(&available) {
-            return;
-        }
-        let before = table.paths.len();
-        table.paths.retain(|_, link| {
-            let keep = local_address_available(&available, link.remote.local_path.local);
+        let snapshot = observe()?;
+        let LinkTable { paths, topology } = &mut *table;
+        let previous = topology.reconcile(&snapshot);
+        let before = paths.len();
+        paths.retain(|_, link| {
+            let keep = previous.preserves(topology, link.remote.local_path.local);
             if !keep {
                 link.close();
             }
             keep
         });
-        let changed = before != table.paths.len();
-        table.local_addresses = Some(available);
+        let changed = before != paths.len();
         drop(table);
         if changed {
             self.changed();
         }
+        let mut addresses = snapshot
+            .into_iter()
+            .map(|entry| entry.address.to_canonical())
+            .collect::<Vec<_>>();
+        addresses.sort_unstable();
+        addresses.dedup();
+        Ok(addresses)
+    }
+
+    pub(crate) fn topology_epoch(&self) -> u64 {
+        self.links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .topology
+            .epoch()
     }
 
     /// Register a role-specific bounded RPC handler until the registration is dropped.
@@ -451,7 +463,7 @@ impl Mesh {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
-    fn install(&self, candidate: Arc<Link>) -> Result<Arc<Link>> {
+    fn install(&self, candidate: Arc<Link>, epoch: u64) -> Result<Arc<Link>> {
         ensure!(
             self.authorized(candidate.remote.id, candidate.remote.role),
             "mesh peer is not authorized"
@@ -459,12 +471,12 @@ impl Mesh {
         let key = candidate.remote.key();
         let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
         ensure!(
-            links.local_addresses.as_ref().is_none_or(|addresses| {
-                local_address_available(addresses, candidate.remote.local_path.local)
-            }),
+            links
+                .topology
+                .valid_since(candidate.remote.local_path.local, epoch),
             std::io::Error::new(
                 std::io::ErrorKind::AddrNotAvailable,
-                "mesh handshake completed on a removed local interface address",
+                "mesh handshake completed on a changed or removed local interface binding",
             )
         );
         if let Some(current) = links.paths.get(&key) {

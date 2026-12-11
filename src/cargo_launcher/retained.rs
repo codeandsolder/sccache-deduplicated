@@ -1,6 +1,6 @@
 //! Scope stock Cargo's mutable freshness state to a workspace and its
 //! effective final publication directory, even under a shared retention root.
-use super::{cargo_command, runtime_profile::directory_queries};
+use super::{cargo_command, publication::Operation, runtime_profile::directory_queries};
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
 use std::{
@@ -90,17 +90,40 @@ fn json<T: DeserializeOwned>(
 struct Metadata {
     build_directory: PathBuf,
     target_directory: PathBuf,
+    workspace_root: PathBuf,
 }
 
 /// Cargo's freshness fingerprints assume the final target coordinate is
 /// constant, including compile-time `CARGO_BIN_EXE` values. Hash the actual
-/// absolute path (not its contents or a canonicalized alias) because that
-/// spelling is observable program data. Cargo expands the workspace hash
-/// for this invocation and for recursive stock Cargo in other workspaces.
-fn scope_root(root: &Path, target: &Path) -> PathBuf {
-    let identity = blake3::hash(target.as_os_str().as_encoded_bytes());
+/// absolute target path and workspace coordinate, not their contents. Both
+/// the publication lock and its nested build tree must be workspace-owned.
+fn scope_root(root: &Path, target: &Path, workspace: &Path) -> PathBuf {
+    let target = blake3::hash(target.as_os_str().as_encoded_bytes());
+    let workspace = blake3::hash(workspace.as_os_str().as_encoded_bytes());
     root.join(".sccache-retained")
-        .join(identity.to_hex().as_str())
+        .join(target.to_hex().as_str())
+        .join(workspace.to_hex().as_str())
+}
+
+#[derive(Default)]
+pub(super) struct Retention {
+    nested: Option<PathBuf>,
+    pub(super) publication: Option<Operation>,
+}
+
+impl Retention {
+    const fn nested(directory: Option<PathBuf>) -> Self {
+        Self {
+            nested: directory,
+            publication: None,
+        }
+    }
+
+    pub(super) fn configure(&self, command: &mut Command) {
+        if let Some(directory) = &self.nested {
+            command.env(BUILD_DIR, directory);
+        }
+    }
 }
 
 /// Install the current scope as an invocation-only CLI selection. Raw
@@ -121,13 +144,17 @@ pub(super) fn prepare(
     leased: bool,
     inherited: Option<&OsStr>,
     execution: Option<&super::ExecutionRoots>,
-) -> Result<Option<PathBuf>> {
+) -> Result<Retention> {
     // The executing test binaries, build-script outputs and final aliases
     // must all be private. Even equal literal paths in different runtime
     // mounts do not make a shared retained test binary invocation-owned.
     if let Some(roots) = execution {
         let queries = directory_queries(args)?.context("missing execution directory selectors")?;
-        return install_scope(args, queries.end, &roots.build).map(Some);
+        return Ok(Retention::nested(Some(install_scope(
+            args,
+            queries.end,
+            &roots.build,
+        )?)));
     }
     // A genuinely invocation-owned lease has no earlier freshness state.
     if leased
@@ -137,15 +164,15 @@ pub(super) fn prepare(
             .take_while(|arg| *arg != "--")
             .any(|arg| arg == "--config" || arg.to_string_lossy().starts_with("--config="))
     {
-        return Ok(None);
+        return Ok(Retention::default());
     }
     let Some(queries) = directory_queries(args)? else {
         // Opaque subcommands own any additional configuration they forward.
-        return Ok(inherited.map(partition));
+        return Ok(Retention::nested(inherited.map(partition)));
     };
     if leased && inherited.is_none() {
         if !queries.cli_config {
-            return Ok(None);
+            return Ok(Retention::default());
         }
         // Only a CLI build-directory override can displace an owned lease.
         // Query the specific key with a probe; aggregate config omits env-only
@@ -153,21 +180,33 @@ pub(super) fn prepare(
         let mut config = queries.config;
         config.push("build.build-dir".into());
         if json::<String>(config, Some(OsStr::new(PROBE)), None)? == PROBE {
-            return Ok(None);
+            return Ok(Retention::default());
         }
     }
 
     let mut metadata = queries.metadata;
     metadata.push("--no-deps".into());
     let metadata: Metadata = json(metadata, inherited, queries.target_dir.as_deref())?;
-    let root = scope_root(&metadata.build_directory, &metadata.target_directory);
-    install_scope(args, queries.end, &root).map(Some)
-}
-
-pub(super) fn configure(command: &mut Command, directory: Option<&Path>) {
-    if let Some(directory) = directory {
-        command.env(BUILD_DIR, directory);
-    }
+    let root = scope_root(
+        &metadata.build_directory,
+        &metadata.target_directory,
+        &metadata.workspace_root,
+    );
+    let current = super::publication::current(&root);
+    // Stock Cargo owns the complete current generation. Recursive Cargo
+    // has an independent workspace lock beneath it, so full clean reclaims
+    // both primary and nested output without duplicating Cargo's grammar.
+    let config = config_value("build.build-dir", current.as_os_str())?;
+    let publication = match super::command_index(args).and_then(|index| args[index].to_str()) {
+        Some("clean") if !queries.dry_run => Some(Operation::Clean(root)),
+        Some("clean" | "metadata") | None => None,
+        Some(_) => Some(Operation::Build(root)),
+    };
+    args.splice(queries.end..queries.end, ["--config".into(), config]);
+    Ok(Retention {
+        nested: Some(current.join("nested").join(WORKSPACE)),
+        publication,
+    })
 }
 
 #[cfg(test)]
@@ -219,7 +258,7 @@ mod tests {
         let mut command = cargo_command(args, None)?;
         command.env_remove(BUILD_DIR);
         command.env("CARGO_TARGET_DIR", target);
-        configure(&mut command, dir.as_deref());
+        dir.configure(&mut command);
         let output = command.output()?;
         ensure!(
             output.status.success(),
@@ -228,6 +267,100 @@ mod tests {
         );
         let metadata: Metadata = serde_json::from_slice(&output.stdout)?;
         Ok(metadata.build_directory)
+    }
+
+    #[test]
+    fn stock_cargo_clean_recovers_and_reclaims_complete_generation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        fs::create_dir_all(workspace.join("src"))?;
+        fs::write(
+            workspace.join("Cargo.toml"),
+            "[package]\nname='clean-oracle'\nversion='0.1.0'\nedition='2024'\n[workspace]\n",
+        )?;
+        fs::write(workspace.join("src/lib.rs"), "pub fn example() {}")?;
+        let pin: toml::Value = toml::from_str(include_str!("../../rust-toolchain.toml"))?;
+        let channel = pin["toolchain"]["channel"]
+            .as_str()
+            .context("missing toolchain")?;
+        let target = root.join("target");
+        for storage in [&root.join("external"), &target] {
+            let build = resolve_retention(
+                channel,
+                &workspace,
+                false,
+                Vec::new(),
+                Some(storage.as_os_str()),
+                &target,
+            )?;
+            let scope = build.parent().context("missing generation parent")?;
+            let run_clean = |extra: &[&str]| -> Result<()> {
+                let mut args = vec![
+                    format!("+{channel}").into(),
+                    "clean".into(),
+                    "--offline".into(),
+                    "--manifest-path".into(),
+                    workspace.join("Cargo.toml").into_os_string(),
+                    "--target-dir".into(),
+                    target.clone().into_os_string(),
+                ];
+                args.extend(extra.iter().copied().map(OsString::from));
+                let retention = prepare(&mut args, false, Some(storage.as_os_str()), None)?;
+                let mut command = cargo_command(args, None)?;
+                command.env("CARGO_TARGET_DIR", &target);
+                retention.configure(&mut command);
+                let code = if let Some(operation) = retention.publication {
+                    operation.execute(command)?
+                } else {
+                    super::super::exit_code(command.status()?)?
+                };
+                assert_eq!(code, 0);
+                Ok(())
+            };
+            // Valid stock Cargo roots with a committed nested artifact and
+            // an interrupted replacement. No compiler is needed to exercise
+            // Cargo's actual cleanup behavior.
+            fs::create_dir_all(build.join("nested/debug"))?;
+            fs::create_dir_all(target.join("doc"))?;
+            for dir in [&build, &target] {
+                fs::write(
+                    dir.join("CACHEDIR.TAG"),
+                    "Signature: 8a477f597d28d172789f06886806bc55\n",
+                )?;
+            }
+            fs::write(build.join("nested/debug/witness"), b"committed")?;
+            fs::write(target.join("doc/witness"), b"docs")?;
+            fs::rename(&build, scope.join("previous"))?;
+            fs::create_dir(&build)?;
+            fs::write(
+                build.join("CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55\n",
+            )?;
+            fs::write(build.join("interrupted"), b"partial")?;
+            fs::File::create_new(scope.join(".pending"))?;
+
+            for flag in ["--dry-run", "-vn"] {
+                run_clean(&[flag])?;
+                assert!(scope.join(".pending").is_file());
+                assert!(build.join("interrupted").is_file());
+                assert!(scope.join("previous/nested/debug/witness").is_file());
+            }
+
+            run_clean(&["--doc"])?;
+            assert!(!scope.join(".pending").exists());
+            assert!(!scope.join("previous").exists());
+            assert!(!build.join("interrupted").exists());
+            assert_eq!(fs::read(build.join("nested/debug/witness"))?, b"committed");
+            assert!(!target.join("doc/witness").exists());
+
+            run_clean(&[])?;
+            assert!(!build.exists());
+            assert!(!target.exists());
+            assert!(!scope.join("previous").exists());
+            assert!(!scope.join(".pending").exists());
+        }
+        Ok(())
     }
 
     #[test]

@@ -214,7 +214,7 @@ mod linux {
             .current_dir(cwd)
             .env_clear()
             .envs(environment.iter().cloned());
-        let version = super::super::dynamic_dependencies::capture(version, cwd)?;
+        let version = super::super::native_query::capture(version, cwd)?;
         // Only GNU's proven assembler selection contract is modeled here.
         // Arbitrary wrappers/other implementations require a complete
         // execution dependency contract, not a guessed sibling executable.

@@ -11,9 +11,9 @@ use anyhow::{Context, Result, anyhow, ensure};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::build_runtime::wire::{LeaseRenewal, LeaseRenewalFailure, LeaseRenewalRequest, Ticket};
+use crate::build_runtime::wire::{LeaseRenewal, LeaseRenewalRequest, Ticket};
 
-use super::{NativeCacheClient, lease_revoked, retryable_transport_error};
+use super::{NativeCacheClient, failure::NativeFailure, lease_revoked};
 
 struct RenewalFailure {
     message: String,
@@ -184,16 +184,7 @@ fn retryable_renewal_error(error: &anyhow::Error) -> bool {
     // Renewal identifies an existing lease, never creates a new one.
     // After receiver restart its definitive expiry can be observed safely.
     error.is::<sccache_cluster_identity::mesh::ReliableSessionLost>()
-        || error
-            .downcast_ref::<LeaseRenewalFailure>()
-            .is_some_and(|failure| failure.retryable())
-        || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-            matches!(
-                error.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::NotConnected
-            )
-        })
-        || retryable_transport_error(error)
+        || NativeFailure::classify(error).replayable_control()
 }
 
 async fn renewal_loop<F, Fut>(interval: Duration, timeout: Duration, renew: F) -> Result<()>
@@ -291,6 +282,41 @@ mod tests {
     fn reply(seconds: u64) -> LeaseRenewal {
         LeaseRenewal {
             valid_for: Duration::from_secs(seconds),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_stops_on_attributed_io_and_authoritative_rejection() {
+        use crate::build_runtime::{BlobDestinationError, LocalUploadError, NativeLeaseRejected};
+        use std::io::{Error, ErrorKind};
+        let errors = [
+            anyhow::Error::new(Error::from(ErrorKind::WouldBlock)).context(LocalUploadError),
+            anyhow::Error::new(Error::from(ErrorKind::NotConnected)).context(BlobDestinationError),
+            anyhow::Error::new(Error::from(ErrorKind::ConnectionReset))
+                .context(NativeLeaseRejected::Unauthorized),
+            anyhow::Error::new(Error::from(ErrorKind::TimedOut))
+                .context(NativeLeaseRejected::Expired),
+        ];
+        for (index, error) in errors.into_iter().enumerate() {
+            let error = Mutex::new(Some(error));
+            let attempts = AtomicUsize::new(0);
+            let result = renewal_loop(Duration::from_secs(2), Duration::from_secs(1), |_| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Err(error
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or_else(|| anyhow!("unexpected replay"))))
+            })
+            .await
+            .expect_err("terminal renewal failure");
+            assert_eq!(attempts.load(Ordering::Relaxed), 1);
+            assert_eq!(lease_revoked(&result), index == 3);
+            match index {
+                0 => assert!(result.is::<LocalUploadError>()),
+                1 => assert!(result.is::<BlobDestinationError>()),
+                _ => assert!(result.is::<NativeLeaseRejected>()),
+            }
         }
     }
 

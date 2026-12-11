@@ -135,7 +135,14 @@ impl Invocation {
     }
 
     fn witnessable(&self) -> bool {
+        // Explicit dynamic-loader extensions can observe arbitrary process
+        // state or perform effects outside a filesystem lookup witness.
+        // Keep this decision at the shared memo boundary, not in each
+        // compiler, linker and loader caller.
         self.executable.is_absolute()
+            && !self.environment.iter().any(|(name, value)| {
+                matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) && !value.is_empty()
+            })
             && crate::build_runtime::executable::script_interpreter(&self.executable)
                 .is_ok_and(|script| script.is_none())
     }

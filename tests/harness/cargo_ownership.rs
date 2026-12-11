@@ -362,3 +362,159 @@ fn retained_cargo_execution_owns_final_target_and_fingerprints() -> Result<()> {
     fleet.finish()?;
     Ok(())
 }
+
+/// Equal source bytes at different publication coordinates must still use
+/// the same distributed compiler result, including a build-dir inside target.
+fn verify_relocated_publication(fixture: &Fixture<'_>) -> Result<()> {
+    let second = fixture.root.join("b");
+    fs::copy(
+        fixture.workspace.join("src/main.rs"),
+        second.join("src/main.rs"),
+    )?;
+    fixture.build(&fixture.workspace, &["build", "--offline"], &fixture.public)?;
+    let before = fixture.service.stats()?;
+    let output = fixture
+        .command(&second, &["build", "--offline"], Some(&fixture.public))?
+        .env("CARGO_BUILD_BUILD_DIR", &fixture.public)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "relocated publication failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result = Command::new(Fixture::binary(&fixture.public)).output()?;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"a\n");
+    let after = fixture.service.stats()?;
+    assert_eq!(after.dist_compiles, before.dist_compiles);
+    assert!(after.cache_hits.all() > before.cache_hits.all());
+    Ok(())
+}
+
+/// A retained publication path must not make Cargo's mtime freshness the
+/// authority for a new build transaction.
+fn prepare_freshness_inputs(workspace: &Path) -> Result<()> {
+    fs::create_dir(workspace.join("inputs"))?;
+    fs::write(workspace.join("inputs/value"), "x")?;
+    fs::write(
+        workspace.join("build.rs"),
+        r#"
+use std::{env, fs, path::PathBuf};
+fn main() {
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mut paths: Vec<_> = fs::read_dir("inputs").unwrap()
+        .map(|entry| entry.unwrap().path()).collect();
+    paths.sort_unstable();
+    let mut value = String::new();
+    for path in paths {
+        value.push_str(&fs::read_to_string(path).unwrap());
+    }
+    value.push_str(&env::var("PUBLICATION_WITNESS_ENV").unwrap_or_default());
+    fs::write(output.join("generated.rs"), format!("const VALUE: &str = {value:?};")).unwrap();
+    println!("cargo:rerun-if-changed=inputs");
+    println!("cargo:rerun-if-env-changed=PUBLICATION_WITNESS_ENV");
+}
+"#,
+    )?;
+    fs::write(
+        workspace.join("src/main.rs"),
+        r#"include!(concat!(env!("OUT_DIR"), "/generated.rs"));
+fn main() { println!("a:{VALUE}"); println!("{}", env!("OUT_DIR")); }
+"#,
+    )?;
+    Ok(())
+}
+
+fn fresh_publication(
+    fixture: &Fixture<'_>,
+    expected: &str,
+    environment: Option<&str>,
+) -> Result<PathBuf> {
+    let mut command = fixture.command(
+        &fixture.workspace,
+        &["build", "--offline"],
+        Some(&fixture.public),
+    )?;
+    if let Some(value) = environment {
+        command.env("PUBLICATION_WITNESS_ENV", value);
+    } else {
+        command.env_remove("PUBLICATION_WITNESS_ENV");
+    }
+    let output = command.output()?;
+    ensure!(
+        output.status.success(),
+        "publication build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new(Fixture::binary(&fixture.public)).output()?;
+    ensure!(output.status.success(), "published binary failed");
+    let stdout = String::from_utf8(output.stdout)?;
+    let mut lines = stdout.lines();
+    assert_eq!(lines.next(), Some(expected));
+    let out = PathBuf::from(lines.next().context("missing literal OUT_DIR")?);
+    ensure!(
+        out.starts_with(fixture.root.join("retained")) && out.join("generated.rs").is_file(),
+        "published OUT_DIR did not survive launcher exit: {out:?}"
+    );
+    Ok(out)
+}
+
+fn replace_preserving_mtime(path: &Path, contents: &[u8]) -> Result<()> {
+    let mtime = fs::metadata(path)?.modified()?;
+    fs::write(path, contents)?;
+    File::open(path)?.set_times(fs::FileTimes::new().set_modified(mtime))?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires stock Cargo and an isolated distributed test fleet"]
+fn retained_publication_revalidates_inputs_at_stable_coordinates() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("native-cargo-freshness-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
+    fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
+    let fixture = Fixture::new(&root, &service)?;
+    verify_relocated_publication(&fixture)?;
+    prepare_freshness_inputs(&fixture.workspace)?;
+    let inputs = fixture.workspace.join("inputs");
+    let value = inputs.join("value");
+    let directory_time = fs::metadata(&inputs)?.modified()?;
+
+    let out = fresh_publication(&fixture, "a:x", None)?;
+    let before = service.stats()?;
+    assert_eq!(fresh_publication(&fixture, "a:x", None)?, out);
+    let unchanged = service.stats()?;
+    assert_eq!(unchanged.dist_compiles, before.dist_compiles);
+    assert!(unchanged.cache_hits.all() > before.cache_hits.all());
+
+    replace_preserving_mtime(&value, b"y")?;
+    assert_eq!(fresh_publication(&fixture, "a:y", None)?, out);
+    replace_preserving_mtime(&value, b"x")?;
+    let before_revert = service.stats()?;
+    assert_eq!(fresh_publication(&fixture, "a:x", None)?, out);
+    let reverted = service.stats()?;
+    assert_eq!(reverted.dist_compiles, before_revert.dist_compiles);
+    assert!(reverted.cache_hits.all() > before_revert.cache_hits.all());
+
+    let extra = inputs.join("zz-extra");
+    fs::write(&extra, "q")?;
+    File::open(&inputs)?.set_times(fs::FileTimes::new().set_modified(directory_time))?;
+    assert_eq!(fresh_publication(&fixture, "a:xq", None)?, out);
+    fs::remove_file(extra)?;
+    File::open(&inputs)?.set_times(fs::FileTimes::new().set_modified(directory_time))?;
+    assert_eq!(fresh_publication(&fixture, "a:x", None)?, out);
+    assert_eq!(fresh_publication(&fixture, "a:x!", Some("!"))?, out);
+    assert_eq!(fresh_publication(&fixture, "a:x", None)?, out);
+
+    let source = fixture.workspace.join("src/main.rs");
+    let changed = fs::read_to_string(&source)?.replace("a:{VALUE}", "b:{VALUE}");
+    replace_preserving_mtime(&source, changed.as_bytes())?;
+    assert_eq!(fresh_publication(&fixture, "b:x", None)?, out);
+    assert_eq!(service.stats()?.dist_errors, 0);
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}

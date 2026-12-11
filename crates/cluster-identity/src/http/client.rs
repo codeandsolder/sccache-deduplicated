@@ -282,6 +282,7 @@ impl ClusterHttpClient {
     }
 
     async fn connect_mesh(&self, connector: &MeshConnector) -> Result<Arc<Link>> {
+        let epoch = connector.mesh.topology_epoch();
         let nonce = tokio_tungstenite::tungstenite::handshake::client::generate_key();
         let reply = self
             .request(http::Method::GET, PATH)?
@@ -336,6 +337,7 @@ impl ClusterHttpClient {
                     let now = SystemTime::now();
                     now < local_expiry && now < remote_expiry
                 }),
+                epoch,
             )
             .await
     }
