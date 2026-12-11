@@ -509,6 +509,40 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         Ok(())
     }
 
+    fn record_lookup_content(
+        &mut self,
+        path: &ObservedPath,
+        kind: &LookupKind,
+        outcome: &LookupOutcome,
+        source_access: Option<super::source_protocol::SourceAccess>,
+        observed: &NamespaceLookup,
+    ) {
+        // An open may supply file bytes (including via a later mmap).
+        // O_PATH and metadata/access probes can only consume inode
+        // attributes. A failed exec can inspect the executable format.
+        let consumes_content = match kind {
+            LookupKind::Open { flags, .. } => {
+                *flags & libc::O_PATH as u64 == 0
+                    && matches!(outcome, LookupOutcome::Success { .. })
+            }
+            LookupKind::Execute { .. } => true,
+            _ => false,
+        };
+        if consumes_content
+            && let NamespaceLookup::Present { object, .. } = observed
+            && let Some(origin) = &object.origin
+        {
+            if source_access.is_some() {
+                self.caller.used_compiler_source(
+                    origin,
+                    !self.analysis_complete && self.analyzed_sources.contains(path),
+                );
+            } else {
+                self.caller.used(origin, true);
+            }
+        }
+    }
+
     fn lookup_observation(
         &mut self,
         path: &ObservedPath,
@@ -525,30 +559,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         let creation =
             matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0);
         let observed = self.lookup_with_creation(path, policy, creation)?;
-        // An open may supply file bytes (including via a later mmap).
-        // O_PATH and metadata/access probes can only consume inode
-        // attributes. A failed exec can inspect the executable format.
-        let consumes_content = match kind {
-            LookupKind::Open { flags, .. } => {
-                *flags & libc::O_PATH as u64 == 0
-                    && matches!(outcome, LookupOutcome::Success { .. })
-            }
-            LookupKind::Execute { .. } => true,
-            _ => false,
-        };
-        if consumes_content
-            && let NamespaceLookup::Present { object, .. } = &observed
-            && let Some(origin) = &object.origin
-        {
-            if source_access.is_some() {
-                self.caller.used_compiler_source(
-                    origin,
-                    !self.analysis_complete && self.analyzed_sources.contains(path),
-                );
-            } else {
-                self.caller.used(origin, true);
-            }
-        }
+        self.record_lookup_content(path, kind, outcome, source_access, &observed);
 
         match outcome {
             LookupOutcome::Error(errno) => {

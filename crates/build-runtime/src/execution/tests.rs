@@ -2492,6 +2492,97 @@ async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
     Ok(())
 }
 
+// The compiler's own codegen-unit decisions establish actual work-product
+// reuse, rather than merely showing that a seed was mounted. The diagnostic
+// flags are qualification-only; they never alter a production command.
+#[tokio::test]
+#[ignore = "requires installed pinned source provenance driver, Linux Bubblewrap and ldd"]
+async fn provenance_driver_reuses_unchanged_codegen_units_after_edit() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let source = temp.path().join("source");
+    fs::create_dir(&source)?;
+    fs::write(
+        source.join("source.rs"),
+        b"#![no_std]\npub mod changed;\npub mod stable;\n",
+    )?;
+    fs::write(
+        source.join("stable.rs"),
+        b"#[inline(never)] pub fn stable() -> u32 { 17 }\n",
+    )?;
+    let (mut spec, policy) = incremental_rustc_fixture(
+        temp.path(),
+        &store,
+        "sccache-rustc-provenance",
+        &[
+            "--crate-name=provenance_cgu",
+            "-Ccodegen-units=16",
+            "-Clto=off",
+            "-Zquery-dep-graph",
+            "-Zprint-mono-items",
+            "--emit=link=/out/nested/object",
+        ],
+    )?;
+    let mount = BuildPath::new(b"/src".to_vec())?;
+    let mut run = |value: u32| -> Result<CapturedExecution> {
+        fs::write(
+            source.join("changed.rs"),
+            format!("#[inline(never)] pub fn changed() -> u32 {{ {value} }}\n"),
+        )?;
+        spec.mounts
+            .insert(mount.clone(), store.capture_tree(&source)?.id());
+        execute_rustc_test(&spec, &store, &policy)
+    };
+    let cold = run(43)?;
+    let mut first = run(42)?;
+    assert!(!first.incremental_seed_used());
+    first
+        .retain_incremental(&store, Duration::from_secs(60), Vec::new())
+        .await?
+        .context("missing retained compiler session")?;
+    let warm = run(43)?;
+    assert!(warm.incremental_seed_used());
+    let mut decisions = String::new();
+    warm.open_blob(
+        warm.diagnostics()
+            .0
+            .context("missing codegen decisions")?
+            .id,
+    )?
+    .read_to_string(&mut decisions)?;
+    let reuse = decisions
+        .lines()
+        .filter_map(|line| line.strip_prefix("CGU_REUSE "))
+        .collect::<Vec<_>>();
+    ensure!(
+        reuse.iter().any(|entry| entry.ends_with(" PostLto")),
+        "no actual reused CGU: {decisions}"
+    );
+    ensure!(
+        reuse.iter().any(|entry| entry.ends_with(" No")),
+        "no changed CGU recompiled: {decisions}"
+    );
+    assert_eq!(
+        warm.successful_result()
+            .context("warm compilation")?
+            .outputs,
+        cold.successful_result()
+            .context("cold compilation")?
+            .outputs
+    );
+    assert_ne!(
+        warm.successful_result()
+            .context("warm compilation")?
+            .outputs,
+        first
+            .successful_result()
+            .context("original compilation")?
+            .outputs
+    );
+    eprintln!("actual codegen decisions: {reuse:?}");
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires nightly Rust, Linux Bubblewrap and ldd"]
 async fn incremental_rustc_loads_previous_version_across_source_trees() -> Result<()> {
