@@ -118,7 +118,7 @@ case "$tier" in
     ;;
   release-core|release-final)
     : "${2:?release test archive required}"
-    filter='not test(/_benchmark$|(^|::)benchmark_/) & not test(=dashboard_fixture_process) & not test(=native_final_binary_smoke) & not test(=native_recorded_compiler_invocation)'
+    filter='not test(/_benchmark$|(^|::)benchmark_/) & not test(=dashboard_fixture_process) & not test(=native_final_binary_smoke) & not test(=compiler::native::tests::native_recorded_compiler_invocation)'
     if [[ $tier == release-core ]]; then
       filter+=' & not binary(=dashboard_browser)'
     else
