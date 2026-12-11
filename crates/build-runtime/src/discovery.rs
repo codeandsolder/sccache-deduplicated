@@ -847,6 +847,19 @@ fn normalize_logical_stat(
     bytes: &mut [u8; size_of::<libc::stat>()],
     directory: bool,
 ) -> Result<()> {
+    // The manifest carries modification time, not the physical backing
+    // inode's change time. Keep actual atime/mtime and mutation results.
+    let stamp = TreeTimestamp::COMPILER;
+    put(
+        bytes,
+        offset_of!(libc::stat, st_ctime),
+        stamp.seconds.to_ne_bytes(),
+    );
+    put(
+        bytes,
+        offset_of!(libc::stat, st_ctime_nsec),
+        i64::from(stamp.nanoseconds).to_ne_bytes(),
+    );
     let size_offset = offset_of!(libc::stat, st_size);
     let size = if directory {
         put(bytes, size_offset, 0_i64.to_ne_bytes());
@@ -870,6 +883,41 @@ fn normalize_logical_stat(
 
 #[cfg(feature = "mapping")]
 fn normalize_logical_statx(bytes: &mut [u8; size_of::<libc::statx>()], mask: u32, directory: bool) {
+    // The logical filesystem supports basic metadata and mount identity.
+    // Birth time, DIO alignment, subvolume/atomic-write capabilities and
+    // backing filesystem attributes are not admitted manifest properties.
+    let supported = libc::STATX_BASIC_STATS | libc::STATX_MNT_ID | libc::STATX_MNT_ID_UNIQUE;
+    let mask = mask & supported;
+    put(bytes, offset_of!(libc::statx, stx_mask), mask.to_ne_bytes());
+    let mount_root = u64::from(libc::STATX_ATTR_MOUNT_ROOT.cast_unsigned());
+    let attributes = u64::from_ne_bytes(get(bytes, offset_of!(libc::statx, stx_attributes)));
+    put(
+        bytes,
+        offset_of!(libc::statx, stx_attributes),
+        (attributes & mount_root).to_ne_bytes(),
+    );
+    put(
+        bytes,
+        offset_of!(libc::statx, stx_attributes_mask),
+        mount_root.to_ne_bytes(),
+    );
+    let birth = offset_of!(libc::statx, stx_btime);
+    bytes[birth..birth + size_of::<libc::statx_timestamp>()].fill(0);
+    bytes[offset_of!(libc::statx, stx_dio_mem_align)..].fill(0);
+    if mask & libc::STATX_CTIME != 0 {
+        let stamp = TreeTimestamp::COMPILER;
+        let change = offset_of!(libc::statx, stx_ctime);
+        put(
+            bytes,
+            change + offset_of!(libc::statx_timestamp, tv_sec),
+            stamp.seconds.to_ne_bytes(),
+        );
+        put(
+            bytes,
+            change + offset_of!(libc::statx_timestamp, tv_nsec),
+            stamp.nanoseconds.to_ne_bytes(),
+        );
+    }
     let size_offset = offset_of!(libc::statx, stx_size);
     if directory && mask & libc::STATX_SIZE != 0 {
         put(bytes, size_offset, 0_u64.to_ne_bytes());

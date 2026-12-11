@@ -12,6 +12,8 @@ Native normalized execution exposes logical inode and device identities for admi
 
 Successful `statfs` and `fstatfs` calls on those logical objects expose a consistent filesystem type, 4096-byte blocks, virtual capacity of 1 TiB and 2^32 inode slots, and a filesystem ID derived from the same logical backing group as stat's device ID. The capacity is a deterministic compiler-facing value, not a reservation or guarantee of available disk space. Kernel-enforced read-only, no-execute, nodev and nosuid restrictions remain visible; physical allocation and mount tuning are not compiler inputs. Failed syscalls retain their actual kernel error. Kernel-owned resources such as procfs and inherited external descriptors retain their separate behavior.
 
+Admitted tree ownership is established by the fixed sandbox UID/GID; modes, link counts and explicit access/modification timestamp updates retain their kernel semantics. Logical change time is the canonical compiler timestamp, because physical ctime cannot be materialized portably. Birth time and filesystem-specific statx extensions (direct I/O alignment, subvolume and atomic write capabilities) are not supported by the logical filesystem. Mount-root status remains visible. Implicit access/modification time updates of writable files still use the execution clock; this is a separate clock contract, not part of backing filesystem identity.
+
 ## Content identity and lookup contract
 
 The native store uses a **BLAKE3-256 content identity** over the exact bytes of

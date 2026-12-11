@@ -354,12 +354,46 @@ static int check_filesystem_statistics(int out) {
         write(out, &input.f_fsid, sizeof(input.f_fsid)) == sizeof(input.f_fsid) &&
         write(out, &other.f_fsid, sizeof(other.f_fsid)) == sizeof(other.f_fsid);
 }
+static int check_timestamp_metadata(int out) {
+    struct stat input, generated;
+    struct statx sx;
+    if (stat("/extent-fixture/z", &input) ||
+        input.st_uid != getuid() || input.st_gid != getgid()) return 0;
+    int fd = open("/tmp/timestamp", O_CREAT | O_EXCL | O_RDWR, 0600);
+    const struct timespec explicit_times[2] = {{12345, 123}, {23456, 456}};
+    if (fd < 0 || futimens(fd, explicit_times) || fstat(fd, &generated) ||
+        statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS | STATX_BTIME, &sx) ||
+        generated.st_atim.tv_sec != explicit_times[0].tv_sec ||
+        generated.st_atim.tv_nsec != explicit_times[0].tv_nsec ||
+        generated.st_mtim.tv_sec != explicit_times[1].tv_sec ||
+        generated.st_mtim.tv_nsec != explicit_times[1].tv_nsec ||
+        (generated.st_mode & 0777) != 0600 || generated.st_nlink != 1 ||
+        generated.st_uid != getuid() || generated.st_gid != getgid() ||
+        (sx.stx_mask & STATX_BTIME) || !(sx.stx_mask & STATX_CTIME) ||
+        sx.stx_btime.tv_sec || sx.stx_btime.tv_nsec ||
+        sx.stx_ctime.tv_sec != generated.st_ctim.tv_sec ||
+        sx.stx_ctime.tv_nsec != generated.st_ctim.tv_nsec ||
+        sx.stx_mtime.tv_sec != generated.st_mtim.tv_sec ||
+        sx.stx_mtime.tv_nsec != generated.st_mtim.tv_nsec ||
+        sx.stx_atime.tv_sec != generated.st_atim.tv_sec ||
+        sx.stx_atime.tv_nsec != generated.st_atim.tv_nsec ||
+        input.st_ctim.tv_sec != generated.st_ctim.tv_sec ||
+        input.st_ctim.tv_nsec != generated.st_ctim.tv_nsec ||
+        sx.stx_attributes & ~STATX_ATTR_MOUNT_ROOT ||
+        sx.stx_attributes_mask != STATX_ATTR_MOUNT_ROOT || close(fd)) return 0;
+    uint64_t numbers[] = {
+        input.st_uid, input.st_gid, input.st_ctim.tv_sec, input.st_ctim.tv_nsec,
+        generated.st_atim.tv_sec, generated.st_atim.tv_nsec,
+        generated.st_mtim.tv_sec, generated.st_mtim.tv_nsec
+    };
+    return write(out, numbers, sizeof(numbers)) == sizeof(numbers);
+}
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--exec-image")) return check_exec_image() ? 0 : 79;
     int numeric = open("/out/nested/numeric", O_CREAT | O_EXCL | O_WRONLY, 0600);
     if (numeric < 0 || !check_metadata(numeric, argc == 2) ||
         !check_mount_numbers(numeric) || !check_allocation(numeric) ||
-        !check_filesystem_statistics(numeric) || close(numeric)) return 15;
+        !check_filesystem_statistics(numeric) || !check_timestamp_metadata(numeric) || close(numeric)) return 15;
     if (!check_exec_selection()) return 14;
     if (!check_directory_order()) return 12;
     if (!check_readonly_extent()) return 13;
