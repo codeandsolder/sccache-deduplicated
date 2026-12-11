@@ -118,7 +118,7 @@ impl PreparedBuild {
         extended_root: Option<Arc<TreeLease>>,
         check: &mut Checkpoint<'_>,
     ) -> Result<(SandboxPlan, BTreeMap<BuildPath, MountedTree>)> {
-        let mut remaining = if self.observed {
+        let mut remaining = if super::exact_input_mounts(self.observed) {
             0
         } else {
             overlay_capacity(

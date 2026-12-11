@@ -408,7 +408,8 @@ fn verify_directory_execution(parent: &Path) -> Result<()> {
         id: second,
         recipe: TreeRecipe::union(metadata(0o755), [second]),
     };
-    assert_eq!(run(&spec)?, b"gamma:new");
+    // Inspect the optional store-level overlay before execution can cache
+    // an exact view of the target tree.
     let target = store.lookup_tree(second)?.context("target root missing")?;
     let view = store.mount_tree_protected(
         usize::MAX,
@@ -424,6 +425,8 @@ fn verify_directory_execution(parent: &Path) -> Result<()> {
         fs::metadata(bindings[0].1.join("source"))?.ino(),
         fs::metadata(bindings[0].1.join("alias"))?.ino()
     );
+    drop(view);
+    assert_eq!(run(&spec)?, b"gamma:new");
     Ok(())
 }
 
@@ -626,7 +629,8 @@ fn distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays() -> R
         id: second,
         recipe: TreeRecipe::union(metadata(0o755), [second]),
     };
-    assert_eq!(output(&spec)?, b"second");
+    // Inspect the optional store-level overlay before execution can cache
+    // an exact view of the target tree.
     let target = store.lookup_tree(second)?.context("second input missing")?;
     let view = store.mount_tree_protected(
         usize::MAX,
@@ -643,6 +647,7 @@ fn distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays() -> R
         0
     );
     drop(view);
+    assert_eq!(output(&spec)?, b"second");
 
     verify_observed_mount_identity(&mut spec, &store, &policy)
 }
@@ -3485,17 +3490,11 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn verify_descriptor_fixture(
-    dir: &Path,
-    helper: &Path,
-    store: &NativeStore,
-    manifest: &TreeManifest,
-    root: crate::TreeId,
-) -> Result<Vec<u8>> {
-    use crate::runtime_receipt::{
-        namespace::ManifestNamespace,
-        validation::{CallerEntry, CallerNamespace, Validation, reconcile},
-    };
+fn verify_descriptor_receipt(
+    ns: &crate::runtime_receipt::namespace::ManifestNamespace<'_>,
+    receipt: &crate::runtime_receipt::RuntimeReceipt,
+) -> Result<()> {
+    use crate::runtime_receipt::validation::{CallerEntry, CallerNamespace, Validation, reconcile};
     #[derive(Default)]
     struct Caller {
         used: BTreeSet<BuildPath>,
@@ -3517,6 +3516,35 @@ fn verify_descriptor_fixture(
             Ok(Vec::new())
         }
     }
+    let mut caller = Caller::default();
+    let validation = reconcile(ns, &mut caller, receipt, &BTreeSet::new(), &BTreeSet::new())?;
+    assert!(matches!(validation, Validation::Verified(_)));
+    assert!(
+        caller
+            .used
+            .contains(&BuildPath::new(b"/tmp/caller-input".to_vec())?)
+    );
+    assert!(
+        caller
+            .used
+            .contains(&BuildPath::new(b"/tmp/caller-helper".to_vec())?)
+    );
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn verify_descriptor_fixture(
+    dir: &Path,
+    helper: &Path,
+    store: &NativeStore,
+    manifest: &TreeManifest,
+    root: crate::TreeId,
+) -> Result<Vec<u8>> {
+    use crate::runtime_receipt::namespace::ManifestNamespace;
     let (mut spec, policy) =
         shell_output_fixture(dir, root, ContentId::of(b"descriptor provenance"), b"")?;
     spec.command.executable = BuildPath::new(helper.as_os_str().as_bytes().to_vec())?;
@@ -3573,25 +3601,7 @@ fn verify_descriptor_fixture(
                     "descriptor and mount fixture failed: {status}"
                 );
                 assert!(receipt.observes_mount_crossing());
-                let mut caller = Caller::default();
-                let validation = reconcile(
-                    &ns,
-                    &mut caller,
-                    &receipt,
-                    &BTreeSet::new(),
-                    &BTreeSet::new(),
-                )?;
-                assert!(matches!(validation, Validation::Verified(_)));
-                assert!(
-                    caller
-                        .used
-                        .contains(&BuildPath::new(b"/tmp/caller-input".to_vec())?)
-                );
-                assert!(
-                    caller
-                        .used
-                        .contains(&BuildPath::new(b"/tmp/caller-helper".to_vec())?)
-                );
+                verify_descriptor_receipt(&ns, &receipt)?;
                 Ok(Some(ContentId::of(b"verified descriptor fixture")))
             },
         },

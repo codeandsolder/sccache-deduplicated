@@ -842,6 +842,16 @@ fn capture_locations(
     Ok(outputs)
 }
 
+/// Traced execution must not expose optional physical mount boundaries.
+const fn exact_input_mounts(observed: bool) -> bool {
+    observed
+        || cfg!(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))
+}
+
 /// The complete invocation and all mandatory bindings share one Bubblewrap
 /// argument budget. Optional cached-view overlays cannot consume another
 /// view's reserved arguments.
@@ -1108,12 +1118,7 @@ impl PreparedBuild {
         // inode/device relations. These must not depend on resident CAS views
         // when an execution receipt is replayed against the immutable root.
         let observed = spec.runtime_dependencies.observes();
-        let capacity = if observed
-            || cfg!(all(
-                feature = "normalized-discovery",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            )) {
+        let capacity = if exact_input_mounts(observed) {
             0
         } else {
             overlay_capacity(&invocation, &leases, &writable, incremental.is_some())
