@@ -52,7 +52,12 @@ pub(super) fn normalize_operand(
     path: &mut Result<Option<PathBuf>>,
     kind: &mut CallKind,
 ) -> Result<Operand> {
-    let CallKind::Lookup(LookupKind::Execute { flags, .. }) = kind else {
+    let CallKind::Lookup(LookupKind::Execute {
+        flags,
+        by_descriptor,
+        ..
+    }) = kind
+    else {
         return Ok(Operand::Ordinary);
     };
     let at = number == libc::SYS_execveat;
@@ -77,8 +82,8 @@ pub(super) fn normalize_operand(
             PathBuf::from(format!("/proc/thread-self/fd/{fd}"))
         }));
         // NOFOLLOW constrains the selected descriptor inode, not the
-        // synthetic procfs name. A symlink descriptor cannot execute.
-        *flags &= !(libc::AT_SYMLINK_NOFOLLOW as u64);
+        // synthetic procfs name. Preserve the actual syscall flags.
+        *by_descriptor = true;
     }
     if fd == libc::AT_FDCWD {
         return Ok(Operand::Ordinary);
@@ -236,6 +241,7 @@ impl Selection {
 fn extend_aliases(aliases: &mut Aliases, receipt: &Receipt, pid: Pid, path: &Path) -> Result<()> {
     let kind = LookupKind::Execute {
         flags: 0,
+        by_descriptor: false,
         missing_interpreters: Vec::new(),
         inaccessible_script: false,
     };

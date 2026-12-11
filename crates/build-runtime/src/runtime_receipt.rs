@@ -55,6 +55,8 @@ pub enum LookupKind {
     },
     Execute {
         flags: u64,
+        /// An empty execveat operand names the fd itself, not a symlink path.
+        by_descriptor: bool,
         /// On ENOENT after resolving the invoked file, the actual kernel
         /// interpreter chain, ending in the missing interpreter name.
         missing_interpreters: Vec<ObservedPath>,

@@ -302,6 +302,7 @@ fn lookup_kind(
             } else {
                 0
             },
+            by_descriptor: false,
             missing_interpreters: Vec::new(),
             inaccessible_script: false,
         },

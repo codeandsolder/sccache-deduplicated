@@ -868,9 +868,14 @@ pub(crate) fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
                 && flags & (libc::O_CREAT | libc::O_EXCL) as u64
                     != (libc::O_CREAT | libc::O_EXCL) as u64
         }
-        LookupKind::Metadata { flags, .. }
-        | LookupKind::Access { flags, .. }
-        | LookupKind::Execute { flags, .. } => flags & libc::AT_SYMLINK_NOFOLLOW as u64 == 0,
+        LookupKind::Metadata { flags, .. } | LookupKind::Access { flags, .. } => {
+            flags & libc::AT_SYMLINK_NOFOLLOW as u64 == 0
+        }
+        LookupKind::Execute {
+            flags,
+            by_descriptor,
+            ..
+        } => *by_descriptor || flags & libc::AT_SYMLINK_NOFOLLOW as u64 == 0,
         LookupKind::Readlink { .. } => false,
         LookupKind::Enumerate | LookupKind::ChangeDirectory | LookupKind::Filesystem => true,
     };
@@ -953,6 +958,11 @@ fn validate_error(
             }
             LookupKind::ChangeDirectory | LookupKind::Enumerate => {
                 errno == libc::ENOTDIR && !object.kind.is_directory()
+            }
+            LookupKind::Execute { flags, .. } => {
+                errno == libc::ELOOP
+                    && flags & libc::AT_SYMLINK_NOFOLLOW as u64 != 0
+                    && object.kind.symlink_target().is_some()
             }
             // exec can fail ENOENT because an interpreter is absent. The
             // observer must report the interpreter lookup separately before
@@ -1973,6 +1983,60 @@ mod tests {
     }
 
     #[test]
+    fn executable_aliases_cannot_claim_an_unexecuted_inode() -> Result<()> {
+        let manifest = baseline()?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let mut caller = Caller::default();
+        let executable_link = |opened, target: &[u8]| -> Result<RuntimeObservation> {
+            Ok(RuntimeObservation::Lookup {
+                path: operand(b"/proc/123/exe")?,
+                kind: LookupKind::Readlink { capacity: 64 },
+                outcome: LookupOutcome::Success {
+                    resolved: None,
+                    link: Some(target.to_vec()),
+                    opened: None,
+                },
+                kernel_entries: BTreeMap::from([
+                    (path(b"/proc/123")?, PathKind::Directory),
+                    (
+                        path(b"/proc/123/exe")?,
+                        PathKind::DescriptorLink {
+                            target: target.to_vec(),
+                            opened,
+                        },
+                    ),
+                ]),
+            })
+        };
+        let open_unexecuted = open(
+            b"/lib/selected",
+            libc::O_PATH,
+            LookupOutcome::Success {
+                resolved: Some(operand(b"/lib/selected")?),
+                link: None,
+                opened: Some(1),
+            },
+        )?;
+        let verify = |caller: &mut Caller, receipt: &RuntimeReceipt| {
+            reconcile(&ns, caller, receipt, &BTreeSet::new(), &BTreeSet::new())
+        };
+        let valid = receipt(vec![open_unexecuted.clone(), executable_link(0, b"/cc")?])?;
+        assert!(matches!(
+            verify(&mut caller, &valid)?,
+            Validation::Verified(_)
+        ));
+        let wrong_alias = receipt(vec![open_unexecuted, executable_link(1, b"/lib/selected")?])?;
+        assert!(verify(&mut caller, &wrong_alias).is_err());
+        let mut wrong_image = valid;
+        let RuntimeObservation::Executed { image, .. } = &mut wrong_image.observations[0] else {
+            anyhow::bail!("missing execution observation");
+        };
+        *image = operand(b"/lib/selected")?;
+        assert!(verify(&mut caller, &wrong_image).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn failed_exec_resolves_the_missing_interpreter_not_the_existing_script() -> Result<()> {
         let manifest = baseline()?;
         let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
@@ -1982,6 +2046,7 @@ mod tests {
                 path: operand(b"/cc")?,
                 kind: LookupKind::Execute {
                     flags: 0,
+                    by_descriptor: false,
                     missing_interpreters: chain,
                     inaccessible_script: false,
                 },

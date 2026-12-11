@@ -194,6 +194,17 @@ static int check_exec_selection(void) {
     if (errno != ENOENT || close(script_fd)) return 0;
     script_fd = open("/tmp/exec-script", O_PATH);
     if (script_fd < 0 || !run_exec(script_fd, "", AT_EMPTY_PATH) || close(script_fd)) return 0;
+    if (symlink("/tmp/exec-script", "/tmp/script-link")) return 0;
+    syscall(SYS_execveat, AT_FDCWD, "/tmp/script-link", args, environ, AT_SYMLINK_NOFOLLOW);
+    if (errno != ELOOP) return 0;
+    static const char missing[] = "#!/tmp/missing-interpreter\nexit 0\n";
+    script_fd = open("/tmp/missing-script", O_CREAT | O_WRONLY, 0700);
+    if (script_fd < 0 || write(script_fd, missing, sizeof(missing)-1) != sizeof(missing)-1 ||
+        close(script_fd)) return 0;
+    script_fd = open("/tmp/missing-script", O_PATH);
+    if (script_fd < 0) return 0;
+    syscall(SYS_execveat, script_fd, "", args, environ, AT_EMPTY_PATH);
+    if (errno != ENOENT || close(script_fd)) return 0;
     return 1;
 }
 int main(int argc, char **argv) {
