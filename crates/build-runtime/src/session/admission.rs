@@ -119,13 +119,36 @@ impl NativeSessions {
                 state.admission_owner == Some(owner),
                 NativeLeaseRejected::Unauthorized
             );
-            Ok(())
+            Ok(true)
         }) {
             Err(error)
                 if error.downcast_ref::<NativeLeaseRejected>()
                     == Some(&NativeLeaseRejected::Expired) =>
             {
                 Ok(())
+            }
+            result => result.map(|_| ()),
+        }
+    }
+
+    /// Release a reservation whose reliable open reply was abandoned. Once
+    /// a legitimate caller starts using the ticket, lost acknowledgements
+    /// must never revoke its application ownership.
+    /// # Errors
+    /// A different owner supplied this ticket or session state is unavailable.
+    pub fn abandon_admission(&self, ticket: Ticket, owner: crate::PeerId) -> Result<bool> {
+        match self.close_checked(ticket, |state| {
+            ensure!(
+                state.admission_owner == Some(owner),
+                NativeLeaseRejected::Unauthorized
+            );
+            Ok(!state.admission_claimed && matches!(state.phase, Phase::Admitting(None)))
+        }) {
+            Err(error)
+                if error.downcast_ref::<NativeLeaseRejected>()
+                    == Some(&NativeLeaseRejected::Expired) =>
+            {
+                Ok(false)
             }
             result => result,
         }
@@ -160,6 +183,7 @@ impl NativeSessions {
             };
             ensure!(attempt.is_none(), NativeServiceBusy);
             *attempt = Some(sender);
+            state.admission_claimed = true;
             if generation.is_none() {
                 state.admission_wait = None;
             }

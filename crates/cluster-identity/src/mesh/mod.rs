@@ -17,9 +17,11 @@ use tokio::sync::watch;
 mod fragments;
 mod link;
 mod queue;
+mod reliable;
 mod session;
 mod wire;
 pub use link::Link;
+pub use reliable::{PreparedReply, ReliablePolicy, ReliableSessionLost};
 pub(crate) use wire::{MAX_FRAME, PATH, PROTOCOL};
 pub use wire::{MAX_MESSAGE, decode, encode};
 
@@ -83,10 +85,11 @@ impl Default for Policy {
 }
 
 type PeerGate = dyn Fn(PeerId, Role) -> bool + Send + Sync;
-type HandlerFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
+type HandlerFuture = Pin<Box<dyn Future<Output = Result<PreparedReply>> + Send>>;
 type Handler = dyn Fn(RemotePeer, Vec<u8>) -> HandlerFuture + Send + Sync;
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Lane {
+/// Independent RPC admission lanes; lifecycle traffic retains reserved capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Lane {
     Ordinary,
     Control,
 }
@@ -94,6 +97,7 @@ enum Lane {
 struct Service {
     handler: Arc<Handler>,
     lane: Lane,
+    reliable: Option<ReliablePolicy>,
 }
 type Identity = (PeerId, Role, [u8; 32]);
 type SharedMeshes = Mutex<HashMap<Identity, Weak<Mesh>>>;
@@ -123,6 +127,7 @@ pub struct Mesh {
     pub(crate) policy: Policy,
     links: Mutex<LinkTable>,
     handlers: Mutex<HashMap<u16, Service>>,
+    reliable: reliable::Reliable,
     authorization: OnceLock<Box<PeerGate>>,
     changed: watch::Sender<u64>,
 }
@@ -156,6 +161,7 @@ impl Mesh {
             policy,
             links: Mutex::default(),
             handlers: Mutex::default(),
+            reliable: reliable::Reliable::default(),
             authorization: OnceLock::new(),
             changed: watch::channel(0).0,
         }
@@ -185,17 +191,15 @@ impl Mesh {
     /// Close paths invalidated by an authorization revision immediately.
     pub fn recheck_authorization(&self) {
         let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut changed = false;
         for link in links.paths.values() {
             if !link.closed() && !self.authorized(link.remote.id, link.remote.role) {
                 link.close();
-                changed = true;
             }
         }
         drop(links);
-        if changed {
-            self.changed();
-        }
+        // Logical exchanges can survive a disconnected physical path.
+        // Notify their authorization watches even when no socket remains.
+        self.changed();
     }
 
     /// Apply a successful snapshot of currently usable local interface addresses.
@@ -236,7 +240,7 @@ impl Mesh {
         F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
     {
-        self.register_lane(method, handler, Lane::Ordinary)
+        self.register_lane(method, handler, Lane::Ordinary, None)
     }
 
     /// Register a bounded, short-lived lifecycle operation with reserved capacity.
@@ -252,19 +256,44 @@ impl Mesh {
         F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
     {
-        self.register_lane(method, handler, Lane::Control)
+        self.register_lane(method, handler, Lane::Control, None)
     }
 
-    fn register_lane<F, Fut>(
+    /// Register a bounded unary operation whose execution and result are
+    /// owned by the authenticated logical exchange, not a physical socket.
+    /// # Errors
+    /// The policy is invalid or the method already has a registration.
+    pub fn register_reliable<F, Fut, R>(
+        self: &Arc<Self>,
+        method: u16,
+        policy: ReliablePolicy,
+        handler: F,
+    ) -> Result<ServiceRegistration>
+    where
+        F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R>> + Send + 'static,
+        R: Into<PreparedReply> + Send + 'static,
+    {
+        policy.validate()?;
+        self.register_lane(method, handler, policy.lane, Some(policy))
+    }
+
+    fn register_lane<F, Fut, R>(
         self: &Arc<Self>,
         method: u16,
         handler: F,
         lane: Lane,
+        reliable: Option<ReliablePolicy>,
     ) -> Result<ServiceRegistration>
     where
         F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
+        Fut: Future<Output = Result<R>> + Send + 'static,
+        R: Into<PreparedReply> + Send + 'static,
     {
+        ensure!(
+            !reliable::reserved(method),
+            "reserved mesh transport method"
+        );
         let mut handlers = self.handlers.lock().unwrap_or_else(PoisonError::into_inner);
         ensure!(
             !handlers.contains_key(&method),
@@ -273,8 +302,12 @@ impl Mesh {
         handlers.insert(
             method,
             Service {
-                handler: Arc::new(move |peer, bytes| Box::pin(handler(peer, bytes))),
+                handler: Arc::new(move |peer, bytes| {
+                    let future = handler(peer, bytes);
+                    Box::pin(async move { future.await.map(Into::into) })
+                }),
                 lane,
+                reliable,
             },
         );
         drop(handlers);
@@ -284,11 +317,24 @@ impl Mesh {
         })
     }
 
-    fn handler(&self, method: u16) -> Option<Service> {
+    fn handler(self: &Arc<Self>, method: u16) -> Option<Service> {
+        if reliable::reserved(method) {
+            return Some(reliable::service(self, method));
+        }
         self.handlers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&method)
+            .filter(|service| service.reliable.is_none())
+            .cloned()
+    }
+
+    fn reliable_handler(&self, method: u16) -> Option<Service> {
+        self.handlers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&method)
+            .filter(|service| service.reliable.is_some())
             .cloned()
     }
 

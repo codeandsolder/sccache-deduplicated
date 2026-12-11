@@ -1,3 +1,4 @@
+use crate::build_runtime::wire::ReservationControl;
 use sccache_cluster_identity::{
     ClusterCa, EnrollmentAuthority, Identity, PeerConfig, PeerCredentials, Registry, Role,
     TlsCredentials,
@@ -206,8 +207,19 @@ impl TestOwnerTransport {
         use crate::build_runtime::wire::LeaseRenewalFailure;
         use sccache_cluster_identity::mesh::{decode, encode};
         let transport = self.transport(worker)?;
-        let link = transport.mesh_link().await?;
-        let reply = link.call_control(method, encode(&request)?).await?;
+        let _link = transport.mesh_link().await?;
+        let reply = self
+            .scheduler
+            .mesh()?
+            .call_reliable(
+                worker,
+                Role::Node,
+                sccache_cluster_identity::mesh::Lane::Control,
+                method,
+                encode(&request)?,
+                Duration::from_secs(5),
+            )
+            .await?;
         decode::<std::result::Result<R, LeaseRenewalFailure>>(&reply)?.map_err(Into::into)
     }
 }
@@ -691,8 +703,6 @@ fn with_native_service_timeout(
         fixture_replica_config(&worker_config, "replica2")?;
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
-    let lease_observer: Arc<ResultObserver<'static>> = Arc::new(|_, _, _| {});
-    let _watch_registrations = register_native_watches(&tls, &sessions, &lease_observer)?;
     drop(credential);
     let enrollment = fixture_enrollment(authority, worker, [replica_id, second_replica_id]);
     let network = Arc::new(NetworkMeter::default());
@@ -705,6 +715,8 @@ fn with_native_service_timeout(
         || Ok(0),
         |_| {},
     );
+    let observer = fixture_result_observer(Arc::clone(&observations));
+    let _watch_registrations = register_native_watches(&tls, &sessions, &observer, &maintenance)?;
     let server = Listener::bind(
         "127.0.0.1:0".parse()?,
         tls,
@@ -978,11 +990,13 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
         let ready = endpoint.maintenance.status()?;
         assert!(ready.requested && ready.frozen && ready.ready);
         assert_eq!(ready.native_requests, 0);
-        for operation in ["retain_open", "admission_open"] {
-            assert_eq!(
-                control(operation, codec().serialize(&())?)?.status(),
-                StatusCode::SERVICE_UNAVAILABLE
-            );
+        for operation in [
+            ReservationControl::OpenRetention,
+            ReservationControl::OpenAdmission,
+        ] {
+            let result =
+                runtime.block_on(client.reservation_control(operation, Duration::from_secs(2)));
+            assert!(result.is_err_and(|error| error.is::<NativeServiceBusy>()));
         }
         assert_eq!(
             control("tree_offer", codec().serialize(&tree)?)?.status(),
@@ -1030,16 +1044,34 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
                 WorkerLeaseControl,
             };
             use sccache_cluster_identity::mesh::{decode, encode};
-            let link = peer.mesh_link().await?;
+            let _link = peer.mesh_link().await?;
+            let mesh = endpoint.client.current()?.mesh()?;
+            let worker = endpoint.worker.current()?.id()?;
             let payload = encode(&WorkerLeaseControl::Release(group))?;
-            let response = link
-                .call_control(MESH_WORKER_OWNER_LEASE, payload.clone())
+            let response = mesh
+                .call_reliable(
+                    worker,
+                    Role::Node,
+                    sccache_cluster_identity::mesh::Lane::Control,
+                    MESH_WORKER_OWNER_LEASE,
+                    payload.clone(),
+                    Duration::from_secs(5),
+                )
                 .await?;
             assert_eq!(
                 decode::<std::result::Result<OwnerLeaseReply, LeaseRenewalFailure>>(&response)?,
                 Err(LeaseRenewalFailure::Unauthorized)
             );
-            let response = link.call_control(MESH_WORKER_TREE_LEASE, payload).await?;
+            let response = mesh
+                .call_reliable(
+                    worker,
+                    Role::Node,
+                    sccache_cluster_identity::mesh::Lane::Control,
+                    MESH_WORKER_TREE_LEASE,
+                    payload,
+                    Duration::from_secs(5),
+                )
+                .await?;
             assert_eq!(
                 decode::<std::result::Result<TreeIngressReply, LeaseRenewalFailure>>(&response)?,
                 Err(LeaseRenewalFailure::Unauthorized)
@@ -1067,7 +1099,7 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
 
 #[test]
 fn metadata_refusals_preserve_status_through_native_response() {
-    for operation in ["close", "retain_close", "admit", "tree_close"] {
+    for operation in ["admit", "tree_close"] {
         for (error, expected) in [
             (BoundedReadError::TooLarge, StatusCode::PAYLOAD_TOO_LARGE),
             (
@@ -3818,10 +3850,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         let owner = url.worker.current()?.id()?;
         assert_eq!(
             *observations.lock().unwrap(),
-            vec![
-                (owner, JobId(42), Observation::Staged),
-                (owner, JobId(42), Observation::Staged),
-            ]
+            vec![(owner, JobId(42), Observation::Staged)]
         );
         assert_eq!(client.wait_input_for_test(ticket)?, InputPoll::Complete);
         worker.fail(ticket)?;
