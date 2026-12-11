@@ -2179,6 +2179,92 @@ impl Drop for LocalService {
 }
 
 #[test]
+fn enrollment_directory_is_read_from_validated_service_configuration() -> Result<()> {
+    use sccache::config::node::{NodeConfig, Submission};
+
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let cluster_directory = root.join("scheduler identity");
+    let (_, mut worker_cluster, _) = fixture_cluster_identity(root, &cluster_directory)?;
+    worker_cluster.directory = root.join("worker identity");
+    let scheduler_address = "127.0.0.1:10600".parse()?;
+    let cache_address = "127.0.0.1:10602".parse()?;
+    let scheduler = fixture_scheduler_config(
+        root,
+        None,
+        cluster_directory.clone(),
+        scheduler_address,
+        fixture_native_cache_config(cache_address, &root.join("scheduler-index")),
+    );
+    let worker = native_worker_config(
+        root,
+        worker_cluster.clone(),
+        "127.0.0.1:10501".parse()?,
+        format!("https://{scheduler_address}/").parse()?,
+        format!("https://{cache_address}/").parse()?,
+        PLATFORM,
+        sccache::build_runtime::PackageTransferCost::default(),
+    );
+    let mut client = FileConfig::default();
+    client.dist.native = Some(NativeClientConfig {
+        endpoint: worker.native_worker.cache_url.clone(),
+        platform_contract: PLATFORM.into(),
+        request_timeout_secs: 30,
+        build_timeout_secs: 30,
+        renewal_interval_secs: 1,
+        scheduler_recovery_state: None,
+        max_metadata_bytes: 1024 * 1024,
+        max_result_bytes: 1024 * 1024,
+    });
+    let worker_toml = toml::to_string(&worker)?;
+    let node = NodeConfig::compose(
+        Submission {
+            socket: root.join("client.sock"),
+            config: client,
+        },
+        worker,
+        None,
+    )?;
+    for (role, filename, config, expected) in [
+        (
+            "scheduler",
+            "scheduler.toml",
+            toml::to_string(&scheduler)?,
+            &cluster_directory,
+        ),
+        (
+            "worker",
+            "worker.toml",
+            worker_toml,
+            &worker_cluster.directory,
+        ),
+        (
+            "node",
+            "node.json",
+            serde_json::to_string(&node)?,
+            &worker_cluster.directory,
+        ),
+    ] {
+        let path = root.join(filename);
+        fs::write(&path, config)?;
+        let output = peer_command()
+            .args(["enrollment-directory", "--role", role, "--config"])
+            .arg(&path)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout)?.trim_end(),
+            expected.to_str().context("fixture path")?
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn unified_peer_cli_has_matching_identity_and_commands() -> Result<()> {
     let client = Command::new(executable::sccache())
         .arg("--version")
