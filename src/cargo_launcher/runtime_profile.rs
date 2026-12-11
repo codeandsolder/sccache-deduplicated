@@ -1,4 +1,5 @@
 //! Stock Cargo unit-graph adapter for runtime package discovery.
+mod nextest;
 mod run;
 #[cfg(test)]
 mod test_support;
@@ -49,14 +50,26 @@ struct Package {
     metadata: serde_json::Value,
 }
 
-fn json<T: serde::de::DeserializeOwned>(args: Vec<OsString>) -> Result<T> {
+fn query_output(args: Vec<OsString>) -> Result<Vec<u8>> {
     let output = cargo_command(args, None)?.output()?;
     ensure!(
         output.status.success(),
         "Cargo runtime dependency discovery failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).context("decode Cargo dependency discovery output")
+    Ok(output.stdout)
+}
+
+fn json<T: serde::de::DeserializeOwned>(args: Vec<OsString>) -> Result<T> {
+    serde_json::from_slice(&query_output(args)?).context("decode Cargo dependency discovery output")
+}
+
+fn graph(args: Vec<OsString>) -> Result<Graph> {
+    if command_index(&args).is_some_and(|index| args[index] == "nextest") {
+        nextest::graph(args)
+    } else {
+        json(args)
+    }
 }
 
 /// Preserve Cargo's actual build selectors for the unit graph. For metadata
@@ -289,9 +302,9 @@ pub(super) struct DirectoryQueries {
 
 /// Nextest global options can precede its subcommand. Resolve the first
 /// positional after consuming real operands, never a path named "run".
-fn nextest_command(args: &[OsString], command: usize) -> Option<&str> {
-    let mut remaining = args.get(command + 1..)?.iter();
-    while let Some(arg) = remaining.next() {
+fn nextest_command_index(args: &[OsString], command: usize) -> Option<usize> {
+    let mut remaining = args.iter().enumerate().skip(command + 1);
+    while let Some((index, arg)) = remaining.next() {
         if arg == "--" {
             return None;
         }
@@ -300,10 +313,14 @@ fn nextest_command(args: &[OsString], command: usize) -> Option<&str> {
                 remaining.next()?;
             }
         } else if !arg.as_bytes().starts_with(b"-") {
-            return arg.to_str();
+            return Some(index);
         }
     }
     None
+}
+
+fn nextest_command(args: &[OsString], command: usize) -> Option<&str> {
+    args.get(nextest_command_index(args, command)?)?.to_str()
 }
 
 fn nextest_builds(args: &[OsString], command: usize, selected: &Selectors) -> bool {
@@ -636,6 +653,8 @@ pub(super) fn project_directory(args: &[OsString]) -> Result<i32> {
 fn plan(args: &[OsString], run_index: Option<usize>) -> Result<Option<Discovery>> {
     if let Some(index) = run_index {
         run::plan(args, index)
+    } else if let Some(index) = command_index(args).filter(|&index| args[index] == "nextest") {
+        nextest::plan(args, index)
     } else if let Some(fix) = FixInvocation::parse(args)? {
         Ok(discovery_args(&fix.graph_args()))
     } else {
@@ -647,7 +666,7 @@ pub(super) fn run(args: &[OsString]) -> Result<i32> {
     let run_index =
         command_index(args).filter(|&index| matches!(args[index].to_str(), Some("run" | "r")));
     if let Some(discovery) = plan(args, run_index)? {
-        let graph: Graph = json(discovery.graph)?;
+        let graph = graph(discovery.graph)?;
         if run_index.is_some() {
             ensure!(
                 graph.roots.len() == 1,
@@ -787,6 +806,98 @@ mod tests {
                 .into_iter()
                 .collect::<BTreeSet<_>>()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn nextest_discovery_uses_actual_build_graph_without_execution() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        test_support::fixture(root)?;
+        fs::create_dir_all(root.join(".config"))?;
+        fs::write(
+            root.join(".config/nextest.toml"),
+            "experimental = ['benchmarks']",
+        )?;
+        fs::create_dir_all(root.join("app/benches"))?;
+        fs::write(
+            root.join("app/benches/sample.rs"),
+            r#"fn main() { panic!("must not execute"); }"#,
+        )?;
+        let archive = root.join("tests.tar.zst");
+        let archive_arg = archive.to_str().context("non-Unicode fixture archive")?;
+        for (command, options, expected) in [
+            (
+                "run",
+                vec!["--no-fail-fast", "--test-threads", "2"],
+                vec!["libdev-dev"],
+            ),
+            (
+                "r",
+                vec![
+                    "--features",
+                    "extra",
+                    "--max-fail",
+                    "2",
+                    "--config",
+                    "sccache-runtime.packages=['ripgrep']",
+                    "--",
+                    "--nocapture",
+                ],
+                vec!["libdev-dev", "liboptional-dev", "ripgrep"],
+            ),
+            (
+                "bench",
+                vec!["--bench", "sample", "--no-run"],
+                vec!["libdev-dev"],
+            ),
+            (
+                "list",
+                vec![
+                    "--list-type",
+                    "binaries-only",
+                    "--message-format",
+                    "json",
+                    "-p",
+                    "single",
+                ],
+                vec![],
+            ),
+            (
+                "archive",
+                vec![
+                    "--archive-file",
+                    archive_arg,
+                    "--zstd-level",
+                    "1",
+                    "--features=extra",
+                ],
+                vec!["libdev-dev", "liboptional-dev"],
+            ),
+        ] {
+            let mut args = test_support::request(root, "nextest", &[])?;
+            let index = command_index(&args).context("missing fixture command")?;
+            args.insert(index + 1, command.into());
+            args.extend(["--profile".into(), "default".into()]);
+            args.extend(options.iter().map(OsString::from));
+            let discovery = plan(&args, None)?.context("missing Nextest discovery plan")?;
+            let graph = graph(discovery.graph)?;
+            let metadata = inventory(
+                &graph,
+                discovery.metadata,
+                &discovery.features,
+                &host_platform(&args)?,
+            )?;
+            assert_eq!(
+                collect(&graph, &metadata, configuration(discovery.config)?.as_ref())?,
+                expected
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>(),
+                "{command} {options:?}",
+            );
+            assert!(!archive.exists(), "graph query created archive");
+        }
         Ok(())
     }
 
