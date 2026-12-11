@@ -14,13 +14,29 @@ diagnostic sources. A separate marker records successful compilation
 completion. The primary compiler thread group owns these markers; a child
 process running the same image is not the authority.
 
-This is a provenance producer, not an incremental reuse authorization.
-Source-map registration is not itself a per-work-product dependency proof.
-The worker must validate the exact executable, scope pairing, and matching
-lookup operands; source-only observations must be separated from independent
-opaque access to the same inode. The existing complete-action guard remains
-mandatory until compiler-owned work-product invalidation and prior opaque
-dependency retention are qualified end to end.
+## Incremental proof contract
+
+The compiler owns the invalidation of parsed source queries and work products
+through its LLVM incremental dependency graph. The source inventory only
+qualifies successful pre-analysis loader reads of local registered sources.
+It does not exempt arbitrary dep-info entries or independent native reads.
+A source inode consumed independently by native code retains its opaque
+content edge; independently observed metadata retains length and attributes.
+Hardlink members share dependency roles. All other admitted topology,
+negative witnesses, external bytes, linker contexts, immutable toolchain,
+normalized command/environment, output contract and independent mounts are
+bound by the retained external guard.
+
+The origin replays the retained cold receipt against current caller bytes
+before restoring its session, then independently reconciles the warm receipt
+with that same retained obligation. The full current result evidence must
+match the full current preflight replay, and the external guard must remain
+unchanged. If the warm execution introduces different dependencies or cannot
+complete the compiler inventory, a cold execution establishes a replacement
+proof. This keeps one bounded replay rather than a history of warm receipts;
+source-only edits are rehashed for the result identity, not for the external
+guard. Warm early artifacts wait for completed proof. Unqualified stock
+compilers continue using the complete-action guard.
 
 Build with the pinned toolchain's rustc-dev component through managed Cargo.
 Install the companion next to the stock rustc executable in its matching
@@ -31,6 +47,10 @@ Release-core qualification provisions the companion from the exact selected
 source revision using `prepare PINNED_TOOLCHAIN ABSOLUTE_SCRATCH_DIRECTORY`.
 The managed Cargo build is temporary, and installation verifies the full
 compiler version, sysroot and source-access ABI before atomic publication.
-Use this on disposable qualification installations, not production sysroots.
+Use it on the matching pinned installation; it never replaces stock rustc.
+The production planner selects an installed regular companion only for
+observed incremental stock Rust invocations, verifies its ABI and full
+compiler version through the managed query path, and binds its packaged
+bytes to the source authority. The ordinary split-link stage uses stock rustc.
 The routine Linux gate exercises the synthetic dual-role observer fixture;
 the release-core inventory additionally exercises real rustc analysis.
