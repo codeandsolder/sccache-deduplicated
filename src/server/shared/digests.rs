@@ -374,9 +374,16 @@ impl MemoTransport {
             }
         };
         let result = work(candidate.as_deref().map(AsRef::as_ref));
-        let update = result
-            .as_ref()
-            .map_or(&Update::Discard, |(_, update)| update);
+        let update = result.as_ref().map_or_else(
+            |_| {
+                if candidate.is_some() {
+                    &Update::Keep
+                } else {
+                    &Update::Discard
+                }
+            },
+            |(_, update)| update,
+        );
         let publication = (|| {
             stream.write_all(&frame(update)?)?;
             let acknowledgement: Reply<()> = read_sync_frame(stream)?;
@@ -533,6 +540,40 @@ mod tests {
             [hash_descriptor(&file)?]
         );
         drop(second);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn aborted_validator_does_not_evict_retained_record_through_broker() -> Result<()> {
+        let probes = Arc::new(ProbeStore::default());
+        let scope = ContentId::of(b"authenticated caller");
+        let key = [42; 32];
+        let (transport, broker) = test_transport(scope, Arc::clone(&probes))?;
+        transport.probe(key, |_| Ok(((), Update::Publish(vec![1]))))?;
+        let aborted: Result<()> = transport.probe(key, |candidate| {
+            assert_eq!(candidate, Some([1].as_slice()));
+            anyhow::bail!("caller cancelled")
+        });
+        assert!(aborted.is_err());
+        // Both the broker and daemon-local stores must preserve the same
+        // observation on an aborted validation.
+        let aborted: Result<()> = probes.transact(scope, key, |candidate| {
+            assert_eq!(candidate, Some([1].as_slice()));
+            anyhow::bail!("caller cancelled")
+        });
+        assert!(aborted.is_err());
+        transport.probe(key, |candidate| {
+            assert_eq!(candidate, Some([1].as_slice()));
+            Ok(((), Update::Keep))
+        })?;
+        drop(transport);
         broker
             .join()
             .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
