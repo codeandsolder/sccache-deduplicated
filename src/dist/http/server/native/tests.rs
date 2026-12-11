@@ -994,9 +994,91 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
     })
 }
 
+fn incremental_http_fixture_identity(
+    root: &TreeManifest,
+) -> Result<crate::build_runtime::IncrementalIdentity> {
+    let mut spec = action(root)?;
+    spec.command.executable = BuildPath::new(b"/rust/bin/rustc".to_vec())?;
+    spec.rust_argument_offset = Some(0);
+    spec.command.arguments = vec![
+        crate::build_runtime::RUST_INCREMENTAL_ARGUMENT
+            .as_bytes()
+            .to_vec(),
+        b"--crate-name".to_vec(),
+        b"incremental_fixture".to_vec(),
+        b"lib.rs".to_vec(),
+    ];
+    spec.action_request()?
+        .incremental
+        .context("missing incremental identity")
+}
+
+async fn assert_tree_leases_mesh_only(
+    endpoint: &TestEndpoint,
+    transport: &sccache_cluster_identity::ClusterHttpClient,
+    root: TreeManifest,
+) -> Result<()> {
+    use crate::build_runtime::wire::{
+        LeaseRenewalFailure, MESH_WORKER_TREE_LEASE, Ticket, TreeIngressReply, TreeIngressRequest,
+        WorkerLeaseControl,
+    };
+    use sccache_cluster_identity::mesh::{decode, encode};
+
+    // Use an active ticket so an accidental HTTP renewal or release
+    // would succeed at the service instead of failing on missing state.
+    let ticket = Ticket([42; 32]);
+    endpoint
+        .ingress
+        .offer(ticket, endpoint.client.current()?.id()?, root)?;
+    let _link = transport.mesh_link().await?;
+    let mesh = endpoint.scheduler_credential.mesh()?;
+    let worker = endpoint.worker.current()?.id()?;
+    for (request, mesh_request) in [
+        (
+            TreeIngressRequest::Renew { ticket },
+            WorkerLeaseControl::Renew(ticket),
+        ),
+        (
+            TreeIngressRequest::Release { ticket },
+            WorkerLeaseControl::Release(ticket),
+        ),
+    ] {
+        let rejected = transport
+            .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
+            .header("Content-Type", "application/octet-stream")
+            .body(codec().encode(&request)?)
+            .send()
+            .await?;
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        endpoint.ingress.refresh(ticket)?;
+        let reply = mesh
+            .call_reliable(
+                (worker, Role::Node),
+                sccache_cluster_identity::mesh::Lane::Control,
+                MESH_WORKER_TREE_LEASE,
+                encode(&mesh_request)?,
+                Duration::from_secs(5),
+                None,
+            )
+            .await?;
+        let actual = decode::<std::result::Result<TreeIngressReply, LeaseRenewalFailure>>(&reply)??;
+        match mesh_request {
+            WorkerLeaseControl::Renew(_) => {
+                assert!(matches!(actual, TreeIngressReply::Renewed(_)));
+                endpoint.ingress.refresh(ticket)?;
+            }
+            WorkerLeaseControl::Release(_) => {
+                assert_eq!(actual, TreeIngressReply::Released);
+                assert!(endpoint.ingress.refresh(ticket).is_err());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn scheduler_incremental_metadata_uses_http_but_tree_leases_do_not() -> Result<()> {
-    use crate::build_runtime::wire::{Ticket, TreeIngressReply, TreeIngressRequest};
+    use crate::build_runtime::wire::{TreeIngressReply, TreeIngressRequest};
     with_native_service(|endpoint, _, _, _| {
         let transport = sccache_cluster_identity::ClusterHttpClient::new(
             &endpoint.scheduler_credential,
@@ -1011,21 +1093,7 @@ fn scheduler_incremental_metadata_uses_http_but_tree_leases_do_not() -> Result<(
                 root: bulk_upload_fixture_metadata(),
                 entries: BTreeMap::new(),
             };
-            let mut spec = action(&root)?;
-            spec.command.executable = BuildPath::new(b"/rust/bin/rustc".to_vec())?;
-            spec.rust_argument_offset = Some(0);
-            spec.command.arguments = vec![
-                crate::build_runtime::RUST_INCREMENTAL_ARGUMENT
-                    .as_bytes()
-                    .to_vec(),
-                b"--crate-name".to_vec(),
-                b"incremental_fixture".to_vec(),
-                b"lib.rs".to_vec(),
-            ];
-            let identity = spec
-                .action_request()?
-                .incremental
-                .context("missing incremental identity")?;
+            let identity = incremental_http_fixture_identity(&root)?;
             let family = identity.family();
             #[cfg(target_os = "linux")]
             let (successor, head, notice, retired) = {
@@ -1080,48 +1148,35 @@ fn scheduler_incremental_metadata_uses_http_but_tree_leases_do_not() -> Result<(
                 ),
             ] {
                 let body = codec().encode(&request)?;
-                let response = transport
+                let rejected = node
                     .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
                     .header("Content-Type", "application/octet-stream")
                     .body(body.clone())
+                    .send()
+                    .await?;
+                assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+                let response = transport
+                    .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
+                    .header("Content-Type", "application/octet-stream")
+                    .body(body)
                     .send()
                     .await?
                     .error_for_status()?;
                 let actual: TreeIngressReply =
                     crate::dist::native::decode_response_async(response, 1024 * 1024).await?;
                 assert_eq!(actual, expected);
-                let rejected = node
-                    .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
-                    .header("Content-Type", "application/octet-stream")
-                    .body(body)
-                    .send()
-                    .await?;
-                assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+                #[cfg(target_os = "linux")]
+                if matches!(request, TreeIngressRequest::IncrementalAnnounced { .. }) {
+                    assert!(endpoint.worker_store.incremental_announcement()?.is_none());
+                    assert_eq!(endpoint.worker_store.incremental_head(family)?, stamp);
+                }
             }
             #[cfg(target_os = "linux")]
             {
                 assert!(endpoint.worker_store.incremental_announcement()?.is_none());
                 assert!(endpoint.worker_store.incremental_head(family)?.is_none());
             }
-            // Use an active ticket so an accidental HTTP renewal or release
-            // would succeed at the service instead of failing on missing state.
-            let ticket = Ticket([42; 32]);
-            endpoint
-                .ingress
-                .offer(ticket, endpoint.client.current()?.id()?, root)?;
-            for request in [
-                TreeIngressRequest::Renew { ticket },
-                TreeIngressRequest::Release { ticket },
-            ] {
-                let rejected = transport
-                    .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
-                    .header("Content-Type", "application/octet-stream")
-                    .body(codec().encode(&request)?)
-                    .send()
-                    .await?;
-                assert_eq!(rejected.status(), StatusCode::CONFLICT);
-                endpoint.ingress.refresh(ticket)?;
-            }
+            assert_tree_leases_mesh_only(endpoint, &transport, root).await?;
             Ok(())
         })
     })

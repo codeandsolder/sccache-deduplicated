@@ -942,7 +942,7 @@ impl TreeIngressRequest {
     /// Lease lifetime traffic uses the reliable authenticated mesh lane.
     /// All other operations use scheduler-authenticated HTTP metadata.
     /// Classify exhaustively so new requests cannot silently select a lane.
-    #[must_use]
+    #[must_use = "lease control must use the authenticated mesh lane"]
     pub const fn lease_control(&self) -> Option<WorkerLeaseControl> {
         match self {
             Self::Renew { ticket } => Some(WorkerLeaseControl::Renew(*ticket)),
