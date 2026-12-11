@@ -28,7 +28,7 @@ pub(super) struct LocalTopology {
     bindings: Option<Bindings>,
 }
 
-fn binding_key(address: IpAddr) -> IpAddr {
+const fn binding_key(address: IpAddr) -> IpAddr {
     let address = address.to_canonical();
     // IPv4 loopback is routed across the entire 127/8. All its aliases
     // share one device incarnation; removing an assigned alias must not
