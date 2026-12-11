@@ -1113,6 +1113,21 @@ fn metadata_refusals_preserve_status_through_native_response() {
     }
 }
 
+#[test]
+fn native_response_preserves_local_failure_over_retryable_context() {
+    use crate::build_runtime::{BlobDestinationError, LocalUploadError};
+    let error = anyhow::Error::new(NativeServiceBusy).context(BlobDestinationError);
+    assert_eq!(
+        native_response("tree_upload", Err(error)).status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let error = anyhow::Error::new(NativeInputRejected).context(LocalUploadError);
+    assert_eq!(
+        native_response("tree_upload", Err(error)).status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
 fn verify_compressed_download(
     client: &NativeCacheClient,
     ticket: crate::build_runtime::wire::Ticket,

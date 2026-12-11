@@ -763,9 +763,7 @@ fn register_input_watch(
                     .wait_input(ticket, peer.id)
                     .await
                     .map_err(|error| {
-                        if error.is::<NativeServiceBusy>()
-                            || crate::dist::native::retryable_transport_error(&error)
-                        {
+                        if crate::dist::native::retryable_transport_error(&error) {
                             std::io::Error::new(std::io::ErrorKind::WouldBlock, error).into()
                         } else {
                             error
@@ -2076,6 +2074,22 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
     }
     match result {
         Ok(response) => response,
+        Err(error) if error.is::<crate::build_runtime::BlobDestinationError>() => {
+            error!("Native cache {operation} destination failed: {error:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "native cache destination failed",
+            )
+                .into_response()
+        }
+        Err(error) if error.is::<crate::build_runtime::LocalUploadError>() => {
+            error!("Native cache {operation} local source failed: {error:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "native cache source failed",
+            )
+                .into_response()
+        }
         Err(error) if error.is::<NativeInputRejected>() => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "native input bytes rejected",
@@ -2087,14 +2101,6 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
         }
         Err(error) if error.is::<NativeServiceBusy>() => {
             (StatusCode::SERVICE_UNAVAILABLE, "native service busy").into_response()
-        }
-        Err(error) if error.is::<crate::build_runtime::BlobDestinationError>() => {
-            error!("Native cache {operation} destination failed: {error:#}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "native cache destination failed",
-            )
-                .into_response()
         }
         Err(error) if error.is::<NativeLeaseRejected>() => {
             match error.downcast_ref::<NativeLeaseRejected>() {
