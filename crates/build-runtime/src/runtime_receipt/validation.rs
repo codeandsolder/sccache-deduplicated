@@ -455,6 +455,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
                 PathKind::Symlink(_)
                 | PathKind::MagicLink(_)
                 | PathKind::AnonymousLink(_)
+                | PathKind::ExternalFileLink(_)
                 | PathKind::DescriptorLink { .. } => libc::DT_LNK,
                 PathKind::CharacterDevice => libc::DT_CHR,
                 PathKind::Fifo => libc::DT_FIFO,

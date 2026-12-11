@@ -4932,27 +4932,36 @@ impl CToolchainPackager {
                 .file_name()
                 .context("driver stage has no executable name")?
                 .to_owned();
-            let physical = if program.is_absolute() {
-                program
-            } else if program.as_os_str().as_bytes().contains(&b'/') {
-                self.cwd.join(program)
-            } else {
-                let selected =
-                    which::which_in(&program, Some(path), &self.cwd).with_context(|| {
-                        format!(
-                            "selected C driver helper unavailable: {}",
-                            program.display()
-                        )
-                    })?;
-                // The normalized worker PATH selects the named private alias,
-                // not the caller's search-directory spelling. Preserve explicit
-                // driver paths above, and retain exact PATH for full packaging.
-                if scope == CToolchainScope::Preprocessed {
-                    selected.canonicalize()?
+            let physical =
+                if program.is_absolute() || program.as_os_str().as_bytes().contains(&b'/') {
+                    let selected = self.cwd.join(program);
+                    // GCC may expand a PATH-selected stage to an absolute
+                    // spelling in its dry run. The same driver will search
+                    // the admitted private PATH at execution. Do not retain
+                    // the caller's /bin versus /usr/bin alias solely because
+                    // the driver already expanded the search result.
+                    if scope == CToolchainScope::Preprocessed
+                        && which::which_in(&name, Some(path), &self.cwd)
+                            .is_ok_and(|candidate| candidate == selected)
+                    {
+                        selected.canonicalize()?
+                    } else {
+                        selected
+                    }
                 } else {
-                    selected
-                }
-            };
+                    let selected =
+                        which::which_in(&program, Some(path), &self.cwd).with_context(|| {
+                            format!(
+                                "selected C driver helper unavailable: {}",
+                                program.display()
+                            )
+                        })?;
+                    if scope == CToolchainScope::Preprocessed {
+                        selected.canonicalize()?
+                    } else {
+                        selected
+                    }
+                };
             ensure!(
                 physical.is_file(),
                 "selected C driver helper unavailable: {}",

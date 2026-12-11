@@ -683,6 +683,7 @@ impl CallerNamespace for Capture<'_> {
                     PathKind::CharacterDevice
                     | PathKind::MagicLink(_)
                     | PathKind::AnonymousLink(_)
+                    | PathKind::ExternalFileLink(_)
                     | PathKind::DescriptorLink { .. }
                     | PathKind::Fifo
                     | PathKind::Socket => {
