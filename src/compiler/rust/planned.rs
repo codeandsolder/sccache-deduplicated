@@ -70,6 +70,12 @@ impl RustHasher {
             .iter()
             .filter_map(|path| cwd.join(path).canonicalize().ok())
             .collect::<BTreeSet<_>>();
+        let graph_directories = plan
+            .artifacts
+            .iter()
+            .chain(plan.outputs.iter())
+            .filter_map(|path| path.as_path().parent()?.canonicalize().ok())
+            .collect::<BTreeSet<_>>();
         let projected_dependency_dirs = arguments
             .iter()
             .filter_map(|argument| match argument.get_data() {
@@ -80,7 +86,7 @@ impl RustHasher {
                 }
                 _ => None,
             })
-            .filter(|path| !native_search.contains(path))
+            .filter(|path| graph_directories.contains(path) && !native_search.contains(path))
             .collect();
 
         let mut outputs = HashMap::new();

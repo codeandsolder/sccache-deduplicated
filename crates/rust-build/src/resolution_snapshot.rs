@@ -12,7 +12,7 @@ use std::{
     collections::BTreeSet,
     io::{Read, Write},
     num::NonZeroUsize,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},

@@ -289,6 +289,7 @@ struct Capture<'a> {
     projected_dirs: &'a BTreeSet<BuildPath>,
     private_roots: &'a BTreeSet<BuildPath>,
     immutable_roots: &'a BTreeSet<BuildPath>,
+    graph_owned_search_dirs: bool,
     mapping: MappedTree,
     members: MappedTree,
     /// Recheck all lookup witnesses after hashing. A path appearing during
@@ -383,6 +384,7 @@ impl<'a> Capture<'a> {
             projected_dirs: &plan.runtime_projected_dirs,
             private_roots: &plan.runtime_private_roots,
             immutable_roots: &plan.runtime_immutable_roots,
+            graph_owned_search_dirs: plan.graph_owned_search_dirs,
             mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
             members: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
             witnesses: BTreeMap::new(),
@@ -438,6 +440,16 @@ impl<'a> Capture<'a> {
         {
             // Every entry below this root was admitted from the exact retained
             // package tree. A missing entry cannot be supplied by the caller.
+            return Ok(Candidate::Absent);
+        }
+        if self.graph_owned_search_dirs
+            && self
+                .projected_dirs
+                .iter()
+                .any(|root| host_path(path).parent() == Some(host_path(root)))
+        {
+            // The graph-owned search directory contains precisely its
+            // admitted artifacts, not other unrelated build results.
             return Ok(Candidate::Absent);
         }
         let candidates = self.coordinates.candidates(host_path(path));

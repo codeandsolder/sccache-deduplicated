@@ -1507,6 +1507,7 @@ struct CompilerPlan {
     runtime_projected_dirs: BTreeSet<BuildPath>,
     runtime_private_roots: BTreeSet<BuildPath>,
     runtime_immutable_roots: BTreeSet<BuildPath>,
+    graph_owned_search_dirs: bool,
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
     destinations: BTreeMap<String, PathBuf>,
@@ -2440,6 +2441,7 @@ impl CompilerPlan {
             runtime_projected_dirs: compiler_projected_dirs,
             runtime_private_roots: BTreeSet::new(),
             runtime_immutable_roots,
+            graph_owned_search_dirs: native.is_some_and(|native| native.planned().is_some()),
             spec,
             inputs,
             destinations,
@@ -2751,7 +2753,9 @@ impl NativeLink {
         plan.spec.runtime_dependencies = runtime_dependencies::policy(true);
         // Link-only execution can invoke arbitrary external code; the
         // compiler-selected crate search projection applies to codegen only.
-        plan.runtime_projected_dirs.clear();
+        if !plan.graph_owned_search_dirs {
+            plan.runtime_projected_dirs.clear();
+        }
         plan.spec.command.arguments = self
             .workspace
             .link_arguments(&artifact)

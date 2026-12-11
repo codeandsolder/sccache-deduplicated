@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_support::{add_gitlink, commit_all, git_at as git};
 use crate::{GitHandoff, LockedPackage, Lockfile, RegistryRequest, WorkspaceSnapshot};
+use std::path::PathBuf;
 use std::{collections::BTreeMap, fs};
 
 fn package(root: &Path, name: &str, extra: &str) -> Result<()> {
