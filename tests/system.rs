@@ -3663,6 +3663,463 @@ fn verify_coff_debug_disabled(compiler: &Path, cwd: &Path) -> anyhow::Result<()>
     Ok(())
 }
 
+#[test]
+#[serial]
+fn test_system_native_coff_input_closure() -> anyhow::Result<()> {
+    run_warm_regressions(&[("COFF transitive inputs", verify_coff_input_closure)])
+}
+
+fn compile_coff_fixture(compiler: &Path, cwd: &Path, source: &str, output: &str) {
+    sccache_command()
+        .arg(compiler)
+        .current_dir(cwd)
+        .args([
+            "--target=x86_64-pc-windows-msvc",
+            "-g",
+            "-O2",
+            "-c",
+            source,
+            "-o",
+            output,
+        ])
+        .assert()
+        .success();
+}
+
+fn coff_closure_link(compiler: &Path, cwd: &Path) -> Command {
+    let mut command = sccache_command();
+    command
+        .arg(compiler)
+        .current_dir(cwd)
+        .env("LIB", "libraries")
+        .args([
+            "--target=x86_64-pc-windows-msvc",
+            "-fuse-ld=lld",
+            "-nostdlib",
+            "-Wl,/entry:f,/subsystem:console,/debug,/pdbaltpath:%_PDB%,/pdbsourcepath:/canonical",
+            "-Xlinker",
+            "/libpath:libraries",
+            "-o",
+            "unit.exe",
+            "objects/entry.lib",
+        ]);
+    command
+}
+
+fn verify_coff_input_closure(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    let ar = which("llvm-ar")?;
+    fs::create_dir_all(cwd.join("objects"))?;
+    fs::create_dir_all(cwd.join("libraries"))?;
+    for (name, source) in [
+        (
+            "entry",
+            "#pragma comment(lib, \"support one.lib\")\nextern int dep(void); int f(void) { return dep(); }",
+        ),
+        (
+            "dep",
+            "#pragma comment(lib, \"tail\")\nextern int tail(void); int dep(void) { return tail(); }",
+        ),
+        (
+            "unused",
+            "#pragma comment(lib, \"absent\")\nint unused(void) { return 13; }",
+        ),
+        ("tail", "int tail(void) { return 7; }"),
+    ] {
+        let input = format!("{name}.c");
+        fs::write(cwd.join(&input), source)?;
+        compile_coff_fixture(&compiler, cwd, &input, &format!("objects/{name}.obj"));
+    }
+    Command::new(&ar)
+        .current_dir(cwd)
+        .args(["crT", "objects/entry.lib", "objects/entry.obj"])
+        .assert()
+        .success();
+    Command::new(&ar)
+        .current_dir(cwd)
+        .args([
+            "cr",
+            "libraries/support one.lib",
+            "objects/dep.obj",
+            "objects/unused.obj",
+        ])
+        .assert()
+        .success();
+    Command::new(&ar)
+        .current_dir(cwd)
+        .args(["cr", "libraries/tail.lib", "objects/tail.obj"])
+        .assert()
+        .success();
+    zero_stats();
+    coff_closure_link(&compiler, cwd).assert().success();
+    let original = fs::read(cwd.join("unit.exe"))?;
+    verify_pe_pdb(&original, &cwd.join("unit.pdb"), Path::new("unit.pdb"))?;
+    fs::remove_file(cwd.join("unit.exe"))?;
+    fs::remove_file(cwd.join("unit.pdb"))?;
+    coff_closure_link(&compiler, cwd).assert().success();
+    assert_eq!(original, fs::read(cwd.join("unit.exe"))?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+    });
+    fs::write(cwd.join("tail.c"), "int tail(void) { return 9; }")?;
+    compile_coff_fixture(&compiler, cwd, "tail.c", "objects/tail.obj");
+    Command::new(&ar)
+        .current_dir(cwd)
+        .args(["cr", "libraries/tail.lib", "objects/tail.obj"])
+        .assert()
+        .success();
+    zero_stats();
+    coff_closure_link(&compiler, cwd).assert().success();
+    let changed = fs::read(cwd.join("unit.exe"))?;
+    assert_ne!(original, changed);
+    verify_pe_pdb(&changed, &cwd.join("unit.pdb"), Path::new("unit.pdb"))?;
+    get_stats(|info| assert_eq!(1, info.stats.cache_misses.all()));
+    fs::remove_file(cwd.join("libraries/tail.lib"))?;
+    coff_closure_link(&compiler, cwd)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("tail.lib"));
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_coff_import_library_contract() -> anyhow::Result<()> {
+    run_warm_regressions(&[
+        (
+            "conditional COFF import libraries",
+            verify_coff_import_libraries,
+        ),
+        (
+            "definition-only COFF import libraries",
+            verify_coff_definition_only,
+        ),
+    ])
+}
+
+fn cached_coff_artifacts(
+    compiler: &Path,
+    cwd: &Path,
+    arguments: &[&str],
+    expected: &[&str],
+    absent: &[&str],
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let run = || {
+        sccache_command()
+            .arg(compiler)
+            .current_dir(cwd)
+            .args([
+                "--target=x86_64-pc-windows-msvc",
+                "-fuse-ld=lld",
+                "-nostdlib",
+            ])
+            .args(arguments)
+            .assert()
+            .success();
+        for path in absent {
+            assert!(!cwd.join(path).exists(), "unexpected output {path}");
+        }
+        let mut files = Vec::new();
+        for path in expected {
+            files.push(fs::read(cwd.join(path))?);
+            fs::remove_file(cwd.join(path))?;
+        }
+        Ok::<_, anyhow::Error>(files)
+    };
+    zero_stats();
+    let first = run()?;
+    assert_eq!(first, run()?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+    });
+    Ok(first)
+}
+
+fn verify_coff_import_libraries(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    let ar = which("llvm-ar")?;
+    for (name, source) in [
+        ("plain", "int f(void) { return 7; }"),
+        ("caller", "extern int g(void); int f(void) { return g(); }"),
+        (
+            "exported",
+            "__declspec(dllexport) int g(void) { return 9; }",
+        ),
+    ] {
+        let input = format!("{name}.c");
+        fs::write(cwd.join(&input), source)?;
+        compile_coff_fixture(&compiler, cwd, &input, &format!("{name}.obj"));
+    }
+    Command::new(ar)
+        .current_dir(cwd)
+        .args(["cr", "exports.lib", "exported.obj"])
+        .assert()
+        .success();
+    // A DLL always gets its import library, even without any exports.
+    cached_coff_artifacts(
+        &compiler,
+        cwd,
+        &[
+            "-Wl,/dll,/noentry,/nodefaultlib",
+            "-o",
+            "plain.dll",
+            "plain.obj",
+        ],
+        &["plain.dll", "plain.lib"],
+        &[],
+    )?;
+    // Merely naming an import library does not produce one. The member
+    // carrying /EXPORT is present in the archive but not extracted.
+    cached_coff_artifacts(
+        &compiler,
+        cwd,
+        &[
+            "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/implib:unused.lib",
+            "-o",
+            "unused.exe",
+            "plain.obj",
+            "exports.lib",
+        ],
+        &["unused.exe"],
+        &["unused.lib"],
+    )?;
+    cached_coff_artifacts(
+        &compiler,
+        cwd,
+        &[
+            "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/implib:missing/unused.lib",
+            "-o",
+            "missing-parent.exe",
+            "plain.obj",
+            "exports.lib",
+        ],
+        &["missing-parent.exe"],
+        &["missing"],
+    )?;
+    sccache_command()
+        .arg(&compiler)
+        .current_dir(cwd)
+        .args([
+            "--target=x86_64-pc-windows-msvc",
+            "-fuse-ld=lld",
+            "-nostdlib",
+            "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/implib:missing/required.lib",
+            "-o",
+            "missing-required.exe",
+            "caller.obj",
+            "exports.lib",
+        ])
+        .assert()
+        .failure();
+    assert!(!cwd.join("missing").exists());
+    verify_coff_selected_exports(&compiler, cwd)
+}
+
+fn verify_coff_selected_exports(compiler: &Path, cwd: &Path) -> anyhow::Result<()> {
+    // Pulling that same member changes the actual output set.
+    let artifacts = cached_coff_artifacts(
+        compiler,
+        cwd,
+        &[
+            "-Wl,/entry:f,/subsystem:console,/nodefaultlib",
+            "-o",
+            "selected.exe",
+            "caller.obj",
+            "exports.lib",
+        ],
+        &["selected.exe", "selected.lib"],
+        &[],
+    )?;
+    fs::write(cwd.join("selected.lib"), &artifacts[1])?;
+    // The returned archive must be usable by a subsequent managed link,
+    // not just have the right extension or magic.
+    fs::write(
+        cwd.join("consumer.c"),
+        "__declspec(dllimport) int g(void); int f(void) { return g(); }",
+    )?;
+    compile_coff_fixture(compiler, cwd, "consumer.c", "consumer.obj");
+    cached_coff_artifacts(
+        compiler,
+        cwd,
+        &[
+            "-Wl,/entry:f,/subsystem:console,/nodefaultlib",
+            "-o",
+            "consumer.exe",
+            "consumer.obj",
+            "selected.lib",
+        ],
+        &["consumer.exe"],
+        &["consumer.lib"],
+    )?;
+    // Suppression wins even over an explicit destination and actual export.
+    fs::write(cwd.join("untouched.lib"), b"caller-owned file")?;
+    cached_coff_artifacts(
+        compiler,
+        cwd,
+        &[
+            "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/implib:untouched.lib,/noimplib",
+            "-o",
+            "suppressed.exe",
+            "caller.obj",
+            "exports.lib",
+        ],
+        &["suppressed.exe"],
+        &["suppressed.lib"],
+    )?;
+    assert_eq!(fs::read(cwd.join("untouched.lib"))?, b"caller-owned file");
+    Ok(())
+}
+
+fn verify_coff_definition_only(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    fs::create_dir(cwd.join("bin"))?;
+    fs::write(
+        cwd.join("module.def"),
+        b"LIBRARY \"bin/named target\"\nEXPORTS\n g\n",
+    )?;
+    // The empty /out overrides clang's default image name; LLD uses
+    // the definition's quoted name and writes only the import archive.
+    let args = [
+        "-Xlinker",
+        "/machine:x64",
+        "-Xlinker",
+        "/def:module.def",
+        "-Xlinker",
+        "/out:",
+        "-o",
+        "ignored.exe",
+    ];
+    let result = cached_coff_artifacts(
+        &compiler,
+        cwd,
+        &args,
+        &["bin/named target.lib"],
+        &["ignored.exe", "bin/named target.dll"],
+    )?;
+    let oracle = Command::new(which("lld-link")?)
+        .current_dir(cwd)
+        .args(["/machine:x64", "/def:module.def"])
+        .output()?;
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    assert_eq!(fs::read(cwd.join("bin/named target.lib"))?, result[0]);
+    fs::remove_file(cwd.join("bin/named target.lib"))?;
+    fs::write(cwd.join("module.def"), b"EXPORTS\n g\n")?;
+    cached_coff_artifacts(
+        &compiler,
+        cwd,
+        &args,
+        &[".lib"],
+        &["ignored.exe", "bin/named target.lib"],
+    )?;
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_coff_link_relocation() -> anyhow::Result<()> {
+    run_warm_regressions(&[(
+        "COFF link namespace relocation",
+        verify_coff_link_relocation,
+    )])
+}
+
+fn link_coff_coordinates(
+    compiler: &Path,
+    cwd: &Path,
+    explicit: bool,
+    refresh: bool,
+) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    let mut command = sccache_command();
+    command.arg(compiler).current_dir(cwd).args([
+        "--target=x86_64-pc-windows-msvc",
+        "-fuse-ld=lld",
+        "-nostdlib",
+        "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/debug",
+        "-o",
+        "bin/linked.exe",
+        "objects/unit.obj",
+    ]);
+    if explicit {
+        command.args([
+            "-Xlinker",
+            "/pdbsourcepath:/canonical",
+            "-Xlinker",
+            "/pdbaltpath:%_PDB%",
+        ]);
+    }
+    if refresh {
+        command.env("SCCACHE_RECACHE", "1");
+    }
+    command.assert().success();
+    let exe = fs::read(cwd.join("bin/linked.exe"))?;
+    let pdb = cwd.join("bin/linked.pdb");
+    let recorded = if explicit {
+        Path::new("linked.pdb")
+    } else {
+        pdb.as_path()
+    };
+    verify_pe_pdb(&exe, &pdb, recorded)?;
+    let symbols = fs::read(&pdb)?;
+    fs::remove_file(cwd.join("bin/linked.exe"))?;
+    fs::remove_file(pdb)?;
+    Ok((exe, symbols))
+}
+
+fn verify_coff_link_relocation(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which("clang")?;
+    let first = case.root.path().join("checkout");
+    let second = case.root.path().join("another checkout with longer path");
+    for cwd in [&first, &second] {
+        fs::create_dir_all(cwd.join("objects"))?;
+        fs::create_dir_all(cwd.join("bin"))?;
+        fs::write(cwd.join("unit.c"), "int f(void) { return 7; }")?;
+        compile_coff_fixture(&compiler, cwd, "unit.c", "objects/unit.obj");
+    }
+    assert_eq!(
+        fs::read(first.join("objects/unit.obj"))?,
+        fs::read(second.join("objects/unit.obj"))?,
+    );
+    zero_stats();
+    let expected = link_coff_coordinates(&compiler, &first, true, false)?;
+    assert_eq!(
+        expected,
+        link_coff_coordinates(&compiler, &second, true, false)?
+    );
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+    });
+    assert_eq!(
+        expected,
+        link_coff_coordinates(&compiler, &second, true, true)?
+    );
+    // Without explicit path policies the PDB and embedded PE record
+    // retain the caller's actual directory, not the synthetic root.
+    zero_stats();
+    let physical_first = link_coff_coordinates(&compiler, &first, false, false)?;
+    let physical_second = link_coff_coordinates(&compiler, &second, false, false)?;
+    assert_ne!(physical_first.0, physical_second.0);
+    assert_ne!(physical_first.1, physical_second.1);
+    get_stats(|info| {
+        assert_eq!(2, info.stats.cache_misses.all());
+        assert_eq!(0, info.stats.cache_hits.all());
+    });
+    Ok(())
+}
+
 fn verify_native_coff_link_delivery(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     let compiler = which("clang")?;
@@ -3744,6 +4201,271 @@ fn verify_native_coff_link_delivery(fixture: &mut WarmDistFixture) -> anyhow::Re
 
         verify_coff_debug_disabled(&compiler, &cwd)?;
     }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_coff_link_environment() -> anyhow::Result<()> {
+    run_warm_regressions(&[(
+        "COFF environment-injected options",
+        verify_coff_link_environment,
+    )])
+}
+
+fn verify_coff_link_environment(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    use object::Object as _;
+
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    fs::write(cwd.join("unit.c"), "int f(void) { return 7; }\n")?;
+    sccache_command()
+        .arg(&compiler)
+        .current_dir(cwd)
+        .args([
+            "--target=x86_64-pc-windows-msvc",
+            "-g",
+            "-O2",
+            "-c",
+            "unit.c",
+            "-o",
+            "unit.obj",
+        ])
+        .assert()
+        .success();
+
+    let response = cwd.join("ambient options.rsp");
+    let command = |ignore: bool| {
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(cwd)
+            .env("_LINK_", "/pdb:shadowed.pdb")
+            .env("LINK", r#"@"ambient options.rsp""#)
+            .args([
+                "--target=x86_64-pc-windows-msvc",
+                "-fuse-ld=lld",
+                "-nostdlib",
+                "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/brepro",
+                "-o",
+                "unit.exe",
+                "unit.obj",
+            ]);
+        if ignore {
+            command.args(["-Xlinker", "/lldignoreenv"]);
+        }
+        command
+    };
+    let link = |name: &str| -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        command(false).assert().success();
+        let executable = cwd.join("unit.exe");
+        let pdb = cwd.join(name);
+        let exe = fs::read(&executable)?;
+        verify_pe_pdb(&exe, &pdb, Path::new(name))?;
+        let symbols = fs::read(&pdb)?;
+        fs::remove_file(executable)?;
+        fs::remove_file(pdb)?;
+        Ok((exe, symbols))
+    };
+    fs::write(
+        &response,
+        r#"/debug /pdb:"first symbols.pdb" /pdbaltpath:%_PDB% /pdbsourcepath:/canonical"#,
+    )?;
+    zero_stats();
+    let first = link("first symbols.pdb")?;
+    assert_eq!(first, link("first symbols.pdb")?);
+    fs::write(
+        &response,
+        r#"/debug /pdb:"second symbols.pdb" /pdbaltpath:%_PDB% /pdbsourcepath:/canonical /lldignoreenv"#,
+    )?;
+    let second = link("second symbols.pdb")?;
+    assert_ne!(first, second);
+    assert_eq!(second, link("second symbols.pdb")?);
+    get_stats(|info| {
+        assert_eq!(2, info.stats.cache_misses.all());
+        assert_eq!(2, info.stats.cache_hits.all());
+        assert_eq!(0, info.stats.dist_errors);
+    });
+    assert!(!cwd.join("shadowed.pdb").exists());
+
+    // A raw ignore option suppresses even an absent environment response.
+    fs::remove_file(response)?;
+    command(true).assert().success();
+    let exe = fs::read(cwd.join("unit.exe"))?;
+    assert!(object::File::parse(exe.as_slice())?.pdb_info()?.is_none());
+    assert!(!cwd.join("unit.pdb").exists());
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_lld_reproduction_outputs() -> anyhow::Result<()> {
+    run_warm_regressions(&[
+        (
+            "ELF reproduction preserves archive bytes",
+            verify_elf_reproduction,
+        ),
+        (
+            "COFF effective reproduction output",
+            verify_coff_reproduction,
+        ),
+    ])
+}
+
+fn reproduction_member(report: &Path, name: &str) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut archive = tar::Archive::new(File::open(report)?);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.path()?.ends_with(name) {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            return Ok(bytes);
+        }
+    }
+    anyhow::bail!("missing reproduction member {name}");
+}
+
+fn verify_elf_reproduction(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    fs::write(cwd.join("unit.c"), "int f(void) { return 7; }\n")?;
+    sccache_command()
+        .arg(&compiler)
+        .current_dir(cwd)
+        .args(["-c", "-O2", "unit.c", "-o", "unit.o"])
+        .assert()
+        .success();
+    let library = cwd.join("libunit.a");
+    Command::new(which("llvm-ar")?)
+        .current_dir(cwd)
+        .args(["cr", "libunit.a", "unit.o"])
+        .assert()
+        .success();
+    let original = fs::read(&library)?;
+    let report = cwd.join("ambient report.tar");
+    let image = cwd.join("unit.elf");
+    let run = |expected: &[u8]| -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        sccache_command()
+            .arg(&compiler)
+            .current_dir(cwd)
+            .env("LLD_REPRODUCE", "ambient report.tar")
+            .args([
+                "-fuse-ld=lld",
+                "-nostdlib",
+                "-Wl,-e,f,-u,f",
+                "-o",
+                "unit.elf",
+                "libunit.a",
+            ])
+            .assert()
+            .success();
+        assert_eq!(reproduction_member(&report, "libunit.a")?, expected);
+        let result = (fs::read(&image)?, fs::read(&report)?);
+        fs::remove_file(&image)?;
+        fs::remove_file(&report)?;
+        Ok(result)
+    };
+    zero_stats();
+    let first = run(&original)?;
+    assert_eq!(first, run(&original)?);
+    // Alter only a valid archive header timestamp. The link still
+    // selects identical object bytes, but a reproducer must carry the
+    // exact archive, not a normalized substitute or a prior result.
+    let mut updated = original;
+    assert_eq!(&updated[..8], b"!<arch>\n");
+    updated[24..36].copy_from_slice(b"1234567890  ");
+    fs::write(&library, &updated)?;
+    let second = run(&updated)?;
+    assert_eq!(first.0, second.0);
+    assert_ne!(first.1, second.1);
+    assert_eq!(second, run(&updated)?);
+    get_stats(|info| {
+        assert_eq!(2, info.stats.cache_misses.all());
+        assert_eq!(2, info.stats.cache_hits.all());
+        assert_eq!(0, info.stats.dist_errors);
+    });
+    Ok(())
+}
+
+fn verify_coff_reproduction(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    fs::write(cwd.join("unit.c"), "int f(void) { return 7; }\n")?;
+    fs::create_dir(cwd.join("reports"))?;
+    sccache_command()
+        .arg(&compiler)
+        .current_dir(cwd)
+        .args([
+            "--target=x86_64-pc-windows-msvc",
+            "-c",
+            "-O2",
+            "unit.c",
+            "-o",
+            "unit.obj",
+        ])
+        .assert()
+        .success();
+    let object = fs::read(cwd.join("unit.obj"))?;
+    let run = |options: &[&str], name: &str| -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(cwd)
+            .env("LLD_REPRODUCE", "ambient.tar")
+            .args([
+                "--target=x86_64-pc-windows-msvc",
+                "-fuse-ld=lld",
+                "-nostdlib",
+                "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/brepro,/lldignoreenv",
+                "-o",
+                "unit.exe",
+                "unit.obj",
+            ]);
+        for option in options {
+            command.args(["-Xlinker", option]);
+        }
+        command.assert().success();
+        let image = cwd.join("unit.exe");
+        let report = cwd.join(name);
+        assert_eq!(reproduction_member(&report, "unit.obj")?, object);
+        let result = (fs::read(&image)?, fs::read(&report)?);
+        fs::remove_file(image)?;
+        fs::remove_file(report)?;
+        for absent in [
+            "ambient.tar",
+            "explicit.tar",
+            "old.tar",
+            "reports/repro.tar",
+        ] {
+            assert!(!cwd.join(absent).exists());
+        }
+        Ok(result)
+    };
+    zero_stats();
+    for (options, name) in [
+        (&[][..], "ambient.tar"),
+        (&["/linkrepro:reports"][..], "reports/repro.tar"),
+        (
+            &[
+                "/reproduce:old.tar",
+                "/reproduce:explicit.tar",
+                "/linkrepro:reports",
+            ][..],
+            "explicit.tar",
+        ),
+    ] {
+        let first = run(options, name)?;
+        assert_eq!(first, run(options, name)?);
+    }
+    get_stats(|info| {
+        assert_eq!(3, info.stats.cache_misses.all());
+        assert_eq!(3, info.stats.cache_hits.all());
+        assert_eq!(0, info.stats.dist_errors);
+    });
     Ok(())
 }
 
@@ -4203,5 +4925,107 @@ fn write_pch_header(path: &Path, contents: &str, modified: SystemTime) -> anyhow
         .write(true)
         .open(path)?
         .set_times(std::fs::FileTimes::new().set_modified(modified))?;
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_coff_read_before_write() -> anyhow::Result<()> {
+    run_warm_regressions(&[("COFF archive replacement", verify_coff_read_before_write)])
+}
+
+fn verify_coff_read_before_write(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    let ar = which("llvm-ar")?;
+    for (name, source) in [
+        ("caller", "extern int g(void); int f(void) { return g(); }"),
+        ("first", "__declspec(dllexport) int g(void) { return 7; }"),
+        ("second", "__declspec(dllexport) int g(void) { return 19; }"),
+    ] {
+        let input = format!("{name}.c");
+        fs::write(cwd.join(&input), source)?;
+        sccache_command()
+            .arg(&compiler)
+            .current_dir(cwd)
+            .args([
+                "--target=x86_64-pc-windows-msvc",
+                "-O2",
+                "-c",
+                &input,
+                "-o",
+                &format!("{name}.obj"),
+            ])
+            .assert()
+            .success();
+    }
+    let archive = cwd.join("in-place.lib");
+    let image = cwd.join("in-place.exe");
+    let initial_archive = |member: &str| -> anyhow::Result<Vec<u8>> {
+        if archive.exists() {
+            fs::remove_file(&archive)?;
+        }
+        Command::new(&ar)
+            .current_dir(cwd)
+            .args(["cr", "in-place.lib", member])
+            .assert()
+            .success();
+        Ok(fs::read(&archive)?)
+    };
+    let run = |before: &[u8]| -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        fs::write(&archive, before)?;
+        sccache_command()
+            .arg(&compiler)
+            .current_dir(cwd)
+            .args([
+                "--target=x86_64-pc-windows-msvc",
+                "-fuse-ld=lld",
+                "-nostdlib",
+                "-Wl,/entry:f,/subsystem:console,/nodefaultlib,/brepro,/implib:in-place.lib",
+                "-o",
+                "in-place.exe",
+                "caller.obj",
+                "in-place.lib",
+            ])
+            .assert()
+            .success();
+        let executable = fs::read(&image)?;
+        let import = fs::read(&archive)?;
+        assert_ne!(before, import);
+        fs::remove_file(&image)?;
+        Ok((executable, import))
+    };
+    let first = initial_archive("first.obj")?;
+    zero_stats();
+    let expected = run(&first)?;
+    assert_eq!(expected, run(&first)?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+    });
+    let second = initial_archive("second.obj")?;
+    zero_stats();
+    let changed = run(&second)?;
+    assert_ne!(expected.0, changed.0);
+    get_stats(|info| assert_eq!(1, info.stats.cache_misses.all()));
+
+    // Independently verify the exact linker output for the new input.
+    fs::write(&archive, &second)?;
+    Command::new(which("lld-link")?)
+        .current_dir(cwd)
+        .args([
+            "/entry:f",
+            "/subsystem:console",
+            "/nodefaultlib",
+            "/brepro",
+            "/implib:in-place.lib",
+            "/out:in-place.exe",
+            "caller.obj",
+            "in-place.lib",
+        ])
+        .assert()
+        .success();
+    assert_eq!(changed, (fs::read(&image)?, fs::read(&archive)?));
     Ok(())
 }

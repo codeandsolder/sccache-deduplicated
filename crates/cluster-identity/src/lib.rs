@@ -317,7 +317,7 @@ pub mod mesh;
 mod http;
 pub use http::{
     AuthenticatedPeer, ClusterHttpClient, ClusterListener, ClusterRouter, EnrollmentClient,
-    PATH_HEADER, SchedulerEnrollment,
+    MeshDialPurpose, PATH_HEADER, SchedulerEnrollment,
 };
 
 mod lifecycle;
