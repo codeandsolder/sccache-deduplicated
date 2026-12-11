@@ -7,11 +7,32 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Recognize the COFF linker driver spelling, not the canonical binary
+/// behind its symlink: LLVM selects its linker flavor from argv[0].
+/// Distributions also install version-suffixed LLD driver aliases.
+pub(super) fn coff_linker_program(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    if name == "link.exe" {
+        return true;
+    }
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    name == "lld-link"
+        || name.strip_prefix("lld-link-").is_some_and(|version| {
+            version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+}
+
 fn linker_program(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(OsStr::to_str) else {
         return false;
     };
-    name == "collect2"
+    coff_linker_program(path)
+        || name == "collect2"
         || name == "ld"
         || name == "ld.bfd"
         || name == "ld.gold"
@@ -144,6 +165,35 @@ pub(super) fn query_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
+
+    #[test]
+    fn coff_linker_stage_preserves_output_and_companion_operands() -> Result<()> {
+        for program in [
+            "/usr/bin/lld-link",
+            "/usr/bin/lld-link-23",
+            "/opt/llvm/lld-link-23.1.exe",
+            "/opt/msvc/LINK.EXE",
+        ] {
+            let transcript = format!(
+                " \"/usr/bin/clang\" \"-cc1\" \"-emit-obj\" \"-o\" \"/tmp/unit.obj\" \"unit.c\"\n \"{program}\" \"-out:bin/unit.exe\" \"/debug\" \"/pdb:symbols/unit.pdb\" \"/tmp/unit.obj\"\n"
+            );
+            let (link, stages) = dry_commands(transcript.as_bytes())?;
+            assert_eq!(stages.len(), 1);
+            let (actual, args) = link.context("COFF link stage was discarded")?;
+            assert_eq!(actual, Path::new(program));
+            assert_eq!(
+                args,
+                [
+                    "-out:bin/unit.exe",
+                    "/debug",
+                    "/pdb:symbols/unit.pdb",
+                    "/tmp/unit.obj"
+                ]
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn dry_plan_preserves_newline_inside_argv() -> Result<()> {

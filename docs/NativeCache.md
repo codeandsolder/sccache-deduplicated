@@ -281,6 +281,16 @@ Scheduling a miss selects a worker whose advertised platform contract
 matches and accounts for capacity in the same pool as ordinary jobs.
 Repeating scheduling for the same pending ticket replays the allocation.
 
+Native control recovery classifies typed failure provenance before interpreting
+nested HTTP statuses or I/O errors. Local source and destination failures,
+authoritative lease rejection, rejected content and protocol conflicts do not
+become transport retries. Only explicit busy admission replies may replay a
+non-idempotent admission; idempotent control requests may also recover
+interrupted transport and explicit transient HTTP statuses (408, 429, 502,
+503, 504). In particular, 500, 501 and 505 are not blanket retryable failures.
+An expired input offer requires a different authoritative reservation;
+temporary transport failures can retry the same live offer under its deadline.
+
 On every worker, generated artifacts and expanded inputs are retained as
 independently compressed level-1 Zstd frames with raw-frame bypass. The
 backing filesystem does not select the CAS encoding. Original package
@@ -1659,6 +1669,17 @@ only after worker commit succeeds. Lazy backfill and original-package
 acquisition use peer-owned ingress and receiver-selected sources. The
 scheduler retains authorization, lease and catalog metadata only.
 
+Backfill observation refreshes an existing worker reservation and reports its
+currently missing stages; it never creates an absent reservation. An expired
+worker ticket is replaced under a new identity, and delayed commits or renewals
+for the old ticket cannot mutate the replacement. Interrupted transfers may
+resume against a still-live offer, while a definitive expiry requires a new
+offer before reopening source bytes. Generic operation conflicts and deterministic
+local I/O failures are terminal, not evidence that an offer is stale. An origin
+re-observes the missing-stage set after an uncertain acknowledgement and skips
+already staged bytes. Retry backoff persists across replacements until an actual
+stage or demand advances, within the original action deadline.
+
 ### Multi-interface measurement and route selection
 
 The transport tests reachability using authenticated lightweight probes;
@@ -1818,7 +1839,9 @@ uses the fastest predicted placement. New jobs can always proceed normally.
 On Linux, the managed Cargo launcher can use `sccache --cargo-final -- <cargo arguments>`.
 It invokes stock rustup-selected Cargo, with a private per-invocation build directory
 mounted through FUSE (requires access to `/dev/fuse` and `fusermount3`).
-The Cargo target directory is unchanged; durable final outputs are installed normally.
+Compile-only commands install durable final outputs in the selected Cargo
+target directory. Executing built-in commands use a separate invocation-owned
+final target; see the ownership contract below.
 The exclusive top-level managed runtime explicitly invokes
 `sccache --cargo-primary -- <cargo arguments>`. Its private /tmp contains
 the fixed FUSE lease path
@@ -1832,9 +1855,78 @@ Independent nested launchers that do not inherit a build-directory
 selection use unique scratch leases rather than claiming the primary slot.
 No container-wide Cargo configuration forces unrelated builds into that
 slot. Different runtime sessions own disjoint mount namespaces and backing
-directories. Explicit caller-owned build directories remain unchanged.
-`sccache --cargo-all -- <cargo arguments>` instead uses the regular Cargo build
-directory and retains materialized intermediates.
+directories. An explicit `CARGO_BUILD_BUILD_DIR` is a caller-owned publication
+root: the launcher resolves the effective directory through Cargo and scopes
+materialized build outputs beneath
+`.sccache-retained/<final-target-path-hash>/<workspace-path-hash>/current`.
+The two hashes use the exact absolute publication and workspace coordinates.
+The outer command selects this stable directory via CLI; raw recursive Cargo
+inherits a separate `current/nested/{workspace-path-hash}` tree with its own
+Cargo build lock. Placing this tree inside the generation lets full Cargo
+cleanup reclaim nested outputs together with primary outputs. A mutating
+clean recovers an interrupted generation under its scope lock before
+delegating the actual selection to Cargo; dry-run leaves generation state
+unchanged.
+Each compiling invocation obtains exclusive scope and descendant ownership,
+rotates any previous materialized generation aside, and builds in a fresh
+tree at the identical absolute coordinate. After completion, the superseded
+tree is reclaimed; a failed invocation restores its preceding intermediate
+tree, not the independently caller-owned final aliases. No previous Cargo
+mtime fingerprints can suppress a new compiler or build-script action.
+Compiler CAS reuse, including unchanged generated source, is independent of
+the scope hash. Explicit CLI build-directory overrides retain Cargo's
+precedence and relative configuration-file origin. `sccache --cargo-all`
+retains materialized outputs under the same fresh-publication policy.
+Arbitrary external subcommands inherit an explicitly selected root template
+and remain responsible for their own additional output configuration.
+
+Final target aliases are caller-owned mutable publication paths, not runtime
+inputs. For `cargo run`, `cargo test`, `cargo bench`, fresh Nextest run/bench, and
+Nextest archive creation, the managed launcher selects a private final target
+and keeps it alive until all execution descendants exit. The exclusive
+runtime uses a stable private final path even with caller-retained
+intermediates, preserving literal CARGO_BIN_EXE paths across sessions.
+Cargo itself still
+selects and invokes the configured runner; application/test arguments are
+unchanged. This prevents a different workspace from replacing a final
+executable while the runner is waiting to open it. Execution leases own the complete intermediate transaction, including test
+binaries, generated files and build-script outputs, and reclaim it with the
+private final target. Even two exclusive runtimes with equal literal target
+paths must not share those mutable execution inputs. Stable runtime paths
+permit compiler CAS reuse without sharing mutable execution fingerprints. The caller must not
+concurrently mutate or clean the same retained workspace transaction.
+`build`, `test --no-run`, `bench --no-run`, and compile-only Nextest
+commands retain publication semantics. Test harness paths reported by
+`--no-run` and Nextest list are durable even without an explicit retained
+root: the launcher uses the scoped configured build/target directory rather
+than a temporary lease. These intentionally exported inputs belong to the
+caller; use distinct publication targets for concurrently used inventories.
+Nextest archive creation publishes only the archive from a private transaction.
+
+For fresh Nextest runs, benchmarks, listings and archives, the runtime
+profile uses Nextest's own forwarded Cargo unit graph. Discovery does not
+execute tests or build scripts, and archive discovery queries the equivalent
+list operation without creating an archive. Nextest owns build scope and
+rerun selection; the same package inventory and immutable runtime
+requirement collector used by ordinary Cargo consumes that graph.
+Prebuilt Nextest runs use the caller's explicit runtime declarations.
+Nextest runs from prebuilt metadata or archives retain their explicitly supplied inputs. For durable or hardware-qualified execution outside the invocation,
+use an explicit destination bundle. Raw recursive stock Cargo and arbitrary
+external runners own their own target selection; do not share their mutable
+publication paths. A caller-selected final publication directory is also
+the scope of `cargo clean`; do not share it when independent cleanup is
+required.
+
+Stock Cargo's experimental checksum mode does not cover same-mtime changes
+to build-script file inputs. Managed compilation therefore starts a fresh
+intermediate transaction rather than modifying Cargo's private fingerprints
+or selecting the checksum-dependent rustc action identity. This includes
+explicit durable publication roots. Unchanged actions may be submitted again
+but use the content-addressed compiler cache. Within a transaction, raw
+recursive stock Cargo retains its own upstream freshness semantics; arbitrary
+external subcommands and prebuilt inputs remain caller-owned. Independent
+consumers of exported executables must use independent publication targets,
+including for cleanup and subsequent builds.
 
 Hardware-dependent execution is an explicit separate phase. The managed site
 `cargo --destination-artifacts NEW_DIRECTORY build|test ...` materializes
@@ -1879,7 +1971,9 @@ leaving worker capacity for independent content. The flight remains owned by
 the actual retrieval until verification completes, even if its initiating
 request is cancelled. Remote admission is bounded before queueing blocking
 jobs, so queued transfers cannot consume the worker reserved for completion
-of already retrieved content.
+of already retrieved content. Reference publication has independent bounded
+authorization capacity; a saturated cold-read lane cannot delay publication
+of an already retained artifact.
 The daemon coalesces verified exact-content retrievals across independently
 authorized retention sessions, including overlapping IPC readers. The shared
 backing descriptor is held only by live transfers and consumers, not by an

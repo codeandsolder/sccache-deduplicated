@@ -146,10 +146,8 @@ impl Entry {
         self.check_live()?;
         let sent = Instant::now();
         let reply = self
-            .request(TreeIngressRequest::Offer {
+            .request(TreeIngressRequest::Refresh {
                 ticket: self.remote.ticket,
-                sender: self.sender,
-                manifest: self.manifest.shared_manifest(),
             })
             .await?;
         let TreeIngressReply::Offered { offer, lease } = reply else {
@@ -244,9 +242,9 @@ impl RemoteInputOffer {
         self.entry.live()
     }
 
-    // Replaying the same worker offer returns only the still-missing stages.
-    // In particular a lost body acknowledgement must not require reopening
-    // a source that is already staged or committed.
+    // Observing a live worker offer returns only its still-missing stages.
+    // Unlike initial admission, observation cannot recreate a retired ticket.
+    // Lost body acknowledgements therefore never reopen an already staged source.
     pub(crate) async fn refresh(&self) -> Result<RoutedTreeOffer> {
         let mut routed = self.routed.clone();
         routed.missing = self.entry.refresh().await?;
@@ -258,11 +256,13 @@ impl RemoteInputOffer {
     }
 
     pub(crate) async fn renew(&self, ticket: Ticket) -> Result<LeaseRenewal> {
+        ensure!(ticket == self.routed.ticket, NativeLeaseRejected::Expired);
         let expires = self.entry.renew_worker(ticket).await?;
         self.entry.confirm_renewal(expires)
     }
 
     pub(crate) async fn commit(&self, ticket: Ticket) -> Result<()> {
+        ensure!(ticket == self.routed.ticket, NativeLeaseRejected::Expired);
         let renewal = self.entry.commit_worker(ticket).await?;
         self.entry.confirm_commit(renewal)
     }

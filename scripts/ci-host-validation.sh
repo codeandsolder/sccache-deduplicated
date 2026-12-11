@@ -9,13 +9,15 @@ case "${1:?expected dependencies, prepare, managed or runtime}" in
         scripts/test-dashboard-tool-versions
         ;;
     prepare)
-        sudo apt-get update -qq
-        sudo apt-get install -y --no-install-recommends ripgrep socat bubblewrap binutils zstd
+        sudo apt-get update -qq -o APT::Update::Error-Mode=any
+        sudo apt-get install -y --no-install-recommends ripgrep socat bubblewrap binutils zstd iproute2 iptables jq util-linux
         ;;
     managed)
         bash -n contrib/codeandsolder/sccache-release-update contrib/codeandsolder/cargo-wrapper contrib/codeandsolder/rustup-wrapper contrib/codeandsolder/test-wrappers
         shellcheck -x contrib/codeandsolder/sccache-release-update contrib/codeandsolder/cargo-wrapper contrib/codeandsolder/rustup-wrapper contrib/codeandsolder/test-wrappers contrib/codeandsolder/build-host-native contrib/codeandsolder/host-native-metadata contrib/codeandsolder/test-host-native-metadata contrib/codeandsolder/test-release-update-plan contrib/codeandsolder/test-release-update-transaction
         contrib/codeandsolder/test-release-update-plan
+        shellcheck -x scripts/ci-release-transition.sh scripts/ci-release-schema.sh contrib/codeandsolder/test-release-migration-policy
+        contrib/codeandsolder/test-release-migration-policy
         scripts/test-repository-rust-toolchain
         shellcheck -x contrib/codeandsolder/verify-release-native-abi.sh contrib/codeandsolder/test-release-native-abi
         contrib/codeandsolder/test-release-native-abi
@@ -32,7 +34,8 @@ case "${1:?expected dependencies, prepare, managed or runtime}" in
         contrib/codeandsolder/test-native-cache-reuse --self-test
         sudo contrib/codeandsolder/fleet/test-activate-node
         sudo contrib/codeandsolder/fleet/test-node-storage-ownership
-        shellcheck -x contrib/codeandsolder/runtime/{build-image,verify-image,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-runtime,test-profile,test-profile-service,test-destination}
+        sudo contrib/codeandsolder/fleet/test-lan6-firewall
+        shellcheck -x contrib/codeandsolder/runtime/{build-image,verify-image,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-runtime,test-profile,test-profile-service,test-destination,test-native-primary,test-stable-cargo}
         shellcheck -x scripts/ci-{prepare-linux-tests,check-native-dependencies,linux-test-suite}.sh scripts/repository-rust-toolchain scripts/test-repository-rust-toolchain scripts/test-native-dependency-identities scripts/dashboard-tool-versions scripts/test-dashboard-tool-versions scripts/install-scheduler-dashboard-tools.sh scripts/build-scheduler-dashboard.sh scripts/package-scheduler-dashboard.sh scripts/test-ci-linux-test-suite.sh
         shellcheck -x scripts/ci-native-performance.sh scripts/test-native-performance.sh
         scripts/test-native-performance.sh

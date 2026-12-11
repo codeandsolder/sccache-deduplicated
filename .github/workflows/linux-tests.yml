@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref || github.sha }}
-          fetch-depth: ${{ startsWith(inputs.tier, 'release-') && '0' || '1' }}
+          fetch-depth: ${{ startsWith(inputs.tier, 'release-') && '0' || (inputs.tier == 'routine' && '2' || '1') }}
           persist-credentials: false
       - name: Checkout exact release qualification policy
         if: startsWith(inputs.tier, 'release-')
@@ -75,7 +75,7 @@ jobs:
         shell: bash
         run: echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/ci-compiler-sccache.sock" >> "$GITHUB_ENV"
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@5f4e5e741f5eec9d9b538a58981bebb9ec11d654 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@11b02be520139906ced4ca6b7328a0ccbf4c84b8 # ci-release
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           cache-scope: sccache-native-tests
@@ -144,6 +144,21 @@ jobs:
           "$dashboard/sccache" --peer verify-dashboard --assets "$dashboard/pkg"
           cmp "$dashboard/sccache" "$bundle/sccache-linux-x86_64-v2"
 
+      - name: Verify serialization contract changes
+        if: inputs.tier == 'routine' && (github.event_name == 'pull_request' || github.event_name == 'push')
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          base=$(scripts/ci-validation-base.sh "$EVENT" "$EVENT_BASE" "$SOURCE_SHA")
+          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$base"
+          fi
+          scripts/ci-release-schema.sh "$base"
+
       - name: Verify test runner environment isolation
         if: inputs.tier == 'routine'
         run: scripts/test-ci-linux-test-suite.sh
@@ -182,4 +197,4 @@ jobs:
           bash .release-policy/scripts/ci-linux-test-suite.sh smoke "$RUNNER_TEMP/release-test-inputs/dist/sccache-linux-x86_64-v2"
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@5f4e5e741f5eec9d9b538a58981bebb9ec11d654 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@11b02be520139906ced4ca6b7328a0ccbf4c84b8 # ci-release

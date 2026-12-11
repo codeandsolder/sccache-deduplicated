@@ -207,25 +207,13 @@ async fn effective_codeview(
     let environment =
         super::c_driver_environment::link_environment(&query, environment.to_vec(), false);
     let result = super::preparation::blocking(pool, move || {
-        #[cfg(all(
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        if let Some(memo) = super::preparation::probe_memo() {
-            return memo.run_sync(&super::probe_memo::Invocation::new(
-                &executable,
-                &cwd,
-                &environment,
-                query,
-                None,
-            ));
-        }
-        Ok(std::process::Command::new(executable)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(environment)
-            .args(query)
-            .output()?)
+        super::native_query::run_sync(
+            &executable,
+            &cwd,
+            environment,
+            query,
+            super::native_query::Reuse::Verified,
+        )
     })
     .await;
     let Ok(Ok(output)) = result else {
@@ -463,8 +451,7 @@ pub(super) fn implicit_gcc_seed(input: SeedInput<'_>) -> Option<OsString> {
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod target {
     use super::{OsString, ParsedArguments, Path};
-    use crate::mock_command::{CommandCreatorSync, RunCommand};
-    use crate::util::run_input_output;
+    use crate::mock_command::CommandCreatorSync;
 
     async fn run_query<T: CommandCreatorSync>(
         creator: &T,
@@ -474,32 +461,16 @@ mod target {
         arguments: Vec<OsString>,
         pool: &tokio::runtime::Handle,
     ) -> anyhow::Result<std::process::Output> {
-        #[cfg(all(
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        if let Some(memo) = super::super::preparation::probe_memo() {
-            return memo
-                .run(
-                    super::super::probe_memo::Invocation::new(
-                        executable,
-                        cwd,
-                        environment,
-                        arguments,
-                        None,
-                    ),
-                    pool,
-                )
-                .await;
-        }
-        let _ = pool;
-        let mut command = creator.clone().new_command_sync(executable);
-        command
-            .args(&arguments)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(environment.to_vec());
-        run_input_output(command, None).await
+        super::super::native_query::run(
+            creator,
+            executable,
+            cwd,
+            environment,
+            arguments,
+            pool,
+            super::super::native_query::Reuse::Verified,
+        )
+        .await
     }
 
     /// A target switch is not an assembler input merely because it was a

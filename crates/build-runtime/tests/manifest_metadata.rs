@@ -262,6 +262,7 @@ impl TreeIngressTransport for Transport {
                 TreeIngressRequest::Commit { .. } => Ok(TreeIngressReply::Committed(self.tree)),
                 TreeIngressRequest::Release { .. } => Ok(TreeIngressReply::Released),
                 TreeIngressRequest::Renew { .. }
+                | TreeIngressRequest::Refresh { .. }
                 | TreeIngressRequest::IncrementalHead(_)
                 | TreeIngressRequest::IncrementalStamp(_)
                 | TreeIngressRequest::IncrementalAnnouncement

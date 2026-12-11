@@ -452,6 +452,7 @@ struct Session {
     hit_action: Option<ActionKey>,
     capacity: Option<OwnedSemaphorePermit>,
     admission_owner: Option<crate::PeerId>,
+    admission_claimed: bool,
     admission_wait: Option<crate::FlightObservation>,
     recompute_identity: Option<ContentId>,
     replica_offered: bool,
@@ -865,6 +866,7 @@ impl NativeSessions {
                 hit_action,
                 capacity: Some(capacity),
                 admission_owner,
+                admission_claimed: false,
                 admission_wait: None,
                 recompute_identity: None,
                 replica_offered: false,
@@ -899,6 +901,7 @@ impl NativeSessions {
             return Err(NativeLeaseRejected::Expired.into());
         }
         session.expires = self.deadline();
+        session.admission_claimed = true;
         Ok(())
     }
 
@@ -2277,13 +2280,17 @@ impl NativeSessions {
     /// The executor has pinned all input trees and no longer needs origin
     /// transfers. Release unconsumed claims before entering the CPU queue.
     ///
+    /// Returns true only for the first successful transition, so a replay
+    /// cannot double-report the scheduler observation.
+    ///
     /// # Errors
     /// Returns an error for an invalid or unauthorized action ticket.
-    pub fn inputs_staged(&self, ticket: Ticket, publisher: Publisher) -> Result<()> {
+    pub fn inputs_staged(&self, ticket: Ticket, publisher: Publisher) -> Result<bool> {
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         let action = self.pending_worker(&mut state, publisher)?;
-        if !action.inputs_staged {
+        let changed = !action.inputs_staged;
+        if changed {
             // A flight can remain live through another action even when
             // this action no longer needs it. Release only our own claim.
             for (_, flight) in action.demands.values() {
@@ -2303,7 +2310,7 @@ impl NativeSessions {
             state.changes.send_replace(());
         }
         drop(state);
-        Ok(())
+        Ok(changed)
     }
 
     fn authorize_origin(&self, state: &mut Session, sender: crate::PeerId) -> Result<()> {
@@ -2423,17 +2430,30 @@ impl NativeSessions {
         {
             return Ok(InputPoll::Waiting);
         }
-        let routed = if let Some(previous) = current.as_ref().filter(|offer| offer.live()) {
+        let observed = if let Some(previous) = current.as_ref().filter(|offer| offer.live()) {
             match previous.refresh().await {
-                Ok(routed) => routed,
-                Err(error) if error.is::<NativeLeaseRejected>() => {
-                    *current = None;
-                    return Err(NativeServiceBusy.into());
+                Ok(routed) => Some(routed),
+                Err(error)
+                    if error.downcast_ref::<NativeLeaseRejected>()
+                        == Some(&NativeLeaseRejected::Expired) =>
+                {
+                    None
                 }
                 Err(error) => return Err(error),
             }
         } else {
+            None
+        };
+        let routed = if let Some(routed) = observed {
+            routed
+        } else {
+            // An observation cannot resurrect the worker's old ticket. Drop
+            // that lease before allocating a distinct replacement, and avoid
+            // provisioning an offer for a claim that has already been lost.
             *current = None;
+            if !flight.current(ticket, &offer)? {
+                return Ok(InputPoll::Waiting);
+            }
             let manifest = NativeStore::blob_retention_manifest(demand.blob)?;
             current
                 .insert(
@@ -2553,7 +2573,9 @@ impl NativeSessions {
             .claim
             .as_mut()
             .filter(|claim| claim.ticket == ticket && claim.live(Instant::now()))
-            .ok_or(NativeLeaseRejected::Unauthorized)?;
+            // The action principal and exact demand were already verified.
+            // Losing this claim is stale state, not an authorization failure.
+            .ok_or(NativeLeaseRejected::Expired)?;
         claim.expires = self.deadline();
         Ok(Some(Arc::clone(&claim.offer)))
     }
@@ -2728,18 +2750,24 @@ impl NativeSessions {
     /// # Errors
     /// Returns an error for unauthorized tickets or publication already in progress.
     pub fn close(&self, ticket: Ticket, reader: Publisher) -> Result<()> {
-        self.close_checked(ticket, |state| self.authorize_reader(state, reader))
+        self.close_checked(ticket, |state| {
+            self.authorize_reader(state, reader)?;
+            Ok(true)
+        })
+        .map(|_| ())
     }
 
     fn close_checked(
         &self,
         ticket: Ticket,
-        authorize: impl FnOnce(&mut Session) -> Result<()>,
-    ) -> Result<()> {
+        authorize: impl FnOnce(&mut Session) -> Result<bool>,
+    ) -> Result<bool> {
         let session = self.get(ticket)?;
         let previous = {
             let mut state = Self::lock(&session)?;
-            authorize(&mut state)?;
+            if !authorize(&mut state)? {
+                return Ok(false);
+            }
             ensure!(
                 !matches!(state.phase, Phase::Publishing(_)),
                 "native publication in progress"
@@ -2754,7 +2782,7 @@ impl NativeSessions {
         let removed = self.sessions()?.remove(&ticket);
         drop(removed);
         drop(previous);
-        Ok(())
+        Ok(true)
     }
 
     /// Fail an action from its authenticated publisher, releasing its permit.

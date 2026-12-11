@@ -6,8 +6,11 @@ use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    process::Command,
+    sync::{Arc, OnceLock},
 };
+
+#[cfg(test)]
+use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 
@@ -34,32 +37,40 @@ impl PluginLoader {
             Self::Bfd
         } else if version.starts_with(b"GNU gold") {
             Self::Gold
-        } else if lld_version(version) {
+        } else if lld_major(version).is_some() {
             Self::Ignored
         } else {
             Self::Deferred
+        }
+    }
+
+    const fn information(self, coff: bool) -> closure::InformationOptions {
+        if coff {
+            return closure::InformationOptions::Unknown;
+        }
+        match self {
+            Self::Bfd => closure::InformationOptions::Bfd,
+            Self::Gold => closure::InformationOptions::Gold,
+            Self::Ignored => closure::InformationOptions::Lld,
+            Self::Deferred => closure::InformationOptions::Unknown,
         }
     }
 }
 
 /// LLVM permits arbitrary vendor branding before the LLD version
 /// marker. Distribution builds must not lose the ELF backend contract.
-fn lld_version(version: &[u8]) -> bool {
-    let line = version
-        .split(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
+fn lld_major(version: &[u8]) -> Option<u32> {
+    let line = version.split(|byte| *byte == b'\n').next()?;
     let mut tokens = line
         .split(u8::is_ascii_whitespace)
         .filter(|token| !token.is_empty());
     while let Some(token) = tokens.next() {
         if token == b"LLD" {
-            return tokens
-                .next()
-                .is_some_and(|number| number.first().is_some_and(u8::is_ascii_digit));
+            let number = tokens.next()?.split(|byte| !byte.is_ascii_digit()).next()?;
+            return std::str::from_utf8(number).ok()?.parse().ok();
         }
     }
-    false
+    None
 }
 
 #[test]
@@ -76,7 +87,7 @@ fn vendor_lld_preserves_link_backend_contract() {
         b"mold 2.42.1",
         b"not LLD version",
     ] {
-        assert!(!lld_version(version));
+        assert_eq!(lld_major(version), None);
     }
 }
 
@@ -282,25 +293,172 @@ fn has_response_files(arguments: &[OsString]) -> bool {
     })
 }
 
+/// Read-only tool information has the same verified observation contract
+/// as compiler-identification and loader queries. Do not retain an
+/// unvalidated result or introduce a second cache for linker planning.
+fn query_information(
+    program: &Path,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    arguments: Vec<OsString>,
+) -> Result<std::process::Output> {
+    crate::compiler::native_query::run_sync(
+        program,
+        cwd,
+        environment
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+        arguments,
+        crate::compiler::native_query::Reuse::Verified,
+    )
+}
+
 fn query_version(
     program: &Path,
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
     arguments: &[OsString],
 ) -> Result<Vec<u8>> {
-    let mut query = Command::new(program);
-    query.current_dir(cwd).env_clear().envs(environment);
     // rust-lld is a multiplexer. Preserve its leading flavor selector.
-    if let Some(pair) = arguments.get(..2).filter(|pair| pair[0] == "-flavor") {
-        query.args(pair);
-    }
-    let version = query.arg("--version").output()?;
+    let mut query = arguments
+        .get(..2)
+        .filter(|pair| pair[0] == "-flavor")
+        .map_or_else(Vec::new, <[OsString]>::to_vec);
+    query.push("--version".into());
+    let version = query_information(program, cwd, environment, query)?;
     ensure!(
         version.status.success(),
         "query selected tool version: {}",
         String::from_utf8_lossy(&version.stderr)
     );
     Ok(version.stdout)
+}
+
+/// GNU ld searches its compiled-in script directory *after* normal
+/// library directories. Discover it lazily from the selected executable,
+/// not from a guessed installation layout or a host directory inventory.
+pub(super) struct BfdScriptDirectory {
+    linker: PathBuf,
+    cwd: PathBuf,
+    environment: BTreeMap<OsString, OsString>,
+    paths: crate::dist::PathTransformer,
+    selected: OnceLock<Option<PathBuf>>,
+}
+
+impl BfdScriptDirectory {
+    const fn new(
+        linker: PathBuf,
+        cwd: PathBuf,
+        environment: BTreeMap<OsString, OsString>,
+        paths: crate::dist::PathTransformer,
+    ) -> Self {
+        Self {
+            linker,
+            cwd,
+            environment,
+            paths,
+            selected: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn directory(&self) -> Result<Option<&Path>> {
+        if let Some(selected) = self.selected.get() {
+            return Ok(selected.as_deref());
+        }
+        let private = tempfile::Builder::new()
+            .prefix("sccache-bfd-script-probe-")
+            .tempdir()?;
+        let absent = private.path().join("absent.ld");
+        // An absolute nonexistent name is first attempted literally, then
+        // concatenated to the built-in directory by BFD. It cannot reach
+        // linker execution. Force only the diagnostic locale; preserve
+        // the loader environment and working directory of the real tool.
+        let mut environment = self.environment.clone();
+        environment.insert("LC_ALL".into(), "C".into());
+        let output = query_information(
+            &self.linker,
+            &self.cwd,
+            &environment,
+            vec![
+                "--verbose".into(),
+                "-T".into(),
+                absent.as_os_str().to_owned(),
+            ],
+        )?;
+        ensure!(
+            !output.status.success(),
+            "BFD missing-script probe unexpectedly succeeded"
+        );
+        let directory = script_probe_directory(&output.stdout, &absent)?
+            .map(|path| {
+                self.paths
+                    .logical_absolute_path(&path)
+                    .map(PathBuf::from)
+                    .context("unrepresentable BFD script directory")
+            })
+            .transpose()?;
+        // A plan may reuse this query across multiple closure proofs.
+        // Concurrent observations must agree rather than overwrite it.
+        let selected = self.selected.get_or_init(|| directory.clone());
+        ensure!(
+            *selected == directory,
+            "BFD script directory changed during planning"
+        );
+        Ok(selected.as_deref())
+    }
+}
+
+fn script_probe_directory(stdout: &[u8], absent: &Path) -> Result<Option<PathBuf>> {
+    const PREFIX: &[u8] = b"cannot find script file ";
+    let raw = [PREFIX, absent.as_os_str().as_bytes(), b"\n"].concat();
+    let offset = memchr::memmem::find(stdout, &raw)
+        .context("BFD missing-script probe did not report the raw filename")?;
+    let remaining = &stdout[offset + raw.len()..];
+    if remaining.is_empty() {
+        return Ok(None);
+    }
+    let suffix = [b"/".as_slice(), absent.as_os_str().as_bytes(), b"\n"].concat();
+    // Strip the entire unique probe operand instead of splitting lines:
+    // installation paths themselves can contain whitespace/newlines.
+    let directory = remaining
+        .strip_prefix(PREFIX)
+        .and_then(|bytes| bytes.strip_suffix(suffix.as_slice()))
+        .context("unrecognized BFD script directory trace")?;
+    let directory = PathBuf::from(OsStr::from_bytes(directory));
+    ensure!(
+        directory.is_absolute(),
+        "BFD script directory is not absolute"
+    );
+    Ok(Some(directory))
+}
+
+// A version probe must not interpret user link inputs or create a repro tar.
+fn query_linker_version(
+    program: &Path,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    arguments: &[OsString],
+) -> Result<Vec<u8>> {
+    let mut environment = environment.clone();
+    for key in ["LINK", "_LINK_", "LLD_REPRODUCE"] {
+        environment.remove(OsStr::new(key));
+    }
+    query_version(program, cwd, &environment, arguments)
+}
+
+/// Only an invocation that actually selects a linker needs its target
+/// classified. Compile-only wrappers need not implement -dumpmachine.
+fn native_driver_target(
+    program: &Path,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    mut arguments: Vec<OsString>,
+) -> Result<bool> {
+    arguments.push("-dumpmachine".into());
+    let target = query_information(program, cwd, environment, arguments)?;
+    ensure!(target.status.success(), "query C link target");
+    let target = std::str::from_utf8(&target.stdout)?.trim();
+    Ok(target.contains("linux") && native_arch(target.split('-').next().unwrap_or_default()))
 }
 
 pub(super) struct DriverPlan {
@@ -490,12 +648,7 @@ pub(super) fn locate(
         .with_context(|| format!("captured linker tool {} unavailable", path.display()))
 }
 
-fn expand_capture(
-    input: &LinkInputs,
-    capture: &CapturedInvocation,
-    syntax: closure::ResponseSyntax,
-    budget: &mut ResponseBudget,
-) -> Result<(Vec<OsString>, closure::ResponseFiles)> {
+fn captured_response_data(capture: &CapturedInvocation) -> Result<BTreeMap<PathBuf, &[u8]>> {
     let mut response_data = BTreeMap::<PathBuf, &[u8]>::new();
     for (index, bytes) in &capture.responses {
         let arg = capture
@@ -514,6 +667,16 @@ fn expand_capture(
             }
         }
     }
+    Ok(response_data)
+}
+
+fn expand_capture(
+    input: &LinkInputs,
+    capture: &CapturedInvocation,
+    syntax: closure::ResponseSyntax,
+    budget: &mut ResponseBudget,
+) -> Result<(Vec<OsString>, closure::ResponseFiles)> {
+    let response_data = captured_response_data(capture)?;
     closure::expand_response(
         &capture.arguments,
         &capture.cwd,
@@ -883,10 +1046,20 @@ fn coff_linker(flavor: &str, program: &Path, arguments: &[OsString]) -> bool {
     }
     flavor == "msvc"
         || flavor == "msvc-lld"
-        || program.file_name().is_some_and(|name| {
-            let name = name.as_bytes();
-            name.eq_ignore_ascii_case(b"lld-link") || name.eq_ignore_ascii_case(b"link.exe")
-        })
+        || crate::compiler::driver_plan::coff_linker_program(program)
+}
+
+/// LLD adds resource libraries relative to its actual executable, before
+/// the caller's LIB list. The COFF grammar omits these in MinGW mode.
+fn coff_default_paths(linker: &Path, major: u32) -> Result<Vec<PathBuf>> {
+    let binary = linker.canonicalize()?;
+    let root = binary
+        .parent()
+        .and_then(Path::parent)
+        .context("COFF linker installation root")?;
+    let lib = root.join("lib");
+    let runtime = lib.join("clang").join(major.to_string()).join("lib");
+    Ok(vec![runtime.join("windows"), runtime, lib])
 }
 
 fn coff_library_path(capture: &CapturedInvocation) -> Vec<PathBuf> {
@@ -910,6 +1083,12 @@ pub(super) fn native_arch(arch: &str) -> bool {
 }
 
 impl DriverPlan {
+    /// COFF relocation uses the selected LLD's native object contract.
+    /// Its target architecture need not match the Unix worker's architecture.
+    pub(super) fn relocatable_coff_linker(&self) -> bool {
+        self.search.coff && self.plugin_loader == PluginLoader::Ignored
+    }
+
     pub(super) fn discover(
         input: &LinkInputs,
         capture: &CapturedInvocation,
@@ -924,30 +1103,27 @@ impl DriverPlan {
         let environment = environment(input, capture)?;
         let cwd = input.physical(&capture.cwd)?;
         let executable = locate(linker_name, &cwd, &environment, input)?;
-        let coff = coff_linker(flavor, &executable, &capture.arguments);
-        let mut known_linker_version = None;
-        let syntax = if has_response_files(&capture.arguments) {
-            let version = query_version(&executable, &cwd, &environment, &capture.arguments)?;
-            if flavor.ends_with("-cc") {
+        let mut response_budget = ResponseBudget::default();
+        // Direct linkers must interpret raw arguments and environment together.
+        // Compiler drivers have a separate response expansion stage.
+        let (expanded, response_files) = if flavor.ends_with("-cc") {
+            let syntax = if has_response_files(&capture.arguments) {
+                let version = query_version(&executable, &cwd, &environment, &capture.arguments)?;
                 compiler_response_syntax(&version, &capture.arguments)
             } else {
-                let syntax = linker_response_syntax(&version, coff, &capture.arguments)?;
-                known_linker_version = Some(version);
-                syntax
-            }
+                closure::ResponseSyntax::Gnu
+            };
+            expand_capture(input, capture, syntax, &mut response_budget)?
         } else {
-            closure::ResponseSyntax::Gnu
+            (capture.arguments.clone(), BTreeMap::new())
         };
-        let mut response_budget = ResponseBudget::default();
-        let (expanded, response_files) =
-            expand_capture(input, capture, syntax, &mut response_budget)?;
         Self::from_driver(
             input,
             capture,
-            (executable, flavor, known_linker_version),
+            (executable, flavor),
             (cwd, environment),
             (expanded, response_files, response_budget),
-            target.native,
+            Some(target.native),
             DriverMode::CapturedLink {
                 generated,
                 logical_cwd: &capture.cwd,
@@ -972,25 +1148,13 @@ impl DriverPlan {
         let mut response_budget = ResponseBudget::default();
         let (expanded, response_files) =
             expand_capture(input, capture, syntax, &mut response_budget)?;
-        let mut query = Command::new(&input.compiler);
-        let target = query
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(&environment)
-            .args(driver_search_arguments(&expanded))
-            .arg("-dumpmachine")
-            .output()?;
-        ensure!(target.status.success(), "query C link target");
-        let target = std::str::from_utf8(&target.stdout)?.trim();
-        let native =
-            target.contains("linux") && native_arch(target.split('-').next().unwrap_or(""));
         Self::from_driver(
             input,
             capture,
-            (executable, "gnu-cc", None),
+            (executable, "gnu-cc"),
             (cwd, environment),
             (expanded, response_files, response_budget),
-            native,
+            None,
             DriverMode::Direct { stdin },
         )
     }
@@ -998,18 +1162,19 @@ impl DriverPlan {
     fn from_driver(
         input: &LinkInputs,
         capture: &CapturedInvocation,
-        (executable, flavor, known_linker_version): (PathBuf, &str, Option<Vec<u8>>),
+        (executable, flavor): (PathBuf, &str),
         (cwd, environment): (PathBuf, BTreeMap<OsString, OsString>),
         (expanded, mut response_files, mut response_budget): (
             Vec<OsString>,
             closure::ResponseFiles,
             ResponseBudget,
         ),
-        native: bool,
+        native: Option<bool>,
         mode: DriverMode<'_>,
     ) -> Result<Self> {
-        let opaque_driver =
-            super::super::super::c_driver_environment::opaque_driver_extension(&expanded);
+        let opaque_driver = flavor.ends_with("-cc")
+            && super::super::super::c_driver_environment::opaque_driver_extension(&expanded);
+        let target_arguments = native.is_none().then(|| driver_search_arguments(&expanded));
         let ResolvedDriver {
             linker,
             arguments,
@@ -1043,10 +1208,13 @@ impl DriverPlan {
                 discovery,
             });
         };
-        let version = match known_linker_version {
-            Some(version) => version,
-            None => query_version(&linker, &cwd, &environment, &arguments)?,
+        let native = match target_arguments {
+            Some(arguments) => {
+                native_driver_target(&input.compiler, &cwd, &environment, arguments)?
+            }
+            None => native.context("missing captured linker target")?,
         };
+        let version = query_linker_version(&linker, &cwd, &environment, &arguments)?;
         let bfd = version.starts_with(b"GNU ld");
         let plugin_loader = PluginLoader::from_version(&version);
         let coff = coff_linker(flavor, &linker, &arguments);
@@ -1059,22 +1227,18 @@ impl DriverPlan {
             &mut response_files,
             &mut response_budget,
         )?;
-        let (default_search, output_format) = if bfd {
-            gnu_linker_defaults(&linker, &arguments, input, &cwd, &environment)?
-        } else {
-            // ELF lld uses the explicit search paths supplied by its driver.
-            (Vec::new(), None)
-        };
-        let information = if coff {
-            closure::InformationOptions::Unknown
-        } else {
-            match plugin_loader {
-                PluginLoader::Bfd => closure::InformationOptions::Bfd,
-                PluginLoader::Gold => closure::InformationOptions::Gold,
-                PluginLoader::Ignored => closure::InformationOptions::Lld,
-                PluginLoader::Deferred => closure::InformationOptions::Unknown,
-            }
-        };
+        let opaque_driver = opaque_driver
+            || (!flavor.ends_with("-cc")
+                && super::super::super::c_driver_environment::opaque_driver_extension(&arguments));
+        let search = linker_search(
+            input,
+            capture,
+            &arguments,
+            &version,
+            &linker,
+            (cwd, environment),
+            (plugin_loader, coff, native),
+        )?;
         Ok(Self {
             executable,
             arguments,
@@ -1085,27 +1249,100 @@ impl DriverPlan {
             opaque_driver,
             tools,
             gcc_lto,
-            search: closure::LinkerSearch {
-                default_paths: default_search,
-                output_format,
-                bfd,
-                information,
-                coff,
-                coff_library_path: coff_library_path(capture),
-                native,
-                ld_library_path: capture
-                    .environment
-                    .get(OsStr::new("LD_LIBRARY_PATH"))
-                    .map_or_else(Vec::new, |value| std::env::split_paths(value).collect()),
-                ld_run_path: capture
-                    .environment
-                    .get(OsStr::new("LD_RUN_PATH"))
-                    .map_or_else(Vec::new, |value| std::env::split_paths(value).collect()),
-            },
+            search,
             response_files,
             compilation,
             discovery,
         })
+    }
+}
+
+fn linker_search(
+    input: &LinkInputs,
+    capture: &CapturedInvocation,
+    arguments: &[OsString],
+    version: &[u8],
+    linker: &Path,
+    (cwd, environment): (PathBuf, BTreeMap<OsString, OsString>),
+    (plugin_loader, coff, native): (PluginLoader, bool, bool),
+) -> Result<closure::LinkerSearch> {
+    let bfd = version.starts_with(b"GNU ld");
+    let defaults = if bfd {
+        gnu_linker_defaults(linker, arguments, input, &cwd, &environment)?
+    } else if let Some(major) = lld_major(version).filter(|_| coff) {
+        BfdSearchDefaults {
+            paths: coff_default_paths(linker, major)?,
+            ..Default::default()
+        }
+    } else {
+        // ELF lld uses the explicit search paths supplied by its driver.
+        BfdSearchDefaults::default()
+    };
+    let script_directory = bfd.then(|| {
+        Arc::new(BfdScriptDirectory::new(
+            linker.to_path_buf(),
+            cwd,
+            environment,
+            input.transformer.fork_layout(),
+        ))
+    });
+    Ok(closure::LinkerSearch {
+        default_paths: defaults.paths,
+        default_sysroot: defaults.sysroot,
+        output_format: defaults.format,
+        script_directory,
+        bfd,
+        information: plugin_loader.information(coff),
+        coff,
+        coff_library_path: coff_library_path(capture),
+        reproduce: reproduce_destination(plugin_loader, capture),
+        native,
+        ld_library_path: capture
+            .environment
+            .get(OsStr::new("LD_LIBRARY_PATH"))
+            .map_or_else(Vec::new, |value| std::env::split_paths(value).collect()),
+        ld_run_path: capture
+            .environment
+            .get(OsStr::new("LD_RUN_PATH"))
+            .map_or_else(Vec::new, |value| std::env::split_paths(value).collect()),
+    })
+}
+
+/// LLD COFF prepends both environment strings before expanding any response
+/// files. Only the original argv selects the response dialect or suppresses
+/// this injection. Preserve the multiplexer selector outside that argv.
+fn coff_environment_arguments(
+    mut arguments: Vec<OsString>,
+    environment: &BTreeMap<OsString, OsString>,
+    budget: &mut ResponseBudget,
+) -> Result<Vec<OsString>> {
+    if !environment.contains_key(OsStr::new("LINK"))
+        && !environment.contains_key(OsStr::new("_LINK_"))
+    {
+        return Ok(arguments);
+    }
+    if closure::coff_ignores_environment(&arguments)? {
+        return Ok(arguments);
+    }
+    let mut injected = Vec::new();
+    for key in ["_LINK_", "LINK"] {
+        if let Some(value) = environment.get(OsStr::new(key)) {
+            injected.extend(Dialect::windows_environment_words(value, budget)?);
+        }
+    }
+    let prefix = usize::from(arguments.get(..2).is_some_and(|pair| pair[0] == "-flavor")) * 2;
+    arguments.splice(prefix..prefix, injected);
+    Ok(arguments)
+}
+
+fn reproduce_destination(loader: PluginLoader, capture: &CapturedInvocation) -> Option<PathBuf> {
+    if loader == PluginLoader::Ignored {
+        capture
+            .environment
+            .get(OsStr::new("LLD_REPRODUCE"))
+            .map(PathBuf::from)
+    } else {
+        None
     }
 }
 
@@ -1118,19 +1355,32 @@ fn prepare_linker_responses(
     response_files: &mut closure::ResponseFiles,
     budget: &mut ResponseBudget,
 ) -> Result<Vec<OsString>> {
+    let syntax = linker_response_syntax(version, coff, &arguments)?;
+    let arguments = if coff && PluginLoader::from_version(version) == PluginLoader::Ignored {
+        coff_environment_arguments(arguments, &capture.environment, budget)?
+    } else {
+        arguments
+    };
     if !has_response_files(&arguments) && !arguments.iter().any(|arg| arg == "@") {
         return Ok(arguments);
     }
-    let syntax = linker_response_syntax(version, coff, &arguments)?;
+    let captured = captured_response_data(capture)?;
     let (expanded, selected) =
         closure::expand_response(&arguments, &capture.cwd, syntax, budget, |logical| {
             let resolved = capture
                 .existing_paths
                 .get(logical)
                 .map_or(logical, PathBuf::as_path);
-            if let Some(bytes) = response_files
+            if let Some(bytes) = captured
                 .get(logical)
-                .or_else(|| response_files.get(resolved))
+                .or_else(|| captured.get(resolved))
+                .copied()
+                .or_else(|| {
+                    response_files
+                        .get(logical)
+                        .or_else(|| response_files.get(resolved))
+                        .map(Vec::as_slice)
+                })
             {
                 Ok(closure::ResponseSource::Captured(bytes))
             } else {
@@ -1143,61 +1393,391 @@ fn prepare_linker_responses(
     Ok(expanded)
 }
 
+#[derive(Default)]
+struct BfdSearchDefaults {
+    paths: Vec<PathBuf>,
+    sysroot: Option<PathBuf>,
+    format: Option<closure::BfdOutputFormat>,
+}
+
+fn configured_bfd_sysroot(
+    linker: &Path,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    paths: &crate::dist::PathTransformer,
+) -> Result<Option<PathBuf>> {
+    let output = query_information(linker, cwd, environment, vec!["--print-sysroot".into()])?;
+    ensure!(output.status.success(), "query configured GNU ld sysroot");
+    let Some(root) = parse_bfd_sysroot(&output.stdout)? else {
+        return Ok(None);
+    };
+    let physical = cwd.join(root);
+    Ok(Some(PathBuf::from(
+        paths
+            .logical_absolute_path(&physical)
+            .context("unrepresentable configured GNU ld sysroot")?,
+    )))
+}
+
+fn parse_bfd_sysroot(stdout: &[u8]) -> Result<Option<PathBuf>> {
+    if stdout.is_empty() {
+        return Ok(None);
+    }
+    let bytes = stdout
+        .strip_suffix(b"\n")
+        .context("unterminated GNU ld sysroot response")?;
+    ensure!(!bytes.contains(&0), "NUL in GNU ld sysroot response");
+    if bytes.is_empty() || bytes == b"/" {
+        return Ok(None);
+    }
+    Ok(Some(PathBuf::from(OsStr::from_bytes(bytes))))
+}
+
 fn gnu_linker_defaults(
     linker: &Path,
     arguments: &[OsString],
     input: &LinkInputs,
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
-) -> Result<(Vec<PathBuf>, Option<closure::BfdOutputFormat>)> {
+) -> Result<BfdSearchDefaults> {
     // GNU ld's default script reflects the selected emulation and
     // sysroot; neither is necessarily the compiler's host default.
-    let mut command = Command::new(linker);
-    command
-        .current_dir(cwd)
-        .env_clear()
-        .envs(environment)
-        .arg("--verbose");
+    let mut query = vec![OsString::from("--verbose")];
     let selection = closure::BfdDefaults::from_arguments(arguments.to_vec())?;
+    // A configured cross linker can have a nonempty default root even
+    // when there is no sysroot option. Ask the actual selected executable.
+    let default_sysroot = if selection.sysroot.is_none() {
+        configured_bfd_sysroot(linker, cwd, environment, &input.transformer)?
+    } else {
+        None
+    };
+    // A selected custom script replaces the built-in script, including
+    // its SEARCH_DIR directives. Do not query or inject absent defaults.
+    if selection.custom_script {
+        return Ok(BfdSearchDefaults {
+            paths: Vec::new(),
+            sysroot: default_sysroot,
+            format: selection.format.map(|name| closure::BfdOutputFormat {
+                name,
+                endian: selection.endian,
+            }),
+        });
+    }
+    query.extend(selection.script_options.into_iter().map(OsString::from));
     if let Some(emulation) = selection.emulation {
-        command.arg("-m").arg(emulation);
+        query.extend(["-m".into(), emulation]);
     }
     if let Some(sysroot) = selection.sysroot {
-        let sysroot = if sysroot.is_absolute() {
+        let sysroot = if sysroot.is_absolute() && sysroot != Path::new("/") {
             input.physical(&sysroot)?
         } else {
             sysroot
         };
-        command.arg("--sysroot").arg(sysroot);
+        let mut option = OsString::from("--sysroot=");
+        option.push(sysroot);
+        query.push(option);
     }
     match selection.endian {
         closure::OutputEndian::Default => {}
         closure::OutputEndian::Big => {
-            command.arg("-EB");
+            query.push("-EB".into());
         }
         closure::OutputEndian::Little => {
-            command.arg("-EL");
+            query.push("-EL".into());
         }
     }
-    let output = command.output()?;
+    let output = query_information(linker, cwd, environment, query)?;
     ensure!(output.status.success(), "query GNU ld search directories");
-    let name = if selection.format.is_some() || selection.custom_script {
+    let name = if selection.format.is_some() {
         selection.format
     } else {
         closure::script_output_formats(&output.stdout, selection.endian)?.pop()
     };
-    Ok((
-        closure::default_search_paths(&output.stdout)?,
-        name.map(|name| closure::BfdOutputFormat {
+    Ok(BfdSearchDefaults {
+        paths: closure::default_search_paths(&output.stdout)?,
+        sysroot: default_sysroot,
+        format: name.map(|name| closure::BfdOutputFormat {
             name,
             endian: selection.endian,
         }),
-    ))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires installed GNU ld"]
+    fn installed_bfd_default_script_mode_uses_actual_search_paths() -> Result<()> {
+        let cwd = tempfile::tempdir()?;
+        let linker = which::which("ld")?;
+        let version = Command::new(&linker).arg("--version").output()?;
+        ensure!(
+            version.stdout.starts_with(b"GNU ld"),
+            "test requires GNU ld"
+        );
+        // Compare the actual script, not only its directory list: several
+        // modes can have identical SEARCH_DIR directives on this host.
+        for args in [
+            &["-r"][..],
+            &["-Ur"][..],
+            &["-shared"][..],
+            &["-pie"][..],
+            &["-pie", "--no-pie"][..],
+            &["-n"][..],
+            &["-N", "--no-omagic"][..],
+        ] {
+            let actual = Command::new(&linker)
+                .current_dir(cwd.path())
+                .arg("--verbose")
+                .args(args)
+                .output()?;
+            ensure!(
+                actual.status.success(),
+                "actual script query failed: {args:?}"
+            );
+            let selection =
+                closure::BfdDefaults::from_arguments(args.iter().map(OsString::from).collect())?;
+            let projected = Command::new(&linker)
+                .current_dir(cwd.path())
+                .arg("--verbose")
+                .args(&selection.script_options)
+                .output()?;
+            ensure!(
+                projected.status.success(),
+                "projected script query failed: {args:?}"
+            );
+            assert_eq!(projected.stdout, actual.stdout, "{args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bfd_sysroot_response_preserves_exact_path_bytes() -> Result<()> {
+        assert_eq!(parse_bfd_sysroot(b"")?, None);
+        assert_eq!(parse_bfd_sysroot(b"/\n")?, None);
+        assert_eq!(
+            parse_bfd_sysroot(b"relative/path\n")?,
+            Some("relative/path".into())
+        );
+        let raw = b"/path/with space/line\nbreak/\xff";
+        let output = [raw.as_slice(), b"\n"].concat();
+        assert_eq!(
+            parse_bfd_sysroot(&output)?
+                .context("missing sysroot")?
+                .as_os_str()
+                .as_bytes(),
+            raw
+        );
+        assert!(parse_bfd_sysroot(b"/unterminated").is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed GNU ld"]
+    fn installed_bfd_sysroot_selection_matches_preparser() -> Result<()> {
+        let cwd = tempfile::tempdir()?;
+        let linker = which::which("ld")?;
+        let version = Command::new(&linker).arg("--version").output()?;
+        ensure!(
+            version.stdout.starts_with(b"GNU ld"),
+            "test requires GNU ld"
+        );
+        for (args, expected) in [
+            (
+                &["--sysroot=/tmp", "--sysroot", "/ignored"][..],
+                Some("/tmp"),
+            ),
+            (&["-o", "--sysroot=/operand"][..], Some("/operand")),
+            (&["--sysroot=/first", "--sysroot=/last"][..], Some("/last")),
+            (&["--sysroot=/first", "--sysroot=/"][..], None),
+        ] {
+            let actual = Command::new(&linker)
+                .current_dir(cwd.path())
+                .args(args)
+                .arg("--print-sysroot")
+                .output()?;
+            ensure!(actual.status.success(), "sysroot probe failed");
+            let parsed =
+                closure::BfdDefaults::from_arguments(args.iter().map(OsString::from).collect())?;
+            let parsed = parsed
+                .sysroot
+                .filter(|root| !root.as_os_str().is_empty() && root != Path::new("/"));
+            assert_eq!(parsed, parse_bfd_sysroot(&actual.stdout)?);
+            assert_eq!(parsed.as_deref(), expected.map(Path::new));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bfd_script_directory_trace_preserves_raw_paths_and_absence() -> Result<()> {
+        let absent = Path::new("/tmp/private-probe/absent.ld");
+        let prefix = b"GNU ld test\ncannot find script file /tmp/private-probe/absent.ld\n";
+        assert_eq!(script_probe_directory(prefix, absent)?, None);
+        let output = [
+            prefix.as_slice(),
+            b"cannot find script file /custom path/line\nbreak//tmp/private-probe/absent.ld\n",
+        ]
+        .concat();
+        assert_eq!(
+            script_probe_directory(&output, absent)?,
+            Some(PathBuf::from("/custom path/line\nbreak"))
+        );
+        assert!(script_probe_directory(b"unrelated failure", absent).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed GNU ld and its script directory"]
+    fn installed_bfd_script_search_matches_verbose_open() -> Result<()> {
+        let linker = which::which("ld")?;
+        let version = Command::new(&linker).arg("--version").output()?;
+        ensure!(
+            version.stdout.starts_with(b"GNU ld"),
+            "test requires GNU ld"
+        );
+        let cwd = tempfile::tempdir()?;
+        let environment = std::env::vars_os().collect::<BTreeMap<_, _>>();
+        let query = Arc::new(BfdScriptDirectory::new(
+            linker.clone(),
+            cwd.path().to_owned(),
+            environment.clone(),
+            crate::dist::PathTransformer::new(),
+        ));
+        let Some(directory) = query.directory()? else {
+            // Some installations provide internal scripts only.
+            return Ok(());
+        };
+        let script = std::fs::read_dir(directory.join("ldscripts"))?
+            .filter_map(std::result::Result::ok)
+            .find(|entry| entry.path().extension().is_some_and(|ext| ext == "x"))
+            .context("no installed default script")?
+            .path();
+        let name = script.strip_prefix(directory)?;
+        let result = Command::new(linker)
+            .current_dir(cwd.path())
+            .env_clear()
+            .envs(environment)
+            .env("LC_ALL", "C")
+            .arg("--verbose")
+            .arg("-T")
+            .arg(name)
+            .output()?;
+        let expected = [
+            b"opened script file ".as_slice(),
+            script.as_os_str().as_bytes(),
+            b"\n",
+        ]
+        .concat();
+        assert!(memchr::memmem::find(&result.stdout, &expected).is_some());
+        // The resolver must actually select the same path; an earlier
+        // working-directory script must take precedence over this query.
+        let args = ["-T".into(), name.as_os_str().to_owned()];
+        let discover = || {
+            closure::LinkClosure::discover(
+                &args,
+                cwd.path(),
+                closure::LinkerSearch {
+                    bfd: true,
+                    script_directory: Some(Arc::clone(&query)),
+                    ..closure::LinkerSearch::default()
+                },
+                &|path| Ok(path.to_owned()),
+                &|_| false,
+            )
+        };
+        assert!(discover()?.files.contains(&script));
+        let local = cwd.path().join(name);
+        std::fs::create_dir_all(local.parent().context("script fixture has no parent")?)?;
+        std::fs::write(&local, b"/* local script */")?;
+        let observed = discover()?;
+        assert!(observed.files.contains(&local));
+        assert!(!observed.files.contains(&script));
+        Ok(())
+    }
+
+    #[test]
+    fn coff_environment_expands_with_original_argv_policy() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let cwd = scratch.path().canonicalize()?;
+        let transformer = crate::dist::PathTransformer::new();
+        let input = LinkInputs::new(
+            PathBuf::from("rust-lld"),
+            cwd.clone(),
+            Vec::new(),
+            &transformer,
+        );
+        let capture = CapturedInvocation {
+            arguments: ["-flavor", "link", "@original.rsp", "--rsp-quoting=posix"]
+                .map(OsString::from)
+                .to_vec(),
+            cwd: cwd.clone(),
+            environment: BTreeMap::from([
+                ("_LINK_".into(), "/pdb:first.pdb".into()),
+                (
+                    "LINK".into(),
+                    r#"/pdb:"second name.pdb" @"ambient options.rsp""#.into(),
+                ),
+            ]),
+            responses: BTreeMap::from([(2, b"/lldignoreenv '/out:original name.exe'".to_vec())]),
+            existing_paths: BTreeMap::new(),
+        };
+        std::fs::write(cwd.join("ambient options.rsp"), b"'/libpath:ambient libs'")?;
+        let mut files = BTreeMap::new();
+        let expanded = prepare_linker_responses(
+            &input,
+            &capture,
+            b"LLD 23.1.5",
+            true,
+            capture.arguments.clone(),
+            &mut files,
+            &mut ResponseBudget::default(),
+        )?;
+        assert_eq!(
+            expanded,
+            [
+                "-flavor",
+                "link",
+                "/pdb:first.pdb",
+                "/pdb:second name.pdb",
+                "/libpath:ambient libs",
+                "/lldignoreenv",
+                "/out:original name.exe",
+                "--rsp-quoting=posix",
+            ]
+        );
+        assert_eq!(files[&cwd.join("original.rsp")], capture.responses[&2]);
+        assert_eq!(
+            files[&cwd.join("ambient options.rsp")],
+            b"'/libpath:ambient libs'"
+        );
+        let mut ignored = capture.arguments.clone();
+        ignored.push("/LLDIGNOREENV".into());
+        let mut files = BTreeMap::new();
+        let expanded = prepare_linker_responses(
+            &input,
+            &capture,
+            b"LLD 23.1.5",
+            true,
+            ignored,
+            &mut files,
+            &mut ResponseBudget::default(),
+        )?;
+        assert_eq!(
+            expanded,
+            [
+                "-flavor",
+                "link",
+                "/lldignoreenv",
+                "/out:original name.exe",
+                "--rsp-quoting=posix",
+                "/LLDIGNOREENV"
+            ]
+        );
+        assert_eq!(files.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn coff_grammar_follows_the_selected_linker_not_the_host() {

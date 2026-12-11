@@ -4644,32 +4644,24 @@ impl CToolchainPackager {
                 false,
             );
             arguments.push(argument);
-            // Execute the same reduced lookup with or without a memo. The
-            // witness still validates selected and absent search candidates.
-            if let Some(memo) = super::preparation::probe_memo() {
-                return memo.run_sync(&super::probe_memo::Invocation::new(
-                    &self.executable,
-                    &self.cwd,
-                    &environment,
-                    arguments,
-                    None,
-                ));
-            }
-            return Ok(process::Command::new(&self.executable)
-                .args(arguments)
-                .current_dir(&self.cwd)
-                .env_clear()
-                .envs(environment)
-                .output()?);
+            return super::native_query::run_sync(
+                &self.executable,
+                &self.cwd,
+                environment,
+                arguments,
+                super::native_query::Reuse::Verified,
+            );
         }
 
-        Ok(process::Command::new(&self.executable)
-            .args(&self.driver_args)
-            .arg(argument)
-            .current_dir(&self.cwd)
-            .env_clear()
-            .envs(self.env_vars.iter().cloned())
-            .output()?)
+        let mut arguments = self.driver_args.clone();
+        arguments.push(argument);
+        super::native_query::run_sync(
+            &self.executable,
+            &self.cwd,
+            self.env_vars.iter().cloned(),
+            arguments,
+            super::native_query::Reuse::CaptureOnly,
+        )
     }
 
     fn named_tool(

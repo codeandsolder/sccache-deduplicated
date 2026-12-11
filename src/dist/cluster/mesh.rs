@@ -1,10 +1,11 @@
-#![cfg(feature = "dist-server")]
 //! Scheduler-mediated endpoint discovery, direct verified interface-pair links.
 //! Discovery is only a hint: the authenticated duplex connection is the
 //! authority for visibility. Subscriptions are resumed after reconnect.
 use super::{ClusterRoutes, Route};
 use anyhow::Result;
-use sccache_cluster_identity::{PeerCredentials, PeerId, Role};
+#[cfg(feature = "dist-server")]
+use sccache_cluster_identity::PeerCredentials;
+use sccache_cluster_identity::{MeshDialPurpose, PeerId, Role};
 use sccache_peer_identity::RouteSet;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,17 +14,15 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    sync::{Semaphore, watch},
-    task::JoinHandle,
-};
+use tokio::{sync::watch, task::JoinHandle};
 
+#[cfg(feature = "dist-server")]
 const ROSTER_WATCH: u16 = 3;
 #[cfg(feature = "dist-server")]
 const ADVERTISE: u16 = 4;
+#[cfg(feature = "dist-server")]
 const PAGE_SIZE: usize = 128;
 const MAX_CANDIDATES: usize = 16_384;
-static DIALS: Semaphore = Semaphore::const_new(16);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(in crate::dist) struct Advertisement {
@@ -33,18 +32,21 @@ pub(in crate::dist) struct Advertisement {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg(feature = "dist-server")]
 struct Revision {
     incarnation: u64,
     sequence: u64,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
+#[cfg(feature = "dist-server")]
 struct Query {
     since: Option<Revision>,
     after: Option<PeerId>,
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg(feature = "dist-server")]
 struct Page {
     revision: Revision,
     entries: Vec<Advertisement>,
@@ -53,6 +55,7 @@ struct Page {
 
 mod interface_events;
 use interface_events::InterfaceEvents;
+#[cfg(feature = "dist-server")]
 mod topology;
 #[cfg(feature = "dist-server")]
 pub(in crate::dist) use topology::Topology;
@@ -68,34 +71,43 @@ struct Candidate {
     route: Route,
 }
 
-fn local_addresses() -> Vec<IpAddr> {
-    #[cfg(unix)]
-    {
-        use nix::{ifaddrs::getifaddrs, net::if_::InterfaceFlags};
-        let mut addresses = getifaddrs()
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| {
-                if !entry
-                    .flags
-                    .contains(InterfaceFlags::IFF_UP | InterfaceFlags::IFF_RUNNING)
-                {
-                    return None;
-                }
-                let address = entry.address?;
-                address
-                    .as_sockaddr_in()
-                    .map(|addr| IpAddr::V4(addr.ip()))
-                    .or_else(|| address.as_sockaddr_in6().map(|addr| IpAddr::V6(addr.ip())))
-            })
-            .filter(|&ip| RouteSet::eligible(SocketAddr::new(ip, 1)))
-            .collect::<Vec<_>>();
-        addresses.sort_unstable();
-        addresses.dedup();
-        addresses
+#[cfg(unix)]
+fn local_interfaces() -> Result<Vec<sccache_cluster_identity::mesh::MeshInterfaceAddress>> {
+    use nix::{
+        ifaddrs::getifaddrs,
+        net::if_::{InterfaceFlags, if_nametoindex},
+    };
+    use sccache_cluster_identity::mesh::MeshInterfaceAddress;
+    let mut addresses = Vec::new();
+    for entry in getifaddrs()? {
+        if !entry
+            .flags
+            .contains(InterfaceFlags::IFF_UP | InterfaceFlags::IFF_RUNNING)
+        {
+            continue;
+        }
+        let Some(address) = entry.address else {
+            continue;
+        };
+        let Some(address) = address
+            .as_sockaddr_in()
+            .map(|addr| IpAddr::V4(addr.ip()))
+            .or_else(|| address.as_sockaddr_in6().map(|addr| IpAddr::V6(addr.ip())))
+        else {
+            continue;
+        };
+        if RouteSet::eligible(SocketAddr::new(address, 1)) {
+            // If a device disappeared during enumeration, retry the whole
+            // observation rather than publishing an incomplete snapshot.
+            let index = if_nametoindex(entry.interface_name.as_str())?;
+            addresses.push(MeshInterfaceAddress {
+                address,
+                index,
+                name: entry.interface_name,
+            });
+        }
     }
-    #[cfg(not(unix))]
-    Vec::new()
+    Ok(addresses)
 }
 
 fn candidates(local: PeerId, peers: &[Advertisement], sources: &[IpAddr]) -> HashSet<Candidate> {
@@ -137,6 +149,7 @@ fn candidates(local: PeerId, peers: &[Advertisement], sources: &[IpAddr]) -> Has
 async fn maintain_path(
     routes: Arc<ClusterRoutes>,
     candidate: Candidate,
+    purpose: MeshDialPurpose,
     mut interface_changes: watch::Receiver<()>,
 ) {
     let mut delay = Duration::from_millis(100);
@@ -151,13 +164,10 @@ async fn maintain_path(
             ) {
                 return Ok(link);
             }
-            let permit = DIALS.acquire().await?;
-            let result = routes
+            routes
                 .endpoint(candidate.peer, candidate.role, candidate.route)?
-                .mesh_link()
-                .await;
-            drop(permit);
-            result
+                .mesh_link_for(purpose)
+                .await
         }
         .await;
         match connection {
@@ -196,46 +206,141 @@ impl Drop for PathTask {
 async fn maintain(
     routes: Arc<ClusterRoutes>,
     mut roster: watch::Receiver<Vec<Advertisement>>,
+    publish_roster: bool,
+    purpose: MeshDialPurpose,
 ) -> Result<()> {
+    #[cfg(not(feature = "dist-server"))]
+    let _ = publish_roster;
     let credential = (routes.current)()?;
     // Keep ownership even when the LRU has no active HTTP client slots.
-    let _mesh = credential.mesh()?;
+    let mesh = credential.mesh()?;
+    #[cfg(not(unix))]
+    let _mesh = mesh;
     let local = credential.id()?;
     let mut tasks: HashMap<Candidate, PathTask> = HashMap::new();
     let mut interfaces = InterfaceEvents::new();
     let (interface_changes, _) = watch::channel(());
+    #[cfg(unix)]
+    let mut sources = Vec::new();
+    #[cfg(not(unix))]
+    let sources = Vec::new();
+    let mut roster_changed = true;
+    let mut peers = Vec::new();
     loop {
-        let desired = candidates(local, &roster.borrow_and_update(), &local_addresses());
+        #[cfg(unix)]
+        let refresh_failed = match mesh.reconcile_local_interfaces(local_interfaces) {
+            Ok(snapshot) => {
+                sources = snapshot;
+                false
+            }
+            Err(error) => {
+                // Enumeration failure is not proof that all interfaces vanished.
+                debug!("mesh local topology enumeration interrupted: {error:#}");
+                true
+            }
+        };
+        #[cfg(not(unix))]
+        let refresh_failed = false;
+        let updated = {
+            let snapshot = roster.borrow_and_update();
+            (roster_changed || snapshot.has_changed()).then(|| snapshot.clone())
+        };
+        roster_changed = false;
+        if let Some(snapshot) = updated {
+            peers = snapshot;
+            #[cfg(feature = "dist-server")]
+            if publish_roster {
+                routes.update_roster_routes(
+                    peers
+                        .iter()
+                        .map(|entry| ((entry.peer, entry.role), entry.routes.clone()))
+                        .collect(),
+                );
+            }
+        }
+        let desired = candidates(local, &peers, &sources);
         tasks.retain(|candidate, task| desired.contains(candidate) && !task.0.is_finished());
         for candidate in desired {
             tasks.entry(candidate).or_insert_with(|| {
                 PathTask(tokio::spawn(maintain_path(
                     Arc::clone(&routes),
                     candidate,
+                    purpose,
                     interface_changes.subscribe(),
                 )))
             });
         }
         tokio::select! {
-            result = roster.changed() => result?,
+            result = roster.changed() => { result?; roster_changed = true; }
             () = interfaces.changed() => { interface_changes.send_replace(()); }
+            () = tokio::time::sleep(Duration::from_secs(1)), if refresh_failed => {}
         }
     }
 }
 
+/// Coalesce all outstanding reliable calls to one peer onto the same
+/// event-driven path maintainer, including clients without a listener.
+pub(in crate::dist) struct Demand {
+    hints: watch::Sender<Vec<Advertisement>>,
+    _task: PathTask,
+}
+
+impl Demand {
+    pub(super) fn new(
+        routes: Arc<ClusterRoutes>,
+        peer: PeerId,
+        role: Role,
+        hints: Option<&RouteSet>,
+    ) -> Result<Self> {
+        let (send, receive) = watch::channel(Vec::new());
+        let demand = Self {
+            hints: send,
+            _task: PathTask(crate::http_client::io_runtime()?.spawn(async move {
+                if let Err(error) = maintain(routes, receive, false, MeshDialPurpose::Active).await
+                {
+                    debug!("reliable peer path maintenance stopped: {error:#}");
+                }
+            })),
+        };
+        if let Some(hints) = hints {
+            demand.update(peer, role, hints, true);
+        }
+        Ok(demand)
+    }
+
+    pub(super) fn update(&self, peer: PeerId, role: Role, hints: &RouteSet, verified: bool) {
+        if hints.valid() {
+            self.hints.send_if_modified(|previous| {
+                if previous
+                    .first()
+                    .is_some_and(|entry| !verified || entry.routes == *hints)
+                {
+                    false
+                } else {
+                    *previous = vec![Advertisement {
+                        peer,
+                        role,
+                        routes: hints.clone(),
+                    }];
+                    true
+                }
+            });
+        }
+    }
+}
+
+#[cfg(feature = "dist-server")]
 fn scheduler_routes(routes: &ClusterRoutes, peer: &PeerCredentials) -> RouteSet {
     let primary = peer.scheduler_address();
     routes
-        .roster_routes()
-        .and_then(|roster| {
-            roster
-                .borrow()
-                .as_ref()
-                .map(|advertisement| RouteSet::new(primary, advertisement.iter()))
-        })
-        .unwrap_or_else(|| RouteSet::new(primary, []))
+        .advertised_routes(peer.scheduler_id(), Role::Scheduler)
+        .map_or_else(
+            || RouteSet::new(primary, []),
+            |advertisement| RouteSet::new(primary, advertisement.iter()),
+        )
 }
 
+#[cfg(feature = "dist-server")]
 async fn read_roster(
     routes: &ClusterRoutes,
     peer: &PeerCredentials,
@@ -279,13 +384,13 @@ async fn read_roster(
                     after: page.next,
                 };
                 if query.after.is_none() {
-                    let scheduler = entries
-                        .iter()
-                        .find(|entry| {
-                            entry.peer == peer.scheduler_id() && entry.role == Role::Scheduler
-                        })
-                        .ok_or_else(|| anyhow::anyhow!("mesh roster lacks scheduler endpoints"))?;
-                    routes.update_roster_routes(scheduler.routes.clone());
+                    anyhow::ensure!(
+                        entries.windows(2).all(|pair| pair[0].peer < pair[1].peer)
+                            && entries.iter().any(|entry| {
+                                entry.peer == peer.scheduler_id() && entry.role == Role::Scheduler
+                            }),
+                        "invalid mesh roster membership"
+                    );
                     since = query.since;
                     output.send_if_modified(|previous| {
                         if *previous == entries {
@@ -312,10 +417,12 @@ async fn read_roster(
 }
 
 /// A process-owned outbound membership task. It is not scoped to a compile.
+#[cfg(feature = "dist-server")]
 pub(in crate::dist) struct Membership {
     _task: PathTask,
 }
 
+#[cfg(feature = "dist-server")]
 impl Membership {
     #[cfg(feature = "dist-server")]
     pub(in crate::dist) fn scheduler(
@@ -326,10 +433,11 @@ impl Membership {
         let credential = (routes.current)()?;
         let scheduler = credential.id()?;
         let mesh = credential.mesh()?;
+        routes.enable_roster_routes();
         Ok(Self {
             _task: PathTask(crate::http_client::io_runtime()?.spawn(async move {
                 let result = tokio::select! {
-                    result = maintain(routes, roster.subscribe()) => result,
+                    result = maintain(routes, roster.subscribe(), true, MeshDialPurpose::Background) => result,
                     result = roster.watch_connections(&mesh) => result,
                     result = async {
                         let mut interfaces = InterfaceEvents::new();
@@ -357,7 +465,7 @@ pub(in crate::dist) async fn worker(
     let _topology = topology::register(&peer.current()?.mesh()?)?;
     tokio::select! {
         result = read_roster(&routes, &peer, &send) => result,
-        result = maintain(Arc::clone(&routes), receive) => result,
+        result = maintain(Arc::clone(&routes), receive, true, MeshDialPurpose::Background) => result,
         result = publish(&routes, &peer, advertise) => result,
     }
 }

@@ -51,7 +51,8 @@ offline_required=0
 offline_approval=
 NATIVE_BUNDLE_ROOT="${SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT:-}"
 EXPECTED_RUST_TOOLCHAIN="${SCCACHE_AUTOUPDATE_EXPECTED_RUST_TOOLCHAIN:-nightly-2026-11-20}"
-EXPECTED_ROLLOUT_EPOCH="${SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH:-7}"
+# The existing root-owned setting is now only the initial enrollment generation.
+EXPECTED_ROLLOUT_EPOCH="${SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH:-}"
 SMOKE_RUSTC="${SCCACHE_AUTOUPDATE_SMOKE_RUSTC:-/opt/toolchains/rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/bin/rustc}"
 VERIFY_DIST_SMOKE="${SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE:-0}"
 REQUIRED_CAPABILITIES="${SCCACHE_AUTOUPDATE_REQUIRED_CAPABILITIES:-peer,direct-metrics}"
@@ -284,7 +285,7 @@ case "${1:-}" in
         [[ -z "$selected_tag" || "$selected_tag" =~ ^[a-zA-Z0-9._-]+$ ]] || exit 2
         protocol_transition=${5:-}
         if [[ -n "$protocol_transition" ]]; then
-            [[ "$selected_tag" =~ ^sccache-ci-[a-f0-9]{40}$ && "$protocol_transition" =~ ^[1-9][0-9]*:[1-9][0-9]*$ && "${protocol_transition%:*}" != "${protocol_transition#*:}" ]] || exit 2
+            [[ "$selected_tag" =~ ^sccache-ci-[a-f0-9]{40}$ && "$protocol_transition" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || exit 2
         fi
         # Reserve stdout for the transaction protocol; diagnostics go to stderr.
         exec 3>&1 1>&2
@@ -379,11 +380,11 @@ participant_prepare() {
     fi
     local watchdog_active=0
     if systemctl is-active --quiet sccache-dist-worker-watchdog.timer; then watchdog_active=1; fi
-    jq -n --arg protocol_transition "$protocol_transition" --argjson watchdog_active "$watchdog_active" --arg snapshot "$snapshot" --arg candidate "$candidate_sha" --arg original "$live_sha" \
+    jq -n --arg protocol_transition "$protocol_transition" --arg old_epoch "$old_epoch" --arg rollout_epoch "$rollout_epoch" --arg old_contract "$old_contract" --arg migration_contract "$migration_contract" --argjson watchdog_active "$watchdog_active" --arg snapshot "$snapshot" --arg candidate "$candidate_sha" --arg original "$live_sha" \
         --arg target "$source_sha" --arg active "$(printf '%s\n' "${active[@]}")" \
         --arg configs "$configs" --arg staged "$staged" --argjson changed "$changed" \
         --argjson node "$node_mode" --argjson topology "$topology" \
-        '{protocol_transition:$protocol_transition,watchdog_active:$watchdog_active,snapshot:$snapshot,candidate:$candidate,original:$original,target:$target,changed:$changed,node:$node,topology:$topology,
+        '{protocol_transition:$protocol_transition,old_epoch:$old_epoch,rollout_epoch:$rollout_epoch,old_contract:$old_contract,migration_contract:$migration_contract,watchdog_active:$watchdog_active,snapshot:$snapshot,candidate:$candidate,original:$original,target:$target,changed:$changed,node:$node,topology:$topology,
           active:($active|split("\n")|map(select(length>0))),configs:($configs|split("\n")|map(select(length>0))),
           staged:($staged|split("\n")|map(select(length>0)))}' | durable_text "$participant_dir/plan.json"
     participant_phase prepared
@@ -436,7 +437,7 @@ participant_join() {
        "$(stat -c '%u:%a' "$UPDATE_STATE")" == 0:644 &&
        $(<"$UPDATE_STATE") =~ ^ready\ [a-zA-Z0-9._-]+$ &&
        ! -e "$DRAIN" ]] || return 75
-    phase_send "READY $source_sha $update"
+    phase_send "READY $source_sha $update $old_epoch $rollout_epoch $old_contract $migration_contract"
     phase_expect CLOSE 900 || return 75
     if ! acquire_client_drain; then phase_send REFUSED; return 75; fi
     participant_locked=1
@@ -663,6 +664,109 @@ replace_peer_config() (
 )
 
 
+# Protocol 22 replaced separate worker/client enrollment with node identities.
+# Derive paths from candidate-validated configurations, not a second TOML parser.
+# Capture the registry only after the fleet-wide STOP barrier; the running
+# predecessor can still enroll or revoke peers during preparation.
+prepare_enrollment_migration() {
+    local snapshot=$1 role config directory kind
+    (( current_dist_protocol < 22 && dist_protocol >= 22 )) || return 0
+    [[ -n "$protocol_transition" && -n "$fleet_role" ]] || return 1
+    local -a roles=()
+    if systemctl is-active --quiet "$SCHEDULER_SERVICE"; then roles+=(scheduler); fi
+    if (( node_mode )); then
+        roles+=(node)
+    elif systemctl is-active --quiet "$LOCAL_SERVICE"; then
+        echo 'sccache-release-update: convert the submission daemon to a node before enrollment migration' >&2
+        return 1
+    elif systemctl is-active --quiet "$DIST_SERVICE"; then
+        roles+=(worker)
+    fi
+    install -d -m 0700 "$snapshot/enrollment"
+    for role in "${roles[@]}"; do
+        config="${staged_configs[$role]:-${peer_config_paths[$role]}}"
+        # Staged filenames have random extensions; use the validated copy
+        # rather than changing the candidate parser's expected config format.
+        if [[ -v 'staged_configs[$role]' ]]; then config="$snapshot/$role.conf.new"; fi
+        directory=$("$release_dir/sccache" --peer enrollment-directory --role "$role" --config "$config") || return
+        [[ "$directory" == /* && "$directory" != *$'\n'* && -d "$directory" ]] || return 1
+        directory=$(realpath -e -- "$directory") || return
+        [[ -f "$directory/key.pem" && ! -L "$directory/key.pem" ]] || return 1
+        if [[ "$role" == scheduler ]]; then
+            kind=registry
+            [[ -f "$directory/registry.bin" && ! -L "$directory/registry.bin" ]] || return 1
+        else
+            kind=leaf
+            [[ ! -L "$directory/leaf.der" && ( ! -e "$directory/leaf.der" || -f "$directory/leaf.der" ) ]] || return 1
+        fi
+        printf '%s\n' "$directory" | durable_text "$snapshot/enrollment/$kind-directory" || return
+    done
+}
+
+snapshot_enrollment() {
+    local snapshot="$1/enrollment" kind directory name
+    [[ -d "$snapshot" ]] || return 0
+    [[ -n "$protocol_transition" && $(<"$protocol_fence") == "$transaction" ]] || return 1
+    [[ ! -e "$snapshot/snapshot-ready" ]] || return 1
+    for kind in registry leaf; do
+        [[ -f "$snapshot/$kind-directory" ]] || continue
+        directory=$(<"$snapshot/$kind-directory")
+        if [[ "$kind" == registry ]]; then name=registry.bin; else name=leaf.der; fi
+        [[ ! -L "$directory/$name" ]] || return 1
+        if [[ -e "$directory/$name" ]]; then
+            [[ -f "$directory/$name" ]] || return 1
+            cp -a -- "$directory/$name" "$snapshot/$name" || return
+            sync "$snapshot/$name" || return
+        elif [[ "$kind" == registry ]]; then
+            return 1
+        fi
+    done
+    # Nothing live is modified before this durable marker. Recovery from a
+    # partial snapshot therefore never restores an incomplete preimage.
+    printf 'ready\n' | durable_text "$snapshot/snapshot-ready"
+}
+
+migrate_enrollment_snapshot() {
+    local snapshot="$1/enrollment" directory staged
+    [[ -d "$snapshot" ]] || return 0
+    snapshot_enrollment "$1" || return
+    if [[ -f "$snapshot/registry-directory" ]]; then
+        directory=$(<"$snapshot/registry-directory")
+        staged="$snapshot/candidate"
+        install -d -m 0700 "$staged" || return
+        cp -a -- "$snapshot/registry.bin" "$staged/registry.bin" || return
+        "$release_dir/sccache" --peer cluster-migrate-registry --directory "$staged" || return
+        # The migration ran as the updater, while the actual scheduler
+        # may be an unprivileged user. Preserve the predecessor's ownership.
+        chown --reference="$snapshot/registry.bin" "$staged/registry.bin" || return
+        chmod --reference="$snapshot/registry.bin" "$staged/registry.bin" || return
+        replace_peer_config "$staged/registry.bin" "$directory/registry.bin" || return
+    fi
+    if [[ -f "$snapshot/leaf-directory" ]]; then
+        directory=$(<"$snapshot/leaf-directory")
+        rm -f -- "$directory/leaf.der" || return
+        sync "$directory" || return
+    fi
+}
+
+restore_enrollment_snapshot() {
+    local snapshot="$1/enrollment" kind directory name
+    [[ -f "$snapshot/snapshot-ready" ]] || return 0
+    for kind in registry leaf; do
+        [[ -f "$snapshot/$kind-directory" ]] || continue
+        directory=$(<"$snapshot/$kind-directory")
+        if [[ "$kind" == registry ]]; then name=registry.bin; else name=leaf.der; fi
+        if [[ -f "$snapshot/$name" ]]; then
+            replace_peer_config "$snapshot/$name" "$directory/$name" || return
+        elif [[ "$kind" == leaf ]]; then
+            rm -f -- "$directory/$name" || return
+            sync "$directory" || return
+        else
+            return 1
+        fi
+    done
+}
+
 # Same-release topology recovery uses the same durable decision as binary
 # updates. Neither decision may restart the scheduler or replace its ELF.
 recover_node_topology() {
@@ -709,7 +813,7 @@ recover_node_topology() {
 recover_participant() {
     local phase marker plan snapshot unit role destination expected receipt staged
     local -a active=()
-    local -A config_paths=([scheduler]="$SCHEDULER_SERVICE_CONFIG" [worker]="$WORKER_SERVICE_CONFIG")
+    local -A config_paths=([scheduler]="$SCHEDULER_SERVICE_CONFIG" [worker]="$WORKER_SERVICE_CONFIG" [node]="$NODE_SERVICE_CONFIG")
     marker=$(<"$UPDATE_STATE")
     if [[ ! -f "$participant_dir/phase" ]]; then
         # A participant that never completed preparation could not close.
@@ -785,7 +889,8 @@ recover_participant() {
         [[ "$phase" == activated || "$phase" == committed ]] || return 1
         expected=$(jq -er .candidate "$plan")
         receipt=$(jq -er .target "$plan")
-        [[ $(state_read source_sha) == "$receipt" && $(state_read binary_sha256) == "$expected" ]] || return 1
+        [[ $(state_read source_sha) == "$receipt" && $(state_read binary_sha256) == "$expected" &&
+           $(state_read rollout_epoch) == "$(jq -er .rollout_epoch "$plan")" ]] || return 1
     else
         expected=$(jq -er .original "$plan")
         if [[ -n "$protocol_transition" && "$phase" != rollback-stopped && "$phase" != rolled_back ]]; then
@@ -816,6 +921,7 @@ recover_participant() {
                 destination=${config_paths[$role]}
                 replace_peer_config "$snapshot/$role.conf" "$destination" || return 1
             done < <(jq -r '.configs[]' "$plan")
+            restore_enrollment_snapshot "$snapshot" || return 1
             # Embedded dashboard updates never modify the retired external
             # asset tree or symlink. Restoring the original scheduler config
             # and binary restores the original dashboard as well.
@@ -1038,7 +1144,6 @@ rust_toolchain="$(sed -n 's/^rust_toolchain=//p' "$release_dir/build.txt")"
 rustflags="$(sed -n 's/^rustflags=//p' "$release_dir/build.txt")"
 features="$(sed -n 's/^features=//p' "$release_dir/build.txt")"
 dist_protocol="$(sed -n 's/^dist_protocol=//p' "$release_dir/build.txt")"
-rollout_epoch="$(sed -n 's/^rollout_epoch=//p' "$release_dir/build.txt")"
 declared_capabilities="$(sed -n 's/^capabilities=//p' "$release_dir/build.txt")"
 dashboard_generation="$(sed -n 's/^dashboard_generation=//p' "$release_dir/build.txt")"
 [[ "$dashboard_generation" =~ ^sccache-dashboard-generation-v1:[0-9a-f]{64}$ ]] || {
@@ -1070,12 +1175,10 @@ tag_sha="${tag#"$TAG_PREFIX"}"
     echo "sccache-release-update: invalid distributed protocol version: $dist_protocol" >&2
     exit 1
 }
-[[ "$rollout_epoch" =~ ^[1-9][0-9]*$ ]] || {
-    echo "sccache-release-update: invalid or missing rollout epoch: ${rollout_epoch:-missing}" >&2
-    exit 1
-}
-[[ "$rollout_epoch" == "$EXPECTED_ROLLOUT_EPOCH" ]] || {
-    echo "sccache-release-update: rollout epoch $rollout_epoch does not match host epoch $EXPECTED_ROLLOUT_EPOCH; coordinated migration required" >&2
+# Immutable bundle metadata describes compatibility, not a deployment
+# generation. The generation is allocated against the installed receipt.
+"$native_metadata" validate-source "$release_dir/build.txt" || {
+    echo 'sccache-release-update: invalid source compatibility metadata' >&2
     exit 1
 }
 
@@ -1183,13 +1286,18 @@ live_sha=""
 echo "release=$tag source_sha=$source_sha published_at=$published_at"
 echo "candidate_sha256=$candidate_sha live_sha256=${live_sha:-missing}"
 
-record_full_state() {
-    "$native_metadata" state-publish "$STATE_DIR" "$release_dir" "$tag" "$published_at" "$candidate_sha"
-}
-
+# Integrity-only checks never allocate a generation or authorize a cutover.
 if [[ "$MODE" == check ]]; then
     exit 0
 fi
+
+transition_epochs=$("$native_metadata" deployment-transition "$state_file" "$release_dir/build.txt" \
+    "$live_sha" "$protocol_transition" "$EXPECTED_ROLLOUT_EPOCH") || exit 1
+read -r old_epoch rollout_epoch old_contract migration_contract <<< "$transition_epochs"
+
+record_full_state() {
+    "$native_metadata" state-publish "$STATE_DIR" "$release_dir" "$tag" "$published_at" "$candidate_sha" "$rollout_epoch"
+}
 
 local_dist_status_value() {
     local field="$1"
@@ -1240,6 +1348,8 @@ print(sum(int(v) for v in d.get("dist_compiles",{}).values()))'
 # The unified node replaces the primary local service, not the scheduler.
 # Validate its exact configuration against the candidate before admission is
 # drained or any service is stopped. Never start the old worker alongside it.
+node_migration=""
+node_config_hash=""
 local_exec_start="$(systemctl show -p ExecStart --value "$LOCAL_SERVICE" 2>/dev/null || true)"
 if [[ "$local_exec_start" == *"argv[]=$LIVE --peer node "* ]]; then
     node_mode=1
@@ -1255,7 +1365,26 @@ if [[ "$local_exec_start" == *"argv[]=$LIVE --peer node "* ]]; then
         echo "sccache-release-update: unexpected node service configuration" >&2
         exit 1
     }
-    node_capabilities="$("$release_dir/sccache" --peer validate-node-config --config "$NODE_SERVICE_CONFIG")"
+    node_config_hash=$(sha256_file "$NODE_SERVICE_CONFIG")
+    if ! node_capabilities=$("$release_dir/sccache" --peer validate-node-config --config "$NODE_SERVICE_CONFIG" 2>/dev/null); then
+        # The candidate owns schema migration. Validate its generated
+        # configuration without replacing the live predecessor's identity.
+        node_migration=$("$release_dir/sccache" --peer migrate-node-config --config "$NODE_SERVICE_CONFIG")
+        [[ -n "$node_migration" ]] || {
+            echo 'sccache-release-update: candidate rejected node configuration' >&2
+            exit 1
+        }
+        node_capabilities=$(
+            temporary=$(mktemp --suffix=.toml "$STATE_DIR/.node-preflight.XXXXXXXX")
+            trap 'rm -f -- "$temporary"' EXIT
+            printf '%s\n' "$node_migration" > "$temporary"
+            "$release_dir/sccache" --peer validate-node-config --config "$temporary"
+        )
+    fi
+    [[ $(sha256_file "$NODE_SERVICE_CONFIG") == "$node_config_hash" ]] || {
+        echo 'sccache-release-update: node configuration changed during preflight' >&2
+        exit 1
+    }
     case "$node_capabilities" in
         'submission=true worker=true') node_has_worker=1 ;;
         'submission=true worker=false') ;;
@@ -1327,7 +1456,7 @@ activate_node_topology() {
 if [[ "$candidate_sha" == "$live_sha" ]] &&
    "$LIVE" --peer verify-dashboard >/dev/null && managed_processes_match "$candidate_sha"; then
     [[ -z "$protocol_transition" ]] || exit 75
-    [[ "$MODE" != apply ]] || record_full_state
+    [[ "$MODE" != apply || -n "$fleet_role" ]] || record_full_state
     if [[ -n "$NODE_TRACE_SOURCE" ]] && (( ! node_mode )); then
         if [[ "$MODE" == plan ]]; then
             echo 'plan node_topology_required=1'
@@ -1382,22 +1511,8 @@ fi
 if (( ${#ACTIVE_DIST_SERVICES[@]} > 0 || node_has_worker )); then
     dist_was_active=1
 fi
-# An empty queue does not make an incompatible wire version safe. Refuse an
-# uncoordinated transition even if the local worker has already been stopped.
-if [[ -n "$protocol_transition" ]]; then
-    old_epoch=$(jq -er .build "$state_file" | sed -n 's/^rollout_epoch=//p')
-    old_cache=$(jq -er .build "$state_file" | sed -n 's/^cache_epoch=//p')
-    new_cache=$(sed -n 's/^cache_epoch=//p' "$release_dir/build.txt")
-    [[ "$current_dist_protocol:$dist_protocol" == "$protocol_transition" &&
-       "$old_epoch" =~ ^[1-9][0-9]*$ && "$old_epoch" -lt "$rollout_epoch" &&
-       "$old_cache" =~ ^[1-9][0-9]*$ && "$old_cache" == "$new_cache" ]] || {
-        echo 'sccache-release-update: protocol transition requires exact old/new wire versions, newer rollout epoch and unchanged cache epoch' >&2
-        exit 1
-    }
-elif [[ -x "$LIVE" && "$current_dist_protocol" != "$dist_protocol" ]]; then
-    echo "sccache-release-update: installed protocol ${current_dist_protocol:-unknown} != candidate $dist_protocol; coordinated migration required" >&2
-    exit 1
-fi
+# Compatibility and the allocated generation were verified against the
+# exact installed receipt before any preparation or service mutation.
 
 if [[ "$MODE" == plan ]]; then
     printf 'plan update_required=1 dist_was_active=%d current_dist_protocol=%s candidate_dist_protocol=%s\n' \
@@ -1475,6 +1590,7 @@ trap 'rc=$?; rm -rf -- "$backup_dir"; exit "$rc"' EXIT
 declare -A peer_config_paths=(
     [scheduler]="$SCHEDULER_SERVICE_CONFIG"
     [worker]="$WORKER_SERVICE_CONFIG"
+    [node]="$NODE_SERVICE_CONFIG"
 )
 # Only migrate configurations consumed by the unified executable. Some
 # client-only hosts retain stopped, pre-native standalone peer services.
@@ -1483,6 +1599,14 @@ declare -A peer_config_commands=([scheduler]=scheduler [worker]=server)
 prepared_configs=()
 touched_configs=()
 declare -A staged_configs=()
+
+if (( node_mode )) && [[ -n "$node_migration" ]]; then
+    cp -a -- "$NODE_SERVICE_CONFIG" "$backup_dir/node.conf"
+    [[ $(sha256_file "$backup_dir/node.conf") == "$node_config_hash" ]]
+    cp -a -- "$backup_dir/node.conf" "$backup_dir/node.conf.new"
+    printf '%s\n' "$node_migration" > "$backup_dir/node.conf.new"
+    prepared_configs+=(node)
+fi
 
 for role in scheduler worker; do
     if [[ "$role" == worker ]] && (( node_mode )); then continue; fi
@@ -1653,8 +1777,11 @@ for role in "${prepared_configs[@]}"; do
     cp -aT -- "$backup_dir/$role.conf.new" "$temporary"
     sync "$temporary"
 done
+if [[ -n "$current_dist_protocol" ]]; then
+    prepare_enrollment_migration "$backup_dir"
+fi
 mkdir "$backup_dir/candidate-state"
-"$native_metadata" state-publish "$backup_dir/candidate-state" "$release_dir" "$tag" "$published_at" "$candidate_sha"
+"$native_metadata" state-publish "$backup_dir/candidate-state" "$release_dir" "$tag" "$published_at" "$candidate_sha" "$rollout_epoch"
 if [[ -n "$fleet_role" ]]; then
     participant_prepare 1 "$backup_dir"
     participant_join 1
@@ -1688,6 +1815,7 @@ if [[ -z "$protocol_transition" ]]; then
     fi
     interrupt_service "$LOCAL_SERVICE"
 fi
+migrate_enrollment_snapshot "$backup_dir"
 for role in "${prepared_configs[@]}"; do
     # Refuse to overwrite any concurrent operator edit.
     config_path="${peer_config_paths[$role]}"

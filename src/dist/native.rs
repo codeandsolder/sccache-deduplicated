@@ -14,8 +14,8 @@ use crate::build_runtime::{
     ActionMode, BlobEncoding, BlobRef, ContentId, ExecutionSpec, ResultManifest, TreeId,
     TreeManifest, copy_verified,
     wire::{
-        InputDemand, InputPoll, NativeAdmission, NativeStatus, RoutedTreeOffer, ScheduleReply,
-        Ticket, TreeRead,
+        ActionLifecycle, InputDemand, InputPoll, NativeAdmission, NativeStatus, RoutedTreeOffer,
+        ScheduleReply, Ticket, TreeRead,
     },
 };
 use crate::dist::JobId;
@@ -23,6 +23,7 @@ use crate::dist::JobId;
 pub(crate) mod action;
 pub(in crate::dist) mod admission;
 mod batch;
+pub(crate) mod failure;
 #[cfg(any(
     feature = "dist-server",
     all(target_os = "linux", feature = "native-store")
@@ -70,13 +71,10 @@ impl Drop for TreeReadGuard {
         if let Ok(runtime) = crate::http_client::io_runtime() {
             runtime.spawn(async move {
                 if let Err(error) = client
-                    .cleanup_control_async::<_, ()>(
-                        "close",
-                        &CloseRequest {
-                            ticket,
-                            delivery: None,
-                        },
-                    )
+                    .cleanup_lifecycle_async(ActionLifecycle::Close {
+                        ticket,
+                        delivery: None,
+                    })
                     .await
                 {
                     debug!("native tree ticket cleanup failed: {error:#}");
@@ -154,13 +152,7 @@ where
     F: FnMut() -> Fut + Send,
     Fut: std::future::Future<Output = Result<T>> + Send,
 {
-    retry_native(timeout, attempt, |error| {
-        error.is::<crate::build_runtime::NativeServiceBusy>()
-            || error
-                .downcast_ref::<wreq::Error>()
-                .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
-    })
-    .await
+    retry_native(timeout, attempt, retryable_busy_error).await
 }
 
 /// Replay only operations whose scheduler-side effects are idempotent.
@@ -237,12 +229,6 @@ pub(super) struct RetainRequest {
     pub group: Ticket,
     pub action: Ticket,
     pub result: crate::build_runtime::ResultId,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct CloseRequest {
-    pub ticket: Ticket,
-    pub delivery: Option<crate::build_runtime::wire::ClientDeliveryObservation>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -447,31 +433,34 @@ impl NativeCacheClient {
         }
     }
 
-    fn cleanup_control<T: Serialize + Sync, R: DeserializeOwned>(
-        &self,
-        operation: &str,
-        value: &T,
-    ) -> Result<R> {
+    async fn lifecycle_until(&self, operation: ActionLifecycle, timeout: Duration) -> Result<()> {
+        let timeout = self.action_timeout(timeout.min(self.timeout))?;
+        self.action_wait(retry_busy(timeout, || {
+            self.lifecycle_control(operation, timeout)
+        }))
+        .await
+    }
+
+    fn lifecycle(&self, operation: ActionLifecycle) -> Result<()> {
+        crate::http_client::io_runtime()?.block_on(self.lifecycle_until(operation, self.timeout))
+    }
+
+    fn cleanup_lifecycle(&self, operation: ActionLifecycle) -> Result<()> {
         let timeout = if self.action.is_some() {
             self.timeout
                 .min(sccache_timing::timeouts().native_cleanup())
         } else {
             self.timeout
         };
-        self.unscoped()
-            .control_with_timeout(operation, value, timeout)
+        crate::http_client::io_runtime()?
+            .block_on(self.unscoped().lifecycle_until(operation, timeout))
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
-    async fn cleanup_control_async<T: Serialize + Sync, R: DeserializeOwned>(
-        &self,
-        operation: &str,
-        value: &T,
-    ) -> Result<R> {
+    async fn cleanup_lifecycle_async(&self, operation: ActionLifecycle) -> Result<()> {
         self.unscoped()
-            .control_with_timeout_async(
+            .lifecycle_until(
                 operation,
-                value,
                 self.timeout
                     .min(sccache_timing::timeouts().native_cleanup()),
             )
@@ -506,22 +495,42 @@ impl NativeCacheClient {
             Role,
             mesh::{decode, encode},
         };
-        let hints = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);
-        let link = self
-            .routes
-            .mesh_link(self.peer.scheduler_id(), Role::Scheduler, &hints)
-            .await?;
-        let bytes = if let Some(known) = known {
-            link.call(paths::MESH_WATCH_INCARNATION, encode(&known)?)
-                .await?
-        } else {
-            tokio::time::timeout(
-                sccache_timing::timeouts().cluster_heartbeat_request(),
-                link.call_control(paths::MESH_OBSERVE_INCARNATION, encode(&())?),
-            )
-            .await??
-        };
-        decode(&bytes)
+        if let Some(known) = known {
+            let hints = sccache_peer_identity::RouteSet::new(
+                self.peer.scheduler_address(),
+                self.cache_routes().iter(),
+            );
+            let link = self
+                .routes
+                .mesh_link(self.peer.scheduler_id(), Role::Scheduler, &hints)
+                .await?;
+            return decode(
+                &link
+                    .call(paths::MESH_WATCH_INCARNATION, encode(&known)?)
+                    .await?,
+            );
+        }
+        // A read-only observation may establish a new session after a remote
+        // incarnation change, but never extend its original time budget.
+        let deadline = transport::RequestDeadline::new(
+            sccache_timing::timeouts().cluster_heartbeat_request(),
+        )?;
+        let client = self.unscoped();
+        let first = client
+            .reliable_scheduler_control(paths::MESH_OBSERVE_INCARNATION, &(), deadline.remaining()?)
+            .await;
+        match first {
+            Err(error) if error.is::<sccache_cluster_identity::mesh::ReliableSessionLost>() => {
+                client
+                    .reliable_scheduler_control(
+                        paths::MESH_OBSERVE_INCARNATION,
+                        &(),
+                        deadline.remaining()?,
+                    )
+                    .await
+            }
+            result => result,
+        }
     }
 
     /// Query scheduler status using the same pinned cluster identity as builds.
@@ -605,11 +614,11 @@ impl NativeCacheClient {
 
     #[cfg(all(test, feature = "dist-server"))]
     pub(super) fn inputs_staged(&self, ticket: Ticket) -> Result<()> {
-        self.control("inputs_staged", &ticket)
+        self.lifecycle(ActionLifecycle::InputsStaged(ticket))
     }
 
     fn input_unavailable(&self, ticket: Ticket, demand: InputDemand) -> Result<()> {
-        self.control("input_unavailable", &(ticket, demand))
+        self.lifecycle(ActionLifecycle::InputUnavailable { ticket, demand })
     }
 
     pub(super) fn complete_input(
@@ -1209,9 +1218,8 @@ impl NativeCacheClient {
             .await?;
         // The returned lease pins content even if the worker followed an
         // existing acquisition instead of producing it itself.
-        let receipt = (ticket, blob);
         retry_input_prefetch(staging, self.timeout, |timeout| {
-            self.control_with_timeout_async::<_, ()>("input_received", &receipt, timeout)
+            self.lifecycle_control(ActionLifecycle::InputReceived { ticket, blob }, timeout)
         })
         .await?;
         Ok(lease)
@@ -1329,7 +1337,13 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error when the scheduler cannot admit the lease.
     pub fn open_retention(&self) -> Result<Ticket> {
-        self.control("retain_open", &())
+        use crate::build_runtime::wire::ReservationControl;
+        let timeout = self.action_timeout(self.timeout)?;
+        crate::http_client::io_runtime()?
+            .block_on(self.action_wait(Box::pin(retry_busy(timeout, || {
+                self.reservation_control(ReservationControl::OpenRetention, timeout)
+            }))))?
+            .context("retention open returned no reservation")
     }
 
     /// Publish a verified immutable early output for an assigned action.
@@ -1430,7 +1444,12 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error if the scheduler rejects the release.
     pub fn close_retention(&self, group: Ticket) -> Result<()> {
-        self.control("retain_close", &group)
+        use crate::build_runtime::wire::ReservationControl;
+        let reply = crate::http_client::io_runtime()?.block_on(
+            self.reservation_control(ReservationControl::CloseRetention(group), self.timeout),
+        )?;
+        ensure!(reply.is_none(), "retention close returned a reservation");
+        Ok(())
     }
 
     /// Download retained content directly from a verified worker source.
@@ -1446,7 +1465,7 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error for expired or unauthorized tickets.
     pub fn fail(&self, ticket: Ticket) -> Result<()> {
-        self.control("fail", &ticket)
+        self.lifecycle(ActionLifecycle::Fail(ticket))
     }
 
     fn with_renewal<T>(
@@ -1495,13 +1514,10 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error if the ticket cannot be closed.
     pub fn close(&self, ticket: Ticket) -> Result<()> {
-        self.cleanup_control(
-            "close",
-            &CloseRequest {
-                ticket,
-                delivery: None,
-            },
-        )
+        self.cleanup_lifecycle(ActionLifecycle::Close {
+            ticket,
+            delivery: None,
+        })
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
@@ -1510,13 +1526,10 @@ impl NativeCacheClient {
         ticket: Ticket,
         delivery: crate::build_runtime::wire::ClientDeliveryObservation,
     ) -> Result<()> {
-        self.cleanup_control(
-            "close",
-            &CloseRequest {
-                ticket,
-                delivery: Some(delivery),
-            },
-        )
+        self.cleanup_lifecycle(ActionLifecycle::Close {
+            ticket,
+            delivery: Some(delivery),
+        })
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -1559,7 +1572,7 @@ fn reset_file(mut file: &File) -> Result<()> {
     Ok(())
 }
 
-fn interrupted_http(error: &wreq::Error) -> bool {
+pub(super) fn interrupted_http(error: &wreq::Error) -> bool {
     // Wreq's body stream reports truncated HTTP responses as decode errors.
     // Complete invalid metadata messages are decoded separately and are fatal.
     error.is_timeout()
@@ -1573,46 +1586,31 @@ fn interrupted_http(error: &wreq::Error) -> bool {
 /// request is not evidence that the lease was released.
 #[must_use = "revoked leases must not be retried as transport errors"]
 pub fn lease_revoked(error: &anyhow::Error) -> bool {
-    use crate::build_runtime::{NativeLeaseRejected, wire::LeaseRenewalFailure};
-    error.downcast_ref::<LeaseRenewalFailure>() == Some(&LeaseRenewalFailure::Expired)
-        || error.downcast_ref::<NativeLeaseRejected>() == Some(&NativeLeaseRejected::Expired)
-        || error
-            .downcast_ref::<wreq::Error>()
-            .and_then(wreq::Error::status)
-            == Some(http::StatusCode::GONE)
+    failure::NativeFailure::classify(error) == failure::NativeFailure::Expired
+}
+
+/// Preserve the authenticated worker's explicit lease and capacity
+/// responses across the scheduler's ingress control boundary.
+#[cfg(feature = "dist-server")]
+pub(super) fn classify_worker_ingress_error(error: anyhow::Error) -> anyhow::Error {
+    use crate::build_runtime::{NativeLeaseRejected, NativeServiceBusy};
+    match error
+        .downcast_ref::<wreq::Error>()
+        .and_then(wreq::Error::status)
+    {
+        Some(http::StatusCode::SERVICE_UNAVAILABLE) => error.context(NativeServiceBusy),
+        Some(http::StatusCode::GONE) => error.context(NativeLeaseRejected::Expired),
+        Some(http::StatusCode::FORBIDDEN) => error.context(NativeLeaseRejected::Unauthorized),
+        _ => error.context("worker ingress control failed"),
+    }
+}
+
+pub(super) fn retryable_busy_error(error: &anyhow::Error) -> bool {
+    failure::NativeFailure::classify(error) == failure::NativeFailure::Busy
 }
 
 pub(super) fn retryable_transport_error(error: &anyhow::Error) -> bool {
-    if error.is::<crate::build_runtime::LocalUploadError>()
-        || error.is::<crate::build_runtime::BlobDestinationError>()
-    {
-        return false;
-    }
-    if let Some(error) = error.downcast_ref::<wreq::Error>() {
-        return error.status().map_or_else(
-            || interrupted_http(error),
-            |status| {
-                matches!(
-                    status,
-                    http::StatusCode::REQUEST_TIMEOUT
-                        | http::StatusCode::TOO_MANY_REQUESTS
-                        | http::StatusCode::BAD_GATEWAY
-                        | http::StatusCode::SERVICE_UNAVAILABLE
-                        | http::StatusCode::GATEWAY_TIMEOUT
-                )
-            },
-        );
-    }
-    error.downcast_ref::<io::Error>().is_some_and(|error| {
-        matches!(
-            error.kind(),
-            io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::TimedOut
-                | io::ErrorKind::BrokenPipe
-        )
-    })
+    failure::NativeFailure::classify(error).replayable()
 }
 
 #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -1663,7 +1661,10 @@ where
             });
         match attempt {
             Ok(()) => return Ok(warm),
-            Err(error) if retryable_transport_error(&error) => {
+            Err(error)
+                if retryable_transport_error(&error)
+                    || error.is::<crate::build_runtime::NativeServiceBusy>() =>
+            {
                 warm = false;
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {

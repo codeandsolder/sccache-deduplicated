@@ -86,6 +86,7 @@ case "${1:?expected gates or publish}" in
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
     [[ "$RELEASE_TAG" == "sccache-ci-$sha" ]]
     rg -Fxq "source_sha=$sha" "$2/build.txt"
+    "$(dirname -- "$0")/host-native-metadata" validate-source "$2/build.txt"
     latest="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')"
     release_flags=(--latest)
     if [[ "$latest" != "$sha" ]]; then

@@ -11,6 +11,7 @@ rustc=${4:?real managed rustc required}
 private_fuse=${5:?user-owned private FUSE fixture required}
 action_manifest=${6:?declared command fixture required}
 trace_config=${7:?trace configuration required}
+worker_config=${8:?zero-core worker configuration required}
 [[ "$wrapper_digest" =~ ^[0-9a-f]{64}$ ]]
 uid=${SUDO_UID:?run this regression with sudo from a non-root account}
 gid=${SUDO_GID:?run this regression with sudo from a non-root account}
@@ -56,15 +57,23 @@ jq -n --argjson uid "$uid" --argjson gid "$gid" \
     '{shared_daemon: {socket_gid: $gid, allowed_uids: [$uid]}, compiler_aliases: {($alias): {compiler: "/usr/bin/gcc", blake3: $digest}}, dist: $dist[0], traces: ($traces[0] | .spool_directory = $spool)}' \
     > "$root/server.json"
 chmod 600 "$root/server.json" "$root/distribution.json"
-# The native-only daemon cannot start without the required scheduler CAS.
+# Compose the actual managed node configuration, keeping the root-owned
+# identity and CAS distinct from the ordinary test worker.
+jq --arg identity "$root/root-private/identity" --arg store "$root/root-private/store" \
+    '.cluster.directory = $identity | .native_worker.directory = $store | .native_worker.index_directory = $store' \
+    "$worker_config" > "$root/worker.json"
+chmod 600 "$root/worker.json"
+"$root/sccache" --peer compose-node-config --submission "$root/server.json" \
+    --worker "$root/worker.json" --socket "$root/service.sock" > "$root/node.toml"
+chmod 600 "$root/node.toml"
+# The unified native node must reject submission without a CAS.
 jq 'del(.dist.native)' "$root/server.json" > "$root/missing-native.json"
-if timeout 10 env -i PATH=/usr/bin:/bin HOME="$root/root-private" \
-    SCCACHE_CONF="$root/missing-native.json" SCCACHE_SERVER_UDS="$root/missing.sock" \
-    SCCACHE_START_SERVER=1 SCCACHE_NO_DAEMON=1 "$root/sccache" >"$root/missing-native.log" 2>&1; then
-    echo "shared daemon started without native CAS" >&2
+if "$root/sccache" --peer compose-node-config --submission "$root/missing-native.json" \
+    --worker "$root/worker.json" --socket "$root/missing.sock" >"$root/missing-native.log" 2>&1; then
+    echo "shared node accepted submission without native CAS" >&2
     exit 1
 fi
-rg -q 'native CAS configuration is required' "$root/missing-native.log"
+rg -q 'node submission requires native CAS' "$root/missing-native.log"
 [[ ! -S "$root/missing.sock" ]]
 # Exercise a descriptor above the historical sweep cap whenever the
 # runner's inherited hard limit permits it. On restricted runners, use
@@ -82,9 +91,9 @@ soft_limit=$((inherited_fd > 1024 ? 1024 : inherited_fd - 1))
     # pathname is expanded only within the quoted redirection.
     eval 'exec '"$inherited_fd"'>"$root/root-private/inherited-fd"'
     ulimit -Sn "$soft_limit"
-    exec env -i PATH=/usr/bin:/bin HOME="$root/root-private" SCCACHE_CONF="$root/server.json" \
-        SCCACHE_SERVER_UDS="$root/service.sock" SCCACHE_START_SERVER=1 SCCACHE_NO_DAEMON=1 \
-        SCCACHE_IDLE_TIMEOUT=0 SCCACHE_LOG=info,sccache::server::shared::digests=debug "$root/sccache"
+    exec env -i PATH=/usr/bin:/bin HOME="$root/root-private" \
+        SCCACHE_LOG=info,sccache::server::shared::digests=debug \
+        "$root/sccache" --peer node --config "$root/node.toml"
 ) >"$root/server.log" 2>&1 &
 server_pid=$!
 

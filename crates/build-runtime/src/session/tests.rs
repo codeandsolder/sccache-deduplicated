@@ -2441,6 +2441,48 @@ fn await_shared_input_handoff(
     })
 }
 
+fn replace_expired_origin_offer(
+    service: &TestService,
+    ticket: Ticket,
+    sender: crate::PeerId,
+    input: InputDemand,
+    offer: &crate::wire::RoutedTreeOffer,
+    bytes: &[u8],
+) -> Result<crate::wire::RoutedTreeOffer> {
+    let blob = input.blob;
+    // Lose the worker reservation while the scheduler still owns the
+    // old claim. Observation must never recreate that remote identity.
+    service.ingress.release(offer.ticket)?;
+    let error = upload_encoded(&service.ingress, offer.ticket, sender, blob, bytes)
+        .expect_err("retired offer cannot upload");
+    assert_eq!(
+        error.downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Expired)
+    );
+    let InputPoll::Demand {
+        input: replacement_demand,
+        offer: replacement,
+    } = run(service.poll_input(ticket, sender))?
+    else {
+        bail!("missing replacement offer")
+    };
+    assert_eq!(replacement_demand, input);
+    assert_ne!(replacement.ticket, offer.ticket);
+    assert_eq!(replacement.missing, [blob]);
+    for error in [
+        run(service.complete_input(ticket, sender, input, offer.ticket))
+            .expect_err("old commit cannot use replacement"),
+        run(service.renew_input(ticket, sender, input, offer.ticket))
+            .expect_err("old renewal cannot use replacement"),
+    ] {
+        assert_eq!(
+            error.downcast_ref::<NativeLeaseRejected>(),
+            Some(&NativeLeaseRejected::Expired)
+        );
+    }
+    Ok(*replacement)
+}
+
 #[test]
 fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -2517,6 +2559,7 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     let InputPoll::Demand { input, offer } = next else {
         bail!("missing second origin")
     };
+    let offer = replace_expired_origin_offer(&service, b, sender_b, input, &offer, bytes)?;
     upload_encoded(&service.ingress, offer.ticket, sender_b, blob, bytes)?;
     let InputPoll::Demand { offer: replay, .. } = run(service.poll_input(b, sender_b))? else {
         bail!("missing replay")
@@ -4318,6 +4361,89 @@ fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> 
         assert_eq!(manifest, expected);
         service.close(ticket, Publisher::Client)?;
     }
+    drop(service);
+    Ok(())
+}
+
+#[tokio::test]
+async fn abandoned_reservations_release_only_unclaimed_resources() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let stranger = test_peer(4);
+    let unused = service.open_admission(owner)?;
+    assert!(service.abandon_admission(unused, stranger).is_err());
+    assert!(service.abandon_admission(unused, owner)?);
+    assert!(!service.abandon_admission(unused, owner)?);
+    let used = service.open_admission(owner)?;
+    let reply = service
+        .sessions
+        .admit(
+            used,
+            owner,
+            None,
+            request()?,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await?;
+    assert_eq!(reply.reply(), &NativeAdmission::Compile { ticket: used });
+    assert!(!service.abandon_admission(used, owner)?);
+    service.cancel_admission(used, owner)?;
+
+    let unused = service.open_retention(owner)?;
+    assert!(service.abandon_retention(unused, stranger).is_err());
+    assert!(service.abandon_retention(unused, owner)?);
+    assert!(!service.abandon_retention(unused, owner)?);
+    let used = service.open_retention(owner)?;
+    service.renew_retention(used, owner)?;
+    assert!(!service.abandon_retention(used, owner)?);
+    service.renew_retention(used, owner)?;
+    service.close_retention(used, owner)?;
+    drop(service);
+    Ok(())
+}
+
+#[test]
+fn retention_capacity_and_origin_index_recover_after_abandoned_opens() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let stranger = test_peer(4);
+    let slots = (0..service.limits.max_sessions)
+        .map(|_| service.open_retention(owner))
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        service
+            .open_retention(owner)
+            .unwrap_err()
+            .is::<NativeServiceBusy>()
+    );
+    assert_eq!(service.retained.count()?, slots.len());
+    for ticket in slots {
+        assert!(service.abandon_retention(ticket, owner)?);
+    }
+    assert_eq!(service.retained.count()?, 0);
+    // Closed capabilities must not accumulate stale entries in the origin
+    // index, which is scanned for each authorized input-source lookup.
+    assert_eq!(service.retained.indexed_count()?, 0);
+    let ticket = service.open_retention(owner)?;
+    assert_eq!(
+        service
+            .close_retention(ticket, stranger)
+            .unwrap_err()
+            .downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Unauthorized)
+    );
+    service.close_retention(ticket, owner)?;
+    assert_eq!(
+        service
+            .close_retention(ticket, owner)
+            .unwrap_err()
+            .downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Expired)
+    );
+    assert_eq!(service.retained.indexed_count()?, 0);
     drop(service);
     Ok(())
 }

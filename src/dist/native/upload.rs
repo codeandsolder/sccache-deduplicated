@@ -1331,6 +1331,22 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn admission_does_not_replay_a_busy_error_attributed_to_local_io() {
+        use crate::build_runtime::{BlobDestinationError, NativeServiceBusy};
+        let mut attempts = 0;
+        let error = super::super::retry_busy(std::time::Duration::from_secs(2), || {
+            attempts += 1;
+            std::future::ready(Err::<(), _>(
+                anyhow::Error::new(NativeServiceBusy).context(BlobDestinationError),
+            ))
+        })
+        .await
+        .expect_err("local destination error must be terminal");
+        assert_eq!(attempts, 1);
+        assert!(error.is::<BlobDestinationError>());
+    }
+
     #[tokio::test]
     async fn busy_retry_bounds_in_flight_attempt() {
         let error = super::super::retry_busy(std::time::Duration::from_millis(10), || {

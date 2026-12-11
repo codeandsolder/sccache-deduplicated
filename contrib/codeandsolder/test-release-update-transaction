@@ -79,14 +79,30 @@ case "$1" in
             cluster-status) echo '{}' ;;
             node-status)
                 [[ "$3" == --config && "$4" == /etc/sccache/node.toml ]]
-                [[ $(cat "$4") == 'fixture node' ]]
+                [[ $(cat "$4") == 'fixture node' || ( $(cat "$4") == 'legacy node identity' && "$0" == */live && -f "$(dirname "$0")/old-live" && $(sha256sum "$0" | cut -d' ' -f1) == $(sha256sum "$(dirname "$0")/old-live" | cut -d' ' -f1) ) ]]
                 echo '{"num_servers":1}' ;;
             compose-node-config)
                 printf 'fixture node\n' ;;
             validate-node-config)
-                [[ "$3" == --config && ( "$4" == /etc/sccache/node.toml || "$4" == */topology/node.toml ) ]]
+                [[ "$3" == --config && ( "$4" == /etc/sccache/node.toml || "$4" == */topology/node.toml || "$4" == */.node-preflight.*.toml ) ]]
                 [[ $(cat "$4") == 'fixture node' && ! -v TEST_INVALID_NODE ]]
                 echo 'submission=true worker=true' ;;
+            enrollment-directory)
+                [[ "$3" == --role && "$5" == --config ]]
+                case "$4" in
+                    scheduler) echo /var/lib/fixture-enrollment/scheduler ;;
+                    node|worker) echo /var/lib/fixture-enrollment/node ;;
+                    *) exit 1 ;;
+                esac ;;
+            cluster-migrate-registry)
+                [[ "$3" == --directory && $(cat "$4/registry.bin") == 'legacy registry' ]]
+                printf 'unified registry\n' > "$4/registry.bin" ;;
+            migrate-node-config)
+                [[ "$3" == --config && ! -v TEST_INVALID_NODE ]]
+                if [[ $(cat "$4") == 'legacy node identity' ]]; then
+                    printf 'fixture node\n'
+                fi
+                ;;
             migrate-scheduler-config)
                 [[ "$3" == --config ]]
                 if [[ -e "$(dirname "$(dirname "$(dirname "$4")")")/fail-config" ]]; then exit 1; fi
@@ -130,7 +146,7 @@ rustflags=-C target-cpu=x86-64-v2
 features=dist-client,dist-server,direct-metrics,scheduler-dashboard
 dashboard_generation=sccache-dashboard-generation-v1:0000000000000000000000000000000000000000000000000000000000000000
 dist_protocol=5
-rollout_epoch=6
+migration_requirements=legacy-6
 cache_epoch=17
 tls_backend=boringssl-static
 capabilities=peer,scheduler-config-v3,worker-config-v2,dashboard-embedded-v1,node-config-v1,node-compiler-cgroup-v2,node-ready-notify-v1,node-storage-plan-v1,node-reclaim-worker-mounts-v1,peer-log-filter-v1,direct-metrics
@@ -141,7 +157,7 @@ mkdir "$root/old"
 sed "s/^source_sha=.*/source_sha=$old/" "$release/build.txt" > "$root/old/build.txt"
 cp "$release/SHA256SUMS" "$root/old/"
 "$root/host-native-metadata" state-publish "$root/state" "$root/old" "sccache-ci-$old" 2026-11-20T00:00:00Z \
-    "$(sha256sum "$root/live" | cut -d' ' -f1)"
+    "$(sha256sum "$root/live" | cut -d' ' -f1)" 6
 cp "$root/state/release.json" "$root/old-state"
 cat > "$root/bin/curl" <<'MOCK'
 #!/bin/bash
@@ -193,6 +209,22 @@ case "$1" in
         fi
         if [[ "$1" == start ]]; then
             [[ ! -e /etc/sccache/update-state/protocol-stopped ]]
+            if [[ -e "$root/enrollment-mode" ]]; then
+                if [[ "$2" == sccache-dist-scheduler.service ]]; then
+                    if cmp -s "$root/live" "$root/old-live"; then
+                        [[ $(cat /var/lib/fixture-enrollment/scheduler/registry.bin) == 'legacy registry' ]]
+                    else
+                        [[ $(cat /var/lib/fixture-enrollment/scheduler/registry.bin) == 'unified registry' ]]
+                    fi
+                elif [[ "$2" == sccache-local.service ]]; then
+                    if cmp -s "$root/live" "$root/old-live"; then
+                        [[ $(cat /var/lib/fixture-enrollment/node/leaf.der) == 'legacy leaf' ]]
+                    else
+                        [[ ! -e /var/lib/fixture-enrollment/node/leaf.der || $(cat /var/lib/fixture-enrollment/node/leaf.der) == 'node leaf' ]]
+                        printf 'node leaf\n' > /var/lib/fixture-enrollment/node/leaf.der
+                    fi
+                fi
+            fi
             if [[ "$2" == sccache-dist-scheduler.service ]]; then
                 if cmp -s "$root/live" "$root/old-live"; then
                     cmp /etc/sccache-dist/scheduler.conf "$root/old-scheduler"
@@ -486,13 +518,29 @@ if TEST_INVALID_NODE=1 run_update > "$root/node-invalid.log" 2>&1; then exit 1; 
 [[ ! -e "$root/service-log" ]]
 cmp "$root/live" "$root/old-live"
 cmp "$root/state/release.json" "$root/old-state"
+# The exact candidate must transform the previous schema before cutover.
+printf 'legacy node identity\n' > /etc/sccache/node.toml
+cp -a /etc/sccache/node.toml "$root/old-node"
 result=$("$updater" --plan-only)
 [[ "$result" == *'dist_was_active=1'* ]]
+cmp /etc/sccache/node.toml "$root/old-node"
+# Force a failure after publication, so the rollback has to restore the
+# predecessor's identity configuration as well as binary and receipt.
+touch "$root/fail-state"
+if run_update > "$root/node-rollback.log" 2>&1; then exit 1; fi
+[[ ! -e "$root/fail-state" ]]
+cmp /etc/sccache/node.toml "$root/old-node"
+cmp "$root/live" "$root/old-live"
+cmp "$root/state/release.json" "$root/old-state"
+rm "$root/service-log"
+
 export TEST_NODE_SMOKE="$root/node-smoke"
 SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE=1 run_update > "$root/node-success.log" 2>&1
 [[ -f "$TEST_NODE_SMOKE" && -f "$root/services/sccache-local.service" && ! -e "$root/drain" ]]
 [[ $(cat "$root/service-log") == $'stop sccache-local.service\nstart sccache-local.service' ]]
 cmp /etc/sccache-dist/server.conf "$root/old-worker"
+[[ $(cat /etc/sccache/node.toml) == 'fixture node' ]]
+[[ $(stat -c '%a:%u:%g' /etc/sccache/node.toml) == $(stat -c '%a:%u:%g' "$root/old-node") ]]
 jq -e --arg sha "$sha" '.source_sha == $sha' "$root/state/release.json" >/dev/null
 unset TEST_NODE_SMOKE
 rm "$root/node-mode"
@@ -503,16 +551,16 @@ echo 'Unified node validates before restart and qualifies distributed smoke with
 # No candidate may start before STOPPED, and failed/uncertain activation is
 # restored only after the coordinator's reverse stop acknowledgement.
 wire_disconnect() (
-    local decision=$1 last_phase=$2 transaction pid input output reply channel
+    local decision=$1 last_phase=$2 from=${3:-5} to=${4:-6} transaction pid input output reply channel
     transaction=$(cat /proc/sys/kernel/random/uuid)
     channel=$(mktemp -d "$root/channel.XXXXXXXX")
     mkfifo "$channel/in" "$channel/out"
-    "$updater" --fleet-participant scheduler "$transaction" "$tag" 5:6 <"$channel/in" >"$channel/out" &
+    "$updater" --fleet-participant scheduler "$transaction" "$tag" "$from:$to" <"$channel/in" >"$channel/out" &
     pid=$!
     exec {input}>"$channel/in"
     exec {output}<"$channel/out"
     IFS= read -r -t 20 -u "$output" reply
-    [[ "$reply" == "READY $sha 1" ]]
+    [[ "$reply" == "READY $sha 1 6 7 $from:17:legacy-6 $to:17:legacy-6,host-config-six,wire-six" ]]
     printf 'CLOSE\n' >&"$input"
     IFS= read -r -t 20 -u "$output" reply
     [[ "$reply" == CLOSED ]]
@@ -531,7 +579,7 @@ wire_disconnect() (
         IFS= read -r -t 30 -u "$output" reply
         [[ "$reply" == ACTIVATED ]]
         [[ ! -e /etc/sccache/update-state/protocol-stopped ]]
-        [[ $(jq -er .dist_protocol "$root/state/release.json") == 6 ]]
+        [[ $(jq -er .dist_protocol "$root/state/release.json") == "$to" && $(jq -er .rollout_epoch "$root/state/release.json") == 7 ]]
         if [[ "$decision" == commit ]]; then
             printf 'COMMIT\n' >&"$input"
             IFS= read -r -t 20 -u "$output" reply
@@ -554,14 +602,14 @@ wire_disconnect() (
     [[ $(</etc/sccache/update-state/state) == "ready $transaction" ]]
     [[ ! -e /etc/sccache/update-state/protocol-stopped ]]
     [[ -z $(find /etc/systemd/system -name zz-sccache-wire-fence.conf -print -quit) ]]
-    if [[ "$decision" == abort ]]; then unchanged; else [[ $(jq -er .dist_protocol "$root/state/release.json") == 6 ]]; fi
+    if [[ "$decision" == abort ]]; then unchanged; else [[ $(jq -er .dist_protocol "$root/state/release.json") == "$to" && $(jq -er .rollout_epoch "$root/state/release.json") == 7 ]]; fi
     rm -rf "$channel"
 )
 wire_build="$root/cache/$tag/build.txt"
 cp "$wire_build" "$root/same-wire-build"
-sed -i 's/^dist_protocol=5$/dist_protocol=6/;s/^rollout_epoch=6$/rollout_epoch=7/' "$wire_build"
+sed -i 's/^dist_protocol=5$/dist_protocol=6/;s/^migration_requirements=legacy-6$/migration_requirements=legacy-6,host-config-six,wire-six/' "$wire_build"
 (cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
-printf 'EXPECTED_ROLLOUT_EPOCH=7\n' > /etc/sccache/release-update.conf
+# The installed receipt, not a preconfigured candidate epoch, allocates 7.
 # An operator must name the actual installed and candidate wire versions;
 # cache-format transitions require a different explicit migration.
 reset_generation
@@ -597,6 +645,48 @@ for case in 'abort stopped' 'abort activated' 'commit activated'; do
     [[ $(cat /var/lib/sccache-dashboard/current/index.html) == 'legacy dashboard bytes' ]]
     echo "Wire transition $decision after $last_phase verified"
 done
+# Exercise the real protocol-22 enrollment boundary. A stopped-only abort
+# cannot change identity, an activated abort restores both old bytes, and
+# committed enrollment retains the scheduler migration and the new leaf.
+cp -a "$root/old-state" "$root/old-state-before-enrollment"
+cp -a "$root/old/build.txt" "$root/old-build-before-enrollment"
+sed -i 's/^dist_protocol=5$/dist_protocol=21/' "$root/old/build.txt"
+"$root/host-native-metadata" state-publish "$root/state" "$root/old" "sccache-ci-1111111111111111111111111111111111111111" 2026-11-20T00:00:00Z \
+    "$(sha256sum "$root/old-live" | cut -d' ' -f1)" 6
+cp "$root/state/release.json" "$root/old-state"
+sed -i 's/^dist_protocol=6$/dist_protocol=24/' "$wire_build"
+(cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
+mkdir -p /var/lib/fixture-enrollment/{scheduler,node}
+printf 'scheduler key\n' > /var/lib/fixture-enrollment/scheduler/key.pem
+printf 'stable worker key\n' > /var/lib/fixture-enrollment/node/key.pem
+touch "$root/enrollment-mode" "$root/node-mode"
+for case in 'abort stopped' 'abort activated' 'commit activated'; do
+    reset_generation
+    rm -f "$root/services/sccache-dist-worker.service"
+    touch "$root/services/"{sccache-local.service,sccache-dist-scheduler.service,sccache-dist-worker-watchdog.timer}
+    printf 'legacy node identity\n' > /etc/sccache/node.toml
+    printf 'legacy registry\n' > /var/lib/fixture-enrollment/scheduler/registry.bin
+    chmod 0600 /var/lib/fixture-enrollment/scheduler/registry.bin
+    printf 'legacy leaf\n' > /var/lib/fixture-enrollment/node/leaf.der
+    read -r decision last_phase <<< "$case"
+    wire_disconnect "$decision" "$last_phase" 21 24 > "$root/enrollment-$decision-$last_phase.log" 2>&1 || { cat "$root/enrollment-$decision-$last_phase.log" >&2; exit 1; }
+    if [[ "$decision" == abort ]]; then
+        [[ $(cat /var/lib/fixture-enrollment/scheduler/registry.bin) == 'legacy registry' ]]
+        [[ $(cat /var/lib/fixture-enrollment/node/leaf.der) == 'legacy leaf' ]]
+        [[ $(cat /etc/sccache/node.toml) == 'legacy node identity' ]]
+    else
+        [[ $(cat /var/lib/fixture-enrollment/scheduler/registry.bin) == 'unified registry' ]]
+        [[ $(cat /var/lib/fixture-enrollment/node/leaf.der) == 'node leaf' ]]
+        [[ $(cat /etc/sccache/node.toml) == 'fixture node' ]]
+    fi
+    [[ $(cat /var/lib/fixture-enrollment/node/key.pem) == 'stable worker key' ]]
+    [[ $(stat -c '%a' /var/lib/fixture-enrollment/scheduler/registry.bin) == 600 ]]
+    echo "Enrollment transition $decision after $last_phase verified"
+done
+mv "$root/old-state-before-enrollment" "$root/old-state"
+mv "$root/old-build-before-enrollment" "$root/old/build.txt"
+rm "$root/enrollment-mode" "$root/node-mode"
+printf 'fixture node\n' > /etc/sccache/node.toml
 mv "$root/old-scheduler-no-dashboard" "$root/old-scheduler"
 mv "$root/same-wire-build" "$wire_build"
 (cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
@@ -608,7 +698,7 @@ printf 'EXPECTED_ROLLOUT_EPOCH=6\n' > /etc/sccache/release-update.conf
 topology_reset() {
     reset_generation
     cp "$root/cache/$tag/sccache-linux-x86_64-v2" "$root/live"
-    "$root/host-native-metadata" state-publish "$root/state" "$root/cache/$tag" "$tag" 2026-11-25T00:00:00Z "$(sha256sum "$root/live" | cut -d ' ' -f1)"
+    "$root/host-native-metadata" state-publish "$root/state" "$root/cache/$tag" "$tag" 2026-11-25T00:00:00Z "$(sha256sum "$root/live" | cut -d ' ' -f1)" 6
     printf 'fixture scheduler\n' > /etc/sccache-dist/scheduler.conf
     printf 'fixture worker\n' > /etc/sccache-dist/server.conf
     printf 'fixture submission\n' > /etc/sccache/client-shared.toml
@@ -639,7 +729,7 @@ topology_disconnect() (
     exec {input}>"$channel/in"
     exec {output}<"$channel/out"
     IFS= read -r -t 20 -u "$output" reply
-    [[ "$reply" == "READY $sha 1" ]]
+    [[ "$reply" == "READY $sha 1 6 6 5:17:legacy-6 5:17:legacy-6" ]]
     printf 'CLOSE\n' >&"$input"
     IFS= read -r -t 20 -u "$output" reply
     [[ "$reply" == CLOSED ]]

@@ -32,6 +32,8 @@ use sccache::{
     },
 };
 
+#[path = "harness/cargo_ownership.rs"]
+mod cargo_ownership;
 #[path = "harness/cargo_traffic.rs"]
 mod cargo_traffic;
 #[path = "harness/executable.rs"]
@@ -591,6 +593,25 @@ fn shared_command_fixture(
     Ok((declared, manifest_path, trace_path))
 }
 
+fn shared_origin_configuration(root: &Path, fleet: &Fleet) -> Result<(TcpListener, PathBuf)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut worker = native_worker_config(
+        root,
+        fleet.cluster.clone(),
+        listener.local_addr()?,
+        fleet.scheduler_url.clone(),
+        fleet.cache_url.clone(),
+        PLATFORM,
+        sccache::build_runtime::PackageTransferCost::default(),
+    );
+    worker.native_worker.execution_cores = Some(0);
+    worker.native_worker.execution = None;
+    worker.native_worker.package_import = None;
+    let worker_path = root.join("shared-worker.json");
+    fs::write(&worker_path, serde_json::to_vec(&worker)?)?;
+    Ok((listener, worker_path))
+}
+
 /// This explicit root test is run only in the disposable hosted CI lane.
 #[test]
 #[ignore = "requires sudo and Linux host namespace capabilities on a disposable CI runner"]
@@ -630,6 +651,7 @@ fn shared_daemon_credential_isolation() -> Result<()> {
     };
     let path = temporary.path().join("shared-distribution.json");
     fs::write(&path, serde_json::to_vec(&config)?)?;
+    let (listener, worker_path) = shared_origin_configuration(temporary.path(), &fleet)?;
     let mount = temporary.path().join("private-fuse");
     let backing = temporary.path().join("fuse-backing");
     let spool = temporary.path().join("fuse-spool");
@@ -651,6 +673,7 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         mount.join("payload.bin"),
         b"credential restricted origin content",
     )?;
+    drop(listener);
     let distributed = Command::new("sudo")
         .args(["-n", "bash"])
         .arg(script)
@@ -661,6 +684,7 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         .arg(&mount)
         .arg(&manifest_path)
         .arg(&trace_path)
+        .arg(&worker_path)
         .status()?;
     drop(filesystem);
     ensure!(
@@ -2174,6 +2198,92 @@ impl Drop for LocalService {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+#[test]
+fn enrollment_directory_is_read_from_validated_service_configuration() -> Result<()> {
+    use sccache::config::node::{NodeConfig, Submission};
+
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let cluster_directory = root.join("scheduler identity");
+    let (_, mut worker_cluster, _) = fixture_cluster_identity(root, &cluster_directory)?;
+    worker_cluster.directory = root.join("worker identity");
+    let scheduler_address = "127.0.0.1:10600".parse()?;
+    let cache_address = "127.0.0.1:10602".parse()?;
+    let scheduler = fixture_scheduler_config(
+        root,
+        None,
+        cluster_directory.clone(),
+        scheduler_address,
+        fixture_native_cache_config(cache_address, &root.join("scheduler-index")),
+    );
+    let worker = native_worker_config(
+        root,
+        worker_cluster.clone(),
+        "127.0.0.1:10501".parse()?,
+        format!("https://{scheduler_address}/").parse()?,
+        format!("https://{cache_address}/").parse()?,
+        PLATFORM,
+        sccache::build_runtime::PackageTransferCost::default(),
+    );
+    let mut client = FileConfig::default();
+    client.dist.native = Some(NativeClientConfig {
+        endpoint: worker.native_worker.cache_url.clone(),
+        platform_contract: PLATFORM.into(),
+        request_timeout_secs: 30,
+        build_timeout_secs: 30,
+        renewal_interval_secs: 1,
+        scheduler_recovery_state: None,
+        max_metadata_bytes: 1024 * 1024,
+        max_result_bytes: 1024 * 1024,
+    });
+    let worker_toml = toml::to_string(&worker)?;
+    let node = NodeConfig::compose(
+        Submission {
+            socket: root.join("client.sock"),
+            config: client,
+        },
+        worker,
+        None,
+    )?;
+    for (role, filename, config, expected) in [
+        (
+            "scheduler",
+            "scheduler.toml",
+            toml::to_string(&scheduler)?,
+            &cluster_directory,
+        ),
+        (
+            "worker",
+            "worker.toml",
+            worker_toml,
+            &worker_cluster.directory,
+        ),
+        (
+            "node",
+            "node.json",
+            serde_json::to_string(&node)?,
+            &worker_cluster.directory,
+        ),
+    ] {
+        let path = root.join(filename);
+        fs::write(&path, config)?;
+        let output = peer_command()
+            .args(["enrollment-directory", "--role", role, "--config"])
+            .arg(&path)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout)?.trim_end(),
+            expected.to_str().context("fixture path")?
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -4602,10 +4712,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         &all_target,
         &all_intermediates,
     )?;
-    let retained = service.stats()?;
-    assert_eq!(retained.dist_errors, 0);
-    assert_eq!(retained.dist_compiles, all.dist_compiles);
-    assert_eq!(retained.cache_hits.all(), all.cache_hits.all());
+    assert_eq!(service.stats()?.dist_errors, 0);
     let start = Instant::now();
     cargo_leased_intermediates_recreate_target(&service, &root)?;
     eprintln!(
@@ -6832,7 +6939,13 @@ fn native_script_driver_retains_interpreter_and_wrapper_environment(
     let driver = cwd.join("script-gcc");
     fs::write(
         &driver,
-        b"#!/bin/sh\nexec /usr/bin/gcc \"-DWRAPPER_SELECTED=$WRAPPER_VALUE\" \"-DASSEMBLER_SELECTED=$AS\" \"$@\"\n",
+        br#"#!/bin/sh
+# This wrapper owns only compilation, not a linker target query.
+for arg in "$@"; do
+    if [ "$arg" = "-dumpmachine" ]; then exit 71; fi
+done
+exec /usr/bin/gcc "-DWRAPPER_SELECTED=$WRAPPER_VALUE" "-DASSEMBLER_SELECTED=$AS" "$@"
+"#,
     )?;
     fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
     fs::write(
@@ -10051,36 +10164,50 @@ fn verify_explicit_cargo_build_directory(
     all_target: &Path,
     all_intermediates: &Path,
 ) -> Result<()> {
-    // A CI transaction explicitly selects the same upstream build-dir for
-    // every Cargo command. The ordinary managed --cargo-final invocation
-    // must not replace it with a new per-command lease. Verify actual Cargo
-    // fingerprint reuse, not merely another distributed compiler cache hit.
-    let mut focused = service.command(executable::sccache());
-    focused
-        .current_dir(workspace)
-        .args([
-            "--cargo-final",
-            "--",
-            "test",
-            "--offline",
-            "-j",
-            "2",
-            "--message-format=json",
-        ])
-        .env("SCCACHE_CONF", root.join("direct.toml"))
-        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-        .env("RUSTC_WRAPPER", executable::sccache())
-        .env("CARGO_TARGET_DIR", all_target)
-        .env("CARGO_BUILD_BUILD_DIR", all_intermediates)
-        .env("TMPDIR", root);
-    configure_cargo_fixture_command(&mut focused, root)?;
-    let result = focused.output()?;
+    // A compile-only CI transaction uses the same durable final target and
+    // publication root via two selection mechanisms. Materialized
+    // intermediates are replaced; the compiler CAS supplies reuse.
+    let run = |cli: bool| -> Result<std::process::Output> {
+        let mut command = service.command(executable::sccache());
+        command
+            .current_dir(workspace)
+            .args([
+                if cli { "--cargo-all" } else { "--cargo-final" },
+                "--",
+                "test",
+                "--no-run",
+                "--offline",
+                "-j",
+                "2",
+                "--message-format=json",
+            ])
+            .env("SCCACHE_CONF", root.join("direct.toml"))
+            .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+            .env("RUSTC_WRAPPER", executable::sccache())
+            .env("CARGO_TARGET_DIR", all_target)
+            .env("TMPDIR", root);
+        if cli {
+            command.arg("--config").arg(format!(
+                "build.build-dir={}",
+                serde_json::to_string(all_intermediates)?
+            ));
+        } else {
+            command.env("CARGO_BUILD_BUILD_DIR", all_intermediates);
+        }
+        configure_cargo_fixture_command(&mut command, root)?;
+        let result = command.output()?;
+        ensure!(
+            result.status.success(),
+            "retained-directory compile-only test failed: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(result)
+    };
+    run(true)?;
+    let before = service.stats()?;
+    let result = run(false)?;
     let stdout = String::from_utf8_lossy(&result.stdout);
-    ensure!(
-        result.status.success() && stdout.contains("1 passed"),
-        "retained-directory focused test failed: {stdout}\\n{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
     let artifacts: Vec<_> = stdout
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -10090,9 +10217,12 @@ fn verify_explicit_cargo_build_directory(
         !artifacts.is_empty()
             && artifacts
                 .iter()
-                .all(|artifact| artifact["fresh"].as_bool() == Some(true)),
-        "explicit build-dir was not reused: {artifacts:?}"
+                .all(|artifact| artifact["fresh"].as_bool() == Some(false)),
+        "publication incorrectly trusted Cargo freshness: {artifacts:?}"
     );
+    let after = service.stats()?;
+    assert_eq!(after.dist_compiles, before.dist_compiles);
+    assert!(after.cache_hits.all() > before.cache_hits.all());
     Ok(())
 }
 

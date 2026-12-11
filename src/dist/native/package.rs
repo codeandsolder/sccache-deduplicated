@@ -215,7 +215,11 @@ impl NativeCacheClient {
         let bytes = bytes::Bytes::from(codec().with_limit(self.metadata_limit).encode(value)?);
         retry_busy(self.timeout, || async {
             let mut last = None;
-            for address in self.routes.ordered(*peer, Role::Node, routes) {
+            for address in self
+                .routes
+                .ordered_for_request(*peer, Role::Node, routes, None, &[], self.timeout)
+                .await
+            {
                 let endpoint = self.routes.endpoint(*peer, Role::Node, address)?;
                 let response = endpoint
                     .request(http::Method::POST, &path)?
@@ -230,11 +234,18 @@ impl NativeCacheClient {
                         last = Some(error.into());
                     }
                     result => {
-                        return decode_response_async(
-                            result?.error_for_status()?,
-                            self.metadata_limit,
-                        )
+                        let result = async {
+                            decode_response_async(result?.error_for_status()?, self.metadata_limit)
+                                .await
+                        }
                         .await;
+                        if let Err(error) = &result
+                            && let Some(error) = error.downcast_ref::<wreq::Error>()
+                        {
+                            self.routes
+                                .note_http_failure(*peer, Role::Node, address, error);
+                        }
+                        return result;
                     }
                 }
             }

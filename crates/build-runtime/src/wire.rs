@@ -131,6 +131,46 @@ pub enum LeaseRenewalRequest {
     },
 }
 
+/// Reservation creation and retirement are reliable logical lifecycle
+/// operations. A lost physical response never creates a second ticket.
+pub const MESH_RESERVATION_CONTROL: u16 = 19;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ReservationControl {
+    OpenAdmission,
+    CancelAdmission(Ticket),
+    OpenRetention,
+    CloseRetention(Ticket),
+}
+
+/// Small action mutations use the authenticated caller's identity and an
+/// optional assigned job. The transport retains the exact completion.
+pub const MESH_ACTION_LIFECYCLE: u16 = 20;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ActionLifecycleRequest {
+    pub job: Option<u64>,
+    pub operation: ActionLifecycle,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ActionLifecycle {
+    Fail(Ticket),
+    Close {
+        ticket: Ticket,
+        delivery: Option<ClientDeliveryObservation>,
+    },
+    InputsStaged(Ticket),
+    InputReceived {
+        ticket: Ticket,
+        blob: BlobRef,
+    },
+    InputUnavailable {
+        ticket: Ticket,
+        demand: InputDemand,
+    },
+}
+
 /// Small worker-owned lease operations never carry an acquisition manifest.
 pub const MESH_WORKER_OWNER_LEASE: u16 = 14;
 pub const MESH_WORKER_TREE_LEASE: u16 = 15;
@@ -149,13 +189,6 @@ pub enum LeaseRenewalFailure {
     Unauthorized,
     Busy,
     Unavailable,
-}
-
-impl LeaseRenewalFailure {
-    #[must_use = "only authoritative rejection proves lease loss"]
-    pub const fn retryable(self) -> bool {
-        matches!(self, Self::Busy | Self::Unavailable)
-    }
 }
 
 impl std::fmt::Display for LeaseRenewalFailure {
@@ -810,6 +843,11 @@ pub enum TreeIngressRequest {
         ticket: Ticket,
     },
     Release {
+        ticket: Ticket,
+    },
+    /// Observe an existing ingress ticket. Unlike Offer, this never
+    /// allocates or resurrects a retired worker reservation.
+    Refresh {
         ticket: Ticket,
     },
 }

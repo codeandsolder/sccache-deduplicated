@@ -353,6 +353,7 @@ unsafe fn run(command: Command) -> Result<i32> {
         } => audit_index(&index, schema.as_deref(), &without, action_key.as_deref()),
         Command::ClusterInit { directory } => cluster_init(&directory),
         Command::ClusterId { directory } => cluster_id(&directory),
+        Command::EnrollmentDirectory(directory) => print_enrollment_directory(&directory),
         Command::ClusterMigrateRegistry { directory } => migrate_registry(&directory),
         Command::ClusterRevoke { directory, peer } => cluster_revoke(&directory, peer),
         Command::ClusterStatus {
@@ -374,6 +375,18 @@ unsafe fn run(command: Command) -> Result<i32> {
         // SAFETY: fresh executable startup transfers the inherited descriptors.
         Command::Node(command) => unsafe { node::run(command) },
     }
+}
+
+fn print_enrollment_directory(directory: &Path) -> Result<i32> {
+    let directory = directory
+        .to_str()
+        .context("non-UTF-8 enrollment directory")?;
+    anyhow::ensure!(
+        !directory.contains(['\n', '\r']),
+        "invalid enrollment directory"
+    );
+    println!("{directory}");
+    Ok(0)
 }
 
 fn migrate_registry(directory: &Path) -> Result<i32> {
@@ -402,12 +415,16 @@ unsafe fn inherited_listeners(fds: &[i32]) -> Result<dist::http::activation::Lis
     unsafe { dist::http::activation::ListenerActivation::from_inherited_fds(fds) }
 }
 
-fn start_activated_worker(
+/// # Safety
+/// Called at executable startup with no other owned nonstandard descriptors.
+unsafe fn start_activated_worker(
     config: server_config::Config,
     activation: dist::http::activation::ListenerActivation,
 ) -> Result<i32> {
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: this entry point has the single-threaded startup contract.
+        unsafe { sccache::util::prepare_foreground_service(&activation.raw_fds()) }?;
         node::start_worker(config, activation)
     }
     #[cfg(not(target_os = "linux"))]

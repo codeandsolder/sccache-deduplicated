@@ -77,8 +77,8 @@ archive execution fallback.
 See [NativeCache.md](NativeCache.md) for the action, storage, transport,
 provisioning and placement contracts. The scheduler's control plane retains
 worker route discovery, status, job state updates and native allocation.
-Worker state updates advertise native execution capacity. Protocol 24 includes
-an authenticated duplex WebSocket control plane at `/codec/postcard-v1/api/v1/cluster/mesh`.
+Worker state updates advertise native execution capacity. Protocol 22 includes
+an authenticated duplex WebSocket control plane at `/api/v1/cluster/mesh`.
 The scheduler publishes revisioned endpoint advertisements, owned by the
 node's complete authenticated connection set. Losing one interface does not
 withdraw an advertisement while another path is live. Advertisements are
@@ -131,8 +131,11 @@ overruns the queue nor closes an unrelated lifecycle path. Every node accepts in
 its configured execution core count.
 Coordinate protocol-
 incompatible upgrades across the scheduler, workers and clients; the current
-release protocol, rollout epoch and independent persistent cache epoch are recorded in
+wire protocol and independent persistent cache identity are recorded in
 [release-protocol.env](../contrib/codeandsolder/release-protocol.env).
+Source migration declarations accumulate independently of deployment. The
+coordinator allocates a single next rollout epoch against the verified
+installed fleet receipts when the accumulated requirements are deployed.
 
 There are three axes of security in this setup:
 
@@ -345,25 +348,12 @@ If third parties can see traffic to the servers, source code can be leaked. If t
 parties can modify traffic to and from the servers or the scheduler, they can cause
 the client to receive malicious compiled objects.
 
-Protocol 24 uses native mutual TLS for scheduler RPCs and all node services. The scheduler acts as the local CA. Bootstrap tokens authorize
+Protocol 22 uses native mutual TLS for scheduler RPCs and all node services. The scheduler acts as the local CA. Bootstrap tokens authorize
 initial enrollment and recovery of expired leaves only; subsequent requests
 authenticate the node-bound leaf. A still-valid persisted identity does not
 require a bootstrap token. Existing clusters refuse to start without their
 durable enrollment registry; restore it from a consistent backup rather than
 creating an empty registry under an established CA.
-
-Cluster RPCs use the `/codec/postcard-v1` path prefix (applied centrally by the authenticated client and listener); previous unversioned paths are not dispatched. Local IPC frames carry the `SCIPCPC1` format tag before the typed payload.
-
-For the protocol 24 / rollout epoch 27 / cache epoch 18 transition, stop the scheduler and
-back up its enrollment registry before invoking the new binary as the
-scheduler service account:
-`sccache --peer cluster-migrate-registry --directory /var/lib/sccache-cluster/scheduler`.
-The explicit offline operation validates and atomically converts the previous
-registry, preserving unified node identities and permanent revocations; a direct
-upgrade from split enrollment also retires the former submission keys. It is
-idempotent for a valid current-format registry; ordinary startup accepts
-only the new format. Keep the backup for rollback before restarting the
-fleet. The coordinated wire-only updater is not a cache-format migration.
 Each peer's persistent P-256 public-key SHA-256 digest is its identity, not its
 address or current leaf. Leaves renew with the same key, and TLS contexts reload
 without stopping in-flight transfers. Job and exact-content capabilities still
@@ -418,11 +408,15 @@ authenticated JSON status for token-configured clients.
 
 ### Coordinated upgrade from split enrollment
 
-Protocol 22 introduced unified node identities; protocol 24 also changes the
-registry encoding. The same offline command migrates either prior registry format. During the
-coordinated, drained cutover, stop all old services and retain a consistent
-backup of the registry, configurations, keys and leaves. Use the candidate
-binary, not a running older scheduler:
+Protocol 22 introduced unified enrollment identities and leaf formats; protocol 26 changes the registry encoding to bounded Postcard metadata. The offline registry migration supports both earlier registry formats. For a managed
+fleet, install the matching release updater on every host and use the explicit
+coordinated protocol transition. It reads enrollment directories using the
+candidate's validated configuration, captures the registry and leaves after
+the STOP barrier, migrates the registry, and retires old leaves before starting
+the candidate. An abort restores the exact pre-cutover registry, leaf and config
+bytes before starting any old-generation peer. Existing public keys and CAS
+ownership are preserved. For an unmanaged deployment, perform the following
+equivalent operations with all old services stopped and a consistent backup:
 
 - Run `--peer cluster-migrate-registry --directory <scheduler cluster directory>`
   with the scheduler stopped. It retains existing worker public-key identities
@@ -534,8 +528,8 @@ the marker releases the fence on the next native request or status query.
 Use `sccache --peer cluster-status --client-config PATH --maintenance` or
 `sccache --peer node-status --config PATH --maintenance` to inspect the
 requested/frozen/ready flags and the resource counts. The authenticated
-`GET /codec/postcard-v1/api/v1/scheduler/maintenance_status` returns the same state;
-`GET /codec/postcard-v1/api/v1/scheduler/drain_status` returns `1` only when the fence is ready,
+`GET /api/v1/scheduler/maintenance_status` returns the same state;
+`GET /api/v1/scheduler/drain_status` returns `1` only when the fence is ready,
 not merely when requested. A broken marker path cannot certify readiness.
 Do not infer quiescence from an empty compiler queue: idle build owners can
 still need retained results. The fence is a scheduler-side prerequisite,

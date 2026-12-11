@@ -91,6 +91,10 @@ impl Session {
     ) -> Result<TreeOffer> {
         ensure!(self.sender == sender, NativeLeaseRejected::Unauthorized);
         ensure!(self.id == id, "tree ingress offer changed");
+        self.refresh(ticket, limits)
+    }
+
+    fn refresh(&mut self, ticket: Ticket, limits: TreeIngressLimits) -> Result<TreeOffer> {
         self.touch(limits)?;
         let missing = match &self.phase {
             Phase::Pending(pending) => pending.transfer.missing(),
@@ -100,7 +104,7 @@ impl Session {
         };
         Ok(TreeOffer {
             ticket,
-            id,
+            id: self.id,
             missing,
         })
     }
@@ -305,6 +309,14 @@ impl TreeIngress {
                 Err(error)
             }
         }
+    }
+
+    /// Observe the missing stages of an existing reservation without
+    /// creating any new worker state if the ticket was retired.
+    /// # Errors
+    /// Unknown or expired ticket, or a temporarily busy reservation.
+    pub fn refresh(&self, ticket: Ticket) -> Result<TreeOffer> {
+        Self::session(&self.get(ticket)?)?.refresh(ticket, self.limits)
     }
 
     fn prepare(
@@ -592,6 +604,10 @@ impl TreeIngress {
                         offer: service.offer(ticket, sender, Arc::unwrap_or_clone(manifest))?,
                         lease: service.limits.renewal(),
                     }),
+                    TreeIngressRequest::Refresh { ticket } => Ok(TreeIngressReply::Offered {
+                        offer: service.refresh(ticket)?,
+                        lease: service.limits.renewal(),
+                    }),
                     TreeIngressRequest::Renew { ticket } => {
                         Ok(TreeIngressReply::Renewed(service.renew(ticket)?))
                     }
@@ -865,6 +881,13 @@ mod tests {
         service.release(ticket)?;
         assert!(claim.finish(stage.finish()?).is_err());
         assert!(service.commit(ticket).await.is_err());
+        let error = service
+            .refresh(ticket)
+            .expect_err("observing a retired ticket must not allocate a new lease");
+        assert_eq!(
+            error.downcast_ref::<NativeLeaseRejected>(),
+            Some(&NativeLeaseRejected::Expired)
+        );
         assert_eq!(service.registry()?.bytes, 0);
         assert_eq!(store.stats()?.blobs, 0);
         Ok(())

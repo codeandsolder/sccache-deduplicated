@@ -25,6 +25,7 @@ impl Mesh {
         role: Role,
         path: NetworkPath,
         authorized: Authorization,
+        epoch: u64,
     ) -> Result<()>
     where
         S: Stream<Item = std::result::Result<M, E>> + Sink<M, Error = E> + Unpin + Send + 'static,
@@ -62,7 +63,7 @@ impl Mesh {
             remote_path: hello.path,
         };
         let (candidate, queues) = Link::new(self.local, remote, peer, hello.nonce);
-        let active = self.install(Arc::clone(&candidate))?;
+        let active = self.install(Arc::clone(&candidate), epoch)?;
         if Arc::ptr_eq(&active, &candidate) {
             run(
                 Arc::downgrade(self),
@@ -82,6 +83,7 @@ impl Mesh {
         mut socket: S,
         remote: RemotePeer,
         authorized: Authorization,
+        epoch: u64,
     ) -> Result<Arc<Link>>
     where
         S: Stream<Item = std::result::Result<M, E>> + Sink<M, Error = E> + Unpin + Send + 'static,
@@ -127,7 +129,7 @@ impl Mesh {
             "mesh hello response does not match TLS path"
         );
         let (candidate, queues) = Link::new(self.local, remote, self.local, nonce);
-        let active = self.install(Arc::clone(&candidate))?;
+        let active = self.install(Arc::clone(&candidate), epoch)?;
         if Arc::ptr_eq(&active, &candidate) {
             let mesh = Arc::downgrade(self);
             let policy = self.policy;
@@ -319,7 +321,7 @@ impl Incoming {
                 let Body { bytes, budget } = body;
                 let reply = match handler {
                     Some(service) => match (service.handler)(link.remote, bytes).await {
-                        Ok(bytes) if bytes.len() <= MAX_MESSAGE => Ok(bytes),
+                        Ok(reply) if reply.body.len() <= MAX_MESSAGE => Ok(reply.accept()),
                         Ok(_) => Err(Fault::Rejected("mesh RPC reply exceeds limit".to_owned())),
                         Err(error)
                             if error.downcast_ref::<std::io::Error>().is_some_and(|error| {

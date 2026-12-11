@@ -17,7 +17,7 @@ use crate::{
 use anyhow::{Context, Result};
 use sccache_cluster_identity::{
     Role,
-    mesh::{Mesh, RemotePeer, ServiceRegistration, decode, encode},
+    mesh::{Mesh, ReliablePolicy, RemotePeer, ServiceRegistration, decode, encode},
 };
 use std::sync::Arc;
 
@@ -28,8 +28,10 @@ pub(super) fn register(
 ) -> Result<ServiceRegistration> {
     let sessions = Arc::downgrade(sessions);
     let observe = Arc::clone(observe);
-    tls.mesh()
-        .register_control(MESH_RENEW_LEASE, move |peer, body| {
+    tls.mesh().register_reliable(
+        MESH_RENEW_LEASE,
+        ReliablePolicy::control(),
+        move |peer, body| {
             let sessions = sessions.clone();
             let observe = Arc::clone(&observe);
             async move {
@@ -41,7 +43,8 @@ pub(super) fn register(
                 drop(sessions);
                 encode(&result.map_err(|error| classify(&error)))
             }
-        })
+        },
+    )
 }
 
 pub(in crate::dist::http::server) fn register_worker(
@@ -50,8 +53,10 @@ pub(in crate::dist::http::server) fn register_worker(
     owner: impl Fn(OwnerLeaseRequest) -> Result<OwnerLeaseReply> + Send + Sync + 'static,
 ) -> Result<[ServiceRegistration; 2]> {
     let owner = Arc::new(owner);
-    let owner_registration =
-        mesh.register_control(MESH_WORKER_OWNER_LEASE, move |peer, body| {
+    let owner_registration = mesh.register_reliable(
+        MESH_WORKER_OWNER_LEASE,
+        ReliablePolicy::control(),
+        move |peer, body| {
             let owner = Arc::clone(&owner);
             async move {
                 if peer.role != Role::Scheduler {
@@ -69,9 +74,12 @@ pub(in crate::dist::http::server) fn register_worker(
                     .and_then(std::convert::identity);
                 encode(&result.map_err(|error| classify(&error)))
             }
-        })?;
-    let ingress_registration =
-        mesh.register_control(MESH_WORKER_TREE_LEASE, move |peer, body| {
+        },
+    )?;
+    let ingress_registration = mesh.register_reliable(
+        MESH_WORKER_TREE_LEASE,
+        ReliablePolicy::control(),
+        move |peer, body| {
             let ingress = Arc::clone(&ingress);
             async move {
                 if peer.role != Role::Scheduler {
@@ -87,7 +95,8 @@ pub(in crate::dist::http::server) fn register_worker(
                 drop(ingress);
                 encode(&result.map_err(|error| classify(&error)))
             }
-        })?;
+        },
+    )?;
     Ok([owner_registration, ingress_registration])
 }
 
@@ -131,7 +140,7 @@ async fn renew(
     }
 }
 
-fn classify(error: &anyhow::Error) -> LeaseRenewalFailure {
+pub(super) fn classify(error: &anyhow::Error) -> LeaseRenewalFailure {
     if let Some(failure) = error.downcast_ref::<LeaseRenewalFailure>() {
         return *failure;
     }

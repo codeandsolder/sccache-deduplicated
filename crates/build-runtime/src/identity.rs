@@ -206,7 +206,9 @@ impl std::error::Error for BlobIntegrityError {}
 /// The kind of filesystem object promised by an output declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutputKind {
-    /// One regular file at the declared path.
+    /// One regular file at the declared path. If the admitted input tree
+    /// contains this file, execution receives a private copy for replacement.
+    /// An unchanged optional replacement is omitted from the result.
     File,
     /// A complete directory snapshot, including any remaining input entries.
     Tree,

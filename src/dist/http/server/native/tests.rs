@@ -1,3 +1,4 @@
+use crate::build_runtime::wire::ReservationControl;
 use sccache_cluster_identity::{
     ClusterCa, EnrollmentAuthority, Identity, PeerConfig, PeerCredentials, Registry, Role,
     TlsCredentials,
@@ -205,8 +206,19 @@ impl TestOwnerTransport {
         use crate::build_runtime::wire::LeaseRenewalFailure;
         use sccache_cluster_identity::mesh::{decode, encode};
         let transport = self.transport(worker)?;
-        let link = transport.mesh_link().await?;
-        let reply = link.call_control(method, encode(&request)?).await?;
+        let _link = transport.mesh_link().await?;
+        let reply = self
+            .scheduler
+            .mesh()?
+            .call_reliable(
+                worker,
+                Role::Node,
+                sccache_cluster_identity::mesh::Lane::Control,
+                method,
+                encode(&request)?,
+                Duration::from_secs(5),
+            )
+            .await?;
         decode::<std::result::Result<R, LeaseRenewalFailure>>(&reply)?.map_err(Into::into)
     }
 }
@@ -337,15 +349,19 @@ impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
                 }
                 _ => {}
             }
-            let transport = self.transport(worker)?;
-            let response = transport
-                .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
-                .header("Content-Type", "application/octet-stream")
-                .body(codec().encode(&request)?)
-                .send()
-                .await?
-                .error_for_status()?;
-            crate::dist::native::decode_response_async(response, 1024 * 1024).await
+            async {
+                let transport = self.transport(worker)?;
+                let response = transport
+                    .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
+                    .header("Content-Type", "application/octet-stream")
+                    .body(codec().encode(&request)?)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                crate::dist::native::decode_response_async(response, 1024 * 1024).await
+            }
+            .await
+            .map_err(crate::dist::native::classify_worker_ingress_error)
         })
     }
 }
@@ -471,7 +487,7 @@ fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
                 super::super::cluster_http::route(
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
-                    |()| Some(BlobRef::MAX_ENCODED_BYTES),
+                    |()| Some(40),
                     move |(): &(), request| {
                         serve_peer_blob(request, &*authorizer, None, |blob| {
                             if let Some((file, encoding)) =
@@ -686,8 +702,6 @@ fn with_native_service_timeout(
         fixture_replica_config(&worker_config, "replica2")?;
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
-    let lease_observer: Arc<ResultObserver<'static>> = Arc::new(|_, _, _| {});
-    let _watch_registrations = register_native_watches(&tls, &sessions, &lease_observer)?;
     drop(credential);
     let enrollment = fixture_enrollment(authority, worker, [replica_id, second_replica_id]);
     let network = Arc::new(NetworkMeter::default());
@@ -700,6 +714,8 @@ fn with_native_service_timeout(
         || Ok(0),
         |_| {},
     );
+    let observer = fixture_result_observer(Arc::clone(&observations));
+    let _watch_registrations = register_native_watches(&tls, &sessions, &observer, &maintenance)?;
     let server = Listener::bind(
         "127.0.0.1:0".parse()?,
         tls,
@@ -973,11 +989,13 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
         let ready = endpoint.maintenance.status()?;
         assert!(ready.requested && ready.frozen && ready.ready);
         assert_eq!(ready.native_requests, 0);
-        for operation in ["retain_open", "admission_open"] {
-            assert_eq!(
-                control(operation, codec().encode(&())?)?.status(),
-                StatusCode::SERVICE_UNAVAILABLE
-            );
+        for operation in [
+            ReservationControl::OpenRetention,
+            ReservationControl::OpenAdmission,
+        ] {
+            let result =
+                runtime.block_on(client.reservation_control(operation, Duration::from_secs(2)));
+            assert!(result.is_err_and(|error| error.is::<NativeServiceBusy>()));
         }
         assert_eq!(
             control("tree_offer", codec().encode(&tree)?)?.status(),
@@ -1025,16 +1043,34 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
                 WorkerLeaseControl,
             };
             use sccache_cluster_identity::mesh::{decode, encode};
-            let link = peer.mesh_link().await?;
+            let _link = peer.mesh_link().await?;
+            let mesh = endpoint.client.current()?.mesh()?;
+            let worker = endpoint.worker.current()?.id()?;
             let payload = encode(&WorkerLeaseControl::Release(group))?;
-            let response = link
-                .call_control(MESH_WORKER_OWNER_LEASE, payload.clone())
+            let response = mesh
+                .call_reliable(
+                    worker,
+                    Role::Node,
+                    sccache_cluster_identity::mesh::Lane::Control,
+                    MESH_WORKER_OWNER_LEASE,
+                    payload.clone(),
+                    Duration::from_secs(5),
+                )
                 .await?;
             assert_eq!(
                 decode::<std::result::Result<OwnerLeaseReply, LeaseRenewalFailure>>(&response)?,
                 Err(LeaseRenewalFailure::Unauthorized)
             );
-            let response = link.call_control(MESH_WORKER_TREE_LEASE, payload).await?;
+            let response = mesh
+                .call_reliable(
+                    worker,
+                    Role::Node,
+                    sccache_cluster_identity::mesh::Lane::Control,
+                    MESH_WORKER_TREE_LEASE,
+                    payload,
+                    Duration::from_secs(5),
+                )
+                .await?;
             assert_eq!(
                 decode::<std::result::Result<TreeIngressReply, LeaseRenewalFailure>>(&response)?,
                 Err(LeaseRenewalFailure::Unauthorized)
@@ -1062,7 +1098,7 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
 
 #[test]
 fn metadata_refusals_preserve_status_through_native_response() {
-    for operation in ["close", "retain_close", "admit", "tree_close"] {
+    for operation in ["admit", "tree_close"] {
         for (error, expected) in [
             (BoundedReadError::TooLarge, StatusCode::PAYLOAD_TOO_LARGE),
             (
@@ -1075,6 +1111,21 @@ fn metadata_refusals_preserve_status_through_native_response() {
             assert_eq!(native_response(operation, Err(error)).status(), expected);
         }
     }
+}
+
+#[test]
+fn native_response_preserves_local_failure_over_retryable_context() {
+    use crate::build_runtime::{BlobDestinationError, LocalUploadError};
+    let error = anyhow::Error::new(NativeServiceBusy).context(BlobDestinationError);
+    assert_eq!(
+        native_response("tree_upload", Err(error)).status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let error = anyhow::Error::new(NativeInputRejected).context(LocalUploadError);
+    assert_eq!(
+        native_response("tree_upload", Err(error)).status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
 }
 
 fn verify_compressed_download(
@@ -1254,7 +1305,7 @@ fn with_peer_sources_for(
                 super::super::cluster_http::route(
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
-                    |()| Some(BlobRef::MAX_ENCODED_BYTES),
+                    |()| Some(40),
                     move |(): &(), request| {
                         serve_peer_blob(request, &*authorizer, None, |blob| {
                             Ok(open(peer, blob)?.map(|(file, encoding)| {
@@ -1648,12 +1699,10 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
                 blob,
                 encoding: BlobEncoding::Raw as u8,
             }
-            .to_wire();
+            .to_wire()
+            .to_vec();
             let (resume, paused) = tokio::sync::oneshot::channel::<()>();
-            let stream =
-                stream::once(
-                    async move { Ok::<_, std::io::Error>(Bytes::copy_from_slice(&header)) },
-                )
+            let stream = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(header)) })
                 .chain(stream::once(async move {
                     paused.await.map_err(std::io::Error::other)?;
                     Ok(Bytes::from(bytes))
@@ -1738,6 +1787,65 @@ const fn bulk_upload_fixture_metadata() -> TreeMetadata {
             nanoseconds: 0,
         },
     }
+}
+
+#[test]
+fn authenticated_peer_content_reports_service_timing_without_changing_bytes() -> Result<()> {
+    use crate::dist::http::transport::PeerServiceTiming;
+    with_native_service(|endpoint, _, _, _| {
+        let bytes = b"timed worker content";
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let manifest = ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob,
+                    mode: Some(0o644),
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        };
+        publish_fixture_result(&endpoint.worker_store, &manifest, &[(blob, bytes)])?;
+        let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+        let token = authorizer
+            .generate_blob_token(blob, BlobRecipient::Node(endpoint.client.current()?.id()?))?;
+        let transport = endpoint.worker_transport(&endpoint.client)?;
+        crate::http_client::io_runtime()?.block_on(async {
+            let response = transport
+                .request(http::Method::POST, crate::dist::http::paths::WORKER_BLOB)?
+                .bearer_auth(token)
+                .header("Content-Type", "application/octet-stream")
+                .body(sccache_binary_codec::encoding().encode(&blob)?)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await?
+                .error_for_status()?;
+            let timing = PeerServiceTiming::read(response.headers())
+                .context("authenticated content reply omitted server timing")?;
+            assert!(timing.handler > 0);
+            let encoding = BlobEncoding::from_http_value(
+                response
+                    .headers()
+                    .get("x-sccache-cas-encoding")
+                    .context("missing encoding")?
+                    .to_str()?,
+            )?;
+            let mut decoded = Vec::new();
+            crate::build_runtime::transfer_native_blob(
+                Cursor::new(response.bytes().await?),
+                std::io::sink(),
+                &mut decoded,
+                blob,
+                encoding,
+            )?;
+            assert_eq!(decoded, bytes);
+            Ok(())
+        })
+    })
 }
 
 #[test]
@@ -3723,6 +3831,62 @@ async fn physical_blob_response_preserves_content_and_reuses_encoded_files() -> 
     Ok(())
 }
 
+fn replace_expired_http_offer(
+    endpoint: &TestEndpoint,
+    client: &NativeCacheClient,
+    ticket: Ticket,
+    input: crate::build_runtime::wire::InputDemand,
+    offer: &crate::build_runtime::wire::RoutedTreeOffer,
+    bytes: &[u8],
+) -> Result<crate::build_runtime::wire::RoutedTreeOffer> {
+    use crate::build_runtime::wire::InputPoll;
+    let missing = input.blob;
+    // A worker-side lease can disappear while the scheduler's last
+    // positive proof is still live. Verify the actual HTTP rejection
+    // with a complete metadata-only request: a streaming upload can
+    // instead observe an interruption when the unread body is dropped.
+    endpoint.ingress.release(offer.ticket)?;
+    let header = UploadHeader {
+        ticket: offer.ticket,
+        blob: missing,
+        encoding: BlobEncoding::Raw as u8,
+    }
+    .to_wire()
+    .to_vec();
+    let rejected = crate::http_client::io_runtime()?.block_on(
+        endpoint
+            .worker_transport(&endpoint.client)?
+            .request(http::Method::POST, "/api/v1/distserver/tree_upload")?
+            .header("Content-Type", "application/octet-stream")
+            .body(header)
+            .send(),
+    )?;
+    assert_eq!(rejected.status(), http::StatusCode::GONE);
+    let error = client
+        .upload_origin_input(offer, missing, Cursor::new(bytes))
+        .expect_err("retired worker ticket must reject the upload");
+    assert!(
+        crate::dist::native::lease_revoked(&error)
+            || crate::dist::native::retryable_transport_error(&error),
+        "unexpected upload failure: {error:#}"
+    );
+    let InputPoll::Demand {
+        input: replacement_demand,
+        offer: replacement,
+    } = client.wait_input_for_test(ticket)?
+    else {
+        anyhow::bail!("missing replacement origin input");
+    };
+    assert_eq!(replacement_demand, input);
+    assert_ne!(replacement.ticket, offer.ticket);
+    assert_eq!(replacement.missing, [missing]);
+    let error = client
+        .complete_input(ticket, input, offer.ticket)
+        .expect_err("old origin commit must not affect the replacement");
+    assert!(crate::dist::native::lease_revoked(&error));
+    Ok(*replacement)
+}
+
 #[test]
 fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
     use crate::build_runtime::wire::{InputDemand, InputPoll};
@@ -3756,6 +3920,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
                 blob: missing
             }
         );
+        let offer = replace_expired_http_offer(url, &client, ticket, input, &offer, &bytes)?;
         let before = network
             .snapshot()
             .receive
@@ -3764,6 +3929,18 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             .map(|peer| peer.body_bytes)
             .sum::<u64>();
         client.upload_origin_input(&offer, missing, Cursor::new(&bytes))?;
+        // A lost body acknowledgement can be recovered by observation
+        // without reopening or transferring the verified stage.
+        let InputPoll::Demand {
+            input: replay,
+            offer: observed,
+        } = client.wait_input_for_test(ticket)?
+        else {
+            anyhow::bail!("missing staged input observation");
+        };
+        assert_eq!(replay, input);
+        assert_eq!(observed.ticket, offer.ticket);
+        assert_eq!(observed.missing, []);
         client.complete_input(ticket, input, offer.ticket)?;
         let mut actual = Vec::new();
         url.worker_store
@@ -3799,13 +3976,90 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         let owner = url.worker.current()?.id()?;
         assert_eq!(
             *observations.lock().unwrap(),
-            vec![
-                (owner, JobId(42), Observation::Staged),
-                (owner, JobId(42), Observation::Staged),
-            ]
+            vec![(owner, JobId(42), Observation::Staged)]
         );
         assert_eq!(client.wait_input_for_test(ticket)?, InputPoll::Complete);
         worker.fail(ticket)?;
+        client.close(ticket)?;
+        Ok(())
+    })
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn origin_supply_reopens_only_after_observing_replacement_offer() -> Result<()> {
+    use crate::build_runtime::wire::{InputDemand, InputPoll};
+    use std::time::Instant;
+    with_native_service(|endpoint, _, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let bytes = b"immutable origin payload";
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let unused = BlobRef {
+            id: ContentId::of(b"unused"),
+            size: 6,
+        };
+        let (ticket, tree, spec) = admit_lazy_input_fixture(&client, blob, unused)?;
+        assert!(matches!(
+            client.schedule(ticket, spec)?,
+            ScheduleReply::Assigned(_)
+        ));
+        let read = worker.open_tree(ticket, tree)?;
+        verify_pending_prefetch(endpoint, read.ticket, blob)?;
+        let InputPoll::Demand { input, offer } = client.wait_input_for_test(ticket)? else {
+            anyhow::bail!("missing initial offer");
+        };
+        assert_eq!(input, InputDemand { tree, blob });
+        let content_tree = NativeStore::blob_retention_manifest(blob)?.id()?;
+        // Simulate the worker finishing its ordinary local pin and staging
+        // barrier once the origin has committed actual bytes.
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        let mut opened = 0;
+        std::thread::scope(|scope| {
+            let finished = scope.spawn(|| -> Result<()> {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !cancelled.is_cancelled() && Instant::now() < deadline {
+                    if let Some(pin) = endpoint.worker_store.lookup_tree(content_tree)? {
+                        worker.inputs_staged(ticket)?;
+                        drop(pin);
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                anyhow::bail!("origin input never reached worker")
+            });
+            let result = client.supply_test_input(ticket, tree, |demand| {
+                assert_eq!(demand, input);
+                opened += 1;
+                if opened == 1 {
+                    // The initial observation is valid, then the worker
+                    // loses that reservation before the first source upload.
+                    endpoint.ingress.release(offer.ticket)?;
+                }
+                Ok(Box::new(Cursor::new(bytes)))
+            });
+            cancelled.cancel();
+            let staged = finished
+                .join()
+                .map_err(|_| anyhow::anyhow!("worker input fixture panicked"))?;
+            result?;
+            staged
+        })?;
+        assert_eq!(
+            opened, 2,
+            "one reopen is needed for the distinct worker reservation"
+        );
+        let mut actual = Vec::new();
+        endpoint
+            .worker_store
+            .open_available_blob(blob)?
+            .context("missing backfilled content")?
+            .read_to_end(&mut actual)?;
+        assert_eq!(actual, bytes);
+        worker.close(read.ticket)?;
         client.close(ticket)?;
         Ok(())
     })

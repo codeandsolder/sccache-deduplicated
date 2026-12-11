@@ -374,9 +374,16 @@ impl MemoTransport {
             }
         };
         let result = work(candidate.as_deref().map(AsRef::as_ref));
-        let update = result
-            .as_ref()
-            .map_or(&Update::Discard, |(_, update)| update);
+        let update = result.as_ref().map_or_else(
+            |_| {
+                if candidate.is_some() {
+                    &Update::Keep
+                } else {
+                    &Update::Discard
+                }
+            },
+            |(_, update)| update,
+        );
         let publication = (|| {
             stream.write_all(&frame(update)?)?;
             let acknowledgement: Reply<()> = read_sync_frame(stream)?;
@@ -536,6 +543,81 @@ mod tests {
         broker
             .join()
             .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn aborted_validator_does_not_evict_retained_record_through_broker() -> Result<()> {
+        let probes = Arc::new(ProbeStore::default());
+        let scope = ContentId::of(b"authenticated caller");
+        let key = [42; 32];
+        let (transport, broker) = test_transport(scope, Arc::clone(&probes))?;
+        transport.probe(key, |_| Ok(((), Update::Publish(vec![1]))))?;
+        let aborted: Result<()> = transport.probe(key, |candidate| {
+            assert_eq!(candidate, Some([1].as_slice()));
+            anyhow::bail!("caller cancelled")
+        });
+        assert!(aborted.is_err());
+        // Both the broker and daemon-local stores must preserve the same
+        // observation on an aborted validation.
+        let aborted: Result<()> = probes.transact(scope, key, |candidate| {
+            assert_eq!(candidate, Some([1].as_slice()));
+            anyhow::bail!("caller cancelled")
+        });
+        assert!(aborted.is_err());
+        transport.probe(key, |candidate| {
+            assert_eq!(candidate, Some([1].as_slice()));
+            Ok(((), Update::Keep))
+        })?;
+        drop(transport);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn retained_probe_is_available_through_independent_brokers_during_validation() -> Result<()> {
+        let probes = Arc::new(ProbeStore::default());
+        let scope = ContentId::of(b"concurrent authenticated callers");
+        let key = [42; 32];
+        let (first, broker_a) = test_transport(scope, Arc::clone(&probes))?;
+        let (second, broker_b) = test_transport(scope, probes)?;
+        first.probe(key, |_| Ok(((), Update::Publish(vec![1]))))?;
+        // Keep the first IPC transaction open while a separate executor
+        // validates and publishes. A warm reader must never become a miss
+        // merely because another executor is still validating its witness.
+        first.probe(key, |candidate| {
+            assert_eq!(candidate, Some([1].as_slice()));
+            second.probe(key, |concurrent| {
+                assert_eq!(concurrent, Some([1].as_slice()));
+                Ok(((), Update::Keep))
+            })?;
+            second.probe(key, |concurrent| {
+                assert_eq!(concurrent, Some([1].as_slice()));
+                Ok(((), Update::Publish(vec![2])))
+            })?;
+            Ok(((), Update::Discard))
+        })?;
+        first.probe(key, |candidate| {
+            assert_eq!(candidate, Some([2].as_slice()));
+            Ok(((), Update::Keep))
+        })?;
+        drop(first);
+        drop(second);
+        for broker in [broker_a, broker_b] {
+            broker
+                .join()
+                .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        }
         Ok(())
     }
 

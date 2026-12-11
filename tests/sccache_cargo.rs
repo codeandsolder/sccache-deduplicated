@@ -111,19 +111,20 @@ fn test_run_log() -> Result<()> {
         .prefix("sccache_test_rust_cargo")
         .tempdir()
         .context("Failed to create tempdir")?;
-    let tmppath = tempdir.path().join("perm.log");
-    let _system = harness::DistSystem::new_cold(&harness::sccache_path(), tempdir.path());
-    let cfg = harness::sccache_client_cfg();
+    let mut system = harness::DistSystem::new_cold(&harness::sccache_path(), tempdir.path());
+    system.add_scheduler();
+    let mut cfg = harness::sccache_client_cfg();
+    system.configure_client(&mut cfg);
+    let config = tempdir.path().join("sccache-cfg.json");
     harness::write_json_cfg(tempdir.path(), "sccache-cfg.json", &cfg);
-    let mut cmd = helpers::test_sccache_command();
-    cmd.arg("--start-server")
-        .env("SCCACHE_CONF", tempdir.path().join("sccache-cfg.json"))
-        .env("SCCACHE_ERROR_LOG", &tmppath) // Should not work
-        .env("SCCACHE_LOG", "debug");
-
-    cmd.assert().success();
-    stop_sccache()?;
-    assert!(Path::new(&tmppath).is_file());
+    harness::start_local_daemon(&config, &tempdir.path().join("cached-config"));
+    helpers::test_sccache_command()
+        .arg("--show-stats")
+        .assert()
+        .try_success()?;
+    assert!(harness::stop_local_daemon());
+    let log = fs::read_to_string(config.with_extension("log"))?;
+    assert!(log.contains("Node submission listening on"), "{log}");
     Ok(())
 }
 

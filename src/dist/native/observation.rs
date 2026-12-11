@@ -246,7 +246,15 @@ impl NativeCacheClient {
         let mut last_error = None;
         for address in self
             .routes
-            .ordered(allocation.peer, role, &allocation.routes)
+            .ordered_for_request(
+                allocation.peer,
+                role,
+                &allocation.routes,
+                None,
+                &[],
+                deadline.remaining()?,
+            )
+            .await
         {
             let transport = self.routes.endpoint(allocation.peer, role, address)?;
             let response = transport
@@ -265,7 +273,20 @@ impl NativeCacheClient {
                     self.routes.failed(allocation.peer, role, address);
                     last_error = Some(error);
                 }
-                result => return decode_response_async(result?.error_for_status()?, limit).await,
+                result => {
+                    let result = async {
+                        let response = result?.error_for_status()?;
+                        decode_response_async(response, limit).await
+                    }
+                    .await;
+                    if let Err(error) = &result
+                        && let Some(error) = error.downcast_ref::<wreq::Error>()
+                    {
+                        self.routes
+                            .note_http_failure(allocation.peer, role, address, error);
+                    }
+                    return result;
+                }
             }
         }
         Err(last_error.context("no worker route available")?.into())

@@ -6,8 +6,9 @@ use std::path::Path;
 
 use super::c::{CCompilerKind, ParsedArguments};
 use crate::errors::{Context, Result};
-use crate::mock_command::{CommandCreatorSync, RunCommand};
-use crate::util::run_input_output;
+use crate::mock_command::CommandCreatorSync;
+#[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+use {crate::mock_command::RunCommand, crate::util::run_input_output};
 
 pub(super) const DARWIN_ENVIRONMENT: &[&str] = &[
     "SDKROOT",
@@ -137,16 +138,15 @@ pub(super) async fn normalize<T: CommandCreatorSync>(
     };
     environment = deterministic_environment(environment).into_iter().collect();
     if environment.iter().any(|(name, _)| darwin_variable(name)) {
-        let mut command = creator.clone().new_command_sync(executable);
-        command
-            .args(&parsed.preprocessor_args)
-            .args(&parsed.common_args)
-            .args(&parsed.arch_args)
-            .arg(query)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(environment.clone());
-        let output = run_input_output(command, None).await?;
+        let arguments = parsed
+            .preprocessor_args
+            .iter()
+            .chain(&parsed.common_args)
+            .chain(&parsed.arch_args)
+            .cloned()
+            .chain(std::iter::once(OsString::from(query)))
+            .collect::<Vec<_>>();
+        let output = target_information(creator, executable, cwd, &environment, arguments).await?;
         let triple = std::str::from_utf8(&output.stdout)
             .context("compiler target was not UTF-8")?
             .trim();
@@ -159,6 +159,51 @@ pub(super) async fn normalize<T: CommandCreatorSync>(
         reduce_environment(kind, false, &mut environment);
     }
     Ok(environment)
+}
+
+async fn target_information<T: CommandCreatorSync>(
+    creator: &T,
+    executable: &Path,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+    arguments: Vec<OsString>,
+) -> Result<std::process::Output> {
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    {
+        let reuse = if opaque_driver_extension(&arguments)
+            || environment
+                .iter()
+                .any(|(key, value)| key == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+        {
+            super::native_query::Reuse::CaptureOnly
+        } else {
+            super::native_query::Reuse::Verified
+        };
+        let output = super::native_query::run(
+            creator,
+            executable,
+            cwd,
+            environment,
+            arguments,
+            &tokio::runtime::Handle::current(),
+            reuse,
+        )
+        .await?;
+        if !output.status.success() {
+            return Err(crate::errors::ProcessError(output).into());
+        }
+        Ok(output)
+    }
+    #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+    {
+        let mut command = creator.clone().new_command_sync(executable);
+        command
+            .args(&arguments)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(environment.to_vec());
+        run_input_output(command, None).await
+    }
 }
 
 // These are actual extension-loading controls, not general forwarding or
@@ -297,6 +342,9 @@ fn link_variable(name: &OsStr) -> bool {
                 | "COMPILER_RT_PATH"
                 | "STAGING_DIR"
                 | "LIB"
+                | "LLD_REPRODUCE"
+                | "LINK"
+                | "_LINK_"
         )
 }
 
@@ -335,6 +383,9 @@ mod tests {
             ("INVOCATION_ID", "42"),
             ("PATH", "/tool/bin:/usr/bin"),
             ("LIBRARY_PATH", "/sdk/lib"),
+            ("LLD_REPRODUCE", "report.tar"),
+            ("LINK", "/debug"),
+            ("_LINK_", "/noimplib"),
             ("CPATH", "/sdk/include"),
             ("LD_RUN_PATH", "/runtime/lib"),
             ("GCC_EXEC_PREFIX", "/tool/libexec/"),
@@ -364,6 +415,9 @@ mod tests {
         for (name, value) in [
             ("PATH", "/tool/bin:/usr/bin"),
             ("LIBRARY_PATH", "/sdk/lib"),
+            ("LLD_REPRODUCE", "report.tar"),
+            ("LINK", "/debug"),
+            ("_LINK_", "/noimplib"),
             ("CPATH", "/sdk/include"),
             ("LD_RUN_PATH", "/runtime/lib"),
             ("GCC_EXEC_PREFIX", "/tool/libexec/"),

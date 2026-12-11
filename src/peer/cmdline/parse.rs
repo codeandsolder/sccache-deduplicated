@@ -242,6 +242,12 @@ fn identity_commands(
                 ),
         )
         .subcommand(
+            ClapCommand::new("enrollment-directory")
+                .about("Print the enrollment directory from a validated service configuration")
+                .arg(config_with_help_message("Use the service configuration at PATH").required(true))
+                .arg(flag_infer_long("role").value_parser(["scheduler", "worker", "node"]).required(true)),
+        )
+        .subcommand(
             ClapCommand::new("cluster-migrate-registry")
                 .about("Convert the stopped scheduler registry to the current node metadata format")
                 .arg(flag_infer_long("directory").value_parser(clap::value_parser!(PathBuf)).required(true)),
@@ -389,6 +395,9 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
                 .context("missing member directory")?
                 .clone(),
         },
+        Some(("enrollment-directory", matches)) => {
+            Command::EnrollmentDirectory(enrollment_directory(matches)?)
+        }
         Some(("cluster-migrate-registry", matches)) => Command::ClusterMigrateRegistry {
             directory: matches
                 .get_one::<PathBuf>("directory")
@@ -585,6 +594,32 @@ fn package_source(
             .get_one::<u64>("size")
             .context("missing package size")?,
     })
+}
+
+fn enrollment_directory(matches: &clap::ArgMatches) -> anyhow::Result<PathBuf> {
+    let directory = match matches.get_one::<String>("role").map(String::as_str) {
+        Some("scheduler") => {
+            load_service_config(matches, config::scheduler::from_path)?.cluster_directory
+        }
+        Some("worker") => {
+            load_service_config(matches, config::server::from_path)?
+                .cluster
+                .directory
+        }
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        Some("node") => {
+            load_service_config(matches, config::node::NodeConfig::from_path)?
+                .worker
+                .cluster
+                .directory
+        }
+        _ => bail!("unsupported enrollment configuration role"),
+    };
+    anyhow::ensure!(
+        directory.is_absolute(),
+        "enrollment directory must be absolute"
+    );
+    Ok(directory)
 }
 
 fn load_service_config<T>(

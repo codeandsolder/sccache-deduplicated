@@ -13,7 +13,7 @@ pub(super) use dialect::Dialect;
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
-    fs::{File, Metadata, OpenOptions},
+    fs::{File, Metadata},
     path::Path,
 };
 
@@ -38,7 +38,11 @@ impl ResponseBudget {
         Self { remaining }
     }
 
-    fn charge(&mut self, bytes: u64) -> Result<()> {
+    pub(super) const fn remaining_bytes(&self) -> u64 {
+        self.remaining
+    }
+
+    pub(super) fn charge(&mut self, bytes: u64) -> Result<()> {
         let Some(remaining) = self.remaining.checked_sub(bytes) else {
             self.remaining = 0;
             anyhow::bail!("compiler response expansion exceeds metadata budget");
@@ -59,21 +63,8 @@ impl ResponseBudget {
 
     fn open(&mut self, path: &Path) -> Result<(File, Metadata)> {
         self.charge_path(path)?;
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            // A response file is replayable metadata, not a byte stream.
-            // Never wait for a writer on a FIFO during compiler classification.
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        let file = options.open(path)?;
+        let file = sccache_bounded_io::open_regular(path)?;
         let metadata = file.metadata()?;
-        ensure!(
-            metadata.is_file(),
-            "compiler response is not a regular file"
-        );
         Ok((file, metadata))
     }
 

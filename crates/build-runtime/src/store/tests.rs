@@ -1422,6 +1422,85 @@ fn wait_until_versions_mature(paths: &[&Path]) -> Result<()> {
 }
 
 #[test]
+fn racing_link_metadata_changes_reverify_the_opened_inode() -> Result<()> {
+    for encoding in [BlobEncoding::Raw, BlobEncoding::ZstdChunks] {
+        let directory = tempfile::tempdir()?;
+        let store = NativeStore::open(&directory.path().join("store"))?;
+        let bytes = b"immutable fixture content";
+        let alternate = b"corrupted fixture content";
+        let stage = |content: &[u8]| match encoding {
+            BlobEncoding::Raw => stage_raw(&store, content),
+            BlobEncoding::ZstdChunks => store.stage(content),
+        };
+        let original = stage(bytes)?;
+        let physical = fs::read(&original.path)?;
+        let blob = original.reference();
+        let other = stage(alternate)?;
+        let corrupt = fs::read(&other.path)?;
+        assert_eq!(physical.len(), corrupt.len());
+        drop(other);
+        let tree = store
+            .publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, vec![original])?;
+        let path = store.inner.physical_blob_path(blob.id, encoding);
+        let alias = directory.path().join("worker-alias");
+
+        // Exercise both a freshly observed inode and a mature memoized one.
+        for mature in [false, true] {
+            if mature {
+                wait_until_versions_mature(&[&path])?;
+                assert!(store.lookup_tree(tree.id())?.is_some());
+            }
+            let file = File::open(&path)?;
+            let observed = file.metadata()?;
+            if mature {
+                fs::remove_file(&alias)?;
+            } else {
+                fs::hard_link(&path, &alias)?;
+            }
+            assert_ne!(observed.nlink(), file.metadata()?.nlink());
+            let mut reader = store
+                .inner
+                .verify_opened_inode(file, observed, encoding, blob)?
+                .context("valid immutable content was lost after a link change")?;
+            let mut actual = Vec::new();
+            reader.read_to_end(&mut actual)?;
+            assert_eq!(actual, bytes);
+        }
+
+        // A metadata change is not permission to ignore corruption.
+        let file = File::open(&path)?;
+        let observed = file.metadata()?;
+        fs::hard_link(&path, &alias)?;
+        rewrite_resident_payload(&path, &corrupt)?;
+        assert!(
+            store
+                .inner
+                .verify_opened_inode(file, observed, encoding, blob)?
+                .is_none()
+        );
+
+        // The layout itself may have been observed before a racing resize.
+        // Rebuild it on the same descriptor; never reuse an old frame index.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        fs::write(&path, [])?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+        let file = File::open(&path)?;
+        let observed = file.metadata()?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        fs::write(&path, &physical)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+        let mut reader = store
+            .inner
+            .verify_opened_inode(file, observed, encoding, blob)?
+            .context("valid repaired inode did not reopen after stale layout")?;
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual)?;
+        assert_eq!(actual, bytes);
+    }
+    Ok(())
+}
+
+#[test]
 fn mature_attestations_survive_restart_and_shared_inode_mutations_invalidate_both_stores()
 -> Result<()> {
     let directory = tempfile::tempdir()?;

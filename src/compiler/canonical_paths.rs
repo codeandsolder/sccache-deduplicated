@@ -472,8 +472,11 @@ impl CanonicalRustPaths {
         // compiler outputs and generated OUT_DIR inputs live in a separate
         // per-invocation build-dir. Mapping only target_directory makes those
         // compiler inputs unstable or rejects them outright.
-        let intermediate_root = actual_build_root
-            .filter(|root| root != &target_root && !root.starts_with(&target_root));
+        // An explicitly separate build-dir can be below the final target.
+        // Its physical directory spelling is not an output identity.
+        let intermediate_root = actual_build_root.filter(|root| {
+            root != &target_root && (!root.starts_with(&target_root) || has_cargo_root_marker(root))
+        });
         let cargo_home = env_value(env, "SCCACHE_CANONICAL_CARGO_HOME")
             .or_else(|| env_value(env, "CARGO_HOME"))
             .or_else(|| env_value(env, "HOME").map(|home| home.join(".cargo")));
@@ -1192,6 +1195,50 @@ mod tests {
             roots.to_canonical(&dependency),
             Path::new("/target/debug/deps/liballocator_api2-abcdef.rmeta")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn managed_publication_roots_relocate_independent_of_physical_scope() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("workspace");
+        let target = temp.path().join("target");
+        std::fs::create_dir(&source)?;
+        std::fs::create_dir(&target)?;
+        std::fs::write(source.join("Cargo.toml"), "[workspace]")?;
+        for transaction in [
+            target.join(".sccache-retained/target-hash/workspace-hash/current"),
+            temp.path().join("outside/another-workspace/current"),
+        ] {
+            let output = transaction.join("debug/deps");
+            std::fs::create_dir_all(&output)?;
+            std::fs::write(transaction.join("CACHEDIR.TAG"), b"")?;
+            let nested = transaction.join("nested/{workspace-path-hash}");
+            let key = OsString::from("CARGO_BUILD_BUILD_DIR");
+            let env = vec![
+                ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+                ("CARGO_TARGET_DIR".into(), target.clone().into_os_string()),
+                (key.clone(), nested.clone().into_os_string()),
+            ];
+            let paths = CanonicalRustPaths::from_env_with_output_dir(
+                &env,
+                &source,
+                Path::new("/rust"),
+                Some(&output),
+                None,
+            )
+            .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
+            assert_eq!(
+                paths.to_canonical(&output),
+                Path::new("/intermediate/debug/deps")
+            );
+            assert_eq!(
+                paths.env_value_to_canonical(&key, nested.as_os_str()),
+                "/intermediate/nested/{workspace-path-hash}"
+            );
+            let preserved = paths.env_to_canonical_preserving(&env, &HashSet::from([key]));
+            assert_eq!(env_value(&preserved, "CARGO_BUILD_BUILD_DIR"), Some(nested));
+        }
         Ok(())
     }
 

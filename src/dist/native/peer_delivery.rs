@@ -38,6 +38,8 @@ pub(super) struct PeerDownloadStats {
     last_header_failure: Option<crate::dist::cluster_routes::Route>,
     headers: Duration,
     body: Duration,
+    server_samples: u64,
+    server: crate::dist::http::transport::PeerServiceTiming,
     #[cfg(feature = "dist-client")]
     route: Option<(
         crate::build_runtime::PeerId,
@@ -73,6 +75,13 @@ impl PeerDownloadStats {
                     self.last_header_failure = Some(route);
                 }
             }
+        }
+    }
+
+    fn server_timing(&mut self, headers: &http::HeaderMap) {
+        if let Some(timing) = crate::dist::http::transport::PeerServiceTiming::read(headers) {
+            self.server_samples = self.server_samples.saturating_add(1);
+            self.server.add(timing);
         }
     }
 
@@ -230,6 +239,22 @@ impl BlobDeliveryStats {
             ),
             ("sccache.result.body_ns", nanos(self.peer.body).to_string()),
             (
+                "sccache.result.server_timing_samples",
+                self.peer.server_samples.to_string(),
+            ),
+            (
+                "sccache.result.server_request_body_ns",
+                self.peer.server.body.to_string(),
+            ),
+            (
+                "sccache.result.server_blocking_queue_ns",
+                self.peer.server.queue.to_string(),
+            ),
+            (
+                "sccache.result.server_handler_ns",
+                self.peer.server.handler.to_string(),
+            ),
+            (
                 "sccache.result.slot_wait_ns",
                 nanos(self.slot_wait).to_string(),
             ),
@@ -254,6 +279,10 @@ impl BlobDeliveryStats {
             "sccache.result.local_bytes",
             self.peer.local_bytes.to_string(),
         ));
+        self.annotate_route(span);
+    }
+
+    fn annotate_route(self, span: &mut crate::latency_trace::LatencySpan) {
         if let Some(route) = self.peer.last_header_failure {
             span.attributes.push((
                 "sccache.result.last_failed_route",
@@ -666,6 +695,7 @@ impl NativeCacheClient {
                     address,
                     budget,
                     crate::dist::http::paths::WORKER_BLOB,
+                    stats.as_deref_mut(),
                 )
                 .await;
             if let Some(stats) = stats.as_deref_mut() {
@@ -767,6 +797,7 @@ impl NativeCacheClient {
                     address,
                     RouteBudget::new(route, remaining),
                     crate::dist::http::paths::WORKER_ARCHIVE,
+                    None,
                 )
                 .await
             {
@@ -789,6 +820,7 @@ impl NativeCacheClient {
         address: crate::dist::cluster_routes::Route,
         budget: RouteBudget,
         path: &str,
+        stats: Option<&mut PeerDownloadStats>,
     ) -> Result<Option<(MeasuredReader<AsyncResponseReader>, BlobEncoding)>> {
         let client = self.routes.endpoint(source.peer, Role::Node, address)?;
         let started = Instant::now();
@@ -799,6 +831,9 @@ impl NativeCacheClient {
             .timeout(budget.total)
             .body(codec().encode(&blob)?);
         let response = tokio::time::timeout(budget.headers, request.send()).await??;
+        if let Some(stats) = stats {
+            stats.server_timing(response.headers());
+        }
         self.routes.observe_response(
             source.peer,
             Role::Node,

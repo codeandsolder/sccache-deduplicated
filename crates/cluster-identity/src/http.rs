@@ -41,7 +41,7 @@ use super::{
 mod client;
 mod idle_write;
 mod mesh_upgrade;
-pub use client::{ClusterHttpClient, EnrollmentClient};
+pub use client::{ClusterHttpClient, EnrollmentClient, MeshDialPurpose};
 
 pub const PATH_HEADER: &str = "x-sccache-network-path";
 
@@ -365,6 +365,7 @@ impl ClusterListener {
         // Match the outbound transport: small TLS/control records must not
         // wait behind unacknowledged writes on an otherwise idle connection.
         socket.set_nodelay(true)?;
+        let epoch = self.mesh.topology_epoch();
         // The listener already bounds accepted sockets. Queue handshake
         // admission instead of resetting valid connections during a burst.
         // Admission and TLS negotiation share one deadline.
@@ -425,7 +426,7 @@ impl ClusterListener {
             .take();
         if let Some(upgrade) = upgraded {
             let peer = peer.context("mesh upgrade has no authenticated peer")?;
-            mesh_upgrade::serve(&self.mesh, upgrade, peer, local_expiry, authorize).await?;
+            mesh_upgrade::serve(&self.mesh, upgrade, peer, local_expiry, authorize, epoch).await?;
         }
         Ok(())
     }
