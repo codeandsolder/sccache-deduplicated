@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 use tokio::{sync::watch, task::JoinHandle};
@@ -264,9 +264,34 @@ async fn maintain(
     }
 }
 
+#[derive(Default)]
+struct DemandRoutes {
+    hints: Option<RouteSet>,
+    membership: Option<RouteSet>,
+}
+
+impl DemandRoutes {
+    fn effective(&self, role: Role) -> Option<RouteSet> {
+        match (&self.hints, &self.membership) {
+            (Some(hints), Some(membership)) if role == Role::Scheduler => {
+                // A native client may have a different configured listener
+                // from the scheduler control listener in the roster. Both
+                // are authenticated mesh routes. Keep the configured fallback
+                // but use the latest membership, not old discovered aliases.
+                Some(RouteSet::new(hints.primary, membership.iter()))
+            }
+            (_, Some(membership)) => Some(membership.clone()),
+            (hints, None) => hints.clone(),
+        }
+    }
+}
+
 /// Coalesce all outstanding reliable calls to one peer onto the same
 /// event-driven path maintainer, including clients without a listener.
 pub(in crate::dist) struct Demand {
+    peer: PeerId,
+    role: Role,
+    routes: Mutex<DemandRoutes>,
     hints: watch::Sender<Vec<Advertisement>>,
     _task: PathTask,
 }
@@ -278,8 +303,23 @@ impl Demand {
         role: Role,
         hints: Option<&RouteSet>,
     ) -> Result<Self> {
-        let (send, receive) = watch::channel(Vec::new());
-        let demand = Self {
+        // The caller holds the demand-map lock. Membership publication
+        // uses the same lock, so the first snapshot cannot miss an update.
+        let initial = DemandRoutes {
+            hints: hints.filter(|hints| hints.valid()).cloned(),
+            membership: routes.advertised_routes(peer, role),
+        };
+        let (send, receive) = watch::channel(
+            initial
+                .effective(role)
+                .into_iter()
+                .map(|routes| Advertisement { peer, role, routes })
+                .collect(),
+        );
+        Ok(Self {
+            peer,
+            role,
+            routes: Mutex::new(initial),
             hints: send,
             _task: PathTask(crate::http_client::io_runtime()?.spawn(async move {
                 if let Err(error) = maintain(routes, receive, false, MeshDialPurpose::Active).await
@@ -287,31 +327,56 @@ impl Demand {
                     debug!("reliable peer path maintenance stopped: {error:#}");
                 }
             })),
-        };
-        if let Some(hints) = hints {
-            demand.update(peer, role, hints, true);
-        }
-        Ok(demand)
+        })
     }
 
-    pub(super) fn update(&self, peer: PeerId, role: Role, hints: &RouteSet, verified: bool) {
+    fn update_routes(&self, update: impl FnOnce(&mut DemandRoutes)) {
+        let mut routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+        update(&mut routes);
+        let current = routes.effective(self.role);
+        self.hints.send_if_modified(|previous| {
+            if previous.first().map(|entry| &entry.routes) == current.as_ref() {
+                false
+            } else {
+                *previous = current
+                    .into_iter()
+                    .map(|routes| Advertisement {
+                        peer: self.peer,
+                        role: self.role,
+                        routes,
+                    })
+                    .collect();
+                true
+            }
+        });
+        drop(routes);
+    }
+
+    pub(super) fn update(&self, hints: &RouteSet, verified: bool) {
         if hints.valid() {
-            self.hints.send_if_modified(|previous| {
-                if previous
-                    .first()
-                    .is_some_and(|entry| !verified || entry.routes == *hints)
-                {
-                    false
-                } else {
-                    *previous = vec![Advertisement {
-                        peer,
-                        role,
-                        routes: hints.clone(),
-                    }];
-                    true
+            self.update_routes(|routes| {
+                if verified || routes.hints.is_none() {
+                    routes.hints = Some(hints.clone());
                 }
             });
         }
+    }
+
+    #[cfg(feature = "dist-server")]
+    pub(super) fn update_membership(&self, membership: Option<&RouteSet>) {
+        // Missing membership is not proof of revocation or that an existing
+        // capability is dead. Preserve the last authenticated endpoints as
+        // advisory hints, allowing subsequent discovery to supersede them.
+        self.update_routes(|routes| match membership {
+            Some(membership) if membership.valid() => {
+                routes.membership = Some(membership.clone());
+            }
+            None if routes.membership.is_some() => {
+                routes.hints = routes.effective(self.role);
+                routes.membership = None;
+            }
+            _ => {}
+        });
     }
 }
 
