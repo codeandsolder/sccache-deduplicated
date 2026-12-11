@@ -16,4 +16,4 @@ selected by the new binary; old CAS objects remain valid and are reclaimed by
 normal retention. Static incremental identity and CAS/catalog encoding remain
 unchanged. No cache epoch change is required.
 
-Schema-change: 5aefd3a829fc98728b74906bdc93f9138c54f1dcb2fc4acc1b9923c1668b47a4
+Schema-change: 6df989f510484c5663ba89c353c56cd366f2aa8d95cd8e087b45dfcc8d6e0c55
