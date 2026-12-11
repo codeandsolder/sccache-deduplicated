@@ -112,7 +112,7 @@ pub(super) struct Retention {
 }
 
 impl Retention {
-    fn nested(directory: Option<PathBuf>) -> Self {
+    const fn nested(directory: Option<PathBuf>) -> Self {
         Self {
             nested: directory,
             publication: None,
@@ -305,7 +305,7 @@ mod tests {
                     "--target-dir".into(),
                     target.clone().into_os_string(),
                 ];
-                args.extend(extra.iter().map(|arg| OsString::from(*arg)));
+                args.extend(extra.iter().copied().map(OsString::from));
                 let retention = prepare(&mut args, false, Some(storage.as_os_str()), None)?;
                 let mut command = cargo_command(args, None)?;
                 command.env("CARGO_TARGET_DIR", &target);

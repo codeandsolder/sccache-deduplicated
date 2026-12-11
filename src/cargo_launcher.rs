@@ -246,7 +246,7 @@ impl ScratchLease {
 }
 
 impl ProcessLease {
-    fn new(path: PathBuf, owner: PrivateLock, descendants: File) -> Self {
+    const fn new(path: PathBuf, owner: PrivateLock, descendants: File) -> Self {
         Self {
             path,
             owner: Some(owner),
@@ -892,6 +892,39 @@ mod tests {
         Ok(())
     }
 
+    fn query_build_directory(
+        workspace: &Path,
+        scratch: Option<&ScratchLease>,
+        inherited: Option<&Path>,
+        extra: &[OsString],
+    ) -> Result<PathBuf> {
+        let mut args = vec![
+            "metadata".into(),
+            "--offline".into(),
+            "--no-deps".into(),
+            "--format-version".into(),
+            "1".into(),
+        ];
+        args.extend_from_slice(extra);
+        let mut command = cargo_command(args, scratch)?;
+        command.current_dir(workspace);
+        if let Some(inherited) = inherited {
+            command.env("CARGO_BUILD_BUILD_DIR", inherited);
+        }
+        let output = command.output()?;
+        ensure!(
+            output.status.success(),
+            "stock Cargo metadata: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        Ok(PathBuf::from(
+            metadata["build_directory"]
+                .as_str()
+                .context("missing Cargo build directory")?,
+        ))
+    }
+
     #[test]
     #[ignore = "requires the pinned stock Cargo and Rustup installation"]
     fn primary_cargo_configuration_is_invocation_scoped() -> Result<()> {
@@ -914,48 +947,17 @@ mod tests {
             fs::write(workspace.join("src/lib.rs"), "pub fn example() {}")?;
             directories.push(workspace);
         }
-        let query = |workspace: &Path,
-                     scratch: Option<&ScratchLease>,
-                     inherited: Option<&Path>,
-                     extra: &[OsString]|
-         -> Result<PathBuf> {
-            let mut args = vec![
-                "metadata".into(),
-                "--offline".into(),
-                "--no-deps".into(),
-                "--format-version".into(),
-                "1".into(),
-            ];
-            args.extend_from_slice(extra);
-            let mut command = cargo_command(args, scratch)?;
-            command.current_dir(workspace);
-            if let Some(inherited) = inherited {
-                command.env("CARGO_BUILD_BUILD_DIR", inherited);
-            }
-            let output = command.output()?;
-            ensure!(
-                output.status.success(),
-                "stock Cargo metadata: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-            Ok(PathBuf::from(
-                metadata["build_directory"]
-                    .as_str()
-                    .context("missing Cargo build directory")?,
-            ))
-        };
         let mut nested_dirs = Vec::new();
         for workspace in &directories {
             assert_eq!(
-                query(workspace, Some(&primary), None, &[])?,
+                query_build_directory(workspace, Some(&primary), None, &[])?,
                 primary.process.path.join("intermediates/primary")
             );
-            let nested = query(workspace, None, Some(&template), &[])?;
+            let nested = query_build_directory(workspace, None, Some(&template), &[])?;
             assert!(nested.starts_with(primary.process.path.join("intermediates/nested")));
             nested_dirs.push(nested);
             assert!(
-                query(workspace, Some(&independent), None, &[])?
+                query_build_directory(workspace, Some(&independent), None, &[])?
                     .starts_with(independent.process.path.join("intermediates"))
             );
             let explicit = root.path().join("caller-owned");
@@ -964,7 +966,7 @@ mod tests {
                 toml::Value::String(explicit.to_str().context("explicit path")?.into())
             );
             assert_eq!(
-                query(
+                query_build_directory(
                     workspace,
                     Some(&primary),
                     None,

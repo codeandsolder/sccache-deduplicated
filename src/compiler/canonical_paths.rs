@@ -474,7 +474,9 @@ impl CanonicalRustPaths {
         // compiler inputs unstable or rejects them outright.
         // An explicitly separate build-dir can be below the final target.
         // Its physical directory spelling is not an output identity.
-        let intermediate_root = actual_build_root.filter(|root| root != &target_root);
+        let intermediate_root = actual_build_root.filter(|root| {
+            root != &target_root && (!root.starts_with(&target_root) || has_cargo_root_marker(root))
+        });
         let cargo_home = env_value(env, "SCCACHE_CANONICAL_CARGO_HOME")
             .or_else(|| env_value(env, "CARGO_HOME"))
             .or_else(|| env_value(env, "HOME").map(|home| home.join(".cargo")));

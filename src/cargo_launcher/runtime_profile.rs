@@ -243,17 +243,16 @@ impl Selectors {
             }
             // The clean dry-run flag can occur inside a short cluster, but
             // an option operand (including a -Z value) is not another flag.
-            if arg == "--dry-run"
-                || arg.as_bytes().strip_prefix(b"-").is_some_and(|short| {
-                    short
-                        .iter()
-                        .take_while(|&&byte| matches!(byte, b'v' | b'q' | b'r' | b'n'))
-                        .any(|&byte| byte == b'n')
-                })
+            if selected.inspection != Inspection::Informational
+                && (arg == "--dry-run"
+                    || arg.as_bytes().strip_prefix(b"-").is_some_and(|short| {
+                        short
+                            .iter()
+                            .take_while(|&&byte| matches!(byte, b'v' | b'q' | b'r' | b'n'))
+                            .any(|&byte| byte == b'n')
+                    }))
             {
-                if selected.inspection != Inspection::Informational {
-                    selected.inspection = Inspection::DryRun;
-                }
+                selected.inspection = Inspection::DryRun;
             }
             if let Some((flag, inline)) = selector_value(arg) {
                 let value = inline.or_else(|| remaining.next().map(|(_, arg)| arg.as_os_str()))?;
