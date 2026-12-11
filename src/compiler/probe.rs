@@ -19,6 +19,19 @@ pub(super) fn run(
     #[cfg(feature = "dist-client")]
     {
         super::preparation::with_discovery_control(|control| {
+            let launcher_control;
+            let control = if mode == DiscoveryMode::GuardedSelectExecutable {
+                launcher_control = crate::build_runtime::QueryControl {
+                    deadline: control.deadline.min(
+                        std::time::Instant::now() + sccache_timing::timeouts().compiler_launcher(),
+                    ),
+                    output_limit: control.output_limit,
+                    cancelled: control.cancelled,
+                };
+                &launcher_control
+            } else {
+                control
+            };
             crate::build_runtime::discovery::query(command, private, excluded, stdin, mode, control)
         })
     }

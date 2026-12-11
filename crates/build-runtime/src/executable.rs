@@ -53,7 +53,18 @@ pub fn elf_interpreter<'data, R: object::read::ReadRef<'data>>(
 /// # Errors
 /// Returns an error if the file cannot be read or its shebang is malformed.
 pub fn script_interpreter(path: &Path) -> Result<Option<PathBuf>> {
-    script_interpreter_reader(fs::File::open(path)?)
+    use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+    use std::os::fd::AsRawFd as _;
+
+    // Pin the executable before inspecting its kind. A FIFO/device replacing
+    // the pathname must not be opened for reading by compiler detection.
+    let pinned = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?;
+    ensure!(
+        FileType::from_raw_mode(fstat(&pinned)?.st_mode) == FileType::RegularFile,
+        "executable is not a regular file"
+    );
+    let procfd = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+    script_interpreter_reader(fs::File::open(procfd)?)
 }
 
 pub(crate) fn script_interpreter_reader(reader: impl Read) -> Result<Option<PathBuf>> {
