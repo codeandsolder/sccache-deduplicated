@@ -2231,6 +2231,11 @@ impl<'a> Planner<'a> {
             .filter_map(|path| path.parent())
             .map(path)
             .collect::<Result<Vec<_>>>()?;
+        if let PlanAction::Compile { inputs, .. } = &action {
+            directories.extend(inputs.artifact_directories.iter().cloned());
+            directories.sort();
+            directories.dedup();
+        }
         if let Action::Compile { unit, target, .. } = node.action
             && matches!(
                 self.target(unit, target).kind,
@@ -3049,6 +3054,18 @@ default-run = "shared"
                 .any(|arg| arg == b"dep-info,metadata,link")
         );
         assert!(inputs.artifacts.is_empty());
+        // Both compiler search directories are owned by the graph even
+        // before any dependency artifact is published.
+        assert_eq!(inputs.artifact_directories.len(), 2);
+        for directory in &inputs.artifact_directories {
+            assert!(leaf.1.directories.contains(directory));
+            assert!(
+                command
+                    .arguments
+                    .iter()
+                    .any(|arg| { arg.strip_prefix(b"dependency=") == Some(directory.as_bytes()) })
+            );
+        }
         assert!(ready.take_ready().is_none());
         ready.artifact_ready(leaf.0, metadata)?;
         let middle = ready
