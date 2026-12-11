@@ -1183,6 +1183,31 @@ impl LiveReplay {
         Ok(())
     }
 
+    /// Mount IDs describe namespace boundaries, rather than backing inode
+    /// groups. Use an ordinal of the declared topology, never a worker
+    /// kernel mount ID. Late per-file bindings are implementation details.
+    pub(crate) fn mount_number(&self, path: Option<&BuildPath>, unique: bool) -> Result<u64> {
+        let points = &self.0.mount_points;
+        let ordinal = if let Some(path) = path {
+            let mount = points
+                .iter()
+                .filter(|point| path.within(point.as_bytes()))
+                .max_by_key(|point| point.as_bytes().len());
+            mount.map_or(1, |mount| {
+                points
+                    .iter()
+                    .position(|point| point == mount)
+                    .map_or(1, |index| index + 2)
+            })
+        } else {
+            // memfd is not in the namespace mount table.
+            points.len() + 2
+        };
+        let number = u64::try_from(ordinal)?;
+        ensure!(number < (1 << 31), "logical mount number overflow");
+        Ok(if unique { (1 << 32) + number } else { number })
+    }
+
     pub(crate) fn descriptor_identity(
         &self,
         opened: u64,
@@ -1235,21 +1260,7 @@ impl LiveReplay {
             }
             names
                 .iter()
-                .map(|name| {
-                    let target = match name.name.as_slice() {
-                        b"." => path.clone(),
-                        b".." => super::namespace::parent(&path)?,
-                        name => child(&path, name)?,
-                    };
-                    let PathState::Present(node) = self.0.overlay.entry(&target)? else {
-                        anyhow::bail!("directory entry has no admitted inode: {target:?}");
-                    };
-                    Ok(self
-                        .0
-                        .overlay
-                        .logical_identity(&node)?
-                        .map(|identity| identity.inode))
-                })
+                .map(|name| self.0.overlay.directory_inode(&path, &object, &name.name))
                 .collect()
         })();
         self.0.overlay.kernel_entries(&BTreeMap::new());

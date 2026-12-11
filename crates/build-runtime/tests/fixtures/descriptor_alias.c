@@ -8,6 +8,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#ifndef STATX_MNT_ID_UNIQUE
+#define STATX_MNT_ID_UNIQUE 0x4000U
+#endif
 #include <stdint.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -221,12 +224,13 @@ static int check_exec_selection(void) {
 static int same_inode(const struct stat *a, const struct stat *b) {
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
 }
-static int check_metadata(int out) {
+static int check_metadata(int out, int cross_mount_hardlink) {
     struct stat a, b, renamed, removed, replaced, immutable, alias;
     struct statx sx;
     if (stat("/extent-fixture/z", &immutable) ||
         stat("/extent-fixture/a", &a) || same_inode(&a, &immutable) ||
-        stat("/tmp/caller-input", &alias)) return 0;
+        stat("/tmp/caller-input", &alias) ||
+        same_inode(&a, &alias) != cross_mount_hardlink) return 0;
     int fd = open("/tmp/numeric", O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0 || fstat(fd, &a) || stat("/tmp/numeric", &b) ||
         !same_inode(&a, &b)) return 0;
@@ -257,10 +261,60 @@ static int check_metadata(int out) {
     };
     return write(out, numbers, sizeof(numbers)) == sizeof(numbers);
 }
+static int find_dirent(int fd, const char *name, uint64_t *ino) {
+    union { uint64_t align; char bytes[256]; } buffer;
+    if (lseek(fd, 0, SEEK_SET) != 0) return 0;
+    for (;;) {
+        long count = syscall(SYS_getdents64, fd, buffer.bytes, sizeof(buffer.bytes));
+        if (count <= 0) return 0;
+        for (long offset = 0; offset < count;) {
+            struct record64 *r = (struct record64 *)(buffer.bytes + offset);
+            if (!r->length || offset + r->length > count) return 0;
+            if (!strcmp(r->name, name)) {
+                *ino = r->ino;
+                return 1;
+            }
+            offset += r->length;
+        }
+    }
+}
+static int check_mount_numbers(int out) {
+    struct statx root, tmp, other, leaf, byfd, unique, unique_leaf;
+    if (statx(AT_FDCWD, "/extent-fixture/a", 0, STATX_MNT_ID, &root) ||
+        statx(AT_FDCWD, "/tmp/caller-input", 0, STATX_MNT_ID, &tmp) ||
+        statx(AT_FDCWD, "/independent", 0, STATX_MNT_ID | STATX_INO, &other) ||
+        statx(AT_FDCWD, "/independent/leaf", 0, STATX_MNT_ID, &leaf)) return 0;
+    if (!(root.stx_mask & tmp.stx_mask & other.stx_mask & leaf.stx_mask & STATX_MNT_ID) ||
+        root.stx_mnt_id == tmp.stx_mnt_id || root.stx_mnt_id == other.stx_mnt_id ||
+        tmp.stx_mnt_id == other.stx_mnt_id || leaf.stx_mnt_id != other.stx_mnt_id) return 0;
+    int fd = open("/independent", O_RDONLY | O_DIRECTORY);
+    int top = open("/", O_RDONLY | O_DIRECTORY);
+    uint64_t dot, dotdot, covered;
+    if (fd < 0 || top < 0 ||
+        statx(fd, "", AT_EMPTY_PATH, STATX_MNT_ID, &byfd) ||
+        !(byfd.stx_mask & STATX_MNT_ID) || byfd.stx_mnt_id != other.stx_mnt_id ||
+        !find_dirent(fd, ".", &dot) || !find_dirent(fd, "..", &dotdot) ||
+        !find_dirent(top, "independent", &covered) ||
+        dot != other.stx_ino || dotdot != dot || covered == dot ||
+        close(fd) || close(top)) return 0;
+    // Newer kernels expose a separate 64-bit mount ID space.
+    if (!statx(AT_FDCWD, "/independent", 0, STATX_MNT_ID_UNIQUE, &unique) &&
+        (unique.stx_mask & STATX_MNT_ID_UNIQUE)) {
+        if (statx(AT_FDCWD, "/independent/leaf", 0, STATX_MNT_ID_UNIQUE, &unique_leaf) ||
+            !(unique_leaf.stx_mask & STATX_MNT_ID_UNIQUE) ||
+            unique.stx_mnt_id != unique_leaf.stx_mnt_id ||
+            unique.stx_mnt_id == other.stx_mnt_id) return 0;
+    }
+    uint64_t numbers[] = {
+        root.stx_mnt_id, tmp.stx_mnt_id, other.stx_mnt_id, dot, dotdot, covered
+    };
+    return write(out, numbers, sizeof(numbers)) == sizeof(numbers);
+}
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--exec-image")) return check_exec_image() ? 0 : 79;
     int numeric = open("/out/nested/numeric", O_CREAT | O_EXCL | O_WRONLY, 0600);
-    if (numeric < 0 || !check_metadata(numeric) || close(numeric)) return 15;
+    if (numeric < 0 || !check_metadata(numeric, argc == 2) ||
+        !check_mount_numbers(numeric) || close(numeric)) return 15;
     if (!check_exec_selection()) return 14;
     if (!check_directory_order()) return 12;
     if (!check_readonly_extent()) return 13;

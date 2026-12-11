@@ -149,6 +149,7 @@ pub struct RuntimeNode {
 pub(crate) struct LogicalIdentity {
     pub device: u64,
     pub inode: u64,
+    pub anonymous: bool,
 }
 
 #[cfg(all(
@@ -162,6 +163,44 @@ fn digest_number(digest: &blake3::Hasher) -> u64 {
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&digest.finalize().as_bytes()[..8]);
     u64::from_le_bytes(bytes)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "mapping",
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn logical_identity(
+    group: Option<&[u8]>,
+    birth: Option<&BuildPath>,
+    generation: Option<usize>,
+) -> Result<LogicalIdentity> {
+    let mut dev = blake3::Hasher::new_derive_key("sccache logical filesystem device v1");
+    if let Some(group) = group {
+        dev.update(b"tree");
+        dev.update(group);
+    } else {
+        dev.update(b"anonymous");
+    }
+    let device = digest_number(&dev).max(1);
+    let mut ino = blake3::Hasher::new_derive_key("sccache logical filesystem inode v2");
+    ino.update(&device.to_le_bytes());
+    if let Some(generation) = generation {
+        ino.update(b"allocated");
+        ino.update(&u64::try_from(generation)?.to_le_bytes());
+    } else {
+        ino.update(b"admitted");
+        if let Some(path) = birth {
+            ino.update(path.as_bytes());
+        }
+    }
+    Ok(LogicalIdentity {
+        device,
+        inode: digest_number(&ino).max(2),
+        anonymous: group.is_none(),
+    })
 }
 
 impl RuntimeNode {
@@ -382,36 +421,63 @@ impl<'a> RuntimeOverlay<'a> {
             // Kernel-owned proc/dev objects have a separate contract.
             return Ok(None);
         }
-        let group = birth.map(|path| {
-            self.private_mounts
-                .as_deref()
-                .and_then(|mounts| mounts.keys().find(|point| path.within(point.as_bytes())))
-                .map_or_else(|| self.baseline.filesystem_root(path), BuildPath::as_bytes)
-        });
-        let mut dev = blake3::Hasher::new_derive_key("sccache logical filesystem device v1");
-        if let Some(group) = group {
-            dev.update(b"tree");
-            dev.update(group);
+        let group = birth.map(|path| self.backing_group(path));
+        Ok(Some(logical_identity(group, birth, generation)?))
+    }
+
+    /// The logical filesystem owning a coordinate, independent of bind
+    /// boundaries inside the same admitted backing tree.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "mapping",
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn backing_group(&self, path: &BuildPath) -> &[u8] {
+        self.private_mounts
+            .as_deref()
+            .and_then(|mounts| mounts.keys().find(|point| path.within(point.as_bytes())))
+            .map_or_else(|| self.baseline.filesystem_root(path), BuildPath::as_bytes)
+    }
+
+    /// A directory stream enumerates the filesystem under the opened
+    /// directory, not the namespace obtained by following every child.
+    /// In particular a covered mountpoint has its own backing inode and
+    /// ".." in the root of an independently mounted filesystem is itself.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "mapping",
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn directory_inode(
+        &self,
+        directory: &BuildPath,
+        node: &RuntimeNode,
+        name: &[u8],
+    ) -> Result<Option<u64>> {
+        let group = self.backing_group(directory);
+        if name == b"." || (name == b".." && directory.as_bytes() == group) {
+            return Ok(self.logical_identity(node)?.map(|identity| identity.inode));
+        }
+        let target = if name == b".." {
+            super::namespace::parent(directory)?
         } else {
-            dev.update(b"anonymous");
+            super::namespace::child(directory, name)?
+        };
+        if self.backing_group(&target) != group || super::kernel::mounted(&target) {
+            // The child name is a mountpoint in this directory's backing
+            // tree. Its covered inode must not alias the mounted root.
+            return Ok(Some(
+                logical_identity(Some(group), Some(&target), None)?.inode,
+            ));
         }
-        let device = digest_number(&dev);
-        let mut ino = blake3::Hasher::new_derive_key("sccache logical filesystem inode v1");
-        if let Some(generation) = generation {
-            ino.update(b"allocated");
-            ino.update(&u64::try_from(generation)?.to_le_bytes());
-        } else {
-            ino.update(b"admitted");
-        }
-        if generation.is_none()
-            && let Some(path) = birth
-        {
-            ino.update(path.as_bytes());
-        }
-        Ok(Some(LogicalIdentity {
-            device: device.max(1),
-            inode: digest_number(&ino).max(2),
-        }))
+        let PathState::Present(node) = self.entry(&target)? else {
+            anyhow::bail!("directory entry has no admitted inode: {target:?}");
+        };
+        Ok(self.logical_identity(&node)?.map(|identity| identity.inode))
     }
 
     /// Inspect a canonical name after all preceding runtime mutations.

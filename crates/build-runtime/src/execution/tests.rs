@@ -3411,6 +3411,10 @@ fn descriptor_input_manifest(
     manifest
         .entries
         .insert(TreePath::new(b"tmp/caller-helper".to_vec())?, executable);
+    manifest.entries.insert(
+        TreePath::new(b"independent".to_vec())?,
+        TreeEntry::Directory(metadata(0o755)),
+    );
     let input = store.stage(&b"original"[..])?;
     manifest.entries.insert(
         TreePath::new(b"tmp/caller-input".to_vec())?,
@@ -3469,6 +3473,10 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
         }
         previous = Some(numeric);
     }
+    eprintln!(
+        "logical filesystem fixture digest: {:?}",
+        ContentId::of(&previous.context("missing numeric sample")?)
+    );
     Ok(())
 }
 
@@ -3513,6 +3521,25 @@ fn verify_descriptor_fixture(
         shell_output_fixture(dir, root, ContentId::of(b"descriptor provenance"), b"")?;
     spec.command.executable = BuildPath::new(helper.as_os_str().as_bytes().to_vec())?;
     spec.command.arguments.clear();
+    if matches!(
+        manifest.entries.get(b"tmp/caller-input".as_slice()),
+        Some(TreeEntry::Hardlink(_))
+    ) {
+        spec.command.arguments.push(b"cross-hardlink".to_vec());
+    }
+    let leaf = manifest
+        .entries
+        .get(b"extent-fixture/a".as_slice())
+        .context("missing mounted leaf")?
+        .clone();
+    let mounted = TreeManifest {
+        root: metadata(0o755),
+        entries: BTreeMap::from([(TreePath::new(b"leaf".to_vec())?, leaf)]),
+    };
+    let mount = BuildPath::new(b"/independent".to_vec())?;
+    spec.mounts
+        .insert(mount.clone(), store.publish_tree(&mounted, Vec::new())?);
+
     spec.outputs.insert(
         "numeric".into(),
         OutputSpec {
@@ -3523,7 +3550,8 @@ fn verify_descriptor_fixture(
     );
     spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     let leases = acquire_execution_inputs(&spec, store)?;
-    let ns = ManifestNamespace::new(manifest, BTreeMap::new())?.with_execution_layout(&spec)?;
+    let ns = ManifestNamespace::new(manifest, BTreeMap::from([(mount, &mounted)]))?
+        .with_execution_layout(&spec)?;
     let result = execute_observed(
         &spec,
         store,
@@ -3579,7 +3607,7 @@ fn verify_descriptor_fixture(
     result
         .open_blob(output.outputs["numeric"].test_file_blob().id)?
         .read_to_end(&mut numeric)?;
-    assert_eq!(numeric.len(), 8 * 8);
+    assert_eq!(numeric.len(), 14 * 8);
     Ok(numeric)
 }
 

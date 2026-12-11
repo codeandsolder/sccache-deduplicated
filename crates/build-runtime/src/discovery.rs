@@ -739,10 +739,25 @@ impl StatBuffer {
     }
 
     #[cfg(feature = "mapping")]
+    fn mount_number(&self) -> Option<(u64, bool)> {
+        let Self::Statx(_, bytes) = self else {
+            return None;
+        };
+        let mask = u32::from_ne_bytes(get(bytes, offset_of!(libc::statx, stx_mask)));
+        (mask & (libc::STATX_MNT_ID | libc::STATX_MNT_ID_UNIQUE) != 0).then(|| {
+            (
+                u64::from_ne_bytes(get(bytes, offset_of!(libc::statx, stx_mnt_id))),
+                mask & libc::STATX_MNT_ID_UNIQUE != 0,
+            )
+        })
+    }
+
+    #[cfg(feature = "mapping")]
     fn logical_identity(
         self,
         pid: Pid,
         identity: crate::runtime_receipt::overlay::LogicalIdentity,
+        mount_number: Option<u64>,
     ) -> Result<()> {
         match self {
             Self::Stat(base, mut bytes) => {
@@ -770,6 +785,13 @@ impl StatBuffer {
                     offset_of!(libc::statx, stx_dev_minor),
                     libc::minor(identity.device).to_ne_bytes(),
                 );
+                if let Some(mount) = mount_number {
+                    put(
+                        &mut bytes,
+                        offset_of!(libc::statx, stx_mnt_id),
+                        mount.to_ne_bytes(),
+                    );
+                }
                 if mask & libc::STATX_INO != 0 {
                     put(
                         &mut bytes,

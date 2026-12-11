@@ -365,7 +365,7 @@ impl ExecutionSpec {
         if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
             components.insert(
                 "execution/logical-filesystem".into(),
-                ContentId::of(b"logical-inode-device-v1"),
+                ContentId::of(b"logical-inode-device-v2"),
             );
         }
         if let Some(offset) = self.rust_response_offset() {

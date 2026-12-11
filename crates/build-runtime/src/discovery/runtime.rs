@@ -6,6 +6,7 @@
 
 mod directory;
 mod exec;
+mod mounts;
 
 use super::{
     DiscoveryMode, Observations, Operation, PathArgument, Pending, QueryMonitor, SyscallArguments,
@@ -1102,6 +1103,7 @@ struct ReceiptData {
     private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
     live: Option<LiveReplay>,
     directory_identities: BTreeMap<(u64, u64), LogicalIdentity>,
+    mount_numbers: mounts::MountNumbers,
     remaining: u64,
     descriptors: BTreeMap<(u64, u64), u64>,
     next_descriptor: u64,
@@ -1141,6 +1143,7 @@ impl ObservationSession {
                     .transpose()?,
                 private_mounts,
                 directory_identities: BTreeMap::new(),
+                mount_numbers: mounts::MountNumbers::default(),
                 descriptors: BTreeMap::new(),
                 next_descriptor: 0,
                 physical_directories,
@@ -1629,9 +1632,26 @@ impl Receipt {
                 .context("missing live namespace")?
                 .lookup_identity(&path_bytes(operand)?, kind, aliases)?
         };
+        let mount = if let (Some(identity), Some((raw, unique))) = (identity, buffer.mount_number())
+        {
+            let ReceiptData {
+                live,
+                mount_numbers,
+                ..
+            } = &mut *data;
+            let live = live.as_ref().context("missing live namespace")?;
+            if identity.anonymous {
+                Some(live.mount_number(None, unique)?)
+            } else {
+                let path = mount_numbers.resolve(pid, raw, unique)?;
+                Some(live.mount_number(Some(path), unique)?)
+            }
+        } else {
+            None
+        };
         drop(data);
         if let Some(identity) = identity {
-            buffer.logical_identity(pid, identity)?;
+            buffer.logical_identity(pid, identity, mount)?;
         }
         Ok(())
     }
