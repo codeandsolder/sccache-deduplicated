@@ -6,6 +6,7 @@
 
 mod directory;
 mod exec;
+mod filesystem;
 mod mounts;
 
 use super::{
@@ -247,6 +248,7 @@ pub(super) struct Call {
     kind: CallKind,
     kernel_entries: Result<BTreeMap<BuildPath, PathKind>>,
     descriptor_only: bool,
+    filesystem_buffer: Option<usize>,
     blocking: Option<BlockedOpen>,
     exec: Option<Result<exec::Selection>>,
 }
@@ -856,6 +858,8 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
             kind,
             kernel_entries,
             descriptor_only,
+            filesystem_buffer: matches!(number, libc::SYS_statfs | libc::SYS_fstatfs)
+                .then(|| args.address(1)),
             blocking: None,
             exec,
         }),
@@ -1600,22 +1604,17 @@ impl Receipt {
         Ok(())
     }
 
-    fn normalize_metadata(&self, pid: Pid, pending: &Pending, call: &Call) -> Result<()> {
-        let Operation::Metadata { result, .. } = pending.operation else {
-            return Ok(());
-        };
-        let CallKind::Lookup(kind @ LookupKind::Metadata { .. }) = &call.kind else {
-            return Ok(());
-        };
-        let mut data = self
-            .shared
-            .lock()
-            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+    fn lookup_identity(
+        data: &mut ReceiptData,
+        pid: Pid,
+        pending: &Pending,
+        call: &Call,
+        kind: &LookupKind,
+    ) -> Result<Option<LogicalIdentity>> {
         if data.live.is_none() {
-            return Ok(());
+            return Ok(None);
         }
-        let buffer = result.read(pid)?;
-        let identity = if call.descriptor_only {
+        Ok(if call.descriptor_only {
             let fd = match pending.operation.path() {
                 PathArgument::Descriptor(fd) => fd,
                 PathArgument::Name { dir, .. } => dir,
@@ -1665,9 +1664,32 @@ impl Receipt {
                 .as_mut()
                 .context("missing live namespace")?
                 .lookup_identity(&path_bytes(operand)?, kind, aliases)?
+        })
+    }
+
+    fn normalize_metadata(&self, pid: Pid, pending: &Pending, call: &Call) -> Result<()> {
+        let CallKind::Lookup(kind) = &call.kind else {
+            return Ok(());
         };
-        let mount = if let (Some(identity), Some((raw, unique))) = (identity, buffer.mount_number())
-        {
+        if !matches!(kind, LookupKind::Metadata { .. } | LookupKind::Filesystem) {
+            return Ok(());
+        }
+        let mut data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        let Some(identity) = Self::lookup_identity(&mut data, pid, pending, call, kind)? else {
+            return Ok(());
+        };
+        if let Some(address) = call.filesystem_buffer {
+            drop(data);
+            return filesystem::normalize(pid, address, identity);
+        }
+        let Operation::Metadata { result, .. } = pending.operation else {
+            return Ok(());
+        };
+        let buffer = result.read(pid)?;
+        let mount = if let Some((raw, unique)) = buffer.mount_number() {
             let ReceiptData {
                 live,
                 mount_numbers,
@@ -1684,10 +1706,7 @@ impl Receipt {
             None
         };
         drop(data);
-        if let Some(identity) = identity {
-            buffer.logical_identity(pid, identity, mount)?;
-        }
-        Ok(())
+        buffer.logical_identity(pid, identity, mount)
     }
 
     fn normalize_directory(

@@ -364,7 +364,7 @@ impl ExecutionSpec {
         components.insert("platform".into(), self.platform);
         components.insert(
             "execution/logical-filesystem".into(),
-            ContentId::of(b"logical-inode-device-allocation-v3"),
+            ContentId::of(b"logical-inode-device-allocation-statfs-v4"),
         );
         if let Some(offset) = self.rust_response_offset() {
             components.insert(

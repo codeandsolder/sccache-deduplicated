@@ -3633,7 +3633,7 @@ fn descriptor_numeric_output(result: &CapturedExecution) -> Result<Vec<u8>> {
     result
         .open_blob(output.outputs["numeric"].test_file_blob().id)?
         .read_to_end(&mut numeric)?;
-    assert_eq!(numeric.len(), 20 * 8);
+    assert_eq!(numeric.len(), 32 * 8);
     Ok(numeric)
 }
 

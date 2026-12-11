@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/sysmacros.h>
 #ifndef STATX_MNT_ID_UNIQUE
 #define STATX_MNT_ID_UNIQUE 0x4000U
@@ -331,11 +332,34 @@ static int check_allocation(int out) {
     };
     return write(out, numbers, sizeof(numbers)) == sizeof(numbers);
 }
+static int check_filesystem_statistics(int out) {
+    struct statfs input, descriptor, other, missing;
+    int fd = open("/extent-fixture/z", O_RDONLY);
+    if (fd < 0 || statfs("/extent-fixture/z", &input) || fstatfs(fd, &descriptor) ||
+        close(fd) || statfs("/independent/leaf", &other)) return 0;
+    if (memcmp(&input.f_fsid, &descriptor.f_fsid, sizeof(input.f_fsid)) ||
+        !memcmp(&input.f_fsid, &other.f_fsid, sizeof(input.f_fsid)) ||
+        input.f_type != descriptor.f_type || input.f_bsize != descriptor.f_bsize ||
+        input.f_blocks != descriptor.f_blocks || input.f_bfree != descriptor.f_bfree ||
+        input.f_bavail != descriptor.f_bavail || input.f_files != descriptor.f_files ||
+        input.f_ffree != descriptor.f_ffree || input.f_frsize != descriptor.f_frsize ||
+        input.f_namelen != descriptor.f_namelen || input.f_flags != descriptor.f_flags ||
+        statfs("/extent-fixture/absent", &missing) != -1 || errno != ENOENT) return 0;
+    uint64_t numbers[] = {
+        input.f_type, input.f_bsize, input.f_blocks, input.f_bfree,
+        input.f_bavail, input.f_files, input.f_ffree, input.f_frsize,
+        input.f_namelen, input.f_flags
+    };
+    return write(out, numbers, sizeof(numbers)) == sizeof(numbers) &&
+        write(out, &input.f_fsid, sizeof(input.f_fsid)) == sizeof(input.f_fsid) &&
+        write(out, &other.f_fsid, sizeof(other.f_fsid)) == sizeof(other.f_fsid);
+}
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--exec-image")) return check_exec_image() ? 0 : 79;
     int numeric = open("/out/nested/numeric", O_CREAT | O_EXCL | O_WRONLY, 0600);
     if (numeric < 0 || !check_metadata(numeric, argc == 2) ||
-        !check_mount_numbers(numeric) || !check_allocation(numeric) || close(numeric)) return 15;
+        !check_mount_numbers(numeric) || !check_allocation(numeric) ||
+        !check_filesystem_statistics(numeric) || close(numeric)) return 15;
     if (!check_exec_selection()) return 14;
     if (!check_directory_order()) return 12;
     if (!check_readonly_extent()) return 13;
