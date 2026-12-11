@@ -81,6 +81,7 @@ fn limits() -> SessionLimits {
 struct TestEndpoint {
     url: url::Url,
     scheduler: ServerId,
+    scheduler_credential: Arc<TlsCredentials>,
     client: Arc<PeerCredentials>,
     rejected_config: PeerConfig,
     replica_config: PeerConfig,
@@ -325,30 +326,10 @@ impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
         request: crate::build_runtime::wire::TreeIngressRequest,
     ) -> crate::build_runtime::TreeIngressFuture<'_> {
         Box::pin(async move {
-            use crate::build_runtime::wire::{
-                MESH_WORKER_TREE_LEASE, TreeIngressRequest, WorkerLeaseControl,
-            };
+            use crate::build_runtime::wire::MESH_WORKER_TREE_LEASE;
             ensure!(worker == self.worker, "unknown test ingress worker");
-            match request {
-                TreeIngressRequest::Renew { ticket } => {
-                    return self
-                        .mesh_lease(
-                            worker,
-                            MESH_WORKER_TREE_LEASE,
-                            WorkerLeaseControl::Renew(ticket),
-                        )
-                        .await;
-                }
-                TreeIngressRequest::Release { ticket } => {
-                    return self
-                        .mesh_lease(
-                            worker,
-                            MESH_WORKER_TREE_LEASE,
-                            WorkerLeaseControl::Release(ticket),
-                        )
-                        .await;
-                }
-                _ => {}
+            if let Some(lease) = request.lease_control() {
+                return self.mesh_lease(worker, MESH_WORKER_TREE_LEASE, lease).await;
             }
             async {
                 let transport = self.transport(worker)?;
@@ -703,7 +684,6 @@ fn with_native_service_timeout(
         fixture_replica_config(&worker_config, "replica2")?;
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
-    drop(credential);
     let enrollment = fixture_enrollment(authority, worker, [replica_id, second_replica_id]);
     let network = Arc::new(NetworkMeter::default());
     let observations = Arc::new(Observations::default());
@@ -753,6 +733,7 @@ fn with_native_service_timeout(
         let endpoint = TestEndpoint {
             url,
             scheduler,
+            scheduler_credential: credential,
             client,
             rejected_config,
             replica_config,
@@ -1010,6 +991,112 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
         let running = endpoint.maintenance.status()?;
         assert!(!running.requested && !running.frozen && !running.ready);
         Ok(())
+    })
+}
+
+#[test]
+fn scheduler_incremental_metadata_uses_http_but_tree_leases_do_not() -> Result<()> {
+    use crate::build_runtime::{
+        IncrementalHead,
+        wire::{Ticket, TreeIngressReply, TreeIngressRequest},
+    };
+    with_native_service(|endpoint, _, _, _| {
+        let transport = sccache_cluster_identity::ClusterHttpClient::new(
+            &endpoint.scheduler_credential,
+            endpoint.worker.current()?.id()?,
+            Role::Node,
+            endpoint.worker_routes.primary,
+        )?;
+        let node = endpoint.worker_transport(&endpoint.client)?;
+        let runtime = crate::http_client::io_runtime()?;
+        runtime.block_on(async {
+            let root = TreeManifest {
+                root: bulk_upload_fixture_metadata(),
+                entries: BTreeMap::new(),
+            };
+            let mut spec = action(&root)?;
+            spec.command.executable = BuildPath::new(b"/rust/bin/rustc".to_vec())?;
+            spec.rust_argument_offset = Some(0);
+            spec.command.arguments = vec![
+                crate::build_runtime::RUST_INCREMENTAL_ARGUMENT
+                    .as_bytes()
+                    .to_vec(),
+                b"--crate-name".to_vec(),
+                b"incremental_fixture".to_vec(),
+                b"lib.rs".to_vec(),
+            ];
+            let identity = spec
+                .action_request()?
+                .incremental
+                .context("missing incremental identity")?;
+            let family = identity.family();
+            let successor = IncrementalHead {
+                incarnation: [0; 16],
+                tree: root.id()?,
+                generation: 1,
+            };
+            for (request, expected) in [
+                (
+                    TreeIngressRequest::IncrementalHead(identity),
+                    TreeIngressReply::IncrementalHead(None),
+                ),
+                (
+                    TreeIngressRequest::IncrementalStamp(family),
+                    TreeIngressReply::IncrementalStamp(None),
+                ),
+                (
+                    TreeIngressRequest::IncrementalAnnouncement,
+                    TreeIngressReply::IncrementalAnnouncement(None),
+                ),
+                (
+                    TreeIngressRequest::IncrementalAnnounced { family, successor },
+                    TreeIngressReply::IncrementalAnnounced,
+                ),
+                (
+                    TreeIngressRequest::IncrementalRetire {
+                        family,
+                        expected: successor,
+                    },
+                    TreeIngressReply::IncrementalRetired(false),
+                ),
+            ] {
+                let body = codec().encode(&request)?;
+                let response = transport
+                    .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
+                    .header("Content-Type", "application/octet-stream")
+                    .body(body.clone())
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                let actual: TreeIngressReply =
+                    crate::dist::native::decode_response_async(response, 1024 * 1024).await?;
+                assert_eq!(actual, expected);
+                let rejected = node
+                    .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
+                    .header("Content-Type", "application/octet-stream")
+                    .body(body)
+                    .send()
+                    .await?;
+                assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+            }
+            for request in [
+                TreeIngressRequest::Renew {
+                    ticket: Ticket([0; 32]),
+                },
+                TreeIngressRequest::Release {
+                    ticket: Ticket([0; 32]),
+                },
+            ] {
+                let rejected = transport
+                    .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
+                    .header("Content-Type", "application/octet-stream")
+                    .body(codec().encode(&request)?)
+                    .send()
+                    .await?;
+                assert!(!rejected.status().is_success());
+            }
+            Ok(())
+        })
     })
 }
 

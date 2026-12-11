@@ -938,6 +938,27 @@ pub enum TreeIngressRequest {
     },
 }
 
+impl TreeIngressRequest {
+    /// Lease lifetime traffic uses the reliable authenticated mesh lane.
+    /// All other operations use scheduler-authenticated HTTP metadata.
+    /// Classify exhaustively so new requests cannot silently select a lane.
+    #[must_use]
+    pub const fn lease_control(&self) -> Option<WorkerLeaseControl> {
+        match self {
+            Self::Renew { ticket } => Some(WorkerLeaseControl::Renew(*ticket)),
+            Self::Release { ticket } => Some(WorkerLeaseControl::Release(*ticket)),
+            Self::IncrementalHead(_)
+            | Self::IncrementalStamp(_)
+            | Self::IncrementalAnnouncement
+            | Self::IncrementalAnnounced { .. }
+            | Self::IncrementalRetire { .. }
+            | Self::Offer { .. }
+            | Self::Commit { .. }
+            | Self::Refresh { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreeIngressReply {
     IncrementalHead(Option<Arc<TreeManifest>>),
