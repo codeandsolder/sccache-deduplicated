@@ -31,7 +31,7 @@ case "$1" in
       --binaries-metadata)
         if [[ "$3" == "$TEST_SCRATCH/target/nextest-release/target/nextest/binaries-metadata.json" ]]; then
           cat "$TEST_SCRATCH/target/nextest-release/target/debug/sccache" >> "$TEST_SCRATCH/smoke-subjects"
-          [[ "${*: -1}" == '(binary(=native_dist) & test(=native_final_binary_smoke)) | (binary(=dist) & test(=test_dist_basic))' ]]
+          [[ "${*: -1}" == '(binary(=native_dist) & (test(=native_final_binary_smoke) | test(=native_driver_wrapper_contracts) | test(=native_wave7_cross_compiler_contract))) | (binary(=dist) & test(=test_dist_basic))' ]]
         else
           [[ "$(cat "$3")" == '{"metadata":"fixture"}' ]]
         fi
@@ -56,12 +56,16 @@ export CARGO_BUILD_WARNINGS=deny
 bash scripts/ci-linux-test-suite.sh routine
 rg -qx -- '--lib' "$scratch/compile"
 rg -qx -- '--bins' "$scratch/compile"
+rg -qx -- '--test' "$scratch/compile"
+rg -qx -- 'native_dist' "$scratch/compile"
 if rg -qx -- '--tests' "$scratch/compile"; then exit 1; fi
 rg -qx -- 'default' "$scratch/run"
 rg -qx -- '--doc' "$scratch/doctests"
 # Rustdoc must use the exact same workspace, target, features and profile.
 diff -u <(sed '1d; /^--lib$/,$d' "$scratch/compile") <(sed '1d; /^--doc$/d' "$scratch/doctests")
 rg -qx -- 'only' "$scratch/pr-smoke"
+rg -Fq 'test(=native_driver_wrapper_contracts)' "$scratch/pr-smoke"
+rg -Fq 'test(=discovery::guarded_launcher_preserves_terminal_invocation_and_blocks_effects)' "$scratch/pr-smoke"
 rg -Fq 'test(=discovery::discovery_deadline_and_combined_capture_budget)' "$scratch/pr-smoke"
 rg -Fq 'test(=compiler::probe_memo::tests::mature_compiler_probe_contracts)' "$scratch/pr-smoke"
 rg -Fq 'test(=sandbox::tests::executes_isolated_process_with_readonly_inputs_and_private_outputs)' "$scratch/pr-smoke"
@@ -118,6 +122,8 @@ bash scripts/ci-linux-test-suite.sh release-core "$scratch/release.tar.zst"
 rg -qx -- 'all' "$scratch/run"
 rg -Fq 'not test(=native_final_binary_smoke)' "$scratch/run"
 rg -Fq 'not test(=compiler::native::tests::native_recorded_compiler_invocation)' "$scratch/run"
+rg -Fq 'not test(=native_driver_wrapper_contracts)' "$scratch/run"
+rg -Fq 'not test(=native_wave7_cross_compiler_contract)' "$scratch/run"
 rg -Fq 'not binary(=dashboard_browser)' "$scratch/run"
 bash scripts/ci-linux-test-suite.sh release-final "$scratch/release.tar.zst"
 rg -Fxq 'binary(=dashboard_browser) & test(=dashboard_package_and_browser)' "$scratch/run"

@@ -5480,10 +5480,6 @@ fn native_driver_wrapper_contracts() -> Result<()> {
             "nonterminal script retains exact driver execution",
             native_nonterminal_script_driver,
         ),
-        (
-            "external cross-compiler launcher qualification",
-            native_external_script_driver,
-        ),
     ])
 }
 
@@ -7982,14 +7978,26 @@ printf 'wrapper-postprocessing' >> "$output"
     Ok(())
 }
 
-/// Optional qualification of an installed cross-compiler wrapper on a host
-/// with its SDK. Ordinary CI always runs the portable synthetic contract.
+/// The packaged-release lane must exercise the Wave7 argument-selection
+/// contract against an independently provisioned AArch64 musl toolchain.
+#[test]
+#[ignore = "requires pinned OpenWrt cross-toolchain fixture and native distributed test fleet"]
+fn native_wave7_cross_compiler_contract() -> Result<()> {
+    direct_compiler_fixture(None, native_external_script_driver)
+}
+
 fn native_external_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
-    let Some(driver) = std::env::var_os("TEST_CROSS_GCC_WRAPPER") else {
-        return Ok(());
-    };
-    let driver = PathBuf::from(driver);
-    let staging = std::env::var_os("STAGING_DIR");
+    let driver = PathBuf::from(
+        std::env::var_os("TEST_CROSS_GCC_WRAPPER")
+            .context("missing required OpenWrt wrapper fixture")?,
+    );
+    let staging = std::env::var_os("TEST_CROSS_GCC_STAGING")
+        .context("missing required OpenWrt staging fixture")?;
+    ensure!(driver.is_file(), "OpenWrt wrapper fixture does not exist");
+    ensure!(
+        Path::new(&staging).is_dir(),
+        "OpenWrt staging fixture does not exist"
+    );
     let probe = |output| {
         fixture.run_configured(
             &driver,
@@ -8005,14 +8013,16 @@ fn native_external_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<
             ],
             None,
             |command| {
-                if let Some(staging) = &staging {
-                    command.env("STAGING_DIR", staging);
-                }
+                command.env("STAGING_DIR", &staging);
             },
         )
     };
-    let (key, _) = action_report(&probe("external-first")?)?;
+    let (key, origin) = action_report(&probe("external-first")?)?;
+    assert_eq!(origin, "worker");
     let bytes = fs::read(fixture.cwd.join("external-first"))?;
+    // ELF64, little endian, relocatable AArch64 object, not the host GCC.
+    assert_eq!(bytes.get(..6), Some(b"\x7fELF\x02\x01".as_slice()));
+    assert_eq!(bytes.get(16..20), Some([1, 0, 183, 0].as_slice()));
     for output in [
         "external-second",
         "external-third",
