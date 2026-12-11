@@ -146,6 +146,8 @@ impl Lease<'_> {
         if let Update::Publish(bytes) = update {
             state.entry = index.retain(bytes).map(Arc::new);
         }
+        drop(state);
+        drop(index);
         Ok(())
     }
 }
