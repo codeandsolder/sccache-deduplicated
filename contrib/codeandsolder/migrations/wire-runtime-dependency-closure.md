@@ -10,4 +10,4 @@ Deploy as one coordinated fleet transition after draining active compilation
 and continuation sessions. Do not mix old and new binaries. Rollback likewise
 requires draining and coordinated restoration of the previous release.
 Existing CAS content remains usable; no cache epoch transition is requested.
-Schema-change: 5fdf9ee2fed2e8a869202b1853333f430b968b099cf2d96e0695a0c9cf6e3d03
+Schema-change: 0942d6f2d2b43e4ece27e2fc58a723e03ff00bae62ef4eca7d10b8c3e8715960
