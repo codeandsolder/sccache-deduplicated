@@ -101,7 +101,7 @@ impl Process {
             .env(
                 "SCCACHE_LOG",
                 if role == "node" {
-                    "info,sccache::server=debug,sccache::compiler=debug,sccache_build_runtime::discovery=debug,native_placement_replay=trace,native_body_transfer=trace"
+                    "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_placement_replay=trace,native_body_transfer=trace"
                 } else {
                     "info,native_placement_replay=trace,native_body_transfer=trace"
                 },
