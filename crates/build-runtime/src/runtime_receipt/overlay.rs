@@ -640,7 +640,7 @@ impl<'a> RuntimeOverlay<'a> {
     }
 
     #[cfg(all(target_os = "linux", feature = "mapping"))]
-    pub(super) fn unnamed_file(&mut self, birth: Option<BuildPath>) -> RuntimeNode {
+    pub(super) const fn unnamed_file(&mut self, birth: Option<BuildPath>) -> RuntimeNode {
         self.allocate(birth, PathKind::File)
     }
 
