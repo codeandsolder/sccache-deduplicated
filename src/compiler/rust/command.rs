@@ -58,9 +58,31 @@ impl RustCompilation {
                 })
                 .collect::<Result<Vec<_>>>()?,
         );
+        let final_cwd_remap = self.standalone_projection_enabled()
+            && super::explicit_cwd_remap(&self.arguments).is_some();
         for (index, argument) in self.arguments.iter().enumerate() {
             let mut argument = argument.clone();
+            // rustc applies the explicit cwd map last. A user map inside
+            // that cwd is shadowed throughout the projected source tree.
+            // Keep its original spelling: translating a shadowed operand
+            // would create a different execution context from the same
+            // literal map in another checkout. External maps still apply.
+            let shadowed = final_cwd_remap
+                && matches!(&argument, Argument::WithValue("--remap-path-prefix", _, _));
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let private = self
+                .private_output_directory
+                .filter(|_| matches!(argument.get_data(), Some(ArgData::OutDir(_))));
             super::operands::map_paths(&mut argument, |_, path| {
+                if shadowed && path.starts_with(&self.cwd) {
+                    return Some(path.to_owned());
+                }
+                // Lower only the typed delivery operand, never an input
+                // that happens to reside in the caller's output directory.
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                if let Some(directory) = private {
+                    return Some(directory.into());
+                }
                 transformer.as_dist(path).map(std::path::PathBuf::from)
             })
             .with_context(|| format!("cannot lower native Rust path operand {index}"))?;
