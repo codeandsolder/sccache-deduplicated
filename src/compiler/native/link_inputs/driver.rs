@@ -1122,6 +1122,7 @@ impl DriverPlan {
                 information,
                 coff,
                 coff_library_path: coff_library_path(capture),
+                reproduce: reproduce_destination(plugin_loader, capture),
                 native,
                 ld_library_path: capture
                     .environment
@@ -1164,6 +1165,17 @@ fn coff_environment_arguments(
     let prefix = usize::from(arguments.get(..2).is_some_and(|pair| pair[0] == "-flavor")) * 2;
     arguments.splice(prefix..prefix, injected);
     Ok(arguments)
+}
+
+fn reproduce_destination(loader: PluginLoader, capture: &CapturedInvocation) -> Option<PathBuf> {
+    if loader == PluginLoader::Ignored {
+        capture
+            .environment
+            .get(OsStr::new("LLD_REPRODUCE"))
+            .map(PathBuf::from)
+    } else {
+        None
+    }
 }
 
 fn prepare_linker_responses(
