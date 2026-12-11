@@ -9,7 +9,7 @@ use crate::build_runtime::{
 
 /// A complete HTTP rejection whose bounded body was retained for diagnostics.
 #[derive(Debug)]
-pub(crate) struct ControlHttpFailure {
+pub struct ControlHttpFailure {
     pub(crate) status: http::StatusCode,
     pub(crate) message: String,
 }
@@ -23,7 +23,7 @@ impl fmt::Display for ControlHttpFailure {
 impl std::error::Error for ControlHttpFailure {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NativeFailure {
+pub enum NativeFailure {
     LocalIo,
     Expired,
     Rejected,

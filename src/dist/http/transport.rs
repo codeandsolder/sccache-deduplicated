@@ -134,6 +134,7 @@ where
 }
 
 async fn send<T: serde::de::DeserializeOwned>(req: wreq::RequestBuilder) -> Result<T> {
+    use crate::dist::native::failure::ControlHttpFailure;
     let res = req.send().await?;
     let status = res.status();
     let bytes =
@@ -145,7 +146,6 @@ async fn send<T: serde::de::DeserializeOwned>(req: wreq::RequestBuilder) -> Resu
             status.as_u16(),
             String::from_utf8_lossy(&bytes)
         );
-        use crate::dist::native::failure::ControlHttpFailure;
         if status.is_client_error() {
             return Err(
                 anyhow::Error::new(crate::errors::HttpClientError(message)).context(
