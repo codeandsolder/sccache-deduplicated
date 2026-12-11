@@ -3,10 +3,8 @@
 //! must independently prove its logical content identity.
 use std::{
     collections::BTreeMap,
-    fs::File,
     io,
     num::NonZeroUsize,
-    os::unix::fs::MetadataExt as _,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -222,49 +220,6 @@ fn attestation_encoding() -> impl Options {
     super::encoding().with_varint_encoding()
 }
 
-/// Verify one pinned inode against a stable complete metadata version.
-/// Hardlink creation/removal in an independent store changes ctime and
-/// nlink without changing bytes. A racing version is not a corruption
-/// verdict: reread the container and verify its new version in full.
-/// Reopening the pathname could silently substitute another inode.
-pub(super) fn open_stable_reader(
-    file: File,
-    blob: BlobRef,
-    encoding: BlobEncoding,
-    mut verify: impl FnMut(&mut BlobReader, FileVersion) -> Result<bool>,
-) -> Result<Option<BlobReader>> {
-    for _ in 0..16 {
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.mode() & 0o222 != 0
-            || metadata.uid() != rustix::process::geteuid().as_raw()
-        {
-            return Ok(None);
-        }
-        let version = FileVersion::from(&metadata);
-        let candidate = match BlobReader::open_indexed(
-            file.try_clone()?,
-            encoding,
-            metadata.len(),
-            blob.size,
-        ) {
-            Ok(mut reader) => verify(&mut reader, version)?.then_some(reader),
-            Err(error) if blob_codec::is_invalid_blob_payload(&error) => None,
-            Err(error) => return Err(error.into()),
-        };
-        if FileVersion::from(&file.metadata()?) == version {
-            return Ok(candidate);
-        }
-        // Never reuse a reader's decompression state or chunk index across
-        // versions, even if the previous logical digest matched.
-        std::thread::yield_now();
-    }
-    anyhow::bail!(
-        "resident CAS inode did not stabilize during verification: {:?}",
-        blob.id
-    )
-}
-
 fn same_version(reader: &BlobReader, version: FileVersion) -> Result<bool> {
     Ok(FileVersion::from(&reader.physical_file().metadata()?) == version)
 }
@@ -286,76 +241,4 @@ fn verify_open_inode(reader: &mut BlobReader, blob: BlobRef, version: FileVersio
     // different inode version. The caller treats unavailable content as a
     // repairable miss. The opened descriptor, not its pathname, is checked.
     Ok(verified && same_version(reader, version)?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{fs, io::Read as _, os::unix::fs::PermissionsExt as _};
-
-    #[test]
-    fn concurrent_seed_hardlink_does_not_invalidate_verified_content() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("blob");
-        let alias = directory.path().join("seeded");
-        let bytes = b"immutable compiler bytes";
-        fs::write(&path, bytes)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
-        let blob = BlobRef {
-            id: ContentId::of(bytes),
-            size: bytes.len() as u64,
-        };
-        let mut linked = false;
-        let mut reader = open_stable_reader(
-            File::open(&path)?,
-            blob,
-            BlobEncoding::Raw,
-            |reader, version| {
-                let verified = verify_open_inode(reader, blob, version)?;
-                if !linked {
-                    fs::hard_link(&path, &alias)?;
-                    linked = true;
-                }
-                Ok(verified)
-            },
-        )?
-        .context("immutable seed became unavailable after hardlink")?;
-        let mut actual = Vec::new();
-        reader.read_to_end(&mut actual)?;
-        assert_eq!(actual, bytes);
-        assert!(alias.is_file());
-        Ok(())
-    }
-
-    #[test]
-    fn racing_content_mutation_cannot_reuse_previous_verified_digest() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("blob");
-        let original = b"original";
-        fs::write(&path, original)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
-        let blob = BlobRef {
-            id: ContentId::of(original),
-            size: original.len() as u64,
-        };
-        let mut changed = false;
-        let reader = open_stable_reader(
-            File::open(&path)?,
-            blob,
-            BlobEncoding::Raw,
-            |reader, version| {
-                let verified = verify_open_inode(reader, blob, version)?;
-                if !changed {
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-                    fs::write(&path, b"tampered")?;
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
-                    changed = true;
-                }
-                Ok(verified)
-            },
-        )?;
-        assert!(reader.is_none(), "previous digest admitted changed content");
-        assert_eq!(fs::read(path)?, b"tampered");
-        Ok(())
-    }
 }
