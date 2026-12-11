@@ -215,7 +215,10 @@ printf '[build]\nbuild-dir = "../target"\n' > "$shared/config/.cargo/retained.to
 retained() {
     local tree=$1 action=$2 selection=$3
     local build_root="$shared/target"
-    local -a config=()
+    local -a config=() extra=()
+    # Test compilation must use the same public final target as Clippy in
+    # this fingerprint regression; the execution race is exercised below.
+    if [[ $action == test ]]; then extra=(--no-run); fi
     case "$selection" in
         env) ;;
         file)
@@ -232,11 +235,11 @@ retained() {
         if [[ $selection == default ]]; then
             env -u CARGO_BUILD_BUILD_DIR "$here/run" --image "$image" --project-dir "$shared" \
                 --host-toolchain --leased-intermediates --report-actions -- \
-                sccache --cargo-all -- "+$toolchain" "$action" --locked --offline --all-targets --target-dir "$shared/target"
+                sccache --cargo-all -- "+$toolchain" "$action" --locked --offline --all-targets --target-dir "$shared/target" "${extra[@]}"
         else
             CARGO_TARGET_DIR="$shared/target" CARGO_BUILD_BUILD_DIR="$build_root" \
                 "$here/run" --image "$image" --project-dir "$shared" --host-toolchain --leased-intermediates --report-actions -- \
-                cargo "+$toolchain" "$action" --locked --offline --all-targets "${config[@]}"
+                cargo "+$toolchain" "$action" --locked --offline --all-targets "${config[@]}" "${extra[@]}"
         fi
     ) > "$root/retained-$tree-$action.log" 2>&1 || { tail -60 "$root/retained-$tree-$action.log"; return 1; }
 }
@@ -246,8 +249,9 @@ retained second clippy default
 retained first test cli
 retained first clippy env
 test ! -e "$shared/unused"
-rg -Fq 'test result: ok. 1 passed' "$root/retained-second-test.log"
-rg -Fq 'test result: ok. 1 passed' "$root/retained-first-test.log"
+rg -Fq 'Executable tests/api.rs' "$root/retained-second-test.log"
+rg -Fq 'Executable tests/new_api.rs' "$root/retained-second-test.log"
+rg -Fq 'Executable tests/api.rs' "$root/retained-first-test.log"
 # Workspace-local freshness state must not fragment the compiler CAS. All
 # of these invocations need a compiler action: their build directories have
 # never been populated, even though their source bytes are identical.
@@ -315,7 +319,7 @@ cat > "$execution/a/tests/witness.rs" <<'RUST'
 #[test]
 fn executable_is_ours() {
     let binary = env!("CARGO_BIN_EXE_retention-execution-witness");
-    assert!(binary.starts_with("/tmp/sccache-cargo/lease-primary/final/"));
+    assert!(binary.starts_with("/tmp/sccache-cargo/lease-primary/intermediates/final/"));
     let output = std::process::Command::new(binary).output().unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout, b"a\n");
@@ -340,19 +344,22 @@ execution_cargo() {
 # Retained compilation remains usable, but its final aliases are not
 # executable input paths for the invocation.
 execution_cargo b build --locked --offline > "$root/execution-warm-b.log" 2>&1
-execution_cargo a build --locked --offline > "$root/execution-warm-a.log" 2>&1
-for action in run test; do
-    execution_cargo a build --locked --offline > "$root/execution-reset-$action.log" 2>&1
+# Populate a real public integration-test fingerprint with a literal
+# CARGO_BIN_EXE pointing at the shared target before the first private run.
+execution_cargo a test --no-run --test witness --locked --offline > "$root/execution-export-a.log" 2>&1
+for label in run test test-warm; do
+    action=${label%-warm}
+    execution_cargo a build --locked --offline > "$root/execution-reset-$label.log" 2>&1
     test "$("$execution/target/debug/retention-execution-witness")" = a
     rm -f -- "$execution/a/runner.ready"
     (
         flock -x 9
         # The runner announces its actual path before blocking on the lock.
         extra=()
-        if [[ $action == test ]]; then extra=(--test witness); fi
+        if [[ $action == test ]]; then extra=(--test witness --message-format=json); fi
         execution_cargo a "$action" --locked --offline --target-dir "$execution/target" \
             --config 'target."cfg(unix)".runner=["/bin/bash","runner.sh"]' "${extra[@]}" \
-            > "$root/execution-$action.log" 2>&1 9>&- &
+            > "$root/execution-$label.log" 2>&1 9>&- &
         child=$!
         status=0
         # Bound fixture failure, not production execution.
@@ -363,20 +370,26 @@ for action in run test; do
         done
         if [[ ! -f "$execution/a/runner.ready" ]]; then status=1; fi
         if [[ $status == 0 ]]; then
-            execution_cargo b build --locked --offline > "$root/execution-overlap-$action.log" 2>&1 9>&- || status=$?
+            execution_cargo b build --locked --offline > "$root/execution-overlap-$label.log" 2>&1 9>&- || status=$?
             test "$("$execution/target/debug/retention-execution-witness")" = b || status=1
         fi
         # Release even if the overlapping build failed.
         flock -u 9
         wait "$child" || status=$?
-        if [[ $status != 0 ]]; then tail -60 "$root/execution-$action.log"; exit "$status"; fi
+        if [[ $status != 0 ]]; then tail -60 "$root/execution-$label.log"; exit "$status"; fi
     ) 9>"$execution/a/runner.lock"
     if [[ $action == run ]]; then
         test "$(tail -1 "$root/execution-run.log")" = a
         observed=$(cat "$execution/a/runner.ready")
-        [[ $observed == /tmp/sccache-cargo/lease-primary/final/* ]]
+        [[ $observed == /tmp/sccache-cargo/lease-primary/intermediates/final/* ]]
     else
-        rg -Fq 'test result: ok. 1 passed' "$root/execution-test.log"
+        rg -Fq 'test result: ok. 1 passed' "$root/execution-$label.log"
+        if [[ $label == test-warm ]]; then
+            # A new runtime owns a new physical execution tree. The literal
+            # paths stay stable, so all compiler actions should be cache hits.
+            awk '/\] native_action / && $NF=="success" {count++; if ($(NF-3)!="hit") bad++}
+                 END {exit !(count>0 && bad==0)}' "$root/execution-$label.log"
+        fi
     fi
 done
 echo "Verified stable literal OUT_DIR, generated source, nested stock Cargo, concurrent FUSE isolation, workspace-partitioned retained directories, compiler CAS reuse and isolated execution targets: $root"
