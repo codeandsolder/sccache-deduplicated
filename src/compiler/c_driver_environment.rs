@@ -297,6 +297,9 @@ fn link_variable(name: &OsStr) -> bool {
                 | "COMPILER_RT_PATH"
                 | "STAGING_DIR"
                 | "LIB"
+                | "LLD_REPRODUCE"
+                | "LINK"
+                | "_LINK_"
         )
 }
 
@@ -335,6 +338,9 @@ mod tests {
             ("INVOCATION_ID", "42"),
             ("PATH", "/tool/bin:/usr/bin"),
             ("LIBRARY_PATH", "/sdk/lib"),
+            ("LLD_REPRODUCE", "report.tar"),
+            ("LINK", "/debug"),
+            ("_LINK_", "/noimplib"),
             ("CPATH", "/sdk/include"),
             ("LD_RUN_PATH", "/runtime/lib"),
             ("GCC_EXEC_PREFIX", "/tool/libexec/"),
@@ -364,6 +370,9 @@ mod tests {
         for (name, value) in [
             ("PATH", "/tool/bin:/usr/bin"),
             ("LIBRARY_PATH", "/sdk/lib"),
+            ("LLD_REPRODUCE", "report.tar"),
+            ("LINK", "/debug"),
+            ("_LINK_", "/noimplib"),
             ("CPATH", "/sdk/include"),
             ("LD_RUN_PATH", "/runtime/lib"),
             ("GCC_EXEC_PREFIX", "/tool/libexec/"),

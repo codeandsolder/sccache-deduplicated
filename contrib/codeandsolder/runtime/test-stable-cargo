@@ -163,14 +163,13 @@ read -r different_key different_source <<< "$(key concurrent-different)"
 printf '%s %s\n' "$first_key" "$first_source" "$relocated_key" "$relocated_source" \
     "$same_key" "$same_source" "$different_key" "$different_source" > "$root/primary-codegen.keys"
 
-# Explicit caller-owned directories are neither remapped nor reclaimed.
+# Explicit caller-owned roots retain workspace-local artifacts across invocations.
 explicit="$scratch/explicit"
 prepare "$explicit" 705
 cat > "$explicit/primary/build.rs" <<'RUST'
 use std::{env, fs, path::{Path, PathBuf}};
 fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    assert!(output.starts_with(env::var_os("CARGO_BUILD_BUILD_DIR").unwrap()));
     assert!(!Path::new("/.cargo/config.toml").exists());
     fs::write(output.join("generated.rs"), "pub const GENERATED: u64 = 705;").unwrap();
     fs::write("observed-out-dir", output.as_os_str().as_encoded_bytes()).unwrap();
@@ -182,5 +181,215 @@ RUST
         --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" test --locked --offline --lib
 ) > "$root/explicit.log" 2>&1 || { tail -60 "$root/explicit.log"; exit 1; }
 rg -Fq 'test result: ok. 1 passed' "$root/explicit.log"
-test -f "$(cat "$explicit/primary/observed-out-dir")/generated.rs"
-echo "Verified stable literal OUT_DIR, generated source, nested stock Cargo, concurrent FUSE isolation and explicit build-dir: $root"
+observed=$(cat "$explicit/primary/observed-out-dir")
+[[ $observed == "$explicit/retained/"* ]]
+test -f "$observed/generated.rs"
+# Cargo's persistent check and link fingerprints have different lifetimes.
+# A second checkout can have older sources than the first checkout's check
+# metadata. Its link build must not make that metadata eligible for reuse.
+shared="$scratch/retained-worktrees"
+mkdir -p "$shared"/{first,second}/{src,tests}
+for tree in first second; do
+    cat > "$shared/$tree/Cargo.toml" <<'TOML'
+[package]
+name = "retained-worktree-witness"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+TOML
+    cat > "$shared/$tree/Cargo.lock" <<'LOCK'
+version = 4
+
+[[package]]
+name = "retained-worktree-witness"
+version = "0.1.0"
+LOCK
+    printf 'pub fn %s() {}\n' "$tree" > "$shared/$tree/src/lib.rs"
+    printf '#[test] fn call() { retained_worktree_witness::%s(); }\n' "$tree" > "$shared/$tree/tests/api.rs"
+done
+cp "$shared/second/tests/api.rs" "$shared/second/tests/new_api.rs"
+mkdir -p "$shared/target" "$shared/config/.cargo"
+# Cargo resolves relative paths in an explicitly supplied config file
+# relative to the parent of its containing .cargo directory.
+printf '[build]\nbuild-dir = "../target"\n' > "$shared/config/.cargo/retained.toml"
+retained() {
+    local tree=$1 action=$2 selection=$3
+    local build_root="$shared/target"
+    local -a config=() extra=()
+    # Test compilation must use the same public final target as Clippy in
+    # this fingerprint regression; the execution race is exercised below.
+    if [[ $action == test ]]; then extra=(--no-run); fi
+    case "$selection" in
+        env) ;;
+        file)
+            build_root="$shared/unused"
+            config=(--config "$shared/config/.cargo/retained.toml")
+            ;;
+        cli)
+            build_root="$shared/unused"
+            config=(--config "build.build-dir=\"$shared/target\"")
+            ;;
+    esac
+    (
+        cd "$shared/$tree"
+        if [[ $selection == default ]]; then
+            env -u CARGO_BUILD_BUILD_DIR "$here/run" --image "$image" --project-dir "$shared" \
+                --host-toolchain --leased-intermediates --report-actions -- \
+                sccache --cargo-all -- "+$toolchain" "$action" --locked --offline --all-targets --target-dir "$shared/target" "${extra[@]}"
+        else
+            CARGO_TARGET_DIR="$shared/target" CARGO_BUILD_BUILD_DIR="$build_root" \
+                "$here/run" --image "$image" --project-dir "$shared" --host-toolchain --leased-intermediates --report-actions -- \
+                cargo "+$toolchain" "$action" --locked --offline --all-targets "${config[@]}" "${extra[@]}"
+        fi
+    ) > "$root/retained-$tree-$action.log" 2>&1 || { tail -60 "$root/retained-$tree-$action.log"; return 1; }
+}
+retained first clippy env
+retained second test file
+retained second clippy default
+retained first test cli
+retained first clippy env
+test ! -e "$shared/unused"
+rg -Fq 'Executable tests/api.rs' "$root/retained-second-test.log"
+rg -Fq 'Executable tests/new_api.rs' "$root/retained-second-test.log"
+rg -Fq 'Executable tests/api.rs' "$root/retained-first-test.log"
+# Workspace-local freshness state must not fragment the compiler CAS. All
+# of these invocations need a compiler action: their build directories have
+# never been populated, even though their source bytes are identical.
+reuse="$scratch/retained-reuse"
+mkdir -p "$reuse"/{a,b}/src
+for tree in a b; do
+    cp "$shared/first/Cargo.toml" "$shared/first/Cargo.lock" "$reuse/$tree/"
+    cp "$shared/first/src/lib.rs" "$reuse/$tree/src/lib.rs"
+done
+retained_key() {
+    local tree=$1 layout=$2 build_root=$3 log="$root/reuse-$1-$2.log"
+    (
+        cd "$reuse/$tree"
+        CARGO_TARGET_DIR="$reuse/target" CARGO_BUILD_BUILD_DIR="$build_root" \
+            "$here/run" --image "$image" --project-dir "$reuse" --host-toolchain \
+                --leased-intermediates --report-actions -- cargo "+$toolchain" check --locked --offline --lib
+    ) > "$log" 2>&1 || { tail -60 "$log" >&2; return 1; }
+    awk '/\] native_action / && $(NF-1)=="Compile" && $NF=="success" {
+        key=$(NF-4); source=$(NF-3); count++
+    } END {
+        if(count!=1 || length(key)!=64 || (source!="worker" && source!="hit")) exit 1
+        print key,source
+    }' "$log"
+}
+read -r expected_key expected_source <<< "$(retained_key a nested "$reuse/target")"
+printf '%s %s\n' "$expected_key" "$expected_source" > "$root/retained-compile.keys"
+for layout in external suffix relative; do
+    case "$layout" in
+        external) build_root="$reuse/external" ;;
+        suffix) build_root="$reuse/suffix/{workspace-path-hash}/nested" ;;
+        relative) build_root=relative ;;
+    esac
+    for tree in a b; do
+        read -r observed_key observed_source <<< "$(retained_key "$tree" "$layout" "$build_root")"
+        [[ $observed_key == "$expected_key" && $observed_source == hit ]]
+        printf '%s %s\n' "$observed_key" "$observed_source" >> "$root/retained-compile.keys"
+    done
+done
+read -r observed_key observed_source <<< "$(retained_key b nested "$reuse/target")"
+[[ $observed_key == "$expected_key" && $observed_source == hit ]]
+printf '%s %s\n' "$observed_key" "$observed_source" >> "$root/retained-compile.keys"
+# Cargo releases its final-directory lock before the configured runner
+# opens the executable. Force the publication race instead of relying on
+# scheduler timing. The runner must use a private final target.
+execution="$scratch/execution-ownership"
+mkdir -p "$execution"/{a,b}/src "$execution/a/tests"
+for tree in a b; do
+    cat > "$execution/$tree/Cargo.toml" <<'TOML'
+[package]
+name = "retention-execution-witness"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+TOML
+    cat > "$execution/$tree/Cargo.lock" <<'LOCK'
+version = 4
+
+[[package]]
+name = "retention-execution-witness"
+version = "0.1.0"
+LOCK
+    printf 'fn main() { println!("%s"); }\n' "$tree" > "$execution/$tree/src/main.rs"
+done
+cat > "$execution/a/tests/witness.rs" <<'RUST'
+#[test]
+fn executable_is_ours() {
+    let binary = env!("CARGO_BIN_EXE_retention-execution-witness");
+    assert!(binary.starts_with("/tmp/sccache-cargo/lease-primary/intermediates/final/"));
+    let output = std::process::Command::new(binary).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"a\n");
+}
+RUST
+cat > "$execution/a/runner.sh" <<'SH'
+set -eu
+printf '%s\n' "$1" > runner.ready.tmp
+mv runner.ready.tmp runner.ready
+exec flock -x runner.lock "$@"
+SH
+execution_cargo() {
+    local tree=$1
+    shift
+    (
+        cd "$execution/$tree"
+        CARGO_TARGET_DIR="$execution/target" CARGO_BUILD_BUILD_DIR="$execution/build" \
+            "$here/run" --image "$image" --project-dir "$execution" --host-toolchain \
+                --leased-intermediates --report-actions -- cargo "+$toolchain" "$@"
+    )
+}
+# Retained compilation remains usable, but its final aliases are not
+# executable input paths for the invocation.
+execution_cargo b build --locked --offline > "$root/execution-warm-b.log" 2>&1
+# Populate a real public integration-test fingerprint with a literal
+# CARGO_BIN_EXE pointing at the shared target before the first private run.
+execution_cargo a test --no-run --test witness --locked --offline > "$root/execution-export-a.log" 2>&1
+for label in run test test-warm; do
+    action=${label%-warm}
+    execution_cargo a build --locked --offline > "$root/execution-reset-$label.log" 2>&1
+    test "$("$execution/target/debug/retention-execution-witness")" = a
+    rm -f -- "$execution/a/runner.ready"
+    (
+        flock -x 9
+        # The runner announces its actual path before blocking on the lock.
+        extra=()
+        if [[ $action == test ]]; then extra=(--test witness --message-format=json); fi
+        execution_cargo a "$action" --locked --offline --target-dir "$execution/target" \
+            --config 'target."cfg(unix)".runner=["/bin/bash","runner.sh"]' "${extra[@]}" \
+            > "$root/execution-$label.log" 2>&1 9>&- &
+        child=$!
+        status=0
+        # Bound fixture failure, not production execution.
+        for ((attempt=0; attempt<600; attempt++)); do
+            [[ -f "$execution/a/runner.ready" ]] && break
+            if ! kill -0 "$child" 2>/dev/null; then status=1; break; fi
+            sleep 0.5
+        done
+        if [[ ! -f "$execution/a/runner.ready" ]]; then status=1; fi
+        if [[ $status == 0 ]]; then
+            execution_cargo b build --locked --offline > "$root/execution-overlap-$label.log" 2>&1 9>&- || status=$?
+            test "$("$execution/target/debug/retention-execution-witness")" = b || status=1
+        fi
+        # Release even if the overlapping build failed.
+        flock -u 9
+        wait "$child" || status=$?
+        if [[ $status != 0 ]]; then tail -60 "$root/execution-$label.log"; exit "$status"; fi
+    ) 9>"$execution/a/runner.lock"
+    if [[ $action == run ]]; then
+        test "$(tail -1 "$root/execution-run.log")" = a
+        observed=$(cat "$execution/a/runner.ready")
+        [[ $observed == /tmp/sccache-cargo/lease-primary/intermediates/final/* ]]
+    else
+        rg -Fq 'test result: ok. 1 passed' "$root/execution-$label.log"
+        if [[ $label == test-warm ]]; then
+            # A new runtime owns a new physical execution tree. The literal
+            # paths stay stable, so all compiler actions should be cache hits.
+            awk '/\] native_action / && $NF=="success" {count++; if ($(NF-3)!="hit") bad++}
+                 END {exit !(count>0 && bad==0)}' "$root/execution-$label.log"
+        fi
+    fi
+done
+echo "Verified stable literal OUT_DIR, generated source, nested stock Cargo, concurrent FUSE isolation, workspace-partitioned retained directories, compiler CAS reuse and isolated execution targets: $root"

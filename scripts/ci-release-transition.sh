@@ -2,6 +2,7 @@
 # Validate source compatibility declarations against the exact preceding
 # main/PR-base revision. Independent migration records are immutable.
 set -euo pipefail
+command -v rg >/dev/null || { echo "ci-release-transition: ripgrep (rg) is required" >&2; exit 1; }
 [[ $# == 1 || $# == 2 ]] || { echo 'usage: ci-release-transition.sh BASE_SHA [REPOSITORY]' >&2; exit 2; }
 [[ "$1" =~ ^[a-f0-9]{40}$ ]]
 base=$1

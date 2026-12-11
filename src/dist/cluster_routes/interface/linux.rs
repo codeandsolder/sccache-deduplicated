@@ -4,7 +4,7 @@
 mod meter_window;
 mod overlap;
 use super::super::Route;
-use super::{Evidence, Quality, SAMPLE_INTERVAL, Transfer};
+use super::{Binding, Evidence, Quality, SAMPLE_INTERVAL, Transfer};
 use crate::build_runtime::{
     Direction, NetworkPath,
     wire::{EndpointFlow, EndpointOverlap},
@@ -110,21 +110,17 @@ struct Link {
     directions: [Sample; 2],
 }
 
+#[derive(Default)]
 struct Book {
     updated: Option<Instant>,
     addresses: Arc<BTreeMap<IpAddr, LocalAddress>>,
     links: BTreeMap<String, Link>,
+    bindings: BTreeMap<IpAddr, Binding>,
+    binding_generation: u64,
     overlap: overlap::Learner,
 }
 
-static BOOK: LazyLock<Mutex<Book>> = LazyLock::new(|| {
-    Mutex::new(Book {
-        updated: None,
-        addresses: Arc::default(),
-        links: BTreeMap::new(),
-        overlap: overlap::Learner::default(),
-    })
-});
+static BOOK: LazyLock<Mutex<Book>> = LazyLock::new(|| Mutex::new(Book::default()));
 
 struct LocalAddress {
     name: String,
@@ -237,6 +233,27 @@ fn ethernet_ceiling(path: &Path) -> Option<u64> {
 }
 
 impl Book {
+    fn reconcile_bindings(&mut self) {
+        let mut previous = std::mem::take(&mut self.bindings);
+        for (&ip, address) in self.addresses.iter() {
+            let Some(link) = self.links.get(&address.name) else {
+                continue;
+            };
+            let binding = previous
+                .remove(&ip)
+                .filter(|binding| binding.name == address.name && binding.index == link.index)
+                .unwrap_or_else(|| {
+                    self.binding_generation = self.binding_generation.wrapping_add(1);
+                    Binding {
+                        name: address.name.clone(),
+                        index: link.index,
+                        generation: self.binding_generation,
+                    }
+                });
+            self.bindings.insert(ip, binding);
+        }
+    }
+
     fn refresh(&mut self, now: Instant) {
         let elapsed = self
             .updated
@@ -247,6 +264,7 @@ impl Book {
         let Ok(contents) = fs::read_to_string("/proc/net/dev") else {
             self.links.clear();
             self.addresses = Arc::default();
+            self.bindings.clear();
             self.updated = None;
             self.overlap = overlap::Learner::default();
             return;
@@ -278,6 +296,7 @@ impl Book {
         }
         self.links.retain(|name, _| seen.contains(name.as_str()));
         self.addresses = Arc::new(interface_addresses());
+        self.reconcile_bindings();
         if !elapsed.is_zero() {
             let addresses = &self.addresses;
             let links = &self.links;
@@ -613,10 +632,10 @@ pub(in crate::dist) fn report() -> crate::build_runtime::wire::InterfaceReport {
     }
 }
 
-pub(in crate::dist) fn binding(ip: IpAddr) -> Option<String> {
+pub(in crate::dist) fn binding(ip: IpAddr) -> Option<Binding> {
     let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     book.refresh(Instant::now());
-    book.addresses.get(&ip).map(|address| address.name.clone())
+    book.bindings.get(&ip).cloned()
 }
 
 /// Enumerate all advertised endpoints against one immutable topology view.
@@ -720,6 +739,66 @@ pub(in crate::dist) fn advertised_addresses(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_binding_generations_track_device_changes_and_address_reappearance()
+    -> anyhow::Result<()> {
+        let first = "192.0.2.10".parse::<IpAddr>()?;
+        let second = "198.51.100.10".parse::<IpAddr>()?;
+        let mut book = Book::default();
+        let now = Instant::now();
+        let link = |index| Link {
+            index,
+            ceiling: None,
+            directions: [Sample::new(0, now), Sample::new(0, now)],
+        };
+        let local = |name: &str| LocalAddress {
+            name: name.into(),
+            mask: IpAddr::V4(std::net::Ipv4Addr::new(255, 255, 255, 0)),
+            priority: 1,
+        };
+        book.links.insert("eth0".into(), link(3));
+        book.links.insert("eth1".into(), link(4));
+        book.addresses = Arc::new(BTreeMap::from([
+            (first, local("eth0")),
+            (second, local("eth1")),
+        ]));
+        book.reconcile_bindings();
+        let original = book.bindings[&first].clone();
+        let unaffected = book.bindings[&second].clone();
+        book.reconcile_bindings();
+        assert_eq!(book.bindings[&first], original);
+
+        book.links.insert("lan0".into(), link(3));
+        book.addresses = Arc::new(BTreeMap::from([
+            (first, local("lan0")),
+            (second, local("eth1")),
+        ]));
+        book.reconcile_bindings();
+        let renamed = book.bindings[&first].clone();
+        assert_eq!(renamed.name, "lan0");
+        assert_ne!(renamed.generation, original.generation);
+
+        book.links.insert("lan0".into(), link(9));
+        book.reconcile_bindings();
+        let recreated = book.bindings[&first].clone();
+        assert_eq!(recreated.index, 9);
+        assert_ne!(recreated.generation, renamed.generation);
+
+        book.addresses = Arc::new(BTreeMap::from([(second, local("eth1"))]));
+        book.reconcile_bindings();
+        assert!(!book.bindings.contains_key(&first));
+        book.addresses = Arc::new(BTreeMap::from([
+            (first, local("eth0")),
+            (second, local("eth1")),
+        ]));
+        book.reconcile_bindings();
+        let returned = &book.bindings[&first];
+        assert_eq!((returned.name.as_str(), returned.index), ("eth0", 3));
+        assert_ne!(returned.generation, original.generation);
+        assert_eq!(book.bindings[&second], unaffected);
+        Ok(())
+    }
 
     #[test]
     fn batched_topology_preserves_bound_route_order_and_interface_identity() -> anyhow::Result<()> {

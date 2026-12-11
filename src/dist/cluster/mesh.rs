@@ -4,7 +4,7 @@
 //! authority for visibility. Subscriptions are resumed after reconnect.
 use super::{ClusterRoutes, Route};
 use anyhow::Result;
-use sccache_cluster_identity::{PeerCredentials, PeerId, Role};
+use sccache_cluster_identity::{MeshDialPurpose, PeerCredentials, PeerId, Role};
 use sccache_peer_identity::RouteSet;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,17 +13,13 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    sync::{Semaphore, watch},
-    task::JoinHandle,
-};
+use tokio::{sync::watch, task::JoinHandle};
 
 const ROSTER_WATCH: u16 = 3;
 #[cfg(feature = "dist-server")]
 const ADVERTISE: u16 = 4;
 const PAGE_SIZE: usize = 128;
 const MAX_CANDIDATES: usize = 16_384;
-static DIALS: Semaphore = Semaphore::const_new(16);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(in crate::dist) struct Advertisement {
@@ -131,6 +127,7 @@ fn candidates(local: PeerId, peers: &[Advertisement], sources: &[IpAddr]) -> Has
 async fn maintain_path(
     routes: Arc<ClusterRoutes>,
     candidate: Candidate,
+    purpose: MeshDialPurpose,
     mut interface_changes: watch::Receiver<()>,
 ) {
     let mut delay = Duration::from_millis(100);
@@ -145,13 +142,10 @@ async fn maintain_path(
             ) {
                 return Ok(link);
             }
-            let permit = DIALS.acquire().await?;
-            let result = routes
+            routes
                 .endpoint(candidate.peer, candidate.role, candidate.route)?
-                .mesh_link()
-                .await;
-            drop(permit);
-            result
+                .mesh_link_for(purpose)
+                .await
         }
         .await;
         match connection {
@@ -190,6 +184,7 @@ impl Drop for PathTask {
 async fn maintain(
     routes: Arc<ClusterRoutes>,
     mut roster: watch::Receiver<Vec<Advertisement>>,
+    purpose: MeshDialPurpose,
 ) -> Result<()> {
     let credential = (routes.current)()?;
     // Keep ownership even when the LRU has no active HTTP client slots.
@@ -243,6 +238,7 @@ async fn maintain(
                 PathTask(tokio::spawn(maintain_path(
                     Arc::clone(&routes),
                     candidate,
+                    purpose,
                     interface_changes.subscribe(),
                 )))
             });
@@ -359,7 +355,7 @@ impl Membership {
         Ok(Self {
             _task: PathTask(crate::http_client::io_runtime()?.spawn(async move {
                 let result = tokio::select! {
-                    result = maintain(routes, roster.subscribe()) => result,
+                    result = maintain(routes, roster.subscribe(), MeshDialPurpose::Background) => result,
                     result = roster.watch_connections(&mesh) => result,
                     result = async {
                         let mut interfaces = InterfaceEvents::new();
@@ -387,7 +383,7 @@ pub(in crate::dist) async fn worker(
     let _topology = topology::register(&peer.current()?.mesh()?)?;
     tokio::select! {
         result = read_roster(&routes, &peer, &send) => result,
-        result = maintain(Arc::clone(&routes), receive) => result,
+        result = maintain(Arc::clone(&routes), receive, MeshDialPurpose::Background) => result,
         result = publish(&routes, &peer, advertise) => result,
     }
 }

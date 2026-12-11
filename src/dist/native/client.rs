@@ -15,8 +15,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use futures::{StreamExt as _, stream::FuturesUnordered};
+mod input_recovery;
 mod input_sources;
 use crate::output_staging::{StageDirectories, StagedFile};
+use input_recovery::{DemandAttempt, InputFailure, InputRecovery, rejected_source};
 use input_sources::InputSources;
 
 #[cfg(test)]
@@ -1452,6 +1454,7 @@ impl NativeCacheClient {
     ) -> Result<()> {
         let runtime = crate::http_client::io_runtime()?;
         let mut input_trees = input_trees.clone();
+        let mut recovery = InputRecovery::default();
         while !finished.is_cancelled() {
             self.check_action()?;
             let deadline = super::transport::RequestDeadline::new(
@@ -1474,6 +1477,7 @@ impl NativeCacheClient {
                     bail!("mesh input observation returned a nonterminal wait")
                 }
                 Some(InputPoll::Link(demand)) => {
+                    recovery.clear();
                     let resolution = inputs.resolve_link(&demand)?;
                     let added = resolution
                         .root
@@ -1508,7 +1512,18 @@ impl NativeCacheClient {
                         input_trees.contains(&demand.tree),
                         "scheduler requested undeclared tree"
                     );
-                    self.supply_demand(ticket, demand, &offer, inputs, start, policy)?;
+                    recovery.observe(demand, &offer)?;
+                    match self.supply_demand(ticket, demand, &offer, inputs, policy)? {
+                        DemandAttempt::Advanced => recovery.clear(),
+                        DemandAttempt::Retry(failure) => {
+                            let remaining = policy.timeout.saturating_sub(start.elapsed());
+                            if remaining.is_zero() {
+                                return Err(failure.exhausted());
+                            }
+                            let delay = recovery.retry(demand, &offer, failure);
+                            self.action_sleep(delay.min(remaining))?;
+                        }
+                    }
                 }
             }
         }
@@ -1521,9 +1536,8 @@ impl NativeCacheClient {
         demand: InputDemand,
         offer: &crate::build_runtime::wire::RoutedTreeOffer,
         inputs: &mut impl InputProvider,
-        start: Instant,
         policy: &NativeBuildPolicy,
-    ) -> Result<()> {
+    ) -> Result<DemandAttempt> {
         self.check_action()?;
         let expected =
             crate::build_runtime::NativeStore::blob_retention_manifest(demand.blob)?.id()?;
@@ -1549,67 +1563,29 @@ impl NativeCacheClient {
             drop(renewal);
             match result {
                 Ok(()) => return self.commit_demand(ticket, demand, offer.ticket),
-                Err(error) => {
-                    let status = error
-                        .downcast_ref::<wreq::Error>()
-                        .and_then(wreq::Error::status);
-                    if retryable_transport_error(&error)
-                        || error.is::<crate::build_runtime::NativeServiceBusy>()
-                        || error.is::<crate::build_runtime::StageSpaceExhausted>()
-                        || super::lease_revoked(&error)
-                        || matches!(
-                            status,
-                            Some(http::StatusCode::CONFLICT | http::StatusCode::GONE)
-                        )
-                    {
-                        debug!("retrying direct native input upload after polling: {error:#}");
-                        self.action_sleep(Duration::from_millis(50))?;
-                        return Ok(());
-                    }
-                    if status != Some(http::StatusCode::UNPROCESSABLE_ENTITY)
-                        && !error.is::<crate::build_runtime::NativeInputRejected>()
-                    {
-                        return Err(error);
-                    }
+                Err(error) if rejected_source(&error) => {
                     debug!("native input upload rejected: {error:#}");
                 }
+                Err(error) => return InputFailure::classify(error),
             }
         }
-        loop {
-            self.check_action()?;
-            ensure!(
-                start.elapsed() < policy.timeout,
-                "native source decline deadline exceeded"
-            );
-            match self.input_unavailable(ticket, demand) {
-                Ok(()) => return Ok(()),
-                Err(error) if retryable_transport_error(&error) => {
-                    self.action_sleep(Duration::from_millis(50))?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        // Declines are idempotent and do not consume a later alternate
+        // claim. Replay the declaration, not the rejected source bytes.
+        self.input_unavailable(ticket, demand)?;
+        Ok(DemandAttempt::Advanced)
     }
 
-    fn commit_demand(&self, ticket: Ticket, demand: InputDemand, remote: Ticket) -> Result<()> {
+    fn commit_demand(
+        &self,
+        ticket: Ticket,
+        demand: InputDemand,
+        remote: Ticket,
+    ) -> Result<DemandAttempt> {
         match self.complete_input(ticket, demand, remote) {
-            Ok(()) => Ok(()),
-            Err(error)
-                if retryable_transport_error(&error)
-                    || matches!(
-                        error
-                            .downcast_ref::<wreq::Error>()
-                            .and_then(wreq::Error::status),
-                        Some(http::StatusCode::CONFLICT | http::StatusCode::GONE)
-                    ) =>
-            {
-                // A repeated poll returns the actual missing stages, so a
-                // lost commit acknowledgement never reopens a staged source.
-                debug!("retrying native worker input commit: {error:#}");
-                self.action_sleep(Duration::from_millis(50))?;
-                Ok(())
-            }
-            Err(error) => Err(error),
+            Ok(()) => Ok(DemandAttempt::Advanced),
+            // Lost acknowledgements re-observe the worker's missing stages;
+            // generic conflicts are not evidence of an expired offer.
+            Err(error) => InputFailure::classify(error),
         }
     }
 }
@@ -1859,6 +1835,49 @@ pub(super) fn verify_destinations(
         verified.insert(name.clone(), path);
     }
     Ok(verified)
+}
+
+// The authenticated HTTP fixture drives the actual synchronous origin
+// supply loop with an instrumented source, rather than duplicating retries.
+#[cfg(all(test, feature = "dist-server"))]
+impl NativeCacheClient {
+    pub(in crate::dist) fn supply_test_input(
+        &self,
+        ticket: Ticket,
+        tree: TreeId,
+        mut open: impl FnMut(InputDemand) -> Result<Box<dyn Read + Send>>,
+    ) -> Result<()> {
+        struct Source<F>(F);
+        impl<F> InputProvider for Source<F>
+        where
+            F: FnMut(InputDemand) -> Result<Box<dyn Read + Send>>,
+        {
+            fn manifest(&mut self, _: TreeId) -> Result<TreeManifest> {
+                bail!("unexpected input declaration")
+            }
+            fn open_blob(&mut self, tree: TreeId, blob: BlobRef) -> Result<Option<InputBlob>> {
+                let reader = (self.0)(InputDemand { tree, blob })?;
+                Ok(Some(InputBlob::new(reader, blob.size, false)))
+            }
+        }
+        let policy = NativeBuildPolicy {
+            mode: ActionMode::Reuse,
+            timeout: self.timeout,
+            renewal_interval: Duration::from_secs(1),
+            max_result_bytes: 1024,
+            delivery_umask: None,
+            relocate_split_dwarf: false,
+            gcov_delivery: None,
+        };
+        self.supply_until_ready(
+            ticket,
+            &BTreeSet::from([tree]),
+            &mut Source(&mut open),
+            Instant::now(),
+            &policy,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+    }
 }
 
 #[cfg(test)]
