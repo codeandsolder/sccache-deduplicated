@@ -263,7 +263,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             path: missing,
             reason: LookupFailure::Absent,
             final_component,
-        } = observed
+        } = &observed
         {
             // The final name allocated by a successful creation is a
             // precondition, not a selected input. Recheck that precondition
