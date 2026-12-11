@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# The operator supplies an explicit, exact-source cache layout. Only the
+# native cache coordinates are changed; the predecessor stores are retained.
+set -euo pipefail
+umask 077
+fail() { printf 'cache-transition: %s\n' "$*" >&2; exit 78; }
+hash_file() { sha256sum -- "$1" | cut -d ' ' -f1; }
+trusted_file() {
+    [[ -f "$1" && ! -L "$1" && $(stat -c '%u:%a' "$1") =~ ^0:(400|600|644)$ ]]
+}
+canonical_directory() {
+    [[ "$1" == /* && "$1" != / && "$1" != *$'\n'* && "$1" != *$'\r'* &&
+       $(realpath -m -- "$1") == "$1" ]]
+}
+overlaps() { [[ "$1" == "$2" || "$1" == "$2/"* || "$2" == "$1/"* ]]; }
+verify_empty() {
+    local manifest=$1 entry old new
+    jq -e '(.roles|type=="object" and length>0) and ([.roles[].paths[]]|length>0)' "$manifest" >/dev/null || fail "invalid storage snapshot"
+    while IFS= read -r entry; do
+        old=$(jq -er .old <<<"$entry")
+        new=$(jq -er .new <<<"$entry")
+        if ! canonical_directory "$old" || ! canonical_directory "$new"; then fail "noncanonical store path"; fi
+        [[ -d "$old" && -d "$new" && ! -L "$old" && ! -L "$new" ]] || fail "store root missing"
+        [[ $(stat -c '%a:%u:%g' "$old") == "$(stat -c '%a:%u:%g' "$new")" ]] || fail "fresh store permissions differ: $new"
+        [[ -z $(find "$new" -mindepth 1 -print -quit) ]] || fail "fresh store is not empty: $new"
+    done < <(jq -c '[.roles[].paths[]]|unique[]' "$manifest")
+}
+# The managed role files are TOML; match the exact schema table and key,
+# not arbitrary occurrences of a pathname in credentials or unrelated settings.
+rewrite_path() (
+    local config=$1 section=$2 key=$3 old=$4 new=$5 temporary quoted_old quoted_new
+    quoted_old=$(jq -cn --arg path "$old" '$path')
+    quoted_new=$(jq -cn --arg path "$new" '$path')
+    temporary=$(mktemp "$(dirname -- "$config")/.cache-path.XXXXXXXX")
+    trap 'rm -f -- "$temporary"' EXIT
+    awk '
+        BEGIN {
+            section=ARGV[1]; key=ARGV[2]; previous=ARGV[3]; next_value=ARGV[4];
+            literal=sprintf("%c%s%c",39,ARGV[5],39);
+            for (i=1;i<=5;i++) delete ARGV[i];
+        }
+        /^[ \t]*\[/ {
+            header=$0; sub(/^[ \t]*/,"",header);
+            sub(/[ \t]*(#.*)?$/,"",header);
+            selected=(header=="[" section "]");
+        }
+        selected && $0 ~ "^[ \t]*" key "[ \t]*=" {
+            value=$0; sub("^[ \t]*" key "[ \t]*=[ \t]*","",value);
+            matched=0;
+            if (substr(value,1,length(previous))==previous &&
+                substr(value,length(previous)+1) ~ /^[ \t]*(#.*)?$/) matched=1;
+            if (substr(value,1,length(literal))==literal &&
+                substr(value,length(literal)+1) ~ /^[ \t]*(#.*)?$/) matched=1;
+            if (!matched) { print "cache-transition: path preimage mismatch for " section "." key > "/dev/stderr"; exit 78; }
+            print key " = " next_value; ++count; next;
+        }
+        { print }
+        END { if (count!=1) { print "cache-transition: missing or duplicate " section "." key > "/dev/stderr"; exit 78; } }
+    ' "$section" "$key" "$quoted_old" "$quoted_new" "$old" "$config" > "$temporary"
+    chmod --reference="$config" "$temporary"
+    chown --reference="$config" "$temporary"
+    mv -Tf -- "$temporary" "$config"
+)
+[[ $EUID == 0 ]] || fail 'root-owned storage approval required'
+case "${1:-}" in
+    verify-stopped)
+        [[ $# == 2 ]] || fail 'verify-stopped MANIFEST'
+        trusted_file "$2" || fail 'untrusted snapshot manifest'
+        verify_empty "$2"
+        # Native workers lock the store directory itself. With the fleet
+        # stop fence held, exclude an unmanaged live owner and synchronize
+        # the retained predecessor filesystems before permitting activation.
+        while IFS= read -r old; do
+            exec {fd}<"$old"
+            flock -n -x "$fd" || fail "predecessor store is still owned: $old"
+            sync -f "$old"
+            flock -u "$fd"
+            exec {fd}<&-
+        done < <(jq -r '[.roles[].paths[].old]|unique[]' "$2")
+        exit 0 ;;
+    prepare)
+        [[ $# -ge 7 ]] || fail 'prepare APPROVAL SNAPSHOT PREVIOUS_SHA SOURCE_SHA CACHE_TRANSITION ROLE...'
+        shift ;;
+    *) fail 'expected prepare or verify-stopped' ;;
+esac
+approval=$1 snapshot=$2 previous=$3 source=$4 transition=$5
+shift 5
+trusted_file "$approval" || fail 'missing or untrusted /etc/sccache/cache-transition.json'
+[[ -d "$snapshot" && ! -L "$snapshot" ]] || fail 'missing private snapshot'
+roles=$(printf '%s\n' "$@" | jq -Rsc 'split("\n")|map(select(length>0))|sort')
+jq -e --arg previous "$previous" --arg source "$source" --arg transition "$transition" --argjson roles "$roles" '
+    .schema==1 and .previous_source_sha==$previous and .source_sha==$source and .cache_transition==$transition
+    and (.roles|keys)==$roles
+    and all(.roles[]; (.previous_sha256|test("^[a-f0-9]{64}$")) and (.paths|type=="object")
+      and all(.paths[]; (.old|type=="string") and (.new|type=="string")))
+' "$approval" >/dev/null || fail 'approval does not match exact release, epoch transition and active storage roles'
+cp -- "$approval" "$snapshot/cache-storage.json"
+chmod 0600 "$snapshot/cache-storage.json"
+manifest="$snapshot/cache-storage.json"
+mapfile -t roots < <(jq -c '[.roles[].paths[]]|unique[]' "$manifest")
+(( ${#roots[@]} > 0 )) || fail 'no storage roots approved'
+declare -a old_roots=() new_roots=()
+for entry in "${roots[@]}"; do
+    old=$(jq -er .old <<<"$entry"); new=$(jq -er .new <<<"$entry")
+    if ! canonical_directory "$old" || ! canonical_directory "$new"; then fail "noncanonical store path"; fi
+    [[ -d "$old" && ! -L "$old" ]] || fail "missing old store $old"
+    [[ "$old" != "$new" ]] || fail "cache epoch requires a new store"
+    old_roots+=("$old"); new_roots+=("$new")
+done
+for i in "${!new_roots[@]}"; do
+    new=${new_roots[i]}
+    for old in "${old_roots[@]}"; do
+        if overlaps "$old" "$new"; then fail "new store overlaps predecessor: $new"; fi
+    done
+    for j in "${!new_roots[@]}"; do
+        if [[ "$i" != "$j" ]] && overlaps "$new" "${new_roots[j]}"; then
+            fail "fresh stores overlap: $new and ${new_roots[j]}"
+        fi
+    done
+    parent=$(dirname -- "$new")
+    [[ -d "$parent" && ! -L "$parent" && $(stat -c %u "$parent") == 0 ]] || fail "fresh store parent must be preprovisioned and root-owned: $parent"
+    mode=$(stat -c %a "$parent")
+    (( (8#$mode & 022) == 0 )) || fail "writable fresh store parent: $parent"
+    if [[ -e "$new" || -L "$new" ]]; then
+        [[ -d "$new" && ! -L "$new" && -z $(find "$new" -mindepth 1 -print -quit) ]] || fail "fresh store already contains data: $new"
+        [[ $(stat -c '%a:%u:%g' "$new") == "$(stat -c '%a:%u:%g' "${old_roots[i]}")" ]] || fail "fresh store permissions differ: $new"
+    fi
+done
+for role in "$@"; do
+    config="$snapshot/$role.conf"
+    candidate="$config.new"
+    [[ $(hash_file "$config") == "$(jq -er --arg role "$role" '.roles[$role].previous_sha256' "$manifest")" ]] || fail "configuration changed since storage approval: $role"
+    [[ -f "$candidate" ]] || cp -a -- "$config" "$candidate"
+    keys=$(jq -c --arg role "$role" '.roles[$role].paths|keys' "$manifest")
+    case "$role" in
+        node) section=worker.native_worker ;;
+        worker) section=native_worker ;;
+        scheduler) section=native_cache ;;
+        *) fail "unsupported storage role $role" ;;
+    esac
+    if [[ "$role" == scheduler ]]; then
+        [[ "$keys" == '["index_directory"]' ]] || fail 'scheduler requires exactly its catalog directory'
+    else
+        [[ "$keys" == '["directory","index_directory"]' || "$keys" == '["directory","index_directory","scratch"]' ]] || fail 'worker requires content and index directories (optional scratch)'
+    fi
+    while IFS= read -r field; do
+        old=$(jq -er --arg role "$role" --arg field "$field" '.roles[$role].paths[$field].old' "$manifest")
+        new=$(jq -er --arg role "$role" --arg field "$field" '.roles[$role].paths[$field].new' "$manifest")
+        table=$section
+        [[ "$field" != scratch ]] || table+=.execution
+        rewrite_path "$candidate" "$table" "$field" "$old" "$new"
+    done < <(jq -r --arg role "$role" '.roles[$role].paths|keys[]' "$manifest")
+done
+for i in "${!new_roots[@]}"; do
+    new=${new_roots[i]} old=${old_roots[i]}
+    if [[ ! -e "$new" ]]; then
+        install -d -m "$(stat -c %a "$old")" -o "$(stat -c %u "$old")" -g "$(stat -c %g "$old")" -- "$new"
+        sync "$new" "$(dirname -- "$new")"
+    fi
+done
+verify_empty "$manifest"
+sync "$manifest" "$snapshot"
+echo "cache-transition: approved fresh storage roots prepared; predecessor directories retained" >&2

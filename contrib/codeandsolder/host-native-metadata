@@ -174,7 +174,7 @@ source_transition() {
 # generation; all newly accumulated migration requirements share one
 # coordinated transition. The caller holds its updater lock throughout.
 deployment_transition() {
-    local state=$1 candidate=$2 live_hash=$3 approval=$4 bootstrap=$5
+    local state=$1 candidate=$2 live_hash=$3 approval=$4 bootstrap=$5 cache_approval=${6:-}
     local wire cache ledger previous old_wire old_cache old_ledger old_epoch relation old_hash contract old_contract
     validate_source "$candidate" || return 1
     wire=$(manifest_value "$candidate" dist_protocol) || return 1
@@ -182,7 +182,7 @@ deployment_transition() {
     ledger=$(manifest_value "$candidate" migration_requirements) || return 1
     contract="$wire:$cache:$ledger"
     if [[ ! -e "$state" ]]; then
-        if [[ -n "$live_hash" || -n "$approval" ]] || ! positive_integer "$bootstrap"; then
+        if [[ -n "$live_hash" || -n "$approval" || -n "$cache_approval" ]] || ! positive_integer "$bootstrap"; then
             echo 'host-native-metadata: bootstrap needs an explicit generation and no installed executable' >&2
             return 1
         fi
@@ -218,7 +218,13 @@ deployment_transition() {
     }
     (( wire >= old_wire )) || return 1
     if [[ "$old_cache" != "$cache" ]]; then
-        echo 'host-native-metadata: cache migration requires a separate coordinated storage transition (unchanged cache epoch required)' >&2
+        if [[ "$cache_approval" != "$old_cache:$cache" || "$approval" != "$old_wire:$wire" ]] ||
+           (( cache <= old_cache )) || ! new_requirement "$old_ledger" "$ledger" cache; then
+            echo 'host-native-metadata: cache migration requires a separate coordinated storage transition (unchanged cache epoch required without exact approval)' >&2
+            return 1
+        fi
+    elif [[ -n "$cache_approval" ]]; then
+        echo 'host-native-metadata: no pending cache migration' >&2
         return 1
     fi
     if [[ "$old_wire" != "$wire" ]] &&
@@ -355,8 +361,8 @@ case "${1:-}" in
     source-contract) [[ $# == 2 ]]; source_contract "$2" ;;
     validate-source) [[ $# == 2 ]]; validate_source "$2" ;;
     source-transition) [[ $# == 3 ]]; source_transition "$2" "$3" ;;
-    deployment-transition) [[ $# == 6 ]]; deployment_transition "$2" "$3" "$4" "$5" "$6" ;;
+    deployment-transition) [[ $# == 6 || $# == 7 ]]; deployment_transition "$2" "$3" "$4" "$5" "$6" "${7:-}" ;;
     state-publish) [[ $# == 7 ]]; state_publish "$2" "$3" "$4" "$5" "$6" "$7" ;;
-    *) echo "usage: $0 fingerprint | verify ABSOLUTE_BUNDLE_DIRECTORY PUBLISHED_BUILD_TXT | dashboard-ready BINARY BASE_URL | source-contract SOURCE_METADATA_DIRECTORY | validate-source MANIFEST | source-transition PREVIOUS CANDIDATE | deployment-transition RECEIPT CANDIDATE LIVE_HASH WIRE_APPROVAL BOOTSTRAP_EPOCH | state-publish STATE BUNDLE TAG PUBLISHED_AT BINARY_HASH ROLLOUT_EPOCH" >&2; exit 2 ;;
+    *) echo "usage: $0 fingerprint | verify ABSOLUTE_BUNDLE_DIRECTORY PUBLISHED_BUILD_TXT | dashboard-ready BINARY BASE_URL | source-contract SOURCE_METADATA_DIRECTORY | validate-source MANIFEST | source-transition PREVIOUS CANDIDATE | deployment-transition RECEIPT CANDIDATE LIVE_HASH WIRE_APPROVAL BOOTSTRAP_EPOCH [CACHE_APPROVAL] | state-publish STATE BUNDLE TAG PUBLISHED_AT BINARY_HASH ROLLOUT_EPOCH" >&2; exit 2 ;;
 esac
 

@@ -43,7 +43,7 @@ cp -a "$root/etc/sccache-dist/server.conf" "$root/old-worker"
 if [[ -d /etc/alternatives ]]; then cp -a /etc/alternatives "$root/etc/"; fi
 cp "$here"/{sccache-release-update,host-native-metadata,sccache-resume} "$root/"
 mkdir "$root/fleet"
-cp "$here/fleet/"{activate-node,node-storage-ownership} "$root/fleet/"
+cp "$here/fleet/"{activate-node,node-storage-ownership,cache-transition} "$root/fleet/"
 ln -s "$root/live" "$root/usr-local/libexec/sccache-bin/sccache"
 sha=2222222222222222222222222222222222222222
 old=1111111111111111111111111111111111111111
@@ -228,6 +228,9 @@ case "$1" in
             if [[ "$2" == sccache-dist-scheduler.service ]]; then
                 if cmp -s "$root/live" "$root/old-live"; then
                     cmp /etc/sccache-dist/scheduler.conf "$root/old-scheduler"
+                elif [[ -e "$root/cache-storage-mode" ]]; then
+                    rg -Fxq 'index_directory = "/var/lib/fixture-cache/catalog18"' /etc/sccache-dist/scheduler.conf
+                    printf 'new catalog\n' > /var/lib/fixture-cache/catalog18/metadata
                 else
                     [[ $(cat /etc/sccache-dist/scheduler.conf) == 'fixture scheduler' ]]
                 fi
@@ -237,6 +240,11 @@ case "$1" in
                 if [[ -e "$root/topology-mode" && -e /etc/sccache/node.toml ]]; then exit 1; fi
                 if cmp -s "$root/live" "$root/old-live"; then
                     cmp /etc/sccache-dist/server.conf "$root/old-worker"
+                elif [[ -e "$root/cache-storage-mode" ]]; then
+                    rg -Fxq 'directory = "/var/lib/fixture-cache/content18"' /etc/sccache-dist/server.conf
+                    rg -Fxq 'index_directory = "/var/lib/fixture-cache/index18"' /etc/sccache-dist/server.conf
+                    printf 'new content\n' > /var/lib/fixture-cache/content18/blob
+                    printf 'new index\n' > /var/lib/fixture-cache/index18/metadata
                 else
                     [[ $(cat /etc/sccache-dist/server.conf) == 'fixture worker' ]]
                 fi
@@ -551,16 +559,22 @@ echo 'Unified node validates before restart and qualifies distributed smoke with
 # No candidate may start before STOPPED, and failed/uncertain activation is
 # restored only after the coordinator's reverse stop acknowledgement.
 wire_disconnect() (
-    local decision=$1 last_phase=$2 from=${3:-5} to=${4:-6} transaction pid input output reply channel
+    local decision=$1 last_phase=$2 from=${3:-5} to=${4:-6} cache=${5:-} transaction pid input output reply channel
+    local -a approval=("$from:$to")
+    [[ -z "$cache" ]] || approval+=("$cache")
     transaction=$(cat /proc/sys/kernel/random/uuid)
     channel=$(mktemp -d "$root/channel.XXXXXXXX")
     mkfifo "$channel/in" "$channel/out"
-    "$updater" --fleet-participant scheduler "$transaction" "$tag" "$from:$to" <"$channel/in" >"$channel/out" &
+    "$updater" --fleet-participant scheduler "$transaction" "$tag" "${approval[@]}" <"$channel/in" >"$channel/out" &
     pid=$!
     exec {input}>"$channel/in"
     exec {output}<"$channel/out"
     IFS= read -r -t 20 -u "$output" reply
-    [[ "$reply" == "READY $sha 1 6 7 $from:17:legacy-6 $to:17:legacy-6,host-config-six,wire-six" ]]
+    if [[ -n "$cache" ]]; then
+        [[ "$reply" == "READY $sha 1 6 7 $from:17:legacy-6 $to:18:legacy-6,cache-six,host-config-six,wire-six" ]]
+    else
+        [[ "$reply" == "READY $sha 1 6 7 $from:17:legacy-6 $to:17:legacy-6,host-config-six,wire-six" ]]
+    fi
     printf 'CLOSE\n' >&"$input"
     IFS= read -r -t 20 -u "$output" reply
     [[ "$reply" == CLOSED ]]
@@ -688,6 +702,53 @@ mv "$root/old-build-before-enrollment" "$root/old/build.txt"
 rm "$root/enrollment-mode" "$root/node-mode"
 printf 'fixture node\n' > /etc/sccache/node.toml
 mv "$root/old-scheduler-no-dashboard" "$root/old-scheduler"
+# Exercise actual storage configuration switching and rollback on a combined
+# wire/cache transition. Old files must survive even after the new stores
+# have accepted writes; the predecessor configuration is restored exactly.
+cp -a "$root/old-scheduler" "$root/old-scheduler-before-cache"
+cp -a "$root/old-worker" "$root/old-worker-before-cache"
+mkdir -p /var/lib/fixture-cache/{content17,index17,catalog17}
+printf 'old content\n' > /var/lib/fixture-cache/content17/blob
+printf 'old index\n' > /var/lib/fixture-cache/index17/metadata
+printf 'old catalog\n' > /var/lib/fixture-cache/catalog17/metadata
+printf '[native_worker]\ndirectory = "/var/lib/fixture-cache/content17"\nindex_directory = "/var/lib/fixture-cache/index17"\n' > "$root/old-worker"
+printf '[native_cache]\nindex_directory = "/var/lib/fixture-cache/catalog17"\n' > "$root/old-scheduler"
+sed -i 's/^dist_protocol=.*/dist_protocol=6/;s/^cache_epoch=.*/cache_epoch=18/;s/^migration_requirements=.*/migration_requirements=legacy-6,cache-six,host-config-six,wire-six/' "$wire_build"
+(cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
+jq -n --arg previous 1111111111111111111111111111111111111111 --arg source "$sha" \
+    --arg scheduler "$(sha256sum "$root/old-scheduler" | cut -d ' ' -f1)" \
+    --arg worker "$(sha256sum "$root/old-worker" | cut -d ' ' -f1)" \
+    '{schema:1,previous_source_sha:$previous,source_sha:$source,cache_transition:"17:18",roles:{
+      scheduler:{previous_sha256:$scheduler,paths:{index_directory:{old:"/var/lib/fixture-cache/catalog17",new:"/var/lib/fixture-cache/catalog18"}}},
+      worker:{previous_sha256:$worker,paths:{directory:{old:"/var/lib/fixture-cache/content17",new:"/var/lib/fixture-cache/content18"},index_directory:{old:"/var/lib/fixture-cache/index17",new:"/var/lib/fixture-cache/index18"}}}}}' > /etc/sccache/cache-transition.json
+chmod 0600 /etc/sccache/cache-transition.json
+touch "$root/cache-storage-mode"
+for case in 'abort stopped' 'abort activated' 'commit activated'; do
+    reset_generation
+    touch "$root/services/"{sccache-local.service,sccache-dist-worker.service,sccache-dist-scheduler.service,sccache-dist-worker-watchdog.timer}
+    rm -rf /var/lib/fixture-cache/{content18,index18,catalog18}
+    read -r decision last_phase <<< "$case"
+    wire_disconnect "$decision" "$last_phase" 5 6 17:18 > "$root/cache-$decision-$last_phase.log" 2>&1 || { cat "$root/cache-$decision-$last_phase.log" >&2; exit 1; }
+    [[ $(cat /var/lib/fixture-cache/content17/blob) == 'old content' ]]
+    [[ $(cat /var/lib/fixture-cache/index17/metadata) == 'old index' ]]
+    [[ $(cat /var/lib/fixture-cache/catalog17/metadata) == 'old catalog' ]]
+    if [[ "$last_phase" == activated ]]; then
+        [[ $(cat /var/lib/fixture-cache/content18/blob) == 'new content' ]]
+        [[ $(cat /var/lib/fixture-cache/index18/metadata) == 'new index' ]]
+        [[ $(cat /var/lib/fixture-cache/catalog18/metadata) == 'new catalog' ]]
+    fi
+    if [[ "$decision" == abort ]]; then
+        cmp /etc/sccache-dist/server.conf "$root/old-worker"
+        cmp /etc/sccache-dist/scheduler.conf "$root/old-scheduler"
+    else
+        rg -Fxq 'directory = "/var/lib/fixture-cache/content18"' /etc/sccache-dist/server.conf
+        rg -Fxq 'index_directory = "/var/lib/fixture-cache/catalog18"' /etc/sccache-dist/scheduler.conf
+    fi
+    echo "Cache transition $decision after $last_phase verified"
+done
+rm "$root/cache-storage-mode" /etc/sccache/cache-transition.json
+mv "$root/old-worker-before-cache" "$root/old-worker"
+mv "$root/old-scheduler-before-cache" "$root/old-scheduler"
 mv "$root/same-wire-build" "$wire_build"
 (cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
 printf 'EXPECTED_ROLLOUT_EPOCH=6\n' > /etc/sccache/release-update.conf
