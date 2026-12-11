@@ -21,7 +21,7 @@ impl PeerServiceTiming {
     #[cfg(feature = "dist-server")]
     pub(crate) fn write(self, headers: &mut http::HeaderMap) {
         if let Ok(value) =
-            http::HeaderValue::from_str(&format!("{},{},{}", self.body, self.queue, self.handler,))
+            http::HeaderValue::from_str(&format!("{},{},{}", self.body, self.queue, self.handler))
         {
             headers.insert(Self::HEADER, value);
         }
