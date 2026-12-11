@@ -344,6 +344,11 @@ state_publish() (
 
 
 case "${1:-}" in
+    verify|source-contract|validate-source|source-transition|deployment-transition|state-publish)
+        command -v rg >/dev/null || { echo "host-native-metadata: ripgrep (rg) is required" >&2; exit 1; } ;;
+esac
+
+case "${1:-}" in
     fingerprint) [[ $# == 1 ]]; fingerprint ;;
     verify) [[ $# == 3 ]]; verify "$2" "$3" ;;
     dashboard-ready) [[ $# == 3 ]]; dashboard_ready "$2" "$3" ;;

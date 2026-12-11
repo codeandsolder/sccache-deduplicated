@@ -296,7 +296,8 @@ pub struct ExecutionSpec {
     pub early_outputs: BTreeSet<String>,
     pub compiler_result: Option<CompilerResultIdentity>,
     /// Root-relative destinations of recipe layers whose files belong to this
-    /// action's generated output tree. Other input files remain immutable.
+    /// action's generated output tree. Other input files remain immutable
+    /// except at independently declared replacement-file output paths.
     pub working_inputs: BTreeSet<TreePath>,
     /// Existing directories made privately writable but never captured as results.
     pub scratch: BTreeSet<BuildPath>,

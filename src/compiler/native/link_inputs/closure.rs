@@ -19,6 +19,9 @@ use anyhow::{Context, Result, bail, ensure};
 use super::elf::{DynamicInfo, Identity, RelativeFileIdentity};
 
 mod coff;
+pub(super) fn coff_ignores_environment(words: &[OsString]) -> Result<bool> {
+    coff::ignores_environment(words)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum LibraryMode {
@@ -64,6 +67,7 @@ struct CommandInputs {
     script_options: Vec<&'static str>,
     primary_output: Option<PathBuf>,
     side_outputs: BTreeSet<PathBuf>,
+    reproduce: Option<PathBuf>,
     report_outputs: BTreeSet<PathBuf>,
     allow_shlib_undefined: Option<bool>,
     explicit_input_format: bool,
@@ -151,6 +155,7 @@ pub(super) struct LinkerSearch {
     pub information: InformationOptions,
     pub coff: bool,
     pub coff_library_path: Vec<PathBuf>,
+    pub reproduce: Option<PathBuf>,
     pub native: bool,
     pub ld_library_path: Vec<PathBuf>,
     pub ld_run_path: Vec<PathBuf>,
@@ -448,12 +453,16 @@ impl CommandInputs {
     // by relocation, after redundant loader search entries are removed.
     fn link_paths(&self, cwd: &Path) -> LinkPaths {
         let mut paths = LinkPaths {
-            opaque: self.explicit_input_format || !self.side_outputs.is_empty(),
+            opaque: self.explicit_input_format
+                || !self.side_outputs.is_empty()
+                || self.reproduce.is_some(),
+            preserve_archive_bytes: self.reproduce.is_some(),
             archive_projection: !self.information_exit
                 && self.output != LinkOutput::Relocatable
                 && !self.explicit_input_format
                 && !self.observes_archive_layout
-                && self.side_outputs.is_empty(),
+                && self.side_outputs.is_empty()
+                && self.reproduce.is_none(),
             ..LinkPaths::default()
         };
         for path in std::iter::once(
@@ -461,6 +470,7 @@ impl CommandInputs {
                 .as_deref()
                 .unwrap_or_else(|| Path::new("a.out")),
         )
+        .chain(self.reproduce.as_deref())
         .chain(self.side_outputs.iter().map(PathBuf::as_path))
         .chain(self.report_outputs.iter().map(PathBuf::as_path))
         .chain(self.rpath.iter().map(PathBuf::as_path))
@@ -531,11 +541,11 @@ impl CommandInputs {
                 return Ok(());
             }
         }
-        for option in [
-            b"--dependency-file".as_slice(),
-            b"--reproduce",
-            b"--lto-obj-path",
-        ] {
+        if let Some(path) = value(arg, b"--reproduce", None, pending)? {
+            self.reproduce = Some(path.into());
+            return Ok(());
+        }
+        for option in [b"--dependency-file".as_slice(), b"--lto-obj-path"] {
             if let Some(path) = value(arg, option, None, pending)? {
                 self.side_outputs.insert(path.into());
                 return Ok(());
@@ -722,88 +732,8 @@ impl CommandInputs {
                 || result.apply_state_option(arg, &mut states)?
             {
                 // State-only option; no file operand.
-            } else if let Some(path) = path_value(arg, b"--rpath-link", None, &mut pending, true)?
-                .or(path_value(arg, b"-rpath-link", None, &mut pending, true)?)
-            {
-                result.rpath_link.extend(split_paths(&path));
-            } else if let Some(path) = value(arg, b"--rpath", None, &mut pending)?.or(value(
-                arg,
-                b"-rpath",
-                None,
-                &mut pending,
-            )?) {
-                result.rpath.extend(split_paths(&path));
-            } else if value(arg, b"--format", Some(b"-b"), &mut pending)?.is_some() {
-                // A user-selected format can interpret archive bytes as a
-                // raw input rather than as an archive (e.g. -b binary).
-                result.explicit_input_format = true;
-            } else if let Some(emulation) = value(arg, b"--emulation", Some(b"-m"), &mut pending)? {
-                result.observes_archive_layout |= !emulation.as_bytes().starts_with(b"elf");
-                result.emulation = Some(emulation);
-            } else if matches!(arg, b"-nostdlib" | b"--nostdlib") {
-                result.operands.push(Operand::NoStandardLibraries);
-            } else if let Some(path) =
-                path_value(arg, b"--library-path", Some(b"-L"), &mut pending, false)?
-            {
-                result.operands.push(Operand::Search(PathBuf::from(path)));
-            } else if let Some(path) = value(arg, b"--sysroot", None, &mut pending)? {
-                if !bfd {
-                    result.sysroot = Some(PathBuf::from(path));
-                }
-            } else if let Some(name) = value(arg, b"--library", Some(b"-l"), &mut pending)? {
-                result
-                    .operands
-                    .push(Operand::Library(name, result.state.mode));
-            } else if [
-                b"-Ttext".as_slice(),
-                b"-Ttext-segment",
-                b"-Tdata",
-                b"-Tbss",
-                b"-Trodata-segment",
-                b"-Tldata-segment",
-            ]
-            .iter()
-            .any(|option| {
-                arg == *option
-                    || arg
-                        .strip_prefix(*option)
-                        .is_some_and(|rest| rest.starts_with(b"="))
-            }) {
-                if !arg.contains(&b'=') {
-                    drop(pending.operand()?);
-                }
-            } else if let Some(path) =
-                path_value(arg, b"--script", Some(b"-T"), &mut pending, false)?
-            {
-                result
-                    .operands
-                    .push(Operand::Script(PathBuf::from(path), result.state.mode));
-            } else if let Some(path) =
-                path_value(arg, b"--default-script", Some(b"-dT"), &mut pending, false)?
-            {
-                default_script = Some(PathBuf::from(path));
-            } else if let Some(path) = value(arg, b"--just-symbols", Some(b"-R"), &mut pending)? {
-                // GNU -R accepts either a file (symbols) or a directory (rpath).
-                result.operands.push(Operand::SymbolsOrDirectory(
-                    PathBuf::from(path),
-                    result.state.mode,
-                ));
-            } else if let Some(option) = value(arg, b"--plugin-opt", None, &mut pending)?.or(value(
-                arg,
-                b"-plugin-opt",
-                None,
-                &mut pending,
-            )?) {
-                // A standalone absolute plugin argument is an executable
-                // helper (e.g. GCC lto-wrapper), not a generated output.
-                // Plugin-specific options require their own contract.
-                if Path::new(&option).is_absolute() {
-                    result
-                        .operands
-                        .push(Operand::OpaqueFile(PathBuf::from(option)));
-                }
             } else {
-                result.parse_remaining_option(arg, &mut pending)?;
+                result.parse_link_option(arg, &mut pending, bfd, &mut default_script)?;
             }
         }
         ensure!(
@@ -812,6 +742,93 @@ impl CommandInputs {
         );
         result.finish_operands(default_script);
         Ok((result, pending.rewrite.map(|(_, words)| words)))
+    }
+
+    fn parse_link_option(
+        &mut self,
+        arg: &[u8],
+        pending: &mut LinkWords<'_>,
+        bfd: bool,
+        default_script: &mut Option<PathBuf>,
+    ) -> Result<()> {
+        if let Some(path) = path_value(arg, b"--rpath-link", None, pending, true)?.or(path_value(
+            arg,
+            b"-rpath-link",
+            None,
+            pending,
+            true,
+        )?) {
+            self.rpath_link.extend(split_paths(&path));
+        } else if let Some(path) =
+            value(arg, b"--rpath", None, pending)?.or(value(arg, b"-rpath", None, pending)?)
+        {
+            self.rpath.extend(split_paths(&path));
+        } else if value(arg, b"--format", Some(b"-b"), pending)?.is_some() {
+            // A user-selected format can interpret archive bytes as a
+            // raw input rather than as an archive (e.g. -b binary).
+            self.explicit_input_format = true;
+        } else if let Some(emulation) = value(arg, b"--emulation", Some(b"-m"), pending)? {
+            self.observes_archive_layout |= !emulation.as_bytes().starts_with(b"elf");
+            self.emulation = Some(emulation);
+        } else if matches!(arg, b"-nostdlib" | b"--nostdlib") {
+            self.operands.push(Operand::NoStandardLibraries);
+        } else if let Some(path) = path_value(arg, b"--library-path", Some(b"-L"), pending, false)?
+        {
+            self.operands.push(Operand::Search(PathBuf::from(path)));
+        } else if let Some(path) = value(arg, b"--sysroot", None, pending)? {
+            if !bfd {
+                self.sysroot = Some(PathBuf::from(path));
+            }
+        } else if let Some(name) = value(arg, b"--library", Some(b"-l"), pending)? {
+            self.operands.push(Operand::Library(name, self.state.mode));
+        } else if [
+            b"-Ttext".as_slice(),
+            b"-Ttext-segment",
+            b"-Tdata",
+            b"-Tbss",
+            b"-Trodata-segment",
+            b"-Tldata-segment",
+        ]
+        .iter()
+        .any(|option| {
+            arg == *option
+                || arg
+                    .strip_prefix(*option)
+                    .is_some_and(|rest| rest.starts_with(b"="))
+        }) {
+            if !arg.contains(&b'=') {
+                drop(pending.operand()?);
+            }
+        } else if let Some(path) = path_value(arg, b"--script", Some(b"-T"), pending, false)? {
+            self.operands
+                .push(Operand::Script(PathBuf::from(path), self.state.mode));
+        } else if let Some(path) =
+            path_value(arg, b"--default-script", Some(b"-dT"), pending, false)?
+        {
+            *default_script = Some(PathBuf::from(path));
+        } else if let Some(path) = value(arg, b"--just-symbols", Some(b"-R"), pending)? {
+            // GNU -R accepts either a file (symbols) or a directory (rpath).
+            self.operands.push(Operand::SymbolsOrDirectory(
+                PathBuf::from(path),
+                self.state.mode,
+            ));
+        } else if let Some(option) = value(arg, b"--plugin-opt", None, pending)?.or(value(
+            arg,
+            b"-plugin-opt",
+            None,
+            pending,
+        )?) {
+            // A standalone absolute plugin argument is an executable
+            // helper (e.g. GCC lto-wrapper), not a generated output.
+            // Plugin-specific options require their own contract.
+            if Path::new(&option).is_absolute() {
+                self.operands
+                    .push(Operand::OpaqueFile(PathBuf::from(option)));
+            }
+        } else {
+            self.parse_remaining_option(arg, pending)?;
+        }
+        Ok(())
     }
 
     fn finish_operands(&mut self, default_script: Option<PathBuf>) {
@@ -1029,6 +1046,8 @@ pub(super) struct LinkPaths {
     pub scripts: BTreeSet<PathBuf>,
     pub opaque: bool,
     pub archive_projection: bool,
+    /// A reproduction archive copies input files verbatim, not merely their link semantics.
+    pub preserve_archive_bytes: bool,
 }
 
 impl LinkPaths {
@@ -1100,6 +1119,20 @@ fn selection_script(bytes: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
+/// The selected linker can either promise a file on successful exit or
+/// conditionally emit it (e.g. import libraries from lazy COFF exports).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputPresence {
+    Required,
+    Optional,
+}
+
+impl OutputPresence {
+    pub(super) const fn required(self) -> bool {
+        matches!(self, Self::Required)
+    }
+}
+
 /// Resolve a GNU-compatible link command in a caller-supplied logical
 /// filesystem. Absent candidate paths are never captured. A subsequently
 /// created higher-priority candidate changes the resolved path on the next
@@ -1111,7 +1144,10 @@ pub(super) struct LinkClosure {
     pub opaque_files: BTreeSet<PathBuf>,
     pub plugins: Vec<OsString>,
     pub directories: BTreeSet<PathBuf>,
-    pub outputs: BTreeSet<PathBuf>,
+    pub outputs: BTreeMap<PathBuf, OutputPresence>,
+    /// Metadata parsed to establish output names or other execution
+    /// contracts must be packaged from those exact bytes.
+    pub snapshots: BTreeMap<PathBuf, Vec<u8>>,
     pub information_exit: bool,
     pub paths: LinkPaths,
     // Order and selection matter even when the set of accessed files is
@@ -1232,7 +1268,6 @@ struct Resolver<'a> {
     sysroot: Option<PathBuf>,
     closure: LinkClosure,
     visited: BTreeSet<FileVisit>,
-    bfd: bool,
     target: Option<Identity>,
     shared_libraries: VecDeque<(PathBuf, DynamicInfo)>,
     observed_dsos: BTreeSet<PathBuf>,
@@ -1253,6 +1288,7 @@ impl LinkClosure {
             && self.plugins == other.plugins
             && self.directories == other.directories
             && self.outputs == other.outputs
+            && self.snapshots == other.snapshots
             && self.information_exit == other.information_exit
             && self.needed == other.needed
     }
@@ -1292,7 +1328,7 @@ impl LinkClosure {
         virtual_file: &dyn Fn(&Path) -> bool,
     ) -> Result<Self> {
         ensure!(cwd.is_absolute(), "linker cwd must be absolute");
-        if configuration.coff {
+        let mut closure = if configuration.coff {
             coff::discover(
                 expanded,
                 cwd,
@@ -1310,7 +1346,62 @@ impl LinkClosure {
                 physical,
                 virtual_file,
             )
+        }?;
+        closure.remove_unreachable_optional_outputs(physical)?;
+        Ok(closure)
+    }
+
+    /// Conditional outputs do not require the caller to create an otherwise
+    /// unused directory. Preserve its absence in the sandbox: an actual
+    /// attempt to write there must still fail instead of manufacturing a
+    /// directory that the original linker could not open.
+    fn remove_unreachable_optional_outputs(
+        &mut self,
+        physical: &dyn Fn(&Path) -> Result<PathBuf>,
+    ) -> Result<()> {
+        let mut unavailable = Vec::new();
+        for (path, presence) in &self.outputs {
+            if presence.required() {
+                continue;
+            }
+            let parent = path.parent().context("missing optional output parent")?;
+            match physical(parent)?.metadata() {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => unavailable.push(path.clone()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    unavailable.push(path.clone());
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
+        for path in unavailable {
+            self.outputs.remove(&path);
+        }
+        Ok(())
+    }
+
+    fn elf_outputs(
+        cwd: &Path,
+        primary: PathBuf,
+        side: BTreeSet<PathBuf>,
+        reports: BTreeSet<PathBuf>,
+        information_exit: bool,
+    ) -> BTreeMap<PathBuf, OutputPresence> {
+        let presence = if information_exit {
+            OutputPresence::Optional
+        } else {
+            OutputPresence::Required
+        };
+        std::iter::once(primary)
+            .chain(side)
+            .chain(reports)
+            .map(|path| (cwd.join(path), presence))
+            .collect()
     }
 
     fn discover_elf(
@@ -1333,6 +1424,9 @@ impl LinkClosure {
                 .or_else(|| configuration.default_sysroot.clone())
                 .filter(|root| !root.as_os_str().is_empty() && root != Path::new("/"));
         }
+        command.reproduce = command
+            .reproduce
+            .or_else(|| configuration.reproduce.clone());
         let paths = command.link_paths(cwd);
         let CommandInputs {
             sysroot,
@@ -1342,7 +1436,8 @@ impl LinkClosure {
             output,
             script_options: _,
             primary_output,
-            side_outputs,
+            mut side_outputs,
+            reproduce,
             report_outputs,
             allow_shlib_undefined,
             explicit_input_format,
@@ -1361,6 +1456,14 @@ impl LinkClosure {
             && (state.copy_needed
                 || !allow_shlib_undefined.unwrap_or(output == LinkOutput::Shared));
         let default_paths = configuration.default_paths.clone();
+        side_outputs.extend(reproduce.filter(|path| !path.as_os_str().is_empty()));
+        let outputs = Self::elf_outputs(
+            cwd,
+            primary_output,
+            side_outputs,
+            report_outputs,
+            information_exit,
+        );
         let mut resolver = Resolver {
             cwd,
             physical,
@@ -1370,22 +1473,12 @@ impl LinkClosure {
             standard_libraries: true,
             sysroot: sysroot.map(|path| cwd.join(path)),
             closure: Self {
-                files: BTreeSet::new(),
-                archives: BTreeSet::new(),
-                opaque_files: BTreeSet::new(),
-                plugins: Vec::new(),
-                directories: BTreeSet::new(),
-                needed: Vec::new(),
-                outputs: std::iter::once(primary_output)
-                    .chain(side_outputs)
-                    .chain(report_outputs)
-                    .map(|path| cwd.join(path))
-                    .collect(),
+                outputs,
                 information_exit,
                 paths,
+                ..Self::default()
             },
             visited: BTreeSet::new(),
-            bfd,
             target: None,
             shared_libraries: VecDeque::new(),
             observed_dsos: BTreeSet::new(),
@@ -1419,7 +1512,7 @@ impl Resolver<'_> {
         let mut explicit = BTreeMap::new();
         // LLD treats --nostdlib as a global policy. BFD applies it
         // while parsing argv, without removing earlier SEARCH_DIRs.
-        if !self.bfd
+        if !self.configuration.bfd
             && operands
                 .iter()
                 .any(|operand| matches!(operand, Operand::NoStandardLibraries))
@@ -1430,9 +1523,9 @@ impl Resolver<'_> {
             match operand {
                 Operand::NoStandardLibraries => self.standard_libraries = false,
                 Operand::Search(directory) => {
-                    self.add_search(directory, SearchOrigin::CommandLine)?
+                    self.add_search(directory, SearchOrigin::CommandLine)?;
                 }
-                Operand::Script(path, mode) if self.bfd => {
+                Operand::Script(path, mode) if self.configuration.bfd => {
                     let visits = self.parse_explicit_script(path, *mode)?;
                     explicit.insert(index, visits);
                 }
@@ -1485,7 +1578,7 @@ impl Resolver<'_> {
         // a usable library. The actual dependency file includes the skipped
         // files, so they must also be declared. Infer the target from an
         // explicit object or archive rather than the worker architecture.
-        if self.bfd {
+        if self.configuration.bfd {
             for operand in operands {
                 if let Operand::File(path, _) = operand
                     && let Ok(path) = self.find(path, None)
@@ -1602,7 +1695,7 @@ impl Resolver<'_> {
     }
 
     fn compatibility(&mut self, candidate: &Path) -> Result<Compatibility> {
-        if !self.bfd || (self.virtual_file)(candidate) {
+        if !self.configuration.bfd || (self.virtual_file)(candidate) {
             return Ok(Compatibility::Match);
         }
         let physical = (self.physical)(candidate)?;
@@ -1684,7 +1777,7 @@ impl Resolver<'_> {
         if script.is_some()
             && !force_script
             && !path.is_absolute()
-            && self.bfd
+            && self.configuration.bfd
             && !self.exists(&self.cwd.join(&path))?
         {
             let candidates = self
@@ -1699,7 +1792,7 @@ impl Resolver<'_> {
                 mode,
             });
         }
-        let path = if force_script && self.bfd {
+        let path = if force_script && self.configuration.bfd {
             self.find_bfd_script(&path)?
         } else {
             self.find(&path, script)?
@@ -1718,10 +1811,7 @@ impl Resolver<'_> {
         mode: LibraryMode,
         pending: &mut Vec<Visit>,
     ) -> Result<()> {
-        loop {
-            let Some(path) = candidates.next() else {
-                break;
-            };
+        while let Some(path) = candidates.next() {
             if !self.exists(&path)? {
                 continue;
             }
@@ -1775,10 +1865,10 @@ impl Resolver<'_> {
             ..Traversal::default()
         };
         self.drive(&mut traversal)?;
-        Ok(traversal
+        traversal
             .deferred
             .take()
-            .context("missing deferred script input list")?)
+            .context("missing deferred script input list")
     }
 
     fn drive(&mut self, traversal: &mut Traversal) -> Result<()> {
@@ -1816,7 +1906,7 @@ impl Resolver<'_> {
                     self.visited.insert(visit);
                 }
                 Visit::Library { name, mode } => {
-                    traversal.pending.push(self.library_visit(&name, mode)?)
+                    traversal.pending.push(self.library_visit(&name, mode)?);
                 }
                 Visit::Directive {
                     input,
@@ -1843,7 +1933,7 @@ impl Resolver<'_> {
                     }
                     ScriptInput::Library(name) => traversal.input(Visit::Library { name, mode }),
                     ScriptInput::Search(directory) => {
-                        self.add_search(&directory, SearchOrigin::Script)?
+                        self.add_search(&directory, SearchOrigin::Script)?;
                     }
                 },
             }
@@ -2340,13 +2430,14 @@ mod tests {
         ] {
             fs::write(root.join(name), b"opaque bytes")?;
         }
+        fs::write(root.join("module.def"), b"LIBRARY ignored")?;
         fs::write(
             root.join("inner.rsp"),
             br#"/LiBpAtH:first -libpath:second /defaultlib:wanted /defaultlib:missing /NODEFAULTLIB:missing /defaultlib:ambient /order:@"symbols order.txt" /def:module.def /pdbstream:stream="debug stream" stub"#,
         )?;
         fs::write(
             root.join("args.rsp"),
-            b"/NOLOGO /ENTRY:efi_main /SUBSYSTEM:efi_application /WX:NO /debug /OUT:app.efi /PDB:app.pdb /map:app.map @inner.rsp",
+            b"/NOLOGO /ENTRY:efi_main /SUBSYSTEM:efi_application /WX:NO /noimplib /debug /OUT:app.efi /PDB:app.pdb /map:app.map @inner.rsp",
         )?;
         let mut args = words(&["-flavor", "link", "@args.rsp"]);
         args.push(source.clone().into_os_string());
@@ -2381,9 +2472,13 @@ mod tests {
         .collect::<BTreeSet<_>>();
         assert_eq!(closure.files, expected);
         assert_eq!(
+            closure.snapshots.get(&root.join("module.def")),
+            Some(&b"LIBRARY ignored".to_vec())
+        );
+        assert_eq!(
             closure.outputs,
             ["app.efi", "app.pdb", "app.map"]
-                .map(|name| root.join(name))
+                .map(|name| (root.join(name), OutputPresence::Required))
                 .into_iter()
                 .collect()
         );
@@ -2402,8 +2497,8 @@ mod tests {
         // no embedded payload. All fixture names fit the short-name field.
         let name = format!("{member}/");
         format!(
-            "!<thin>\n{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-            0, 0, 0, "644", size
+            "!<thin>\n{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n",
+            0, 0, 0, "644"
         )
         .into_bytes()
     }
@@ -2866,6 +2961,138 @@ mod tests {
     }
 
     #[test]
+    fn reproduction_selects_exactly_one_output_and_preserves_input_bytes() -> Result<()> {
+        let cwd = Path::new("/work");
+        for (coff, args, ambient, expected) in [
+            (false, &["-o", "image", "unit.o"][..], None, None),
+            (
+                false,
+                &["-o", "image", "unit.o"],
+                Some("ambient.tar"),
+                Some("ambient.tar"),
+            ),
+            (
+                false,
+                &[
+                    "-o",
+                    "image",
+                    "unit.o",
+                    "--reproduce=old.tar",
+                    "--reproduce",
+                    "last.tar",
+                ],
+                Some("ambient.tar"),
+                Some("last.tar"),
+            ),
+            (
+                false,
+                &["-o", "image", "unit.o", "--reproduce="],
+                Some("ambient.tar"),
+                None,
+            ),
+            (
+                true,
+                &["/out:image", "/noimplib", "unit.o", "/lldignoreenv"],
+                Some("ambient.tar"),
+                Some("ambient.tar"),
+            ),
+            (
+                true,
+                &[
+                    "/out:image",
+                    "/noimplib",
+                    "unit.o",
+                    "/linkrepro:old",
+                    "/linkrepro:last",
+                ],
+                Some("ambient.tar"),
+                Some("last/repro.tar"),
+            ),
+            (
+                true,
+                &[
+                    "/out:image",
+                    "/noimplib",
+                    "unit.o",
+                    "/reproduce:old.tar",
+                    "/reproduce:last.tar",
+                    "/linkrepro:ignored",
+                ],
+                Some("ambient.tar"),
+                Some("last.tar"),
+            ),
+            (
+                true,
+                &[
+                    "/out:image",
+                    "/noimplib",
+                    "unit.o",
+                    "/reproduce:",
+                    "/linkrepro:ignored",
+                ],
+                Some("ambient.tar"),
+                None,
+            ),
+        ] {
+            let closure = LinkClosure::discover(
+                &words(args),
+                cwd,
+                LinkerSearch {
+                    coff,
+                    reproduce: ambient.map(PathBuf::from),
+                    ..Default::default()
+                },
+                &|path| Ok(path.to_owned()),
+                &|path| path == cwd.join("unit.o"),
+            )?;
+            let outputs = std::iter::once(cwd.join("image"))
+                .chain(expected.map(|path| cwd.join(path)))
+                .collect();
+            assert_eq!(
+                closure.outputs.keys().cloned().collect::<BTreeSet<_>>(),
+                outputs,
+                "{args:?}"
+            );
+            let enabled = ambient.is_some();
+            assert_eq!(closure.paths.preserve_archive_bytes, enabled);
+            if enabled {
+                assert!(closure.paths.opaque);
+                assert!(!closure.paths.archive_projection);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn coff_definition_only_reproduction_survives_early_return() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(
+            root.join("module.def"),
+            b"LIBRARY module.dll\nEXPORTS\n f\n",
+        )?;
+        let closure = LinkClosure::discover(
+            &words(&["/machine:x64", "/def:module.def", "/implib:module.lib"]),
+            root,
+            LinkerSearch {
+                coff: true,
+                reproduce: Some("report.tar".into()),
+                ..Default::default()
+            },
+            &|path| Ok(path.to_owned()),
+            &|_| false,
+        )?;
+        assert_eq!(
+            closure.outputs,
+            BTreeMap::from([
+                (root.join("module.lib"), OutputPresence::Required),
+                (root.join("report.tar"), OutputPresence::Required),
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn static_state_and_exact_library_name() -> Result<()> {
         let inputs = CommandInputs::parse(
             words(&[
@@ -3260,12 +3487,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "requires GNU ld, ar and an installed C runtime startup object"]
-    fn bfd_needed_queue_respects_requester_order_and_sysroot() -> Result<()> {
+    fn bfd_needed_fixture(root: &Path) -> Result<()> {
         use std::process::Command;
-        let dir = tempfile::tempdir()?;
-        let root = dir.path().canonicalize()?;
         for directory in ["first", "second", "sysroot/first"] {
             fs::create_dir_all(root.join(directory))?;
         }
@@ -3277,7 +3500,7 @@ mod tests {
         )?;
         ensure!(
             Command::new("ar")
-                .current_dir(&root)
+                .current_dir(root)
                 .args(["crs", "empty.a"])
                 .status()?
                 .success(),
@@ -3285,7 +3508,7 @@ mod tests {
         );
         for (directory, parent) in [("first", "libz.so"), ("second", "liba.so")] {
             link_fixture(
-                &root,
+                root,
                 &[
                     "-shared",
                     "-soname",
@@ -3296,7 +3519,7 @@ mod tests {
                 ],
             )?;
             link_fixture(
-                &root,
+                root,
                 &[
                     "-shared",
                     "-soname",
@@ -3316,7 +3539,7 @@ mod tests {
             root.join("sysroot/first/libchild.so"),
         )?;
         link_fixture(
-            &root,
+            root,
             &[
                 "-shared",
                 "-soname",
@@ -3330,6 +3553,15 @@ mod tests {
                 "libparent.so",
             ],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GNU ld, ar and an installed C runtime startup object"]
+    fn bfd_needed_queue_respects_requester_order_and_sysroot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        bfd_needed_fixture(&root)?;
         for (inputs, selected) in [
             (&["libz.so", "liba.so"][..], "first/libchild.so"),
             (&["liba.so", "libz.so"][..], "second/libchild.so"),
@@ -3443,7 +3675,10 @@ mod tests {
             &|path| Ok(path.to_owned()),
             &|_| false,
         )?;
-        assert_eq!(closure.outputs, BTreeSet::from([root.join("result")]));
+        assert_eq!(
+            closure.outputs,
+            BTreeMap::from([(root.join("result"), OutputPresence::Required)])
+        );
         assert!(closure.files.contains(&script));
 
         // Values that resemble flags must not change the default-script

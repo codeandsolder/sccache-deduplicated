@@ -26,6 +26,15 @@ pub(super) const ATTESTATIONS: TableDefinition<'static, &[u8; 32], &[u8]> =
 const CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(16_383);
 const CHECKPOINT_BATCH: usize = 4096;
 
+/// A racing metadata observation is not evidence that the indexed content
+/// is corrupt. Only an unchanged observed version can yield a verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Verification {
+    Valid,
+    Invalid,
+    Changed,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Attestation {
     version: FileVersion,
@@ -106,7 +115,7 @@ impl Integrity {
         blob: BlobRef,
         encoding: BlobEncoding,
         version: FileVersion,
-    ) -> Result<bool> {
+    ) -> Result<Verification> {
         // Fresh observations must never age into a memo hit. A same-tick
         // rewrite on ZFS can preserve both timestamps and the inode number.
         if !version.is_mature() {
@@ -118,7 +127,7 @@ impl Integrity {
             encoding: encoding as u8,
         };
         if let Some(valid) = self.cached(blob.id, attestation)? {
-            return Ok(valid && same_version(reader, version)?);
+            return observed_verdict(reader, version, valid);
         }
         // Only concurrent misses for the same content identity serialize.
         // Neither the state mutex nor the database writer is held while hashing.
@@ -130,7 +139,7 @@ impl Integrity {
             return verify_open_inode(reader, blob, version);
         }
         if let Some(valid) = self.cached(blob.id, attestation)? {
-            return Ok(valid && same_version(reader, version)?);
+            return observed_verdict(reader, version, valid);
         }
         let persisted = {
             let read = db.begin_read()?;
@@ -141,14 +150,18 @@ impl Integrity {
                 .transpose()?
         };
         if persisted == Some(attestation) {
-            self.observe(blob.id, attestation, true, false)?;
-            return same_version(reader, version);
+            let verdict = observed_verdict(reader, version, true)?;
+            if verdict == Verification::Valid {
+                self.observe(blob.id, attestation, true, false)?;
+            }
+            return Ok(verdict);
         }
-        let valid = verify_open_inode(reader, blob, version)?;
-        if version.is_mature() && same_version(reader, version)? {
+        let verdict = verify_open_inode(reader, blob, version)?;
+        if version.is_mature() && verdict != Verification::Changed {
+            let valid = verdict == Verification::Valid;
             self.observe(blob.id, attestation, valid, valid)?;
         }
-        Ok(valid)
+        Ok(verdict)
     }
 
     pub(super) fn checkpoint_due(&self, maintenance: bool) -> bool {
@@ -220,11 +233,27 @@ fn attestation_encoding() -> impl Options {
     super::encoding().with_varint_encoding()
 }
 
-fn same_version(reader: &BlobReader, version: FileVersion) -> Result<bool> {
-    Ok(FileVersion::from(&reader.physical_file().metadata()?) == version)
+fn observed_verdict(
+    reader: &BlobReader,
+    version: FileVersion,
+    valid: bool,
+) -> Result<Verification> {
+    Ok(
+        if FileVersion::from(&reader.physical_file().metadata()?) != version {
+            Verification::Changed
+        } else if valid {
+            Verification::Valid
+        } else {
+            Verification::Invalid
+        },
+    )
 }
 
-fn verify_open_inode(reader: &mut BlobReader, blob: BlobRef, version: FileVersion) -> Result<bool> {
+fn verify_open_inode(
+    reader: &mut BlobReader,
+    blob: BlobRef,
+    version: FileVersion,
+) -> Result<Verification> {
     let verified = match reader.verify_content(blob) {
         Ok(()) => true,
         Err(error)
@@ -237,8 +266,7 @@ fn verify_open_inode(reader: &mut BlobReader, blob: BlobRef, version: FileVersio
         }
         Err(error) => return Err(error).context("verify resident CAS content"),
     };
-    // A racing writer cannot authorize reuse of an observation about a
-    // different inode version. The caller treats unavailable content as a
-    // repairable miss. The opened descriptor, not its pathname, is checked.
-    Ok(verified && same_version(reader, version)?)
+    // Even a digest mismatch is inconclusive if the observation changed.
+    // Retry from a fresh layout and metadata on the same opened inode.
+    observed_verdict(reader, version, verified)
 }

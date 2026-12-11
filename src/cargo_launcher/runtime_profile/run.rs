@@ -1,7 +1,7 @@
 //! Resolve the executable selected by Cargo run before asking Cargo for a build graph.
 //! Unlike `cargo run --unit-graph`, `cargo build --unit-graph` does not attempt
 //! to launch a binary after emitting the graph.
-use super::{Discovery, json, queries};
+use super::{DirectoryQueries, Discovery, json, queries};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde::Deserialize;
@@ -103,7 +103,7 @@ struct BuildArgs {
     #[arg(long = "profile")]
     _profile: Option<OsString>,
     #[arg(long = "target-dir")]
-    _target_dir: Option<PathBuf>,
+    target_dir: Option<PathBuf>,
     #[arg(long = "ignore-rust-version")]
     _ignore_rust_version: bool,
 }
@@ -305,6 +305,31 @@ fn parse(args: &[OsString], command: usize) -> Result<RunArgs> {
 pub(super) fn project_directory(args: &[OsString], command: usize) -> Result<PathBuf> {
     let parsed = parse(args, command)?;
     super::resolve_project_directory(&parsed.directory, parsed.manifest_path.as_deref())
+}
+
+pub(super) fn directory_queries(
+    args: &[OsString],
+    command: usize,
+) -> Result<Option<DirectoryQueries>> {
+    let parsed = parse(args, command)?;
+    if parsed.informational() {
+        return Ok(None);
+    }
+    let toolchain = args
+        .first()
+        .filter(|a| a.to_str().is_some_and(|v| v.starts_with('+')));
+    let (metadata, config) = parsed.queries(toolchain);
+    let mut end = args.len() - parsed.arguments.len();
+    if args.get(end.wrapping_sub(1)).is_some_and(|arg| arg == "--") {
+        end -= 1;
+    }
+    Ok(Some(DirectoryQueries {
+        metadata,
+        config,
+        target_dir: parsed.build.target_dir.map(PathBuf::into_os_string),
+        end,
+        cli_config: !parsed.config.is_empty(),
+    }))
 }
 
 pub(super) fn plan(args: &[OsString], command: usize) -> Result<Option<Discovery>> {
