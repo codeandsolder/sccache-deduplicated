@@ -21,6 +21,8 @@ use std::{
 };
 
 mod operations;
+mod registry;
+pub use registry::{RegistryMount, RegistryPublisher};
 mod spool;
 use spool::Spool;
 
@@ -609,6 +611,18 @@ impl IntermediateState {
 /// Owns the background filesystem and unmounts it on drop.
 pub struct IntermediateMount {
     _session: BackgroundSession,
+    state: Arc<IntermediateState>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl IntermediateMount {
+    /// Mount immutable package sources sharing this build's content lease and cache.
+    /// The registry mount must be dropped before this intermediate mount.
+    /// # Errors
+    /// Returns an error if the registry directory cannot be mounted.
+    pub fn mount_registry(&self, root: &Path) -> Result<RegistryMount> {
+        registry::mount(root, Arc::clone(&self.state), self.runtime.clone())
+    }
 }
 
 /// Mount a build-scoped intermediate filesystem over a private empty directory.
@@ -622,15 +636,14 @@ pub fn mount_intermediates(
     session: Ticket,
     content: Arc<dyn IntermediateContent>,
 ) -> Result<IntermediateMount> {
-    let session = mount_with_limits(
+    mount_with_limits(
         mount,
         backing,
         scratch,
         session,
         content,
         spool::Limits::for_scratch(scratch)?,
-    )?;
-    Ok(IntermediateMount { _session: session })
+    )
 }
 
 fn mount_with_limits(
@@ -640,7 +653,7 @@ fn mount_with_limits(
     session: Ticket,
     content: Arc<dyn IntermediateContent>,
     limits: spool::Limits,
-) -> Result<BackgroundSession> {
+) -> Result<IntermediateMount> {
     let fd: File = rfs::open(
         backing,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -682,8 +695,9 @@ fn mount_with_limits(
             .build()
             .context("create intermediate content worker pool")?,
         authorization_lane: ContentLane::new(AUTHORIZATION_WORKERS),
-        state,
+        state: Arc::clone(&state),
     };
+    let runtime = fs.content_runtime.handle().clone();
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("sccache-intermediates".into()),
@@ -694,8 +708,13 @@ fn mount_with_limits(
         MountOption::NoAtime,
     ];
     config.n_threads = Some(4);
-    fuser::spawn_mount(fs, mount, &config)
-        .with_context(|| format!("mount intermediate filesystem at {}", mount.display()))
+    let session = fuser::spawn_mount(fs, mount, &config)
+        .with_context(|| format!("mount intermediate filesystem at {}", mount.display()))?;
+    Ok(IntermediateMount {
+        _session: session,
+        state,
+        runtime,
+    })
 }
 
 /// Identify a FUSE inode without reopening its pathname or reading its data.
@@ -759,35 +778,6 @@ pub fn intermediate_reference(input: &crate::PinnedInput) -> Result<Option<Inter
         }
         Err(error) => Err(error.into()),
     }
-}
-
-/// Project a verified registry source into a private leased filesystem.
-///
-/// The source namespace is published atomically; content remains
-/// lazy until a consumer reads it. The caller must retain the exact package
-/// closure for the lifetime of the mount.
-///
-/// # Errors
-/// Unauthorized content, existing destination or I/O error.
-pub fn project_registry_package(
-    package: &crate::VerifiedRegistryPackage<'_>,
-    session: Ticket,
-    destination: &Path,
-) -> Result<()> {
-    let parent = destination
-        .parent()
-        .context("missing package destination parent")?;
-    ensure!(
-        intermediate_session(parent)? == Some(session),
-        "package destination is outside its retained build session"
-    );
-    let tree = crate::tree_fs::materialize_registry_tree(
-        package,
-        parent,
-        &mut || Ok(()),
-        |blob, path, _| create_intermediate(path, IntermediateReference { session, blob }),
-    )?;
-    tree.publish(destination)
 }
 
 /// Create a retained reference without acquiring a writable data descriptor.

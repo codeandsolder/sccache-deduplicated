@@ -648,8 +648,9 @@ fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
 
 #[cfg(feature = "dist-client")]
 struct MountedIntermediates {
-    // Drop the filesystem before the retention connection.
-    _filesystem: crate::build_runtime::intermediate_fs::IntermediateMount,
+    // Drop the registry before its shared runtime, then the retention connection.
+    registry: Option<crate::build_runtime::intermediate_fs::RegistryMount>,
+    filesystem: crate::build_runtime::intermediate_fs::IntermediateMount,
     _connection: crate::client::ServerConnection,
     content: std::sync::Arc<crate::dist::native::intermediate::Content>,
 }
@@ -686,7 +687,8 @@ impl MountedIntermediates {
         )
         .context("mount leased Cargo intermediates")?;
         Ok(Self {
-            _filesystem: filesystem,
+            registry: None,
+            filesystem,
             _connection: connection,
             content,
         })
@@ -743,6 +745,31 @@ impl BuildNamespace {
             .context("missing intermediate mount")?
             .content
             .clone())
+    }
+    /// Lazily create a read-only registry view on the same content lease.
+    pub(crate) fn registry(
+        &self,
+    ) -> Result<(
+        std::sync::Arc<crate::dist::native::intermediate::Content>,
+        crate::build_runtime::intermediate_fs::RegistryPublisher,
+    )> {
+        let content = self.content()?;
+        let mut mounted = self
+            .mounted
+            .lock()
+            .map_err(|_| anyhow::anyhow!("build namespace lock poisoned"))?;
+        let mounted = mounted.as_mut().context("missing intermediate mount")?;
+        if mounted.registry.is_none() {
+            let root = self.scratch.process.path.join("registry-sources");
+            fs::create_dir(&root)?;
+            mounted.registry = Some(mounted.filesystem.mount_registry(&root)?);
+        }
+        let publisher = mounted
+            .registry
+            .as_ref()
+            .context("missing registry mount")?
+            .publisher();
+        Ok((content, publisher))
     }
 }
 

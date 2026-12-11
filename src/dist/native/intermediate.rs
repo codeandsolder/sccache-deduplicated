@@ -5,8 +5,8 @@ use crate::{
         Artifact, ContentId, ExecutionSpec, OutputKind, ReferenceBlobProvider, RegistryProjection,
         ResultManifest, RetainedPackage, TreeEntry,
         intermediate_fs::{
-            IntermediateContent, IntermediateReference, attach_intermediate, create_intermediate,
-            intermediate_session, project_registry_package,
+            IntermediateContent, IntermediateReference, RegistryPublisher, attach_intermediate,
+            create_intermediate, intermediate_session,
         },
         materialize_tree,
         wire::{EarlyArtifactReceipt, Ticket},
@@ -89,6 +89,7 @@ impl Content {
         offline: bool,
         destination: &Path,
         stem: &str,
+        registry: &RegistryPublisher,
     ) -> Result<Option<RegistryProjection>> {
         locator.validate()?;
         let mut connection = connection()?;
@@ -116,15 +117,6 @@ impl Content {
                 .is_none_or(|size| size == package.receipt.source.size),
             "incorrect original package length"
         );
-        let parent = destination
-            .parent()
-            .context("missing package destination parent")?;
-        std::fs::create_dir_all(parent)?;
-        let destination = parent.canonicalize()?.join(
-            destination
-                .file_name()
-                .context("missing package destination name")?,
-        );
         let projection = RegistryProjection::new(
             destination.join(stem),
             self.session,
@@ -149,7 +141,7 @@ impl Content {
             );
             retained.extend(verified.blobs().iter().map(|(&id, &size)| (id, size)));
         }
-        project_registry_package(&verified, self.session, &destination)?;
+        registry.publish(&projection)?;
         Ok(Some(projection))
     }
 }

@@ -308,24 +308,14 @@ fn verify_dangling_symlink_hardlink(mount: &Path) -> Result<()> {
 
 fn mount_fixture(
     session: Ticket,
-) -> Result<(
-    tempfile::TempDir,
-    PathBuf,
-    Arc<Content>,
-    fuser::BackgroundSession,
-)> {
+) -> Result<(tempfile::TempDir, PathBuf, Arc<Content>, IntermediateMount)> {
     mount_fixture_with_limits(session, None)
 }
 
 fn mount_fixture_with_limits(
     session: Ticket,
     limits: Option<spool::Limits>,
-) -> Result<(
-    tempfile::TempDir,
-    PathBuf,
-    Arc<Content>,
-    fuser::BackgroundSession,
-)> {
+) -> Result<(tempfile::TempDir, PathBuf, Arc<Content>, IntermediateMount)> {
     let scratch = tempfile::tempdir()?;
     let mount = scratch.path().join("mount");
     let backing = scratch.path().join("backing");
@@ -811,7 +801,11 @@ fn leased_registry_projection_is_atomic_lazy_and_private() -> Result<()> {
         TreeEntry, TreeManifest, TreeMetadata, TreePath,
     };
     let session = Ticket([42; 32]);
-    let (_scratch, mount, content, _filesystem) = mount_fixture(session)?;
+    let (scratch, mount, content, filesystem) = mount_fixture(session)?;
+    let root = scratch.path().join("registry");
+    fs::create_dir(&root)?;
+    let registry = filesystem.mount_registry(&root)?;
+    let publisher = registry.publisher();
     let manifest = TreeManifest {
         root: TreeMetadata::COMPILER_DIRECTORY,
         entries: BTreeMap::from([
@@ -839,28 +833,50 @@ fn leased_registry_projection_is_atomic_lazy_and_private() -> Result<()> {
         },
         manifest,
     };
-    let first = mount.join("first");
-    let second = mount.join("second");
-    let invalid = mount.join("invalid");
-    assert!(package.verify_registry(identity, "wrong").is_err());
-    let verified = package.verify_registry(identity, "crate-1.0.0")?;
-    assert!(!invalid.exists());
-    assert!(project_registry_package(&verified, Ticket([0; 32]), &invalid).is_err());
-    assert!(!invalid.exists());
-    project_registry_package(&verified, session, &first)?;
-    project_registry_package(&verified, session, &second)?;
+    let projection = |name: &str, ticket| {
+        crate::RegistryProjection::new(
+            publisher.root().join(name).join("crate-1.0.0"),
+            ticket,
+            package.clone(),
+            identity,
+            "crate-1.0.0",
+        )
+    };
+    assert!(
+        publisher
+            .publish(&projection("invalid", Ticket([0; 32]))?)
+            .is_err()
+    );
+    assert!(!root.join("invalid").exists());
+    let first = projection("first", session)?;
+    let second = projection("second", session)?;
+    publisher.publish(&first)?;
+    publisher.publish(&second)?;
     assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
-    let a = first.join("crate-1.0.0/Cargo.toml");
-    let b = second.join("crate-1.0.0/Cargo.toml");
+    let a = first.root().join("Cargo.toml");
+    let b = second.root().join("Cargo.toml");
     assert_eq!(
         intermediate_reference(&crate::PinnedInput::open(&a, false)?)?
             .context("missing source reference")?
             .blob,
         blob(GOOD)
     );
-    assert!(project_registry_package(&verified, session, &first).is_err());
-    fs::write(&a, b"private mutation")?;
-    assert_eq!(fs::read(&a)?, b"private mutation");
+    assert!(publisher.publish(&first).is_err());
+    assert!(fs::write(&a, b"private mutation").is_err());
+    assert!(fs::remove_file(&a).is_err());
+    assert!(fs::rename(&a, first.root().join("renamed")).is_err());
+    assert!(fs::create_dir(first.root().join("new")).is_err());
+    assert!(fs::set_permissions(&a, fs::Permissions::from_mode(0o600)).is_err());
+    let artifact = mount.join("artifact");
+    create_intermediate(
+        &artifact,
+        IntermediateReference {
+            session,
+            blob: blob(GOOD),
+        },
+    )?;
+    assert_eq!(fs::read(&artifact)?, GOOD);
+    assert_eq!(fs::read(&a)?, GOOD);
     assert_eq!(fs::read(&b)?, GOOD);
     assert_eq!(content.fetches.load(Ordering::SeqCst), 1);
     Ok(())

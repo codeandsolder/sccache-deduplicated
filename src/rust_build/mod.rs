@@ -721,8 +721,8 @@ impl BuildRequest<'_> {
         let sources_root = lease.root().join("sources");
         fs::create_dir_all(&sources_root)?;
         let package_tree = |request: &sccache_rust_build::RegistryRequest| {
-            let content = namespace.content()?;
-            project_package(&content, intermediate, args.offline, request)
+            let (content, registry) = namespace.registry()?;
+            project_package(&content, &registry, args.offline, request)
         };
         let mut handoff = ResolutionHandoff::prepare(purpose, handoff)?;
         let mut sources = Sources::new(workspace, lock, import, sources_root);
@@ -901,12 +901,12 @@ fn write_handoff(
 
 fn project_package(
     content: &crate::dist::native::intermediate::Content,
-    intermediate: &Path,
+    registry: &crate::build_runtime::intermediate_fs::RegistryPublisher,
     offline: bool,
     request: &sccache_rust_build::RegistryRequest,
 ) -> Result<crate::build_runtime::RegistryProjection> {
     let archive = request.archive();
-    let destination = archive.destination(&intermediate.join("package-sources"));
+    let destination = archive.destination(registry.root());
     let origin = request.origin();
     let locator = crate::dist::native::PackageLocator {
         identity: archive.identity(),
@@ -916,7 +916,7 @@ fn project_package(
     };
     let stem = archive.stem();
     content
-        .project_package(&locator, offline, &destination, stem)?
+        .project_package(&locator, offline, &destination, stem, registry)?
         .with_context(|| format!("registry package {stem} not present in the worker CAS"))
 }
 
