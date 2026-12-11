@@ -115,6 +115,39 @@ impl DependencyState {
         self.early_approvals.get(&receipt.name) == Some(receipt)
     }
 
+    /// Handle decisions that leave the active attempt and staged inputs intact.
+    fn resolve_in_place(&mut self, supply: &DependencySupply) -> Result<bool> {
+        let (demand, previous) = &mut self.requests[usize::try_from(supply.sequence)?];
+        if !matches!(
+            supply.resolution.decision,
+            DependencyDecision::LinkSnapshot(_) | DependencyDecision::EarlyArtifact { .. }
+        ) {
+            return Ok(false);
+        }
+        ensure!(
+            supply.manifests.is_empty(),
+            "in-place resolution supplied unexpected manifests"
+        );
+        match &supply.resolution.decision {
+            DependencyDecision::LinkSnapshot(probes) => ensure!(
+                probes.is_disjoint(&self.answered_probes),
+                "linker probe batch repeats an answered operand"
+            ),
+            DependencyDecision::EarlyArtifact { approved } => {
+                let DependencyRequest::EarlyArtifact(prefix) = &demand.request else {
+                    bail!("early approval without an early proof");
+                };
+                if *approved {
+                    self.early_approvals
+                        .insert(prefix.artifact.name.clone(), prefix.artifact.clone());
+                }
+            }
+            _ => return Ok(false),
+        }
+        *previous = Some(supply.resolution.clone());
+        Ok(true)
+    }
+
     pub(super) fn evidence(&self) -> Option<ContentId> {
         self.requests
             .last()
@@ -317,7 +350,7 @@ impl NativeSessions {
         let sequence = usize::try_from(supply.sequence)?;
         let (demand, previous) = link
             .requests
-            .get_mut(sequence)
+            .get(sequence)
             .context("unknown dependency request")?;
         if let Some(previous) = previous {
             ensure!(
@@ -333,32 +366,7 @@ impl NativeSessions {
         supply
             .resolution
             .validate(demand, &action.request.root, link.attempt_root)?;
-        if let DependencyDecision::LinkSnapshot(probes) = &supply.resolution.decision {
-            ensure!(
-                probes.is_disjoint(&link.answered_probes),
-                "linker probe batch repeats an answered operand"
-            );
-            ensure!(
-                supply.manifests.is_empty(),
-                "snapshot round supplied unexpected manifests"
-            );
-            *previous = Some(supply.resolution);
-            state.changes.send_replace(());
-            return Ok(());
-        }
-        if let DependencyDecision::EarlyArtifact { approved } = supply.resolution.decision {
-            ensure!(
-                supply.manifests.is_empty(),
-                "early proof cannot supply manifests"
-            );
-            let DependencyRequest::EarlyArtifact(prefix) = &demand.request else {
-                bail!("early approval without an early proof");
-            };
-            if approved {
-                link.early_approvals
-                    .insert(prefix.artifact.name.clone(), prefix.artifact.clone());
-            }
-            *previous = Some(supply.resolution);
+        if link.resolve_in_place(&supply)? {
             state.changes.send_replace(());
             return Ok(());
         }
@@ -414,7 +422,7 @@ impl NativeSessions {
         ) {
             link.attempt_root = action.request.root.id;
         }
-        *previous = Some(supply.resolution);
+        link.requests[sequence].1 = Some(supply.resolution);
         state.changes.send_replace(());
         drop(state);
         Ok(())

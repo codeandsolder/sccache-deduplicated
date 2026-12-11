@@ -1364,6 +1364,31 @@ before its action receipt can become authoritative. Client delivery uses
 recipient-scoped worker blob capabilities; no scheduler result upload or
 payload fallback exists.
 
+### Observed dependency closure and early Rust metadata
+
+Observed compiler actions execute in an admitted immutable namespace and
+record successful and failed path operations, directory enumeration, executed
+images, and mutations. The origin resolves those observations against the
+caller namespace and can extend or refine the root for a new attempt.
+Only a verified complete receipt authorizes a result-cache entry.
+
+When a normalized Rust invocation emits a declared metadata artifact, the
+worker may stage and pin its exact bytes before code generation completes.
+For an observed action, the worker submits the completed observation prefix
+and the exact artifact receipt to the origin. Approval does not modify the
+active root or authorize the full action. A missing dependency, insufficient
+prefix budget, or incomplete proof defers delivery until the final result.
+The scheduler accepts early publication only for the approved name, blob and
+mode; the dependent build retains the corresponding worker-owned content.
+The origin continues processing dependency requests while observing early
+artifact notifications.
+
+The final runtime receipt must extend the submitted observation prefixes
+and the final successful result must agree with any already delivered
+artifact. Prefix evidence has a separate bounded metadata budget and is
+not part of the persisted complete dependency receipt. Early delivery
+changes execution scheduling, not cache identity or graph publication order.
+
 ### Worker-owned result leases and metadata catalog
 
 The scheduler's receipt retention prefers cold entries among the oldest 256
