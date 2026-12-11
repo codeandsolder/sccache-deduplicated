@@ -94,21 +94,10 @@ impl FixtureOrigin {
     fn start(config: sccache::config::FileConfig, cfg_path: &Path) -> Self {
         let socket = DIST_DAEMON_SOCKET
             .with(|socket| socket.borrow().clone().expect("fixture origin socket"));
-        let mut cluster = config.dist.cluster.clone().expect("fixture origin trust");
-        cluster.directory = cluster.directory.with_file_name("origin-identity");
         let listener = loopback_listener();
-        let mut storage = seed::fixture_storage().expect("fixture origin storage");
         let root = tempfile::tempdir().expect("fixture origin configuration");
-        let node = seed::zero_core_node(
-            config,
-            socket,
-            cluster,
-            DIST_SERVER_TOKEN,
-            listener.local_addr().unwrap(),
-            &mut storage,
-            test_space(),
-        )
-        .expect("fixture origin config");
+        let (node, storage) = prepare_origin_node(config, socket, listener.local_addr().unwrap())
+            .expect("fixture origin config");
         let path = root.path().join("node.json");
         fs::write(&path, serde_json::to_vec(&node).unwrap()).unwrap();
         let ready_path = root.path().join("ready.sock");
@@ -121,7 +110,10 @@ impl FixtureOrigin {
             .args(["--peer", "node", "--config"])
             .arg(path)
             .env("NOTIFY_SOCKET", ready_path)
-            .env("SCCACHE_LOG", "warn,sccache::compiler::rust=debug");
+            .env(
+                "SCCACHE_LOG",
+                "warn,sccache::peer::node=info,sccache::compiler::rust=debug",
+            );
         seed::listener_args(&mut command, std::slice::from_ref(&listener));
         let process =
             FixtureProcess::start(command, cfg_path.with_extension("log"), vec![listener]);
@@ -154,6 +146,36 @@ impl FixtureOrigin {
         }
         false
     }
+}
+
+/// Prepare an isolated origin without starting it or taking a listener.
+///
+/// # Errors
+/// Missing cluster configuration, invalid node settings or fixture storage failure.
+#[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+pub fn prepare_origin_node(
+    config: sccache::config::FileConfig,
+    socket: PathBuf,
+    address: SocketAddr,
+) -> anyhow::Result<(sccache::config::node::NodeConfig, seed::FixtureStorage)> {
+    use anyhow::Context as _;
+    let mut cluster = config
+        .dist
+        .cluster
+        .clone()
+        .context("fixture origin trust")?;
+    cluster.directory = cluster.directory.with_file_name("origin-identity");
+    let mut storage = seed::fixture_storage()?;
+    let node = seed::zero_core_node(
+        config,
+        socket,
+        cluster,
+        DIST_SERVER_TOKEN,
+        address,
+        &mut storage,
+        test_space(),
+    )?;
+    Ok((node, storage))
 }
 
 /// Start the fixture-owned daemon.

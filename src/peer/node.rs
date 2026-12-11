@@ -26,6 +26,8 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
         NodeCommand::Start(config, fds) => {
             // SAFETY: executable startup transfers exclusive ownership of listener FDs.
             let activation = unsafe { super::inherited_listeners(&fds)? };
+            // SAFETY: no runtime exists and only activated sockets are owned.
+            unsafe { sccache::util::prepare_foreground_service(&activation.raw_fds()) }?;
             start(*config, activation)
         }
         NodeCommand::Compose {
