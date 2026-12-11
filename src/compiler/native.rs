@@ -4950,23 +4950,7 @@ pub mod stable;
             let (cold, cold_plan, _) = execute_observed_fixture(&next, &cold_store, &policy)?;
             let (mut warm, warm_plan, receipts) =
                 execute_observed_fixture(&next, &fixture.store, &policy)?;
-            ensure!(
-                warm.incremental_seed_used(),
-                "source-only edit did not restore retained work products: {value}"
-            );
-            ensure!(
-                receipts
-                    .last()
-                    .is_some_and(|receipt| receipt.incremental_guard.is_some()),
-                "warm attempt not approved"
-            );
-            check_observed_codegen_reuse(&warm)?;
-            assert!(!cold.incremental_seed_used());
-            eprintln!(
-                "edit {value}: cold {:?}; warm {:?}",
-                cold.timings(),
-                warm.timings()
-            );
+            assert_observed_warm_reuse(value, &cold, &warm, &receipts)?;
             let warm_key = warm_plan.spec.action_request()?.action_fingerprint()?;
             assert_eq!(
                 warm_key,
@@ -4992,6 +4976,32 @@ pub mod stable;
                 .context("missing retained warm successor")?;
             assert_observed_replay_key(next, &fixture.store, &warm_plan)?;
         }
+        Ok(())
+    }
+
+    fn assert_observed_warm_reuse(
+        value: u32,
+        cold: &crate::build_runtime::CapturedExecution,
+        warm: &crate::build_runtime::CapturedExecution,
+        receipts: &[crate::build_runtime::runtime_receipt::RuntimeReceipt],
+    ) -> Result<()> {
+        ensure!(
+            warm.incremental_seed_used(),
+            "source-only edit did not restore retained work products: {value}"
+        );
+        ensure!(
+            receipts
+                .last()
+                .is_some_and(|receipt| receipt.incremental_guard.is_some()),
+            "warm attempt not approved"
+        );
+        check_observed_codegen_reuse(warm)?;
+        assert!(!cold.incremental_seed_used());
+        eprintln!(
+            "edit {value}: cold {:?}; warm {:?}",
+            cold.timings(),
+            warm.timings()
+        );
         Ok(())
     }
 
