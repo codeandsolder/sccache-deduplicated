@@ -91,9 +91,8 @@ impl std::fmt::Debug for ExecBoundary {
             .field("invoked", &self.invoked)
             .field("image", &self.image)
             .field("cwd", &self.cwd)
-            .field("argument_count", &self.argv.len())
-            .field("environment_count", &self.environment.len())
-            .finish()
+            // Installed arguments and environment can contain credentials.
+            .finish_non_exhaustive()
     }
 }
 
