@@ -1870,6 +1870,14 @@ root: the launcher uses the scoped configured build/target directory rather
 than a temporary lease. These intentionally exported inputs belong to the
 caller; use distinct publication targets for concurrently used inventories.
 Nextest archive creation publishes only the archive from a private transaction.
+
+For fresh Nextest runs, benchmarks, listings and archives, the runtime
+profile uses Nextest's own forwarded Cargo unit graph. Discovery does not
+execute tests or build scripts, and archive discovery queries the equivalent
+list operation without creating an archive. Nextest owns build scope and
+rerun selection; the same package inventory and immutable runtime
+requirement collector used by ordinary Cargo consumes that graph.
+Prebuilt Nextest runs use the caller's explicit runtime declarations.
 Nextest runs from prebuilt metadata or archives retain their explicitly supplied inputs. For durable or hardware-qualified execution outside the invocation,
 use an explicit destination bundle. Raw recursive stock Cargo and arbitrary
 external runners own their own target selection; do not share their mutable

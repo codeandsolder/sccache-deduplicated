@@ -38,26 +38,30 @@ jobs:
             sudo apt-get install -y --no-install-recommends ripgrep
           fi
       - name: Validate source migration requirements
+        id: transition
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          EVENT: ${{ github.event_name }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          base=$(scripts/ci-validation-base.sh "$EVENT" "$EVENT_BASE" "$SOURCE_SHA")
+          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$base"
           fi
-          scripts/ci-release-transition.sh "$BASE_SHA"
+          scripts/ci-release-transition.sh "$base"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
       - name: Select optional validation from complete PR diff
         if: github.event_name == 'pull_request'
         id: scope
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.transition.outputs.base }}
         run: |
           set -euo pipefail
           scripts/test-ci-validation-scope.sh
-          if [[ "$(git rev-parse HEAD^1)" == "$BASE_SHA" ]] &&
-            scope="$(git diff --name-only --no-renames -z "$BASE_SHA" HEAD -- | scripts/ci-validation-scope.sh)"; then
+          if scope="$(git diff --name-only --no-renames -z "$BASE_SHA" HEAD -- | scripts/ci-validation-scope.sh)"; then
             printf '%s\n' "$scope" | tee -a "$GITHUB_OUTPUT"
           else
             echo "::warning::Could not obtain the exact PR merge diff; running full validation"
@@ -96,7 +100,7 @@ jobs:
       - name: Verify PR selection policy
         if: github.event_name == 'pull_request'
         run: |
-          shellcheck -x scripts/ci-validation-scope.sh scripts/test-ci-validation-scope.sh
+          shellcheck -x scripts/ci-validation-base.sh scripts/ci-validation-scope.sh scripts/test-ci-validation-scope.sh
           scripts/test-ci-validation-scope.sh
 
       - name: Validate locked native dependency identities
