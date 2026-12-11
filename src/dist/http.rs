@@ -1861,29 +1861,11 @@ mod server {
             request: crate::build_runtime::wire::TreeIngressRequest,
         ) -> crate::build_runtime::TreeIngressFuture<'_> {
             Box::pin(async move {
-                use crate::build_runtime::wire::{
-                    MESH_WORKER_TREE_LEASE, TreeIngressRequest, WorkerLeaseControl,
-                };
-                match request {
-                    TreeIngressRequest::Renew { ticket } => {
-                        return self
-                            .worker_lease(
-                                worker,
-                                MESH_WORKER_TREE_LEASE,
-                                WorkerLeaseControl::Renew(ticket),
-                            )
-                            .await;
-                    }
-                    TreeIngressRequest::Release { ticket } => {
-                        return self
-                            .worker_lease(
-                                worker,
-                                MESH_WORKER_TREE_LEASE,
-                                WorkerLeaseControl::Release(ticket),
-                            )
-                            .await;
-                    }
-                    _ => {}
+                use crate::build_runtime::wire::MESH_WORKER_TREE_LEASE;
+                if let Some(lease) = request.lease_control() {
+                    return self
+                        .worker_lease(worker, MESH_WORKER_TREE_LEASE, lease)
+                        .await;
                 }
                 self.worker_control(worker, "/api/v1/distserver/tree_ingress", &request)
                     .await
