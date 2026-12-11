@@ -408,10 +408,15 @@ authenticated JSON status for token-configured clients.
 
 ### Coordinated upgrade from split enrollment
 
-Protocol 22 changes the enrollment registry and leaf names. During the
-coordinated, drained cutover, stop all old services and retain a consistent
-backup of the registry, configurations, keys and leaves. Use the candidate
-binary, not a running older scheduler:
+Protocol 22 changes the enrollment registry and leaf format. For a managed
+fleet, install the matching release updater on every host and use the explicit
+coordinated protocol transition. It reads enrollment directories using the
+candidate's validated configuration, captures the registry and leaves after
+the STOP barrier, migrates the registry, and retires old leaves before starting
+the candidate. An abort restores the exact pre-cutover registry, leaf and config
+bytes before starting any old-generation peer. Existing public keys and CAS
+ownership are preserved. For an unmanaged deployment, perform the following
+equivalent operations with all old services stopped and a consistent backup:
 
 - Run `--peer cluster-migrate-registry --directory <scheduler cluster directory>`
   with the scheduler stopped. It retains existing worker public-key identities
