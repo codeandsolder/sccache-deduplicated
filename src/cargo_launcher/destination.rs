@@ -202,7 +202,7 @@ fn runtime_files(
                     Err(error) => return Err(error.into()),
                 }
             } else {
-                entry.metadata()?
+                fs::symlink_metadata(path)?
             };
             let generated = out_dirs.iter().any(|dir| path.starts_with(dir))
                 || (tree == "build"
