@@ -4751,11 +4751,15 @@ impl DirectCompilerFixture<'_> {
         configure: impl FnOnce(&mut Command),
     ) -> Result<std::process::Output> {
         let output = self.run_raw(compiler, args, input, configure)?;
-        ensure!(
-            output.status.success(),
-            "{args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        if !output.status.success() {
+            if let Some(process) = &self.service.process {
+                eprintln!("origin node log: {}", fs::read_to_string(&process.log)?);
+            }
+            anyhow::bail!(
+                "{args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         Ok(output)
     }
 
