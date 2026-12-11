@@ -35,7 +35,7 @@ impl SourceScopes {
         Ok(())
     }
 
-    pub(super) fn bind_primary(&mut self, pid: Pid) {
+    pub(super) const fn bind_primary(&mut self, pid: Pid) {
         if self.driver.is_some() && self.primary.is_none() {
             self.primary = Some(pid);
         }

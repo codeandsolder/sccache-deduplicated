@@ -15,7 +15,7 @@ pub enum SourceAccess {
 }
 
 pub const END_SOURCE_ACCESS: u64 = 0;
-/// A successfully loaded local source registered in rustc's SourceMap
+/// A successfully loaded local source registered in rustc's `SourceMap`
 /// after analysis, with incremental dependency tracking active.
 pub const ANALYZED_SOURCE: u64 = 4;
 /// The analysis inventory is complete.
