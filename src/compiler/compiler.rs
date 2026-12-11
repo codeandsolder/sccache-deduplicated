@@ -605,6 +605,13 @@ pub trait Compilation: Send {
         false
     }
 
+    /// Compiler-owned directory for independent, named output artifacts.
+    /// The frontend lowers its typed output-directory operand to this path.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_private_output_directory(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The native compiler produces an independent primary artifact at a
     /// fixed sandbox path; the caller's filename is only a delivery destination.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
