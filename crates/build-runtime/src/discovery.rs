@@ -2319,6 +2319,18 @@ fn configure_tracer(
                 return Err(io::Error::last_os_error());
             }
             if let Some(sender) = &sender {
+                // Cargo's jobserver and other inherited descriptors are not
+                // part of the worker invocation. Mark them close-on-exec
+                // without closing the listener transport or exec-error pipe.
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3_u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
                 launcher::install_listener(&program, sender)?;
             } else if libc::prctl(
                 libc::PR_SET_SECCOMP,
