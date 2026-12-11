@@ -564,11 +564,12 @@ impl LinkInputs {
         // This is a print-only metadata query, not source compilation.
         let mut environment = self.environment.clone();
         environment.push(("RUSTC_BOOTSTRAP".into(), "1".into()));
-        let output = super::super::rust_query::run_native_sync(
+        let output = super::super::native_query::run_sync(
             &self.compiler,
             &self.cwd,
-            &environment,
+            environment,
             query,
+            super::super::native_query::Reuse::Verified,
         )?;
         ensure!(
             output.status.success(),

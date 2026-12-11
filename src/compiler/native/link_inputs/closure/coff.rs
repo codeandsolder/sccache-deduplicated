@@ -878,7 +878,7 @@ pub(super) fn discover(
         file_state,
     )?;
     let mut resolver = Resolver {
-        observed: configuration.observed,
+        observed: configuration.missing == super::MissingInputPolicy::Observed,
         cwd,
         physical,
         file_state,

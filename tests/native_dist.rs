@@ -10892,8 +10892,8 @@ fn verify_explicit_cargo_build_directory(
     all_intermediates: &Path,
 ) -> Result<()> {
     // A compile-only CI transaction uses the same durable final target and
-    // retained root via two selection mechanisms. Executing commands own a
-    // different target and must not reuse these mutable fingerprints.
+    // publication root via two selection mechanisms. Materialized
+    // intermediates are replaced; the compiler CAS supplies reuse.
     let run = |cli: bool| -> Result<std::process::Output> {
         let mut command = service.command(executable::sccache());
         command
@@ -10944,12 +10944,12 @@ fn verify_explicit_cargo_build_directory(
         !artifacts.is_empty()
             && artifacts
                 .iter()
-                .all(|artifact| artifact["fresh"].as_bool() == Some(true)),
-        "explicit build-dir was not reused: {artifacts:?}"
+                .all(|artifact| artifact["fresh"].as_bool() == Some(false)),
+        "publication incorrectly trusted Cargo freshness: {artifacts:?}"
     );
     let after = service.stats()?;
     assert_eq!(after.dist_compiles, before.dist_compiles);
-    assert_eq!(after.cache_hits.all(), before.cache_hits.all());
+    assert!(after.cache_hits.all() > before.cache_hits.all());
     Ok(())
 }
 

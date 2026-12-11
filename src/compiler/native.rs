@@ -4202,7 +4202,7 @@ mod tests {
         );
         let store = NativeStore::open(&root.join("cas"))?;
         let (result, verified, replay) = execute_cxx_cargo_plan(&first, &store, &root)?;
-        let mut replayed = second.clone();
+        let mut replayed = second;
         let replay = replay.context("expected runtime evidence for tokenless probe")?;
         runtime_dependencies::restore_seed(&mut replayed, None, &replay.seed)?;
         let decision = runtime_dependencies::resolve(&mut replayed, None, &replay.receipt)?;

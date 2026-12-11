@@ -23,6 +23,7 @@ use crate::dist::JobId;
 pub(crate) mod action;
 pub(in crate::dist) mod admission;
 mod batch;
+pub(crate) mod failure;
 #[cfg(any(
     feature = "dist-server",
     all(target_os = "linux", feature = "native-store")
@@ -151,13 +152,7 @@ where
     F: FnMut() -> Fut + Send,
     Fut: std::future::Future<Output = Result<T>> + Send,
 {
-    retry_native(timeout, attempt, |error| {
-        error.is::<crate::build_runtime::NativeServiceBusy>()
-            || error
-                .downcast_ref::<wreq::Error>()
-                .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
-    })
-    .await
+    retry_native(timeout, attempt, retryable_busy_error).await
 }
 
 /// Replay only operations whose scheduler-side effects are idempotent.
@@ -1591,13 +1586,7 @@ pub(super) fn interrupted_http(error: &wreq::Error) -> bool {
 /// request is not evidence that the lease was released.
 #[must_use = "revoked leases must not be retried as transport errors"]
 pub fn lease_revoked(error: &anyhow::Error) -> bool {
-    use crate::build_runtime::{NativeLeaseRejected, wire::LeaseRenewalFailure};
-    error.downcast_ref::<LeaseRenewalFailure>() == Some(&LeaseRenewalFailure::Expired)
-        || error.downcast_ref::<NativeLeaseRejected>() == Some(&NativeLeaseRejected::Expired)
-        || error
-            .downcast_ref::<wreq::Error>()
-            .and_then(wreq::Error::status)
-            == Some(http::StatusCode::GONE)
+    failure::NativeFailure::classify(error) == failure::NativeFailure::Expired
 }
 
 /// Preserve the authenticated worker's explicit lease and capacity
@@ -1616,37 +1605,12 @@ pub(super) fn classify_worker_ingress_error(error: anyhow::Error) -> anyhow::Err
     }
 }
 
+pub(super) fn retryable_busy_error(error: &anyhow::Error) -> bool {
+    failure::NativeFailure::classify(error) == failure::NativeFailure::Busy
+}
+
 pub(super) fn retryable_transport_error(error: &anyhow::Error) -> bool {
-    if error.is::<crate::build_runtime::LocalUploadError>()
-        || error.is::<crate::build_runtime::BlobDestinationError>()
-    {
-        return false;
-    }
-    if let Some(error) = error.downcast_ref::<wreq::Error>() {
-        return error.status().map_or_else(
-            || interrupted_http(error),
-            |status| {
-                matches!(
-                    status,
-                    http::StatusCode::REQUEST_TIMEOUT
-                        | http::StatusCode::TOO_MANY_REQUESTS
-                        | http::StatusCode::BAD_GATEWAY
-                        | http::StatusCode::SERVICE_UNAVAILABLE
-                        | http::StatusCode::GATEWAY_TIMEOUT
-                )
-            },
-        );
-    }
-    error.downcast_ref::<io::Error>().is_some_and(|error| {
-        matches!(
-            error.kind(),
-            io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::TimedOut
-                | io::ErrorKind::BrokenPipe
-        )
-    })
+    failure::NativeFailure::classify(error).replayable()
 }
 
 #[cfg(all(target_os = "linux", feature = "native-store"))]

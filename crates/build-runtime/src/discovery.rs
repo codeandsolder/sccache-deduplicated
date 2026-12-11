@@ -64,12 +64,70 @@ pub struct DiscoveryPaths {
     pub executed_files: BTreeSet<PathBuf>,
     /// ELF interpreters selected by the kernel, including their lexical aliases.
     pub interpreter_files: BTreeSet<PathBuf>,
-    /// First successful exec after the initial command, with the invoked
-    /// spelling retained, in `SelectExecutable` mode. Unlike the executable
-    /// closure, this is ordered.
-    pub first_followup_exec: Option<PathBuf>,
+    /// First successful exec after the initial command, captured before
+    /// any userspace instruction of the installed image runs.
+    pub exec_boundary: Option<ExecBoundary>,
     /// Optional physical lookup evidence, populated only in witness mode.
     pub probe_witness: Option<ProbeWitness>,
+}
+
+/// The kernel-installed invocation at a successful exec event.
+///
+/// For a shebang executable, argv describes the installed interpreter, not the
+/// pre-exec script arguments. Both the invoked name and image are retained.
+///
+/// The launcher may have performed work before this boundary. Capturing it
+/// does not establish that the launcher is safe to elide.
+pub struct ExecBoundary {
+    pub invoked: PathBuf,
+    pub image: PathBuf,
+    pub cwd: PathBuf,
+    pub argv: Vec<OsString>,
+    pub environment: Vec<OsString>,
+}
+
+impl std::fmt::Debug for ExecBoundary {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExecBoundary")
+            .field("invoked", &self.invoked)
+            .field("image", &self.image)
+            .field("cwd", &self.cwd)
+            // Installed arguments and environment can contain credentials.
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExecBoundary {
+    fn capture(pid: Pid, invoked: PathBuf, image: PathBuf, cwd: PathBuf) -> Result<Self> {
+        // Linux bounds execve's total argument and environment storage.
+        // Also bound the procfs reads independently of the tracee's limits.
+        const MAX_BYTES: u64 = 8 * 1024 * 1024;
+        fn entries(bytes: &[u8]) -> Result<Vec<OsString>> {
+            if bytes.is_empty() {
+                return Ok(Vec::new());
+            }
+            ensure!(bytes.last() == Some(&0), "unterminated exec vector");
+            Ok(bytes[..bytes.len() - 1]
+                .split(|byte| *byte == 0)
+                .map(|entry| OsString::from_vec(entry.to_vec()))
+                .collect())
+        }
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        let argv = sccache_bounded_io::read(fs::File::open(proc.join("cmdline"))?, MAX_BYTES)?;
+        let remaining = MAX_BYTES - argv.len() as u64;
+        let environment =
+            sccache_bounded_io::read(fs::File::open(proc.join("environ"))?, remaining)?;
+        let argv = entries(&argv)?;
+        ensure!(!argv.is_empty(), "missing installed exec argv");
+        Ok(Self {
+            invoked,
+            image,
+            cwd,
+            argv,
+            environment: entries(&environment)?,
+        })
+    }
 }
 
 /// Objects supplied by the execution environment, not the immutable inputs.
@@ -1313,6 +1371,11 @@ impl<'a> Tracees<'a> {
         }
         #[cfg(feature = "mapping")]
         drop(permit);
+        if observations.paths.exec_boundary.is_some() {
+            // PTRACE_EVENT_EXEC precedes the first instruction of the
+            // installed image. Never resume a selected boundary.
+            return Ok(());
+        }
         self.resume_mode(pid, None, observations.resume_mode())?;
         Ok(())
     }
@@ -1348,55 +1411,72 @@ impl<'a> Tracees<'a> {
     }
 }
 
+impl Tracees<'_> {
+    /// Stop every tracer-owned process and reap all events. This same
+    /// cleanup is used for cancellation and for a successful exec boundary.
+    fn terminate(&mut self, root: Option<Pid>) -> Result<Option<std::process::ExitStatus>> {
+        self.monitor.stop();
+        {
+            let registered = self
+                .monitor
+                .live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for pid in &self.live {
+                if !registered.contains_key(pid) {
+                    let _ = kill(*pid, Signal::SIGKILL);
+                }
+            }
+        }
+        let mut root_status = None;
+        // A fork stop can be pending before its parent event was processed.
+        // Drain through ECHILD, not merely until the known set is empty.
+        loop {
+            match next_wait() {
+                Ok(WaitStatus::Exited(pid, code)) => {
+                    self.remove(pid);
+                    if root == Some(pid) {
+                        root_status = Some(std::process::ExitStatus::from_raw(code << 8));
+                    }
+                }
+                Ok(WaitStatus::Signaled(pid, signal, core)) => {
+                    self.remove(pid);
+                    if root == Some(pid) {
+                        root_status = Some(std::process::ExitStatus::from_raw(
+                            signal as i32 | if core { 128 } else { 0 },
+                        ));
+                    }
+                }
+                Ok(status) => {
+                    if let WaitStatus::PtraceEvent(
+                        pid,
+                        _,
+                        libc::PTRACE_EVENT_CLONE
+                        | libc::PTRACE_EVENT_FORK
+                        | libc::PTRACE_EVENT_VFORK,
+                    ) = status
+                        && let Ok(child) = ptrace::getevent(pid)
+                        && let Ok(child) = i32::try_from(child)
+                    {
+                        let _ = kill(Pid::from_raw(child), Signal::SIGKILL);
+                    }
+                    if let Some(pid) = status.pid() {
+                        // This PID remains stopped under our ptrace ownership.
+                        let _ = kill(pid, Signal::SIGKILL);
+                        let _ = ptrace::cont(pid, Some(Signal::SIGKILL));
+                    }
+                }
+                Err(Errno::ECHILD) => return Ok(root_status),
+                Err(error) => return Err(error).context("reap terminated discovery tracees"),
+            }
+        }
+    }
+}
+
 impl Drop for Tracees<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            // Signal registered processes by identity, not a possibly reused
-            // thread ID. A failed registration can still leave an unreaped
-            // stopped tracee; only that exact tracer-owned ID needs kill.
-            self.monitor.stop();
-            {
-                let registered = self
-                    .monitor
-                    .live
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for pid in &self.live {
-                    if !registered.contains_key(pid) {
-                        let _ = kill(*pid, Signal::SIGKILL);
-                    }
-                }
-            }
-            // This dedicated tracer has no other children. Drain through
-            // ECHILD: a fork stop can be pending before its parent event was
-            // processed and must not escape merely because live is empty.
-            loop {
-                match next_wait() {
-                    Ok(WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _)) => {
-                        self.remove(pid);
-                    }
-                    Ok(status) => {
-                        if let WaitStatus::PtraceEvent(
-                            pid,
-                            _,
-                            libc::PTRACE_EVENT_CLONE
-                            | libc::PTRACE_EVENT_FORK
-                            | libc::PTRACE_EVENT_VFORK,
-                        ) = status
-                            && let Ok(child) = ptrace::getevent(pid)
-                            && let Ok(child) = i32::try_from(child)
-                        {
-                            let _ = kill(Pid::from_raw(child), Signal::SIGKILL);
-                        }
-                        if let Some(pid) = status.pid() {
-                            // This PID is stopped under our ptrace ownership.
-                            let _ = kill(pid, Signal::SIGKILL);
-                            let _ = ptrace::cont(pid, Some(Signal::SIGKILL));
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
+            let _ = self.terminate(None);
         }
         self.monitor.finish(self.completed);
     }
@@ -1745,8 +1825,7 @@ impl Observations<'_> {
         if let Some(receipt) = &mut self.runtime {
             return receipt.executed(pid, operand);
         }
-        if self.mode == DiscoveryMode::SelectExecutable && self.paths.first_followup_exec.is_some()
-        {
+        if self.mode == DiscoveryMode::SelectExecutable && self.paths.exec_boundary.is_some() {
             return Ok(());
         }
         let image = fs::read_link(format!("/proc/{pid}/exe"))?;
@@ -1763,7 +1842,7 @@ impl Observations<'_> {
             invoked
         };
         if self.mode == DiscoveryMode::SelectExecutable {
-            self.paths.first_followup_exec = Some(invoked);
+            self.paths.exec_boundary = Some(ExecBoundary::capture(pid, invoked, image, cwd)?);
             return Ok(());
         }
         let mut chain = executable::script_chain(&invoked, &image, &cwd)?;
@@ -2037,6 +2116,14 @@ fn trace(
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) => {
                 observations.descriptor_origins.opened.clear();
                 tracees.executed(pid, observations)?;
+                if observations.paths.exec_boundary.is_some() {
+                    let terminated = tracees.terminate(Some(root))?;
+                    let status = root_status
+                        .or(terminated)
+                        .context("missing terminated launcher exit")?;
+                    tracees.completed = true;
+                    return Ok(status);
+                }
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_SECCOMP) => {
                 tracees.enter_syscall(pid, observations)?;
@@ -2293,7 +2380,7 @@ fn capture_only_preserves_eof_output_and_status_without_observations() -> Result
     assert!(observed.directories.is_empty());
     assert!(observed.executed_files.is_empty());
     assert!(observed.interpreter_files.is_empty());
-    assert!(observed.first_followup_exec.is_none());
+    assert!(observed.exec_boundary.is_none());
     Ok(())
 }
 
@@ -2972,6 +3059,85 @@ fn successful_exec_retains_intermediate_shebang_aliases() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Linux ptrace and seccomp support"]
+fn selected_exec_captures_installed_arguments_without_executing_target() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let private = root.join("private");
+    let cwd = root.join("nested");
+    fs::create_dir(&private)?;
+    fs::create_dir(&cwd)?;
+    let alias = cwd.join("shell alias");
+    symlink("/bin/sh", &alias)?;
+    let marker = cwd.join("target-executed");
+    let post = cwd.join("launcher-continued");
+    let raw = OsString::from_vec(vec![b'x', 0xff, b' ', b'y']);
+    let target_command = "printf executed > target-executed";
+    let args = [
+        OsString::from("./shell alias"),
+        "-c".into(),
+        target_command.into(),
+        "".into(),
+        raw.clone(),
+    ];
+
+    for launcher in [
+        r#"cd nested; export CHOSEN=selected; exec "$@" "#,
+        r#"cd nested; export CHOSEN=selected; "$@"; printf continued > launcher-continued"#,
+    ] {
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(&root)
+            .env_clear()
+            .env("WRAPPER_BYTES", &raw)
+            .args(["-c", launcher, "launcher"])
+            .args(&args);
+        let (output, observed) = test_query(
+            command,
+            &private,
+            &BTreeSet::new(),
+            None,
+            DiscoveryMode::SelectExecutable,
+        )?;
+        let boundary = observed
+            .exec_boundary
+            .context("missing installed invocation")?;
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL));
+        assert_eq!(boundary.invoked, alias);
+        assert_eq!(boundary.image, alias.canonicalize()?);
+        assert_eq!(boundary.cwd, cwd);
+        assert_eq!(boundary.argv, args);
+        assert!(
+            boundary
+                .environment
+                .contains(&OsString::from("CHOSEN=selected"))
+        );
+        let mut raw_environment = OsString::from("WRAPPER_BYTES=");
+        raw_environment.push(&raw);
+        assert!(boundary.environment.contains(&raw_environment));
+        assert!(!marker.exists(), "selected target executed userspace code");
+        assert!(!post.exists(), "launcher resumed after selected exec");
+    }
+
+    // A failed exec is not an installed image, and a launcher that exits
+    // without replacing itself or launching a child yields no boundary.
+    let mut command = Command::new("/bin/sh");
+    command.current_dir(root).args(["-c", "exec ./missing"]);
+    let (output, observed) = test_query(
+        command,
+        &private,
+        &BTreeSet::new(),
+        None,
+        DiscoveryMode::SelectExecutable,
+    )?;
+    assert!(!output.status.success());
+    assert!(observed.exec_boundary.is_none());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Linux ptrace, seccomp and GCC"]
 fn successful_execveat_retains_pre_exec_descriptor_path() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -3049,15 +3215,18 @@ int main(int argc, char **argv) {
             None,
             DiscoveryMode::SelectExecutable,
         )?;
-        assert_eq!(selected_output.status, output.status);
-        assert_eq!(selected_output.stdout, output.stdout);
-        assert_eq!(selected_output.stderr, output.stderr);
+        assert_eq!(selected_output.status.signal(), Some(libc::SIGKILL));
         let expected = if relative.is_some() {
             alias.clone()
         } else {
             alias.canonicalize()?
         };
-        assert_eq!(selected.first_followup_exec, Some(expected));
+        let boundary = selected
+            .exec_boundary
+            .context("missing execveat boundary")?;
+        assert_eq!(boundary.invoked, expected);
+        assert_eq!(boundary.image, alias.canonicalize()?);
+        assert_eq!(boundary.argv, [OsString::from("true")]);
         assert!(selected.files.is_empty());
         assert!(selected.opened_files.is_empty());
         assert!(selected.directories.is_empty());

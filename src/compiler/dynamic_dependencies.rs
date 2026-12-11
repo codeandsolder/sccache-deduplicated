@@ -14,8 +14,18 @@ use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
+
+#[cfg(any(
+    test,
+    not(all(
+        feature = "dist-client",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
+use std::process::Command;
 
 pub(super) type Selection = BTreeMap<Vec<u8>, PathBuf>;
 
@@ -178,52 +188,28 @@ fn resolve_loader(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    if let Some(memo) = super::preparation::probe_memo()
-        && !environment.iter().any(|(name, value)| {
-            matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) && !value.is_empty()
-        })
     {
-        return memo.run_sync(&super::probe_memo::Invocation::from_environment(
+        super::native_query::run_sync(
             interpreter,
             cwd,
             environment,
             arguments,
-            None,
-        ));
-    }
-    let mut command = Command::new(interpreter);
-    command
-        .current_dir(cwd)
-        .env_clear()
-        .envs(environment)
-        .args(arguments);
-    capture(command, cwd)
-}
-
-// Capture uses the same bounded tracer as compiler preparation, but no
-// file observations or normalized metadata are needed for --list.
-pub(super) fn capture(command: Command, cwd: &Path) -> Result<Output> {
-    #[cfg(all(
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    {
-        let (output, _) = super::probe::run(
-            command,
-            cwd,
-            &BTreeSet::new(),
-            None,
-            crate::build_runtime::DiscoveryMode::CaptureOnly,
-        )?;
-        Ok(output)
+            super::native_query::Reuse::Verified,
+        )
     }
     #[cfg(not(all(
+        feature = "dist-client",
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )))]
     {
-        let _ = (command, cwd);
-        anyhow::bail!("unsupported native loader discovery host ABI")
+        let mut command = Command::new(interpreter);
+        command
+            .current_dir(cwd)
+            .env_clear()
+            .envs(environment)
+            .args(arguments);
+        super::native_query::capture(command, cwd)
     }
 }
 

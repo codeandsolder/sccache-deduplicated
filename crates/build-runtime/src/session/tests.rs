@@ -4336,7 +4336,7 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
                     manifests: BTreeMap::new(),
                 },
             )?;
-            service.inputs_staged(ticket, worker)
+            service.inputs_staged(ticket, worker).map(|_| ())
         };
         service.dependency_request(
             ticket,

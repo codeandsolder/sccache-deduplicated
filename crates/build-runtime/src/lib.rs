@@ -48,8 +48,9 @@ pub use process_capture::capture_command;
 pub enum DiscoveryMode {
     /// Collect filesystem and executable observations without rewriting metadata.
     Observe,
-    /// Only identify the first successful subsequent executable invocation.
-    /// No filesystem metadata is observed or changed.
+    /// Stop at the first successful subsequent exec, before its new image
+    /// executes userspace code. Capture the installed invocation coordinates.
+    /// The initial launcher runs normally; this is not a purity proof.
     SelectExecutable,
     /// Capture bounded process output and own descendant lifetime, without
     /// observing filesystem or executable inputs.

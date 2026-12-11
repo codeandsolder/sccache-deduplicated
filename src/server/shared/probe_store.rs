@@ -294,9 +294,8 @@ impl ProbeStore {
                 Ok(result)
             },
         );
-        if result.is_err() {
-            lease.update(self, Update::Discard)?;
-        }
+        // An aborted validator has not authorized any mutation. Preserve
+        // the immutable candidate for the next independent validator.
         drop(lease);
         // An empty slot may be dropped only after its last active reader
         // or producer releases the index-owned identity.
