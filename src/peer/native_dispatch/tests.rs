@@ -396,7 +396,7 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
     let (verification_tx, verification_rx) = mpsc::channel();
     let mut delegation_tx = HashMap::new();
     let mut delegation_rx = HashMap::new();
-    for id in [JobId(1), JobId(2), JobId(3)] {
+    for id in [JobId(1), JobId(2), JobId(3), JobId(4)] {
         let (send, receive) = tokio::sync::oneshot::channel::<u16>();
         delegation_tx.insert(id, send);
         delegation_rx.insert(id, receive);
@@ -521,12 +521,12 @@ fn register_delegation_fixture(
                 ensure!(peer.role == Role::Node, "worker required");
                 let watch: DelegationWatch = decode(&body)?;
                 let id = JobId(watch.job);
-                verification_tx.send(id)?;
                 let receive = delegation_rx
                     .lock()
                     .unwrap()
                     .remove(&id)
                     .context("unknown delegation")?;
+                verification_tx.send(id)?;
                 let status = receive.await?;
                 let result = match status {
                     200 => Ok(()),

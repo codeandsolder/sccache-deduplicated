@@ -164,7 +164,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install ${{ steps.protocol.outputs.rust_toolchain }} --profile minimal
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@5f4e5e741f5eec9d9b538a58981bebb9ec11d654 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@d2c40c5f7e149ae40284f96a9ecbab7fa31e421a # ci-release
         with:
           rust-toolchain: "${{ steps.protocol.outputs.rust_toolchain }}"
 
@@ -201,7 +201,7 @@ jobs:
 
       - name: Finalize mandatory sccache before transferring binaries
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@5f4e5e741f5eec9d9b538a58981bebb9ec11d654 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@d2c40c5f7e149ae40284f96a9ecbab7fa31e421a # ci-release
 
   build:
     needs: required-gates
@@ -260,7 +260,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install ${{ steps.protocol.outputs.rust_toolchain }} --profile minimal
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@5f4e5e741f5eec9d9b538a58981bebb9ec11d654 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@d2c40c5f7e149ae40284f96a9ecbab7fa31e421a # ci-release
         with:
           rust-toolchain: "${{ steps.protocol.outputs.rust_toolchain }}"
 
@@ -311,7 +311,7 @@ jobs:
 
       - name: Finalize mandatory sccache before transferring binaries
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@5f4e5e741f5eec9d9b538a58981bebb9ec11d654 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@d2c40c5f7e149ae40284f96a9ecbab7fa31e421a # ci-release
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -379,7 +379,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install ${{ steps.protocol.outputs.rust_toolchain }} --profile minimal
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@5f4e5e741f5eec9d9b538a58981bebb9ec11d654 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@d2c40c5f7e149ae40284f96a9ecbab7fa31e421a # ci-release
         with:
           rust-toolchain: "${{ steps.protocol.outputs.rust_toolchain }}"
 
@@ -403,7 +403,7 @@ jobs:
           env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS scripts/build-scheduler-dashboard.sh release "$target_dir/dashboard-tools/wasm-bindgen" "$target_dir/dashboard-tools/stylance"
       - name: Finalize mandatory sccache before transferring binaries
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@5f4e5e741f5eec9d9b538a58981bebb9ec11d654 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@d2c40c5f7e149ae40284f96a9ecbab7fa31e421a # ci-release
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -427,7 +427,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
         id: rust
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@5f4e5e741f5eec9d9b538a58981bebb9ec11d654 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@d2c40c5f7e149ae40284f96a9ecbab7fa31e421a # ci-release
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           transfer-cache: false
@@ -464,7 +464,7 @@ jobs:
 
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@5f4e5e741f5eec9d9b538a58981bebb9ec11d654 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@d2c40c5f7e149ae40284f96a9ecbab7fa31e421a # ci-release
 
       - name: Preserve verified build bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
