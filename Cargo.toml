@@ -218,11 +218,11 @@ repository = "https://github.com/codeandsolder/sccache-deduplicated"
 publish = false
 
 [workspace.dependencies]
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "bffd44ef228c6256876dc840ef34f2f3ff647227" }
-jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "a7cb6e41dffac109793446db070bac124c391956" }
-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "a7cb6e41dffac109793446db070bac124c391956" }
-tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "a7cb6e41dffac109793446db070bac124c391956" }
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "7819f86be9e005882a7469fac21414fddda2efc1", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
+lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "af1be3c4d19264abcd220fdefb159dceb6b2f905" }
+jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "7660872d1996ce32f7d29587a4d9d0a8bb6175d1" }
+btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "7660872d1996ce32f7d29587a4d9d0a8bb6175d1" }
+tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "7660872d1996ce32f7d29587a4d9d0a8bb6175d1" }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "e721e923af6fe46ed8bf32413a3f7277b97a0250", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
 
 
 [lints]
