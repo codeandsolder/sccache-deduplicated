@@ -1835,10 +1835,15 @@ slot. Different runtime sessions own disjoint mount namespaces and backing
 directories. An explicit `CARGO_BUILD_BUILD_DIR` is a caller-owned publication
 root: the launcher resolves the effective directory through Cargo and scopes
 materialized build outputs beneath
-`.sccache-retained/<final-target-path-hash>/<workspace-path-hash>/current/primary`.
+`.sccache-retained/<final-target-path-hash>/<workspace-path-hash>/current`.
 The two hashes use the exact absolute publication and workspace coordinates.
 The outer command selects this stable directory via CLI; raw recursive Cargo
-inherits a separate `current/nested/{workspace-path-hash}` tree.
+inherits a separate `current/nested/{workspace-path-hash}` tree with its own
+Cargo build lock. Placing this tree inside the generation lets full Cargo
+cleanup reclaim nested outputs together with primary outputs. A mutating
+clean recovers an interrupted generation under its scope lock before
+delegating the actual selection to Cargo; dry-run leaves generation state
+unchanged.
 Each compiling invocation obtains exclusive scope and descendant ownership,
 rotates any previous materialized generation aside, and builds in a fresh
 tree at the identical absolute coordinate. After completion, the superseded

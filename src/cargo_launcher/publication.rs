@@ -54,12 +54,16 @@ impl Generation {
         Ok(())
     }
 
-    fn begin(root: &Path) -> Result<Self> {
-        let generation = Self {
+    fn at(root: &Path) -> Self {
+        Self {
             current: current(root),
             previous: root.join(PREVIOUS),
             pending: root.join(PENDING),
-        };
+        }
+    }
+
+    fn begin(root: &Path) -> Result<Self> {
+        let generation = Self::at(root);
         generation.recover()?;
         if generation.current.try_exists()? {
             fs::rename(&generation.current, &generation.previous)?;
@@ -83,12 +87,51 @@ impl Generation {
     }
 }
 
-pub(super) fn execute(root: PathBuf, command: Command) -> Result<i32> {
+pub(super) enum Operation {
+    Build(PathBuf),
+    Clean(PathBuf),
+}
+
+impl Operation {
+    pub(super) fn execute(self, mut command: Command) -> Result<i32> {
+        match self {
+            Self::Build(root) => execute(root, command),
+            Self::Clean(root) if root.try_exists()? => clean(root, command),
+            // Cleaning an unused scope must not create retained state.
+            Self::Clean(_) => exit_code(command.status().context("wait for Cargo clean")?),
+        }
+    }
+}
+
+fn run(lease: &ProcessLease, command: Command) -> Result<i32> {
+    exit_code(
+        lease
+            .spawn(command)?
+            .wait()
+            .context("wait for Cargo publication")?,
+    )
+}
+
+fn clean(root: PathBuf, command: Command) -> Result<i32> {
+    let mut lease = ProcessLease::open_publication(root)?;
+    // The pending build was never published. Let Cargo clean the last
+    // committed generation, including its independent nested build tree.
+    // Dry-run and metadata queries never enter this mutating operation.
+    Generation::at(&lease.path).recover()?;
+    let result = run(&lease, command);
+    // If the caller-owned target contains the complete retention scope,
+    // a full Cargo clean removes the scope and its lock inode together.
+    // The caller must not concurrently clean/recreate that shared target.
+    if lease.path.try_exists()? {
+        lease.wait_for_descendants()?;
+    }
+    result
+}
+
+fn execute(root: PathBuf, command: Command) -> Result<i32> {
     let mut lease = ProcessLease::open_publication(root)?;
     let generation = Generation::begin(&lease.path)?;
-    let result = lease
-        .spawn(command)
-        .and_then(|mut child| exit_code(child.wait().context("wait for Cargo publication")?));
+    let result = run(&lease, command);
     // Do not rotate or reclaim any path while a surviving descendant
     // still owns it, including on an unsuccessful Cargo invocation.
     lease.wait_for_descendants()?;

@@ -278,34 +278,6 @@ fn target_root_from_out_dir(
     target_root_from_out_dir_path(&env_value(env, "OUT_DIR")?, target)
 }
 
-/// A managed outer Cargo selects its actual build directory with CLI config
-/// while recursive stock Cargo inherits a sibling workspace template. Treat
-/// the sibling as an independent coordinate, not part of the checkout hash.
-fn nested_cargo_root(build: &Path, template: &Path) -> Option<PathBuf> {
-    if template.file_name()? != "{workspace-path-hash}" {
-        return None;
-    }
-    let nested = template.parent()?;
-    if nested.file_name()? != "nested" {
-        return None;
-    }
-    let transaction = nested.parent()?;
-    let actual = if build.file_name()? == "primary" {
-        build.parent()?
-    } else {
-        let hash = |part: &OsStr| {
-            let bytes = part.as_encoded_bytes();
-            !bytes.is_empty() && bytes.iter().all(u8::is_ascii_hexdigit)
-        };
-        let parent = build.parent()?;
-        if !hash(build.file_name()?) || !hash(parent.file_name()?) {
-            return None;
-        }
-        parent.parent()?
-    };
-    (actual == transaction).then(|| nested.to_path_buf())
-}
-
 fn target_root_from_output_dir(output_dir: &Path, target: Option<&OsStr>) -> Option<PathBuf> {
     // --out-dir is not restricted to Cargo's OUT_DIR shape: it can be
     // deps/, examples/, a cross-target directory, or the build-script tree.
@@ -500,9 +472,6 @@ impl CanonicalRustPaths {
         // compiler outputs and generated OUT_DIR inputs live in a separate
         // per-invocation build-dir. Mapping only target_directory makes those
         // compiler inputs unstable or rejects them outright.
-        let nested_root = actual_build_root
-            .as_ref()
-            .and_then(|root| nested_cargo_root(root, &env_value(env, "CARGO_BUILD_BUILD_DIR")?));
         // An explicitly separate build-dir can be below the final target.
         // Its physical directory spelling is not an output identity.
         let intermediate_root = actual_build_root.filter(|root| root != &target_root);
@@ -513,9 +482,6 @@ impl CanonicalRustPaths {
         let mut roots = vec![RootMapping::new(&target_root, "/target")];
         if let Some(root) = intermediate_root.as_ref() {
             roots.push(RootMapping::new(root, "/intermediate"));
-        }
-        if let Some(root) = nested_root.as_ref() {
-            roots.push(RootMapping::new(root, "/cargo-nested"));
         }
         roots.push(RootMapping::new(&build_root, "/build"));
         if let Some(ref cargo_home) = cargo_home {
@@ -1242,10 +1208,9 @@ mod tests {
             target.join(".sccache-retained/target-hash/workspace-hash/current"),
             temp.path().join("outside/another-workspace/current"),
         ] {
-            let primary = transaction.join("primary");
-            let output = primary.join("debug/deps");
+            let output = transaction.join("debug/deps");
             std::fs::create_dir_all(&output)?;
-            std::fs::write(primary.join("CACHEDIR.TAG"), b"")?;
+            std::fs::write(transaction.join("CACHEDIR.TAG"), b"")?;
             let nested = transaction.join("nested/{workspace-path-hash}");
             let key = OsString::from("CARGO_BUILD_BUILD_DIR");
             let env = vec![
@@ -1267,7 +1232,7 @@ mod tests {
             );
             assert_eq!(
                 paths.env_value_to_canonical(&key, nested.as_os_str()),
-                "/cargo-nested/{workspace-path-hash}"
+                "/intermediate/nested/{workspace-path-hash}"
             );
             let preserved = paths.env_to_canonical_preserving(&env, &HashSet::from([key]));
             assert_eq!(env_value(&preserved, "CARGO_BUILD_BUILD_DIR"), Some(nested));

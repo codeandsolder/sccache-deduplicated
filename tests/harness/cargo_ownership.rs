@@ -363,6 +363,34 @@ fn retained_cargo_execution_owns_final_target_and_fingerprints() -> Result<()> {
     Ok(())
 }
 
+/// Equal source bytes at different publication coordinates must still use
+/// the same distributed compiler result, including a build-dir inside target.
+fn verify_relocated_publication(fixture: &Fixture<'_>) -> Result<()> {
+    let second = fixture.root.join("b");
+    fs::copy(
+        fixture.workspace.join("src/main.rs"),
+        second.join("src/main.rs"),
+    )?;
+    fixture.build(&fixture.workspace, &["build", "--offline"], &fixture.public)?;
+    let before = fixture.service.stats()?;
+    let output = fixture
+        .command(&second, &["build", "--offline"], Some(&fixture.public))?
+        .env("CARGO_BUILD_BUILD_DIR", &fixture.public)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "relocated publication failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result = Command::new(Fixture::binary(&fixture.public)).output()?;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"a\n");
+    let after = fixture.service.stats()?;
+    assert_eq!(after.dist_compiles, before.dist_compiles);
+    assert!(after.cache_hits.all() > before.cache_hits.all());
+    Ok(())
+}
+
 /// A retained publication path must not make Cargo's mtime freshness the
 /// authority for a new build transaction.
 fn prepare_freshness_inputs(workspace: &Path) -> Result<()> {
@@ -449,6 +477,7 @@ fn retained_publication_revalidates_inputs_at_stable_coordinates() -> Result<()>
     let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let fixture = Fixture::new(&root, &service)?;
+    verify_relocated_publication(&fixture)?;
     prepare_freshness_inputs(&fixture.workspace)?;
     let inputs = fixture.workspace.join("inputs");
     let value = inputs.join("value");
