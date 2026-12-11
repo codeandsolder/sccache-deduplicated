@@ -355,12 +355,10 @@ impl Client {
         let mut retired = Vec::new();
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         sessions.retain(|_, session| {
-            if let Some(released) = session.expire_idle() {
+            session.expire_idle().map_or(true, |released| {
                 retired.push(released);
                 false
-            } else {
-                true
-            }
+            })
         });
         if let Some(session) = sessions.get(&(peer, lane)) {
             match session.acquire() {
