@@ -2,8 +2,8 @@
 //! the original action lease, so GC never observes a pin gap.
 use super::{
     Arc, BTreeMap, BlobRef, ContentId, Context, HashMap, Instant, Mutex, MutexGuard,
-    NativeLeaseRejected, NativeSessions, Phase, Publisher, Ready, RemoteResult, Result, Ticket,
-    anyhow, bail, ensure,
+    NativeLeaseRejected, NativeServiceBusy, NativeSessions, Phase, Publisher, Ready, RemoteResult,
+    Result, Ticket, anyhow, bail, ensure,
 };
 use bincode::Options as _;
 use std::collections::BTreeSet;
@@ -69,6 +69,7 @@ enum RetainedObject {
 }
 
 struct Group {
+    claimed: bool,
     owner: crate::PeerId,
     expires: Instant,
     metadata_bytes: u64,
@@ -90,6 +91,11 @@ impl RetentionGroups {
 
     pub(super) fn count(&self) -> Result<usize> {
         Ok(self.lock()?.groups.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn indexed_count(&self) -> Result<usize> {
+        Ok(self.lock()?.by_owner.values().map(BTreeSet::len).sum())
     }
 
     pub(super) fn reap(&self, now: Instant) -> Result<usize> {
@@ -156,6 +162,7 @@ impl Group {
             NativeLeaseRejected::Expired
         );
         self.expires = deadline;
+        self.claimed = true;
         Ok(())
     }
 
@@ -316,9 +323,14 @@ impl NativeSessions {
     /// Returns an error if the retention group limit is exhausted.
     pub fn open_retention(&self, owner: crate::PeerId) -> Result<Ticket> {
         let mut groups = self.retained.lock()?;
+        if groups.groups.len() >= self.limits.max_sessions {
+            drop(groups);
+            self.retained.reap(Instant::now())?;
+            groups = self.retained.lock()?;
+        }
         ensure!(
             groups.groups.len() < self.limits.max_sessions,
-            "native retention group capacity exceeded"
+            NativeServiceBusy
         );
         let ticket = loop {
             let ticket = Ticket(rand::random());
@@ -329,6 +341,7 @@ impl NativeSessions {
         groups.insert(
             ticket,
             Group {
+                claimed: false,
                 owner,
                 expires: self.deadline(),
                 metadata_bytes: 0,
@@ -525,6 +538,27 @@ impl NativeSessions {
         })
     }
 
+    /// Roll back an abandoned open reply only while the group is unclaimed.
+    /// A renewal or any successful authorized use transfers ownership.
+    /// # Errors
+    /// Another owner supplied the ticket or the registry is unavailable.
+    pub fn abandon_retention(&self, ticket: Ticket, owner: PeerId) -> Result<bool> {
+        let removed = {
+            let mut state = self.retained.lock()?;
+            let Some(group) = state.groups.get(&ticket) else {
+                return Ok(false);
+            };
+            ensure!(group.owner == owner, NativeLeaseRejected::Unauthorized);
+            if group.claimed {
+                return Ok(false);
+            }
+            state.remove(&ticket)
+        };
+        let released = removed.is_some();
+        drop(removed);
+        Ok(released)
+    }
+
     /// Close a group, releasing all its content pins outside the registry lock.
     /// # Errors
     /// Returns an error for an unauthorized group or invalid registry.
@@ -534,11 +568,8 @@ impl NativeSessions {
             let current = groups
                 .groups
                 .get(&group)
-                .context("unknown native retention group")?;
-            ensure!(
-                current.owner == owner,
-                "native retention group belongs to another peer"
-            );
+                .ok_or(NativeLeaseRejected::Expired)?;
+            ensure!(current.owner == owner, NativeLeaseRejected::Unauthorized);
             groups.remove(&group)
         };
         drop(removed);

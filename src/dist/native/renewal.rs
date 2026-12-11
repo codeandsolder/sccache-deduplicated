@@ -181,7 +181,10 @@ impl Drop for Renewal {
 }
 
 fn retryable_renewal_error(error: &anyhow::Error) -> bool {
-    NativeFailure::classify(error).replayable_control()
+    // Renewal identifies an existing lease, never creates a new one.
+    // After receiver restart its definitive expiry can be observed safely.
+    error.is::<sccache_cluster_identity::mesh::ReliableSessionLost>()
+        || NativeFailure::classify(error).replayable_control()
 }
 
 async fn renewal_loop<F, Fut>(interval: Duration, timeout: Duration, renew: F) -> Result<()>

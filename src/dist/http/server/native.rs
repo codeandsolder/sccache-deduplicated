@@ -37,14 +37,15 @@ use crate::{
     },
     config::scheduler::NativeCacheConfig,
     dist::native::{
-        BlobSourceRequest, CloseRequest, CommitRequest, InputPrefetchRequest, ManifestRequest,
-        OpenTreeRequest, PackageAcquisition, PackageDiscoverRequest, PackageLocator,
-        PackagePinRequest, PackageUpstreams, RetainRequest, ScheduleRequest, StatusRequest, codec,
+        BlobSourceRequest, CommitRequest, InputPrefetchRequest, ManifestRequest, OpenTreeRequest,
+        PackageAcquisition, PackageDiscoverRequest, PackageLocator, PackagePinRequest,
+        PackageUpstreams, RetainRequest, ScheduleRequest, StatusRequest, codec,
         ingress::{receive_blob, receive_package},
     },
 };
 
 pub(super) mod lease_control;
+mod lifecycle_control;
 mod maintenance;
 mod network;
 pub(super) use maintenance::MaintenanceGate;
@@ -462,7 +463,7 @@ where
     let sessions = Arc::new(NativeSessions::new(results, tree_transport, limits)?);
     let gate = MaintenanceGate::for_scheduler(Arc::clone(&sessions), Arc::clone(&scheduler));
     let observe_result: Arc<ResultObserver<'static>> = Arc::new(observe_result);
-    let watch_registrations = register_native_watches(&tls, &sessions, &observe_result)?;
+    let watch_registrations = register_native_watches(&tls, &sessions, &observe_result, &gate)?;
     let source_plan: Arc<SourcePlanner<'static>> = Arc::new(source_plan);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
@@ -535,7 +536,7 @@ where
 
 fn spawn_native_listener(
     server: Listener,
-    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 7],
+    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 9],
 ) -> Result<()> {
     thread::Builder::new()
         .name("native-cache-http".into())
@@ -552,7 +553,8 @@ fn register_native_watches(
     tls: &ClusterListener,
     sessions: &Arc<NativeSessions>,
     observe: &Arc<ResultObserver<'static>>,
-) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 7]> {
+    gate: &Arc<MaintenanceGate>,
+) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 9]> {
     Ok([
         register_publication_watch(tls, sessions)?,
         register_input_watch(tls, sessions)?,
@@ -561,6 +563,8 @@ fn register_native_watches(
         register_delegation_watch(tls, sessions)?,
         register_admission_watch(tls, sessions)?,
         lease_control::register(tls, sessions, observe)?,
+        lifecycle_control::register_reservation(tls, sessions, gate)?,
+        lifecycle_control::register_action(tls, sessions, gate, observe)?,
     ])
 }
 
@@ -803,12 +807,10 @@ fn spawn_maintenance(
 /// operations get access to reserved metadata, dispatch or control capacity.
 fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     match operation.as_str() {
-        "fail" | "retain_close" | "close" | "inputs_staged" | "input_unavailable"
-        | "input_received" | "admission_cancel" => AdmissionClass::Control,
-        "admission_open" | "admit" | "status" | "poll_input" | "input_prefetch" | "retain_open"
-        | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer" | "tree_open"
-        | "package_discover" | "package_pin" | "package_workers" | "trace_live" | "begin"
-        | "link_request" | "link_supply" | "link_begin" => AdmissionClass::Metadata,
+        "admit" | "status" | "poll_input" | "input_prefetch" | "retain_add" | "blob_sources"
+        | "retain_sources" | "tree_offer" | "tree_open" | "package_discover" | "package_pin"
+        | "package_workers" | "trace_live" | "begin" | "link_request" | "link_supply"
+        | "link_begin" => AdmissionClass::Metadata,
         _ => AdmissionClass::Bulk,
     }
 }
@@ -885,13 +887,7 @@ where
             path_route(
                 MethodFilter::POST,
                 native_admission_class,
-                move |_, path: &(String, String)| {
-                    Some(if native_admission_class(path) == AdmissionClass::Control {
-                        metadata_limit.min(SMALL_CONTROL_BODY_LIMIT)
-                    } else {
-                        metadata_limit
-                    })
-                },
+                move |_, _| Some(metadata_limit),
                 |handler: &F, request, (role, operation): (String, String)| {
                     handler(request, &role, &operation)
                 },
@@ -2141,10 +2137,6 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "single exhaustive protocol dispatch preserves the operation-level authorization checks alongside each wire decoder"
-)]
 fn dispatch(
     request: &Request,
     services: NativeServices<'_>,
@@ -2158,14 +2150,6 @@ fn dispatch(
         source_plan,
     } = services;
     match operation {
-        "admission_open" if publisher == Publisher::Client => {
-            let (): () = metadata(request, limit)?;
-            encode(&sessions.open_admission(request.id())?, limit)
-        }
-        "admission_cancel" if publisher == Publisher::Client => {
-            sessions.cancel_admission(metadata(request, limit)?, request.id())?;
-            encode(&(), limit)
-        }
         "package_workers" if publisher == Publisher::Client => encode(&sessions.workers()?, limit),
         "trace_live" if publisher == Publisher::Client => {
             sessions.report_live_traces(request.id(), metadata(request, limit.min(512 * 1024))?)?;
@@ -2174,11 +2158,6 @@ fn dispatch(
         "input_prefetch" if matches!(publisher, Publisher::Worker { .. }) => {
             let InputPrefetchRequest { ticket, missing } = metadata(request, limit)?;
             sessions.request_inputs(ticket, publisher, missing)?;
-            encode(&(), limit)
-        }
-        "input_received" if matches!(publisher, Publisher::Worker { .. }) => {
-            let (ticket, blob) = metadata(request, limit)?;
-            sessions.input_received(ticket, publisher, blob)?;
             encode(&(), limit)
         }
         "link_request" if matches!(publisher, Publisher::Worker { .. }) => {
@@ -2195,67 +2174,10 @@ fn dispatch(
             sessions.link_begin(ticket, publisher, manifest)?;
             encode(&(), limit)
         }
-        "inputs_staged" if matches!(publisher, Publisher::Worker { .. }) => {
-            sessions.inputs_staged(metadata(request, limit)?, publisher)?;
-            if let Publisher::Worker { peer, job } = publisher {
-                observe_result(
-                    peer,
-                    crate::dist::JobId(job),
-                    crate::dist::NativeLifecycleEvent::InputsStaged,
-                );
-            }
-            encode(&(), limit)
-        }
-        "input_unavailable" if publisher == Publisher::Client => {
-            let (ticket, demand) = metadata(request, limit)?;
-            sessions.input_unavailable(ticket, request.id(), demand)?;
-            encode(&(), limit)
-        }
         "status" if publisher == Publisher::Client => {
             let StatusRequest { ticket, preview } = metadata(request, limit)?;
             sessions.check_action_origin(ticket, request.id())?;
             encode(&sessions.status_with_preview(ticket, preview)?, limit)
-        }
-        "close" => {
-            let CloseRequest { ticket, delivery } = metadata(request, limit)?;
-            if publisher == Publisher::Client {
-                sessions.check_action_origin(ticket, request.id())?;
-            }
-            if publisher == Publisher::Client
-                && let Some(delivery) = delivery
-            {
-                match sessions.record_client_delivery(ticket, request.id(), delivery) {
-                    Ok(Some(receipt)) => {
-                        observe_result(
-                            receipt.worker,
-                            crate::dist::JobId(receipt.job),
-                            crate::dist::NativeLifecycleEvent::Delivered(receipt),
-                        );
-                        trace!(target: "native_placement_replay", "{}", serde_json::json!({
-                            "kind": "delivered", "job": receipt.job, "worker": receipt.worker,
-                            "requester": receipt.requester,
-                            "actual_client_completion_seconds": receipt.elapsed.as_secs_f64(),
-                            "staging_nanoseconds": receipt.observation.staging_nanoseconds,
-                            "selected_bytes": receipt.observation.selected_bytes,
-                            "direct_bytes": receipt.observation.direct_bytes,
-                            "local_bytes": receipt.observation.local_bytes,
-                            "unique_blobs": receipt.observation.unique_blobs,
-                        }));
-                    }
-                    Ok(None) => {}
-                    Err(error) => debug!("native delivery observation rejected: {error:#}"),
-                }
-            }
-            sessions.close(ticket, publisher)?;
-            encode(&(), limit)
-        }
-        "retain_open" if publisher == Publisher::Client => {
-            let (): () = metadata(request, limit)?;
-            encode(&sessions.open_retention(request.id())?, limit)
-        }
-        "retain_close" if publisher == Publisher::Client => {
-            sessions.close_retention(metadata(request, limit)?, request.id())?;
-            encode(&(), limit)
         }
         "blob_sources" | "retain_sources" => {
             let BlobSourceRequest { ticket, blobs } = metadata(request, limit)?;
@@ -2299,14 +2221,6 @@ fn dispatch(
                     crate::dist::NativeLifecycleEvent::Negotiated,
                 );
             }
-            encode(&(), limit)
-        }
-        "fail" => {
-            let ticket = metadata(request, limit)?;
-            if publisher == Publisher::Client {
-                sessions.check_action_origin(ticket, request.id())?;
-            }
-            sessions.fail(ticket, publisher)?;
             encode(&(), limit)
         }
         _ => Ok(StatusCode::NOT_FOUND.into_response()),

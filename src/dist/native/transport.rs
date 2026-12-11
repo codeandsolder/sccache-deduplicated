@@ -176,25 +176,40 @@ impl RouteAttempts {
     }
 }
 
+// Explicit capacity refusals are safe to retry; preserve the typed wire
+// failure for lease classification and the common local busy marker.
+fn control_failure(error: crate::build_runtime::wire::LeaseRenewalFailure) -> anyhow::Error {
+    use crate::build_runtime::{NativeServiceBusy, wire::LeaseRenewalFailure};
+    if error == LeaseRenewalFailure::Busy {
+        anyhow::Error::from(error).context(NativeServiceBusy)
+    } else {
+        error.into()
+    }
+}
+
 impl NativeCacheClient {
     /// Route discovery is advisory. Return a verified snapshot immediately,
     /// then refresh it independently of the caller's RPC or transfer budget.
     pub(super) fn cache_routes(&self) -> RouteSet {
+        use sccache_peer_identity::Role;
+        let peer = self.peer.scheduler_id();
         let fallback = || RouteSet::new(self.address, []);
         if self.routes.roster_routes().is_some() {
-            return self
-                .routes
-                .advertised_routes(
-                    self.peer.scheduler_id(),
-                    sccache_cluster_identity::Role::Scheduler,
-                )
-                .map_or_else(fallback, |routes| {
-                    RouteSet::new(self.address, routes.iter())
-                });
+            let advertised = self.routes.advertised_routes(peer, Role::Scheduler);
+            let verified = advertised.is_some();
+            let routes = advertised.map_or_else(fallback, |routes| {
+                RouteSet::new(self.address, routes.iter())
+            });
+            self.routes
+                .update_demand(peer, Role::Scheduler, &routes, verified);
+            return routes;
         }
         let (routes, attempt) = {
             let Ok(mut cached) = self.candidates.lock() else {
-                return fallback();
+                let routes = fallback();
+                self.routes
+                    .update_demand(peer, Role::Scheduler, &routes, false);
+                return routes;
             };
             let now = Instant::now();
             let attempt = cached.claim(now).then(|| {
@@ -202,7 +217,13 @@ impl NativeCacheClient {
                 cached.pending = Some(pending);
                 (now, completion)
             });
-            let routes = cached.usable_routes(now).cloned().unwrap_or_else(fallback);
+            let advertised = cached.usable_routes(now);
+            let routes = advertised.cloned().unwrap_or_else(fallback);
+            // Publish while holding the discovery state lock: a concurrent
+            // refresh cannot publish a newer snapshot and then be overwritten
+            // by this older read. Missing discovery only seeds an empty demand.
+            self.routes
+                .update_demand(peer, Role::Scheduler, &routes, advertised.is_some());
             (routes, attempt)
         };
         if let Some((attempt, completion)) = attempt
@@ -259,7 +280,12 @@ impl NativeCacheClient {
             };
             let now = Instant::now();
             cached.finish(attempt, now, fetched);
-            cached.usable_routes(now).cloned()
+            let routes = cached.usable_routes(now).cloned();
+            if let Some(routes) = &routes {
+                self.routes
+                    .update_demand(self.peer.scheduler_id(), Role::Scheduler, routes, true);
+            }
+            routes
         };
         if let Some(routes) = routes {
             self.routes
@@ -637,6 +663,68 @@ impl NativeCacheClient {
         .await
     }
 
+    /// A bounded unary lifecycle operation is one logical exchange across
+    /// all authenticated scheduler paths, not a series of HTTP mutations.
+    pub(super) async fn reliable_scheduler_control<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        method: u16,
+        value: &T,
+        timeout: Duration,
+    ) -> Result<R> {
+        use sccache_cluster_identity::{
+            Role,
+            mesh::{decode, encode},
+        };
+        let timeout = self.action_timeout(timeout.min(self.timeout))?;
+        self.action_wait(async {
+            let peer = self.peer.scheduler_id();
+            // Register the shared demand before reading the discovery state.
+            // Every subsequent successful refresh publishes to this demand.
+            let _demand = self.routes.demand(peer, Role::Scheduler, None)?;
+            self.cache_routes();
+            let reply = self
+                .routes
+                .reliable_control(peer, Role::Scheduler, None, method, encode(value)?, timeout)
+                .await?;
+            decode(&reply)
+        })
+        .await
+    }
+
+    pub(in crate::dist) async fn reservation_control(
+        &self,
+        request: crate::build_runtime::wire::ReservationControl,
+        timeout: Duration,
+    ) -> Result<Option<crate::build_runtime::wire::Ticket>> {
+        use crate::build_runtime::wire::{LeaseRenewalFailure, MESH_RESERVATION_CONTROL};
+        let reply: std::result::Result<_, LeaseRenewalFailure> = self
+            .reliable_scheduler_control(MESH_RESERVATION_CONTROL, &request, timeout)
+            .await?;
+        reply.map_err(control_failure)
+    }
+
+    pub(super) async fn lifecycle_control(
+        &self,
+        operation: crate::build_runtime::wire::ActionLifecycle,
+        timeout: Duration,
+    ) -> Result<()> {
+        use crate::build_runtime::wire::{
+            ActionLifecycleRequest, LeaseRenewalFailure, MESH_ACTION_LIFECYCLE,
+        };
+        let job = match self.role {
+            ActionRole::Client => None,
+            ActionRole::Worker(job) => Some(job.0),
+        };
+        let request = ActionLifecycleRequest { job, operation };
+        self.reliable_scheduler_control::<_, std::result::Result<(), LeaseRenewalFailure>>(
+            MESH_ACTION_LIFECYCLE,
+            &request,
+            timeout,
+        )
+        .await?
+        .map_err(control_failure)
+    }
+
     pub(super) const fn action_renewal_request(
         &self,
         ticket: crate::build_runtime::wire::Ticket,
@@ -661,25 +749,9 @@ impl NativeCacheClient {
         timeout: Duration,
     ) -> Result<crate::build_runtime::wire::LeaseRenewal> {
         use crate::build_runtime::wire::{LeaseRenewal, LeaseRenewalFailure, MESH_RENEW_LEASE};
-        use sccache_cluster_identity::mesh::{decode, encode};
-        let deadline = RequestDeadline::new(self.action_timeout(timeout.min(self.timeout))?)?;
-        self.action_wait(deadline.run(async {
-            let link = self
-                .routes
-                .mesh_link(
-                    self.peer.scheduler_id(),
-                    sccache_cluster_identity::Role::Scheduler,
-                    &self.cache_routes(),
-                )
-                .await
-                .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))?;
-            let reply = link
-                .call_control(MESH_RENEW_LEASE, encode(&request)?)
-                .await?;
-            decode::<std::result::Result<LeaseRenewal, LeaseRenewalFailure>>(&reply)?
-                .map_err(Into::into)
-        }))
-        .await
+        self.reliable_scheduler_control::<_, std::result::Result<LeaseRenewal, LeaseRenewalFailure>>(
+            MESH_RENEW_LEASE, &request, timeout,
+        ).await?.map_err(Into::into)
     }
 
     pub(super) async fn control_with_timeout_async<T: Serialize + Sync, R: DeserializeOwned>(
@@ -905,6 +977,24 @@ mod tests {
         tokio_util::task::AbortOnDropHandle<()>,
         tokio::net::TcpSocket,
     )> {
+        discovery_fixture_with_services(root, release, extra, |_| Ok(Vec::new())).await
+    }
+
+    #[cfg(feature = "dist-server")]
+    async fn discovery_fixture_with_services(
+        root: &std::path::Path,
+        release: std::sync::Arc<tokio::sync::Notify>,
+        extra: axum::Router,
+        register: impl FnOnce(
+            &std::sync::Arc<sccache_cluster_identity::mesh::Mesh>,
+        )
+            -> Result<Vec<sccache_cluster_identity::mesh::ServiceRegistration>>,
+    ) -> Result<(
+        NativeCacheClient,
+        RouteSet,
+        tokio_util::task::AbortOnDropHandle<()>,
+        tokio::net::TcpSocket,
+    )> {
         use sccache_cluster_identity::{
             ClusterCa, ClusterListener, EnrollmentAuthority, Identity, PeerConfig, PeerCredentials,
             Registry, Role, SchedulerEnrollment, TlsCredentials,
@@ -961,7 +1051,17 @@ mod tests {
                 )
                 .merge(extra),
         )?;
+        let reliable = tls.mesh().register_reliable(
+            20_000,
+            sccache_cluster_identity::mesh::ReliablePolicy::control(),
+            |_, body| async move {
+                sccache_cluster_identity::mesh::decode::<()>(&body)?;
+                sccache_cluster_identity::mesh::encode(&7_u8)
+            },
+        )?;
+        let services = register(tls.mesh())?;
         let server = crate::util::spawn(async move {
+            let _reliable = (reliable, services);
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
@@ -1015,6 +1115,25 @@ mod tests {
         // the in-flight advertisement, then use an untried authenticated path.
         let (reply, ()) = tokio::join!(biased;
             client.control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5)),
+            async { release.notify_one(); },
+        );
+        assert_eq!(reply?, 7);
+        assert_eq!(client.cache_routes(), advertised);
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn reliable_control_dials_alternate_discovered_during_the_call() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (client, advertised, _server, _unavailable) =
+            discovery_fixture(directory.path(), release.clone(), axum::Router::new()).await?;
+        // The configured data endpoint is deliberately unreachable. An
+        // advisory refresh publishes a verified alternative to the outstanding
+        // logical call, which must dial it without requiring a second RPC.
+        let (reply, ()) = tokio::join!(biased;
+            client.reliable_scheduler_control::<_, u8>(20_000, &(), Duration::from_secs(5)),
             async { release.notify_one(); },
         );
         assert_eq!(reply?, 7);
@@ -1197,21 +1316,37 @@ mod tests {
     #[cfg(all(feature = "dist-server", target_os = "linux", feature = "native-store"))]
     #[tokio::test]
     async fn cancelled_tree_owner_closes_ticket_over_authenticated_transport() -> Result<()> {
+        use crate::build_runtime::wire::{
+            ActionLifecycle, ActionLifecycleRequest, LeaseRenewalFailure, MESH_ACTION_LIFECYCLE,
+        };
+        use sccache_cluster_identity::mesh::{ReliablePolicy, decode, encode};
         let directory = tempfile::tempdir()?;
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
         let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let routes = axum::Router::new().route(
-            "/api/v5/native/client/close",
-            axum::routing::post(move |body: bytes::Bytes| {
-                let sent = sent.clone();
-                async move {
-                    let _ = sent.send(body);
-                    Vec::<u8>::new()
-                }
-            }),
-        );
-        let (client, _, _server, _unavailable) =
-            discovery_fixture(directory.path(), release.clone(), routes).await?;
+        let (client, _, _server, _unavailable) = discovery_fixture_with_services(
+            directory.path(),
+            release.clone(),
+            axum::Router::new(),
+            |mesh| {
+                Ok(vec![mesh.register_reliable(
+                    MESH_ACTION_LIFECYCLE,
+                    ReliablePolicy::control(),
+                    move |peer, body| {
+                        let sent = sent.clone();
+                        async move {
+                            let request: ActionLifecycleRequest = decode(&body)?;
+                            ensure!(
+                                peer.role == sccache_cluster_identity::Role::Node,
+                                "node required"
+                            );
+                            sent.send(request)?;
+                            encode(&Ok::<(), LeaseRenewalFailure>(()))
+                        }
+                    },
+                )?])
+            },
+        )
+        .await?;
         release.notify_one();
         client
             .control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5))
@@ -1225,9 +1360,84 @@ mod tests {
         let body = tokio::time::timeout(Duration::from_secs(5), seen.recv())
             .await?
             .context("cancelled tree ticket was not closed")?;
-        let request: super::super::CloseRequest = codec().deserialize(&body)?;
-        assert_eq!(request.ticket, ticket);
-        assert!(request.delivery.is_none());
+        assert_eq!(body.job, None);
+        assert!(
+            matches!(body.operation, ActionLifecycle::Close { ticket: closed, delivery: None } if closed == ticket)
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn lifecycle_retries_explicit_capacity_not_uncertain_application_failure() -> Result<()> {
+        use crate::build_runtime::wire::{
+            ActionLifecycle, ActionLifecycleRequest, LeaseRenewalFailure, MESH_ACTION_LIFECYCLE,
+            Ticket,
+        };
+        use sccache_cluster_identity::mesh::{ReliablePolicy, decode, encode};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let directory = tempfile::tempdir()?;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let ticket = Ticket([7; 32]);
+        let (client, _, _server, _unavailable) = discovery_fixture_with_services(
+            directory.path(),
+            Arc::clone(&release),
+            axum::Router::new(),
+            |mesh| {
+                let attempts = Arc::clone(&attempts);
+                Ok(vec![mesh.register_reliable(
+                    MESH_ACTION_LIFECYCLE,
+                    ReliablePolicy::control(),
+                    move |_, body| {
+                        let attempts = Arc::clone(&attempts);
+                        async move {
+                            let request: ActionLifecycleRequest = decode(&body)?;
+                            let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                            let result = match request.operation {
+                                ActionLifecycle::Fail(actual) if actual == ticket => {
+                                    if attempt == 0 {
+                                        Err(LeaseRenewalFailure::Busy)
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                                ActionLifecycle::Close {
+                                    ticket: actual,
+                                    delivery: None,
+                                } if actual == ticket => Err(LeaseRenewalFailure::Unavailable),
+                                _ => anyhow::bail!("unexpected action lifecycle request"),
+                            };
+                            encode(&result)
+                        }
+                    },
+                )?])
+            },
+        )
+        .await?;
+        release.notify_one();
+        client
+            .lifecycle_until(ActionLifecycle::Fail(ticket), Duration::from_secs(5))
+            .await?;
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        let error = client
+            .lifecycle_until(
+                ActionLifecycle::Close {
+                    ticket,
+                    delivery: None,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<LeaseRenewalFailure>(),
+            Some(&LeaseRenewalFailure::Unavailable)
+        );
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
         Ok(())
     }
 
