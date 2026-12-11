@@ -2406,10 +2406,12 @@ fn capture_query_output(
     result
 }
 
-fn query_launch_evidence(
+fn query_observations<'a>(
     command: &Command,
+    private: &'a Path,
+    excluded: &BTreeSet<PathBuf>,
     mode: DiscoveryMode,
-) -> Result<(Option<ProbeWitness>, Option<launcher::InitialLauncher>)> {
+) -> Result<Observations<'a>> {
     let probe_witness = (mode == DiscoveryMode::Witness).then(|| {
         let mut witness = ProbeWitness::default();
         if let Some(cwd) = command.get_current_dir() {
@@ -2424,7 +2426,27 @@ fn query_launch_evidence(
     } else {
         None
     };
-    Ok((probe_witness, initial_launcher))
+    let excluded = excluded
+        .iter()
+        .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
+        .collect();
+    Ok(Observations {
+        #[cfg(feature = "mapping")]
+        runtime: None,
+        private,
+        excluded,
+        writable: BTreeSet::new(),
+        physical_metadata: BTreeMap::new(),
+        descriptor_origins: DescriptorOrigins::default(),
+        paths: DiscoveryPaths {
+            probe_witness,
+            ..DiscoveryPaths::default()
+        },
+        incomplete: None,
+        mode,
+        launcher_state: None,
+        initial_launcher,
+    })
 }
 
 fn query_on_tracer(
@@ -2447,11 +2469,7 @@ fn query_on_tracer(
         command.stdin(Stdio::piped());
     }
     let private = private.canonicalize()?;
-    let excluded = excluded
-        .iter()
-        .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
-        .collect();
-    let (probe_witness, initial_launcher) = query_launch_evidence(&command, mode)?;
+    let mut observations = query_observations(&command, &private, excluded, mode)?;
     #[cfg(feature = "mapping")]
     if mode.selects() {
         log::debug!(
@@ -2483,23 +2501,6 @@ fn query_on_tracer(
     drop(child.stdin.take());
     let stdout = child.stdout.take().context("missing discovery stdout")?;
     let stderr = child.stderr.take().context("missing discovery stderr")?;
-    let mut observations = Observations {
-        #[cfg(feature = "mapping")]
-        runtime: None,
-        private: &private,
-        excluded,
-        writable: BTreeSet::new(),
-        physical_metadata: BTreeMap::new(),
-        descriptor_origins: DescriptorOrigins::default(),
-        paths: DiscoveryPaths {
-            probe_witness,
-            ..DiscoveryPaths::default()
-        },
-        incomplete: None,
-        mode,
-        launcher_state: None,
-        initial_launcher,
-    };
     let output = std::thread::scope(|scope| -> Result<Output> {
         let broker = listener
             .map(|listener| {
