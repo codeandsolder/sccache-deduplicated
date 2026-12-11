@@ -211,12 +211,12 @@ impl TestOwnerTransport {
             .scheduler
             .mesh()?
             .call_reliable(
-                worker,
-                Role::Node,
+                (worker, Role::Node),
                 sccache_cluster_identity::mesh::Lane::Control,
                 method,
                 encode(&request)?,
                 Duration::from_secs(5),
+                None,
             )
             .await?;
         decode::<std::result::Result<R, LeaseRenewalFailure>>(&reply)?.map_err(Into::into)
@@ -1049,12 +1049,12 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
             let payload = encode(&WorkerLeaseControl::Release(group))?;
             let response = mesh
                 .call_reliable(
-                    worker,
-                    Role::Node,
+                    (worker, Role::Node),
                     sccache_cluster_identity::mesh::Lane::Control,
                     MESH_WORKER_OWNER_LEASE,
                     payload.clone(),
                     Duration::from_secs(5),
+                    None,
                 )
                 .await?;
             assert_eq!(
@@ -1063,12 +1063,12 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
             );
             let response = mesh
                 .call_reliable(
-                    worker,
-                    Role::Node,
+                    (worker, Role::Node),
                     sccache_cluster_identity::mesh::Lane::Control,
                     MESH_WORKER_TREE_LEASE,
                     payload,
                     Duration::from_secs(5),
+                    None,
                 )
                 .await?;
             assert_eq!(

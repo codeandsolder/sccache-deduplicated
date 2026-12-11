@@ -65,7 +65,7 @@ fn lost_cancellation_cannot_be_implicitly_acknowledged_by_window_advancement() -
     };
     for number in 0..WINDOW {
         assert_eq!(session.allocate()?, Some(number));
-        session.release(number, number != 0);
+        session.release(number, number != 0, None);
     }
     assert_eq!(session.allocate()?, None);
     let batch = session
@@ -100,8 +100,22 @@ async fn idle_retirement_cannot_race_a_call_waiting_for_session_open() -> Result
     drop(second);
     tokio::time::advance(idle_lifetime()).await;
     assert!(!original.alive());
-    assert!(original.acquire().is_none());
+    assert!(original.acquire().is_err());
     let replacement = client.session(peer, Lane::Control)?;
     assert!(!Arc::ptr_eq(&original, &replacement.0));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn unacknowledged_dispositions_keep_connectivity_until_session_expiry() -> Result<()> {
+    let session = SenderSession::new()?;
+    let owner = Arc::new(());
+    let observer = Arc::downgrade(&owner);
+    let number = session.allocate()?.context("sequence")?;
+    session.release(number, false, Some(owner));
+    assert!(observer.upgrade().is_some());
+    tokio::time::advance(idle_lifetime()).await;
+    assert!(!session.alive());
+    assert!(observer.upgrade().is_none());
     Ok(())
 }

@@ -1122,19 +1122,36 @@ mod tests {
     #[cfg(feature = "dist-server")]
     #[tokio::test]
     async fn reliable_control_dials_alternate_discovered_during_the_call() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        let (client, advertised, _server, _unavailable) =
-            discovery_fixture(directory.path(), release.clone(), axum::Router::new()).await?;
-        // The configured data endpoint is deliberately unreachable. An
-        // advisory refresh publishes a verified alternative to the outstanding
-        // logical call, which must dial it without requiring a second RPC.
-        let (reply, ()) = tokio::join!(biased;
-            client.reliable_scheduler_control::<_, u8>(20_000, &(), Duration::from_secs(5)),
-            async { release.notify_one(); },
-        );
-        assert_eq!(reply?, 7);
-        assert_eq!(client.cache_routes(), advertised);
+        use sccache_cluster_identity::Role;
+        for membership in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (client, advertised, _server, _unavailable) =
+                discovery_fixture(directory.path(), release.clone(), axum::Router::new()).await?;
+            let peer = client.peer.scheduler_id();
+            if membership {
+                client.routes.enable_roster_routes();
+            }
+            // The configured data endpoint is deliberately unreachable.
+            // Neither discovery source can publish before the logical call
+            // creates its demand. No subsequent call/cache read may be
+            // needed to discover the healthy alternate.
+            let (reply, ()) = tokio::join!(biased;
+                client.reliable_scheduler_control::<_, u8>(20_000, &(), Duration::from_secs(5)),
+                async {
+                    if membership {
+                        client.routes.update_roster_routes([((peer, Role::Scheduler), advertised.clone())].into());
+                        // A stale advisory snapshot must not overwrite
+                        // the newer authoritative membership routes.
+                        client.routes.update_demand(peer, Role::Scheduler, &RouteSet::new(advertised.primary, []), true);
+                    } else {
+                        release.notify_one();
+                    }
+                },
+            );
+            assert_eq!(reply?, 7);
+            assert_eq!(client.cache_routes(), advertised);
+        }
         Ok(())
     }
 
