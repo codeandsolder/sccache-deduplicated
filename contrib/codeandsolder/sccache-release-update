@@ -664,6 +664,109 @@ replace_peer_config() (
 )
 
 
+# Protocol 22 replaced separate worker/client enrollment with node identities.
+# Derive paths from candidate-validated configurations, not a second TOML parser.
+# Capture the registry only after the fleet-wide STOP barrier; the running
+# predecessor can still enroll or revoke peers during preparation.
+prepare_enrollment_migration() {
+    local snapshot=$1 role config directory kind
+    (( current_dist_protocol < 22 && dist_protocol >= 22 )) || return 0
+    [[ -n "$protocol_transition" && -n "$fleet_role" ]] || return 1
+    local -a roles=()
+    if systemctl is-active --quiet "$SCHEDULER_SERVICE"; then roles+=(scheduler); fi
+    if (( node_mode )); then
+        roles+=(node)
+    elif systemctl is-active --quiet "$LOCAL_SERVICE"; then
+        echo 'sccache-release-update: convert the submission daemon to a node before enrollment migration' >&2
+        return 1
+    elif systemctl is-active --quiet "$DIST_SERVICE"; then
+        roles+=(worker)
+    fi
+    install -d -m 0700 "$snapshot/enrollment"
+    for role in "${roles[@]}"; do
+        config="${staged_configs[$role]:-${peer_config_paths[$role]}}"
+        # Staged filenames have random extensions; use the validated copy
+        # rather than changing the candidate parser's expected config format.
+        if [[ -v 'staged_configs[$role]' ]]; then config="$snapshot/$role.conf.new"; fi
+        directory=$("$release_dir/sccache" --peer enrollment-directory --role "$role" --config "$config") || return
+        [[ "$directory" == /* && "$directory" != *$'\n'* && -d "$directory" ]] || return 1
+        directory=$(realpath -e -- "$directory") || return
+        [[ -f "$directory/key.pem" && ! -L "$directory/key.pem" ]] || return 1
+        if [[ "$role" == scheduler ]]; then
+            kind=registry
+            [[ -f "$directory/registry.bin" && ! -L "$directory/registry.bin" ]] || return 1
+        else
+            kind=leaf
+            [[ ! -L "$directory/leaf.der" && ( ! -e "$directory/leaf.der" || -f "$directory/leaf.der" ) ]] || return 1
+        fi
+        printf '%s\n' "$directory" | durable_text "$snapshot/enrollment/$kind-directory" || return
+    done
+}
+
+snapshot_enrollment() {
+    local snapshot="$1/enrollment" kind directory name
+    [[ -d "$snapshot" ]] || return 0
+    [[ -n "$protocol_transition" && $(<"$protocol_fence") == "$transaction" ]] || return 1
+    [[ ! -e "$snapshot/snapshot-ready" ]] || return 1
+    for kind in registry leaf; do
+        [[ -f "$snapshot/$kind-directory" ]] || continue
+        directory=$(<"$snapshot/$kind-directory")
+        if [[ "$kind" == registry ]]; then name=registry.bin; else name=leaf.der; fi
+        [[ ! -L "$directory/$name" ]] || return 1
+        if [[ -e "$directory/$name" ]]; then
+            [[ -f "$directory/$name" ]] || return 1
+            cp -a -- "$directory/$name" "$snapshot/$name" || return
+            sync "$snapshot/$name" || return
+        elif [[ "$kind" == registry ]]; then
+            return 1
+        fi
+    done
+    # Nothing live is modified before this durable marker. Recovery from a
+    # partial snapshot therefore never restores an incomplete preimage.
+    printf 'ready\n' | durable_text "$snapshot/snapshot-ready"
+}
+
+migrate_enrollment_snapshot() {
+    local snapshot="$1/enrollment" directory staged
+    [[ -d "$snapshot" ]] || return 0
+    snapshot_enrollment "$1" || return
+    if [[ -f "$snapshot/registry-directory" ]]; then
+        directory=$(<"$snapshot/registry-directory")
+        staged="$snapshot/candidate"
+        install -d -m 0700 "$staged" || return
+        cp -a -- "$snapshot/registry.bin" "$staged/registry.bin" || return
+        "$release_dir/sccache" --peer cluster-migrate-registry --directory "$staged" || return
+        # The migration ran as the updater, while the actual scheduler
+        # may be an unprivileged user. Preserve the predecessor's ownership.
+        chown --reference="$snapshot/registry.bin" "$staged/registry.bin" || return
+        chmod --reference="$snapshot/registry.bin" "$staged/registry.bin" || return
+        replace_peer_config "$staged/registry.bin" "$directory/registry.bin" || return
+    fi
+    if [[ -f "$snapshot/leaf-directory" ]]; then
+        directory=$(<"$snapshot/leaf-directory")
+        rm -f -- "$directory/leaf.der" || return
+        sync "$directory" || return
+    fi
+}
+
+restore_enrollment_snapshot() {
+    local snapshot="$1/enrollment" kind directory name
+    [[ -f "$snapshot/snapshot-ready" ]] || return 0
+    for kind in registry leaf; do
+        [[ -f "$snapshot/$kind-directory" ]] || continue
+        directory=$(<"$snapshot/$kind-directory")
+        if [[ "$kind" == registry ]]; then name=registry.bin; else name=leaf.der; fi
+        if [[ -f "$snapshot/$name" ]]; then
+            replace_peer_config "$snapshot/$name" "$directory/$name" || return
+        elif [[ "$kind" == leaf ]]; then
+            rm -f -- "$directory/$name" || return
+            sync "$directory" || return
+        else
+            return 1
+        fi
+    done
+}
+
 # Same-release topology recovery uses the same durable decision as binary
 # updates. Neither decision may restart the scheduler or replace its ELF.
 recover_node_topology() {
@@ -818,6 +921,7 @@ recover_participant() {
                 destination=${config_paths[$role]}
                 replace_peer_config "$snapshot/$role.conf" "$destination" || return 1
             done < <(jq -r '.configs[]' "$plan")
+            restore_enrollment_snapshot "$snapshot" || return 1
             # Embedded dashboard updates never modify the retired external
             # asset tree or symlink. Restoring the original scheduler config
             # and binary restores the original dashboard as well.
@@ -1673,6 +1777,9 @@ for role in "${prepared_configs[@]}"; do
     cp -aT -- "$backup_dir/$role.conf.new" "$temporary"
     sync "$temporary"
 done
+if [[ -n "$current_dist_protocol" ]]; then
+    prepare_enrollment_migration "$backup_dir"
+fi
 mkdir "$backup_dir/candidate-state"
 "$native_metadata" state-publish "$backup_dir/candidate-state" "$release_dir" "$tag" "$published_at" "$candidate_sha" "$rollout_epoch"
 if [[ -n "$fleet_role" ]]; then
@@ -1708,6 +1815,7 @@ if [[ -z "$protocol_transition" ]]; then
     fi
     interrupt_service "$LOCAL_SERVICE"
 fi
+migrate_enrollment_snapshot "$backup_dir"
 for role in "${prepared_configs[@]}"; do
     # Refuse to overwrite any concurrent operator edit.
     config_path="${peer_config_paths[$role]}"
