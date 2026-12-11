@@ -1331,6 +1331,10 @@ impl Receipt {
         }
     }
 
+    pub(super) fn path_permit(&self) -> Result<PathPermit> {
+        self.gate.acquire()
+    }
+
     pub(super) fn source_marker(&self, pid: Pid, ip: u64, args: [u64; 6]) -> Result<()> {
         // Do not touch tracee memory for an unqualified image.
         let data = self
