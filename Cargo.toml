@@ -103,7 +103,7 @@ toml = "1.0"
 typed-path = "0.13.0"
 url = { version = "2", optional = true }
 uuid = { version = "1.9", features = ["v4"] }
-walkdir = "2"
+walkdir = "3"
 # by default which pulls in an outdated failure version
 which = { version = "8", default-features = false, features = ["real-sys"] }
 zlib-rs-fast = { package = "zlib-rs", version = "0.6.8", optional = true, default-features = false, features = ["std"] }
