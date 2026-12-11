@@ -57,6 +57,8 @@ mod input_evidence;
 mod msvc;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod native;
+#[cfg(target_os = "linux")]
+mod native_query;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub mod preparation;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]

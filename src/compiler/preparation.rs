@@ -101,6 +101,10 @@ pub(super) fn probe_memo() -> Option<Arc<super::probe_memo::ProbeMemo>> {
         .flatten()
 }
 
+pub(super) fn is_active() -> bool {
+    ADMISSION.try_with(|_| ()).is_ok()
+}
+
 pub(super) fn with_discovery_control<T>(
     run: impl FnOnce(&crate::build_runtime::QueryControl<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
