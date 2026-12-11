@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
 
 static void marker(uint64_t op, const char *path) {
     unsigned long size = path ? strlen(path) : 0;
@@ -35,7 +36,25 @@ int main(void) {
     if (!read_source("/src/source.rs") || !read_source("/src/alias")) return 1;
     marker(0, 0);
     if (!read_source("/src/source.rs")) return 2;
+    struct stat st;
+    marker(2, "/src/probe.rs");
+    int probe = open("/src/probe.rs", O_RDONLY);
+    char byte;
+    if (probe < 0 || read(probe, &byte, 1) != 1 || byte != 'x') return 4;
+    marker(0, 0);
+    if (fstat(probe, &st) || st.st_size != 1 || close(probe)) return 5;
+    marker(2, "/src/named.rs");
+    if (!read_source("/src/named.rs")) return 6;
+    marker(0, 0);
+    if (stat("/src/named.rs", &st) || st.st_size != 1) return 7;
+    marker(2, "/src/plain.rs");
+    int plain = open("/src/plain.rs", O_RDONLY);
+    if (plain < 0 || fstat(plain, &st) || read(plain, &byte, 1) != 1 || close(plain)) return 8;
+    marker(0, 0);
     marker(4, "/src/source.rs");
+    marker(4, "/src/probe.rs");
+    marker(4, "/src/named.rs");
+    marker(4, "/src/plain.rs");
     marker(5, 0);
     int out = open("/out/nested/object", O_WRONLY | O_CREAT, 0600);
     if (out < 0 || write(out, "ok", 2) != 2 || close(out)) return 3;

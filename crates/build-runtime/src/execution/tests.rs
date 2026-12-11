@@ -3917,6 +3917,12 @@ fn source_loader_and_opaque_reads_of_same_inode_remain_distinct() -> Result<()> 
         TreePath::new(b"src/alias".to_vec())?,
         TreeEntry::Hardlink(TreePath::new(b"src/source.rs".to_vec())?),
     );
+    let input = manifest.entries[&TreePath::new(b"src/source.rs".to_vec())?].clone();
+    for name in [b"src/probe.rs".as_slice(), b"src/named.rs", b"src/plain.rs"] {
+        manifest
+            .entries
+            .insert(TreePath::new(name.to_vec())?, input.clone());
+    }
     let root = store.publish_tree(&manifest, Vec::new())?;
     let (mut spec, policy) =
         shell_output_fixture(dir.path(), root, ContentId::of(b"source provenance"), b"")?;
@@ -3989,6 +3995,7 @@ fn verify_source_roles(
         source: BTreeSet<BuildPath>,
         analyzed: BTreeSet<BuildPath>,
         opaque: BTreeSet<BuildPath>,
+        opaque_metadata: BTreeSet<BuildPath>,
     }
     impl CallerNamespace for Roles {
         fn used(&mut self, path: &BuildPath, content: bool) {
@@ -4003,6 +4010,9 @@ fn verify_source_roles(
             } else {
                 self.opaque.insert(path.clone());
             }
+        }
+        fn used_opaque_metadata(&mut self, path: &BuildPath) {
+            self.opaque_metadata.insert(path.clone());
         }
         fn discover(&mut self, _: &BuildPath) -> Result<CallerEntry> {
             Ok(CallerEntry::Absent)
@@ -4038,7 +4048,12 @@ fn verify_source_roles(
             .into_iter()
             .map(crate::runtime_receipt::ObservedPath::as_bytes)
             .collect::<Vec<_>>()),
-        qualified.then_some(vec![b"/src/source.rs".as_slice()])
+        qualified.then_some(vec![
+            b"/src/named.rs".as_slice(),
+            b"/src/plain.rs",
+            b"/src/probe.rs",
+            b"/src/source.rs"
+        ])
     );
     let mut caller = Roles::default();
     assert!(matches!(
@@ -4055,6 +4070,18 @@ fn verify_source_roles(
     assert!(caller.opaque.contains(&source));
     assert_eq!(caller.source.contains(&source), qualified);
     assert_eq!(caller.analyzed.contains(&source), qualified);
+    let probe = BuildPath::new(b"/src/probe.rs".to_vec())?;
+    let named = BuildPath::new(b"/src/named.rs".to_vec())?;
+    let plain = BuildPath::new(b"/src/plain.rs".to_vec())?;
+    assert!(caller.opaque_metadata.contains(&named));
+    if qualified {
+        assert!(caller.opaque_metadata.contains(&probe));
+        assert!(!caller.opaque_metadata.contains(&plain));
+        for path in [&probe, &named, &plain] {
+            assert!(caller.analyzed.contains(path));
+            assert!(!caller.opaque.contains(path));
+        }
+    }
     // Early receipts have not certified a completed compiler inventory.
     let mut prefix = receipt.clone();
     prefix

@@ -384,6 +384,7 @@ fn observes_worker_namespace_lookup_outcomes_and_directory_entries() -> Result<(
     assert!(!receipt.observations.iter().any(|entry| {
         match entry {
             RuntimeObservation::AnonymousFile { .. }
+            | RuntimeObservation::DescriptorMetadata { .. }
             | RuntimeObservation::AnalysisComplete
             | RuntimeObservation::CompilationComplete => false,
             RuntimeObservation::AnalyzedSource { path }

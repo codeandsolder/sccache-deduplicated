@@ -35,6 +35,10 @@ impl SourceScopes {
         Ok(())
     }
 
+    pub(super) const fn authorized(&self) -> bool {
+        self.driver.is_some()
+    }
+
     pub(super) const fn bind_primary(&mut self, pid: Pid) {
         if self.driver.is_some() && self.primary.is_none() {
             self.primary = Some(pid);

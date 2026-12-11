@@ -1742,6 +1742,39 @@ impl Receipt {
         })
     }
 
+    fn record_descriptor_metadata(&self, pid: Pid, pending: &Pending, call: &Call) -> Result<()> {
+        if !matches!(call.kind, CallKind::Lookup(LookupKind::Metadata { .. })) {
+            return Ok(());
+        }
+        let data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        if !data.source.authorized() || !data.retain_receipt {
+            return Ok(());
+        }
+        let fd = match pending.operation.path() {
+            PathArgument::Descriptor(fd) => fd,
+            PathArgument::Name { dir, .. } => dir,
+        };
+        if fd == libc::AT_FDCWD {
+            return Ok(());
+        }
+        let metadata = fs::metadata(format!("/proc/{pid}/fd/{fd}"))?;
+        let opened = data
+            .descriptors
+            .get(&(metadata.dev(), metadata.ino()))
+            .copied();
+        drop(data);
+        if let Some(opened) = opened {
+            self.record(RuntimeObservation::DescriptorMetadata {
+                opened,
+                source_access: call.source_access,
+            })?;
+        }
+        Ok(())
+    }
+
     fn normalize_metadata(&self, pid: Pid, pending: &Pending, call: &Call) -> Result<()> {
         let CallKind::Lookup(kind) = &call.kind else {
             return Ok(());
@@ -1838,6 +1871,9 @@ impl Receipt {
             .context("missing runtime syscall entry")?;
         if !failed {
             self.normalize_metadata(pid, &pending, &call)?;
+            if call.descriptor_only {
+                self.record_descriptor_metadata(pid, &pending, &call)?;
+            }
         }
         if call.descriptor_only || matches!(call.kind, CallKind::DirectorySeek(None)) {
             return Ok(());

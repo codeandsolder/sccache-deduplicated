@@ -142,6 +142,12 @@ pub enum RuntimeObservation {
     AnalysisComplete,
     /// The compiler returned success after completing code generation/linking.
     CompilationComplete,
+    /// Metadata observed through an existing inode, independent of its
+    /// current pathname or the scope in which it was originally opened.
+    DescriptorMetadata {
+        opened: u64,
+        source_access: Option<source_protocol::SourceAccess>,
+    },
     /// A file created without a pathname by a kernel file constructor.
     AnonymousFile { opened: u64 },
     Lookup {
@@ -226,6 +232,9 @@ impl RuntimeReceipt {
                 || !self.observations.iter().any(|entry| matches!(
                     entry,
                     RuntimeObservation::Lookup {
+                        source_access: Some(_),
+                        ..
+                    } | RuntimeObservation::DescriptorMetadata {
                         source_access: Some(_),
                         ..
                     } | RuntimeObservation::AnalyzedSource { .. }
@@ -339,6 +348,10 @@ impl RuntimeReceipt {
                 RuntimeObservation::AnalyzedSource { .. }
                 | RuntimeObservation::AnalysisComplete
                 | RuntimeObservation::CompilationComplete => {}
+                RuntimeObservation::DescriptorMetadata { opened, .. } => ensure!(
+                    descriptors.contains(opened),
+                    "metadata refers to an unobserved descriptor"
+                ),
                 RuntimeObservation::AnonymousFile { opened } => ensure!(
                     descriptors.insert(*opened),
                     "duplicate observed open identity"

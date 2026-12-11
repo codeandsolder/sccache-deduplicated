@@ -47,6 +47,13 @@ pub trait CallerNamespace {
         self.used(path, true);
     }
 
+    /// Explicit metadata consumption outside the compiler's source loader.
+    /// Unlike incidental component traversal this can expose file size,
+    /// timestamps or other attributes directly to native code.
+    fn used_opaque_metadata(&mut self, path: &BuildPath) {
+        self.used_metadata(path);
+    }
+
     /// Retain the verified negative witnesses for composing independent attempts.
     fn negative_witnesses(&mut self, _paths: &BTreeSet<BuildPath>) {}
 
@@ -87,6 +94,9 @@ impl<T: CallerNamespace + ?Sized> CallerNamespace for &mut T {
     }
     fn used_metadata(&mut self, path: &BuildPath) {
         (**self).used_metadata(path);
+    }
+    fn used_opaque_metadata(&mut self, path: &BuildPath) {
+        (**self).used_opaque_metadata(path);
     }
     fn negative_witnesses(&mut self, paths: &BTreeSet<BuildPath>) {
         (**self).negative_witnesses(paths);
@@ -523,6 +533,14 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         // An open may supply file bytes (including via a later mmap).
         // O_PATH and metadata/access probes can only consume inode
         // attributes. A failed exec can inspect the executable format.
+        if matches!(kind, LookupKind::Metadata { .. })
+            && matches!(outcome, LookupOutcome::Success { .. })
+            && (source_access.is_none() || self.analysis_complete)
+            && let NamespaceLookup::Present { object, .. } = observed
+            && let Some(origin) = &object.origin
+        {
+            self.caller.used_opaque_metadata(origin);
+        }
         let consumes_content = match kind {
             LookupKind::Open { flags, .. } => {
                 *flags & libc::O_PATH as u64 == 0
@@ -853,6 +871,20 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             }
             RuntimeObservation::AnalysisComplete => {
                 self.analysis_complete = true;
+                Ok(())
+            }
+            RuntimeObservation::DescriptorMetadata {
+                opened,
+                source_access,
+            } => {
+                let node = self.overlay.descriptor(*opened)?;
+                if let Some(origin) = &node.origin {
+                    if source_access.is_none() || self.analysis_complete {
+                        self.caller.used_opaque_metadata(origin);
+                    } else {
+                        self.caller.used_metadata(origin);
+                    }
+                }
                 Ok(())
             }
             RuntimeObservation::AnonymousFile { opened } => {

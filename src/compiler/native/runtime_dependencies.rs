@@ -300,6 +300,7 @@ struct Capture<'a> {
     analyzed_source_content: BTreeSet<BuildPath>,
     opaque_content: BTreeSet<BuildPath>,
     used_metadata: BTreeSet<BuildPath>,
+    opaque_metadata: BTreeSet<BuildPath>,
     used_topology: BTreeSet<BuildPath>,
     negative: BTreeSet<BuildPath>,
 }
@@ -394,6 +395,7 @@ impl<'a> Capture<'a> {
             analyzed_source_content: BTreeSet::new(),
             opaque_content: BTreeSet::new(),
             used_metadata: BTreeSet::new(),
+            opaque_metadata: BTreeSet::new(),
             used_topology: BTreeSet::new(),
             negative: BTreeSet::new(),
         }
@@ -646,6 +648,11 @@ impl CallerNamespace for Capture<'_> {
 
     fn used_metadata(&mut self, path: &BuildPath) {
         self.used_metadata.insert(path.clone());
+    }
+
+    fn used_opaque_metadata(&mut self, path: &BuildPath) {
+        self.used_metadata(path);
+        self.opaque_metadata.insert(path.clone());
     }
 
     fn negative_witnesses(&mut self, paths: &BTreeSet<BuildPath>) {
@@ -1224,7 +1231,7 @@ fn resolve_attempt(
     )?;
     if plan.spec.source_driver.is_some() {
         debug!(
-            "compiler source provenance: {} loader-only content names, {} dual-role content names, {} opaque content names, {} analyzed-only content names",
+            "compiler source provenance: {} loader-only content names, {} dual-role content names, {} opaque content names, {} analyzed-only content names, {} independently observed metadata names",
             capture
                 .compiler_source_content
                 .difference(&capture.opaque_content)
@@ -1237,7 +1244,8 @@ fn resolve_attempt(
             capture
                 .analyzed_source_content
                 .difference(&capture.opaque_content)
-                .count()
+                .count(),
+            capture.opaque_metadata.len()
         );
     }
     capture.log(validation);
