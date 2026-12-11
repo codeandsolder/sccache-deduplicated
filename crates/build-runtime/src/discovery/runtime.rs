@@ -1152,7 +1152,7 @@ impl ObservationSession {
     /// The pathname gate prevents a mutation from crossing the snapshot.
     /// Reserved blocking opens have not completed, so they cannot have
     /// contributed file data to the already emitted artifact.
-    pub(crate) fn prefix(&self) -> Result<RuntimeReceipt> {
+    pub(crate) fn prefix(&self) -> Result<Option<RuntimeReceipt>> {
         let _permit = self.path_permit()?;
         let data = self
             .shared
@@ -1164,8 +1164,10 @@ impl ObservationSession {
             private_mounts: data.private_mounts.clone(),
         };
         drop(data);
-        receipt.validate()?;
-        Ok(receipt)
+        // A live observer can still have reserved operations whose
+        // completion is needed to validate the prefix. This is not a
+        // reason to discard the compiler's eventual complete receipt.
+        Ok(receipt.validate().is_ok().then_some(receipt))
     }
 
     /// Consume evidence only after every observed process has finished.

@@ -171,7 +171,14 @@ impl<'a> DependencyExecution<'a> {
                 receipt,
             },
         ));
-        let size = sccache_binary_codec::encoding().encoded_size(&request)?;
+        let size = match sccache_binary_codec::encoding()
+            .with_limit(self.client.metadata_limit)
+            .encoded_size(&request)
+        {
+            Ok(size) => size,
+            Err(sccache_binary_codec::Error::SerializeBufferFull) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
         let Some(total) = self.early_request_bytes.checked_add(size) else {
             return Ok(false);
         };
@@ -359,7 +366,7 @@ impl<'a> DependencyExecution<'a> {
         spec: &ExecutionSpec,
         incremental_seed: Option<&crate::build_runtime::ObservedIncrementalSeed>,
         phase: impl FnMut(ExecutionPhase),
-        early: Option<crate::build_runtime::EarlyArtifactObserver<'_>>,
+        mut early: Option<crate::build_runtime::EarlyArtifactObserver<'_>>,
     ) -> Result<(
         Option<CapturedExecution>,
         Option<crate::build_runtime::ContentId>,
@@ -430,6 +437,14 @@ impl<'a> DependencyExecution<'a> {
             checkpoint()?;
             state.borrow_mut().approve_early(artifact, receipt)
         };
+        // Reborrow the outer publication callback for this attempt only.
+        // Link and approval callbacks borrow the attempt-local state.
+        let early = early
+            .as_mut()
+            .map(|observer| crate::build_runtime::EarlyArtifactObserver {
+                outputs: observer.outputs,
+                ready: &mut *observer.ready,
+            });
         let approve_early = early.is_some().then_some(&mut approve_early as &mut _);
         let captured = execute_observed(
             spec,

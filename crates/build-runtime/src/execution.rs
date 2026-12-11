@@ -1965,7 +1965,9 @@ fn observe_with_early(
         check()?;
         if let Some((events, capture, approve)) = &mut early {
             events.drain(stderr, capture, check, &mut |artifact, check| {
-                let mut receipt = session.prefix()?;
+                let Some(mut receipt) = session.prefix()? else {
+                    return Ok(false);
+                };
                 receipt.incremental_guard = guard;
                 approve(artifact, receipt, check)
             })?;

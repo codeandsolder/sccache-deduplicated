@@ -437,9 +437,10 @@ impl DependencySequence {
     }
 }
 
-/// A completed observation prefix associated with the exact immutable
-/// metadata bytes emitted by a live compiler. Approval is not final result
-/// authorization and cannot change the executing attempt's namespace.
+/// Runtime evidence for one exact immutable metadata artifact.
+///
+/// Approval is independent of final publication authorization and cannot
+/// change the executing attempt's namespace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EarlyArtifactProof {
     pub artifact: EarlyArtifactReceipt,
