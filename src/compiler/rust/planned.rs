@@ -267,7 +267,7 @@ mod tests {
             cwd: source.clone(),
             env_vars: vec![("USER_VALUE".into(), "literal".into())],
             pool: runtime.handle(),
-            session: CompilationSession::from_config(&config)?,
+            session: CompilationSession::for_test(),
         }))?;
         let actual = hash
             .compilation
