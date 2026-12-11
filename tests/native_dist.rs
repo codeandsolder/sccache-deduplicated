@@ -3470,6 +3470,7 @@ fn same_host_worker_owns_independent_store_and_commits_results() -> Result<()> {
         None,
         CompilerAliases::default(),
         Some(provenance.clone()),
+        None,
         ConnectionLimits::default(),
     )?;
     let direct = root.join("direct.toml");
@@ -3672,6 +3673,7 @@ fn cargo_fixture_service(
     root: &Path,
     fleet: &Fleet,
     provenance: Option<PathBuf>,
+    traces: Option<sccache::latency_trace::TraceConfig>,
     connection_limits: ConnectionLimits,
 ) -> Result<LocalService> {
     use std::os::unix::fs::PermissionsExt;
@@ -3688,7 +3690,7 @@ fn cargo_fixture_service(
             blake3: blake3::hash(script).to_hex().to_string(),
         },
     )]));
-    LocalService::start_configured(root, fleet, None, aliases, provenance, connection_limits)
+    LocalService::start_configured(root, fleet, traces, aliases, provenance, connection_limits)
 }
 
 fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result<()> {
@@ -3790,6 +3792,7 @@ fn cargo_intermediate_leases_survive_idle_and_overlapping_builds() -> Result<()>
     let mut service = cargo_fixture_service(
         &root,
         &fleet,
+        None,
         None,
         ConnectionLimits {
             idle_request_timeout_secs: idle,
@@ -4231,7 +4234,14 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         120,
         Some(seed::fixture_storage()?),
     )?;
-    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
+    let collector = TraceCollector::start()?;
+    let mut service = cargo_fixture_service(
+        &root,
+        &fleet,
+        None,
+        Some(trace_config(&root, &collector.endpoint, "planned-client")),
+        ConnectionLimits::default(),
+    )?;
     let workspace = root.join("workspace");
     let (git_upstreams, git_url, commit) = frontend_git_source(&root)?;
     write_registry_frontend_workspace(&workspace, &checksum, &git_url, &commit)?;
@@ -4299,6 +4309,55 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
     assert!(warm.cache_hits.all() > cold.cache_hits.all());
     cargo_home.verify()?;
     service.stop()?;
+    // The node flushes complete request traces on shutdown. The immutable
+    // package must have one cold execution and two warm cache-hit requests,
+    // none of which spawned the origin dependency compiler.
+    let registry_roots = |spans: &[opentelemetry_proto::tonic::trace::v1::Span]| {
+        spans
+            .iter()
+            .filter(|span| {
+                span.name == "compile"
+                    && span.parent_span_id.is_empty()
+                    && trace_attribute(span, "sccache.output").as_deref() == Some("leased_source")
+            })
+            .map(|span| span.trace_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let mut spans = collector.collect(|spans| registry_roots(spans).len() == 3)?;
+    spans.extend(collector.receiver.try_iter());
+    let roots = registry_roots(&spans);
+    assert_eq!(roots.len(), 3);
+    let mut outcomes = BTreeMap::<String, std::collections::BTreeSet<Vec<u8>>>::new();
+    for span in &spans {
+        if roots.contains(&span.trace_id) {
+            assert_ne!(
+                span.name, "rust_discovery_compiler",
+                "registry action spawned local discovery"
+            );
+            assert_ne!(
+                span.name, "rust_dependency_discovery",
+                "registry action entered generic discovery"
+            );
+            if span.name == "compile" && span.parent_span_id.is_empty() {
+                assert!(trace_attribute(span, "sccache.omitted_intervals").is_none());
+                outcomes
+                    .entry(
+                        trace_attribute(span, "sccache.outcome")
+                            .context("missing registry outcome")?,
+                    )
+                    .or_default()
+                    .insert(span.trace_id.clone());
+            }
+        }
+    }
+    assert_eq!(
+        outcomes.get("worker").map(std::collections::BTreeSet::len),
+        Some(1)
+    );
+    assert_eq!(
+        outcomes.get("hit").map(std::collections::BTreeSet::len),
+        Some(2)
+    );
     fleet.finish()?;
     Ok(())
 }
@@ -4388,7 +4447,8 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, None, ConnectionLimits::default())?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let fixture = Path::new(".").join("tests/fixtures/native-plan");
     let workspace = root.join("workspace");
@@ -4851,7 +4911,8 @@ fn direct_compiler_fixture(
     // Retain the production execution budget; installed compiler inputs are
     // shared, but every compiler action and result starts cold.
     let fleet = Fleet::start_warm(&root, 1200)?;
-    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, None, ConnectionLimits::default())?;
     // /tmp is always writable in the worker sandbox and would mask missing
     // private scratch declarations. The project directory is writable in
     // both the managed read-only build image and ordinary CI environments.
