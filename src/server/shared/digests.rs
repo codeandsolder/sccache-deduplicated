@@ -471,6 +471,7 @@ impl MemoTransport {
             Err(error) => {
                 warn!("shared compiler probe memo unavailable: {error:#}");
                 *guard = None;
+                drop(guard);
                 Ok(None)
             }
         }

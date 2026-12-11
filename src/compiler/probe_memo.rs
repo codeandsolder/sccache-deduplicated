@@ -190,7 +190,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn output_size(&self) -> usize {
+    const fn output_size(&self) -> usize {
         self.stdout.len().saturating_add(self.stderr.len())
     }
 

@@ -110,6 +110,7 @@ impl Slot {
             return Ok(None);
         }
         state.producing = true;
+        drop(state);
         Ok(Some(LeaseState {
             candidate: None,
             producer: true,
