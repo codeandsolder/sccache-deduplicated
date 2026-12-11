@@ -4128,6 +4128,103 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires GCC and Linux Bubblewrap"]
+    fn native_tokenless_probe_reuses_verified_runtime_identity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let cwd = root.join("source");
+        std::fs::create_dir_all(cwd.join(".tmp_123"))?;
+        let compiler = which::which_in("gcc", Some("/usr/bin:/bin"), &cwd)?;
+        let rt = tokio::runtime::Runtime::new()?;
+        let creator = ProcessCommandCreator::new(&Client::new_num(1));
+        let config = config()?;
+        let digests = SourceDigestCache::default();
+        let environment = vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LANG".into(), "C".into()),
+        ];
+        let plan = |flag: &str| -> Result<_> {
+            let args = [
+                "-Werror",
+                flag,
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                ".tmp_123/tmp",
+            ]
+            .map(OsString::from);
+            let hash =
+                hash_test_invocation(&rt, &creator, &compiler, &cwd, &args, &environment, &config)?;
+            let frontend = hash.key;
+            let compilation = hash.compilation;
+            let scratch = compilation.native_scratch_directories();
+            let caller_outputs = compilation.native_caller_outputs();
+            let mut transformer = dist::PathTransformer::new();
+            let mut remote = compilation.generate_native_command(&mut transformer)?;
+            let (outputs, layout, packagers) = prepare_dispatch(
+                compilation,
+                &mut remote,
+                transformer,
+                &cwd,
+                &mut None,
+                &config.compiler_aliases,
+            )?;
+            let mut plan = CompilerPlan::prepare(
+                remote,
+                &cwd,
+                (outputs, scratch),
+                layout,
+                packagers,
+                (ContentId::of(b"test"), &frontend),
+                (&digests, None),
+            )?;
+            plan.declare_caller_outputs(&cwd, caller_outputs)?;
+            Ok((frontend, plan))
+        };
+        let (frontend, first) = plan("-fstack-protector-strong")?;
+        let (other_frontend, second) = plan("-Wimplicit-fallthrough")?;
+        assert_eq!(
+            frontend, other_frontend,
+            "canonical tokenless frontend identity"
+        );
+        let a = first.spec.action_request()?.action_fingerprint()?;
+        let b = second.spec.action_request()?.action_fingerprint()?;
+        assert_eq!(
+            a,
+            b,
+            "different initial components: {:?}; command {:?} vs {:?}",
+            a.differing_components(&b),
+            first.spec.command.arguments,
+            second.spec.command.arguments
+        );
+        let store = NativeStore::open(&root.join("cas"))?;
+        let (result, verified, replay) = execute_cxx_cargo_plan(&first, &store, &root)?;
+        let mut replayed = second.clone();
+        let replay = replay.context("expected runtime evidence for tokenless probe")?;
+        runtime_dependencies::restore_seed(&mut replayed, None, &replay.seed)?;
+        let decision = runtime_dependencies::resolve(&mut replayed, None, &replay.receipt)?;
+        let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } = decision
+        else {
+            anyhow::bail!("equivalent tokenless probe requires rediscovery");
+        };
+        replayed.spec.resolve_dependencies(Some(evidence))?;
+        let other = replayed.spec.action_request()?.action_fingerprint()?;
+        assert_eq!(
+            verified,
+            other,
+            "different verified components: {:?}",
+            verified.differing_components(&other)
+        );
+        let hit = store
+            .lookup(other.key()?)?
+            .context("equivalent tokenless probe missed")?;
+        assert_eq!(hit.manifest(), &result);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires real g++ and Linux Bubblewrap"]
     fn native_cxx_cargo_search_environment_is_independent_of_build_root() -> Result<()> {
         let temp = tempfile::tempdir()?;
