@@ -3,7 +3,7 @@
 //! open file descriptors, never a requester-supplied pathname.
 use super::{
     frame, peer,
-    probe_store::{MAX_ENTRY_BYTES, ProbeStore, Update},
+    probe_store::{MAX_ENTRY_BYTES, MAX_PENDING_PROBES, ProbeLease, ProbeStore, Update},
     read_sync_frame,
 };
 use crate::build_runtime::{
@@ -13,6 +13,7 @@ use crate::build_runtime::{
 use anyhow::{Result, ensure};
 use rustix::net::{RecvFlags, SendFlags};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::Write,
     os::unix::{
@@ -155,9 +156,23 @@ fn send_descriptors(stream: &UnixStream, files: &[&File]) -> Result<()> {
     super::descriptor_wire::send(stream, &[count], files, SendFlags::empty())
 }
 
+/// The private executor and its broker are launched by the same binary.
+/// A probe lookup and publication are distinct exchanges on their channel.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum ProbeRequest {
+    Begin([u8; 32]),
+    Complete { ticket: u64, update: Update },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProbeOffer<T> {
+    ticket: Option<u64>,
+    candidate: Option<T>,
+}
+
 enum MemoRequest {
     Descriptors(Vec<File>),
-    Probe([u8; 32]),
+    Probe(ProbeRequest),
 }
 
 fn receive_request(stream: &mut UnixStream) -> Result<Option<MemoRequest>> {
@@ -235,17 +250,28 @@ pub(super) fn serve(
         load: load_catalogs,
         snapshot: None,
     };
+    let mut pending = BTreeMap::new();
+    let mut next_ticket = 0_u64;
     while let Some(request) = receive_request(&mut stream)? {
         match request {
             MemoRequest::Descriptors(files) => {
                 serve_descriptors(&mut stream, scope, memo, &mut catalogs, files, &mut stats)?;
             }
-            MemoRequest::Probe(key) => {
-                let result = probes.transact(probe_scope, key, |candidate| {
-                    stream.write_all(&frame(&candidate.map(serde_bytes::Bytes::new))?)?;
-                    let update: Update = read_sync_frame(&mut stream)?;
-                    Ok(((), update))
-                });
+            MemoRequest::Probe(ProbeRequest::Begin(key)) => {
+                offer_probe(
+                    &mut stream,
+                    probes,
+                    probe_scope,
+                    key,
+                    &mut pending,
+                    &mut next_ticket,
+                )?;
+            }
+            MemoRequest::Probe(ProbeRequest::Complete { ticket, update }) => {
+                let result = pending
+                    .remove(&ticket)
+                    .ok_or_else(|| anyhow::anyhow!("unknown probe publication ticket"))
+                    .and_then(|lease| lease.complete(update));
                 reply(&mut stream, result)?;
             }
         }
@@ -254,6 +280,48 @@ pub(super) fn serve(
         "shared toolchain memo: reused {} files ({} bytes), attested {} files ({} bytes)",
         stats.hits, stats.bytes, stats.attested_hits, stats.attested_bytes
     );
+    Ok(())
+}
+
+fn offer_probe<'a>(
+    stream: &mut UnixStream,
+    probes: &'a ProbeStore,
+    scope: ContentId,
+    key: [u8; 32],
+    pending: &mut BTreeMap<u64, ProbeLease<'a>>,
+    next_ticket: &mut u64,
+) -> Result<()> {
+    // All outstanding leases are charged against the same global store.
+    // Bound per-connection metadata as well, including producer-only leases.
+    let lease = if pending.len() < MAX_PENDING_PROBES {
+        match probes.begin(scope, key, pending.is_empty()) {
+            Ok(lease) => lease,
+            Err(error) => return reply::<ProbeOffer<&serde_bytes::Bytes>>(stream, Err(error)),
+        }
+    } else {
+        None
+    };
+    let Some(lease) = lease else {
+        return reply(
+            stream,
+            Ok(ProbeOffer::<&serde_bytes::Bytes> {
+                ticket: None,
+                candidate: None,
+            }),
+        );
+    };
+    let ticket = *next_ticket;
+    *next_ticket = next_ticket
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("probe publication ticket exhausted"))?;
+    reply(
+        stream,
+        Ok(ProbeOffer {
+            ticket: Some(ticket),
+            candidate: lease.candidate().map(serde_bytes::Bytes::new),
+        }),
+    )?;
+    pending.insert(ticket, lease);
     Ok(())
 }
 
@@ -321,11 +389,53 @@ fn local_digests(count: usize, resolve: &mut DescriptorMiss<'_>) -> Result<Vec<B
     (0..count).map(resolve).collect()
 }
 
-/// The same authenticated, CLOEXEC channel serves both descriptor digests
-/// and opaque probe records. A transaction owns the stream through its reply.
+/// The authenticated channel serves descriptor digests and probe records.
+/// Only individual exchanges hold the stream lock; probe work does not.
 #[derive(Clone)]
 pub struct MemoTransport {
     stream: Arc<Mutex<Option<UnixStream>>>,
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct PendingProbe<'a> {
+    transport: &'a MemoTransport,
+    ticket: Option<u64>,
+    has_candidate: bool,
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl PendingProbe<'_> {
+    fn complete(&mut self, update: Update) {
+        if let Some(ticket) = self.ticket.take()
+            && let Err(error) = self
+                .transport
+                .probe_exchange::<()>(&ProbeRequest::Complete { ticket, update })
+        {
+            warn!("shared compiler probe publication unavailable: {error:#}");
+        }
+    }
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl Drop for PendingProbe<'_> {
+    fn drop(&mut self) {
+        // Cancellation/unwinding must release a cold producer without
+        // invalidating an existing immutable observation.
+        self.complete(if self.has_candidate {
+            Update::Keep
+        } else {
+            Update::Discard
+        });
+    }
 }
 
 impl MemoTransport {
@@ -339,62 +449,65 @@ impl MemoTransport {
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    pub(crate) fn probe<T>(
+    fn probe_exchange<T: serde::de::DeserializeOwned>(
         &self,
-        key: [u8; 32],
-        work: impl FnOnce(Option<&[u8]>) -> Result<(T, Update)>,
-    ) -> Result<T> {
+        request: &ProbeRequest,
+    ) -> Result<Option<T>> {
         let mut guard = self
             .stream
             .lock()
             .map_err(|_| anyhow::anyhow!("probe memo channel poisoned"))?;
         let Some(stream) = guard.as_mut() else {
-            drop(guard);
-            return work(None).map(|(result, _)| result);
+            return Ok(None);
         };
-        let lookup = (|| {
+        let exchange = (|| {
             stream.write_all(&[0])?;
-            stream.write_all(&frame(&key)?)?;
-            let candidate: Option<serde_bytes::ByteBuf> = read_sync_frame(stream)?;
-            ensure!(
-                candidate
-                    .as_ref()
-                    .is_none_or(|bytes| bytes.len() <= MAX_ENTRY_BYTES),
-                "oversized probe record"
-            );
-            Ok::<_, anyhow::Error>(candidate)
+            stream.write_all(&frame(request)?)?;
+            let reply: Reply<T> = read_sync_frame(stream)?;
+            reply.map_err(anyhow::Error::msg)
         })();
-        let candidate = match lookup {
-            Ok(candidate) => candidate,
+        match exchange {
+            Ok(reply) => Ok(Some(reply)),
             Err(error) => {
                 warn!("shared compiler probe memo unavailable: {error:#}");
                 *guard = None;
-                drop(guard);
-                return work(None).map(|(result, _)| result);
+                Ok(None)
             }
-        };
-        let result = work(candidate.as_deref().map(AsRef::as_ref));
-        let update = result.as_ref().map_or_else(
-            |_| {
-                if candidate.is_some() {
-                    &Update::Keep
-                } else {
-                    &Update::Discard
-                }
-            },
-            |(_, update)| update,
-        );
-        let publication = (|| {
-            stream.write_all(&frame(update)?)?;
-            let acknowledgement: Reply<()> = read_sync_frame(stream)?;
-            acknowledgement.map_err(anyhow::Error::msg)
-        })();
-        if let Err(error) = publication {
-            warn!("shared compiler probe publication unavailable: {error:#}");
-            *guard = None;
         }
-        drop(guard);
-        result.map(|(result, _)| result)
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn probe<T>(
+        &self,
+        key: [u8; 32],
+        work: impl FnOnce(Option<&[u8]>) -> Result<(T, Update)>,
+    ) -> Result<T> {
+        let Some(offer) =
+            self.probe_exchange::<ProbeOffer<serde_bytes::ByteBuf>>(&ProbeRequest::Begin(key))?
+        else {
+            return work(None).map(|(result, _)| result);
+        };
+        let mut pending = PendingProbe {
+            transport: self,
+            ticket: offer.ticket,
+            has_candidate: offer.candidate.is_some(),
+        };
+        ensure!(
+            offer
+                .candidate
+                .as_ref()
+                .is_none_or(|bytes| bytes.len() <= MAX_ENTRY_BYTES)
+                && (!pending.has_candidate || pending.ticket.is_some()),
+            "invalid probe offer"
+        );
+        // No stream or store lock is held while validating or running the
+        // compiler. Other queries and descriptor requests can interleave.
+        let (result, update) = work(offer.candidate.as_deref().map(AsRef::as_ref))?;
+        pending.complete(update);
+        Ok(result)
     }
 
     pub(crate) fn digest_provider(&self) -> DescriptorDigestProvider {
@@ -571,6 +684,86 @@ mod tests {
         assert!(aborted.is_err());
         transport.probe(key, |candidate| {
             assert_eq!(candidate, Some([1].as_slice()));
+            Ok(((), Update::Keep))
+        })?;
+        drop(transport);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn one_broker_interleaves_independent_queries_and_descriptor_requests() -> Result<()> {
+        let probes = Arc::new(ProbeStore::default());
+        let scope = ContentId::of(b"authenticated caller");
+        let (transport, broker) = test_transport(scope, probes)?;
+        let first = [1; 32];
+        let second = [2; 32];
+        transport.probe(first, |candidate| {
+            assert!(candidate.is_none());
+            transport.probe(second, |other| {
+                assert!(other.is_none());
+                Ok(((), Update::Publish(vec![2])))
+            })?;
+            let file = tempfile::tempfile()?;
+            assert_eq!(
+                request(&transport.digest_provider(), &[&file])?,
+                [hash_descriptor(&file)?]
+            );
+            // Same-channel nested cold queries cannot wait for the outer
+            // producer, which needs this channel to publish. Their result
+            // must not take ownership of the outer producer's slot.
+            transport.probe(first, |other| {
+                assert!(other.is_none());
+                Ok(((), Update::Publish(vec![3])))
+            })?;
+            Ok(((), Update::Publish(vec![1])))
+        })?;
+        for (key, value) in [(first, 1), (second, 2)] {
+            transport.probe(key, |candidate| {
+                assert_eq!(candidate, Some([value].as_slice()));
+                Ok(((), Update::Keep))
+            })?;
+        }
+        drop(transport);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn broker_disconnect_releases_unpublished_producer() -> Result<()> {
+        let probes = Arc::new(ProbeStore::default());
+        let scope = ContentId::of(b"authenticated caller");
+        let key = [51; 32];
+        let (transport, broker) = test_transport(scope, Arc::clone(&probes))?;
+        let offer = transport
+            .probe_exchange::<ProbeOffer<serde_bytes::ByteBuf>>(&ProbeRequest::Begin(key))?
+            .context("broker closed")?;
+        assert!(offer.ticket.is_some());
+        assert!(offer.candidate.is_none());
+        // Simulate executor exit before sending its publication.
+        drop(transport);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        let (transport, broker) = test_transport(scope, probes)?;
+        transport.probe(key, |candidate| {
+            assert!(candidate.is_none());
+            Ok(((), Update::Publish(vec![9])))
+        })?;
+        transport.probe(key, |candidate| {
+            assert_eq!(candidate, Some([9].as_slice()));
             Ok(((), Update::Keep))
         })?;
         drop(transport);

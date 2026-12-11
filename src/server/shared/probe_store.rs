@@ -19,6 +19,9 @@ pub const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 // Bound both payload memory and per-record index overhead independently.
 const ENTRY_LIMIT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(8191);
 const PAYLOAD_LIMIT: usize = 64 * 1024 * 1024;
+// A single executor cannot pin more maximum-sized observations than the
+// complete retained-payload budget.
+pub(super) const MAX_PENDING_PROBES: usize = PAYLOAD_LIMIT / MAX_ENTRY_BYTES;
 type Key = (ContentId, [u8; 32]);
 // Singleflight is a latency optimization, not a dependency between compiler
 // processes. A wrapper may issue a nested managed compiler request.
@@ -85,16 +88,20 @@ impl Slot {
         Ok(!state.producing && state.entry.is_none())
     }
 
-    fn lease(&self) -> Result<Option<Lease<'_>>> {
-        let (mut state, _) = self
-            .ready
-            .wait_timeout_while(self.state()?, COALESCE_WAIT, |state| {
-                state.producing && state.entry.is_none()
-            })
-            .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?;
+    fn lease(&self, wait: bool) -> Result<Option<LeaseState>> {
+        let state = self.state()?;
+        let mut state = if wait {
+            self.ready
+                .wait_timeout_while(state, COALESCE_WAIT, |state| {
+                    state.producing && state.entry.is_none()
+                })
+                .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?
+                .0
+        } else {
+            state
+        };
         if let Some(record) = &state.entry {
-            return Ok(Some(Lease {
-                slot: self,
+            return Ok(Some(LeaseState {
                 candidate: Some(Arc::clone(record)),
                 producer: false,
             }));
@@ -103,8 +110,7 @@ impl Slot {
             return Ok(None);
         }
         state.producing = true;
-        Ok(Some(Lease {
-            slot: self,
+        Ok(Some(LeaseState {
             candidate: None,
             producer: true,
         }))
@@ -114,25 +120,44 @@ impl Slot {
 /// A retained immutable observation is shared by independent validators.
 /// Only a missing record requires a producer lease. A stale validator may
 /// replace or discard its own snapshot, never a later observation.
-struct Lease<'a> {
-    slot: &'a Slot,
+struct LeaseState {
     candidate: Option<Arc<RetainedRecord>>,
     producer: bool,
 }
 
-impl Lease<'_> {
-    fn update(&mut self, store: &ProbeStore, update: Update) -> Result<()> {
-        update.validate(self.candidate.is_some())?;
+/// An owned observation/producer lease can outlive a broker exchange.
+/// Dropping it releases all charges and cold-producer ownership.
+pub(super) struct ProbeLease<'a> {
+    store: &'a ProbeStore,
+    key: Key,
+    slot: Arc<Slot>,
+    state: LeaseState,
+}
+
+impl ProbeLease<'_> {
+    pub(super) fn candidate(&self) -> Option<&[u8]> {
+        self.state
+            .candidate
+            .as_ref()
+            .map(|record| record.bytes.as_ref())
+    }
+
+    pub(super) fn complete(mut self, update: Update) -> Result<()> {
+        self.update(update)
+    }
+
+    fn update(&mut self, update: Update) -> Result<()> {
+        update.validate(self.state.candidate.is_some())?;
         if matches!(update, Update::Keep) {
             return Ok(());
         }
         // Keep lock order identical to index cleanup. No I/O takes place
         // while either mutex is held.
-        let mut index = store.index()?;
+        let mut index = self.store.index()?;
         let mut state = self.slot.state()?;
-        let current = match (&state.entry, &self.candidate) {
+        let current = match (&state.entry, &self.state.candidate) {
             (Some(current), Some(candidate)) => Arc::ptr_eq(current, candidate),
-            (None, None) => self.producer && state.producing,
+            (None, None) => self.state.producer && state.producing,
             _ => false,
         };
         if !current {
@@ -142,7 +167,7 @@ impl Lease<'_> {
         // Other concurrent readers keep the old record charged until
         // their observations are no longer in use.
         state.entry = None;
-        self.candidate = None;
+        self.state.candidate = None;
         if let Update::Publish(bytes) = update {
             state.entry = index.retain(bytes).map(Arc::new);
         }
@@ -152,9 +177,9 @@ impl Lease<'_> {
     }
 }
 
-impl Drop for Lease<'_> {
+impl Drop for ProbeLease<'_> {
     fn drop(&mut self) {
-        if self.producer {
+        if self.state.producer {
             let mut state = self
                 .slot
                 .state
@@ -163,6 +188,15 @@ impl Drop for Lease<'_> {
             state.producing = false;
             drop(state);
             self.slot.ready.notify_all();
+        }
+        // Only the index and this lease may still own the empty slot.
+        // Another caller that acquired the same slot prevents removal.
+        if self.slot.is_empty().unwrap_or(false)
+            && let Ok(mut index) = self.store.index()
+            && Arc::strong_count(&self.slot) == 2
+            && self.slot.is_empty().unwrap_or(false)
+        {
+            index.slots.pop(&self.key);
         }
     }
 }
@@ -269,43 +303,48 @@ impl ProbeStore {
         Ok(result)
     }
 
-    /// Share retained observations; coalesce only cold misses without an
-    /// indefinite producer dependency.
-    /// The index and slot mutexes are never held across filesystem or IPC
-    /// operations. After the cold-miss deadline, or if all indexed slots
-    /// are active, run independently and discard that publication.
+    /// Acquire a shared observation or cold producer independently of
+    /// the transport exchange that will eventually publish its result.
+    ///
+    /// An executor with outstanding transactions must not wait for a cold
+    /// producer that could need that same transport to finish.
+    pub(super) fn begin(
+        &self,
+        scope: ContentId,
+        key: [u8; 32],
+        wait: bool,
+    ) -> Result<Option<ProbeLease<'_>>> {
+        let key = (scope, key);
+        let Some(slot) = self.index()?.slot(key) else {
+            return Ok(None);
+        };
+        let Some(state) = slot.lease(wait)? else {
+            return Ok(None);
+        };
+        Ok(Some(ProbeLease {
+            store: self,
+            key,
+            slot,
+            state,
+        }))
+    }
+
+    /// Share retained observations and coalesce cold misses. The index and
+    /// slot mutexes are never held across filesystem or IPC operations.
     pub(crate) fn transact<T>(
         &self,
         scope: ContentId,
         key: [u8; 32],
         work: impl FnOnce(Option<&[u8]>) -> Result<(T, Update)>,
     ) -> Result<T> {
-        let key = (scope, key);
-        let slot = self.index()?.slot(key);
-        let Some(slot) = slot else {
+        let Some(lease) = self.begin(scope, key, true)? else {
             return Self::unretained(work);
         };
-        let Some(mut lease) = slot.lease()? else {
-            return Self::unretained(work);
-        };
-        let result = work(lease.candidate.as_ref().map(|record| record.bytes.as_ref())).and_then(
-            |(result, update)| {
-                lease.update(self, update)?;
-                Ok(result)
-            },
-        );
-        // An aborted validator has not authorized any mutation. Preserve
-        // the immutable candidate for the next independent validator.
-        drop(lease);
-        // An empty slot may be dropped only after its last active reader
-        // or producer releases the index-owned identity.
-        if slot.is_empty()? {
-            let mut index = self.index()?;
-            if Arc::strong_count(&slot) == 2 && slot.is_empty()? {
-                index.slots.pop(&key);
-            }
-        }
-        result
+        // Failure authorizes no mutation. The lease's Drop releases the
+        // producer and preserves any retained observation.
+        let (result, update) = work(lease.candidate())?;
+        lease.complete(update)?;
+        Ok(result)
     }
 }
 
