@@ -3455,11 +3455,19 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
     let store = NativeStore::open(&dir.path().join("store"))?;
     let helper_name = helper.to_str().context("fixture path is not UTF-8")?;
     let base = shell_root_with_tools(&store, &[helper_name, "/bin/sh"])?;
-    for cross_mount_hardlink in [false, true] {
+    let mut previous = None;
+    for cross_mount_hardlink in [false, false, true, true] {
         let (manifest, root) =
             descriptor_input_manifest(&store, base, &helper, cross_mount_hardlink)?;
-        verify_descriptor_fixture(dir.path(), &helper, &store, &manifest, root)
+        let numeric = verify_descriptor_fixture(dir.path(), &helper, &store, &manifest, root)
             .with_context(|| format!("cross-mount hardlink: {cross_mount_hardlink}"))?;
+        if let Some(previous) = &previous {
+            assert_eq!(
+                previous, &numeric,
+                "materialization changed compiler-visible identities"
+            );
+        }
+        previous = Some(numeric);
     }
     Ok(())
 }
@@ -3475,7 +3483,7 @@ fn verify_descriptor_fixture(
     store: &NativeStore,
     manifest: &TreeManifest,
     root: crate::TreeId,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     use crate::runtime_receipt::{
         namespace::ManifestNamespace,
         validation::{CallerEntry, CallerNamespace, Validation, reconcile},
@@ -3505,6 +3513,14 @@ fn verify_descriptor_fixture(
         shell_output_fixture(dir, root, ContentId::of(b"descriptor provenance"), b"")?;
     spec.command.executable = BuildPath::new(helper.as_os_str().as_bytes().to_vec())?;
     spec.command.arguments.clear();
+    spec.outputs.insert(
+        "numeric".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/nested/numeric".to_vec())?,
+            required: true,
+            kind: crate::OutputKind::File,
+        },
+    );
     spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     let leases = acquire_execution_inputs(&spec, store)?;
     let ns = ManifestNamespace::new(manifest, BTreeMap::new())?.with_execution_layout(&spec)?;
@@ -3559,7 +3575,12 @@ fn verify_descriptor_fixture(
         .open_blob(output.outputs["object"].test_file_blob().id)?
         .read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"verified");
-    Ok(())
+    let mut numeric = Vec::new();
+    result
+        .open_blob(output.outputs["numeric"].test_file_blob().id)?
+        .read_to_end(&mut numeric)?;
+    assert_eq!(numeric.len(), 8 * 8);
+    Ok(numeric)
 }
 
 #[cfg(all(

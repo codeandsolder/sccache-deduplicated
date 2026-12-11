@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <stdint.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -71,6 +72,11 @@ static int directory_entry(int fd, const char *expected, int64_t cookie) {
     struct record64 *r = (struct record64 *) buffer.bytes;
     if (n != 24 || r->length != 24 || r->next != cookie || strcmp(r->name, expected)) {
         fprintf(stderr, "getdents expected %s at %ld, got %ld bytes\n", expected, (long)cookie, n);
+        return 0;
+    }
+    struct stat attr;
+    if (fstatat(fd, expected, &attr, AT_SYMLINK_NOFOLLOW) || r->ino != attr.st_ino) {
+        fprintf(stderr, "directory inode disagrees with stat: %s\n", expected);
         return 0;
     }
     return 1;
@@ -212,8 +218,49 @@ static int check_exec_selection(void) {
     if (errno != ENOENT || close(script_fd)) return 0;
     return 1;
 }
+static int same_inode(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+static int check_metadata(int out) {
+    struct stat a, b, renamed, removed, replaced, immutable, alias;
+    struct statx sx;
+    if (stat("/extent-fixture/z", &immutable) ||
+        stat("/extent-fixture/a", &a) || same_inode(&a, &immutable) ||
+        stat("/tmp/caller-input", &alias)) return 0;
+    int fd = open("/tmp/numeric", O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0 || fstat(fd, &a) || stat("/tmp/numeric", &b) ||
+        !same_inode(&a, &b)) return 0;
+    if (statx(fd, "", AT_EMPTY_PATH, STATX_INO, &sx) ||
+        !(sx.stx_mask & STATX_INO) || sx.stx_ino != a.st_ino ||
+        makedev(sx.stx_dev_major, sx.stx_dev_minor) != a.st_dev) return 0;
+    if (link("/tmp/numeric", "/tmp/numeric-alias") ||
+        stat("/tmp/numeric-alias", &b) || !same_inode(&a, &b) ||
+        rename("/tmp/numeric", "/tmp/numeric-renamed") ||
+        stat("/tmp/numeric-renamed", &renamed) || !same_inode(&a, &renamed) ||
+        unlink("/tmp/numeric-alias") || unlink("/tmp/numeric-renamed") ||
+        fstat(fd, &removed) || !same_inode(&a, &removed)) return 0;
+    int fresh = open("/tmp/numeric", O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fresh < 0 || fstat(fresh, &replaced) || same_inode(&a, &replaced) ||
+        close(fresh) || close(fd)) return 0;
+    int anon = memfd_create("numeric", MFD_CLOEXEC);
+    if (anon < 0 || fstat(anon, &b) || same_inode(&a, &b) ||
+        statx(anon, "", AT_EMPTY_PATH, STATX_INO, &sx) ||
+        !(sx.stx_mask & STATX_INO) || sx.stx_ino != b.st_ino ||
+        makedev(sx.stx_dev_major, sx.stx_dev_minor) != b.st_dev ||
+        close(anon)) return 0;
+    // Compare the actual numeric output across independent materializations.
+    // The cross-binding hardlink variant changes only the identity of
+    // caller-input, which is intentionally not part of this sample.
+    uint64_t numbers[] = {
+        immutable.st_dev, immutable.st_ino, a.st_dev, a.st_ino,
+        replaced.st_dev, replaced.st_ino, b.st_dev, b.st_ino
+    };
+    return write(out, numbers, sizeof(numbers)) == sizeof(numbers);
+}
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--exec-image")) return check_exec_image() ? 0 : 79;
+    int numeric = open("/out/nested/numeric", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (numeric < 0 || !check_metadata(numeric) || close(numeric)) return 15;
     if (!check_exec_selection()) return 14;
     if (!check_directory_order()) return 12;
     if (!check_readonly_extent()) return 13;
