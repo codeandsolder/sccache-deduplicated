@@ -2154,6 +2154,8 @@ fn start_trace(
             "launcher inherited non-stdio descriptors"
         );
         observations.launcher_state = Some(state);
+        #[cfg(feature = "mapping")]
+        log::debug!("Guarded launcher initial state captured for {root}");
     }
     if observations.resume_mode().observes() {
         observations.executed(root, None)?;
@@ -2405,6 +2407,13 @@ fn query_on_tracer(
     } else {
         None
     };
+    #[cfg(feature = "mapping")]
+    if mode.selects() {
+        log::debug!(
+            "Executable selection: launching {:?}",
+            command.get_program()
+        );
+    }
     let listener_transport = configure_tracer(&mut command, mode)?;
     control.check()?;
     let mut child = command
@@ -2412,12 +2421,20 @@ fn query_on_tracer(
         .stderr(Stdio::piped())
         .spawn()?;
     let root = Pid::from_raw(i32::try_from(child.id())?);
+    #[cfg(feature = "mapping")]
+    if mode.selects() {
+        log::debug!("Executable selection: spawned {root}");
+    }
     let mut tracees = Tracees::new(&monitor);
     tracees.insert(root)?;
     let listener = listener_transport
         .as_ref()
         .map(launcher::receive_listener)
         .transpose()?;
+    #[cfg(feature = "mapping")]
+    if mode.selects() {
+        log::debug!("Executable selection: tracer transport ready for {root}");
+    }
     drop(child.stdin.take());
     let stdout = child.stdout.take().context("missing discovery stdout")?;
     let stderr = child.stderr.take().context("missing discovery stderr")?;
@@ -2491,6 +2508,10 @@ fn query_on_tracer(
                 error
             })?;
         let status = trace(root, &mut observations, &mut tracees);
+        #[cfg(feature = "mapping")]
+        if mode.selects() {
+            log::debug!("Executable selection: trace completed for {root}: {status:?}");
+        }
         drop(tracees);
         if let Some(broker) = broker {
             broker

@@ -204,6 +204,10 @@ pub(crate) async fn select(
             .env_clear()
             .envs(environment)
             .args(arguments);
+        log::debug!(
+            "Starting guarded compiler launcher probe: {:?}",
+            command.get_program()
+        );
         let (output, observations) = super::probe::run(
             command,
             private.path(),
@@ -211,6 +215,10 @@ pub(crate) async fn select(
             None,
             DiscoveryMode::GuardedSelectExecutable,
         )?;
+        log::debug!(
+            "Guarded compiler launcher probe finished: {}",
+            output.status
+        );
         ensure!(
             output.status.signal() == Some(libc::SIGKILL)
                 && output.stdout.is_empty()

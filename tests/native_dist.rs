@@ -101,7 +101,7 @@ impl Process {
             .env(
                 "SCCACHE_LOG",
                 if role == "node" {
-                    "info,sccache::server=debug,sccache::compiler=debug,native_placement_replay=trace,native_body_transfer=trace"
+                    "info,sccache::server=debug,sccache::compiler=debug,sccache_build_runtime::discovery=debug,native_placement_replay=trace,native_body_transfer=trace"
                 } else {
                     "info,native_placement_replay=trace,native_body_transfer=trace"
                 },
@@ -4760,6 +4760,10 @@ impl DirectCompilerFixture<'_> {
             if let Some(process) = &self.service.process {
                 let status = fs::read_to_string(format!("/proc/{}/status", process.child.id()));
                 eprintln!("origin node process: {status:?}");
+                let stat = fs::read_to_string(format!("/proc/{}/stat", process.child.id()));
+                eprintln!("origin node stat (last field is wait status): {stat:?}");
+                let memory = fs::read_to_string("/sys/fs/cgroup/memory.events");
+                eprintln!("cgroup memory events: {memory:?}");
                 eprintln!("origin node log: {}", fs::read_to_string(&process.log)?);
             }
             anyhow::bail!(
