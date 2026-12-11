@@ -8,7 +8,7 @@ use super::{
     Arc, BTreeMap, BackgroundSession, Config, Duration, Errno, FileAttr, FileExt, FileHandle,
     FileType, Generation, INodeNo, IntermediateReference, IntermediateState, MountOption, Mutex,
     OsStr, OsString, Path, PathBuf, REFERENCE_XATTR, Result, SESSION_XATTR, Spool, SystemTime,
-    Ticket, ensure, fs_error, lock, missing, unix_time,
+    ensure, fs_error, lock, missing, unix_time,
 };
 use crate::{BlobRef, RegistryProjection, TreeEntry, TreeMetadata};
 use anyhow::Context;
@@ -515,4 +515,85 @@ pub(super) fn mount(
         _session: session,
         publisher,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ContentId, PackageCompression, PackageIdentity, PackageReceipt, PackageSource,
+        RetainedPackage, TreeManifest, TreePath, wire::Ticket,
+    };
+
+    #[test]
+    fn manifest_namespace_publishes_all_entries_without_backing_files() -> Result<()> {
+        let identity = PackageIdentity {
+            sha256: [17; 32],
+            compression: PackageCompression::Gzip,
+        };
+        let blob = BlobRef {
+            id: ContentId([9; 32]),
+            size: 123,
+        };
+        let manifest = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([
+                (
+                    TreePath::new(b"crate-1.0.0".to_vec())?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+                (
+                    TreePath::new(b"crate-1.0.0/Cargo.toml".to_vec())?,
+                    TreeEntry::File {
+                        blob,
+                        metadata: TreeMetadata::compiler_file(0o644),
+                    },
+                ),
+                (
+                    TreePath::new(b"crate-1.0.0/src".to_vec())?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+                (
+                    TreePath::new(b"crate-1.0.0/src/lib.rs".to_vec())?,
+                    TreeEntry::File {
+                        blob,
+                        metadata: TreeMetadata::compiler_file(0o755),
+                    },
+                ),
+            ]),
+        };
+        let package = RetainedPackage {
+            receipt: PackageReceipt {
+                source: PackageSource { identity, size: 12 },
+                tree: manifest.id()?,
+            },
+            manifest,
+        };
+        let projection = RegistryProjection::new(
+            PathBuf::from("/registry/first/crate-1.0.0"),
+            Ticket([42; 32]),
+            package,
+            identity,
+            "crate-1.0.0",
+        )?;
+        let mut ns = Namespace::new();
+        assert_eq!(ns.directory(INodeNo::ROOT)?.len(), 2);
+        ns.publish(OsStr::new("first"), &projection)?;
+        let first = ns.node(INodeNo::ROOT)?.children()?[OsStr::new("first")];
+        let package = ns.node(first)?.children()?[OsStr::new("crate-1.0.0")];
+        let cargo = ns.node(package)?.children()?[OsStr::new("Cargo.toml")];
+        let src = ns.node(package)?.children()?[OsStr::new("src")];
+        let lib = ns.node(src)?.children()?[OsStr::new("lib.rs")];
+        assert_eq!(ns.attr(cargo)?.size, blob.size);
+        assert_eq!(ns.attr(cargo)?.perm, 0o644);
+        assert_eq!(ns.attr(lib)?.perm, 0o755);
+        assert!(cargo != lib);
+        assert!(matches!(ns.node(cargo)?.data, EntryData::File(actual) if actual == blob));
+        assert_eq!(ns.directory(package)?.len(), 4);
+        assert_eq!(ns.node(src)?.parent, package);
+        assert!(ns.publish(OsStr::new("first"), &projection).is_err());
+        assert_eq!(ns.directory(INodeNo::ROOT)?.len(), 3);
+        assert_eq!(ns.nodes.len(), 6);
+        Ok(())
+    }
 }
