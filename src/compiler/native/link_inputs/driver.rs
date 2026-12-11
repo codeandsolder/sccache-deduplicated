@@ -705,6 +705,25 @@ fn expand_capture(
     )
 }
 
+#[cfg(test)]
+fn captured_generated_responses(
+    request: &crate::build_runtime::wire::LinkRequest,
+) -> Result<CapturedInvocation> {
+    let mut capture = CapturedInvocation::from_request(request)?;
+    // These paths are created in the worker's private namespace.
+    capture
+        .live
+        .as_mut()
+        .context("missing live capture")?
+        .generated
+        .extend([
+            PathBuf::from("/captured/outer"),
+            PathBuf::from("/captured/inner with space"),
+            PathBuf::from("/captured/third"),
+        ]);
+    Ok(capture)
+}
+
 #[test]
 fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result<()> {
     use crate::build_runtime::{
@@ -716,9 +735,13 @@ fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result
         },
     };
     use crate::compiler::native::link_capture::NeedLinkProbe;
-    let cwd = PathBuf::from("/captured");
     let transformer = crate::dist::PathTransformer::new();
-    let input = LinkInputs::new(PathBuf::from("/bin/false"), cwd, Vec::new(), &transformer);
+    let input = LinkInputs::new(
+        "/bin/false".into(),
+        "/captured".into(),
+        Vec::new(),
+        &transformer,
+    );
     let mut request = LinkRequest {
         arguments: vec![b"@outer".to_vec()],
         cwd: BuildPath::new(b"/captured".to_vec())?,
@@ -729,18 +752,7 @@ fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result
     };
     let syntax = linker_response_syntax(b"LLD 23.1.5 (compatible with GNU linkers)", false, &[])?;
     let expand = |request: &LinkRequest| {
-        let mut capture = CapturedInvocation::from_request(request)?;
-        // These paths are created in the worker's private namespace.
-        capture
-            .live
-            .as_mut()
-            .context("missing live capture")?
-            .generated
-            .extend([
-                PathBuf::from("/captured/outer"),
-                PathBuf::from("/captured/inner with space"),
-                PathBuf::from("/captured/third"),
-            ]);
+        let capture = captured_generated_responses(request)?;
         expand_capture(&input, &capture, syntax, &mut ResponseBudget::default())
     };
     let invocation = request.invocation_id()?;
