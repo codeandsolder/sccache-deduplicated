@@ -7951,7 +7951,7 @@ fn native_nonterminal_script_driver(fixture: &DirectCompilerFixture<'_>) -> Resu
 /// Optional qualification of an installed cross-compiler wrapper on a host
 /// with its SDK. Ordinary CI always runs the portable synthetic contract.
 fn native_external_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
-    let Some(driver) = std::env::var_os("SCCACHE_TEST_CROSS_GCC_WRAPPER") else {
+    let Some(driver) = std::env::var_os("TEST_CROSS_GCC_WRAPPER") else {
         return Ok(());
     };
     let driver = PathBuf::from(driver);
