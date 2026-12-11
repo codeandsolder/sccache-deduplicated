@@ -6,7 +6,6 @@ use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -38,6 +37,18 @@ impl PluginLoader {
             Self::Ignored
         } else {
             Self::Deferred
+        }
+    }
+
+    const fn information(self, coff: bool) -> closure::InformationOptions {
+        if coff {
+            return closure::InformationOptions::Unknown;
+        }
+        match self {
+            Self::Bfd => closure::InformationOptions::Bfd,
+            Self::Gold => closure::InformationOptions::Gold,
+            Self::Ignored => closure::InformationOptions::Lld,
+            Self::Deferred => closure::InformationOptions::Unknown,
         }
     }
 }
@@ -278,19 +289,57 @@ fn has_response_files(arguments: &[OsString]) -> bool {
     })
 }
 
+/// Read-only tool information has the same verified observation contract
+/// as compiler-identification and loader queries. Do not retain an
+/// unvalidated result or introduce a second cache for linker planning.
+fn query_information(
+    program: &Path,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    arguments: Vec<OsString>,
+) -> Result<std::process::Output> {
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(memo) = crate::compiler::preparation::probe_memo() {
+        return memo.run_sync(&crate::compiler::probe_memo::Invocation::from_environment(
+            program,
+            cwd,
+            environment.clone(),
+            arguments,
+            None,
+        ));
+    }
+    let private = tempfile::Builder::new()
+        .prefix("sccache-tool-information-")
+        .tempdir()?;
+    DiscoveryPaths::query_native(
+        program,
+        &arguments,
+        cwd,
+        environment,
+        private.path(),
+        &BTreeSet::new(),
+        None,
+        crate::build_runtime::DiscoveryMode::CaptureOnly,
+    )
+    .map(|(output, _)| output)
+}
+
 fn query_version(
     program: &Path,
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
     arguments: &[OsString],
 ) -> Result<Vec<u8>> {
-    let mut query = Command::new(program);
-    query.current_dir(cwd).env_clear().envs(environment);
     // rust-lld is a multiplexer. Preserve its leading flavor selector.
-    if let Some(pair) = arguments.get(..2).filter(|pair| pair[0] == "-flavor") {
-        query.args(pair);
-    }
-    let version = query.arg("--version").output()?;
+    let mut query = arguments
+        .get(..2)
+        .filter(|pair| pair[0] == "-flavor")
+        .map_or_else(Vec::new, <[OsString]>::to_vec);
+    query.push("--version".into());
+    let version = query_information(program, cwd, environment, query)?;
     ensure!(
         version.status.success(),
         "query selected tool version: {}",
@@ -311,6 +360,21 @@ fn query_linker_version(
         environment.remove(OsStr::new(key));
     }
     query_version(program, cwd, &environment, arguments)
+}
+
+/// Only an invocation that actually selects a linker needs its target
+/// classified. Compile-only wrappers need not implement -dumpmachine.
+fn native_driver_target(
+    program: &Path,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    mut arguments: Vec<OsString>,
+) -> Result<bool> {
+    arguments.push("-dumpmachine".into());
+    let target = query_information(program, cwd, environment, arguments)?;
+    ensure!(target.status.success(), "query C link target");
+    let target = std::str::from_utf8(&target.stdout)?.trim();
+    Ok(target.contains("linux") && native_arch(target.split('-').next().unwrap_or_default()))
 }
 
 pub(super) struct DriverPlan {
@@ -975,7 +1039,7 @@ impl DriverPlan {
             (executable, flavor),
             (cwd, environment),
             (expanded, response_files, response_budget),
-            target.native,
+            Some(target.native),
             DriverMode::CapturedLink {
                 generated,
                 logical_cwd: &capture.cwd,
@@ -1000,25 +1064,13 @@ impl DriverPlan {
         let mut response_budget = ResponseBudget::default();
         let (expanded, response_files) =
             expand_capture(input, capture, syntax, &mut response_budget)?;
-        let mut query = Command::new(&input.compiler);
-        let target = query
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(&environment)
-            .args(driver_search_arguments(&expanded))
-            .arg("-dumpmachine")
-            .output()?;
-        ensure!(target.status.success(), "query C link target");
-        let target = std::str::from_utf8(&target.stdout)?.trim();
-        let native =
-            target.contains("linux") && native_arch(target.split('-').next().unwrap_or(""));
         Self::from_driver(
             input,
             capture,
             (executable, "gnu-cc"),
             (cwd, environment),
             (expanded, response_files, response_budget),
-            native,
+            None,
             DriverMode::Direct { stdin },
         )
     }
@@ -1033,11 +1085,12 @@ impl DriverPlan {
             closure::ResponseFiles,
             ResponseBudget,
         ),
-        native: bool,
+        native: Option<bool>,
         mode: DriverMode<'_>,
     ) -> Result<Self> {
         let opaque_driver = flavor.ends_with("-cc")
             && super::super::super::c_driver_environment::opaque_driver_extension(&expanded);
+        let target_arguments = native.is_none().then(|| driver_search_arguments(&expanded));
         let ResolvedDriver {
             linker,
             arguments,
@@ -1071,6 +1124,12 @@ impl DriverPlan {
                 discovery,
             });
         };
+        let native = match target_arguments {
+            Some(arguments) => {
+                native_driver_target(&input.compiler, &cwd, &environment, arguments)?
+            }
+            None => native.context("missing captured linker target")?,
+        };
         let version = query_linker_version(&linker, &cwd, &environment, &arguments)?;
         let bfd = version.starts_with(b"GNU ld");
         let plugin_loader = PluginLoader::from_version(&version);
@@ -1095,16 +1154,6 @@ impl DriverPlan {
             // ELF lld uses the explicit search paths supplied by its driver.
             (Vec::new(), None)
         };
-        let information = if coff {
-            closure::InformationOptions::Unknown
-        } else {
-            match plugin_loader {
-                PluginLoader::Bfd => closure::InformationOptions::Bfd,
-                PluginLoader::Gold => closure::InformationOptions::Gold,
-                PluginLoader::Ignored => closure::InformationOptions::Lld,
-                PluginLoader::Deferred => closure::InformationOptions::Unknown,
-            }
-        };
         Ok(Self {
             executable,
             arguments,
@@ -1119,7 +1168,7 @@ impl DriverPlan {
                 default_paths: default_search,
                 output_format,
                 bfd,
-                information,
+                information: plugin_loader.information(coff),
                 coff,
                 coff_library_path: coff_library_path(capture),
                 reproduce: reproduce_destination(plugin_loader, capture),
@@ -1234,15 +1283,10 @@ fn gnu_linker_defaults(
 ) -> Result<(Vec<PathBuf>, Option<closure::BfdOutputFormat>)> {
     // GNU ld's default script reflects the selected emulation and
     // sysroot; neither is necessarily the compiler's host default.
-    let mut command = Command::new(linker);
-    command
-        .current_dir(cwd)
-        .env_clear()
-        .envs(environment)
-        .arg("--verbose");
+    let mut query = vec![OsString::from("--verbose")];
     let selection = closure::BfdDefaults::from_arguments(arguments.to_vec())?;
     if let Some(emulation) = selection.emulation {
-        command.arg("-m").arg(emulation);
+        query.extend(["-m".into(), emulation]);
     }
     if let Some(sysroot) = selection.sysroot {
         let sysroot = if sysroot.is_absolute() {
@@ -1250,18 +1294,18 @@ fn gnu_linker_defaults(
         } else {
             sysroot
         };
-        command.arg("--sysroot").arg(sysroot);
+        query.extend(["--sysroot".into(), sysroot.into_os_string()]);
     }
     match selection.endian {
         closure::OutputEndian::Default => {}
         closure::OutputEndian::Big => {
-            command.arg("-EB");
+            query.push("-EB".into());
         }
         closure::OutputEndian::Little => {
-            command.arg("-EL");
+            query.push("-EL".into());
         }
     }
-    let output = command.output()?;
+    let output = query_information(linker, cwd, environment, query)?;
     ensure!(output.status.success(), "query GNU ld search directories");
     let name = if selection.format.is_some() || selection.custom_script {
         selection.format
