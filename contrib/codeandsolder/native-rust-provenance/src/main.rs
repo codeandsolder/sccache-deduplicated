@@ -2,23 +2,32 @@
 
 extern crate rustc_driver;
 extern crate rustc_interface;
+extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
 
 #[path = "../../../../crates/build-runtime/src/runtime_receipt/source_protocol.rs"]
 mod source_protocol;
 
-use rustc_driver::Callbacks;
+use rustc_driver::{Callbacks, Compilation};
 use rustc_interface::interface::Config;
+use rustc_middle::ty::TyCtxt;
 use rustc_session::{EarlyDiagCtxt, output::ErrorOutputType};
-use rustc_span::source_map::{FileLoader, RealFileLoader};
-use source_protocol::{CAPABILITY, END_SOURCE_ACCESS, SOURCE_PRCTL, SourceAccess};
+use rustc_span::{
+    FileName,
+    source_map::{FileLoader, RealFileLoader},
+};
+use source_protocol::{
+    ANALYSIS_COMPLETE, ANALYZED_SOURCE, CAPABILITY, COMPILATION_COMPLETE, END_SOURCE_ACCESS,
+    SOURCE_PRCTL, SourceAccess,
+};
 use std::{
+    collections::BTreeSet,
     io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 // Put the actual marker syscall in the driver executable, rather than a
@@ -77,7 +86,26 @@ impl Drop for Scope {
     }
 }
 
-struct ObservedLoader;
+type LoadedSources = Arc<Mutex<BTreeSet<PathBuf>>>;
+
+fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir().unwrap().join(path)
+    }
+}
+
+struct ObservedLoader(LoadedSources);
+
+impl ObservedLoader {
+    fn loaded<T>(&self, path: &Path, result: io::Result<T>) -> io::Result<T> {
+        if result.is_ok() {
+            self.0.lock().unwrap().insert(absolute(path));
+        }
+        result
+    }
+}
 
 impl FileLoader for ObservedLoader {
     fn file_exists(&self, path: &Path) -> bool {
@@ -87,12 +115,12 @@ impl FileLoader for ObservedLoader {
 
     fn read_file(&self, path: &Path) -> io::Result<String> {
         let _scope = Scope::enter(SourceAccess::Text, path);
-        RealFileLoader.read_file(path)
+        self.loaded(path, RealFileLoader.read_file(path))
     }
 
     fn read_binary_file(&self, path: &Path) -> io::Result<Arc<[u8]>> {
         let _scope = Scope::enter(SourceAccess::Binary, path);
-        RealFileLoader.read_binary_file(path)
+        self.loaded(path, RealFileLoader.read_binary_file(path))
     }
 
     fn current_directory(&self) -> io::Result<PathBuf> {
@@ -101,17 +129,55 @@ impl FileLoader for ObservedLoader {
 }
 
 #[derive(Default)]
-struct ProvenanceCallbacks(rustc_driver::TimePassesCallbacks);
+struct ProvenanceCallbacks {
+    driver: rustc_driver::TimePassesCallbacks,
+    loaded: LoadedSources,
+    analyzed: bool,
+}
 
 impl Callbacks for ProvenanceCallbacks {
     fn config(&mut self, config: &mut Config) {
-        self.0.config(config);
-        config.file_loader = Some(Box::new(ObservedLoader));
+        self.driver.config(config);
+        config.file_loader = Some(Box::new(ObservedLoader(self.loaded.clone())));
+    }
+
+    fn after_analysis<'tcx>(
+        &mut self,
+        compiler: &rustc_interface::interface::Compiler,
+        tcx: TyCtxt<'tcx>,
+    ) -> Compilation {
+        if !tcx.dep_graph.is_fully_enabled() || compiler.codegen_backend.name() != "llvm" {
+            return Compilation::Continue;
+        }
+        let loaded = self.loaded.lock().unwrap();
+        let mut inventory = BTreeSet::new();
+        for file in tcx.sess.source_map().files().iter() {
+            if file.is_imported() {
+                continue;
+            }
+            if let FileName::Real(name) = &file.name
+                && let Some(local) = name.local_path()
+            {
+                let path = absolute(local);
+                if loaded.contains(&path) {
+                    inventory.insert(path);
+                }
+            }
+        }
+        for path in inventory {
+            marker(ANALYZED_SOURCE, path.as_os_str().as_bytes());
+        }
+        marker(ANALYSIS_COMPLETE, &[]);
+        self.analyzed = true;
+        Compilation::Continue
     }
 }
 
 fn main() -> ExitCode {
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--sccache-source-access-version") {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--sccache-source-access-version")
+    {
         println!("{CAPABILITY}");
         return ExitCode::SUCCESS;
     }
@@ -120,7 +186,14 @@ fn main() -> ExitCode {
     rustc_driver::install_ice_hook(rustc_driver::DEFAULT_BUG_REPORT_URL, |_| ());
     rustc_driver::install_ctrlc_handler();
     let mut callbacks = ProvenanceCallbacks::default();
-    rustc_driver::catch_with_exit_code(|| {
-        rustc_driver::compiler_entrypoint(&rustc_driver::args::raw_args(&early_dcx), &mut callbacks);
-    })
+    let result = rustc_driver::catch_with_exit_code(|| {
+        rustc_driver::compiler_entrypoint(
+            &rustc_driver::args::raw_args(&early_dcx),
+            &mut callbacks,
+        );
+    });
+    if result == ExitCode::SUCCESS && callbacks.analyzed {
+        marker(COMPILATION_COMPLETE, &[]);
+    }
+    result
 }
