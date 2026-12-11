@@ -1832,19 +1832,23 @@ Independent nested launchers that do not inherit a build-directory
 selection use unique scratch leases rather than claiming the primary slot.
 No container-wide Cargo configuration forces unrelated builds into that
 slot. Different runtime sessions own disjoint mount namespaces and backing
-directories. An explicit `CARGO_BUILD_BUILD_DIR` is a caller-owned retention
+directories. An explicit `CARGO_BUILD_BUILD_DIR` is a caller-owned publication
 root: the launcher resolves the effective directory through Cargo and scopes
-mutable state beneath `.sccache-retained/<final-target-path-hash>/{workspace-path-hash}`.
-The target hash uses the literal absolute final output coordinate, since Cargo
-can retain integration-test executables with embedded `CARGO_BIN_EXE` paths.
-Changing that coordinate must invalidate Cargo freshness even for the same
-workspace. This does not partition the content-addressed compiler cache.
-Explicit CLI build-directory overrides retain Cargo's precedence and are
-scoped as well. Relative CLI configuration-file paths retain Cargo's own
-resolution semantics. The outer command selects its scoped directory via CLI;
-raw recursive Cargo inherits a separate workspace-partitioned nested tree.
-`sccache --cargo-all -- <cargo arguments>` retains materialized intermediates
-under the selected Cargo build or target directory using the same scope.
+materialized build outputs beneath
+`.sccache-retained/<final-target-path-hash>/<workspace-path-hash>/current/primary`.
+The two hashes use the exact absolute publication and workspace coordinates.
+The outer command selects this stable directory via CLI; raw recursive Cargo
+inherits a separate `current/nested/{workspace-path-hash}` tree.
+Each compiling invocation obtains exclusive scope and descendant ownership,
+rotates any previous materialized generation aside, and builds in a fresh
+tree at the identical absolute coordinate. After completion, the superseded
+tree is reclaimed; a failed invocation restores its preceding intermediate
+tree, not the independently caller-owned final aliases. No previous Cargo
+mtime fingerprints can suppress a new compiler or build-script action.
+Compiler CAS reuse, including unchanged generated source, is independent of
+the scope hash. Explicit CLI build-directory overrides retain Cargo's
+precedence and relative configuration-file origin. `sccache --cargo-all`
+retains materialized outputs under the same fresh-publication policy.
 Arbitrary external subcommands inherit an explicitly selected root template
 and remain responsible for their own additional output configuration.
 
@@ -1885,11 +1889,16 @@ publication paths. A caller-selected final publication directory is also
 the scope of `cargo clean`; do not share it when independent cleanup is
 required.
 
-Partitioning intermediates does not change stock Cargo's input
-freshness semantics. Its experimental content-fingerprint mode requires both
-checksum freshness and `build.fingerprint = "content"`, and does not detect
-same-mtime changes to build-script rerun-if-changed inputs
-([#1275](https://github.com/codeandsolder/sccache-deduplicated/issues/1275)).
+Stock Cargo's experimental checksum mode does not cover same-mtime changes
+to build-script file inputs. Managed compilation therefore starts a fresh
+intermediate transaction rather than modifying Cargo's private fingerprints
+or selecting the checksum-dependent rustc action identity. This includes
+explicit durable publication roots. Unchanged actions may be submitted again
+but use the content-addressed compiler cache. Within a transaction, raw
+recursive stock Cargo retains its own upstream freshness semantics; arbitrary
+external subcommands and prebuilt inputs remain caller-owned. Independent
+consumers of exported executables must use independent publication targets,
+including for cleanup and subsequent builds.
 
 Hardware-dependent execution is an explicit separate phase. The managed site
 `cargo --destination-artifacts NEW_DIRECTORY build|test ...` materializes
