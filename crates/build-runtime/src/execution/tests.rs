@@ -3137,28 +3137,43 @@ printf 'object' > /out/nested/object"#,
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+struct RuntimeFixtureCaller(bool);
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl crate::runtime_receipt::validation::CallerNamespace for RuntimeFixtureCaller {
+    fn discover(
+        &mut self,
+        path: &BuildPath,
+    ) -> Result<crate::runtime_receipt::validation::CallerEntry> {
+        use crate::runtime_receipt::{overlay::PathKind, validation::CallerEntry};
+        Ok(if self.0 && path.as_bytes() == b"/src/selected" {
+            CallerEntry::Present(PathKind::File)
+        } else {
+            CallerEntry::Absent
+        })
+    }
+
+    fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 #[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
 fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
     use crate::runtime_receipt::{
         namespace::ManifestNamespace,
-        overlay::PathKind,
-        validation::{CallerEntry, CallerNamespace, Validation, reconcile},
+        validation::{Validation, reconcile},
     };
-    struct Caller(bool);
-    impl CallerNamespace for Caller {
-        fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
-            Ok(if self.0 && path.as_bytes() == b"/src/selected" {
-                CallerEntry::Present(PathKind::File)
-            } else {
-                CallerEntry::Absent
-            })
-        }
-        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
-            Ok(Vec::new())
-        }
-    }
-
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;
     let id = shell_root(&store)?;
@@ -3180,7 +3195,7 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
             &mut || Ok(()),
         )?;
         let ns = ManifestNamespace::new(root.manifest(), BTreeMap::new())?;
-        let mut caller = Caller(attempt == 0);
+        let mut caller = RuntimeFixtureCaller(attempt == 0);
         let mut decision = None;
         let result = execute_observed(
             &spec,
@@ -3255,17 +3270,8 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
 fn concurrent_namespace_operations_preserve_observation_order() -> Result<()> {
     use crate::runtime_receipt::{
         namespace::ManifestNamespace,
-        validation::{CallerEntry, CallerNamespace, Validation, reconcile},
+        validation::{Validation, reconcile},
     };
-    struct EmptyCaller;
-    impl CallerNamespace for EmptyCaller {
-        fn discover(&mut self, _: &BuildPath) -> Result<CallerEntry> {
-            Ok(CallerEntry::Absent)
-        }
-        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
-            Ok(Vec::new())
-        }
-    }
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;
     let id = shell_root_with_tools(
@@ -3336,7 +3342,7 @@ printf 'complete' > /out/nested/object"#,
                 assert!(matches!(
                     reconcile(
                         &ns,
-                        &mut EmptyCaller,
+                        &mut RuntimeFixtureCaller(false),
                         &receipt,
                         &BTreeSet::new(),
                         &BTreeSet::new()

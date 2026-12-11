@@ -4134,10 +4134,59 @@ async fn early_artifact_is_retained_before_terminal_success_and_cannot_change() 
     Ok(())
 }
 
+fn runtime_execution_observation(
+    name: &[u8],
+) -> Result<crate::runtime_receipt::RuntimeObservation> {
+    use crate::runtime_receipt::{ObservedPath, RuntimeObservation};
+    let path = ObservedPath::new(name.to_vec())?;
+    Ok(RuntimeObservation::Executed {
+        path: path.clone(),
+        image: path.clone(),
+        chain: vec![path],
+        interpreter: None,
+    })
+}
+
+fn verify_final_observation_prefix(
+    service: &NativeSessions,
+    ticket: Ticket,
+    publisher: Publisher,
+    prefix: &crate::runtime_receipt::RuntimeReceipt,
+) -> Result<()> {
+    use crate::wire::{DependencyDemand, DependencyRequest};
+    let mut final_receipt = prefix.clone();
+    final_receipt.observations = vec![runtime_execution_observation(b"/different")?];
+    assert!(
+        service
+            .dependency_request(
+                ticket,
+                publisher,
+                DependencyDemand {
+                    sequence: 1,
+                    request: DependencyRequest::Runtime(Box::new(final_receipt)),
+                }
+            )
+            .is_err()
+    );
+    let mut final_receipt = prefix.clone();
+    final_receipt
+        .observations
+        .push(runtime_execution_observation(b"/cc")?);
+    service.dependency_request(
+        ticket,
+        publisher,
+        DependencyDemand {
+            sequence: 1,
+            request: DependencyRequest::Runtime(Box::new(final_receipt)),
+        },
+    )?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn observed_early_artifacts_require_their_exact_runtime_prefix() -> Result<()> {
     use crate::{
-        runtime_receipt::{ObservedPath, RuntimeObservation, RuntimeReceipt},
+        runtime_receipt::RuntimeReceipt,
         wire::{
             DependencyDecision, DependencyDemand, DependencyRequest, DependencyResolution,
             DependencySupply, EarlyArtifactProof, EarlyArtifactReceipt, RuntimeDependencies,
@@ -4155,17 +4204,8 @@ async fn observed_early_artifacts_require_their_exact_runtime_prefix() -> Result
         blob: manifest(b"metadata").outputs["obj"].test_file_blob(),
         mode: 0o644,
     };
-    let observed = |name: &[u8]| -> Result<RuntimeObservation> {
-        let path = ObservedPath::new(name.to_vec())?;
-        Ok(RuntimeObservation::Executed {
-            path: path.clone(),
-            image: path.clone(),
-            chain: vec![path],
-            interpreter: None,
-        })
-    };
     let prefix = RuntimeReceipt {
-        observations: vec![observed(b"/rustc")?],
+        observations: vec![runtime_execution_observation(b"/rustc")?],
         private_mounts: BTreeMap::new(),
         incremental_guard: None,
     };
@@ -4238,34 +4278,12 @@ async fn observed_early_artifacts_require_their_exact_runtime_prefix() -> Result
                     .is_err()
             );
         }
-        let mut final_receipt = prefix.clone();
-        final_receipt.observations = vec![observed(b"/different")?];
-        assert!(
-            service
-                .dependency_request(
-                    ticket,
-                    publisher,
-                    DependencyDemand {
-                        sequence: 1,
-                        request: DependencyRequest::Runtime(Box::new(final_receipt)),
-                    }
-                )
-                .is_err()
-        );
-        let mut final_receipt = prefix.clone();
-        final_receipt.observations.push(observed(b"/cc")?);
-        service.dependency_request(
-            ticket,
-            publisher,
-            DependencyDemand {
-                sequence: 1,
-                request: DependencyRequest::Runtime(Box::new(final_receipt)),
-            },
-        )?;
+        verify_final_observation_prefix(&service, ticket, publisher, &prefix)?;
         service.fail(ticket, publisher)?;
         service.close(ticket, Publisher::Client)?;
     }
     service.close_retention(group, owner)?;
+    drop(service);
     Ok(())
 }
 
