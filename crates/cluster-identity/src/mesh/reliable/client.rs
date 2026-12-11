@@ -535,7 +535,9 @@ impl Mesh {
                 "reliable RPC peer authorization revoked"
             );
             let mut links = self.links_to(peer.0, peer.1);
-            links.sort_unstable_by_key(|link| {
+            // Heartbeats update RTT concurrently. Capture each ranking key
+            // once; reevaluating it during a comparison violates total order.
+            links.sort_by_cached_key(|link| {
                 let info = link.info();
                 (info.round_trip.unwrap_or(Duration::MAX), info.connection)
             });
