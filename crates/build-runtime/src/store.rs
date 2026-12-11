@@ -1093,31 +1093,61 @@ impl Inner {
             Err(error) => return Err(error.into()),
         };
         let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.mode() & 0o222 != 0
-            || metadata.uid() != rustix::process::geteuid().as_raw()
-        {
-            return Ok(None);
-        }
-        let mut reader = match BlobReader::open_indexed(file, encoding, metadata.len(), size) {
-            Ok(reader) => reader,
-            // A malformed or truncated container needs verified replacement,
-            // not a transport retry. Preserve real OS and index errors.
-            Err(error) if blob_codec::is_invalid_blob_payload(&error) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        if !self.integrity.verify(
-            &self.db,
-            &mut reader,
-            BlobRef { id, size },
-            encoding,
-            crate::FileVersion::from(&metadata),
-        )? {
-            return Ok(None);
-        }
+        let reader = self.verify_opened_inode(file, metadata, encoding, BlobRef { id, size })?;
         // Batch new mature observations outside publication exclusion.
-        self.checkpoint_integrity(false)?;
-        Ok(Some((reader, encoding)))
+        if reader.is_some() {
+            self.checkpoint_integrity(false)?;
+        }
+        Ok(reader.map(|reader| (reader, encoding)))
+    }
+
+    fn verify_opened_inode(
+        &self,
+        mut file: File,
+        mut metadata: fs::Metadata,
+        encoding: BlobEncoding,
+        blob: BlobRef,
+    ) -> Result<Option<BlobReader>> {
+        use integrity::Verification;
+        let started = Instant::now();
+        loop {
+            if !metadata.is_file()
+                || metadata.mode() & 0o222 != 0
+                || metadata.uid() != rustix::process::geteuid().as_raw()
+            {
+                return Ok(None);
+            }
+            let version = crate::FileVersion::from(&metadata);
+            match BlobReader::open_indexed(file, encoding, metadata.len(), blob.size) {
+                Ok(mut reader) => {
+                    match self
+                        .integrity
+                        .verify(&self.db, &mut reader, blob, encoding, version)?
+                    {
+                        Verification::Valid => return Ok(Some(reader)),
+                        Verification::Invalid => return Ok(None),
+                        Verification::Changed => file = reader.into_file(),
+                    }
+                }
+                Err((opened, error)) if blob_codec::is_invalid_blob_payload(&error) => {
+                    // A malformed layout can also be the result of a racing
+                    // modification. The constructor returns the descriptor
+                    // on failure so the next observation cannot change inode.
+                    file = opened;
+                    metadata = file.metadata()?;
+                    if crate::FileVersion::from(&metadata) == version {
+                        return Ok(None);
+                    }
+                }
+                Err((_, error)) => return Err(error.into()),
+            }
+            ensure!(
+                started.elapsed() < sccache_timing::timeouts().native_authorization(),
+                anyhow::Error::from(crate::NativeServiceBusy)
+                    .context("CAS inode version did not stabilize during verification")
+            );
+            metadata = file.metadata()?;
+        }
     }
 
     fn checkpoint_integrity(&self, maintenance: bool) -> Result<()> {
