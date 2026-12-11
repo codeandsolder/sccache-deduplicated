@@ -3884,3 +3884,87 @@ fn verify_source_roles(
     assert_eq!(caller.source.contains(&source), qualified);
     Ok(())
 }
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires installed pinned source provenance driver, Linux Bubblewrap, ptrace and ldd"]
+fn rustc_analysis_inventory_describes_actual_loaded_sources() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let (mut spec, policy) = incremental_rustc_fixture(
+        temp.path(),
+        &store,
+        "sccache-rustc-provenance",
+        &[
+            "--crate-name=source_inventory",
+            "--emit=link=/out/nested/object",
+        ],
+    )?;
+    let lease = store
+        .lookup_tree(spec.root.id)?
+        .context("missing driver root")?;
+    let path = spec.command.executable.clone();
+    let TreeEntry::File { blob, .. } = &lease.manifest().entries[path
+        .as_bytes()
+        .strip_prefix(b"/")
+        .context("driver coordinate")?]
+    else {
+        anyhow::bail!("missing regular provenance driver");
+    };
+    spec.source_driver = Some(crate::SourceDriver {
+        path,
+        content: blob.id,
+    });
+    spec.rust_argument_offset = Some(0);
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    let source = temp.path().join("source");
+    fs::create_dir(&source)?;
+    fs::write(source.join("source.rs"), b"#![no_std]\nmod child;\npub fn value() -> u32 { child::value() }\npub static DATA: &[u8] = include_bytes!(\"data.bin\");\n")?;
+    fs::write(source.join("child.rs"), b"pub fn value() -> u32 { 42 }\n")?;
+    fs::write(source.join("data.bin"), [0xff, 0x80, 0, 0x42])?;
+    fs::write(source.join("unused.rs"), b"compile_error!(\"not loaded\");")?;
+    let source_tree = store.capture_tree(&source)?;
+    spec.mounts
+        .insert(BuildPath::new(b"/src".to_vec())?, source_tree.id());
+    let leases = acquire_execution_inputs(&spec, &store)?;
+    let result = execute_observed(
+        &spec,
+        &store,
+        &policy,
+        &leases,
+        || Ok(()),
+        |_| {},
+        ObservationAttempt {
+            early: None,
+            approve_early: None,
+            metadata_limit: 64 << 20,
+            incremental_seed: None,
+            linker: None,
+            approve: &mut |status, receipt, _| {
+                ensure!(status.success(), "observed compiler failed: {status}");
+                let paths = receipt
+                    .analyzed_sources()
+                    .context("missing completed analysis inventory")?
+                    .into_iter()
+                    .map(|path| path.as_bytes())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(
+                    paths,
+                    BTreeSet::from([
+                        b"/src/source.rs".as_slice(),
+                        b"/src/child.rs".as_slice(),
+                        b"/src/data.bin".as_slice(),
+                    ])
+                );
+                Ok(Some(ContentId::of(b"compiler analysis fixture")))
+            },
+        },
+    )?
+    .context("missing successful compiler result")?;
+    assert!(result.successful_result().is_some());
+    Ok(())
+}
