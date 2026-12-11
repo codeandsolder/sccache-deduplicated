@@ -3548,6 +3548,8 @@ fn verify_descriptor_fixture(
             kind: crate::OutputKind::File,
         },
     );
+    let static_result = execute_test(&spec, store, &policy, None, || Ok(()))?;
+    let static_numeric = descriptor_numeric_output(&static_result)?;
     spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     let leases = acquire_execution_inputs(&spec, store)?;
     let ns = ManifestNamespace::new(manifest, BTreeMap::from([(mount, &mounted)]))?
@@ -3595,6 +3597,20 @@ fn verify_descriptor_fixture(
         },
     )?
     .context("missing approved descriptor result")?;
+    let numeric = descriptor_numeric_output(&result)?;
+    assert_eq!(
+        static_numeric, numeric,
+        "static and observed metadata differ"
+    );
+    Ok(numeric)
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn descriptor_numeric_output(result: &CapturedExecution) -> Result<Vec<u8>> {
     let output = result
         .successful_result()
         .context("missing descriptor output")?;

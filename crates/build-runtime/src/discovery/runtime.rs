@@ -1099,6 +1099,7 @@ pub struct ObservationSession {
 }
 
 struct ReceiptData {
+    retain_receipt: bool,
     observations: Vec<Option<RuntimeObservation>>,
     private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
     live: Option<LiveReplay>,
@@ -1137,6 +1138,7 @@ impl ObservationSession {
         Ok(Self {
             gate: Arc::default(),
             shared: Arc::new(Mutex::new(ReceiptData {
+                retain_receipt: true,
                 observations: Vec::new(),
                 live: namespace
                     .map(|namespace| LiveReplay::new(namespace, &private_mounts))
@@ -1154,6 +1156,30 @@ impl ObservationSession {
                     .context("runtime receipt limit too small")?,
             })),
         })
+    }
+
+    /// Static execution requires the same logical filesystem, but does
+    /// not need to retain or encode the complete dependency history.
+    pub(crate) fn metadata_only(
+        private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
+        physical_directories: BTreeSet<BuildPath>,
+        namespace: &ManifestNamespace<'_>,
+    ) -> Result<Self> {
+        let session = Self::with_private_mounts(
+            u64::MAX,
+            private_mounts,
+            Some(physical_directories),
+            Some(namespace),
+        )?;
+        let mut data = session
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
+        data.retain_receipt = false;
+        // Bound each tracee buffer/snapshot, not the cumulative history.
+        data.remaining = 64 << 20;
+        drop(data);
+        Ok(session)
     }
 
     /// Update the admitted topology under the same pathname permit as the
@@ -1183,10 +1209,13 @@ impl ObservationSession {
         namespace: &crate::runtime_receipt::namespace::ManifestNamespace<'_>,
         missing: &BTreeSet<ObservedPath>,
     ) -> Result<BTreeSet<ObservedPath>> {
-        let data = self
+        let mut data = self
             .shared
             .lock()
-            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        if let Some(live) = &mut data.live {
+            return live.shadowed_link_operands(missing);
+        }
         crate::runtime_receipt::validation::shadowed_link_operands(
             namespace,
             &data.private_mounts,
@@ -1287,7 +1316,9 @@ impl Receipt {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
                 let slot = data.observations.len();
-                data.observations.push(None);
+                if data.retain_receipt {
+                    data.observations.push(None);
+                }
                 pending
                     .runtime
                     .as_mut()
@@ -1304,7 +1335,6 @@ impl Receipt {
     }
 
     fn record_at(&self, slot: Option<usize>, observation: RuntimeObservation) -> Result<()> {
-        let size = sccache_binary_codec::encoding().encoded_size(&observation)?;
         let mut data = self
             .shared
             .lock()
@@ -1319,15 +1349,19 @@ impl Receipt {
         {
             data.directory_snapshot.invalidate();
         }
-        data.remaining = data
-            .remaining
-            .checked_sub(size)
-            .context("runtime dependency receipt exceeds budget")?;
         if slot.is_none()
             && let Some(live) = &mut data.live
         {
             live.record(&observation)?;
         }
+        if !data.retain_receipt {
+            return Ok(());
+        }
+        let size = sccache_binary_codec::encoding().encoded_size(&observation)?;
+        data.remaining = data
+            .remaining
+            .checked_sub(size)
+            .context("runtime dependency receipt exceeds budget")?;
         if let Some(slot) = slot {
             let entry = data
                 .observations

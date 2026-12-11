@@ -1157,6 +1157,13 @@ impl LiveReplay {
         )))
     }
 
+    pub(crate) fn shadowed_link_operands(
+        &self,
+        missing: &BTreeSet<ObservedPath>,
+    ) -> Result<BTreeSet<ObservedPath>> {
+        shadowed_operands(&self.0.overlay, missing)
+    }
+
     pub(crate) fn extend_root(&mut self, next: &crate::TreeManifest) -> Result<()> {
         self.0.overlay.extend_root(next)
     }
@@ -1286,18 +1293,27 @@ pub(crate) fn shadowed_link_operands<'a>(
     let mut caller = AdmittedOnly;
     let mut replay = Reconciliation::new(namespace, &mut caller, private_mounts, &members)?;
     replay.replay(observations)?;
+    shadowed_operands(&replay.overlay, missing)
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn shadowed_operands<'a>(
+    overlay: &RuntimeOverlay<'_>,
+    missing: impl IntoIterator<Item = &'a ObservedPath>,
+) -> Result<BTreeSet<ObservedPath>> {
     let mut shadowed = BTreeSet::new();
     for operand in missing {
-        match replay
-            .overlay
-            .resolve(operand, ResolutionPolicy::ordinary(true))?
-        {
+        match overlay.resolve(operand, ResolutionPolicy::ordinary(true))? {
             NamespaceLookup::Failed {
                 path,
                 reason: LookupFailure::Absent,
                 ..
             } => {
-                if replay.overlay.entry(&path)? == PathState::PrivateAbsent {
+                if overlay.entry(&path)? == PathState::PrivateAbsent {
                     shadowed.insert(operand.clone());
                 }
             }

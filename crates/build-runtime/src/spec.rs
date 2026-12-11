@@ -362,12 +362,10 @@ impl ExecutionSpec {
     fn action_input_components(&self) -> Result<BTreeMap<String, ContentId>> {
         let mut components = self.command.input_components()?;
         components.insert("platform".into(), self.platform);
-        if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
-            components.insert(
-                "execution/logical-filesystem".into(),
-                ContentId::of(b"logical-inode-device-allocation-v3"),
-            );
-        }
+        components.insert(
+            "execution/logical-filesystem".into(),
+            ContentId::of(b"logical-inode-device-allocation-v3"),
+        );
         if let Some(offset) = self.rust_response_offset() {
             components.insert(
                 "command/rust-argument-offset".into(),
@@ -641,14 +639,14 @@ impl ExecutionSpec {
             if let Some(mode) = incremental_mode {
                 result_components.insert("compiler/incremental-mode".into(), mode);
             }
+            result_components.insert(
+                "execution/logical-filesystem".into(),
+                components["execution/logical-filesystem"],
+            );
             if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
                 // Runtime observations are scoped to this execution platform
                 // and all independently mounted immutable namespaces.
                 result_components.insert("platform".into(), self.platform);
-                result_components.insert(
-                    "execution/logical-filesystem".into(),
-                    components["execution/logical-filesystem"],
-                );
                 result_components.extend(
                     components
                         .iter()
@@ -1474,7 +1472,11 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            vec!["compiler/semantic", "native/output-contract"]
+            vec![
+                "compiler/semantic",
+                "execution/logical-filesystem",
+                "native/output-contract"
+            ]
         );
         // A generated tree may embed its logical output directory.
         let mut generated = original.clone();

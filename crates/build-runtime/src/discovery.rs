@@ -847,10 +847,11 @@ fn normalize_logical_stat(
         offset_of!(libc::stat, st_blocks),
         i64::try_from(size.div_ceil(512))?.to_ne_bytes(),
     );
+    let block_size: libc::blksize_t = 4096;
     put(
         bytes,
         offset_of!(libc::stat, st_blksize),
-        4096_i64.to_ne_bytes(),
+        block_size.to_ne_bytes(),
     );
     Ok(())
 }

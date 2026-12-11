@@ -1108,7 +1108,12 @@ impl PreparedBuild {
         // inode/device relations. These must not depend on resident CAS views
         // when an execution receipt is replayed against the immutable root.
         let observed = spec.runtime_dependencies.observes();
-        let capacity = if observed {
+        let capacity = if observed
+            || cfg!(all(
+                feature = "normalized-discovery",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )) {
             0
         } else {
             overlay_capacity(&invocation, &leases, &writable, incremental.is_some())
@@ -1710,6 +1715,11 @@ fn prepare_link_relay(
     link_relay::LinkRelay::new(directory, linker.metadata_limit, linker.max_requests)
 }
 
+#[cfg(not(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 #[expect(
     clippy::too_many_arguments,
     reason = "live execution retains its verified CAS store"
@@ -1972,7 +1982,10 @@ fn observe_with_early(
     stderr: &File,
     session: &crate::discovery::runtime::ObservationSession,
     guard: Option<ContentId>,
-    early: Option<(&mut EarlyCapture<'_, '_>, &mut RuntimeEarlyApproval<'_>)>,
+    early: Option<(
+        &mut EarlyCapture<'_, '_>,
+        Option<&mut RuntimeEarlyApproval<'_>>,
+    )>,
     check: &mut Checkpoint<'_>,
 ) -> Result<ExitStatus> {
     let mut early = early
@@ -1984,6 +1997,9 @@ fn observe_with_early(
         check()?;
         if let Some((events, capture, approve)) = &mut early {
             events.drain(stderr, capture, check, &mut |artifact, check| {
+                let Some(approve) = approve else {
+                    return Ok(true);
+                };
                 let Some(mut receipt) = session.prefix()? else {
                     return Ok(false);
                 };
@@ -2000,15 +2016,10 @@ fn observe_with_early(
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn run_observed_attempt(
+fn prepare_observation(
     build: &PreparedBuild,
-    store: &NativeStore,
-    stdin: Stdio,
-    (policy, deadline): (&ExecutionPolicy, Instant),
-    attempt: ObservationAttempt<'_, '_>,
-    early: Option<&mut EarlyCapture<'_, '_>>,
-    check: &mut Checkpoint<'_>,
-) -> Result<Option<(ProcessResult, ContentId)>> {
+    receipt_limit: Option<u64>,
+) -> Result<crate::discovery::runtime::ObservationSession> {
     let mut private_mounts = BTreeMap::new();
     if let Some(incremental) = &build.incremental {
         private_mounts.insert(
@@ -2028,22 +2039,54 @@ fn run_observed_attempt(
             .map(|(point, _)| point.clone()),
     );
     let namespace = build.live_manifest_namespace()?;
-    // Reserve room for the guard in addition to the traced evidence.
-    let session = crate::discovery::runtime::ObservationSession::with_private_mounts(
-        attempt
-            .metadata_limit
-            .checked_sub(33)
-            .context("runtime receipt limit too small")?,
-        private_mounts,
-        Some(physical_directories),
-        Some(&namespace),
-    )?;
-    let guard = build
-        .incremental
-        .as_ref()
-        .and_then(|workspace| workspace.guard);
-    let early = early.zip(attempt.approve_early);
-    let result = if let Some(linker) = attempt.linker {
+    if let Some(limit) = receipt_limit {
+        crate::discovery::runtime::ObservationSession::with_private_mounts(
+            limit
+                .checked_sub(33)
+                .context("runtime receipt limit too small")?,
+            private_mounts,
+            Some(physical_directories),
+            Some(&namespace),
+        )
+    } else {
+        crate::discovery::runtime::ObservationSession::metadata_only(
+            private_mounts,
+            physical_directories,
+            &namespace,
+        )
+    }
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+type TracedEarly<'a, 'b, 'c, 'd> = Option<(
+    &'a mut EarlyCapture<'b, 'c>,
+    Option<&'a mut RuntimeEarlyApproval<'d>>,
+)>;
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared traced compiler and linker lifecycle"
+)]
+fn run_traced_process(
+    build: &PreparedBuild,
+    store: &NativeStore,
+    stdin: Stdio,
+    (policy, deadline): (&ExecutionPolicy, Instant),
+    session: &crate::discovery::runtime::ObservationSession,
+    linker: Option<&mut LiveLinker<'_>>,
+    (guard, early): (Option<ContentId>, TracedEarly<'_, '_, '_, '_>),
+    check: &mut Checkpoint<'_>,
+) -> Result<ProcessResult> {
+    if let Some(linker) = linker {
         let mut relay = prepare_link_relay(build, linker)?;
         let control = linker.control.clone();
         session.created_node(
@@ -2060,13 +2103,13 @@ fn run_observed_attempt(
             deadline,
             late: std::cell::RefCell::new(late_inputs::LateInputs::default()),
             diagnostic_limit: linker.metadata_limit,
-            observation: Some(&session),
+            observation: Some(session),
         };
         let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
             (linker.resolve)(request, &context, check)
         };
         let status =
-            observe_with_early(command, &files.stderr, &session, guard, early, &mut || {
+            observe_with_early(command, &files.stderr, session, guard, early, &mut || {
                 check()?;
                 drain_link_requests(&mut relay, check, &mut resolve, &mut |pending, result| {
                     let permit = session.path_permit()?;
@@ -2082,13 +2125,71 @@ fn run_observed_attempt(
                 })
             })?;
         context.late.into_inner().finish(check)?;
-        files.finish(status, check)?
+        files.finish(status, check)
     } else {
         let ChildLaunch { command, files } =
             ChildLaunch::new(&build.plan, stdin, &build.invocation, policy, check, true)?;
-        let status = observe_with_early(command, &files.stderr, &session, guard, early, check)?;
-        files.finish(status, check)?
-    };
+        let status = observe_with_early(command, &files.stderr, session, guard, early, check)?;
+        files.finish(status, check)
+    }
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn run_static_traced(
+    build: &PreparedBuild,
+    store: &NativeStore,
+    stdin: Stdio,
+    limits: (&ExecutionPolicy, Instant),
+    linker: Option<&mut LiveLinker<'_>>,
+    early: Option<&mut EarlyCapture<'_, '_>>,
+    check: &mut Checkpoint<'_>,
+) -> Result<ProcessResult> {
+    let session = prepare_observation(build, None)?;
+    run_traced_process(
+        build,
+        store,
+        stdin,
+        limits,
+        &session,
+        linker,
+        (None, early.map(|capture| (capture, None))),
+        check,
+    )
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn run_observed_attempt(
+    build: &PreparedBuild,
+    store: &NativeStore,
+    stdin: Stdio,
+    (policy, deadline): (&ExecutionPolicy, Instant),
+    attempt: ObservationAttempt<'_, '_>,
+    early: Option<&mut EarlyCapture<'_, '_>>,
+    check: &mut Checkpoint<'_>,
+) -> Result<Option<(ProcessResult, ContentId)>> {
+    let session = prepare_observation(build, Some(attempt.metadata_limit))?;
+    let guard = build
+        .incremental
+        .as_ref()
+        .and_then(|workspace| workspace.guard);
+    let result = run_traced_process(
+        build,
+        store,
+        stdin,
+        (policy, deadline),
+        &session,
+        attempt.linker,
+        (guard, early.map(|capture| (capture, attempt.approve_early))),
+        check,
+    )?;
     let mut receipt = session.finish()?;
     receipt.incremental_guard = guard;
     Ok((attempt.approve)(result.status, receipt, check)?.map(|guard| (result, guard)))
@@ -2201,6 +2302,39 @@ fn execute_inner(
     phase(ExecutionPhase::Process);
     let stdin = std::mem::replace(&mut build.stdin, Stdio::null());
     let process_result = match mode {
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        ExecutionMode::Link(linker) => run_static_traced(
+            &build,
+            store,
+            stdin,
+            (policy, deadline),
+            Some(linker),
+            early.as_mut(),
+            &mut check,
+        )?,
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        ExecutionMode::Plain => run_static_traced(
+            &build,
+            store,
+            stdin,
+            (policy, deadline),
+            None,
+            early.as_mut(),
+            &mut check,
+        )?,
+        #[cfg(not(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
         ExecutionMode::Link(linker) => run_live_child(
             &build,
             store,
@@ -2212,6 +2346,11 @@ fn execute_inner(
             linker,
             early.as_mut(),
         )?,
+        #[cfg(not(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
         ExecutionMode::Plain => run_child(
             &build.plan,
             stdin,
