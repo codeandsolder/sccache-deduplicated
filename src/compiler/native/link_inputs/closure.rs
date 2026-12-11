@@ -65,6 +65,7 @@ struct CommandInputs {
     output: LinkOutput,
     primary_output: Option<PathBuf>,
     side_outputs: BTreeSet<PathBuf>,
+    reproduce: Option<PathBuf>,
     report_outputs: BTreeSet<PathBuf>,
     allow_shlib_undefined: Option<bool>,
     explicit_input_format: bool,
@@ -148,6 +149,7 @@ pub(super) struct LinkerSearch {
     pub information: InformationOptions,
     pub coff: bool,
     pub coff_library_path: Vec<PathBuf>,
+    pub reproduce: Option<PathBuf>,
     pub native: bool,
     pub ld_library_path: Vec<PathBuf>,
     pub ld_run_path: Vec<PathBuf>,
@@ -445,12 +447,16 @@ impl CommandInputs {
     // by relocation, after redundant loader search entries are removed.
     fn link_paths(&self, cwd: &Path) -> LinkPaths {
         let mut paths = LinkPaths {
-            opaque: self.explicit_input_format || !self.side_outputs.is_empty(),
+            opaque: self.explicit_input_format
+                || !self.side_outputs.is_empty()
+                || self.reproduce.is_some(),
+            preserve_archive_bytes: self.reproduce.is_some(),
             archive_projection: !self.information_exit
                 && self.output != LinkOutput::Relocatable
                 && !self.explicit_input_format
                 && !self.observes_archive_layout
-                && self.side_outputs.is_empty(),
+                && self.side_outputs.is_empty()
+                && self.reproduce.is_none(),
             ..LinkPaths::default()
         };
         for path in std::iter::once(
@@ -458,6 +464,7 @@ impl CommandInputs {
                 .as_deref()
                 .unwrap_or_else(|| Path::new("a.out")),
         )
+        .chain(self.reproduce.as_deref())
         .chain(self.side_outputs.iter().map(PathBuf::as_path))
         .chain(self.report_outputs.iter().map(PathBuf::as_path))
         .chain(self.rpath.iter().map(PathBuf::as_path))
@@ -528,11 +535,11 @@ impl CommandInputs {
                 return Ok(());
             }
         }
-        for option in [
-            b"--dependency-file".as_slice(),
-            b"--reproduce",
-            b"--lto-obj-path",
-        ] {
+        if let Some(path) = value(arg, b"--reproduce", None, pending)? {
+            self.reproduce = Some(path.into());
+            return Ok(());
+        }
+        for option in [b"--dependency-file".as_slice(), b"--lto-obj-path"] {
             if let Some(path) = value(arg, option, None, pending)? {
                 self.side_outputs.insert(path.into());
                 return Ok(());
@@ -925,6 +932,8 @@ pub(super) struct LinkPaths {
     pub scripts: BTreeSet<PathBuf>,
     pub opaque: bool,
     pub archive_projection: bool,
+    /// A reproduction archive copies input files verbatim, not merely their link semantics.
+    pub preserve_archive_bytes: bool,
 }
 
 impl LinkPaths {
@@ -1193,7 +1202,10 @@ impl LinkClosure {
         physical: &dyn Fn(&Path) -> Result<PathBuf>,
         virtual_file: &dyn Fn(&Path) -> bool,
     ) -> Result<Self> {
-        let command = CommandInputs::parse(expanded, configuration.information)?;
+        let mut command = CommandInputs::parse(expanded, configuration.information)?;
+        command.reproduce = command
+            .reproduce
+            .or_else(|| configuration.reproduce.clone());
         let paths = command.link_paths(cwd);
         let CommandInputs {
             search,
@@ -1203,7 +1215,8 @@ impl LinkClosure {
             rpath_link,
             output,
             primary_output,
-            side_outputs,
+            mut side_outputs,
+            reproduce,
             report_outputs,
             allow_shlib_undefined,
             explicit_input_format,
@@ -1222,6 +1235,7 @@ impl LinkClosure {
             && (state.copy_needed
                 || !allow_shlib_undefined.unwrap_or(output == LinkOutput::Shared));
         let default_paths = configuration.default_paths.clone();
+        side_outputs.extend(reproduce.filter(|path| !path.as_os_str().is_empty()));
         let outputs = Self::elf_outputs(
             cwd,
             primary_output,
@@ -1259,25 +1273,7 @@ impl LinkClosure {
         for response in response_files {
             resolver.record_opaque(&cwd.join(response))?;
         }
-        for operand in operands {
-            match operand {
-                Operand::File(path) => resolver.file(&path, None, LibraryMode::Dynamic, false)?,
-                Operand::Script(path) => resolver.file(&path, None, LibraryMode::Dynamic, true)?,
-                Operand::OpaqueFile(path) => {
-                    let path = resolver.find(&path, None)?;
-                    resolver.record_opaque(&path)?;
-                }
-                Operand::Plugin(plugin) => resolver.closure.plugins.push(plugin),
-                Operand::SymbolsOrDirectory(path) => {
-                    if !(resolver.physical)(&resolver.cwd.join(&path))?.is_dir() {
-                        resolver.file(&path, None, LibraryMode::Dynamic, false)?;
-                        let path = resolver.find(&path, None)?;
-                        resolver.record_opaque(&path)?;
-                    }
-                }
-                Operand::Library(name, mode) => resolver.library(&name, mode)?,
-            }
-        }
+        resolver.resolve_operands(operands)?;
         resolver.transitive_shared_libraries()?;
         if explicit_input_format {
             resolver.closure.archives.clear();
@@ -1287,6 +1283,29 @@ impl LinkClosure {
 }
 
 impl Resolver<'_> {
+    fn resolve_operands(&mut self, operands: Vec<Operand>) -> Result<()> {
+        for operand in operands {
+            match operand {
+                Operand::File(path) => self.file(&path, None, LibraryMode::Dynamic, false)?,
+                Operand::Script(path) => self.file(&path, None, LibraryMode::Dynamic, true)?,
+                Operand::OpaqueFile(path) => {
+                    let path = self.find(&path, None)?;
+                    self.record_opaque(&path)?;
+                }
+                Operand::Plugin(plugin) => self.closure.plugins.push(plugin),
+                Operand::SymbolsOrDirectory(path) => {
+                    if !(self.physical)(&self.cwd.join(&path))?.is_dir() {
+                        self.file(&path, None, LibraryMode::Dynamic, false)?;
+                        let path = self.find(&path, None)?;
+                        self.record_opaque(&path)?;
+                    }
+                }
+                Operand::Library(name, mode) => self.library(&name, mode)?,
+            }
+        }
+        Ok(())
+    }
+
     fn infer_target(&mut self, operands: &[Operand]) -> Result<()> {
         // BFD can inspect and skip incompatible candidates before reaching
         // a usable library. The actual dependency file includes the skipped
@@ -2068,6 +2087,138 @@ mod tests {
                 "{args:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reproduction_selects_exactly_one_output_and_preserves_input_bytes() -> Result<()> {
+        let cwd = Path::new("/work");
+        for (coff, args, ambient, expected) in [
+            (false, &["-o", "image", "unit.o"][..], None, None),
+            (
+                false,
+                &["-o", "image", "unit.o"],
+                Some("ambient.tar"),
+                Some("ambient.tar"),
+            ),
+            (
+                false,
+                &[
+                    "-o",
+                    "image",
+                    "unit.o",
+                    "--reproduce=old.tar",
+                    "--reproduce",
+                    "last.tar",
+                ],
+                Some("ambient.tar"),
+                Some("last.tar"),
+            ),
+            (
+                false,
+                &["-o", "image", "unit.o", "--reproduce="],
+                Some("ambient.tar"),
+                None,
+            ),
+            (
+                true,
+                &["/out:image", "/noimplib", "unit.o", "/lldignoreenv"],
+                Some("ambient.tar"),
+                Some("ambient.tar"),
+            ),
+            (
+                true,
+                &[
+                    "/out:image",
+                    "/noimplib",
+                    "unit.o",
+                    "/linkrepro:old",
+                    "/linkrepro:last",
+                ],
+                Some("ambient.tar"),
+                Some("last/repro.tar"),
+            ),
+            (
+                true,
+                &[
+                    "/out:image",
+                    "/noimplib",
+                    "unit.o",
+                    "/reproduce:old.tar",
+                    "/reproduce:last.tar",
+                    "/linkrepro:ignored",
+                ],
+                Some("ambient.tar"),
+                Some("last.tar"),
+            ),
+            (
+                true,
+                &[
+                    "/out:image",
+                    "/noimplib",
+                    "unit.o",
+                    "/reproduce:",
+                    "/linkrepro:ignored",
+                ],
+                Some("ambient.tar"),
+                None,
+            ),
+        ] {
+            let closure = LinkClosure::discover(
+                &words(args),
+                cwd,
+                LinkerSearch {
+                    coff,
+                    reproduce: ambient.map(PathBuf::from),
+                    ..Default::default()
+                },
+                &|path| Ok(path.to_owned()),
+                &|path| path == cwd.join("unit.o"),
+            )?;
+            let outputs = std::iter::once(cwd.join("image"))
+                .chain(expected.map(|path| cwd.join(path)))
+                .collect();
+            assert_eq!(
+                closure.outputs.keys().cloned().collect::<BTreeSet<_>>(),
+                outputs,
+                "{args:?}"
+            );
+            let enabled = ambient.is_some();
+            assert_eq!(closure.paths.preserve_archive_bytes, enabled);
+            if enabled {
+                assert!(closure.paths.opaque);
+                assert!(!closure.paths.archive_projection);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn coff_definition_only_reproduction_survives_early_return() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(
+            root.join("module.def"),
+            b"LIBRARY module.dll\nEXPORTS\n f\n",
+        )?;
+        let closure = LinkClosure::discover(
+            &words(&["/machine:x64", "/def:module.def", "/implib:module.lib"]),
+            root,
+            LinkerSearch {
+                coff: true,
+                reproduce: Some("report.tar".into()),
+                ..Default::default()
+            },
+            &|path| Ok(path.to_owned()),
+            &|_| false,
+        )?;
+        assert_eq!(
+            closure.outputs,
+            BTreeMap::from([
+                (root.join("module.lib"), OutputPresence::Required),
+                (root.join("report.tar"), OutputPresence::Required),
+            ])
+        );
         Ok(())
     }
 
