@@ -192,6 +192,9 @@ pub(crate) enum IntervalKind {
     CToolchainInventory,
     ToolchainDigestCapture,
     RetainedArchiveProjection,
+    InstalledToolchainMemo,
+    InstalledToolchainValidation,
+    InstalledToolchainInventory,
 }
 
 impl IntervalKind {
@@ -222,6 +225,9 @@ impl IntervalKind {
             Self::CToolchainInventory => "c_toolchain_inventory",
             Self::ToolchainDigestCapture => "toolchain_digest_capture",
             Self::RetainedArchiveProjection => "retained_archive_projection",
+            Self::InstalledToolchainMemo => "installed_toolchain_memo",
+            Self::InstalledToolchainValidation => "installed_toolchain_validation",
+            Self::InstalledToolchainInventory => "installed_toolchain_inventory",
         }
     }
 }
