@@ -3995,6 +3995,7 @@ fn verify_source_roles(
         source: BTreeSet<BuildPath>,
         analyzed: BTreeSet<BuildPath>,
         opaque: BTreeSet<BuildPath>,
+        metadata: BTreeSet<BuildPath>,
         opaque_metadata: BTreeSet<BuildPath>,
     }
     impl CallerNamespace for Roles {
@@ -4011,7 +4012,11 @@ fn verify_source_roles(
                 self.opaque.insert(path.clone());
             }
         }
+        fn used_metadata(&mut self, path: &BuildPath) {
+            self.metadata.insert(path.clone());
+        }
         fn used_opaque_metadata(&mut self, path: &BuildPath) {
+            self.used_metadata(path);
             self.opaque_metadata.insert(path.clone());
         }
         fn discover(&mut self, _: &BuildPath) -> Result<CallerEntry> {
@@ -4079,7 +4084,8 @@ fn verify_source_roles(
         assert!(!caller.opaque_metadata.contains(&plain));
         for path in [&probe, &named, &plain] {
             assert!(caller.analyzed.contains(path));
-            assert!(!caller.opaque.contains(path));
+            assert!(!caller.opaque.contains(path), "opaque contents: {path:?}");
+            assert!(caller.metadata.contains(path));
         }
     }
     // Early receipts have not certified a completed compiler inventory.
