@@ -584,6 +584,20 @@ int main(int argc, char **argv) {
         let warm = memo.run(query(), &pool).await?;
         let warm_elapsed = started.elapsed();
         assert_eq!(warm.stdout, first.stdout);
+        // The private source pathname is allocated afresh on each physical
+        // execution, so retaining it proves a real warm hit. A caller with a
+        // smaller output budget must fail without evicting that observation.
+        let control = QueryControl {
+            deadline: std::time::Instant::now() + Duration::from_secs(10),
+            output_limit: u64::try_from(warm.stdout.len() + warm.stderr.len())? - 1,
+            cancelled: &|| false,
+        };
+        let error = memo
+            .run_controlled(&query(), &control)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("warm probe exceeded its output budget"))?;
+        assert!(error.to_string().contains("output exceeded its budget"));
+        assert_eq!(memo.run(query(), &pool).await?.stdout, first.stdout);
         eprintln!("shared={shared}: concurrent cold pair {cold:?}, warm hit {warm_elapsed:?}");
         fs_err::write(include.join("optional.h"), b"FOUND_HEADER\n")?;
         let changed = memo.run(query(), &pool).await?;
@@ -977,51 +991,6 @@ int main(int argc, char **argv) {
             );
             assert_ne!(input.key(), file.key());
         }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires Linux ptrace and coreutils"]
-    fn warm_probe_obeys_current_output_budget_without_evicting_observation() -> Result<()> {
-        use std::time::Instant;
-        let root = tempfile::tempdir()?;
-        let input = Invocation::new(
-            Path::new("/usr/bin/printf"),
-            root.path(),
-            &[("LC_ALL".into(), "C".into())],
-            vec!["1234567890".into()],
-            None,
-        );
-        let memo = ProbeMemo::default();
-        let control = QueryControl {
-            deadline: Instant::now() + Duration::from_secs(10),
-            output_limit: 10,
-            cancelled: &|| false,
-        };
-        assert_eq!(memo.run_controlled(&input, &control)?.stdout, b"1234567890");
-        // Verify this is a genuine warm observation, not an uncached
-        // execution that independently enforces the same output budget.
-        let check_retained = || {
-            memo.transact(input.shared_key(), |candidate| {
-                let Some(Record::Observed(entry)) = candidate.and_then(Record::decode) else {
-                    anyhow::bail!("expected a retained compiler probe observation");
-                };
-                assert_eq!(entry.stdout, b"1234567890");
-                Ok(((), Update::Keep))
-            })
-        };
-        check_retained()?;
-        let limited = QueryControl {
-            output_limit: 9,
-            ..control
-        };
-        let error = memo
-            .run_controlled(&input, &limited)
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("warm probe exceeded its output budget"))?;
-        assert!(error.to_string().contains("output exceeded its budget"));
-        check_retained()?;
-        assert_eq!(memo.run_controlled(&input, &control)?.stdout, b"1234567890");
         Ok(())
     }
 
