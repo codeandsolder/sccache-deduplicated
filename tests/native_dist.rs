@@ -8039,7 +8039,7 @@ printf 'wrapper-postprocessing' >> "$output"
 }
 
 /// The packaged-release lane must exercise the Wave7 argument-selection
-/// contract against an independently provisioned AArch64 musl toolchain.
+/// contract against an independently provisioned `AArch64` musl toolchain.
 #[test]
 #[ignore = "requires pinned OpenWrt cross-toolchain fixture and native distributed test fleet"]
 fn native_wave7_cross_compiler_contract() -> Result<()> {
