@@ -3870,7 +3870,7 @@ fn verify_source_roles(
     assert_eq!(
         receipt.analyzed_sources().map(|paths| paths
             .into_iter()
-            .map(|path| path.as_bytes())
+            .map(crate::runtime_receipt::ObservedPath::as_bytes)
             .collect::<Vec<_>>()),
         qualified.then_some(vec![b"/src/source.rs".as_slice()])
     );
@@ -3975,7 +3975,7 @@ fn rustc_analysis_inventory_describes_actual_loaded_sources() -> Result<()> {
                     .analyzed_sources()
                     .context("missing completed analysis inventory")?
                     .into_iter()
-                    .map(|path| path.as_bytes())
+                    .map(crate::runtime_receipt::ObservedPath::as_bytes)
                     .collect::<BTreeSet<_>>();
                 assert_eq!(
                     paths,
