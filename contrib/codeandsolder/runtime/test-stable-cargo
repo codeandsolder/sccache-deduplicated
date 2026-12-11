@@ -29,7 +29,7 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    assert!(output.starts_with("/tmp/sccache-cargo/lease-primary/intermediates/primary"));
+    assert!(output.starts_with("/tmp/sccache-cargo/lease-primary/intermediates/execution/"));
     let filesystem = Command::new("stat").args(["-f", "-c", "%T"]).arg(&output).output().unwrap();
     assert!(filesystem.status.success());
     assert!(String::from_utf8_lossy(&filesystem.stdout).starts_with("fuse"));
@@ -44,7 +44,7 @@ fn main() {
         .output().unwrap();
     assert!(nested.status.success(), "{}", String::from_utf8_lossy(&nested.stderr));
     let nested_output = PathBuf::from(fs::read_to_string("../nested/observed-out-dir").unwrap());
-    assert!(nested_output.starts_with("/tmp/sccache-cargo/lease-primary/intermediates/nested"));
+    assert!(nested_output.starts_with("/tmp/sccache-cargo/lease-primary/intermediates/execution/nested/"));
     assert_ne!(nested_output, output);
     assert!(nested_output.join("witness").is_file());
 
@@ -163,7 +163,7 @@ read -r different_key different_source <<< "$(key concurrent-different)"
 printf '%s %s\n' "$first_key" "$first_source" "$relocated_key" "$relocated_source" \
     "$same_key" "$same_source" "$different_key" "$different_source" > "$root/primary-codegen.keys"
 
-# Explicit caller-owned roots retain workspace-local artifacts across invocations.
+# Compile-only explicit caller-owned roots retain workspace-local artifacts.
 explicit="$scratch/explicit"
 prepare "$explicit" 705
 cat > "$explicit/primary/build.rs" <<'RUST'
@@ -178,11 +178,27 @@ RUST
 (
     cd "$explicit/primary"
     CARGO_BUILD_BUILD_DIR="$explicit/retained" "$here/run" --image "$image" --project-dir "$explicit" \
-        --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" test --locked --offline --lib
+        --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" test --no-run --locked --offline --lib --message-format=json
 ) > "$root/explicit.log" 2>&1 || { tail -60 "$root/explicit.log"; exit 1; }
-rg -Fq 'test result: ok. 1 passed' "$root/explicit.log"
+jq -Rser 'split("\n")[] | fromjson? | select(.reason=="compiler-artifact" and .profile.test) | .executable' "$root/explicit.log" > "$root/explicit-executable.path"
+executable=$(cat "$root/explicit-executable.path")
+test -x "$executable"
+(cd "$explicit/primary"; "$executable" --exact generated_and_literal_path) > "$root/explicit-execution.log" 2>&1
+rg -Fq 'test result: ok. 1 passed' "$root/explicit-execution.log"
 observed=$(cat "$explicit/primary/observed-out-dir")
 [[ $observed == "$explicit/retained/"* ]]
+test -f "$observed/generated.rs"
+# The executing form must ignore the retained root and reclaim the actual
+# script output when the invocation exits.
+(
+    cd "$explicit/primary"
+    CARGO_BUILD_BUILD_DIR="$explicit/retained" "$here/run" --image "$image" --project-dir "$explicit" \
+        --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" test --locked --offline --lib
+) > "$root/explicit-private.log" 2>&1 || { tail -60 "$root/explicit-private.log"; exit 1; }
+rg -Fq 'test result: ok. 1 passed' "$root/explicit-private.log"
+private=$(cat "$explicit/primary/observed-out-dir")
+[[ $private == /tmp/sccache-cargo/lease-primary/intermediates/execution/* ]]
+test ! -e "$private"
 test -f "$observed/generated.rs"
 # Cargo's persistent check and link fingerprints have different lifetimes.
 # A second checkout can have older sources than the first checkout's check
