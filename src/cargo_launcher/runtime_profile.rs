@@ -878,9 +878,7 @@ mod tests {
             let mut args = test_support::request(root, "nextest", &[])?;
             let index = command_index(&args).context("missing fixture command")?;
             args.insert(index + 1, command.into());
-            if matches!(command, "run" | "r" | "bench") {
-                args.extend(["--profile".into(), "default".into()]);
-            }
+            args.extend(["--profile".into(), "default".into()]);
             args.extend(options.iter().map(OsString::from));
             let discovery = plan(&args, None)?.context("missing Nextest discovery plan")?;
             let graph = graph(discovery.graph)?;
