@@ -3411,11 +3411,11 @@ exec /bin/sh -c 'printf executed > "$MARKER"' selected "$SELECTED" "$FLAG" "$@"
     for body in [
         r#"printf modified > "$MARKER"; exec /usr/bin/true"#,
         r#"/usr/bin/true; printf continued > "$MARKER""#,
-        r#"printf diagnostic >&2; exec /usr/bin/true"#,
-        r#"exec 3<input; exec /usr/bin/true"#,
-        r#"trap '' INT; exec /usr/bin/true"#,
-        r#"umask 077; exec /usr/bin/true"#,
-        r#"read value; exec /usr/bin/true"#,
+        "printf diagnostic >&2; exec /usr/bin/true",
+        "exec 3<input; exec /usr/bin/true",
+        "trap '' INT; exec /usr/bin/true",
+        "umask 077; exec /usr/bin/true",
+        "read value; exec /usr/bin/true",
     ] {
         assert!(run(body, &[]).is_err(), "guard admitted {body}");
         assert!(!marker.exists(), "rejected launcher performed a write");

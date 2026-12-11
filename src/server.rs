@@ -1777,7 +1777,10 @@ where
             cwd,
             environment,
         } = selected;
-        debug!("guarded launcher selected compiler {:?}", driver.invoked);
+        debug!(
+            "guarded launcher selected compiler {}",
+            driver.invoked.display()
+        );
         let compiler = self
             .compiler_info_resolved(driver.invoked.clone(), &cwd, &arguments, &environment)
             .await?;

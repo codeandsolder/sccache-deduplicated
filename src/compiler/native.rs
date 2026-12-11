@@ -87,7 +87,7 @@ pub(super) struct NativePreparation {
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    selected_driver: Option<super::wrapper::SelectedDriver>,
+    selected_driver: Option<Arc<super::wrapper::SelectedDriver>>,
 }
 
 impl NativePreparation {
@@ -115,7 +115,7 @@ impl NativePreparation {
         if let Some(driver) = &selected {
             driver.verify_live()?;
         }
-        self.selected_driver = selected;
+        self.selected_driver = selected.map(Arc::new);
         Ok(self)
     }
 

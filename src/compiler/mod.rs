@@ -50,7 +50,7 @@ pub mod probe_memo;
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub(crate) mod wrapper;
+pub mod wrapper;
 #[path = "compiler.rs"]
 #[macro_use]
 mod core;

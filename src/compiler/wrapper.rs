@@ -17,8 +17,8 @@ use std::{
 };
 
 #[derive(Clone, Debug)]
-pub(crate) struct SelectedDriver {
-    pub(crate) invoked: PathBuf,
+pub struct SelectedDriver {
+    pub invoked: PathBuf,
     image: PathBuf,
     version: FileVersion,
     digest: ContentId,
@@ -28,7 +28,7 @@ impl SelectedDriver {
     /// Check the live coordinate before compiler discovery. The immutable
     /// package is checked independently, using its manifest rather than a
     /// second read of the executable pathname.
-    pub(crate) fn verify_live(&self) -> Result<()> {
+    pub fn verify_live(&self) -> Result<()> {
         ensure!(
             self.invoked.canonicalize()? == self.image
                 && FileVersion::from(&std::fs::metadata(&self.invoked)?) == self.version,
@@ -125,11 +125,11 @@ fn resolve_file(manifest: &TreeManifest, executable: &Path) -> Result<TreePath> 
     TreePath::new(resolved.as_os_str().as_bytes().to_vec())
 }
 
-pub(crate) struct LoweredInvocation {
-    pub(crate) driver: SelectedDriver,
-    pub(crate) arguments: Vec<OsString>,
-    pub(crate) cwd: PathBuf,
-    pub(crate) environment: Vec<(OsString, OsString)>,
+pub struct LoweredInvocation {
+    pub driver: SelectedDriver,
+    pub arguments: Vec<OsString>,
+    pub cwd: PathBuf,
+    pub environment: Vec<(OsString, OsString)>,
 }
 
 impl LoweredInvocation {
@@ -184,7 +184,7 @@ impl LoweredInvocation {
 
 /// Run the original argv, not a synthetic compiler query. Rejected probes
 /// leave the opaque managed driver path as the authority.
-pub(crate) async fn select(
+pub async fn select(
     executable: PathBuf,
     arguments: Vec<OsString>,
     cwd: PathBuf,
@@ -205,8 +205,8 @@ pub(crate) async fn select(
             .envs(environment)
             .args(arguments);
         log::debug!(
-            "Starting guarded compiler launcher probe: {:?}",
-            command.get_program()
+            "Starting guarded compiler launcher probe: {}",
+            command.get_program().to_string_lossy()
         );
         let (output, observations) = super::probe::run(
             command,
