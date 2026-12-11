@@ -2838,7 +2838,7 @@ where
         // projection for ordinary relocatable objects and serialized IR.
         let projection = if (gcov_candidate
             || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args))
-            || ((relocate_native_object || (source_projection_required && relocate_split_dwarf))
+            || ((relocate_native_object || relocate_split_dwarf)
                 && !super::canonical_native::serialized_compiler_paths(&parsed_args)))
             && self.stdin.is_none()
             && !super::canonical_native::observes_invocation(&parsed_args)
