@@ -4815,6 +4815,20 @@ fn direct_compiler_fixture(
     toolchain: Option<&str>,
     test: impl FnOnce(&DirectCompilerFixture<'_>) -> Result<()>,
 ) -> Result<()> {
+    direct_compiler_fixture_with_inputs(toolchain, FixtureInputs::SeededInstallation, test)
+}
+
+#[derive(Clone, Copy)]
+enum FixtureInputs {
+    SeededInstallation,
+    DiscoveredOnDemand,
+}
+
+fn direct_compiler_fixture_with_inputs(
+    toolchain: Option<&str>,
+    inputs: FixtureInputs,
+    test: impl FnOnce(&DirectCompilerFixture<'_>) -> Result<()>,
+) -> Result<()> {
     let mut compiler = toolchain.map_or_else(
         || Command::new("rustc"),
         |toolchain| {
@@ -4834,9 +4848,18 @@ fn direct_compiler_fixture(
         .prefix("native-driver-outputs-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    // Retain the production execution budget; installed compiler inputs are
-    // shared, but every compiler action and result starts cold.
-    let fleet = Fleet::start_warm(&root, 1200)?;
+    // Both modes start with cold action/result indices. Only contracts
+    // exercising broad compiler installations need the large shared seed.
+    let fleet = match inputs {
+        FixtureInputs::SeededInstallation => Fleet::start_warm(&root, 1200)?,
+        FixtureInputs::DiscoveredOnDemand => Fleet::start_with_trace(
+            &root,
+            BTreeMap::new(),
+            sccache::build_runtime::PackageTransferCost::default(),
+            None,
+            1200,
+        )?,
+    };
     let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
     // /tmp is always writable in the worker sandbox and would mask missing
     // private scratch declarations. The project directory is writable in
@@ -4865,8 +4888,15 @@ fn direct_compiler_fixture(
 type DirectCompilerStage = (&'static str, fn(&DirectCompilerFixture<'_>) -> Result<()>);
 
 fn direct_compiler_stages(stages: &[DirectCompilerStage]) -> Result<()> {
+    direct_compiler_stages_with_inputs(FixtureInputs::SeededInstallation, stages)
+}
+
+fn direct_compiler_stages_with_inputs(
+    inputs: FixtureInputs,
+    stages: &[DirectCompilerStage],
+) -> Result<()> {
     let setup = Instant::now();
-    direct_compiler_fixture(None, |fixture| {
+    direct_compiler_fixture_with_inputs(None, inputs, |fixture| {
         eprintln!("shared compiler fleet setup: {:.2?}", setup.elapsed());
         for (name, stage) in stages {
             let start = Instant::now();
@@ -5467,20 +5497,23 @@ pub fn value() -> i32 { unsafe { native_value() } }
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_driver_wrapper_contracts() -> Result<()> {
-    direct_compiler_stages(&[
-        (
-            "wrapper executable chain",
-            native_driver_observes_wrapper_executable_chain,
-        ),
-        (
-            "transparent script selection and object reuse",
-            native_transparent_script_driver,
-        ),
-        (
-            "nonterminal script retains exact driver execution",
-            native_nonterminal_script_driver,
-        ),
-    ])
+    direct_compiler_stages_with_inputs(
+        FixtureInputs::DiscoveredOnDemand,
+        &[
+            (
+                "wrapper executable chain",
+                native_driver_observes_wrapper_executable_chain,
+            ),
+            (
+                "transparent script selection and object reuse",
+                native_transparent_script_driver,
+            ),
+            (
+                "nonterminal script retains exact driver execution",
+                native_nonterminal_script_driver,
+            ),
+        ],
+    )
 }
 
 #[test]
@@ -7983,7 +8016,11 @@ printf 'wrapper-postprocessing' >> "$output"
 #[test]
 #[ignore = "requires pinned OpenWrt cross-toolchain fixture and native distributed test fleet"]
 fn native_wave7_cross_compiler_contract() -> Result<()> {
-    direct_compiler_fixture(None, native_external_script_driver)
+    direct_compiler_fixture_with_inputs(
+        None,
+        FixtureInputs::DiscoveredOnDemand,
+        native_external_script_driver,
+    )
 }
 
 fn native_external_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
