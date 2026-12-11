@@ -17,7 +17,7 @@ pub enum SourceAccess {
 pub const END_SOURCE_ACCESS: u64 = 0;
 
 impl SourceAccess {
-    #[must_use]
+    #[must_use = "unrecognized compiler source operations must not be attributed"]
     pub const fn decode(value: u64) -> Option<Self> {
         match value {
             1 => Some(Self::Exists),

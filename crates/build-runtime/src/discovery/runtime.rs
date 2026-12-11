@@ -753,51 +753,61 @@ fn descriptor_only(pid: Pid, operation: Operation, kind: &CallKind) -> bool {
     }
 }
 
+fn decode_call(
+    pid: Pid,
+    number: libc::c_long,
+    args: &SyscallArguments,
+) -> (
+    Operation,
+    Result<Option<PathBuf>>,
+    Result<Option<u64>>,
+    CallKind,
+) {
+    Operation::decode(number.cast_unsigned(), args.0).map_or_else(
+        || {
+            let (operand, kind) = extra_call(pid, number, args);
+            (
+                Operation::RuntimeOnly(operand),
+                operand.resolve(pid),
+                Ok(None),
+                kind,
+            )
+        },
+        |operation| {
+            let flags = operation.open_flags(pid);
+            let resolve = match operation {
+                Operation::OpenAt2 { how, .. } => how
+                    .checked_add(16)
+                    .context("openat2 argument overflow")
+                    .and_then(|address| read_bytes::<8>(pid, address).map(u64::from_ne_bytes)),
+                _ => Ok(0),
+            };
+            let (path, boundary, absolute_operand) = match resolve
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))
+                .and_then(|resolve| openat2_path(pid, operation.path(), *resolve))
+            {
+                Ok((path, boundary, absolute_operand)) => (Ok(path), boundary, absolute_operand),
+                Err(error) => (Err(error), None, false),
+            };
+            let kind = lookup_kind(
+                operation,
+                number,
+                args,
+                resolve.unwrap_or_default(),
+                flags.as_ref().ok().copied().flatten(),
+                boundary,
+                absolute_operand,
+            );
+            (operation, path, flags, CallKind::Lookup(kind))
+        },
+    )
+}
+
 pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
     let args = SyscallArguments(raw);
     let number = libc::c_long::try_from(number)?;
-    let (operation, mut path, flags, mut kind) = Operation::decode(number.cast_unsigned(), raw)
-        .map_or_else(
-            || {
-                let (operand, kind) = extra_call(pid, number, &args);
-                (
-                    Operation::RuntimeOnly(operand),
-                    operand.resolve(pid),
-                    Ok(None),
-                    kind,
-                )
-            },
-            |operation| {
-                let flags = operation.open_flags(pid);
-                let resolve = match operation {
-                    Operation::OpenAt2 { how, .. } => how
-                        .checked_add(16)
-                        .context("openat2 argument overflow")
-                        .and_then(|address| read_bytes::<8>(pid, address).map(u64::from_ne_bytes)),
-                    _ => Ok(0),
-                };
-                let (path, boundary, absolute_operand) = match resolve
-                    .as_ref()
-                    .map_err(|error| anyhow::anyhow!("{error:#}"))
-                    .and_then(|resolve| openat2_path(pid, operation.path(), *resolve))
-                {
-                    Ok((path, boundary, absolute_operand)) => {
-                        (Ok(path), boundary, absolute_operand)
-                    }
-                    Err(error) => (Err(error), None, false),
-                };
-                let kind = lookup_kind(
-                    operation,
-                    number,
-                    &args,
-                    resolve.unwrap_or_default(),
-                    flags.as_ref().ok().copied().flatten(),
-                    boundary,
-                    absolute_operand,
-                );
-                (operation, path, flags, CallKind::Lookup(kind))
-            },
-        );
+    let (operation, mut path, flags, mut kind) = decode_call(pid, number, &args);
     if let Some(descriptor) = descriptor_link_operand(pid, number, &args, &mut kind) {
         path = Ok(Some(descriptor));
     }

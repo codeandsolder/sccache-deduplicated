@@ -371,6 +371,12 @@ impl ExecutionSpec {
     fn action_input_components(&self) -> Result<BTreeMap<String, ContentId>> {
         let mut components = self.command.input_components()?;
         components.insert("platform".into(), self.platform);
+        if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
+            components.insert(
+                "execution/runtime-receipt".into(),
+                ContentId::of(b"source-provenance-v1"),
+            );
+        }
         if let Some(driver) = &self.source_driver {
             components.insert(
                 "compiler/source-driver".into(),
@@ -663,6 +669,10 @@ impl ExecutionSpec {
                 // Runtime observations are scoped to this execution platform
                 // and all independently mounted immutable namespaces.
                 result_components.insert("platform".into(), self.platform);
+                result_components.insert(
+                    "execution/runtime-receipt".into(),
+                    components["execution/runtime-receipt"],
+                );
                 result_components.extend(
                     components
                         .iter()

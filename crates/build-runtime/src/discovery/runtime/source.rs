@@ -108,7 +108,7 @@ impl SourceScopes {
 fn mapping_contains(line: &[u8], ip: u64, image: &fs::Metadata) -> bool {
     let parse = || -> Option<bool> {
         let mut fields = line
-            .split(|byte| byte.is_ascii_whitespace())
+            .split(u8::is_ascii_whitespace)
             .filter(|field| !field.is_empty());
         let range = std::str::from_utf8(fields.next()?).ok()?;
         let (start, end) = range.split_once('-')?;

@@ -292,28 +292,7 @@ impl RuntimeReceipt {
                     kernel_entries,
                     ..
                 } => {
-                    if let Some(access) = source_access {
-                        ensure!(
-                            matches!(
-                                kind,
-                                LookupKind::Open { .. }
-                                    | LookupKind::Metadata { .. }
-                                    | LookupKind::Access { .. }
-                            ),
-                            "source access must describe a loader lookup"
-                        );
-                        if let LookupKind::Open { flags, .. } = kind {
-                            ensure!(
-                                *access != source_protocol::SourceAccess::Exists,
-                                "existence probe cannot claim file content"
-                            );
-                            // Linux native open flags (both supported ABIs).
-                            ensure!(
-                                flags & 0x0040_0243 == 0,
-                                "source loader cannot claim a writable open"
-                            );
-                        }
-                    }
+                    validate_source_access(*source_access, kind)?;
                     validate_kernel_entries(kernel_entries, &descriptors)?;
                     outcome.validate_lookup(kind)?;
                     if let LookupOutcome::Success {
@@ -363,6 +342,34 @@ impl RuntimeReceipt {
         ensure!(executed, "runtime receipt contains no execution");
         Ok(())
     }
+}
+
+fn validate_source_access(
+    access: Option<source_protocol::SourceAccess>,
+    kind: &LookupKind,
+) -> Result<()> {
+    let Some(access) = access else {
+        return Ok(());
+    };
+    ensure!(
+        matches!(
+            kind,
+            LookupKind::Open { .. } | LookupKind::Metadata { .. } | LookupKind::Access { .. }
+        ),
+        "source access must describe a loader lookup"
+    );
+    if let LookupKind::Open { flags, .. } = kind {
+        ensure!(
+            access != source_protocol::SourceAccess::Exists,
+            "existence probe cannot claim file content"
+        );
+        // Linux native open flags (both supported ABIs).
+        ensure!(
+            flags & 0x0040_0243 == 0,
+            "source loader cannot claim a writable open"
+        );
+    }
+    Ok(())
 }
 
 fn validate_directory_page(

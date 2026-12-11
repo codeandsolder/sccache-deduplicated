@@ -3710,33 +3710,7 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
 #[test]
 #[ignore = "requires Linux Bubblewrap, ptrace, GCC and ldd"]
 fn source_loader_and_opaque_reads_of_same_inode_remain_distinct() -> Result<()> {
-    use crate::runtime_receipt::{
-        LookupKind, LookupOutcome, RuntimeObservation,
-        namespace::ManifestNamespace,
-        source_protocol::SourceAccess,
-        validation::{CallerEntry, CallerNamespace, Validation, reconcile},
-    };
-    #[derive(Default)]
-    struct Roles {
-        source: BTreeSet<BuildPath>,
-        opaque: BTreeSet<BuildPath>,
-    }
-    impl CallerNamespace for Roles {
-        fn used(&mut self, path: &BuildPath, content: bool) {
-            if content {
-                self.opaque.insert(path.clone());
-            }
-        }
-        fn used_compiler_source(&mut self, path: &BuildPath) {
-            self.source.insert(path.clone());
-        }
-        fn discover(&mut self, _: &BuildPath) -> Result<CallerEntry> {
-            Ok(CallerEntry::Absent)
-        }
-        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
-            Ok(Vec::new())
-        }
-    }
+    use crate::runtime_receipt::namespace::ManifestNamespace;
     let dir = tempfile::tempdir()?;
     let source = dir.path().join("source-provenance.c");
     let helper = dir.path().join("source-provenance");
@@ -3810,42 +3784,7 @@ fn source_loader_and_opaque_reads_of_same_inode_remain_distinct() -> Result<()> 
                         status.success(),
                         "source provenance fixture failed: {status}"
                     );
-                    let roles: Vec<_> = receipt
-                        .observations
-                        .iter()
-                        .filter_map(|entry| match entry {
-                            RuntimeObservation::Lookup {
-                                path,
-                                kind: LookupKind::Open { .. },
-                                source_access,
-                                outcome: LookupOutcome::Success { .. },
-                                ..
-                            } if path.as_bytes() == b"/src/source.rs" => Some(*source_access),
-                            _ => None,
-                        })
-                        .collect();
-                    assert_eq!(
-                        roles,
-                        if qualified {
-                            vec![Some(SourceAccess::Text), None]
-                        } else {
-                            vec![None, None]
-                        }
-                    );
-                    let mut caller = Roles::default();
-                    assert!(matches!(
-                        reconcile(
-                            &namespace,
-                            &mut caller,
-                            &receipt,
-                            &BTreeSet::new(),
-                            &BTreeSet::new()
-                        )?,
-                        Validation::Verified(_)
-                    ));
-                    let source = BuildPath::new(b"/src/source.rs".to_vec())?;
-                    assert!(caller.opaque.contains(&source));
-                    assert_eq!(caller.source.contains(&source), qualified);
+                    verify_source_roles(&namespace, &receipt, qualified)?;
                     Ok(Some(ContentId::of(b"source provenance fixture")))
                 },
             },
@@ -3861,5 +3800,80 @@ fn source_loader_and_opaque_reads_of_same_inode_remain_distinct() -> Result<()> 
             ContentId::of(b"ok")
         );
     }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn verify_source_roles(
+    namespace: &crate::runtime_receipt::namespace::ManifestNamespace<'_>,
+    receipt: &crate::runtime_receipt::RuntimeReceipt,
+    qualified: bool,
+) -> Result<()> {
+    use crate::runtime_receipt::{
+        LookupKind, LookupOutcome, RuntimeObservation,
+        source_protocol::SourceAccess,
+        validation::{CallerEntry, CallerNamespace, Validation, reconcile},
+    };
+    #[derive(Default)]
+    struct Roles {
+        source: BTreeSet<BuildPath>,
+        opaque: BTreeSet<BuildPath>,
+    }
+    impl CallerNamespace for Roles {
+        fn used(&mut self, path: &BuildPath, content: bool) {
+            if content {
+                self.opaque.insert(path.clone());
+            }
+        }
+        fn used_compiler_source(&mut self, path: &BuildPath) {
+            self.source.insert(path.clone());
+        }
+        fn discover(&mut self, _: &BuildPath) -> Result<CallerEntry> {
+            Ok(CallerEntry::Absent)
+        }
+        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
+            Ok(Vec::new())
+        }
+    }
+    let roles: Vec<_> = receipt
+        .observations
+        .iter()
+        .filter_map(|entry| match entry {
+            RuntimeObservation::Lookup {
+                path,
+                kind: LookupKind::Open { .. },
+                source_access,
+                outcome: LookupOutcome::Success { .. },
+                ..
+            } if path.as_bytes() == b"/src/source.rs" => Some(*source_access),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        roles,
+        if qualified {
+            vec![Some(SourceAccess::Text), None]
+        } else {
+            vec![None, None]
+        }
+    );
+    let mut caller = Roles::default();
+    assert!(matches!(
+        reconcile(
+            namespace,
+            &mut caller,
+            receipt,
+            &BTreeSet::new(),
+            &BTreeSet::new()
+        )?,
+        Validation::Verified(_)
+    ));
+    let source = BuildPath::new(b"/src/source.rs".to_vec())?;
+    assert!(caller.opaque.contains(&source));
+    assert_eq!(caller.source.contains(&source), qualified);
     Ok(())
 }
