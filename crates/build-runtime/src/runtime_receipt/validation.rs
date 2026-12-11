@@ -33,7 +33,10 @@ pub trait CallerNamespace {
     /// Content consumed inside a qualified compiler source-loader scope.
     /// The default retains the ordinary dependency. A consumer which
     /// distinguishes roles must still retain independent opaque uses.
-    fn used_compiler_source(&mut self, path: &BuildPath) {
+    /// The analysis flag is true only for a pre-analysis load whose
+    /// exact operand belongs to the completed compiler inventory. This
+    /// is source ownership evidence, not work-product dependency proof.
+    fn used_compiler_source(&mut self, path: &BuildPath, _analyzed: bool) {
         self.used(path, true);
     }
 
@@ -95,6 +98,8 @@ struct Reconciliation<'a, C> {
     observed_directories: BTreeMap<BuildPath, (usize, Vec<Vec<u8>>)>,
     extended: bool,
     executed_images: Vec<RuntimeNode>,
+    analyzed_sources: BTreeSet<&'a ObservedPath>,
+    analysis_complete: bool,
 }
 
 impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
@@ -118,6 +123,8 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             observed_directories: BTreeMap::new(),
             extended: false,
             executed_images: Vec::new(),
+            analyzed_sources: BTreeSet::new(),
+            analysis_complete: false,
         })
     }
 
@@ -495,7 +502,10 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             && let Some(origin) = &object.origin
         {
             if source_access.is_some() {
-                self.caller.used_compiler_source(origin);
+                self.caller.used_compiler_source(
+                    origin,
+                    !self.analysis_complete && self.analyzed_sources.contains(path),
+                );
             } else {
                 self.caller.used(origin, true);
             }
@@ -781,9 +791,13 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
 
     fn observe(&mut self, observation: &RuntimeObservation) -> Result<()> {
         match observation {
-            RuntimeObservation::AnalyzedSource { .. }
-            | RuntimeObservation::AnalysisComplete
-            | RuntimeObservation::CompilationComplete => Ok(()),
+            RuntimeObservation::AnalyzedSource { .. } | RuntimeObservation::CompilationComplete => {
+                Ok(())
+            }
+            RuntimeObservation::AnalysisComplete => {
+                self.analysis_complete = true;
+                Ok(())
+            }
             RuntimeObservation::AnonymousFile { opened } => self
                 .overlay
                 .remember_descriptor(*opened, RuntimeOverlay::unnamed_file(*opened)),
@@ -1070,6 +1084,7 @@ pub fn reconcile<'a>(
         "runtime receipt private mounts differ from execution contract"
     );
     let mut replay = Reconciliation::new(namespace, caller, &receipt.private_mounts, members)?;
+    replay.analyzed_sources = receipt.analyzed_sources().unwrap_or_default();
     replay.replay(&receipt.observations)?;
     if replay.extended {
         return Ok(Validation::Retry);

@@ -297,6 +297,7 @@ struct Capture<'a> {
     directories: BTreeMap<BuildPath, Vec<Vec<u8>>>,
     used_content: BTreeSet<BuildPath>,
     compiler_source_content: BTreeSet<BuildPath>,
+    analyzed_source_content: BTreeSet<BuildPath>,
     opaque_content: BTreeSet<BuildPath>,
     used_metadata: BTreeSet<BuildPath>,
     used_topology: BTreeSet<BuildPath>,
@@ -352,6 +353,7 @@ impl<'a> Capture<'a> {
             directories: BTreeMap::new(),
             used_content: BTreeSet::new(),
             compiler_source_content: BTreeSet::new(),
+            analyzed_source_content: BTreeSet::new(),
             opaque_content: BTreeSet::new(),
             used_metadata: BTreeSet::new(),
             used_topology: BTreeSet::new(),
@@ -593,9 +595,16 @@ impl CallerNamespace for Capture<'_> {
         }
     }
 
-    fn used_compiler_source(&mut self, path: &BuildPath) {
+    fn used_compiler_source(&mut self, path: &BuildPath, analyzed: bool) {
         self.used_content.insert(path.clone());
         self.compiler_source_content.insert(path.clone());
+        if analyzed {
+            self.analyzed_source_content.insert(path.clone());
+        } else {
+            // A loader call alone is not evidence that rustc owns
+            // invalidation of the resulting bytes.
+            self.opaque_content.insert(path.clone());
+        }
     }
 
     fn used_metadata(&mut self, path: &BuildPath) {
@@ -1173,7 +1182,7 @@ fn resolve_attempt(
     )?;
     if plan.spec.source_driver.is_some() {
         debug!(
-            "compiler source provenance: {} loader-only content names, {} dual-role content names, {} opaque content names",
+            "compiler source provenance: {} loader-only content names, {} dual-role content names, {} opaque content names, {} analyzed-only content names",
             capture
                 .compiler_source_content
                 .difference(&capture.opaque_content)
@@ -1182,7 +1191,11 @@ fn resolve_attempt(
                 .compiler_source_content
                 .intersection(&capture.opaque_content)
                 .count(),
-            capture.opaque_content.len()
+            capture.opaque_content.len(),
+            capture
+                .analyzed_source_content
+                .difference(&capture.opaque_content)
+                .count()
         );
     }
     capture.log(validation);

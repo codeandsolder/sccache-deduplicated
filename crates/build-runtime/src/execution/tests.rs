@@ -3821,6 +3821,7 @@ fn verify_source_roles(
     #[derive(Default)]
     struct Roles {
         source: BTreeSet<BuildPath>,
+        analyzed: BTreeSet<BuildPath>,
         opaque: BTreeSet<BuildPath>,
     }
     impl CallerNamespace for Roles {
@@ -3829,8 +3830,13 @@ fn verify_source_roles(
                 self.opaque.insert(path.clone());
             }
         }
-        fn used_compiler_source(&mut self, path: &BuildPath) {
+        fn used_compiler_source(&mut self, path: &BuildPath, analyzed: bool) {
             self.source.insert(path.clone());
+            if analyzed {
+                self.analyzed.insert(path.clone());
+            } else {
+                self.opaque.insert(path.clone());
+            }
         }
         fn discover(&mut self, _: &BuildPath) -> Result<CallerEntry> {
             Ok(CallerEntry::Absent)
@@ -3882,6 +3888,25 @@ fn verify_source_roles(
     let source = BuildPath::new(b"/src/source.rs".to_vec())?;
     assert!(caller.opaque.contains(&source));
     assert_eq!(caller.source.contains(&source), qualified);
+    assert_eq!(caller.analyzed.contains(&source), qualified);
+    // Early receipts have not certified a completed compiler inventory.
+    let mut prefix = receipt.clone();
+    prefix
+        .observations
+        .retain(|entry| !matches!(entry, RuntimeObservation::CompilationComplete));
+    let mut early = Roles::default();
+    assert!(matches!(
+        reconcile(
+            namespace,
+            &mut early,
+            &prefix,
+            &BTreeSet::new(),
+            &BTreeSet::new()
+        )?,
+        Validation::Verified(_)
+    ));
+    assert!(early.analyzed.is_empty());
+    assert!(early.opaque.contains(&source));
     Ok(())
 }
 
