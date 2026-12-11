@@ -1101,6 +1101,27 @@ fn incremental_evidence(
     Ok(digest.finish())
 }
 
+/// Bind the exact execution context separately from compiler-owned source
+/// contents. The toolchain is immutable, including the admitted driver.
+fn external_guard(spec: &ExecutionSpec, external: ContentId) -> Result<ContentId> {
+    let mut resolved = spec.clone();
+    resolved.compiler_result = None;
+    resolved.resolve_dependencies(Some(external))?;
+    let key = resolved.action_request()?.action_fingerprint()?.key()?;
+    let toolchain = spec
+        .root
+        .recipe
+        .layers
+        .first()
+        .context("missing incremental toolchain")?
+        .tree;
+    let mut digest = crate::util::CompilerKeyHasher::new();
+    digest.delimiter(b"native-observed-incremental-external-v1");
+    digest.update(&key.0);
+    digest.update(&toolchain.0);
+    Ok(digest.finish())
+}
+
 type ReceiptNamespace = (TreeManifest, BTreeSet<BuildPath>, BTreeSet<TreePath>);
 
 fn receipt_namespace(plan: &CompilerPlan) -> Result<ReceiptNamespace> {
@@ -1234,15 +1255,10 @@ impl ValidationScope {
 
     fn verified(
         self,
-        spec: &ExecutionSpec,
         receipt: &RuntimeReceipt,
         evidence: ContentId,
+        incremental_guard: ContentId,
     ) -> Result<DependencyDecision> {
-        let incremental_guard = if spec.rust_incremental_family()?.is_some() {
-            incremental_evidence(spec, evidence)?
-        } else {
-            evidence
-        };
         if receipt
             .incremental_guard
             .is_some_and(|previous| previous != incremental_guard)
@@ -1292,48 +1308,70 @@ pub(super) fn resolve_early(
     DependencyDecision::EarlyArtifact { approved: false }
 }
 
-/// Inspect the independent external closure without using it to authorize
-/// seed reuse. Full action evidence remains the publication and seed guard.
-fn log_source_projection(
-    capture: &Capture<'_>,
-    root: &TreeManifest,
-    namespace: &ManifestNamespace<'_>,
-    receipt: &RuntimeReceipt,
-    live_links: &[ContentId],
-) -> Result<()> {
-    if capture.spec.source_driver.is_none()
-        || receipt.analyzed_sources().is_none()
-        || !log::log_enabled!(log::Level::Debug)
-    {
-        return Ok(());
-    }
-    let sources = source_projection(
-        root,
-        &capture.analyzed_source_content,
-        &capture.opaque_content,
-        &capture.opaque_metadata,
-    )?;
-    let external = projected_runtime_evidence(
-        root,
-        [
+/// Independently replay the cold receipt against current source bytes. Its
+/// full evidence must still describe the union of cold and warm accesses.
+/// This allows retaining one replay without losing newly observed inputs or
+/// incorrectly publishing a result under the old source identity.
+struct ReplayEvidence {
+    full: ContentId,
+    external: Option<ContentId>,
+}
+
+impl ReplayEvidence {
+    fn capture(
+        capture: &Capture<'_>,
+        root: &TreeManifest,
+        receipt: &RuntimeReceipt,
+        live_links: &[ContentId],
+        mount_layout: ContentId,
+    ) -> Result<Self> {
+        let negative = absence_identity(&capture.negative)?;
+        let roles = [
             &capture.used_content,
             &capture.used_metadata,
             &capture.used_topology,
-        ],
-        absence_identity(&capture.negative)?,
-        live_links,
-        Some(namespace.mount_layout_identity()?),
-        Some(&sources),
-    )?;
-    debug!(
-        "candidate external root projection (not reuse authorization): {external:?}; {} source-only inodes, {} with independent metadata dependencies",
-        sources.len(),
-        sources
-            .values()
-            .filter(|&&role| role == SourceProjection::MetadataObserved)
-            .count()
-    );
-    Ok(())
+        ];
+        let full = runtime_evidence(
+            root,
+            roles[0],
+            roles[1],
+            roles[2],
+            negative,
+            live_links,
+            Some(mount_layout),
+        )?;
+        let external =
+            if capture.spec.source_driver.is_some() && receipt.analyzed_sources().is_some() {
+                let sources = source_projection(
+                    root,
+                    &capture.analyzed_source_content,
+                    &capture.opaque_content,
+                    &capture.opaque_metadata,
+                )?;
+                Some(projected_runtime_evidence(
+                    root,
+                    roles,
+                    negative,
+                    live_links,
+                    Some(mount_layout),
+                    Some(&sources),
+                )?)
+            } else {
+                None
+            };
+        Ok(Self { full, external })
+    }
+
+    fn guard(&self, spec: &ExecutionSpec) -> Result<ContentId> {
+        if spec.rust_incremental_family()?.is_none() {
+            return Ok(self.full);
+        }
+        if let Some(external) = self.external {
+            external_guard(spec, external)
+        } else {
+            incremental_evidence(spec, self.full)
+        }
+    }
 }
 
 fn resolve_attempt(
@@ -1343,7 +1381,13 @@ fn resolve_attempt(
     scope: ValidationScope,
 ) -> Result<DependencyDecision> {
     receipt.validate_source_authority(plan.spec.source_driver.is_some())?;
-    let (mut root, members, response_entries) = receipt_namespace(plan)?;
+    if scope == ValidationScope::Early
+        && receipt.incremental_guard.is_some()
+        && plan.spec.source_driver.is_some()
+    {
+        return Ok(DependencyDecision::EarlyArtifact { approved: false });
+    }
+    let (root, members, response_entries) = receipt_namespace(plan)?;
     let namespace = manifest_namespace(plan, &root)?.with_execution_layout(&plan.spec)?;
     let mut capture = Capture::new(plan);
     let private_mounts = authorized_private_mounts(&plan.spec)?;
@@ -1373,6 +1417,30 @@ fn resolve_attempt(
     } else {
         None
     };
+    let mount_layout = namespace.mount_layout_identity()?;
+    let evidence_root = if response_entries.is_empty() {
+        std::borrow::Cow::Borrowed(&root)
+    } else {
+        let mut root = root.clone();
+        for path in &response_entries {
+            root.entries.remove(path);
+        }
+        std::borrow::Cow::Owned(root)
+    };
+    let link_contexts = retained.map_or(plan.runtime_link_contexts.as_slice(), |prior| {
+        prior.link_contexts.as_slice()
+    });
+    let replayed = retained
+        .map(|prior| {
+            ReplayEvidence::capture(
+                &capture,
+                &evidence_root,
+                &prior.proof.replay.receipt,
+                link_contexts,
+                mount_layout,
+            )
+        })
+        .transpose()?;
     let validation = reconcile_attempt(
         &namespace,
         &mut capture,
@@ -1389,39 +1457,23 @@ fn resolve_attempt(
         if scope == ValidationScope::Early && retained.is_none() {
             return Ok(DependencyDecision::EarlyArtifact { approved: true });
         }
-        if let Err(error) = log_source_projection(
+        let proof = ReplayEvidence::capture(
             &capture,
-            &root,
-            &namespace,
+            &evidence_root,
             receipt,
-            retained.map_or(plan.runtime_link_contexts.as_slice(), |prior| {
-                prior.link_contexts.as_slice()
-            }),
-        ) {
-            debug!("candidate external root projection unavailable: {error:#}");
+            link_contexts,
+            mount_layout,
+        )?;
+        let incremental_guard = proof.guard(&plan.spec)?;
+        if let Some(replayed) = replayed {
+            if replayed.full != proof.full || replayed.guard(&plan.spec)? != incremental_guard {
+                return Ok(scope.unverified(DependencyDecision::RetryCold));
+            }
         }
-        let negative = absence_identity(&capture.negative)?;
         let mut used_content = std::mem::take(&mut capture.used_content);
         let used_metadata = std::mem::take(&mut capture.used_metadata);
         let used_topology = std::mem::take(&mut capture.used_topology);
         drop(capture);
-        // statx (including descriptor-only queries) can expose mount
-        // identity regardless of whether a pathname crossed a boundary.
-        let mount_layout = Some(namespace.mount_layout_identity()?);
-        for path in &response_entries {
-            root.entries.remove(path);
-        }
-        let evidence = runtime_evidence(
-            &root,
-            &used_content,
-            &used_metadata,
-            &used_topology,
-            negative,
-            retained.map_or(plan.runtime_link_contexts.as_slice(), |prior| {
-                prior.link_contexts.as_slice()
-            }),
-            mount_layout,
-        )?;
         // Metadata observations require the actual file attributes on the
         // next attempt, not a zero-size directory membership marker.
         used_content.extend(used_metadata);
@@ -1430,10 +1482,12 @@ fn resolve_attempt(
                 used_content.insert(BuildPath::new([b"/", path.as_bytes()].concat())?);
             }
         }
-        if scope == ValidationScope::Complete && refine(plan, &root, used_content, used_topology)? {
+        if scope == ValidationScope::Complete
+            && refine(plan, &evidence_root, used_content, used_topology)?
+        {
             return Ok(DependencyDecision::Retry);
         }
-        return scope.verified(&plan.spec, receipt, evidence);
+        return scope.verified(receipt, proof.full, incremental_guard);
     }
     if scope == ValidationScope::Early {
         return Ok(DependencyDecision::EarlyArtifact { approved: false });

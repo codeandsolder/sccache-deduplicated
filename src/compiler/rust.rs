@@ -6576,6 +6576,7 @@ impl RustRuntimeSearch {
         sysroot: &Path,
         canonical: bool,
         opaque: bool,
+        source_driver: Option<&Path>,
     ) -> Result<()> {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -6597,6 +6598,7 @@ impl RustRuntimeSearch {
         let executables = std::iter::once(rustc)
             .chain(std::iter::once(self.executable.clone()))
             .chain(cargo)
+            .chain(source_driver.map(Path::to_owned))
             .collect::<Vec<_>>();
         if opaque || self.preserve_libraries {
             for executable in executables {
@@ -6790,7 +6792,7 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
     fs::copy("/bin/true", bin.join("sccache-clippy-driver"))?;
     fs::copy("/bin/true", bin.join("unrelated-tool"))?;
     let tree = fixture_rust_toolchain(&sysroot, host, target, bin.join("sccache-clippy-driver"))
-        .package_builder(RustToolchainScope::Compiler)?
+        .package_builder(RustToolchainScope::Compiler, None)?
         .into_native_toolchain()?
         .mapping
         .prepare()?;
@@ -6826,9 +6828,65 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl RustToolchainPackager {
+    /// Select only the installed companion of the exact stock compiler.
+    /// Both capability and version are queried through the managed native
+    /// probe path; no local codegen is performed.
+    pub(super) fn source_driver(
+        &self,
+        command: &crate::build_runtime::CommandSpec,
+    ) -> Result<Option<PathBuf>> {
+        if command
+            .arguments
+            .first()
+            .is_none_or(|arg| arg != crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.as_bytes())
+        {
+            return Ok(None);
+        }
+        let stock = self.sysroot.join(BINS_DIR).join("rustc");
+        if self.runtime.executable.canonicalize()? != stock.canonicalize()? {
+            return Ok(None);
+        }
+        let companion = stock.with_file_name("sccache-rustc-provenance");
+        match fs::symlink_metadata(&companion) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => bail!("Rust provenance companion is not a regular file"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let query = |path: &Path, argument: &str| -> Result<Vec<u8>> {
+            let output = super::native_query::run_sync(
+                path,
+                &self.runtime.cwd,
+                self.runtime.environment.clone(),
+                vec![argument.into()],
+                super::native_query::Reuse::Verified,
+            )?;
+            ensure!(
+                output.status.success(),
+                "Rust provenance query failed: {}",
+                path.display()
+            );
+            Ok(output.stdout)
+        };
+        let capability = query(&companion, "--sccache-source-access-version")?;
+        ensure!(
+            capability.strip_suffix(b"\n")
+                == Some(
+                    crate::build_runtime::runtime_receipt::source_protocol::CAPABILITY.as_bytes()
+                ),
+            "unsupported Rust provenance companion ABI"
+        );
+        ensure!(
+            query(&companion, "-vV")? == query(&stock, "-vV")?,
+            "Rust provenance companion version mismatch"
+        );
+        Ok(Some(companion))
+    }
+
     pub(super) fn package_builder(
         self,
         scope: RustToolchainScope,
+        source_driver: Option<&Path>,
     ) -> Result<pkg::ToolchainPackageBuilder> {
         info!(
             "Packaging Rust compiler for sysroot {}",
@@ -6860,6 +6918,7 @@ impl RustToolchainPackager {
             &sysroot,
             canonical,
             scope == RustToolchainScope::Opaque,
+            source_driver,
         )?;
         if scope == RustToolchainScope::Opaque {
             for executable in [
@@ -6943,7 +7002,7 @@ fn native_target_selection_does_not_require_installed_host_std() -> Result<()> {
         target,
         bins.join("rustc"),
     )
-    .package_builder(RustToolchainScope::Compiler)?
+    .package_builder(RustToolchainScope::Compiler, None)?
     .into_native_toolchain()?
     .mapping
     .prepare()?;
@@ -6999,7 +7058,7 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
     fs::copy("/bin/true", bins.join("rustdoc"))?;
     let tree = |scope| -> Result<_> {
         fixture_rust_toolchain(sysroot, host, host, bins.join("rustc"))
-            .package_builder(scope)?
+            .package_builder(scope, None)?
             .into_native_toolchain()?
             .mapping
             .prepare()

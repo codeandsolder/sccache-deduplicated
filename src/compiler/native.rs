@@ -1315,7 +1315,12 @@ fn prepare_toolchain(
     native: Option<&NativePreparation>,
     command: &mut CommandSpec,
     inputs: &TreeManifest,
-) -> Result<(PreparedTree, Option<ContentId>, dist::PathLayout)> {
+) -> Result<(
+    PreparedTree,
+    Option<ContentId>,
+    dist::PathLayout,
+    Option<crate::build_runtime::SourceDriver>,
+)> {
     let opaque = packager.uses_opaque_scope() && opaque_compiler_extension(command, inputs);
     let preserves_environment = packager.preserves_environment();
     let start = Instant::now();
@@ -1323,6 +1328,7 @@ fn prepare_toolchain(
         package,
         preprocessed_c,
         additional_code,
+        source_driver,
     } = packager.discover(opaque, command)?;
     if let Some(search) = package.search {
         if let Some(path) = search.path {
@@ -1389,7 +1395,29 @@ fn prepare_toolchain(
         start.elapsed().as_secs_f64()
     );
     let additional_identity = additional_stage_identity(prepared.manifest(), &additional_code)?;
-    Ok((prepared, additional_identity, package.coordinates))
+    let source_driver = source_driver
+        .map(|path| -> Result<_> {
+            let entry = prepared
+                .manifest()
+                .entries
+                .get(&path.as_bytes()[1..])
+                .context("missing packaged source driver")?;
+            let TreeEntry::File { blob, .. } = entry else {
+                anyhow::bail!("source driver must be an admitted regular file");
+            };
+            command.executable = path.clone();
+            Ok(crate::build_runtime::SourceDriver {
+                path,
+                content: blob.id,
+            })
+        })
+        .transpose()?;
+    Ok((
+        prepared,
+        additional_identity,
+        package.coordinates,
+        source_driver,
+    ))
 }
 
 /// Bind supplementary compiler code to the exact prepared tree, not a
@@ -2350,7 +2378,7 @@ impl CompilerPlan {
             compiler_projected_dirs,
         } = inputs;
         let inputs = prepare_verified_inputs(mapped, native, verified_tree)?;
-        let (toolchain, additional_identity, toolchain_coordinates) = {
+        let (toolchain, additional_identity, toolchain_coordinates, source_driver) = {
             let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
             prepare_toolchain(
                 toolchain,
@@ -2386,7 +2414,7 @@ impl CompilerPlan {
             late_link: None,
             runtime_dependencies: runtime_dependencies::policy(observes_runtime),
             rust_argument_offset,
-            source_driver: None,
+            source_driver,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
             working_inputs: BTreeSet::new(),
@@ -2743,6 +2771,11 @@ impl NativeLink {
         // Linking uses the exact action contract, including all link arguments,
         // external dependencies, and generated codegen content.
         plan.spec.compiler_result = None;
+        if let Some(driver) = plan.spec.source_driver.take() {
+            let path = Path::new(std::ffi::OsStr::from_bytes(driver.path.as_bytes()))
+                .with_file_name("rustc");
+            plan.spec.command.executable = BuildPath::new(path.as_os_str().as_bytes().to_vec())?;
+        }
         plan.spec.runtime_dependencies = runtime_dependencies::policy(true);
         // Link-only execution can invoke arbitrary external code; the
         // compiler-selected crate search projection applies to codegen only.
@@ -4833,6 +4866,148 @@ void payload(void) {
     #[ignore = "requires nightly Rust and Linux Bubblewrap"]
     fn native_runtime_incremental_dual_role_input_mutation() -> Result<()> {
         verify_runtime_incremental_input_mutation(true)
+    }
+
+    #[test]
+    #[ignore = "requires installed pinned Rust provenance companion and Linux Bubblewrap"]
+    fn native_observed_rust_cross_edit_reuses_verified_work_products() -> Result<()> {
+        let rustc = fixture_rustc()?;
+        let fixture = CompilerPlanFixture::new()?;
+        let cwd = tempfile::tempdir_in(fixture.root.path())?;
+        let cwd = cwd.path().canonicalize()?;
+        std::fs::create_dir(cwd.join("build"))?;
+        std::fs::write(cwd.join("payload.bin"), b"initial-incremental-assembly")?;
+        std::fs::write(
+            cwd.join("stable.rs"),
+            b"#[inline(never)] pub fn stable() -> u32 { 17 }\n",
+        )?;
+        let source = r#"
+core::arch::global_asm!(concat!(".pushsection .sccache_payload,\"a\"\n", ".incbin \"payload.bin\"\n", ".popsection"));
+pub mod changed;
+pub mod stable;
+"#;
+        let mut args = incremental_fixture_arguments(false).to_vec();
+        args.extend(["-Zquery-dep-graph", "-Zprint-mono-items", "-Clto=off"].map(OsString::from));
+        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let plan = |value: u32| -> Result<CompilerPlan> {
+            std::fs::write(
+                cwd.join("changed.rs"),
+                format!("#[inline(never)] pub fn changed() -> u32 {{ {value} }}\n"),
+            )?;
+            let (plan, _) = incremental_fixture_plan(
+                &fixture,
+                &cwd,
+                &rustc,
+                &args,
+                &environment,
+                source,
+                false,
+            )?;
+            ensure!(
+                plan.spec.source_driver.is_some(),
+                "production planning did not select installed provenance companion"
+            );
+            Ok(plan)
+        };
+        let first = plan(42)?;
+        let policy = ExecutionPolicy {
+            platform: first.spec.platform,
+            bubblewrap: "/usr/bin/bwrap".into(),
+            scratch: cwd.clone(),
+            timeout: Duration::from_secs(120),
+            max_result_bytes: 64 << 20,
+            compiler_cgroup: None,
+        };
+        let (mut original, original_plan, _) =
+            execute_observed_fixture(&first, &fixture.store, &policy)?;
+        let original_key = original_plan.spec.action_request()?.action_fingerprint()?;
+        fixture
+            .rt
+            .block_on(original.retain_incremental(
+                &fixture.store,
+                Duration::from_secs(60),
+                Vec::new(),
+            ))?
+            .context("missing original retained work products")?;
+        for value in [43, 456, 42] {
+            let next = plan(value)?;
+            let cold_dir = tempfile::tempdir_in(fixture.root.path())?;
+            let cold_store = NativeStore::open(&cold_dir.path().join("store"))?;
+            let (cold, cold_plan, _) = execute_observed_fixture(&next, &cold_store, &policy)?;
+            let (mut warm, warm_plan, receipts) =
+                execute_observed_fixture(&next, &fixture.store, &policy)?;
+            ensure!(
+                warm.incremental_seed_used(),
+                "source-only edit did not restore retained work products: {value}"
+            );
+            ensure!(
+                receipts
+                    .last()
+                    .is_some_and(|receipt| receipt.incremental_guard.is_some()),
+                "warm attempt not approved"
+            );
+            let mut decisions = String::new();
+            warm.open_blob(
+                warm.diagnostics()
+                    .0
+                    .context("missing codegen decisions")?
+                    .id,
+            )?
+            .read_to_string(&mut decisions)?;
+            ensure!(
+                decisions
+                    .lines()
+                    .any(|line| line.starts_with("CGU_REUSE ") && line.ends_with(" PostLto")),
+                "no rustc work product reuse: {decisions}"
+            );
+            ensure!(
+                decisions
+                    .lines()
+                    .any(|line| line.starts_with("CGU_REUSE ") && line.ends_with(" No")),
+                "no rustc recompilation: {decisions}"
+            );
+            let warm_key = warm_plan.spec.action_request()?.action_fingerprint()?;
+            assert_eq!(
+                warm_key,
+                cold_plan.spec.action_request()?.action_fingerprint()?
+            );
+            assert_eq!(warm_key == original_key, value == 42);
+            assert_eq!(
+                warm.successful_result()
+                    .context("missing warm result")?
+                    .outputs,
+                cold.successful_result()
+                    .context("missing cold result")?
+                    .outputs
+            );
+            check_incremental_assembly_payload(&warm, b"initial-incremental-assembly")?;
+            fixture
+                .rt
+                .block_on(warm.retain_incremental(
+                    &fixture.store,
+                    Duration::from_secs(60),
+                    Vec::new(),
+                ))?
+                .context("missing retained warm successor")?;
+            let seed = crate::build_runtime::ObservedIncrementalSeed::select(
+                &next.spec,
+                &fixture.store,
+                64 << 20,
+            )?
+            .context("missing warm replay")?;
+            let mut replayed = next.clone();
+            let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } =
+                replayed.replay_runtime(None, &seed.proof().replay)?
+            else {
+                anyhow::bail!("retained replay does not verify current source");
+            };
+            replayed.spec.resolve_dependencies(Some(evidence))?;
+            assert_eq!(
+                warm_key,
+                replayed.spec.action_request()?.action_fingerprint()?
+            );
+        }
+        Ok(())
     }
 
     fn check_incremental_assembly_payload(
