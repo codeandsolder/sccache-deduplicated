@@ -1463,6 +1463,15 @@ fn native_coverage_enabled(arguments: &[Argument<ArgData>]) -> bool {
         .unwrap_or(false)
 }
 
+fn explicit_cwd_remap(arguments: &[Argument<ArgData>]) -> Option<&str> {
+    arguments.iter().rev().find_map(|arg| match arg.get_data() {
+        Some(Unstable(ArgOption { opt, value })) if option_is(opt, "remap-cwd-prefix") => {
+            value.as_deref()
+        }
+        _ => None,
+    })
+}
+
 /// Ordered source-map prefixes used by the compiler's actual execution.
 /// The automatic cwd map precedes user maps; rustc appends the explicit
 /// unstable cwd map last and searches all entries in reverse order.
@@ -1492,12 +1501,7 @@ impl RustPathRemapping {
                 prefixes.push((from, PathBuf::from(to)));
             }
         }
-        if let Some(prefix) = arguments.iter().rev().find_map(|arg| match arg.get_data() {
-            Some(Unstable(ArgOption { opt, value })) if option_is(opt, "remap-cwd-prefix") => {
-                value.as_deref()
-            }
-            _ => None,
-        }) {
+        if let Some(prefix) = explicit_cwd_remap(arguments) {
             prefixes.push((cwd.to_owned(), PathBuf::from(prefix)));
         }
         Self { prefixes }
