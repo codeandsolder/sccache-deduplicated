@@ -234,12 +234,10 @@ impl ClusterRoutes {
                     false
                 } else {
                     demands.retain(|principal, demand| {
-                        if let Some(demand) = demand.upgrade() {
+                        demand.upgrade().is_some_and(|demand| {
                             demand.update_membership(routes.get(principal));
                             true
-                        } else {
-                            false
-                        }
+                        })
                     });
                     *previous = routes;
                     true
