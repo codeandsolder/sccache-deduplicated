@@ -14,8 +14,18 @@ use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
+
+#[cfg(any(
+    test,
+    not(all(
+        feature = "dist-client",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
+use std::process::Command;
 
 pub(super) type Selection = BTreeMap<Vec<u8>, PathBuf>;
 

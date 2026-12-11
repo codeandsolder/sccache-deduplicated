@@ -298,33 +298,15 @@ fn query_information(
     environment: &BTreeMap<OsString, OsString>,
     arguments: Vec<OsString>,
 ) -> Result<std::process::Output> {
-    #[cfg(all(
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    if let Some(memo) = crate::compiler::preparation::probe_memo() {
-        return memo.run_sync(&crate::compiler::probe_memo::Invocation::from_environment(
-            program,
-            cwd,
-            environment.clone(),
-            arguments,
-            None,
-        ));
-    }
-    let private = tempfile::Builder::new()
-        .prefix("sccache-tool-information-")
-        .tempdir()?;
-    DiscoveryPaths::query_native(
+    crate::compiler::native_query::run_sync(
         program,
-        &arguments,
         cwd,
-        environment,
-        private.path(),
-        &BTreeSet::new(),
-        None,
-        crate::build_runtime::DiscoveryMode::CaptureOnly,
+        environment
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+        arguments,
+        crate::compiler::native_query::Reuse::Verified,
     )
-    .map(|(output, _)| output)
 }
 
 fn query_version(

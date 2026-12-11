@@ -42,6 +42,7 @@ case "$tier" in
       compiler::dynamic_dependencies::tests::loader_uses_embedded_interpreter_and_relative_needed_path
       compiler::native::link_inputs::driver::tests::clang_driver_plans_worker_generated_objects
       compiler::native::tests::native_relative_link_namespace_is_relocatable
+      compiler::native_query::tests::queries_without_memo_preserve_status_and_enforce_admitted_output_limit
       execution::tests::live_linker_preserves_codegen_and_post_link_processing
       execution::tests::incremental_split_link_capture_has_identical_complete_results
       execution::tests::incremental_split_link_capture_preserves_explicit_auxiliary_outputs
