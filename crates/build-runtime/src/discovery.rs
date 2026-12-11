@@ -750,6 +750,74 @@ impl StatBuffer {
         }
     }
 
+    #[cfg(feature = "mapping")]
+    fn mount_number(&self) -> Option<(u64, bool)> {
+        let Self::Statx(_, bytes) = self else {
+            return None;
+        };
+        let mask = u32::from_ne_bytes(get(bytes, offset_of!(libc::statx, stx_mask)));
+        (mask & (libc::STATX_MNT_ID | libc::STATX_MNT_ID_UNIQUE) != 0).then(|| {
+            (
+                u64::from_ne_bytes(get(bytes, offset_of!(libc::statx, stx_mnt_id))),
+                mask & libc::STATX_MNT_ID_UNIQUE != 0,
+            )
+        })
+    }
+
+    #[cfg(feature = "mapping")]
+    fn logical_identity(
+        self,
+        pid: Pid,
+        identity: crate::runtime_receipt::overlay::LogicalIdentity,
+        mount_number: Option<u64>,
+    ) -> Result<()> {
+        match self {
+            Self::Stat(base, mut bytes) => {
+                put(
+                    &mut bytes,
+                    offset_of!(libc::stat, st_dev),
+                    identity.device.to_ne_bytes(),
+                );
+                put(
+                    &mut bytes,
+                    offset_of!(libc::stat, st_ino),
+                    identity.inode.to_ne_bytes(),
+                );
+                normalize_logical_stat(&mut bytes, identity.directory)?;
+                write_bytes(pid, base, &bytes)
+            }
+            Self::Statx(base, mut bytes) => {
+                let mask = u32::from_ne_bytes(get(&bytes, offset_of!(libc::statx, stx_mask)));
+                put(
+                    &mut bytes,
+                    offset_of!(libc::statx, stx_dev_major),
+                    libc::major(identity.device).to_ne_bytes(),
+                );
+                put(
+                    &mut bytes,
+                    offset_of!(libc::statx, stx_dev_minor),
+                    libc::minor(identity.device).to_ne_bytes(),
+                );
+                if let Some(mount) = mount_number {
+                    put(
+                        &mut bytes,
+                        offset_of!(libc::statx, stx_mnt_id),
+                        mount.to_ne_bytes(),
+                    );
+                }
+                if mask & libc::STATX_INO != 0 {
+                    put(
+                        &mut bytes,
+                        offset_of!(libc::statx, stx_ino),
+                        identity.inode.to_ne_bytes(),
+                    );
+                }
+                normalize_logical_statx(&mut bytes, mask, identity.directory);
+                write_bytes(pid, base, &bytes)
+            }
+        }
+    }
+
     fn normalize(self, pid: Pid) -> Result<()> {
         match self {
             Self::Stat(base, original) => {
@@ -769,6 +837,108 @@ impl StatBuffer {
         }
         Ok(())
     }
+}
+
+// A native execution sees logical allocation, not host compression,
+// sparse extent accounting, or physical directory record storage. File
+// lengths, modes, link counts and actual mutation outcomes are untouched.
+#[cfg(feature = "mapping")]
+fn normalize_logical_stat(
+    bytes: &mut [u8; size_of::<libc::stat>()],
+    directory: bool,
+) -> Result<()> {
+    // The manifest carries modification time, not the physical backing
+    // inode's change time. Keep actual atime/mtime and mutation results.
+    let stamp = TreeTimestamp::COMPILER;
+    put(
+        bytes,
+        offset_of!(libc::stat, st_ctime),
+        stamp.seconds.to_ne_bytes(),
+    );
+    put(
+        bytes,
+        offset_of!(libc::stat, st_ctime_nsec),
+        i64::from(stamp.nanoseconds).to_ne_bytes(),
+    );
+    let size_offset = offset_of!(libc::stat, st_size);
+    let size = if directory {
+        put(bytes, size_offset, 0_i64.to_ne_bytes());
+        0
+    } else {
+        u64::try_from(i64::from_ne_bytes(get(bytes, size_offset)))?
+    };
+    put(
+        bytes,
+        offset_of!(libc::stat, st_blocks),
+        i64::try_from(size.div_ceil(512))?.to_ne_bytes(),
+    );
+    let block_size: libc::blksize_t = 4096;
+    put(
+        bytes,
+        offset_of!(libc::stat, st_blksize),
+        block_size.to_ne_bytes(),
+    );
+    Ok(())
+}
+
+#[cfg(feature = "mapping")]
+fn normalize_logical_statx(bytes: &mut [u8; size_of::<libc::statx>()], mask: u32, directory: bool) {
+    // The logical filesystem supports basic metadata and mount identity.
+    // Birth time, DIO alignment, subvolume/atomic-write capabilities and
+    // backing filesystem attributes are not admitted manifest properties.
+    let supported = libc::STATX_BASIC_STATS | libc::STATX_MNT_ID | libc::STATX_MNT_ID_UNIQUE;
+    let mask = mask & supported;
+    put(bytes, offset_of!(libc::statx, stx_mask), mask.to_ne_bytes());
+    let mount_root = u64::from(libc::STATX_ATTR_MOUNT_ROOT.cast_unsigned());
+    let attributes = u64::from_ne_bytes(get(bytes, offset_of!(libc::statx, stx_attributes)));
+    put(
+        bytes,
+        offset_of!(libc::statx, stx_attributes),
+        (attributes & mount_root).to_ne_bytes(),
+    );
+    put(
+        bytes,
+        offset_of!(libc::statx, stx_attributes_mask),
+        mount_root.to_ne_bytes(),
+    );
+    let birth = offset_of!(libc::statx, stx_btime);
+    bytes[birth..birth + size_of::<libc::statx_timestamp>()].fill(0);
+    bytes[offset_of!(libc::statx, stx_dio_mem_align)..].fill(0);
+    if mask & libc::STATX_CTIME != 0 {
+        let stamp = TreeTimestamp::COMPILER;
+        let change = offset_of!(libc::statx, stx_ctime);
+        put(
+            bytes,
+            change + offset_of!(libc::statx_timestamp, tv_sec),
+            stamp.seconds.to_ne_bytes(),
+        );
+        put(
+            bytes,
+            change + offset_of!(libc::statx_timestamp, tv_nsec),
+            stamp.nanoseconds.to_ne_bytes(),
+        );
+    }
+    let size_offset = offset_of!(libc::statx, stx_size);
+    if directory && mask & libc::STATX_SIZE != 0 {
+        put(bytes, size_offset, 0_u64.to_ne_bytes());
+    }
+    if mask & libc::STATX_BLOCKS != 0 && (directory || mask & libc::STATX_SIZE != 0) {
+        let size = if directory {
+            0
+        } else {
+            u64::from_ne_bytes(get(bytes, size_offset))
+        };
+        put(
+            bytes,
+            offset_of!(libc::statx, stx_blocks),
+            size.div_ceil(512).to_ne_bytes(),
+        );
+    }
+    put(
+        bytes,
+        offset_of!(libc::statx, stx_blksize),
+        4096_u32.to_ne_bytes(),
+    );
 }
 
 impl DiscoveryMode {

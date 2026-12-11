@@ -6,6 +6,8 @@
 
 mod directory;
 mod exec;
+mod filesystem;
+mod mounts;
 
 use super::{
     DiscoveryMode, Observations, Operation, PathArgument, Pending, QueryMonitor, SyscallArguments,
@@ -15,7 +17,10 @@ use crate::{
     BuildPath, Checkpoint,
     runtime_receipt::{
         DirectoryCursor, DirectoryEntry, LookupKind, LookupOutcome, MutationKind, ObservedPath,
-        RuntimeObservation, RuntimeReceipt, overlay::PathKind,
+        RuntimeObservation, RuntimeReceipt,
+        namespace::ManifestNamespace,
+        overlay::{LogicalIdentity, PathKind},
+        validation::LiveReplay,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -192,7 +197,7 @@ impl DirectoryCall {
         result: i64,
         kernel_entries: BTreeMap<BuildPath, PathKind>,
     ) -> Result<()> {
-        let (start, result, bytes) = if let Some(read) = self.canonical {
+        let (start, result, mut bytes) = if let Some(read) = self.canonical {
             read.complete(pid, self.buffer, self.format)?
         } else if result < 0 {
             (0, result, Vec::new())
@@ -212,6 +217,16 @@ impl DirectoryCall {
             }
         } else {
             let (entries, next) = directory_entries(&bytes, self.format, start)?;
+            if !bytes.is_empty() {
+                receipt.normalize_directory(
+                    pid,
+                    self.buffer,
+                    &path,
+                    &entries,
+                    &kernel_entries,
+                    &mut bytes,
+                )?;
+            }
             RuntimeObservation::Directory {
                 path,
                 entries,
@@ -233,6 +248,7 @@ pub(super) struct Call {
     kind: CallKind,
     kernel_entries: Result<BTreeMap<BuildPath, PathKind>>,
     descriptor_only: bool,
+    filesystem_buffer: Option<usize>,
     blocking: Option<BlockedOpen>,
     exec: Option<Result<exec::Selection>>,
 }
@@ -842,6 +858,8 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
             kind,
             kernel_entries,
             descriptor_only,
+            filesystem_buffer: matches!(number, libc::SYS_statfs | libc::SYS_fstatfs)
+                .then(|| args.address(1)),
             blocking: None,
             exec,
         }),
@@ -1085,8 +1103,12 @@ pub struct ObservationSession {
 }
 
 struct ReceiptData {
+    retain_receipt: bool,
     observations: Vec<Option<RuntimeObservation>>,
-    private_mounts: std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
+    private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
+    live: Option<LiveReplay>,
+    directory_identities: BTreeMap<(u64, u64), LogicalIdentity>,
+    mount_numbers: mounts::MountNumbers,
     remaining: u64,
     descriptors: BTreeMap<(u64, u64), u64>,
     next_descriptor: u64,
@@ -1100,7 +1122,7 @@ impl ObservationSession {
     /// # Errors
     /// The budget cannot contain even the receipt vector length.
     pub fn new(limit: u64) -> Result<Self> {
-        Self::with_private_mounts(limit, std::collections::BTreeMap::new(), None)
+        Self::with_private_mounts(limit, BTreeMap::new(), None, None)
     }
 
     /// Start a bounded receipt with the worker's initial private topology.
@@ -1109,8 +1131,9 @@ impl ObservationSession {
     /// The mount metadata does not fit within the receipt budget.
     pub fn with_private_mounts(
         limit: u64,
-        private_mounts: std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
+        private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
         mut physical_directories: Option<BTreeSet<BuildPath>>,
+        namespace: Option<&ManifestNamespace<'_>>,
     ) -> Result<Self> {
         if let Some(physical) = &mut physical_directories {
             physical.extend(private_mounts.keys().cloned());
@@ -1119,8 +1142,14 @@ impl ObservationSession {
         Ok(Self {
             gate: Arc::default(),
             shared: Arc::new(Mutex::new(ReceiptData {
+                retain_receipt: true,
                 observations: Vec::new(),
+                live: namespace
+                    .map(|namespace| LiveReplay::new(namespace, &private_mounts))
+                    .transpose()?,
                 private_mounts,
+                directory_identities: BTreeMap::new(),
+                mount_numbers: mounts::MountNumbers::default(),
                 descriptors: BTreeMap::new(),
                 next_descriptor: 0,
                 physical_directories,
@@ -1131,6 +1160,44 @@ impl ObservationSession {
                     .context("runtime receipt limit too small")?,
             })),
         })
+    }
+
+    /// Static execution requires the same logical filesystem, but does
+    /// not need to retain or encode the complete dependency history.
+    pub(crate) fn metadata_only(
+        private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
+        physical_directories: BTreeSet<BuildPath>,
+        namespace: &ManifestNamespace<'_>,
+    ) -> Result<Self> {
+        let session = Self::with_private_mounts(
+            u64::MAX,
+            private_mounts,
+            Some(physical_directories),
+            Some(namespace),
+        )?;
+        let mut data = session
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
+        data.retain_receipt = false;
+        // Bound each tracee buffer/snapshot, not the cumulative history.
+        data.remaining = 64 << 20;
+        drop(data);
+        Ok(session)
+    }
+
+    /// Update the admitted topology under the same pathname permit as the
+    /// late-input installation.
+    pub(crate) fn extend_root(&self, next: &crate::TreeManifest) -> Result<()> {
+        let mut data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
+        if let Some(live) = &mut data.live {
+            live.extend_root(next)?;
+        }
+        drop(data);
+        Ok(())
     }
 
     pub(crate) fn path_permit(&self) -> Result<PathPermit> {
@@ -1146,10 +1213,13 @@ impl ObservationSession {
         namespace: &crate::runtime_receipt::namespace::ManifestNamespace<'_>,
         missing: &BTreeSet<ObservedPath>,
     ) -> Result<BTreeSet<ObservedPath>> {
-        let data = self
+        let mut data = self
             .shared
             .lock()
-            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        if let Some(live) = &mut data.live {
+            return live.shadowed_link_operands(missing);
+        }
         crate::runtime_receipt::validation::shadowed_link_operands(
             namespace,
             &data.private_mounts,
@@ -1250,7 +1320,9 @@ impl Receipt {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
                 let slot = data.observations.len();
-                data.observations.push(None);
+                if data.retain_receipt {
+                    data.observations.push(None);
+                }
                 pending
                     .runtime
                     .as_mut()
@@ -1267,7 +1339,6 @@ impl Receipt {
     }
 
     fn record_at(&self, slot: Option<usize>, observation: RuntimeObservation) -> Result<()> {
-        let size = sccache_binary_codec::encoding().encoded_size(&observation)?;
         let mut data = self
             .shared
             .lock()
@@ -1282,6 +1353,15 @@ impl Receipt {
         {
             data.directory_snapshot.invalidate();
         }
+        if slot.is_none()
+            && let Some(live) = &mut data.live
+        {
+            live.record(&observation)?;
+        }
+        if !data.retain_receipt {
+            return Ok(());
+        }
+        let size = sccache_binary_codec::encoding().encoded_size(&observation)?;
         data.remaining = data
             .remaining
             .checked_sub(size)
@@ -1356,6 +1436,32 @@ impl Receipt {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        if metadata.is_dir() {
+            if let Some(path) = descriptor_path(pid, i32::try_from(fd)?)?
+                && !crate::runtime_receipt::kernel::mounted(&BuildPath::new(
+                    path.as_os_str().as_bytes().to_vec(),
+                )?)
+            {
+                let mut data = self
+                    .shared
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+                if let Some(live) = &mut data.live
+                    && let Some(identity) = live.lookup_identity(
+                        &path_bytes(&path)?,
+                        &LookupKind::Metadata {
+                            flags: 0,
+                            mask: u64::MAX,
+                        },
+                        &BTreeMap::new(),
+                    )?
+                {
+                    data.directory_identities
+                        .insert((metadata.dev(), metadata.ino()), identity);
+                }
+            }
+            return Ok(None);
+        }
         if !metadata.is_file() && !metadata.file_type().is_symlink() {
             return Ok(None);
         }
@@ -1498,6 +1604,152 @@ impl Receipt {
         Ok(())
     }
 
+    fn lookup_identity(
+        data: &mut ReceiptData,
+        pid: Pid,
+        pending: &Pending,
+        call: &Call,
+        kind: &LookupKind,
+    ) -> Result<Option<LogicalIdentity>> {
+        if data.live.is_none() {
+            return Ok(None);
+        }
+        Ok(if call.descriptor_only {
+            let fd = match pending.operation.path() {
+                PathArgument::Descriptor(fd) => fd,
+                PathArgument::Name { dir, .. } => dir,
+            };
+            let physical = if fd == libc::AT_FDCWD {
+                format!("/proc/{pid}/cwd")
+            } else {
+                format!("/proc/{pid}/fd/{fd}")
+            };
+            let metadata = fs::metadata(physical)?;
+            let key = (metadata.dev(), metadata.ino());
+            if let Some(opened) = data.descriptors.get(&key).copied() {
+                data.live
+                    .as_ref()
+                    .context("missing live namespace")?
+                    .descriptor_identity(opened)?
+            } else if let Some(identity) = data.directory_identities.get(&key) {
+                Some(*identity)
+            } else if fd == libc::AT_FDCWD {
+                let operand = pending
+                    .path
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))?
+                    .as_deref()
+                    .context("missing runtime cwd")?;
+                data.live
+                    .as_mut()
+                    .context("missing live namespace")?
+                    .lookup_identity(&path_bytes(operand)?, kind, &BTreeMap::new())?
+            } else {
+                // Inherited descriptors are execution resources, not names
+                // in the admitted input tree. Do not follow worker paths.
+                None
+            }
+        } else {
+            let operand = pending
+                .path
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?
+                .as_deref()
+                .context("missing metadata operand")?;
+            let aliases = call
+                .kernel_entries
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            data.live
+                .as_mut()
+                .context("missing live namespace")?
+                .lookup_identity(&path_bytes(operand)?, kind, aliases)?
+        })
+    }
+
+    fn normalize_metadata(&self, pid: Pid, pending: &Pending, call: &Call) -> Result<()> {
+        let CallKind::Lookup(kind) = &call.kind else {
+            return Ok(());
+        };
+        if !matches!(kind, LookupKind::Metadata { .. } | LookupKind::Filesystem) {
+            return Ok(());
+        }
+        let mut data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        let Some(identity) = Self::lookup_identity(&mut data, pid, pending, call, kind)? else {
+            return Ok(());
+        };
+        if let Some(address) = call.filesystem_buffer {
+            drop(data);
+            return filesystem::normalize(pid, address, identity);
+        }
+        let Operation::Metadata { result, .. } = pending.operation else {
+            return Ok(());
+        };
+        let buffer = result.read(pid)?;
+        let mount = if let Some((raw, unique)) = buffer.mount_number() {
+            let ReceiptData {
+                live,
+                mount_numbers,
+                ..
+            } = &mut *data;
+            let live = live.as_ref().context("missing live namespace")?;
+            if identity.anonymous {
+                Some(live.mount_number(None, unique)?)
+            } else {
+                let path = mount_numbers.resolve(pid, raw, unique)?;
+                Some(live.mount_number(Some(path), unique)?)
+            }
+        } else {
+            None
+        };
+        drop(data);
+        buffer.logical_identity(pid, identity, mount)
+    }
+
+    fn normalize_directory(
+        &self,
+        pid: Pid,
+        address: usize,
+        path: &ObservedPath,
+        entries: &[DirectoryEntry],
+        aliases: &BTreeMap<BuildPath, PathKind>,
+        bytes: &mut [u8],
+    ) -> Result<()> {
+        let mut data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        let Some(live) = &mut data.live else {
+            return Ok(());
+        };
+        let identities = live.directory_identities(path, entries, aliases)?;
+        drop(data);
+        let mut remaining = &mut *bytes;
+        for identity in identities {
+            let length = usize::from(u16::from_ne_bytes(
+                remaining
+                    .get(16..18)
+                    .context("truncated directory record")?
+                    .try_into()?,
+            ));
+            ensure!(
+                length >= 19 && length <= remaining.len(),
+                "invalid directory record length"
+            );
+            if let Some(ino) = identity {
+                remaining[..8].copy_from_slice(&ino.to_ne_bytes());
+            }
+            remaining = &mut remaining[length..];
+        }
+        ensure!(remaining.is_empty(), "directory identity count mismatch");
+        // Both actual and synthesized directory records pass through this
+        // one numeric identity rewrite before the tracee can consume them.
+        super::write_bytes(pid, address, bytes)
+    }
+
     pub(super) fn syscall(
         &self,
         pid: Pid,
@@ -1509,6 +1761,9 @@ impl Receipt {
             .runtime
             .take()
             .context("missing runtime syscall entry")?;
+        if !failed {
+            self.normalize_metadata(pid, &pending, &call)?;
+        }
         if call.descriptor_only || matches!(call.kind, CallKind::DirectorySeek(None)) {
             return Ok(());
         }

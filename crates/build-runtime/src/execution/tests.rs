@@ -408,7 +408,8 @@ fn verify_directory_execution(parent: &Path) -> Result<()> {
         id: second,
         recipe: TreeRecipe::union(metadata(0o755), [second]),
     };
-    assert_eq!(run(&spec)?, b"gamma:new");
+    // Inspect the optional store-level overlay before execution can cache
+    // an exact view of the target tree.
     let target = store.lookup_tree(second)?.context("target root missing")?;
     let view = store.mount_tree_protected(
         usize::MAX,
@@ -424,6 +425,8 @@ fn verify_directory_execution(parent: &Path) -> Result<()> {
         fs::metadata(bindings[0].1.join("source"))?.ino(),
         fs::metadata(bindings[0].1.join("alias"))?.ino()
     );
+    drop(view);
+    assert_eq!(run(&spec)?, b"gamma:new");
     Ok(())
 }
 
@@ -626,7 +629,8 @@ fn distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays() -> R
         id: second,
         recipe: TreeRecipe::union(metadata(0o755), [second]),
     };
-    assert_eq!(output(&spec)?, b"second");
+    // Inspect the optional store-level overlay before execution can cache
+    // an exact view of the target tree.
     let target = store.lookup_tree(second)?.context("second input missing")?;
     let view = store.mount_tree_protected(
         usize::MAX,
@@ -643,6 +647,7 @@ fn distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays() -> R
         0
     );
     drop(view);
+    assert_eq!(output(&spec)?, b"second");
 
     verify_observed_mount_identity(&mut spec, &store, &policy)
 }
@@ -3411,6 +3416,10 @@ fn descriptor_input_manifest(
     manifest
         .entries
         .insert(TreePath::new(b"tmp/caller-helper".to_vec())?, executable);
+    manifest.entries.insert(
+        TreePath::new(b"independent".to_vec())?,
+        TreeEntry::Directory(metadata(0o755)),
+    );
     let input = store.stage(&b"original"[..])?;
     manifest.entries.insert(
         TreePath::new(b"tmp/caller-input".to_vec())?,
@@ -3455,12 +3464,24 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
     let store = NativeStore::open(&dir.path().join("store"))?;
     let helper_name = helper.to_str().context("fixture path is not UTF-8")?;
     let base = shell_root_with_tools(&store, &[helper_name, "/bin/sh"])?;
-    for cross_mount_hardlink in [false, true] {
+    let mut previous = None;
+    for cross_mount_hardlink in [false, false, true, true] {
         let (manifest, root) =
             descriptor_input_manifest(&store, base, &helper, cross_mount_hardlink)?;
-        verify_descriptor_fixture(dir.path(), &helper, &store, &manifest, root)
+        let numeric = verify_descriptor_fixture(dir.path(), &helper, &store, &manifest, root)
             .with_context(|| format!("cross-mount hardlink: {cross_mount_hardlink}"))?;
+        if let Some(previous) = &previous {
+            assert_eq!(
+                previous, &numeric,
+                "materialization changed compiler-visible identities"
+            );
+        }
+        previous = Some(numeric);
     }
+    eprintln!(
+        "logical filesystem fixture digest: {:?}",
+        ContentId::of(&previous.context("missing numeric sample")?)
+    );
     Ok(())
 }
 
@@ -3469,17 +3490,11 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn verify_descriptor_fixture(
-    dir: &Path,
-    helper: &Path,
-    store: &NativeStore,
-    manifest: &TreeManifest,
-    root: crate::TreeId,
+fn verify_descriptor_receipt(
+    ns: &crate::runtime_receipt::namespace::ManifestNamespace<'_>,
+    receipt: &crate::runtime_receipt::RuntimeReceipt,
 ) -> Result<()> {
-    use crate::runtime_receipt::{
-        namespace::ManifestNamespace,
-        validation::{CallerEntry, CallerNamespace, Validation, reconcile},
-    };
+    use crate::runtime_receipt::validation::{CallerEntry, CallerNamespace, Validation, reconcile};
     #[derive(Default)]
     struct Caller {
         used: BTreeSet<BuildPath>,
@@ -3501,13 +3516,72 @@ fn verify_descriptor_fixture(
             Ok(Vec::new())
         }
     }
+    let mut caller = Caller::default();
+    let validation = reconcile(ns, &mut caller, receipt, &BTreeSet::new(), &BTreeSet::new())?;
+    assert!(matches!(validation, Validation::Verified(_)));
+    assert!(
+        caller
+            .used
+            .contains(&BuildPath::new(b"/tmp/caller-input".to_vec())?)
+    );
+    assert!(
+        caller
+            .used
+            .contains(&BuildPath::new(b"/tmp/caller-helper".to_vec())?)
+    );
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn verify_descriptor_fixture(
+    dir: &Path,
+    helper: &Path,
+    store: &NativeStore,
+    manifest: &TreeManifest,
+    root: crate::TreeId,
+) -> Result<Vec<u8>> {
+    use crate::runtime_receipt::namespace::ManifestNamespace;
     let (mut spec, policy) =
         shell_output_fixture(dir, root, ContentId::of(b"descriptor provenance"), b"")?;
     spec.command.executable = BuildPath::new(helper.as_os_str().as_bytes().to_vec())?;
     spec.command.arguments.clear();
+    if matches!(
+        manifest.entries.get(b"tmp/caller-input".as_slice()),
+        Some(TreeEntry::Hardlink(_))
+    ) {
+        spec.command.arguments.push(b"cross-hardlink".to_vec());
+    }
+    let leaf = manifest
+        .entries
+        .get(b"extent-fixture/a".as_slice())
+        .context("missing mounted leaf")?
+        .clone();
+    let mounted = TreeManifest {
+        root: metadata(0o755),
+        entries: BTreeMap::from([(TreePath::new(b"leaf".to_vec())?, leaf)]),
+    };
+    let mount = BuildPath::new(b"/independent".to_vec())?;
+    spec.mounts
+        .insert(mount.clone(), store.publish_tree(&mounted, Vec::new())?);
+
+    spec.outputs.insert(
+        "numeric".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/nested/numeric".to_vec())?,
+            required: true,
+            kind: crate::OutputKind::File,
+        },
+    );
+    let static_result = execute_test(&spec, store, &policy, None, || Ok(()))?;
+    let static_numeric = descriptor_numeric_output(&static_result)?;
     spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     let leases = acquire_execution_inputs(&spec, store)?;
-    let ns = ManifestNamespace::new(manifest, BTreeMap::new())?.with_execution_layout(&spec)?;
+    let ns = ManifestNamespace::new(manifest, BTreeMap::from([(mount, &mounted)]))?
+        .with_execution_layout(&spec)?;
     let result = execute_observed(
         &spec,
         store,
@@ -3527,30 +3601,26 @@ fn verify_descriptor_fixture(
                     "descriptor and mount fixture failed: {status}"
                 );
                 assert!(receipt.observes_mount_crossing());
-                let mut caller = Caller::default();
-                let validation = reconcile(
-                    &ns,
-                    &mut caller,
-                    &receipt,
-                    &BTreeSet::new(),
-                    &BTreeSet::new(),
-                )?;
-                assert!(matches!(validation, Validation::Verified(_)));
-                assert!(
-                    caller
-                        .used
-                        .contains(&BuildPath::new(b"/tmp/caller-input".to_vec())?)
-                );
-                assert!(
-                    caller
-                        .used
-                        .contains(&BuildPath::new(b"/tmp/caller-helper".to_vec())?)
-                );
+                verify_descriptor_receipt(&ns, &receipt)?;
                 Ok(Some(ContentId::of(b"verified descriptor fixture")))
             },
         },
     )?
     .context("missing approved descriptor result")?;
+    let numeric = descriptor_numeric_output(&result)?;
+    assert_eq!(
+        static_numeric, numeric,
+        "static and observed metadata differ"
+    );
+    Ok(numeric)
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn descriptor_numeric_output(result: &CapturedExecution) -> Result<Vec<u8>> {
     let output = result
         .successful_result()
         .context("missing descriptor output")?;
@@ -3559,7 +3629,12 @@ fn verify_descriptor_fixture(
         .open_blob(output.outputs["object"].test_file_blob().id)?
         .read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"verified");
-    Ok(())
+    let mut numeric = Vec::new();
+    result
+        .open_blob(output.outputs["numeric"].test_file_blob().id)?
+        .read_to_end(&mut numeric)?;
+    assert_eq!(numeric.len(), 40 * 8);
+    Ok(numeric)
 }
 
 #[cfg(all(
