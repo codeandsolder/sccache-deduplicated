@@ -100,8 +100,13 @@ impl Process {
             .env("SCCACHE_NO_DAEMON", "1")
             .env(
                 "SCCACHE_LOG",
-                "info,native_placement_replay=trace,native_body_transfer=trace",
+                if role == "node" {
+                    "info,sccache::server=debug,sccache::compiler=debug,native_placement_replay=trace,native_body_transfer=trace"
+                } else {
+                    "info,native_placement_replay=trace,native_body_transfer=trace"
+                },
             )
+            .env("RUST_BACKTRACE", "1")
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output);
@@ -4753,6 +4758,8 @@ impl DirectCompilerFixture<'_> {
         let output = self.run_raw(compiler, args, input, configure)?;
         if !output.status.success() {
             if let Some(process) = &self.service.process {
+                let status = fs::read_to_string(format!("/proc/{}/status", process.child.id()));
+                eprintln!("origin node process: {status:?}");
                 eprintln!("origin node log: {}", fs::read_to_string(&process.log)?);
             }
             anyhow::bail!(
@@ -7933,13 +7940,32 @@ fn native_nonterminal_script_driver(fixture: &DirectCompilerFixture<'_>) -> Resu
     let driver = cwd.join("nonterminal-gcc");
     fs::write(
         &driver,
-        b"#!/bin/sh\n/usr/bin/gcc \"$@\"\nstatus=$?\nexit \"$status\"\n",
+        br#"#!/bin/sh
+# Queries must describe the actual compiler, but object production includes
+# a launcher-owned output effect that cannot be represented by GCC alone.
+compile=no
+output=
+for arg in "$@"; do
+    case "$arg" in
+      -\#\#\#|-E|-M|-MM|-fsyntax-only) exec /usr/bin/gcc "$@" ;;
+      -c) compile=yes ;;
+    esac
+    if [ "$previous" = "-o" ]; then output=$arg; fi
+    previous=$arg
+done
+if [ "$compile" != yes ] || [ -z "$output" ]; then
+    exec /usr/bin/gcc "$@"
+fi
+/usr/bin/gcc "$@" || exit $?
+printf 'wrapper-postprocessing' >> "$output"
+"#,
     )?;
     fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
     fs::write(cwd.join("opaque.c"), b"int opaque(void) { return 73; }\n")?;
     let compile = |output| fixture.run(&driver, &["-c", "opaque.c", "-o", output], None);
     let (first, _) = action_report(&compile("opaque-first.o")?)?;
     let bytes = fs::read(cwd.join("opaque-first.o"))?;
+    assert!(bytes.ends_with(b"wrapper-postprocessing"));
     let (second, _) = action_report(&compile("opaque-second.o")?)?;
     assert_ne!(first, second);
     assert_eq!(fs::read(cwd.join("opaque-second.o"))?, bytes);
