@@ -45,6 +45,8 @@ pub struct CompilerInputs {
     /// Metadata-only consumers may receive early metadata instead of an
     /// unfinished library. Paths describe outputs, not content identities.
     pub artifacts: BTreeSet<BuildPath>,
+    /// Graph-owned Rust search directories, including empty ones.
+    pub artifact_directories: BTreeSet<BuildPath>,
     /// The completed build script's own generated tree, when present.
     pub generated: Option<BuildPath>,
     pub dep_info: Option<BuildPath>,
@@ -64,6 +66,8 @@ pub struct CompilerPlanRequest {
     pub source: BuildPath,
     pub registry: Option<RegistrySourceRef>,
     pub artifacts: BTreeSet<BuildPath>,
+    /// Graph-owned Rust search directories, including empty ones.
+    pub artifact_directories: BTreeSet<BuildPath>,
     pub generated: Option<BuildPath>,
     pub dep_info: Option<BuildPath>,
     pub outputs: BTreeSet<BuildPath>,
@@ -95,6 +99,20 @@ impl CompilerPlanRequest {
                 output.as_bytes() != b"/",
                 "root cannot be a compiler output"
             );
+        }
+        for directory in &self.artifact_directories {
+            directory.validate()?;
+            ensure!(
+                directory.as_bytes() != b"/",
+                "root cannot be a graph-owned search directory"
+            );
+            if self.registry.is_some() {
+                ensure!(
+                    !directory.within(self.source.as_bytes())
+                        && !self.source.within(directory.as_bytes()),
+                    "graph-owned search directory overlaps registry source"
+                );
+            }
         }
         for artifact in &self.artifacts {
             artifact.validate()?;
@@ -152,6 +170,7 @@ impl CompilerInputs {
                 receipt: projection.receipt(),
             }),
             artifacts: self.artifacts.clone(),
+            artifact_directories: self.artifact_directories.clone(),
             generated: self.generated.clone(),
             dep_info: self.dep_info.clone(),
             outputs: outputs.iter().cloned().collect(),
@@ -657,6 +676,7 @@ mod tests {
                 inputs: CompilerInputs {
                     source: CompilerSource::Filesystem(PathBuf::from("/source")),
                     artifacts: BTreeSet::new(),
+                    artifact_directories: BTreeSet::new(),
                     generated: None,
                     dep_info: None,
                 },

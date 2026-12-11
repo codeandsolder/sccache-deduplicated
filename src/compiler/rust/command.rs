@@ -94,7 +94,8 @@ impl RustCompilation {
                     let owned = matches!(
                         name.to_str(),
                         Some(
-                            "CARGO_MANIFEST_DIR"
+                            "CARGO_BUILD_BUILD_DIR"
+                                | "CARGO_MANIFEST_DIR"
                                 | "CARGO_MANIFEST_PATH"
                                 | "CARGO_TARGET_DIR"
                                 | "CARGO_TARGET_TMPDIR"

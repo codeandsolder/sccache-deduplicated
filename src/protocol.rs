@@ -537,6 +537,7 @@ mod tests {
             source: path(b"/source")?,
             registry: None,
             artifacts: [path(b"/target/dependency.rmeta")?].into_iter().collect(),
+            artifact_directories: [path(b"/target")?].into_iter().collect(),
             generated: Some(path(b"/generated")?),
             dep_info: Some(path(b"/target/app.d")?),
             outputs: [path(b"/target/app.rlib")?].into_iter().collect(),

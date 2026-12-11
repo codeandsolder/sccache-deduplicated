@@ -1515,6 +1515,10 @@ impl<'a> Planner<'a> {
             self.intermediate.as_os_str().to_owned(),
         );
         set("CARGO_TARGET_DIR", self.intermediate.as_os_str().to_owned());
+        set(
+            "CARGO_BUILD_BUILD_DIR",
+            self.intermediate.as_os_str().to_owned(),
+        );
         set("RUSTC", self.toolchain.rustc.as_os_str().to_owned());
         if let Some(rustdoc) = &self.rustdoc {
             set("RUSTDOC", rustdoc.as_os_str().to_owned());
@@ -1650,7 +1654,13 @@ impl<'a> Planner<'a> {
                 ));
             }
         }
+        let host = self.host(unit, script);
+        let mut artifact_directories = BTreeSet::from([path(&self.output_dir(host))?]);
+        if !host {
+            artifact_directories.insert(path(&self.output_dir(true))?);
+        }
         Ok(CompilerInputs {
+            artifact_directories,
             source: self.graph.source_roots[self.graph.units[unit].package].clone(),
             artifacts,
             dep_info: Some(path(

@@ -71,11 +71,14 @@ impl RustHasher {
             .filter_map(|path| cwd.join(path).canonicalize().ok())
             .collect::<BTreeSet<_>>();
         let graph_directories = plan
-            .artifacts
+            .artifact_directories
             .iter()
-            .chain(plan.outputs.iter())
-            .filter_map(|path| path.as_path().parent()?.canonicalize().ok())
-            .collect::<BTreeSet<_>>();
+            .map(|path| {
+                path.as_path().canonicalize().with_context(|| {
+                    format!("resolve graph-owned compiler search directory {path:?}")
+                })
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
         let projected_dependency_dirs = arguments
             .iter()
             .filter_map(|argument| match argument.get_data() {
@@ -224,6 +227,7 @@ mod tests {
             source: path(&source)?,
             registry: None,
             artifacts: BTreeSet::from([path(&artifact)?]),
+            artifact_directories: BTreeSet::from([path(&target)?]),
             generated: None,
             dep_info: Some(path(&dep_info)?),
             outputs: BTreeSet::from([path(&output)?]),
@@ -295,6 +299,7 @@ mod tests {
             source: path(b"/origin/source")?,
             registry: None,
             artifacts: BTreeSet::new(),
+            artifact_directories: BTreeSet::new(),
             generated: None,
             dep_info: Some(path(b"/origin/target/probe.d")?),
             outputs: BTreeSet::from([path(b"/origin/target/probe")?]),
