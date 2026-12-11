@@ -328,6 +328,40 @@ are intentionally refused and require a separately qualified storage migration.
 Once the new release is committed everywhere, run a normal same-release
 combined-node activation without `--protocol-transition`.
 
+### Coordinated cache format changes
+
+A cache-format advance requires both the exact wire and cache approvals:
+
+```sh
+sccache-fleet-update /etc/sccache/fleet-update.conf \
+    --tag sccache-ci-RELEASE_SHA --protocol-transition 21:26 --cache-transition 17:18
+```
+
+On every participant, provision a root-owned 0600
+`/etc/sccache/cache-transition.json` with schema 1, the exact
+`previous_source_sha`, `source_sha`, `cache_transition` (e.g. `17:18`),
+and `roles` keyed by active native storage role (`node`, `worker`,
+`scheduler`). Each role has `previous_sha256` for its live service
+configuration and a `paths` object. Node/worker require `directory` and
+`index_directory`, optionally `scratch`; scheduler requires
+`index_directory`. Each field is `{"old":"/absolute/old","new":"/absolute/new"}`.
+Provide canonical managed TOML role configurations and root-owned
+destination parents on appropriate capacity domains. New paths must be
+empty and disjoint from the predecessor stores. The participant verifies
+the exact config preimage, changes only these declared storage coordinates
+in the candidate's migrated configuration, validates it with the candidate,
+and provisions matching directory ownership/mode before closing admission.
+
+After all participants stop, the updater verifies fresh roots again,
+excludes live predecessor store owners and synchronizes their filesystems.
+The old content and catalog paths remain untouched as offline rollback
+preimages. The ordinary durable configuration and enrollment rollback
+restores the original paths and registry before restarting the old
+generation. A commit leaves old stores offline; reclaim them only after
+post-commit verification and the rollback retention period. Never relabel
+a populated store or automatically discard a predecessor.
+
+
 ## Historical protocol migration
 
 The protocol-3-to-5 / rollout-4-to-6 procedure and frozen helpers are retained

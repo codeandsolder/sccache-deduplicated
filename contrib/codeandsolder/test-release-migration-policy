@@ -65,6 +65,10 @@ receipt "$root/second" 24 8
 reject transition "$root/host-only" ''
 [[ $(transition "$root/host-only" 24:24) == '8 9 24:17:legacy-25,host-node-config-v2,wire-codec-v2,wire-mesh-v2 24:17:legacy-25,host-node-config-v2,host-only,wire-codec-v2,wire-mesh-v2' ]]
 reject transition "$root/cache" 24:24
+reject "$metadata" deployment-transition "$root/receipt.json" "$root/cache" "$hash" 24:24 999 16:18
+reject "$metadata" deployment-transition "$root/receipt.json" "$root/cache" "$hash" '' 999 17:18
+reject "$metadata" deployment-transition "$root/receipt.json" "$root/second" "$hash" 24:24 999 17:18
+[[ $("$metadata" deployment-transition "$root/receipt.json" "$root/cache" "$hash" 24:24 999 17:18) == '8 9 24:17:legacy-25,host-node-config-v2,wire-codec-v2,wire-mesh-v2 24:18:legacy-25,cache-v2,host-node-config-v2,wire-codec-v2,wire-mesh-v2' ]]
 reject transition "$root/first" 24:23
 reject "$metadata" deployment-transition "$root/receipt.json" "$root/second" "$(printf other | sha256sum | cut -d ' ' -f1)" '' 999
 # A previous release receipt may use the old manifest's fixed generation.

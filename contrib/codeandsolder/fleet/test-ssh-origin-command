@@ -18,12 +18,12 @@ exe=/usr/local/libexec/sccache-release-update
 forced=/usr/local/libexec/ssh-origin-command
 uuid=01234567-89ab-cdef-0123-456789abcdef
 tag=sccache-ci-1111111111111111111111111111111111111111
-for args in "--fleet-participant origin $uuid" "--fleet-participant origin $uuid $tag" "--fleet-participant origin $uuid $tag 17:18" "--fleet-quiesce $uuid abort" "--fleet-recover $uuid abort" "--fleet-open $uuid commit"; do
+for args in "--fleet-participant origin $uuid" "--fleet-participant origin $uuid $tag" "--fleet-participant origin $uuid $tag 17:18" "--fleet-participant origin $uuid $tag 17:18 9:10" "--fleet-quiesce $uuid abort" "--fleet-recover $uuid abort" "--fleet-open $uuid commit"; do
     [[ $(SSH_ORIGINAL_COMMAND="$exe $args" "$forced") == "$args" ]]
 done
 for command in '' 'id' "$exe --check-only" "$exe --fleet-participant scheduler $uuid" \
     "$exe --fleet-quiesce $uuid commit" "$exe --fleet-participant origin $uuid $tag 17:18; id" \
-    "$exe --fleet-open $uuid commit; id" "$exe --fleet-open $uuid commit extra" \
+    "$exe --fleet-participant origin $uuid $tag 17:18 9:10; id" "$exe --fleet-open $uuid commit; id" "$exe --fleet-open $uuid commit extra" \
     "$exe --fleet-recover not-a-uuid abort" "$exe --fleet-participant origin $uuid arbitrary-tag" \
     "$exe --fleet-open $uuid commit"$'\nid' "$exe --fleet-open  $uuid commit" \
     "$exe --fleet-open $uuid commit"$'\r'; do

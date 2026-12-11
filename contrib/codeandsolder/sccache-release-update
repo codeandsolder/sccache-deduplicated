@@ -45,6 +45,8 @@ fleet_role=
 transaction=
 fleet_decision=
 protocol_transition=
+cache_transition=
+cache_helper="$(dirname -- "$(realpath -- "$0")")/fleet/cache-transition"
 participant_uncertain=0
 selected_tag=
 offline_required=0
@@ -274,7 +276,7 @@ case "${1:-}" in
         ;;
     --plan-only) MODE=plan ;;
     --fleet-participant)
-        [[ ( $# == 3 || $# == 4 || $# == 5 ) && ( "$2" == scheduler || "$2" == origin ) && "$3" =~ ^[0-9a-f-]{36}$ ]] || exit 2
+        [[ ( $# == 3 || $# == 4 || $# == 5 || $# == 6 ) && ( "$2" == scheduler || "$2" == origin ) && "$3" =~ ^[0-9a-f-]{36}$ ]] || exit 2
         (( host_settings_loaded )) || {
             echo 'sccache-release-update: provision /etc/sccache/release-update.conf for fleet updates' >&2
             exit 78
@@ -284,8 +286,12 @@ case "${1:-}" in
         selected_tag=${4:-}
         [[ -z "$selected_tag" || "$selected_tag" =~ ^[a-zA-Z0-9._-]+$ ]] || exit 2
         protocol_transition=${5:-}
+        cache_transition=${6:-}
         if [[ -n "$protocol_transition" ]]; then
             [[ "$selected_tag" =~ ^sccache-ci-[a-f0-9]{40}$ && "$protocol_transition" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || exit 2
+        fi
+        if [[ -n "$cache_transition" ]]; then
+            [[ -n "$protocol_transition" && "$cache_transition" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || exit 2
         fi
         # Reserve stdout for the transaction protocol; diagnostics go to stderr.
         exec 3>&1 1>&2
@@ -303,7 +309,7 @@ case "${1:-}" in
         verify_metrics_heartbeat "$2"
         exit $?
         ;;
-    *) echo "usage: $0 [--timeouts FILE] [--check-only|--check-offline TAG|--plan-only|--fleet-participant ROLE TRANSACTION [TAG [FROM:TO]]|--fleet-quiesce TRANSACTION abort|--fleet-recover TRANSACTION DECISION|--fleet-open TRANSACTION DECISION|--verify-running-metrics TIMESTAMP]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--timeouts FILE] [--check-only|--check-offline TAG|--plan-only|--fleet-participant ROLE TRANSACTION [TAG [WIRE_FROM:TO [CACHE_FROM:TO]]]|--fleet-quiesce TRANSACTION abort|--fleet-recover TRANSACTION DECISION|--fleet-open TRANSACTION DECISION|--verify-running-metrics TIMESTAMP]" >&2; exit 2 ;;
 esac
 
 if [[ "$MODE" == check && "$offline_required" == 0 ]]; then
@@ -380,11 +386,11 @@ participant_prepare() {
     fi
     local watchdog_active=0
     if systemctl is-active --quiet sccache-dist-worker-watchdog.timer; then watchdog_active=1; fi
-    jq -n --arg protocol_transition "$protocol_transition" --arg old_epoch "$old_epoch" --arg rollout_epoch "$rollout_epoch" --arg old_contract "$old_contract" --arg migration_contract "$migration_contract" --argjson watchdog_active "$watchdog_active" --arg snapshot "$snapshot" --arg candidate "$candidate_sha" --arg original "$live_sha" \
+    jq -n --arg protocol_transition "$protocol_transition" --arg cache_transition "$cache_transition" --arg old_epoch "$old_epoch" --arg rollout_epoch "$rollout_epoch" --arg old_contract "$old_contract" --arg migration_contract "$migration_contract" --argjson watchdog_active "$watchdog_active" --arg snapshot "$snapshot" --arg candidate "$candidate_sha" --arg original "$live_sha" \
         --arg target "$source_sha" --arg active "$(printf '%s\n' "${active[@]}")" \
         --arg configs "$configs" --arg staged "$staged" --argjson changed "$changed" \
         --argjson node "$node_mode" --argjson topology "$topology" \
-        '{protocol_transition:$protocol_transition,old_epoch:$old_epoch,rollout_epoch:$rollout_epoch,old_contract:$old_contract,migration_contract:$migration_contract,watchdog_active:$watchdog_active,snapshot:$snapshot,candidate:$candidate,original:$original,target:$target,changed:$changed,node:$node,topology:$topology,
+        '{cache_transition:$cache_transition,protocol_transition:$protocol_transition,old_epoch:$old_epoch,rollout_epoch:$rollout_epoch,old_contract:$old_contract,migration_contract:$migration_contract,watchdog_active:$watchdog_active,snapshot:$snapshot,candidate:$candidate,original:$original,target:$target,changed:$changed,node:$node,topology:$topology,
           active:($active|split("\n")|map(select(length>0))),configs:($configs|split("\n")|map(select(length>0))),
           staged:($staged|split("\n")|map(select(length>0)))}' | durable_text "$participant_dir/plan.json"
     participant_phase prepared
@@ -664,13 +670,13 @@ replace_peer_config() (
 )
 
 
-# Protocol 22 replaced separate worker/client enrollment with node identities.
+# Protocol 22 unified enrollment identities; protocol 26 changed the registry codec.
 # Derive paths from candidate-validated configurations, not a second TOML parser.
 # Capture the registry only after the fleet-wide STOP barrier; the running
 # predecessor can still enroll or revoke peers during preparation.
 prepare_enrollment_migration() {
     local snapshot=$1 role config directory kind
-    (( current_dist_protocol < 22 && dist_protocol >= 22 )) || return 0
+    (( (current_dist_protocol < 22 && dist_protocol >= 22) || (current_dist_protocol < 26 && dist_protocol >= 26) )) || return 0
     [[ -n "$protocol_transition" && -n "$fleet_role" ]] || return 1
     local -a roles=()
     if systemctl is-active --quiet "$SCHEDULER_SERVICE"; then roles+=(scheduler); fi
@@ -1292,7 +1298,7 @@ if [[ "$MODE" == check ]]; then
 fi
 
 transition_epochs=$("$native_metadata" deployment-transition "$state_file" "$release_dir/build.txt" \
-    "$live_sha" "$protocol_transition" "$EXPECTED_ROLLOUT_EPOCH") || exit 1
+    "$live_sha" "$protocol_transition" "$EXPECTED_ROLLOUT_EPOCH" "$cache_transition") || exit 1
 read -r old_epoch rollout_epoch old_contract migration_contract <<< "$transition_epochs"
 
 record_full_state() {
@@ -1648,6 +1654,45 @@ for role in scheduler worker; do
     fi
 done
 
+# A cache migration is a configuration transaction as well as a wire
+# transition. New empty roots are provisioned while admission is open;
+# the old roots are never modified. The existing durable config preimages
+# restore the predecessor storage layout on abort.
+if [[ -n "$cache_transition" ]]; then
+    storage_roles=()
+    if (( node_mode && node_has_worker )); then
+        storage_roles+=(node)
+    elif systemctl is-active --quiet "$DIST_SERVICE"; then
+        storage_roles+=(worker)
+    fi
+    if systemctl is-active --quiet "$SCHEDULER_SERVICE"; then
+        storage_roles+=(scheduler)
+    fi
+    (( ${#storage_roles[@]} > 0 )) || {
+        echo 'sccache-release-update: no active managed storage roles' >&2; exit 78;
+    }
+    for role in "${storage_roles[@]}"; do
+        if [[ ! -f "$backup_dir/$role.conf" ]]; then
+            cp -a -- "${peer_config_paths[$role]}" "$backup_dir/$role.conf"
+        fi
+        if [[ " ${prepared_configs[*]} " != *" $role "* ]]; then prepared_configs+=("$role"); fi
+    done
+    "$cache_helper" prepare /etc/sccache/cache-transition.json "$backup_dir" \
+        "$(state_read source_sha)" "$source_sha" "$cache_transition" "${storage_roles[@]}"
+    for role in "${storage_roles[@]}"; do
+        if [[ "$role" == node ]]; then
+            (
+                temporary=$(mktemp --suffix=.toml "$STATE_DIR/.node-preflight.XXXXXXXX")
+                trap 'rm -f -- "$temporary"' EXIT
+                cp -a -- "$backup_dir/node.conf.new" "$temporary"
+                [[ $("$release_dir/sccache" --peer validate-node-config --config "$temporary") == "$node_capabilities" ]]
+            )
+        else
+            [[ -z $("$release_dir/sccache" --peer "migrate-$role-config" --config "$backup_dir/$role.conf.new") ]]
+        fi
+    done
+fi
+
 # Stage on the destination filesystem, retaining permissions and ownership.
 # A failure before rename never exposes a partially written configuration.
 client_services_touched=0
@@ -1814,6 +1859,10 @@ if [[ -z "$protocol_transition" ]]; then
         interrupt_service "$STRICT_LOCAL_SERVICE"
     fi
     interrupt_service "$LOCAL_SERVICE"
+fi
+if [[ -n "$cache_transition" ]]; then
+    [[ $(<"$protocol_fence") == "$transaction" ]]
+    "$cache_helper" verify-stopped "$backup_dir/cache-storage.json"
 fi
 migrate_enrollment_snapshot "$backup_dir"
 for role in "${prepared_configs[@]}"; do

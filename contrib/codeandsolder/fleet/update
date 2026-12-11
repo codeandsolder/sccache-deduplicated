@@ -3,13 +3,14 @@
 # must contain every managed build origin and exactly one scheduler.
 set -Eeuo pipefail
 umask 077
-usage() { echo "usage: $0 INVENTORY [--tag RELEASE_TAG] [--state-dir DIRECTORY] [--ssh-config FILE] [--protocol-transition FROM:TO]" >&2; exit 64; }
+usage() { echo "usage: $0 INVENTORY [--tag RELEASE_TAG] [--state-dir DIRECTORY] [--ssh-config FILE] [--protocol-transition FROM:TO] [--cache-transition FROM:TO]" >&2; exit 64; }
 (( $# >= 1 )) || usage
 inventory=$1; shift
 state_dir=/var/lib/sccache-autoupdate/fleet
 tag=
 ssh_config=
 protocol_transition=
+cache_transition=
 while (( $# )); do
     (( $# >= 2 )) || usage
     case "$1" in
@@ -17,6 +18,7 @@ while (( $# )); do
         --state-dir) state_dir=$2 ;;
         --ssh-config) ssh_config=$2 ;;
         --protocol-transition) protocol_transition=$2 ;;
+        --cache-transition) cache_transition=$2 ;;
         *) usage ;;
     esac
     shift 2
@@ -33,6 +35,9 @@ if [[ -f "$journal" ]]; then
     recorded_transition=$(jq -er '.protocol_transition // ""' "$journal")
     [[ -z "$protocol_transition" || "$protocol_transition" == "$recorded_transition" ]] || usage
     protocol_transition=$recorded_transition
+    recorded_cache=$(jq -er '.cache_transition // ""' "$journal")
+    [[ -z "$cache_transition" || "$cache_transition" == "$recorded_cache" ]] || usage
+    cache_transition=$recorded_cache
     transaction=$(jq -er .transaction "$journal")
     [[ "$transaction" =~ ^[0-9a-f-]{36}$ ]] || exit 78
     inventory_text=$(jq -er '.inventory[] | [.role,.host] | join(" ")' "$journal")
@@ -57,6 +62,9 @@ fi
 if [[ -n "$protocol_transition" ]]; then
     [[ "$protocol_transition" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || usage
     (( recovering )) || [[ "$tag" =~ ^sccache-ci-[a-f0-9]{40}$ ]] || usage
+fi
+if [[ -n "$cache_transition" ]]; then
+    [[ -n "$protocol_transition" && "$cache_transition" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || usage
 fi
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=5 -T)
 if [[ -n "$ssh_config" ]]; then
@@ -197,8 +205,8 @@ fi
 # Persist the ordered participant set and requested release before launching
 # SSH. The resolved immutable source SHA is recorded before CLOSE.
 for i in "${!hosts[@]}"; do printf '%s\t%s\n' "${roles[i]}" "${hosts[i]}"; done |
-    jq -Rn --arg transaction "$transaction" --arg tag "$tag" --arg ssh_config "$ssh_config" --arg protocol_transition "$protocol_transition" \
-    '{protocol_transition:$protocol_transition,transaction:$transaction,tag:$tag,source_sha:null,decision:"pending",ssh_config:$ssh_config,inventory:[inputs|split("\t")|{role:.[0],host:.[1]}]}' | persist
+    jq -Rn --arg transaction "$transaction" --arg tag "$tag" --arg ssh_config "$ssh_config" --arg protocol_transition "$protocol_transition" --arg cache_transition "$cache_transition" \
+    '{cache_transition:$cache_transition,protocol_transition:$protocol_transition,transaction:$transaction,tag:$tag,source_sha:null,decision:"pending",ssh_config:$ssh_config,inventory:[inputs|split("\t")|{role:.[0],host:.[1]}]}' | persist
 for i in "${!hosts[@]}"; do
     mkfifo "$scratch/$i.in" "$scratch/$i.out"
     # Start readers/writers concurrently. Do not retain earlier participants'
@@ -209,6 +217,7 @@ for i in "${!hosts[@]}"; do
         args=(--fleet-participant "${roles[i]}" "$transaction")
         [[ -z "$tag" ]] || args+=("$tag")
         [[ -z "$protocol_transition" ]] || args+=("$protocol_transition")
+        [[ -z "$cache_transition" ]] || args+=("$cache_transition")
         invoke "$i" "${args[@]}"
     ) <"$scratch/$i.in" >"$scratch/$i.out" 2>"$scratch/$i.log" &
     children+=("$!")
@@ -250,6 +259,15 @@ for i in "${!hosts[@]}"; do
         }
     fi
     if [[ -n "$protocol_transition" ]]; then
+        old_cache=${old_contract#*:}; old_cache=${old_cache%%:*}
+        new_cache=${new_contract#*:}; new_cache=${new_cache%%:*}
+        if [[ -n "$cache_transition" ]]; then
+            [[ "$old_cache:$new_cache" == "$cache_transition" && "$old_cache" != "$new_cache" ]] || {
+                echo 'fleet-update: candidate cache transition differs from explicit approval' >&2; exit 75;
+            }
+        elif [[ "$old_cache" != "$new_cache" ]]; then
+            echo 'fleet-update: cache transition requires explicit storage approval' >&2; exit 75
+        fi
         if [[ "$old_epoch" == 0 || "$old_contract" == none ||
               "${old_contract%%:*}:${new_contract%%:*}" != "$protocol_transition" ||
               "$old_contract" == "$new_contract" ]] || (( new_epoch != old_epoch + 1 )); then

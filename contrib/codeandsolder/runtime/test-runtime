@@ -27,7 +27,18 @@ TOML
 printf '%s\n' 'pub fn value(x: u64) -> u64 { x.rotate_left(21).wrapping_mul(0x61c8864680b583eb) }' > src/lib.rs
 printf '%s\n' '#include <stdint.h>' 'uint64_t resident_c(uint64_t x) { return x * 31; }' > probe.c
 printf '%s\n' '#include <vector>' 'int resident_cxx(const std::vector<int>& x) { return x.empty() ? 0 : x.front(); }' > probe.cc
+# shellcheck disable=SC2016 # Commands execute in the runtime filesystem.
 "$here/run" --image "$image" --offline --report-actions -- /bin/bash -ec '
+    # Exercise the actual managed client configuration before any compile.
+    # This is the discovery route used by cargo-anoint and cargo metadata.
+    test -f "$SCCACHE_CONF"
+    test ! -s "$SCCACHE_CONF"
+    test "$SCCACHE_START_SERVER" = 0
+    test "$SCCACHE_NO_AUTO_START_SERVER" = 1
+    test -S "$SCCACHE_SERVER_UDS"
+    "$RUSTC_WRAPPER" rustc -vV > rustc-version.log
+    cargo metadata --offline --format-version 1 > metadata.json
+    test -s metadata.json
     sccache /usr/bin/gcc -c probe.c -o probe.o > c.log 2>&1
     sccache /usr/bin/g++ -c probe.cc -o probe-cxx.o > cxx.log 2>&1
     sccache --cargo-all -- build --offline -j2 -vv > rust.log 2>&1

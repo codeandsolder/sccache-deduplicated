@@ -8,7 +8,7 @@ prefix='/usr/local/libexec/sccache-release-update'
 command=${SSH_ORIGINAL_COMMAND:-}
 # Shell metacharacters, additional arguments, whitespace and alternate
 # executables are all rejected. Never evaluate remote shell source.
-if [[ "$command" =~ ^$prefix\ --fleet-participant\ origin\ $uuid(\ sccache-ci-[0-9a-f]{40}(\ $wire)?)?$ ||
+if [[ "$command" =~ ^$prefix\ --fleet-participant\ origin\ $uuid(\ sccache-ci-[0-9a-f]{40}(\ $wire(\ $wire)?)?)?$ ||
       "$command" =~ ^$prefix\ --fleet-quiesce\ $uuid\ abort$ ||
       "$command" =~ ^$prefix\ --fleet-(recover|open)\ $uuid\ (commit|abort)$ ]]; then
     read -r -a args <<< "$command"
