@@ -2058,6 +2058,18 @@ fn start_trace(
     Ok(())
 }
 
+fn tracee_exited(pid: Pid, observations: &mut Observations<'_>, tracees: &mut Tracees<'_>) {
+    #[cfg(feature = "mapping")]
+    if observations.runtime.is_some()
+        && let Some(pending) = tracees.pending.remove(&pid)
+    {
+        observations.interrupted(pending);
+    }
+    #[cfg(not(feature = "mapping"))]
+    let _ = observations;
+    tracees.remove(pid);
+}
+
 fn trace(
     root: Pid,
     observations: &mut Observations<'_>,
@@ -2075,25 +2087,13 @@ fn trace(
         tracees.validate_wait(status)?;
         match status {
             WaitStatus::Exited(pid, code) => {
-                #[cfg(feature = "mapping")]
-                if observations.runtime.is_some()
-                    && let Some(pending) = tracees.pending.remove(&pid)
-                {
-                    observations.interrupted(pending);
-                }
-                tracees.remove(pid);
+                tracee_exited(pid, observations, tracees);
                 if pid == root {
                     root_status = Some(std::process::ExitStatus::from_raw(code << 8));
                 }
             }
             WaitStatus::Signaled(pid, signal, core) => {
-                #[cfg(feature = "mapping")]
-                if observations.runtime.is_some()
-                    && let Some(pending) = tracees.pending.remove(&pid)
-                {
-                    observations.interrupted(pending);
-                }
-                tracees.remove(pid);
+                tracee_exited(pid, observations, tracees);
                 if pid == root {
                     root_status = Some(std::process::ExitStatus::from_raw(
                         signal as i32 | if core { 128 } else { 0 },

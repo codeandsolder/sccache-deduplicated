@@ -664,7 +664,7 @@ impl ExecutionSpec {
                 }
             }
             ActionFingerprint {
-                schema: "native-compiler-result-v2".into(),
+                schema: "native-compiler-result-v3".into(),
                 components: result_components,
             }
         })
@@ -738,7 +738,7 @@ impl ExecutionSpec {
             early_outputs: self.early_outputs.clone(),
             result_fingerprint,
             fingerprint: ActionFingerprint {
-                schema: "native-linux-bwrap-v4".into(),
+                schema: "native-linux-bwrap-v5".into(),
                 components,
             },
             root: self.root.clone(),

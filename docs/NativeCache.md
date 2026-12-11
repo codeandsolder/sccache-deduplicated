@@ -253,9 +253,12 @@ manifests, including their selected subtrees and logical destinations.
 The combined root is neither uploaded nor published to either CAS index.
 Conflicting file entries are rejected, directory metadata normalization
 is explicit in the recipe. The native action identity (schema
-`native-linux-bwrap-v4`) hashes the composed root manifest rather than the
+`native-linux-bwrap-v5`) hashes the composed root manifest rather than the
 recipe fingerprint or constituent tree IDs. Mount identities remain bound to
-their exact destination paths. The scheduler independently composes and
+their exact destination paths. Read-only CAS inode identities are derived
+from their logical paths, with hardlink members sharing the target's inode.
+Unrelated admitted entries do not renumber existing files. This is a new
+observable filesystem contract, not a change to stored CAS content. The scheduler independently composes and
 verifies the declared root digest before admitting a miss, applies tree
 limits to the composed root, and binds the exact delivery recipe to the
 ticket. The worker also verifies the resolved root before execution.
@@ -880,7 +883,7 @@ snapshot supported by redb) without opening a writable store:
 ```sh
 sccache --peer native-audit --index /path/to/index.redb
 sccache --peer native-audit --index /path/to/index.redb \
-  --schema native-linux-bwrap-v4 --without environment/CARGO_SOME_SETTING
+  --schema native-linux-bwrap-v5 --without environment/CARGO_SOME_SETTING
 ```
 
 Repeat `--without` to evaluate a group jointly. The report counts pairs of
