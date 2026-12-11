@@ -2851,7 +2851,7 @@ where
         // projection for ordinary relocatable objects and serialized IR.
         let projection = if (gcov_candidate
             || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args))
-            || ((relocate_native_object || (source_projection_required && relocate_split_dwarf))
+            || ((relocate_native_object || relocate_split_dwarf)
                 && !super::canonical_native::serialized_compiler_paths(&parsed_args)))
             && self.stdin.is_none()
             && !super::canonical_native::observes_invocation(&parsed_args)
@@ -4900,6 +4900,7 @@ impl CToolchainPackager {
     fn planned_helpers(
         &self,
         command: &crate::build_runtime::CommandSpec,
+        scope: CToolchainScope,
     ) -> Result<Vec<(OsString, PathBuf)>> {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
         let arguments = command
@@ -4936,12 +4937,21 @@ impl CToolchainPackager {
             } else if program.as_os_str().as_bytes().contains(&b'/') {
                 self.cwd.join(program)
             } else {
-                which::which_in(&program, Some(path), &self.cwd).with_context(|| {
-                    format!(
-                        "selected C driver helper unavailable: {}",
-                        program.display()
-                    )
-                })?
+                let selected =
+                    which::which_in(&program, Some(path), &self.cwd).with_context(|| {
+                        format!(
+                            "selected C driver helper unavailable: {}",
+                            program.display()
+                        )
+                    })?;
+                // The normalized worker PATH selects the named private alias,
+                // not the caller's search-directory spelling. Preserve explicit
+                // driver paths above, and retain exact PATH for full packaging.
+                if scope == CToolchainScope::Preprocessed {
+                    selected.canonicalize()?
+                } else {
+                    selected
+                }
             };
             ensure!(
                 physical.is_file(),
@@ -4962,7 +4972,7 @@ impl CToolchainPackager {
     ) -> Result<CExecutionInventory> {
         let planned = command.is_some();
         let selected = if let Some(command) = command {
-            self.planned_helpers(command)?
+            self.planned_helpers(command, scope)?
         } else {
             // Opaque driver extensions and other compiler families do not
             // expose a proven non-executing stage graph.
@@ -5160,7 +5170,7 @@ mod reachable_stage_tests {
 
     fn select_known(packager: &mut CToolchainPackager, command: &CommandSpec) -> Result<()> {
         let known = packager
-            .planned_helpers(command)?
+            .planned_helpers(command, CToolchainScope::Preprocessed)?
             .into_iter()
             .map(|(_, path)| path.canonicalize())
             .chain(std::iter::once(packager.executable.canonicalize()))
@@ -5363,7 +5373,10 @@ mod reachable_stage_tests {
             ("assembler", &[][..], &["as"][..]),
             ("assembler-with-cpp", &[][..], &["cc1", "as"][..]),
         ] {
-            let selected = packager.planned_helpers(&command(&packager, language, extra)?)?;
+            let selected = packager.planned_helpers(
+                &command(&packager, language, extra)?,
+                CToolchainScope::Preprocessed,
+            )?;
             let actual = selected
                 .iter()
                 .map(|(_, path)| path.canonicalize())

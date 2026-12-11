@@ -4354,6 +4354,22 @@ mod tests {
         );
         let fingerprint = first.spec.action_request()?.action_fingerprint()?;
         let other = second.spec.action_request()?.action_fingerprint()?;
+        if fingerprint != other {
+            let first_tree = first.spec.root.recipe.compose_prepared(&first.inputs)?;
+            let second_tree = second.spec.root.recipe.compose_prepared(&second.inputs)?;
+            for path in first_tree.entries.keys().chain(
+                second_tree
+                    .entries
+                    .keys()
+                    .filter(|path| !first_tree.entries.contains_key(*path)),
+            ) {
+                let a = first_tree.entries.get(path);
+                let b = second_tree.entries.get(path);
+                if a != b {
+                    eprintln!("runtime input difference {path:?}: {a:?} vs {b:?}");
+                }
+            }
+        }
         assert_eq!(
             fingerprint,
             other,
