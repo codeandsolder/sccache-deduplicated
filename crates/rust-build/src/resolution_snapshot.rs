@@ -195,7 +195,7 @@ impl PackageLocator {
                 );
                 Origin::Local {
                     path: manifest.root.as_path().into(),
-                    workspace: source_root.as_path().into(),
+                    workspace: source_root.into(),
                 }
             }
             Some(source) if source.starts_with("git+") => {

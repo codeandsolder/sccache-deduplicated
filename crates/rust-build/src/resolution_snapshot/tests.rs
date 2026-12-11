@@ -560,8 +560,8 @@ fn changed_projected_manifest_semantics_invalidate_reuse() -> Result<()> {
     let new = fixture.root.join("lease-new");
     let project = |request: &RegistryRequest| {
         let root = Fixture::project(&new, request)?;
-        package(&root, "reg", "[features]\ndefault=[]\n")?;
-        Ok(root)
+        package(root.root(), "reg", "[features]\ndefault=[]\n")?;
+        crate::test_support::registry_projection(root.root(), request)
     };
     let download = |_: &str| anyhow::bail!("snapshot must not query an index");
     let mut sources = Sources::new(
