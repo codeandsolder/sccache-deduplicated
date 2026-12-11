@@ -37,7 +37,8 @@ pub(super) fn sandbox_null_input(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Observe the first executable invoked by a helper's version-only query.
+/// Stop before the first executable invoked by a helper's version-only query
+/// runs any userspace code.
 /// Keep the exact executed spelling: canonicalizing a symlink would lose
 /// the alias required by the worker's subsequent executable lookup.
 pub(super) fn selected_child_executable(
@@ -65,18 +66,20 @@ pub(super) fn selected_child_executable(
         None,
         DiscoveryMode::SelectExecutable,
     )?;
-    ensure!(
-        output.status.success(),
-        "linker selection query failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // Successful selection deliberately terminates the launcher before
+    // the selected linker runs. A normal exit without a boundary is not
+    // a selection, regardless of its status.
+    let selected = observed.first_followup_exec.with_context(|| {
+        format!(
+            "helper did not execute a linker: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
     ensure!(
         !private.join("version-output").exists(),
         "linker version query produced an output artifact"
     );
-    observed
-        .first_followup_exec
-        .context("helper did not execute a linker")
+    Ok(selected)
 }
 
 impl DiscoveryPaths {
@@ -127,7 +130,7 @@ impl DiscoveryPaths {
                     directories: observed.directories,
                     executed_files: observed.executed_files,
                     interpreter_files: observed.interpreter_files,
-                    first_followup_exec: observed.first_followup_exec,
+                    first_followup_exec: observed.exec_boundary.map(|boundary| boundary.invoked),
                 },
             ))
         }
