@@ -6005,6 +6005,145 @@ fn native_linker_plugin_transitive_runtime_closure(
     Ok(())
 }
 
+fn build_bfd_config_child(fixture: &DirectCompilerFixture<'_>, directory: &str) -> Result<()> {
+    let gcc = Path::new("/usr/bin/gcc");
+    let output = format!("sysroot/{directory}/libprobechild.so");
+    fixture.run(
+        gcc,
+        &[
+            "-nostdlib",
+            "-shared",
+            "-fPIC",
+            "child.c",
+            "-Wl,-soname,libprobechild.so",
+            "-o",
+            &output,
+        ],
+        None,
+    )?;
+    Ok(())
+}
+
+fn prepare_bfd_config_fixture(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let gcc = Path::new("/usr/bin/gcc");
+    for directory in [
+        "sysroot/etc/conf.d",
+        "sysroot/usr/etc",
+        "sysroot/selected",
+        "sysroot/alternate",
+    ] {
+        fs::create_dir_all(cwd.join(directory))?;
+    }
+    fs::write(cwd.join("child.c"), b"int probe_child(void){return 1;}\n")?;
+    build_bfd_config_child(fixture, "selected")?;
+    fs::write(cwd.join("child.c"), b"int probe_child(void){return 2;}\n")?;
+    build_bfd_config_child(fixture, "alternate")?;
+    fs::write(
+        cwd.join("parent.c"),
+        b"extern int probe_child(void); int parent(void){return probe_child();}\n",
+    )?;
+    fixture.run(
+        gcc,
+        &[
+            "-nostdlib",
+            "-shared",
+            "-fPIC",
+            "parent.c",
+            "-Lsysroot/selected",
+            "-lprobechild",
+            "-Wl,-soname,libprobeparent.so",
+            "-o",
+            "libprobeparent.so",
+        ],
+        None,
+    )?;
+    fs::write(
+        cwd.join("main.c"),
+        b"extern int parent(void); int _start(void){return parent();}\n",
+    )?;
+    fixture.run(gcc, &["-c", "main.c", "-o", "main.o"], None)?;
+    fs::write(
+        cwd.join("sysroot/etc/ld.so.conf"),
+        b"include conf.d/*.conf\n",
+    )?;
+    Ok(())
+}
+
+/// BFD consults its configured sysroot ld.so.conf search, including
+/// recursive includes. These inputs are absent from linker argv and may
+/// change independently of the DSO that the previous invocation selected.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, GNU ld and native distributed test fleet"]
+fn native_runtime_bfd_sysroot_configuration() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        let gcc = Path::new("/usr/bin/gcc");
+        prepare_bfd_config_fixture(fixture)?;
+        let included = cwd.join("sysroot/etc/conf.d/10-selected.conf");
+        fs::write(&included, b"/selected\n")?;
+        let higher = cwd.join("sysroot/usr/etc/ld.so.conf");
+        let sysroot = format!("--sysroot={}", cwd.join("sysroot").display());
+        let args = [
+            "-nostdlib",
+            "-fno-use-linker-plugin",
+            "-fuse-ld=bfd",
+            &sysroot,
+            "-Wl,--no-allow-shlib-undefined",
+            "-Wl,--no-as-needed",
+            "-Wl,-e,_start",
+            "main.o",
+            "./libprobeparent.so",
+            "-o",
+            "program",
+        ];
+        let compile = || -> Result<(String, String)> {
+            let report = action_report(&fixture.run(gcc, &args, None)?)?;
+            fs::remove_file(cwd.join("program"))?;
+            Ok(report)
+        };
+        let (initial, origin) = compile()?;
+        assert_eq!(origin, "worker");
+        assert_eq!(compile()?, (initial.clone(), "hit".into()));
+
+        // The included file, not just the previously selected DSO, is an
+        // input. Changing its search path must invalidate the cached result.
+        fs::write(&included, b"/alternate\n")?;
+        let (alternate, origin) = compile()?;
+        assert_ne!(initial, alternate);
+        assert_eq!(origin, "worker");
+        assert_eq!(compile()?, (alternate.clone(), "hit".into()));
+
+        // A newly enumerated configuration file is observable even when
+        // its contents do not add another search directory.
+        fs::write(cwd.join("sysroot/etc/conf.d/20-extra.conf"), b"# extra\n")?;
+        let (enumerated, origin) = compile()?;
+        assert_ne!(alternate, enumerated);
+        assert_eq!(origin, "worker");
+        assert_eq!(compile()?, (enumerated.clone(), "hit".into()));
+
+        // GNU ld configured with prefix /usr tries this before /etc. The
+        // higher-priority lookup was absent in every preceding attempt.
+        fs::write(&higher, b"/selected\n")?;
+        let (shadowed, origin) = compile()?;
+        assert_ne!(enumerated, shadowed);
+        assert_eq!(origin, "worker");
+        assert_eq!(compile()?, (shadowed, "hit".into()));
+
+        // Prove that the higher-priority configuration actually selects
+        // its DSO: a different library with the same SONAME is insufficient.
+        fs::write(cwd.join("child.c"), b"int unrelated(void){return 0;}\n")?;
+        build_bfd_config_child(fixture, "selected")?;
+        let failure = fixture.run_raw(gcc, &args, None, |_| {})?;
+        assert!(!failure.status.success());
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("probe_child"));
+        assert!(!cwd.join("program").exists());
+        fs::remove_file(higher)?;
+        assert_eq!(compile()?, (enumerated, "hit".into()));
+        Ok(())
+    })
+}
+
 /// A plugin can perform arbitrary runtime loads that do not appear in
 /// `DT_NEEDED`, the linker argv, or a compiler dependency query.
 #[test]
