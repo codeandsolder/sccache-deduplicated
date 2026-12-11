@@ -1,7 +1,8 @@
 # Compiler source-access provenance
 
 ExecutionSpec carries explicit source-driver authority, and RuntimeObservation
-lookup records carry compiler source-access roles. This changes the serialized
+lookup records carry compiler source-access roles and descriptor metadata
+observations. This changes the serialized
 action declaration and runtime dependency/early-artifact receipt shape.
 
 Drain in-flight actions, compiler sessions and continuations, then update the
@@ -14,6 +15,8 @@ Observed incremental disambiguators include the new proof format and driver
 identity. Consequently old discovery records and incremental proofs cannot be
 selected by the new binary; old CAS objects remain valid and are reclaimed by
 normal retention. Static incremental identity and CAS/catalog encoding remain
-unchanged. No cache epoch change is required.
+unchanged. The separate candidate external root projection has its own
+hash domain and does not change the full action evidence encoding or
+authorize incremental reuse. No cache epoch change is required.
 
-Schema-change: e0db12f9fb58450efaa4d8d872766fcede8d0a758e7e93586ff23d4bc11f9bb9
+Schema-change: caeda5cc01d83927e1ecc325a4688429547921a1ab2aa7db404adc5a9ee15cd0
