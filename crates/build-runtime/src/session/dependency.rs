@@ -10,7 +10,6 @@ use crate::{
         LinkProbe,
     },
 };
-use bincode::Options as _;
 
 pub(super) struct DependencyState {
     attempt_root: TreeId,
@@ -205,7 +204,7 @@ impl NativeSessions {
         }
         link.validate_link_round(&demand.request)?;
         let next_sequence = link.sequence.advance(limits, sequence, &demand.request)?;
-        let size = sccache_binary_codec::encoding().serialized_size(&demand.request)?;
+        let size = sccache_binary_codec::encoding().encoded_size(&demand.request)?;
         let preflight = matches!(&demand.request, DependencyRequest::Incremental(_));
         let early = matches!(&demand.request, DependencyRequest::EarlyArtifact(_));
         let request_bytes = if early {

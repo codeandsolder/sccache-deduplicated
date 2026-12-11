@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::MethodFilter,
 };
-use bincode::Options;
+
 use http::StatusCode;
 use sccache_cluster_identity::{ClusterListener, Role, SchedulerEnrollment};
 use serde::{Serialize, de::DeserializeOwned};
@@ -151,9 +151,9 @@ impl PackageService {
             .body_stream()
             .context("missing original package body")?;
         let mut input = StreamReader::new(Box::pin(stream));
-        let mut header = [0; 44];
+        let mut header = [0; PackageSource::SIZE];
         input.read_exact(&mut header).await?;
-        let source: PackageSource = sccache_binary_codec::decode(&header, 44)?;
+        let source = PackageSource::from_wire(header)?;
         self.import_source(source, &mut input, Some(peer)).await
     }
 
@@ -694,7 +694,7 @@ fn register_publication_watch(
                     peer.role == Role::Node,
                     "publication observation requires node identity"
                 );
-                let request: PublicationWatch = codec().with_limit(128).deserialize(&body)?;
+                let request: PublicationWatch = codec().with_limit(128).decode(&body)?;
                 let sessions = sessions
                     .upgrade()
                     .context("native cache is shutting down")?;
@@ -703,7 +703,7 @@ fn register_publication_watch(
                     .watch_publication(request.ticket, request.preview)
                     .await?;
                 drop(sessions);
-                Ok(codec().serialize(&result)?)
+                sccache_cluster_identity::mesh::encode(&result)
             }
         })
 }
@@ -722,7 +722,7 @@ fn register_dependency_watch(
                     peer.role == Role::Node,
                     "dependency observation requires node identity"
                 );
-                let request: DependencyWatch = codec().with_limit(128).deserialize(&body)?;
+                let request: DependencyWatch = codec().with_limit(128).decode(&body)?;
                 let sessions = sessions
                     .upgrade()
                     .context("native cache is shutting down")?;
@@ -737,7 +737,7 @@ fn register_dependency_watch(
                     )
                     .await?;
                 drop(sessions);
-                Ok(codec().serialize(&result)?)
+                sccache_cluster_identity::mesh::encode(&result)
             }
         })
 }
@@ -756,7 +756,7 @@ fn register_input_watch(
                     peer.role == Role::Node,
                     "input observation requires node identity"
                 );
-                let ticket = codec().with_limit(128).deserialize(&body)?;
+                let ticket = codec().with_limit(128).decode(&body)?;
                 let sessions = sessions
                     .upgrade()
                     .context("native cache is shutting down")?;
@@ -771,7 +771,7 @@ fn register_input_watch(
                         }
                     })?;
                 drop(sessions);
-                Ok(codec().serialize(&result)?)
+                sccache_cluster_identity::mesh::encode(&result)
             }
         },
     )
@@ -1116,7 +1116,7 @@ fn serve_peer_content(
 ) -> Result<Response> {
     use crate::dist::WorkerBlobSource;
     use sccache_cluster_identity::Role;
-    let Ok(blob) = metadata::<BlobRef>(request, 40) else {
+    let Ok(blob) = metadata::<BlobRef>(request, BlobRef::MAX_ENCODED_BYTES) else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
     let Some(token) = super::bearer_http_auth(request) else {
@@ -1385,9 +1385,9 @@ pub(super) async fn worker_ingress_upload(
     let result = async {
         let stream = request.body_stream().context("missing tree upload body")?;
         let mut input = StreamReader::new(Box::pin(stream));
-        let mut header = [0; 73];
+        let mut header = [0; UploadHeader::SIZE];
         input.read_exact(&mut header).await?;
-        let header: UploadHeader = sccache_binary_codec::decode(&header, 73)?;
+        let header = UploadHeader::from_wire(header)?;
         let encoding = BlobEncoding::try_from(header.encoding)?;
         let (claim, stager) = tokio::task::spawn_blocking(move || {
             service.prepare_upload(header.ticket, sender, header.blob, encoding)
@@ -1767,7 +1767,7 @@ async fn retain_projection_response(
     }
     let owner = request.id();
     let result = async {
-        let body_limit = limit.min(64 + crate::build_runtime::wire::MAX_SOURCE_BATCH * 40);
+        let body_limit = limit.min(crate::build_runtime::wire::MAX_RETAIN_PROJECTION_REQUEST_BYTES);
         let data = request
             .read_bounded(body_limit)
             .await
@@ -1799,7 +1799,7 @@ pub(super) fn owner_projection_response(
     }
     let result = (|| {
         let body_limit =
-            limit.min(64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40);
+            limit.min(crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_REQUEST_BYTES);
         let operation = metadata(request, body_limit)?;
         ensure!(
             matches!(operation, OwnerLeaseRequest::ProjectArchives { .. }),
@@ -2243,7 +2243,7 @@ fn decode_metadata<T: DeserializeOwned>(data: &[u8], limit: usize) -> Result<T> 
 }
 
 fn encode<T: Serialize>(value: &T, limit: usize) -> Result<Response> {
-    let data = codec().with_limit(u64::try_from(limit)?).serialize(value)?;
+    let data = codec().with_limit(u64::try_from(limit)?).encode(value)?;
     Ok(binary(data))
 }
 

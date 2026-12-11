@@ -225,14 +225,25 @@ impl ClusterRoutes {
     #[cfg(feature = "dist-server")]
     pub(super) fn update_roster_routes(&self, routes: RosterRoutes) {
         if let Some(sender) = self.roster_routes.get() {
+            // Serialize publication with demand creation. A later roster
+            // update must reach existing demands even when no foreground
+            // caller reads or refreshes the route cache again.
+            let mut demands = self.demands.lock().unwrap_or_else(PoisonError::into_inner);
             sender.send_if_modified(|previous| {
                 if *previous == routes {
                     false
                 } else {
+                    demands.retain(|principal, demand| {
+                        demand.upgrade().is_some_and(|demand| {
+                            demand.update_membership(routes.get(principal));
+                            true
+                        })
+                    });
                     *previous = routes;
                     true
                 }
             });
+            drop(demands);
         }
     }
 
@@ -616,7 +627,7 @@ impl ClusterRoutes {
             .get(&(peer, role))
             .and_then(Weak::upgrade);
         if let Some(demand) = demand {
-            demand.update(peer, role, hints, verified);
+            demand.update(hints, verified);
         }
     }
 
@@ -631,7 +642,7 @@ impl ClusterRoutes {
         if let Some(demand) = demands.get(&(peer, role)).and_then(Weak::upgrade) {
             drop(demands);
             if let Some(hints) = hints {
-                demand.update(peer, role, hints, true);
+                demand.update(hints, true);
             }
             return Ok(demand);
         }
@@ -654,14 +665,14 @@ impl ClusterRoutes {
         timeout: Duration,
     ) -> Result<Vec<u8>> {
         let mesh = (self.current)()?.mesh()?;
-        let _demand = self.demand(peer, role, hints)?;
+        let demand = self.demand(peer, role, hints)?;
         mesh.call_reliable(
-            peer,
-            role,
+            (peer, role),
             sccache_cluster_identity::mesh::Lane::Control,
             method,
             body,
             timeout,
+            Some(demand),
         )
         .await
     }

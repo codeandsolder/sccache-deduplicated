@@ -7,7 +7,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
 use btls::x509::X509;
 use futures::TryStreamExt as _;
 use http::{
@@ -19,7 +18,7 @@ use wreq::tls::{
     trust::{CertStore, Identity as HttpIdentity},
 };
 
-use super::{CONTROL_LIMIT, ENROLL_NODE, RENEW, codec};
+use super::{CODEC_PREFIX, CONTROL_LIMIT, ENROLL_NODE, RENEW, codec};
 use crate::{
     EnrollmentRequest, EnrollmentResponse, Identity, NetworkPath, PeerId, Role, TlsCredentials,
     mesh::{Link, Mesh, PATH, PROTOCOL, RemotePeer},
@@ -354,7 +353,7 @@ impl ClusterHttpClient {
         let uri = Uri::builder()
             .scheme(Scheme::HTTPS)
             .authority(self.authority.clone())
-            .path_and_query(PathAndQuery::try_from(path)?)
+            .path_and_query(PathAndQuery::try_from(format!("{CODEC_PREFIX}{path}"))?)
             .build()?;
         Ok(self.client.request(method, uri))
     }
@@ -485,7 +484,7 @@ impl EnrollmentClient {
         let reply = request
             .timeout(sccache_timing::timeouts().cluster_control())
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
-            .body(codec().serialize(&EnrollmentRequest::new(&identity)?)?)
+            .body(codec().encode(&EnrollmentRequest::new(&identity)?)?)
             .send()
             .await?
             .error_for_status()?;
@@ -577,7 +576,7 @@ mod tests {
             .build()?;
         assert_eq!(
             request.uri(),
-            "https://cluster.invalid:4226/api/v1/cluster/probe?test=%2F"
+            "https://cluster.invalid:4226/codec/postcard-v1/api/v1/cluster/probe?test=%2F"
         );
         Ok(())
     }
@@ -668,6 +667,46 @@ mod tests {
             task,
             accepted,
         })
+    }
+
+    #[tokio::test]
+    async fn previous_wire_paths_are_not_dispatched() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let server = server(directory.path(), false).await?;
+        let bootstrap = EnrollmentClient::new(&server.ca, server.id, server.address, None)?;
+        let identity = Identity::open(&directory.path().join("old-client.pem"))?;
+        let old_uri = Uri::builder()
+            .scheme(Scheme::HTTPS)
+            .authority(bootstrap.transport.authority.clone())
+            .path_and_query(ENROLL_NODE)
+            .build()?;
+        let legacy = bootstrap
+            .transport
+            .client
+            .request(http::Method::POST, old_uri)
+            .bearer_auth("worker-token")
+            .body(codec().encode(&EnrollmentRequest::new(&identity)?)?)
+            .send()
+            .await?;
+        assert_eq!(legacy.status(), StatusCode::NOT_FOUND);
+        assert!(
+            !server
+                .enrollment
+                .authority()
+                .registry()
+                .is_active(identity.id()?, Role::Node)?
+        );
+        let credential = bootstrap
+            .enroll(identity, Role::Node, "worker-token")
+            .await?;
+        assert!(
+            server
+                .enrollment
+                .authority()
+                .registry()
+                .is_active(credential.id()?, Role::Node)?
+        );
+        Ok(())
     }
 
     #[tokio::test]

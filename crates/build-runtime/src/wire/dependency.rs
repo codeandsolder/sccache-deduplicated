@@ -9,7 +9,6 @@ use crate::{
     spec::{validate_arguments, validate_environment_entry},
 };
 use anyhow::Context;
-use bincode::Options as _;
 
 /// Worker execution uses the relay arguments; the ordinary command is the
 /// equivalent direct-link invocation used for the fully resolved action key.
@@ -868,7 +867,7 @@ impl DependencyDiscovery {
     /// Invalid or empty discovery.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        Ok(sccache_binary_codec::encoding().serialize(self)?)
+        Ok(sccache_binary_codec::encoding().encode(self)?)
     }
 
     /// # Errors

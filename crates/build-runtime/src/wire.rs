@@ -100,7 +100,7 @@ pub struct LiveTraceSnapshot {
 /// A short-lived, unguessable capability. Never log its bytes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Ticket(pub [u8; 32]);
+pub struct Ticket(#[serde(with = "serde_bytes")] pub [u8; 32]);
 
 impl std::fmt::Debug for Ticket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -818,15 +818,59 @@ pub const MAX_PACKAGE_PINS: usize = 256;
 pub const MAX_SOURCE_BATCH: usize = 256;
 /// Limit cold archive derivation work per worker RPC.
 pub const MAX_ARCHIVE_PROJECTION_BATCH: usize = 64;
+/// Retained projection contains a ticket and a bounded vector of blob references.
+/// Allow the complete Postcard representation, including its length prefix.
+pub const MAX_RETAIN_PROJECTION_REQUEST_BYTES: usize =
+    33 + 2 + MAX_SOURCE_BATCH * BlobRef::MAX_ENCODED_BYTES;
+/// Owner projection adds a one-byte enum variant to the ticket and vector.
+/// The maximum archive projection batch count fits in one varint byte.
+pub const MAX_ARCHIVE_PROJECTION_REQUEST_BYTES: usize =
+    1 + 33 + 1 + MAX_ARCHIVE_PROJECTION_BATCH * BlobRef::MAX_ENCODED_BYTES;
 pub const MAX_BLOB_SOURCES: usize = 4;
 
 /// Fixed header of an upload. Physical bytes follow in the declared encoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UploadHeader {
     pub ticket: Ticket,
     pub blob: BlobRef,
     /// Byte representation of the verified `BlobEncoding` enum.
     pub encoding: u8,
+}
+
+impl UploadHeader {
+    /// Size of the fixed header preceding the streamed blob body.
+    pub const SIZE: usize = 73;
+
+    /// Encode the header independently of the typed metadata codec.
+    #[must_use = "the receiver needs the upload header before the physical body"]
+    pub fn to_wire(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..32].copy_from_slice(&self.ticket.0);
+        bytes[32..64].copy_from_slice(&self.blob.id.0);
+        bytes[64..72].copy_from_slice(&self.blob.size.to_le_bytes());
+        bytes[72] = self.encoding;
+        bytes
+    }
+
+    /// Decode exactly the fixed header; the following body is not metadata.
+    ///
+    /// # Errors
+    /// The physical representation tag is unknown.
+    pub fn from_wire(bytes: [u8; Self::SIZE]) -> Result<Self> {
+        ensure!(
+            bytes[72] <= 1,
+            "unknown CAS physical encoding: {}",
+            bytes[72]
+        );
+        Ok(Self {
+            ticket: Ticket(bytes[..32].try_into()?),
+            blob: BlobRef {
+                id: ContentId(bytes[32..64].try_into()?),
+                size: u64::from_le_bytes(bytes[64..72].try_into()?),
+            },
+            encoding: bytes[72],
+        })
+    }
 }
 
 /// Distinguish a newly verified body from a replay of an existing stage.
@@ -1423,7 +1467,9 @@ pub enum NativeRunResult {
     Failed {
         code: Option<i32>,
         signal: Option<i32>,
+        #[serde(with = "serde_bytes")]
         stdout: Vec<u8>,
+        #[serde(with = "serde_bytes")]
         stderr: Vec<u8>,
     },
     JobNotFound,
@@ -1433,6 +1479,105 @@ pub enum NativeRunResult {
 mod owner_object_tests {
     use super::*;
     use crate::{PackageCompression, PackageIdentity, PackageReceipt, PackageSource, TreeMetadata};
+
+    #[test]
+    fn projection_requests_accept_full_width_blob_lengths() -> Result<()> {
+        let codec = sccache_binary_codec::encoding();
+        let blob = BlobRef {
+            id: ContentId([0xff; 32]),
+            size: u64::MAX,
+        };
+        let single = codec.with_limit(BlobRef::MAX_ENCODED_BYTES as u64);
+        let bytes = single.encode(&blob)?;
+        assert_eq!(bytes.len(), BlobRef::MAX_ENCODED_BYTES);
+        assert_eq!(single.decode::<BlobRef>(&bytes)?, blob);
+        let group = Ticket([0xab; 32]);
+        let originals = |count: usize| {
+            (0..count)
+                .map(|index| BlobRef {
+                    id: ContentId::of(&index.to_le_bytes()),
+                    size: u64::MAX,
+                })
+                .collect::<Vec<_>>()
+        };
+        let retained = (group, originals(MAX_SOURCE_BATCH));
+        let retain_codec = codec.with_limit(MAX_RETAIN_PROJECTION_REQUEST_BYTES as u64);
+        let bytes = retain_codec.encode(&retained)?;
+        assert_eq!(
+            retain_codec.decode::<(Ticket, Vec<BlobRef>)>(&bytes)?,
+            retained
+        );
+        assert!(
+            retain_codec
+                .encode(&(group, originals(MAX_SOURCE_BATCH + 1)))
+                .is_err()
+        );
+        let projection = OwnerLeaseRequest::ProjectArchives {
+            group,
+            originals: originals(MAX_ARCHIVE_PROJECTION_BATCH),
+        };
+        let project_codec = codec.with_limit(MAX_ARCHIVE_PROJECTION_REQUEST_BYTES as u64);
+        let bytes = project_codec.encode(&projection)?;
+        assert_eq!(
+            project_codec.decode::<OwnerLeaseRequest>(&bytes)?,
+            projection
+        );
+        assert!(
+            project_codec
+                .encode(&OwnerLeaseRequest::ProjectArchives {
+                    group,
+                    originals: originals(MAX_ARCHIVE_PROJECTION_BATCH + 1),
+                })
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upload_and_package_headers_have_explicit_wire_layouts() -> Result<()> {
+        let upload = UploadHeader {
+            ticket: Ticket([0xab; 32]),
+            blob: BlobRef {
+                id: ContentId([0xcd; 32]),
+                size: 0x0807_0605_0403_0201,
+            },
+            encoding: 1,
+        };
+        let mut bytes = [0; 73];
+        bytes[..32].fill(0xab);
+        bytes[32..64].fill(0xcd);
+        bytes[64..73].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 1]);
+        assert_eq!(upload.to_wire(), bytes);
+        assert_eq!(UploadHeader::from_wire(bytes)?, upload);
+        bytes[72] = 2;
+        assert!(UploadHeader::from_wire(bytes).is_err());
+        for (tag, compression) in [
+            PackageCompression::Tar,
+            PackageCompression::Gzip,
+            PackageCompression::Xz,
+            PackageCompression::Zstd,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = PackageSource {
+                identity: PackageIdentity {
+                    sha256: [0xef; 32],
+                    compression,
+                },
+                size: 0x0807_0605_0403_0201,
+            };
+            let mut bytes = [0; 44];
+            bytes[..32].fill(0xef);
+            bytes[32] = u8::try_from(tag)?;
+            bytes[36..44].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(source.to_wire(), bytes);
+            assert_eq!(PackageSource::from_wire(bytes)?, source);
+            bytes[33] = 1;
+            assert!(PackageSource::from_wire(bytes).is_err());
+        }
+        Ok(())
+    }
 
     // The wire contract remains the value encoding, not an Arc identity.
     #[derive(Serialize)]
@@ -1501,9 +1646,12 @@ mod owner_object_tests {
             ),
         ];
         for (object, expected) in cases {
-            let bytes = bincode::serialize(&object)?;
-            assert_eq!(bytes, bincode::serialize(&expected)?);
-            assert_eq!(bincode::deserialize::<OwnerObject>(&bytes)?, object);
+            let bytes = sccache_binary_codec::encoding().encode(&object)?;
+            assert_eq!(bytes, sccache_binary_codec::encoding().encode(&expected)?);
+            assert_eq!(
+                sccache_binary_codec::encoding().decode::<OwnerObject>(&bytes)?,
+                object
+            );
         }
         Ok(())
     }

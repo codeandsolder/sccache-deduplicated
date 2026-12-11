@@ -1,6 +1,6 @@
 //! Native upload orchestration and demand-driven body adapters.
 //! Immutable files use completion-based I/O; IPC readers stay on their owning thread.
-use super::{NativeCacheClient, codec, transport::RequestDeadline};
+use super::{NativeCacheClient, transport::RequestDeadline};
 use crate::{
     build_runtime::{
         BlobEncoding, BlobRef, BlobWireEncoder, LocalUploadError,
@@ -9,9 +9,7 @@ use crate::{
     dist::cluster_routes::Transfer,
 };
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
 use bytes::Bytes;
-use serde::Serialize;
 use std::{
     fs::File,
     io::{self, Cursor, Read, Seek},
@@ -578,19 +576,17 @@ impl NativeCacheClient {
         let target = UploadTarget::tree(offer);
         let (peer, role) = target.principal();
         let deadline = RequestDeadline::new(self.action_timeout(self.timeout)?)?;
-        let header_for = |encoding: BlobEncoding| -> Result<Vec<u8>> {
-            Ok(codec()
-                .with_limit(self.metadata_limit)
-                .serialize(&UploadHeader {
-                    ticket: offer.ticket,
-                    blob,
-                    encoding: encoding as u8,
-                })?)
+        let header_for = |encoding: BlobEncoding| {
+            UploadHeader {
+                ticket: offer.ticket,
+                blob,
+                encoding: encoding as u8,
+            }
+            .to_wire()
         };
-        let raw_header = header_for(encoding)?;
-        let framed_header = (encoding == BlobEncoding::Raw)
-            .then(|| header_for(BlobEncoding::ZstdChunks))
-            .transpose()?;
+        let raw_header = header_for(encoding);
+        let framed_header =
+            (encoding == BlobEncoding::Raw).then(|| header_for(BlobEncoding::ZstdChunks));
         let estimated = size
             .checked_add(raw_header.len() as u64)
             .context("native upload length overflow")?;
@@ -755,22 +751,19 @@ impl NativeCacheClient {
             })
             .await?;
         }
-        let serialize = |encoding: BlobEncoding| -> Result<Bytes> {
-            Ok(Bytes::from(
-                codec()
-                    .with_limit(self.metadata_limit)
-                    .serialize(&UploadHeader {
-                        ticket: offer.ticket,
-                        blob,
-                        encoding: encoding as u8,
-                    })?,
-            ))
+        let serialize = |encoding: BlobEncoding| {
+            Bytes::copy_from_slice(
+                &UploadHeader {
+                    ticket: offer.ticket,
+                    blob,
+                    encoding: encoding as u8,
+                }
+                .to_wire(),
+            )
         };
         let headers = FileHeaders {
-            stored: serialize(encoding)?,
-            framed: (encoding == BlobEncoding::Raw)
-                .then(|| serialize(BlobEncoding::ZstdChunks))
-                .transpose()?,
+            stored: serialize(encoding),
+            framed: (encoding == BlobEncoding::Raw).then(|| serialize(BlobEncoding::ZstdChunks)),
         };
         self.send_file_body(
             UploadTarget::tree(offer),
@@ -794,37 +787,22 @@ impl NativeCacheClient {
         source: crate::build_runtime::PackageSource,
         file: File,
     ) -> Result<Vec<u8>> {
-        self.send_file_to_async(
+        let headers = FileHeaders {
+            stored: Bytes::copy_from_slice(&source.to_wire()),
+            framed: None,
+        };
+        self.send_file_body(
             UploadTarget {
                 worker: target.0,
                 routes: target.1,
                 path,
             },
-            &source,
+            headers,
             file,
             Some(source.size),
+            None,
         )
         .await
-    }
-
-    #[cfg(all(unix, feature = "native-store"))]
-    async fn send_file_to_async(
-        &self,
-        target: UploadTarget<'_>,
-        metadata: &(impl Serialize + Sync),
-        file: File,
-        expected_size: Option<u64>,
-    ) -> Result<Vec<u8>> {
-        let headers = FileHeaders {
-            stored: Bytes::from(
-                codec()
-                    .with_limit(self.metadata_limit)
-                    .serialize(metadata)?,
-            ),
-            framed: None,
-        };
-        self.send_file_body(target, headers, file, expected_size, None)
-            .await
     }
 
     #[cfg(all(unix, feature = "native-store"))]

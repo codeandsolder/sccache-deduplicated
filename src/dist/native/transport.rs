@@ -9,7 +9,6 @@ use crate::dist::{
     cluster_routes::{Route, Transfer},
 };
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
 use sccache_peer_identity::RouteSet;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -548,7 +547,7 @@ impl NativeCacheClient {
         value: &T,
         deadline: RequestDeadline,
     ) -> Result<R> {
-        let body = codec().with_limit(8192).serialize(value)?;
+        let body = codec().with_limit(8192).encode(value)?;
         self.action_wait(deadline.run(async {
             let mut backoff = Duration::from_millis(100);
             loop {
@@ -566,9 +565,7 @@ impl NativeCacheClient {
                 match self.routes.mesh_link(peer, role, hints).await {
                     Ok(link) => match link.call(method, body.clone()).await {
                         Ok(reply) => {
-                            return Ok(codec()
-                                .with_limit(reply.len() as u64)
-                                .deserialize(&reply)?);
+                            return sccache_cluster_identity::mesh::decode(&reply);
                         }
                         Err(error)
                             if {
@@ -773,7 +770,7 @@ impl NativeCacheClient {
         deadline: RequestDeadline,
     ) -> Result<R> {
         deadline.remaining()?;
-        let data = codec().with_limit(self.metadata_limit).serialize(value)?;
+        let data = codec().with_limit(self.metadata_limit).encode(value)?;
         let bytes = self.control_bytes(operation, data.into(), deadline).await?;
         Ok(sccache_binary_codec::decode(&bytes, self.metadata_limit)?)
     }
@@ -864,7 +861,7 @@ impl NativeCacheClient {
         retryable: fn(&anyhow::Error) -> bool,
     ) -> Result<R> {
         let deadline = RequestDeadline::new(self.action_timeout(self.timeout)?)?;
-        let data = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(value)?);
+        let data = bytes::Bytes::from(codec().with_limit(self.metadata_limit).encode(value)?);
         self.action_wait(retry_native(
             deadline.remaining()?,
             || async {
@@ -1024,7 +1021,7 @@ mod tests {
             address,
             [std::net::SocketAddr::from(([127, 0, 0, 2], address.port()))],
         );
-        let reply = codec().serialize(&advertised)?;
+        let reply = codec().encode(&advertised)?;
         // Reserve a non-listening port for the entire fixture so parallel
         // tests cannot turn the deliberately unreachable route into a listener.
         let unavailable = tokio::net::TcpSocket::new_v4()?;
@@ -1125,19 +1122,36 @@ mod tests {
     #[cfg(feature = "dist-server")]
     #[tokio::test]
     async fn reliable_control_dials_alternate_discovered_during_the_call() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        let (client, advertised, _server, _unavailable) =
-            discovery_fixture(directory.path(), release.clone(), axum::Router::new()).await?;
-        // The configured data endpoint is deliberately unreachable. An
-        // advisory refresh publishes a verified alternative to the outstanding
-        // logical call, which must dial it without requiring a second RPC.
-        let (reply, ()) = tokio::join!(biased;
-            client.reliable_scheduler_control::<_, u8>(20_000, &(), Duration::from_secs(5)),
-            async { release.notify_one(); },
-        );
-        assert_eq!(reply?, 7);
-        assert_eq!(client.cache_routes(), advertised);
+        use sccache_cluster_identity::Role;
+        for membership in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (client, advertised, _server, _unavailable) =
+                discovery_fixture(directory.path(), release.clone(), axum::Router::new()).await?;
+            let peer = client.peer.scheduler_id();
+            if membership {
+                client.routes.enable_roster_routes();
+            }
+            // The configured data endpoint is deliberately unreachable.
+            // Neither discovery source can publish before the logical call
+            // creates its demand. No subsequent call/cache read may be
+            // needed to discover the healthy alternate.
+            let (reply, ()) = tokio::join!(biased;
+                client.reliable_scheduler_control::<_, u8>(20_000, &(), Duration::from_secs(5)),
+                async {
+                    if membership {
+                        client.routes.update_roster_routes([((peer, Role::Scheduler), advertised.clone())].into());
+                        // A stale advisory snapshot must not overwrite
+                        // the newer authoritative membership routes.
+                        client.routes.update_demand(peer, Role::Scheduler, &RouteSet::new(advertised.primary, []), true);
+                    } else {
+                        release.notify_one();
+                    }
+                },
+            );
+            assert_eq!(reply?, 7);
+            assert_eq!(client.cache_routes(), advertised);
+        }
         Ok(())
     }
 

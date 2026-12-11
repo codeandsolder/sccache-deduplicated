@@ -165,14 +165,13 @@ impl<'a> DependencyExecution<'a> {
         artifact: &crate::build_runtime::EarlyArtifact,
         receipt: crate::build_runtime::runtime_receipt::RuntimeReceipt,
     ) -> Result<bool> {
-        use bincode::Options as _;
         let request = DependencyRequest::EarlyArtifact(Box::new(
             crate::build_runtime::wire::EarlyArtifactProof {
                 artifact: artifact.receipt()?,
                 receipt,
             },
         ));
-        let size = sccache_binary_codec::encoding().serialized_size(&request)?;
+        let size = sccache_binary_codec::encoding().encoded_size(&request)?;
         let Some(total) = self.early_request_bytes.checked_add(size) else {
             return Ok(false);
         };

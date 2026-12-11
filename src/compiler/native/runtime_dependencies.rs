@@ -860,7 +860,6 @@ fn runtime_evidence(
     live_links: &[crate::build_runtime::ContentId],
     mount_layout: Option<ContentId>,
 ) -> Result<crate::build_runtime::ContentId> {
-    use bincode::Options as _;
     let mut content = content
         .iter()
         .filter(|path| path.as_bytes() != b"/")
@@ -909,7 +908,7 @@ fn runtime_evidence(
         digest.delimiter(b"observed-mount-layout");
         digest.update(layout.as_bytes());
     }
-    digest.update(&sccache_binary_codec::encoding().serialize(&(root.root, entries, live_links))?);
+    digest.update(&sccache_binary_codec::encoding().encode(&(root.root, entries, live_links))?);
     Ok(digest.finish())
 }
 

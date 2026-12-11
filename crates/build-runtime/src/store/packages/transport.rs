@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use redb::{ReadableDatabase, ReadableMultimapTable, ReadableTable};
 
 use super::{PackageArchiveLease, PackageRecord};
@@ -56,7 +56,7 @@ impl NativeStore {
                         return Ok(PackageCatalog::default());
                     }
                     let record = packages.get(&key.0)?.context("missing indexed package")?;
-                    let record: PackageRecord = encoding().deserialize(record.value())?;
+                    let record: PackageRecord = encoding().decode(record.value())?;
                     let locations = super::index::load_origins(&origins, key)?;
                     ensure!(
                         record.has_delivery(&locations),

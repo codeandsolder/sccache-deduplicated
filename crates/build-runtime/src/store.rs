@@ -16,7 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use bincode::Options;
+
 use redb::{
     Database, MultimapTableDefinition, ReadTransaction, ReadableDatabase, ReadableMultimapTable,
     ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction,
@@ -36,6 +36,9 @@ mod integrity;
 const INDEX_PAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 const STORE_ROOT: TableDefinition<'static, u8, &[u8]> = TableDefinition::new("store_root_v1");
+// Separate local metadata encoding revision: unmanaged stores and callers
+// providing their own cache epoch must also reject the previous index layout.
+const STORE_CODEC_EPOCH: u64 = 1;
 const STORE_EPOCH: TableDefinition<'static, u8, u64> = TableDefinition::new("store_epoch_v1");
 const STORE_PATH_FORMAT: TableDefinition<'static, u8, u8> =
     TableDefinition::new("store_path_format");
@@ -713,7 +716,7 @@ fn persist_usage(db: &Database, records: &[(space::UsageRoot, space::UsageRecord
     {
         let mut usage = write.open_table(USAGE)?;
         for (root, record) in records {
-            let bytes = encoding().serialize(record)?;
+            let bytes = encoding().encode(record)?;
             usage.insert(&root.key(), bytes.as_slice())?;
         }
     }
@@ -1702,7 +1705,7 @@ impl NativeStore {
         for entry in read.open_table(USAGE)?.iter()? {
             let (key, value) = entry?;
             let root = space::UsageRoot::from_key(*key.value())?;
-            let record: space::UsageRecord = encoding().deserialize(value.value())?;
+            let record: space::UsageRecord = encoding().decode(value.value())?;
             pins.usage.insert(root, record);
         }
         Ok(pins)
@@ -1748,14 +1751,18 @@ impl NativeStore {
     // all index tables and setting the new epoch is one durable transaction.
     // If initialization or physical orphan recovery is interrupted, the next
     // open sees the new empty index and completes recovery before admission.
-    fn initialize_epoch(db: &Database, epoch: u64) -> Result<()> {
-        ensure!(epoch != 0, "native store epoch must be nonzero");
+    fn initialize_epoch(db: &Database, requested: Option<u64>) -> Result<()> {
         let write = db.begin_write()?;
-        let previous = {
+        let (previous, previous_codec) = {
             let state = write.open_table(STORE_EPOCH)?;
-            state.get(0)?.map(|value| value.value())
+            (
+                state.get(0)?.map(|value| value.value()),
+                state.get(1)?.map(|value| value.value()),
+            )
         };
-        if previous == Some(epoch) {
+        let epoch = requested.or(previous).unwrap_or(1);
+        ensure!(epoch != 0, "native store epoch must be nonzero");
+        if previous == Some(epoch) && previous_codec == Some(STORE_CODEC_EPOCH) {
             return Ok(());
         }
         let tables = write.list_tables()?.collect::<Vec<_>>();
@@ -1768,9 +1775,15 @@ impl NativeStore {
         for table in multimaps {
             write.delete_multimap_table(table)?;
         }
-        write.open_table(STORE_EPOCH)?.insert(0, epoch)?;
+        {
+            let mut state = write.open_table(STORE_EPOCH)?;
+            state.insert(0, epoch)?;
+            state.insert(1, STORE_CODEC_EPOCH)?;
+        }
         write.commit()?;
-        log::info!("native cache epoch changed from {previous:?} to {epoch}; cleared index");
+        log::info!(
+            "native cache epoch changed from {previous:?}/{previous_codec:?} to {epoch}/{STORE_CODEC_EPOCH}; cleared index"
+        );
         Ok(())
     }
 
@@ -1872,9 +1885,7 @@ impl NativeStore {
             File::open(&index_directory)?.sync_all()?;
         }
         // Validate the physical directories before changing durable cache state.
-        if let Some((_, epoch)) = managed {
-            Self::initialize_epoch(&db, epoch)?;
-        }
+        Self::initialize_epoch(&db, managed.map(|(_, epoch)| epoch))?;
         Self::initialize_index(&db)?;
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
@@ -2806,7 +2817,7 @@ impl NativeStore {
         let Some(encoded) = actions.get(&action.0)? else {
             return Ok(ResultPin::Missing);
         };
-        let record: ActionRecord = encoding().deserialize(encoded.value())?;
+        let record: ActionRecord = encoding().decode(encoded.value())?;
         ensure!(
             record.fingerprint.key()? == action,
             "invalid indexed action fingerprint"
@@ -2821,7 +2832,7 @@ impl NativeStore {
         let manifest = results
             .get(&record.result.0)?
             .context("missing indexed result")?;
-        let manifest: ResultManifest = encoding().deserialize(manifest.value())?;
+        let manifest: ResultManifest = encoding().decode(manifest.value())?;
         ensure!(
             manifest.id()? == record.result,
             "invalid indexed result manifest"
@@ -2887,7 +2898,7 @@ impl NativeStore {
             .map(|entry| {
                 let key = ActionKey(*entry?.value());
                 let record = actions.get(&key.0)?.context("missing indexed action")?;
-                let record: ActionRecord = encoding().deserialize(record.value())?;
+                let record: ActionRecord = encoding().decode(record.value())?;
                 ensure!(record.result == result, "inconsistent result reverse index");
                 Ok((key, record.fingerprint))
             })
@@ -2913,7 +2924,7 @@ impl NativeStore {
                 let Some(record) = actions.get(&action.0)? else {
                     return Ok(Eviction::Missing);
                 };
-                encoding().deserialize(record.value())?
+                encoding().decode(record.value())?
             };
             ensure!(
                 actions.remove(&action.0)?.is_some(),
@@ -2924,7 +2935,7 @@ impl NativeStore {
                 let manifest = results
                     .get(&record.result.0)?
                     .context("missing indexed result")?;
-                let manifest: ResultManifest = encoding().deserialize(manifest.value())?;
+                let manifest: ResultManifest = encoding().decode(manifest.value())?;
                 history::remember(&write, action, &manifest, None, limit, None)?;
             } else {
                 duplicate_results::forget(&write, action)?;
@@ -2965,7 +2976,7 @@ impl NativeStore {
             let Some(value) = results.remove(&result.0)? else {
                 return Ok((Eviction::Missing, 0));
             };
-            let manifest: ResultManifest = encoding().deserialize(value.value())?;
+            let manifest: ResultManifest = encoding().decode(value.value())?;
             drop(value);
             let mut actions = write.open_table(ACTIONS)?;
             let mut aliases = write.open_multimap_table(RESULT_ACTIONS)?;
@@ -2978,7 +2989,7 @@ impl NativeStore {
                 let record = actions
                     .remove(&action.0)?
                     .context("missing eviction action")?;
-                let record: ActionRecord = encoding().deserialize(record.value())?;
+                let record: ActionRecord = encoding().decode(record.value())?;
                 ensure!(record.result == result, "inconsistent result reverse index");
                 if limit == 0 {
                     duplicate_results::forget(&write, action)?;
@@ -3020,7 +3031,7 @@ impl NativeStore {
         let manifest = results
             .remove(&result.0)?
             .context("missing indexed result")?;
-        let manifest: ResultManifest = encoding().deserialize(manifest.value())?;
+        let manifest: ResultManifest = encoding().decode(manifest.value())?;
         Ok((
             Self::detach_blobs(write, &result.0, manifest.blobs()?)?,
             Some(result),

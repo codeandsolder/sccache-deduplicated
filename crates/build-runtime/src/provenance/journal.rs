@@ -11,11 +11,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{ActionProvenance, FrontendEvidence, Origin, ProvenanceGraph};
 use crate::{ContentId, ExecutionSpec, PreparedTree, ResultManifest};
+
+const FORMAT: &[u8] = b"sccache-provenance-postcard-v1\n";
 
 /// A caller-owned directory dedicated to one build observation session.
 ///
@@ -36,6 +38,32 @@ impl ProvenanceJournal {
         ensure!(
             limit > 0 && limit < u64::MAX,
             "invalid provenance metadata limit"
+        );
+        fs::create_dir_all(&root)?;
+        let marker = root.join("format");
+        if !object_exists(&marker, FORMAT.len() as u64)? {
+            for kind in ["trees", "results", "actions"] {
+                match fs::read_dir(root.join(kind)) {
+                    Ok(mut entries) => ensure!(
+                        entries.next().is_none() || object_exists(&marker, FORMAT.len() as u64)?,
+                        "unversioned provenance journal: use a new directory"
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            sccache_atomic_file::create_if_absent(
+                &marker,
+                sccache_atomic_file::Durability::Atomic,
+                |temporary| {
+                    temporary.as_file_mut().write_all(FORMAT)?;
+                    Ok(())
+                },
+            )?;
+        }
+        ensure!(
+            sccache_bounded_io::read_file(File::open(&marker)?, FORMAT.len() as u64)? == FORMAT,
+            "unsupported provenance journal format"
         );
         for kind in ["trees", "results", "actions"] {
             fs::create_dir_all(root.join(kind))?;
@@ -135,7 +163,7 @@ impl ProvenanceJournal {
                 let mut writer = BufWriter::new(temporary.as_file_mut());
                 encoding()
                     .with_limit(self.limit)
-                    .serialize_into(&mut writer, value)?;
+                    .encode_into(&mut writer, value)?;
                 writer.flush()?;
                 drop(writer);
                 ensure!(

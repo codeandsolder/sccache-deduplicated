@@ -145,8 +145,12 @@ fn archive_codec_rejects_bad_version_trailing_bytes_and_bounds() -> Result<()> {
     assert!(BaselineArchive::decode(&bytes, 1).is_err());
     bytes.push(0);
     assert!(BaselineArchive::decode(&bytes, LIMIT).is_err());
-    archive.version = 2;
-    assert!(BaselineArchive::decode(&archive.encode(LIMIT)?, LIMIT).is_err());
+    for version in [1, ARCHIVE_VERSION + 1] {
+        archive.version = version;
+        assert!(archive.encode(LIMIT).is_err());
+        let invalid = encoding().with_limit(LIMIT).encode(&archive)?;
+        assert!(BaselineArchive::decode(&invalid, LIMIT).is_err());
+    }
     Ok(())
 }
 

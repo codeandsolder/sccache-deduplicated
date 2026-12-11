@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use sccache_binary_codec::encoding;
 use serde::{Deserialize, Serialize};
 
 /// BLAKE3 digest of the exact uncompressed bytes of a file or input component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ContentId(pub [u8; 32]);
+pub struct ContentId(#[serde(with = "serde_bytes")] pub [u8; 32]);
 
 impl ContentId {
     #[must_use = "the digest identifies the content"]
@@ -31,12 +31,12 @@ impl ContentId {
 /// Identifies an action's semantic inputs, not its resulting bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ActionKey(pub [u8; 32]);
+pub struct ActionKey(#[serde(with = "serde_bytes")] pub [u8; 32]);
 
 /// Identifies the complete successful result, including diagnostics and metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ResultId(pub [u8; 32]);
+pub struct ResultId(#[serde(with = "serde_bytes")] pub [u8; 32]);
 
 /// Controls admission and successful action publication, not semantic identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +109,10 @@ pub struct BlobRef {
 }
 
 impl BlobRef {
+    /// Maximum typed wire length: byte-string length tag, 32 digest bytes
+    /// and a ten-byte unsigned 64-bit Postcard varint.
+    pub const MAX_ENCODED_BYTES: usize = 1 + 32 + 10;
+
     /// Verify that the observed bytes have exactly the declared length and identity.
     ///
     /// # Errors
@@ -473,17 +477,46 @@ fn insert_blob(blobs: &mut BTreeMap<ContentId, u64>, id: ContentId, size: u64) -
 }
 
 pub fn typed_digest(domain: &[u8], value: &impl Serialize) -> Result<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(domain);
     encoding()
-        .serialize_into(&mut hasher, value)
-        .context("encoding native build identity")?;
-    Ok(*hasher.finalize().as_bytes())
+        .digest(domain, value)
+        .context("encoding native build identity")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_action_fixture_and_digest_are_stable_across_decoders() -> Result<()> {
+        let fingerprint = ActionFingerprint {
+            schema: "s".into(),
+            components: BTreeMap::from([("x".into(), ContentId([0xab; 32]))]),
+        };
+        // One-byte lengths for schema, map, key and digest, followed by bytes.
+        let mut expected = vec![1, b's', 1, 1, b'x', 32];
+        expected.extend_from_slice(&[0xab; 32]);
+        assert_eq!(encoding().encode(&fingerprint)?, expected);
+        let expected_key = blake3::hash(
+            &[
+                b"sccache-typed-postcard-v1\0".as_slice(),
+                b"sccache-action-v1\0",
+                expected.as_slice(),
+            ]
+            .concat(),
+        );
+        assert_eq!(fingerprint.key()?.0, *expected_key.as_bytes());
+        let decoded: ActionFingerprint = encoding().decode(&expected)?;
+        let streamed: ActionFingerprint =
+            encoding().decode_from(expected.as_slice(), expected.len() as u64)?;
+        assert_eq!(decoded, fingerprint);
+        assert_eq!(streamed.key()?, fingerprint.key()?);
+        assert!(encoding().decode::<ContentId>(&[31; 32]).is_err());
+        assert_eq!(
+            ContentId::of(b"raw bytes").0,
+            *blake3::hash(b"raw bytes").as_bytes()
+        );
+        Ok(())
+    }
 
     #[test]
     fn subset_authority_requires_exact_unique_content() -> Result<()> {

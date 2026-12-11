@@ -249,7 +249,7 @@ fn identity_commands(
         )
         .subcommand(
             ClapCommand::new("cluster-migrate-registry")
-                .about("Convert the offline split-role registry to unified node identities")
+                .about("Convert the stopped scheduler registry to the current node metadata format")
                 .arg(flag_infer_long("directory").value_parser(clap::value_parser!(PathBuf)).required(true)),
         )
         .subcommand(

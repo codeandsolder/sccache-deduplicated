@@ -40,7 +40,6 @@ anyhow = { version = "1.0", features = ["backtrace"] }
 async-trait = "0.1"
 axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "tokio", "json"] }
 base64 = "0.23"
-bincode.workspace = true
 blake3 = "1"
 bytes = "1"
 clap = { version = "4.5.13", features = ["derive", "env", "wrap_help"] }
@@ -219,7 +218,6 @@ repository = "https://github.com/codeandsolder/sccache-deduplicated"
 publish = false
 
 [workspace.dependencies]
-bincode = "1"
 lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "bffd44ef228c6256876dc840ef34f2f3ff647227" }
 jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "a7cb6e41dffac109793446db070bac124c391956" }
 btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "a7cb6e41dffac109793446db070bac124c391956" }

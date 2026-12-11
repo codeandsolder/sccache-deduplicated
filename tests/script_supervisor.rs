@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options as _;
+
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
@@ -42,11 +42,11 @@ fn payload(spec: &CommandSpec, sealed: bool, trailing: bool) -> Result<File> {
         "script-supervisor-test",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
     )?);
-    // Independent wire-format oracle, not the production command builder.
-    let body = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .serialize(spec)?;
-    file.write_all(&u32::try_from(body.len())?.to_be_bytes())?;
+    // Use the typed wire codec independently of the production framing helper.
+    let body = sccache_binary_codec::encoding().encode(spec)?;
+    // Fixed independent wire fixture: version tag and then the typed payload.
+    file.write_all(&u32::try_from(8 + body.len())?.to_be_bytes())?;
+    file.write_all(b"SCIPCPC1")?;
     file.write_all(&body)?;
     if trailing {
         file.write_all(b"unexpected")?;

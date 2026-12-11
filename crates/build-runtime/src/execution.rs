@@ -19,7 +19,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options as _;
+
 use rustix::{
     event::{PollFd, PollFlags, poll},
     fs::{Mode, OFlags, ResolveFlags, Stat, openat2},
@@ -172,7 +172,7 @@ impl CapturedExecution {
                     .create_new(true)
                     .write(true)
                     .open(path)?;
-                sccache_binary_codec::encoding().serialize_into(&mut file, &proof)?;
+                sccache_binary_codec::encoding().encode_into(&mut file, &proof)?;
             }
             let lease =
                 store.capture_tree_checked(workspace.tree.root(), &mut || control.check())?;
@@ -1499,13 +1499,12 @@ impl LinkExecution<'_> {
         ensure!(!probes.is_empty(), "empty linker probe batch");
         // Measure the actual representation, including map/variant overhead,
         // instead of assuming a particular codec's integer or option widths.
-        let header =
-            sccache_binary_codec::encoding().serialized_size(&crate::wire::LinkResponse {
-                invocation: ContentId([0; 32]),
-                snapshots: BTreeMap::new(),
-            })?;
+        let header = sccache_binary_codec::encoding().encoded_size(&crate::wire::LinkResponse {
+            invocation: ContentId([0; 32]),
+            snapshots: BTreeMap::new(),
+        })?;
         let absent = sccache_binary_codec::encoding()
-            .serialized_size(&crate::wire::LinkProbeOutcome::Missing)?;
+            .encoded_size(&crate::wire::LinkProbeOutcome::Missing)?;
         let mut remaining = self
             .diagnostic_limit
             .checked_sub(header)
@@ -1514,7 +1513,7 @@ impl LinkExecution<'_> {
         for probe in probes {
             check()?;
             let overhead = sccache_binary_codec::encoding()
-                .serialized_size(&(probe, crate::wire::LinkProbeOutcome::Missing))?;
+                .encoded_size(&(probe, crate::wire::LinkProbeOutcome::Missing))?;
             remaining = remaining
                 .checked_sub(overhead)
                 .context("linker probe batch exceeds metadata limit")?;
@@ -1522,7 +1521,7 @@ impl LinkExecution<'_> {
                 .namespace
                 .snapshot(probe, self.build, remaining, check)?;
             let bytes = sccache_binary_codec::encoding()
-                .serialized_size(&snapshot)?
+                .encoded_size(&snapshot)?
                 .checked_sub(absent)
                 .context("invalid snapshot size")?;
             remaining = remaining

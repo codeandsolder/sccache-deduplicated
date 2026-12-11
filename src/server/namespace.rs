@@ -217,7 +217,7 @@ impl NativeTransfer {
                         return Ok::<_, anyhow::Error>(None);
                     };
                     let mut file = tempfile::tempfile()?;
-                    bincode::serialize_into(&mut file, &package)?;
+                    sccache_binary_codec::encoding().encode_into(&mut file, &package)?;
                     file.rewind()?;
                     Ok(Some(file))
                 })

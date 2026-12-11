@@ -3,7 +3,7 @@
 use std::{future::Future, ops::ControlFlow, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use tokio::time::Instant;
 
 use super::{
@@ -233,7 +233,7 @@ impl NativeCacheClient {
                 let result = local.run(sender, &allocation, operation)?;
                 // Preserve the maximum response budget without allocating a wire buffer.
                 ensure!(
-                    codec().serialized_size(&result)? <= limit,
+                    codec().encoded_size(&result)? <= limit,
                     "native worker response exceeds limit"
                 );
                 Ok(result)
@@ -242,7 +242,7 @@ impl NativeCacheClient {
         }
         let role = sccache_cluster_identity::Role::Node;
         let deadline = RequestDeadline::new(budget)?;
-        let body = bytes::Bytes::from(codec().serialize(&operation)?);
+        let body = bytes::Bytes::from(codec().encode(&operation)?);
         let mut last_error = None;
         for address in self
             .routes

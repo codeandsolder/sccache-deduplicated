@@ -72,7 +72,7 @@ fn result_usage(store: &NativeStore, action: ActionKey) -> Result<UsageRoot> {
     let read = store.inner.db.begin_read()?;
     let actions = read.open_table(ACTIONS)?;
     let value = actions.get(&action.0)?.context("missing action")?;
-    let record: ActionRecord = encoding().deserialize(value.value())?;
+    let record: ActionRecord = encoding().decode(value.value())?;
     Ok(UsageRoot::Result(record.result))
 }
 
@@ -509,7 +509,7 @@ fn usage_checkpoint_preserves_touches_after_its_snapshot() -> Result<()> {
     assert!(store.inner.lock_pins()?.dirty_usage.is_empty());
     let read = store.inner.db.begin_read()?;
     let usage = read.open_table(super::super::USAGE)?;
-    let saved: UsageRecord = encoding().deserialize(
+    let saved: UsageRecord = encoding().decode(
         usage
             .get(&root.key())?
             .context("missing checkpoint")?

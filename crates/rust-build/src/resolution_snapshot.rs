@@ -5,7 +5,7 @@ use crate::{
     workspace_io::PortablePath,
 };
 use anyhow::{Context, Result, ensure};
-use bincode::Options as _;
+
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,10 +19,10 @@ use std::{
     },
 };
 
-const MAGIC: &[u8; 8] = b"SRPLAN02";
+const MAGIC: &[u8; 8] = b"SRPLAN03";
 const MAX_PAYLOAD: u64 = 128 * 1024 * 1024;
 
-fn codec() -> impl bincode::Options {
+const fn codec() -> sccache_binary_codec::Codec {
     sccache_binary_codec::encoding().with_limit(MAX_PAYLOAD)
 }
 
@@ -65,7 +65,8 @@ impl ResolutionIdentity {
         // Lockfile serde uses omitted optional fields; its self-describing
         // representation is the exact semantic version/dependency snapshot.
         let lock = blake3::hash(&serde_json::to_vec(sources.lock())?);
-        let registries = blake3::hash(&codec().serialize(sources.registries())?);
+        let registries =
+            codec().digest(b"sccache-resolution-registries-v1\0", sources.registries())?;
         Ok(Self {
             workspace: sources.workspace.root.as_path().into(),
             selected: options
@@ -80,7 +81,7 @@ impl ResolutionIdentity {
             host: (&options.host).into(),
             target: (&options.target).into(),
             compiler_version: compiler_version.to_owned(),
-            registries: *registries.as_bytes(),
+            registries,
             lock: *lock.as_bytes(),
         })
     }
@@ -168,7 +169,7 @@ fn resolution_fingerprint(manifest: &Manifest, root: &Path) -> Result<[u8; 32]> 
         &manifest.package.links,
         targets,
     );
-    Ok(*blake3::hash(&codec().serialize(&semantics)?).as_bytes())
+    Ok(codec().digest(b"sccache-resolution-semantics-v1\0", &semantics)?)
 }
 
 impl PackageLocator {
@@ -337,7 +338,7 @@ impl ResolutionSnapshot {
     /// # Errors
     /// Encoding or output failure.
     pub fn write(&self, mut writer: impl Write) -> Result<()> {
-        let payload = codec().serialize(self)?;
+        let payload = codec().encode(self)?;
         writer.write_all(MAGIC)?;
         writer.write_all(blake3::hash(&payload).as_bytes())?;
         writer.write_all(&payload)?;

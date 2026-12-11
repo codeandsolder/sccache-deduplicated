@@ -369,8 +369,9 @@ mod tests {
             error: None,
             maximum_bytes: Some(1000),
         };
-        let bytes = bincode::serialize(&sample).unwrap();
-        let restored: CacheAnalyticsSample = bincode::deserialize(&bytes).unwrap();
+        let bytes = sccache_binary_codec::encoding().encode(&sample).unwrap();
+        let restored: CacheAnalyticsSample =
+            sccache_binary_codec::encoding().decode(&bytes).unwrap();
         assert_eq!(restored, sample);
         let summary = restored.site_summary();
         assert_eq!(summary.older_than_seven_days, 20);

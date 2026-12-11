@@ -18,7 +18,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use bincode::Options as _;
+
 use nix::{sys::ptrace, unistd::Pid};
 use rustix::fs::{Mode, OFlags, ResolveFlags, open, openat2 as kernel_openat2};
 use std::{
@@ -1089,7 +1089,7 @@ impl ObservationSession {
         if let Some(writable) = &mut writable {
             writable.extend(private_mounts.keys().cloned());
         }
-        let header = sccache_binary_codec::encoding().serialized_size(&private_mounts)?;
+        let header = sccache_binary_codec::encoding().encoded_size(&private_mounts)?;
         Ok(Self {
             gate: Arc::default(),
             shared: Arc::new(Mutex::new(ReceiptData {
@@ -1239,7 +1239,7 @@ impl Receipt {
     }
 
     fn record_at(&self, slot: Option<usize>, observation: RuntimeObservation) -> Result<()> {
-        let size = sccache_binary_codec::encoding().serialized_size(&observation)?;
+        let size = sccache_binary_codec::encoding().encoded_size(&observation)?;
         let mut data = self
             .shared
             .lock()

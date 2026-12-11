@@ -1,7 +1,7 @@
 //! One replaceable advisory Rust session per compatible family on this node.
 //! Superseded roots are retired durably; ordinary CAS leases protect readers.
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use redb::{
     Database, MultimapTable, MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable,
     ReadableTable, Table, TableDefinition, WriteTransaction,
@@ -56,7 +56,7 @@ fn current_head(
 ) -> Result<Option<Head>> {
     Ok(families
         .get(&family.0)?
-        .map(|record| encoding().deserialize(record.value()))
+        .map(|record| encoding().decode(record.value()))
         .transpose()?)
 }
 
@@ -117,7 +117,7 @@ impl<'txn> HeadIndex<'txn> {
         self.watermarks.insert(&family.0, generation)?;
         if let Some(next) = next {
             self.families
-                .insert(&family.0, encoding().serialize(&next)?.as_slice())?;
+                .insert(&family.0, encoding().encode(&next)?.as_slice())?;
             self.reverse.insert(&next.tree.0, &family.0)?;
             self.retired.remove(&next.tree.0)?;
         } else {
@@ -193,7 +193,7 @@ fn replace_announcement(
     let mut merged = BTreeMap::new();
     if let Some(predecessors) = predecessors {
         if let Some(record) = outbox.get(&identity.family.0)? {
-            let previous: IncrementalSupersession = encoding().deserialize(record.value())?;
+            let previous: IncrementalSupersession = encoding().decode(record.value())?;
             merged.extend(
                 previous
                     .predecessors
@@ -215,10 +215,7 @@ fn replace_announcement(
             .map(|(worker, head)| IncrementalPredecessor { worker, head })
             .collect(),
     };
-    outbox.insert(
-        &identity.family.0,
-        encoding().serialize(&notice)?.as_slice(),
-    )?;
+    outbox.insert(&identity.family.0, encoding().encode(&notice)?.as_slice())?;
     Ok(notice)
 }
 
@@ -426,7 +423,7 @@ impl NativeStore {
             .iter()?
             .next()
             .transpose()?
-            .map(|(_, record)| encoding().deserialize(record.value()))
+            .map(|(_, record)| encoding().decode(record.value()))
             .transpose()?;
         if result.is_none() {
             self.inner
@@ -454,7 +451,7 @@ impl NativeStore {
             let mut outbox = write.open_table(OUTBOX)?;
             let current: Option<IncrementalSupersession> = outbox
                 .get(&family.0)?
-                .map(|record| encoding().deserialize(record.value()))
+                .map(|record| encoding().decode(record.value()))
                 .transpose()?;
             if current.is_some_and(|notice| notice.successor == successor) {
                 outbox.remove(&family.0)?;

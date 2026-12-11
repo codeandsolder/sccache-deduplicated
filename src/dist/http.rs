@@ -106,7 +106,6 @@ mod server {
         SchedulerStatusResult, ServerId, ServerNonce, UpdateJobStateResult,
     };
     use crate::errors::{Context, Result, anyhow};
-    use bincode::Options;
 
     mod cluster_http;
     #[cfg(feature = "scheduler-dashboard")]
@@ -344,15 +343,15 @@ mod server {
         split.next()
     }
 
-    /// Return `content` as a bincode-encoded `Response`.
-    pub fn bincode_response<T>(content: &T) -> Response
+    /// Return `content` as a native-metadata-encoded `Response`.
+    pub fn metadata_response<T>(content: &T) -> Response
     where
         T: serde::Serialize,
     {
         let data = sccache_binary_codec::encoding()
-            .serialize(content)
+            .encode(content)
             .context("Failed to serialize response body");
-        let data = try_or_500_log!("bincode body serialization", data);
+        let data = try_or_500_log!("metadata body serialization", data);
 
         binary(data)
     }
@@ -411,7 +410,7 @@ mod server {
         if accept_quality(accept, "json") > accept_quality(accept, "octet-stream") {
             Json(content).into_response()
         } else {
-            bincode_response(content)
+            metadata_response(content)
         }
     }
 
@@ -965,7 +964,7 @@ mod server {
                 route(
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
-                    |_| Some(40),
+                    |_| Some(BlobRef::MAX_ENCODED_BYTES),
                     |state: &WorkerHttp<S>, request| {
                         let handler = &state.handler;
                         let job_authorizer = &state.job_authorizer;
@@ -988,7 +987,7 @@ mod server {
                 route(
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
-                    |_| Some(40),
+                    |_| Some(BlobRef::MAX_ENCODED_BYTES),
                     |state: &WorkerHttp<S>, request| {
                         logged(&state.request_count, request, |req_id| {
                             try_or_500_log!(
@@ -1038,9 +1037,11 @@ mod server {
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
                     |state: &WorkerHttp<S>| {
-                        Some(state.handler.native_metadata_limit().min(
-                            64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40,
-                        ))
+                        Some(
+                            state.handler.native_metadata_limit().min(
+                                crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_REQUEST_BYTES,
+                            ),
+                        )
                     },
                     |state: &WorkerHttp<S>, request| {
                         logged(&state.request_count, request, |_| {
@@ -1109,12 +1110,12 @@ mod server {
                     );
                     let request: JobWatch = crate::dist::native::codec()
                         .with_limit(8192)
-                        .deserialize(&body)?;
+                        .decode(&body)?;
                     let id = JobId(request.job);
                     authorizer.verify_token(id, &request.auth)?;
                     let handler = handler.upgrade().context("worker is shutting down")?;
                     let phase = handler.watch_native_job(id, request.after).await;
-                    Ok(crate::dist::native::codec().serialize(&phase)?)
+                    sccache_cluster_identity::mesh::encode(&phase)
                 }
             })
     }
@@ -1141,7 +1142,7 @@ mod server {
                             handler.handle_run_native_job(job_id, operation)
                         );
                         let data =
-                            try_or_500_log!(req_id, crate::dist::native::codec().serialize(&res));
+                            try_or_500_log!(req_id, crate::dist::native::codec().encode(&res));
                         binary(data)
                     })
                 },
@@ -1681,7 +1682,7 @@ mod server {
             request: &T,
             deadline: Instant,
         ) -> Result<R> {
-            let data = crate::dist::native::codec().serialize(request)?;
+            let data = crate::dist::native::codec().encode(request)?;
             let mut last_error = None;
             for address in self.endpoints(worker)? {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1805,8 +1806,7 @@ mod server {
         };
         if offer.max_cost.is_zero()
             || !source.valid()
-            || crate::dist::native::codec().serialized_size(&offer)?
-                > u64::try_from(metadata_limit)?
+            || crate::dist::native::codec().encoded_size(&offer)? > u64::try_from(metadata_limit)?
         {
             return Ok(());
         }
@@ -1941,7 +1941,7 @@ mod server {
                 } else {
                     paths::WORKER_OWNER_LEASE
                 };
-                let data = bytes::Bytes::from(crate::dist::native::codec().serialize(&request)?);
+                let data = bytes::Bytes::from(crate::dist::native::codec().encode(&request)?);
                 drop(request);
                 let addresses = self.endpoints(server_id)?;
                 anyhow::ensure!(!addresses.is_empty(), "worker has no route");
@@ -1995,7 +1995,7 @@ mod server {
             assignment: NativeAssignment,
             auth: String,
         ) -> Result<AssignJobResult> {
-            let body = bytes::Bytes::from(crate::dist::native::codec().serialize(&assignment)?);
+            let body = bytes::Bytes::from(crate::dist::native::codec().encode(&assignment)?);
             drop(assignment);
             let addresses = self.endpoints(server_id)?;
             anyhow::ensure!(!addresses.is_empty(), "worker has no route");
