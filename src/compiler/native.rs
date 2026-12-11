@@ -4187,7 +4187,8 @@ mod tests {
         let (other_frontend, second) = plan("-Wimplicit-fallthrough")?;
         assert_eq!(
             frontend, other_frontend,
-            "canonical tokenless frontend identity"
+            "canonical tokenless frontend identity; commands {:?} vs {:?}",
+            first.spec.command.arguments, second.spec.command.arguments
         );
         let a = first.spec.action_request()?.action_fingerprint()?;
         let b = second.spec.action_request()?.action_fingerprint()?;

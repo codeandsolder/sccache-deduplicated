@@ -3162,8 +3162,8 @@ where
             && parsed_args.common_args.iter().any(|arg| arg == "-Werror")
             && super::canonical_native::tokenless_translation_unit(&preprocessor_output)
             && let Some(replay) = &source_replay
-            && replay.prefix_maps.is_some()
-            && replay.projection.is_none()
+            && !source_projection_required
+            && (replay.prefix_maps.is_some() || replay.projection.is_some())
             && let Some(arguments) = super::c_reproducibility::empty_translation_unit_arguments(
                 self.compiler.kind(),
                 &parsed_args.common_args,
@@ -3220,6 +3220,63 @@ where
                 })
             } else {
                 None
+            };
+            // The projected original and the canonical candidate are different
+            // commands. Qualify the candidate in the same execution geometry
+            // before reusing the original tree proof. The physical replay
+            // retains its original arguments and the already qualified tree.
+            let candidate_input = match (candidate_input, &replay.projection) {
+                (Some(input), Some(projection)) => {
+                    let mut transformer = dist::PathTransformer::new();
+                    projection.configure(&mut transformer);
+                    let command = self
+                        .compiler
+                        .generate_native_command(CCompileContext {
+                            path_transformer: &mut transformer,
+                            executable: &self.executable,
+                            parsed_args: &candidate,
+                            cwd: &cwd,
+                            env_vars: &env_vars,
+                            native_resolution: None,
+                            native_source: true,
+                        })
+                        .and_then(|mut command| {
+                            projection.command(&mut command)?;
+                            Ok(command)
+                        });
+                    if let (Ok(command), Some(preparation)) = (command, native.as_ref()) {
+                        let projection = projection.clone();
+                        let expected_tree = projection.verified_tree();
+                        let expected = projection.expected_preprocessing(&input);
+                        let paths = replay.paths.clone();
+                        let additional = candidate
+                            .extra_hash_files
+                            .iter()
+                            .chain(&candidate.extra_dist_files)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        let directory = cwd.clone();
+                        let preparation = preparation.clone();
+                        let verified = super::preparation::blocking(pool, move || {
+                            projection.verify(
+                                &paths,
+                                &additional,
+                                &directory,
+                                &command,
+                                &expected,
+                                &preparation,
+                            )
+                        })
+                        .await?;
+                        match verified {
+                            Ok(proof) if proof.verified_tree() == expected_tree => Some(input),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                (input, _) => input,
             };
             if let (Some(diagnostics), Some(input)) = (validation, candidate_input) {
                 let canonical_input =
