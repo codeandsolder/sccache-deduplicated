@@ -3607,7 +3607,7 @@ fn verify_descriptor_fixture(
     result
         .open_blob(output.outputs["numeric"].test_file_blob().id)?
         .read_to_end(&mut numeric)?;
-    assert_eq!(numeric.len(), 14 * 8);
+    assert_eq!(numeric.len(), 20 * 8);
     Ok(numeric)
 }
 

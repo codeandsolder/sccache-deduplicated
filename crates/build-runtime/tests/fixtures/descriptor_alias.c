@@ -310,11 +310,32 @@ static int check_mount_numbers(int out) {
     };
     return write(out, numbers, sizeof(numbers)) == sizeof(numbers);
 }
+static int check_allocation(int out) {
+    struct stat input, dir, generated;
+    struct statx sx;
+    if (stat("/extent-fixture/z", &input) || stat("/extent-fixture", &dir)) return 0;
+    if (input.st_blocks != (input.st_size + 511) / 512 ||
+        dir.st_size != 0 || dir.st_blocks != 0 ||
+        input.st_blksize != 4096 || dir.st_blksize != 4096) return 0;
+    int fd = open("/tmp/allocation", O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0 || ftruncate(fd, 10001) || fstat(fd, &generated) ||
+        statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &sx) ||
+        generated.st_size != 10001 || generated.st_blocks != 20 ||
+        generated.st_blksize != 4096 || sx.stx_size != 10001 ||
+        sx.stx_blocks != 20 || sx.stx_blksize != 4096 ||
+        !(sx.stx_mask & STATX_SIZE) || !(sx.stx_mask & STATX_BLOCKS) ||
+        close(fd) || unlink("/tmp/allocation")) return 0;
+    uint64_t numbers[] = {
+        input.st_size, input.st_blocks, input.st_blksize,
+        dir.st_size, dir.st_blocks, generated.st_blocks
+    };
+    return write(out, numbers, sizeof(numbers)) == sizeof(numbers);
+}
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--exec-image")) return check_exec_image() ? 0 : 79;
     int numeric = open("/out/nested/numeric", O_CREAT | O_EXCL | O_WRONLY, 0600);
     if (numeric < 0 || !check_metadata(numeric, argc == 2) ||
-        !check_mount_numbers(numeric) || close(numeric)) return 15;
+        !check_mount_numbers(numeric) || !check_allocation(numeric) || close(numeric)) return 15;
     if (!check_exec_selection()) return 14;
     if (!check_directory_order()) return 12;
     if (!check_readonly_extent()) return 13;

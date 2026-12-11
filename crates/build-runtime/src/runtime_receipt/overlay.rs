@@ -150,6 +150,7 @@ pub(crate) struct LogicalIdentity {
     pub device: u64,
     pub inode: u64,
     pub anonymous: bool,
+    pub directory: bool,
 }
 
 #[cfg(all(
@@ -200,6 +201,7 @@ fn logical_identity(
         device,
         inode: digest_number(&ino).max(2),
         anonymous: group.is_none(),
+        directory: false,
     })
 }
 
@@ -422,7 +424,9 @@ impl<'a> RuntimeOverlay<'a> {
             return Ok(None);
         }
         let group = birth.map(|path| self.backing_group(path));
-        Ok(Some(logical_identity(group, birth, generation)?))
+        let mut identity = logical_identity(group, birth, generation)?;
+        identity.directory = node.kind.is_directory();
+        Ok(Some(identity))
     }
 
     /// The logical filesystem owning a coordinate, independent of bind

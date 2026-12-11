@@ -771,6 +771,7 @@ impl StatBuffer {
                     offset_of!(libc::stat, st_ino),
                     identity.inode.to_ne_bytes(),
                 );
+                normalize_logical_stat(&mut bytes, identity.directory)?;
                 write_bytes(pid, base, &bytes)
             }
             Self::Statx(base, mut bytes) => {
@@ -799,6 +800,7 @@ impl StatBuffer {
                         identity.inode.to_ne_bytes(),
                     );
                 }
+                normalize_logical_statx(&mut bytes, mask, identity.directory);
                 write_bytes(pid, base, &bytes)
             }
         }
@@ -823,6 +825,59 @@ impl StatBuffer {
         }
         Ok(())
     }
+}
+
+// A native execution sees logical allocation, not host compression,
+// sparse extent accounting, or physical directory record storage. File
+// lengths, modes, link counts and actual mutation outcomes are untouched.
+#[cfg(feature = "mapping")]
+fn normalize_logical_stat(
+    bytes: &mut [u8; size_of::<libc::stat>()],
+    directory: bool,
+) -> Result<()> {
+    let size_offset = offset_of!(libc::stat, st_size);
+    let size = if directory {
+        put(bytes, size_offset, 0_i64.to_ne_bytes());
+        0
+    } else {
+        u64::try_from(i64::from_ne_bytes(get(bytes, size_offset)))?
+    };
+    put(
+        bytes,
+        offset_of!(libc::stat, st_blocks),
+        i64::try_from(size.div_ceil(512))?.to_ne_bytes(),
+    );
+    put(
+        bytes,
+        offset_of!(libc::stat, st_blksize),
+        4096_i64.to_ne_bytes(),
+    );
+    Ok(())
+}
+
+#[cfg(feature = "mapping")]
+fn normalize_logical_statx(bytes: &mut [u8; size_of::<libc::statx>()], mask: u32, directory: bool) {
+    let size_offset = offset_of!(libc::statx, stx_size);
+    if directory && mask & libc::STATX_SIZE != 0 {
+        put(bytes, size_offset, 0_u64.to_ne_bytes());
+    }
+    if mask & libc::STATX_BLOCKS != 0 && (directory || mask & libc::STATX_SIZE != 0) {
+        let size = if directory {
+            0
+        } else {
+            u64::from_ne_bytes(get(bytes, size_offset))
+        };
+        put(
+            bytes,
+            offset_of!(libc::statx, stx_blocks),
+            size.div_ceil(512).to_ne_bytes(),
+        );
+    }
+    put(
+        bytes,
+        offset_of!(libc::statx, stx_blksize),
+        4096_u32.to_ne_bytes(),
+    );
 }
 
 impl DiscoveryMode {
