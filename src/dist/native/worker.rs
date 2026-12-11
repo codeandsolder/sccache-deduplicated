@@ -752,7 +752,7 @@ impl NativeCacheClient {
         check: &LeaseCheck<'_>,
     ) -> Result<bool> {
         super::retry_staging_control((deadline, check), self.timeout, |timeout| {
-            self.control_with_timeout_async("inputs_staged", &ticket, timeout)
+            self.lifecycle_control(super::ActionLifecycle::InputsStaged(ticket), timeout)
         })
         .await
     }
@@ -876,7 +876,7 @@ impl NativeCacheClient {
         } = measured;
         check()?;
         let Some(manifest) = captured.successful_result().cloned() else {
-            self.control_with_timeout_async::<_, ()>("fail", &ticket, self.timeout)
+            self.lifecycle_until(super::ActionLifecycle::Fail(ticket), self.timeout)
                 .await?;
             return Ok(captured);
         };
@@ -1258,7 +1258,7 @@ impl WorkerLease {
         drop(self.renewals.take());
         let _ = self
             .client
-            .cleanup_control_async::<_, ()>("fail", &self.ticket)
+            .cleanup_lifecycle_async(super::ActionLifecycle::Fail(self.ticket))
             .await;
         self.armed = false;
     }
@@ -1272,7 +1272,9 @@ impl Drop for WorkerLease {
             let ticket = self.ticket;
             if let Ok(runtime) = crate::http_client::io_runtime() {
                 runtime.spawn(async move {
-                    let _ = client.cleanup_control_async::<_, ()>("fail", &ticket).await;
+                    let _ = client
+                        .cleanup_lifecycle_async(super::ActionLifecycle::Fail(ticket))
+                        .await;
                 });
             }
         }
