@@ -129,7 +129,10 @@ independent launcher that clears the inherited build-directory selection
 creates a separate unique lease, including inside the managed runtime.
 Concurrent runtimes own separate physical /tmp mounts; they do not share
 locks or files. Explicit caller-owned build directories are scoped by workspace and literal
-final target coordinate. Managed Cargo run/test/bench and fresh Nextest execution use a private
+final target coordinate. Each compiling transaction replaces its Cargo
+freshness tree at the same path under a descendant-owned publication lock;
+the distributed compiler CAS supplies reuse, while the successful materialized
+tree remains available to the caller. Managed Cargo run/test/bench and fresh Nextest execution use a private
 final target for the lifetime of the invocation and its descendants; a
 different workspace cannot replace the final executable while a configured
 runner waits. Compile-only invocations (including --no-run) retain the

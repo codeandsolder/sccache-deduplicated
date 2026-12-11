@@ -5,7 +5,10 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::Read,
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt as _,
+    },
     path::{Path, PathBuf},
 };
 
@@ -17,6 +20,37 @@ pub(super) struct Identity {
     class: u8,
     endian: u8,
     machine: u16,
+}
+
+/// A container's relative references depend on its selected parent directory,
+/// not just the identity of its bytes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct RelativeFileIdentity {
+    device: u64,
+    inode: u64,
+    parent: PathBuf,
+}
+
+impl RelativeFileIdentity {
+    pub(super) fn new(file: &File, path: &Path) -> Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            parent: selected_parent(path).canonicalize()?,
+        })
+    }
+}
+
+fn selected_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+enum ArchiveProbe {
+    File(Result<PathBuf>),
+    End(RelativeFileIdentity),
 }
 
 impl Identity {
@@ -37,51 +71,63 @@ impl Identity {
     }
 
     pub(super) fn read(path: &Path) -> Result<Option<Self>> {
-        Self::read_inner(path, &mut BTreeSet::new())
-    }
-
-    fn read_inner(path: &Path, active: &mut BTreeSet<PathBuf>) -> Result<Option<Self>> {
-        ensure!(active.insert(path.to_owned()), "recursive thin archive");
-        let mut file = File::open(path)?;
-        let mut prefix = Vec::new();
-        (&mut file).take(64).read_to_end(&mut prefix)?;
-        if let Some(identity) = Self::header(&prefix) {
-            active.remove(path);
-            return Ok(Some(identity));
-        }
-        if !prefix.starts_with(b"!<arch>\n") && !prefix.starts_with(b"!<thin>\n") {
-            active.remove(path);
-            return Ok(None);
-        }
-        let cache = ReadCache::new(file);
-        let archive = object::read::archive::ArchiveFile::parse(&cache)?;
-        let mut found = None;
-        for member in archive.members() {
-            let member = member?;
-            let identity = if member.is_thin() {
-                let target = path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("/"))
-                    .join(OsStr::from_bytes(member.name()));
-                Self::read_inner(&target, active)?
-            } else {
-                let (offset, size) = member.file_range();
-                if size < 20 {
-                    continue;
+        let mut active = BTreeSet::new();
+        let mut pending = vec![ArchiveProbe::File(Ok(path.to_owned()))];
+        while let Some(probe) = pending.pop() {
+            match probe {
+                ArchiveProbe::File(path) => {
+                    let path = path?;
+                    let mut file = sccache_bounded_io::open_regular(&path)?;
+                    let mut prefix = Vec::new();
+                    (&mut file).take(64).read_to_end(&mut prefix)?;
+                    if let Some(identity) = Self::header(&prefix) {
+                        return Ok(Some(identity));
+                    }
+                    if !prefix.starts_with(b"!<arch>\n") && !prefix.starts_with(b"!<thin>\n") {
+                        continue;
+                    }
+                    let thin = prefix.starts_with(b"!<thin>\n");
+                    let key = thin
+                        .then(|| RelativeFileIdentity::new(&file, &path))
+                        .transpose()?;
+                    let cache = ReadCache::new(file);
+                    let archive = object::read::archive::ArchiveFile::parse(&cache)?;
+                    if let Some(key) = key {
+                        let parent = selected_parent(&path);
+                        ensure!(active.insert(key.clone()), "recursive thin archive");
+                        pending.push(ArchiveProbe::End(key));
+                        let mut members = Vec::new();
+                        for member in archive.members() {
+                            // Defer a malformed later member until visited:
+                            // the first identifiable object determines identity.
+                            members.push(ArchiveProbe::File(
+                                member
+                                    .map(|member| parent.join(OsStr::from_bytes(member.name())))
+                                    .map_err(Into::into),
+                            ));
+                        }
+                        pending.extend(members.into_iter().rev());
+                    } else {
+                        for member in archive.members() {
+                            let (offset, size) = member?.file_range();
+                            if size >= 20
+                                && let Some(identity) = Self::header(
+                                    cache.read_bytes_at(offset, size.min(64)).map_err(|()| {
+                                        anyhow::anyhow!("invalid archive member range")
+                                    })?,
+                                )
+                            {
+                                return Ok(Some(identity));
+                            }
+                        }
+                    }
                 }
-                Self::header(
-                    cache
-                        .read_bytes_at(offset, size.min(64))
-                        .map_err(|()| anyhow::anyhow!("invalid archive member range"))?,
-                )
-            };
-            if identity.is_some() {
-                found = identity;
-                break;
+                ArchiveProbe::End(key) => {
+                    active.remove(&key);
+                }
             }
         }
-        active.remove(path);
-        Ok(found)
+        Ok(None)
     }
 
     pub(super) const fn lib_directory(self) -> &'static str {
@@ -107,7 +153,10 @@ fn paths(bytes: &[u8]) -> Vec<PathBuf> {
 
 impl DynamicInfo {
     pub(super) fn read(path: &Path) -> Result<Option<Self>> {
-        let file = File::open(path)?;
+        Self::read_opened(sccache_bounded_io::open_regular(path)?)
+    }
+
+    pub(super) fn read_opened(file: File) -> Result<Option<Self>> {
         let cache = ReadCache::new(file);
         let Ok(header) = cache.read_bytes_at(0, 20) else {
             return Ok(None);

@@ -4,13 +4,9 @@
 use anyhow::{Context, Result};
 use std::time::Duration;
 
-use crate::build_runtime::{
-    BlobDestinationError, LocalUploadError, NativeInputRejected, NativeServiceBusy,
-    StageSpaceExhausted,
-    wire::{InputDemand, RoutedTreeOffer, Ticket},
-};
+use crate::build_runtime::wire::{InputDemand, RoutedTreeOffer, Ticket};
 
-use super::super::{lease_revoked, retryable_transport_error};
+use super::super::failure::NativeFailure;
 
 pub(super) enum DemandAttempt {
     Advanced,
@@ -24,18 +20,12 @@ pub(super) enum InputFailure {
 
 impl InputFailure {
     pub(super) fn classify(error: anyhow::Error) -> Result<DemandAttempt> {
-        if terminal_io(&error) {
-            return Err(error);
-        }
-        let failure = if lease_revoked(&error) {
-            Self::Expired(error)
-        } else if retryable_transport_error(&error)
-            || error.is::<NativeServiceBusy>()
-            || error.is::<StageSpaceExhausted>()
-        {
-            Self::Interrupted(error)
-        } else {
-            return Err(error);
+        let failure = match NativeFailure::classify(&error) {
+            NativeFailure::Expired => Self::Expired(error),
+            NativeFailure::Busy | NativeFailure::Interrupted | NativeFailure::StoragePressure => {
+                Self::Interrupted(error)
+            }
+            _ => return Err(error),
         };
         Ok(DemandAttempt::Retry(failure))
     }
@@ -58,19 +48,10 @@ impl InputFailure {
     }
 }
 
-fn terminal_io(error: &anyhow::Error) -> bool {
-    error.is::<LocalUploadError>() || error.is::<BlobDestinationError>()
-}
-
 /// A complete rejected payload disqualifies this source, not its lease.
 /// Local reader and receiver storage failures remain terminal.
 pub(super) fn rejected_source(error: &anyhow::Error) -> bool {
-    !terminal_io(error)
-        && (error.is::<NativeInputRejected>()
-            || error
-                .downcast_ref::<wreq::Error>()
-                .and_then(wreq::Error::status)
-                == Some(http::StatusCode::UNPROCESSABLE_ENTITY))
+    NativeFailure::classify(error) == NativeFailure::SourceRejected
 }
 
 struct Observation {
@@ -148,7 +129,10 @@ impl InputRecovery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build_runtime::{BlobRef, ContentId, NativeLeaseRejected, NativeStore, PeerId};
+    use crate::build_runtime::{
+        BlobDestinationError, BlobRef, ContentId, LocalUploadError, NativeInputRejected,
+        NativeLeaseRejected, NativeServiceBusy, NativeStore, PeerId,
+    };
     use anyhow::bail;
 
     fn offer() -> Result<(InputDemand, RoutedTreeOffer)> {

@@ -72,26 +72,41 @@ struct Candidate {
 }
 
 #[cfg(unix)]
-fn local_addresses() -> Result<Vec<IpAddr>> {
-    use nix::{ifaddrs::getifaddrs, net::if_::InterfaceFlags};
-    let mut addresses = getifaddrs()?
-        .filter_map(|entry| {
-            if !entry
-                .flags
-                .contains(InterfaceFlags::IFF_UP | InterfaceFlags::IFF_RUNNING)
-            {
-                return None;
-            }
-            let address = entry.address?;
-            address
-                .as_sockaddr_in()
-                .map(|addr| IpAddr::V4(addr.ip()))
-                .or_else(|| address.as_sockaddr_in6().map(|addr| IpAddr::V6(addr.ip())))
-        })
-        .filter(|&ip| RouteSet::eligible(SocketAddr::new(ip, 1)))
-        .collect::<Vec<_>>();
-    addresses.sort_unstable();
-    addresses.dedup();
+fn local_interfaces() -> Result<Vec<sccache_cluster_identity::mesh::MeshInterfaceAddress>> {
+    use nix::{
+        ifaddrs::getifaddrs,
+        net::if_::{InterfaceFlags, if_nametoindex},
+    };
+    use sccache_cluster_identity::mesh::MeshInterfaceAddress;
+    let mut addresses = Vec::new();
+    for entry in getifaddrs()? {
+        if !entry
+            .flags
+            .contains(InterfaceFlags::IFF_UP | InterfaceFlags::IFF_RUNNING)
+        {
+            continue;
+        }
+        let Some(address) = entry.address else {
+            continue;
+        };
+        let Some(address) = address
+            .as_sockaddr_in()
+            .map(|addr| IpAddr::V4(addr.ip()))
+            .or_else(|| address.as_sockaddr_in6().map(|addr| IpAddr::V6(addr.ip())))
+        else {
+            continue;
+        };
+        if RouteSet::eligible(SocketAddr::new(address, 1)) {
+            // If a device disappeared during enumeration, retry the whole
+            // observation rather than publishing an incomplete snapshot.
+            let index = if_nametoindex(entry.interface_name.as_str())?;
+            addresses.push(MeshInterfaceAddress {
+                address,
+                index,
+                name: entry.interface_name,
+            });
+        }
+    }
     Ok(addresses)
 }
 
@@ -213,9 +228,8 @@ async fn maintain(
     let mut peers = Vec::new();
     loop {
         #[cfg(unix)]
-        let refresh_failed = match local_addresses() {
+        let refresh_failed = match mesh.reconcile_local_interfaces(local_interfaces) {
             Ok(snapshot) => {
-                mesh.reconcile_local_addresses(&snapshot);
                 sources = snapshot;
                 false
             }

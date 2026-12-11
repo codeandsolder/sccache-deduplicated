@@ -697,8 +697,9 @@ impl Filesystem for IntermediateFs {
         };
         if name == REFERENCE_XATTR {
             match IntermediateReference::decode(value) {
-                Ok(reference) => self
-                    .content_work(move |state| reply_empty(reply, state.attach(&node, reference))),
+                Ok(reference) => self.attach_reference(node, reference, move |result| {
+                    reply_empty(reply, result);
+                }),
                 Err(error) => reply.error(fs_error(&error)),
             }
             return;

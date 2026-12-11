@@ -329,6 +329,7 @@ pub(super) fn directory_queries(
         target_dir: parsed.build.target_dir.map(PathBuf::into_os_string),
         end,
         cli_config: !parsed.config.is_empty(),
+        dry_run: false,
     }))
 }
 

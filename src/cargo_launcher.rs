@@ -22,6 +22,7 @@ use std::{
 };
 
 mod fix;
+mod publication;
 mod retained;
 
 mod destination;
@@ -42,8 +43,14 @@ pub enum ScratchLayout {
 }
 
 pub struct ScratchLease {
-    path: PathBuf,
+    process: ProcessLease,
     layout: ScratchLayout,
+}
+
+/// Own the path and its descendant lifetime independently of the storage
+/// policy. Scratch is reclaimed; publication generations remain available.
+struct ProcessLease {
+    path: PathBuf,
     // The launcher keeps this private lock even while relinquishing its
     // inherited descriptor and waiting for build descendants.
     owner: Option<PrivateLock>,
@@ -217,14 +224,62 @@ impl ScratchLease {
         let descendants = open_descendants(directory.path(), true)?;
         descendants.lock()?;
         let result = Self {
-            path: directory.keep(),
+            process: ProcessLease::new(directory.keep(), owner, descendants),
             layout,
-            owner: Some(owner),
-            descendants: Some(descendants),
-            inherited: AtomicBool::new(false),
         };
         drop(root);
         Ok(result)
+    }
+
+    fn wait_for_descendants(&mut self) -> Result<()> {
+        self.process.wait_for_descendants()
+    }
+
+    #[cfg(feature = "dist-client")]
+    pub(crate) fn root(&self) -> &Path {
+        &self.process.path
+    }
+
+    pub(crate) fn spawn(&self, command: Command) -> Result<Child> {
+        self.process.spawn(command)
+    }
+}
+
+impl ProcessLease {
+    const fn new(path: PathBuf, owner: PrivateLock, descendants: File) -> Self {
+        Self {
+            path,
+            owner: Some(owner),
+            descendants: Some(descendants),
+            inherited: AtomicBool::new(false),
+        }
+    }
+
+    /// The publication coordinate is stable. A competing writer must wait
+    /// for the prior owner and any surviving descendants, including after
+    /// an interrupted launcher, before rotating its generation.
+    fn open_publication(path: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&path)?;
+        let owner = PrivateLock::acquire(open_directory(&path)?)?;
+        let opened = owner.0.metadata()?;
+        let named = fs::symlink_metadata(&path)?;
+        ensure!(
+            named.is_dir() && (named.dev(), named.ino()) == (opened.dev(), opened.ino()),
+            "Cargo publication scope changed while acquiring ownership"
+        );
+        let descendants = match open_descendants(&path, true) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                open_descendants(&path, false)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            descendants.metadata()?.is_file(),
+            "invalid publication descendant lock"
+        );
+        descendants.lock()?;
+        Ok(Self::new(path, owner, descendants))
     }
 
     fn wait_for_descendants(&mut self) -> Result<()> {
@@ -253,14 +308,9 @@ impl ScratchLease {
         Ok(())
     }
 
-    #[cfg(feature = "dist-client")]
-    pub(crate) fn root(&self) -> &Path {
-        &self.path
-    }
-
     /// Consume the command while the inherited descriptor is live. A
     /// configured command cannot escape or be reused after this borrow.
-    pub(crate) fn spawn(&self, mut command: Command) -> Result<Child> {
+    fn spawn(&self, mut command: Command) -> Result<Child> {
         let fd = self
             .descendants
             .as_ref()
@@ -283,9 +333,30 @@ impl ScratchLease {
         Ok(child)
     }
 
+    fn release(&mut self) {
+        if let Some(lock) = self.descendants.take() {
+            if self.inherited.load(Ordering::Relaxed) {
+                // Inherited locks last until the last build descendant
+                // closes the file description, not until the parent drops.
+                drop(lock);
+            } else {
+                drop(PrivateLock(lock));
+            }
+        }
+        drop(self.owner.take());
+    }
+}
+
+impl Drop for ProcessLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl ScratchLease {
     #[cfg(any(feature = "dist-client", test))]
     fn configure_build_directory(&self, command: &mut Command) -> Result<()> {
-        let intermediates = self.path.join("intermediates");
+        let intermediates = self.process.path.join("intermediates");
         match self.layout {
             ScratchLayout::Unique => {
                 command.env(
@@ -318,20 +389,11 @@ impl ScratchLease {
 
 impl Drop for ScratchLease {
     fn drop(&mut self) {
-        if let Some(lock) = self.descendants.take() {
-            if self.inherited.load(Ordering::Relaxed) {
-                // Inherited locks last until the last build descendant
-                // closes the file description, not until the parent drops.
-                drop(lock);
-            } else {
-                drop(PrivateLock(lock));
-            }
-        }
-        drop(self.owner.take());
-        if let Err(error) = reap(&self.path) {
+        self.process.release();
+        if let Err(error) = reap(&self.process.path) {
             log::warn!(
                 "could not reclaim Cargo scratch {}: {error:#}",
-                self.path.display()
+                self.process.path.display()
             );
         }
     }
@@ -456,7 +518,7 @@ struct ExecutionRoots {
 
 impl ScratchLease {
     fn execution_roots(&self) -> ExecutionRoots {
-        let intermediates = self.path.join("intermediates");
+        let intermediates = self.process.path.join("intermediates");
         ExecutionRoots {
             target: intermediates.join("final"),
             build: intermediates.join("execution"),
@@ -464,11 +526,28 @@ impl ScratchLease {
     }
 }
 
+struct PreparedCommand {
+    command: Command,
+    publication: Option<publication::Operation>,
+}
+
+impl PreparedCommand {
+    fn execute(mut self, scratch: Option<&ScratchLease>) -> Result<i32> {
+        if let Some(operation) = self.publication {
+            return operation.execute(self.command);
+        }
+        if let Some(scratch) = scratch {
+            return execute_leased(scratch, self.command);
+        }
+        Err(self.command.exec()).context("execute upstream Cargo")
+    }
+}
+
 fn execution_command(
     mut args: Vec<OsString>,
     scratch: Option<&ScratchLease>,
     execution: Option<&ExecutionRoots>,
-) -> Result<Command> {
+) -> Result<PreparedCommand> {
     let inherited = env::var_os("CARGO_BUILD_BUILD_DIR");
     let directory = retained::prepare(
         &mut args,
@@ -488,7 +567,7 @@ fn execution_command(
     } else {
         cargo_command(args, scratch)?
     };
-    retained::configure(&mut command, directory.as_deref());
+    directory.configure(&mut command);
     if execution.is_some() {
         // --target-dir owns the current invocation. An inherited environment
         // selector is not authoritative and must not expose the shared final
@@ -496,7 +575,10 @@ fn execution_command(
         command.env_remove("CARGO_TARGET_DIR");
         command.env_remove("SCCACHE_CANONICAL_TARGET_ROOT");
     }
-    Ok(command)
+    Ok(PreparedCommand {
+        command,
+        publication: directory.publication,
+    })
 }
 
 fn exit_code(status: ExitStatus) -> Result<i32> {
@@ -512,11 +594,11 @@ fn exit_code(status: ExitStatus) -> Result<i32> {
 /// that deliberately retain their compiler outputs.
 fn run_retained(args: Vec<OsString>, executing: bool, layout: ScratchLayout) -> Result<i32> {
     if !executing {
-        return Err(execution_command(args, None, None)?.exec()).context("execute upstream Cargo");
+        return execution_command(args, None, None)?.execute(None);
     }
     let mut scratch = ScratchLease::create(&scratch_base(layout)?, layout)?;
     let roots = scratch.execution_roots();
-    let result = execute_leased(&scratch, execution_command(args, None, Some(&roots))?);
+    let result = execution_command(args, None, Some(&roots))?.execute(Some(&scratch));
     scratch.wait_for_descendants()?;
     result
 }
@@ -554,10 +636,7 @@ fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
             namespace.content()?;
             let scratch = namespace.lease();
             let roots = executing.then(|| scratch.execution_roots());
-            execute_leased(
-                scratch,
-                execution_command(args, Some(scratch), roots.as_ref())?,
-            )
+            execution_command(args, Some(scratch), roots.as_ref())?.execute(Some(scratch))
         })
     }
     #[cfg(not(feature = "dist-client"))]
@@ -628,7 +707,7 @@ pub struct BuildNamespace {
 #[cfg(feature = "dist-client")]
 impl BuildNamespace {
     fn new(scratch: ScratchLease) -> Self {
-        let intermediate = scratch.path.join("intermediates");
+        let intermediate = scratch.process.path.join("intermediates");
         Self {
             mounted: std::sync::Mutex::new(None),
             scratch,
@@ -655,7 +734,7 @@ impl BuildNamespace {
             .map_err(|_| anyhow::anyhow!("build namespace lock poisoned"))?;
         if mounted.is_none() {
             *mounted = Some(MountedIntermediates::open(
-                &self.scratch.path,
+                &self.scratch.process.path,
                 &self.intermediate,
             )?);
         }
@@ -735,13 +814,13 @@ mod tests {
     fn scratch_roots_are_unique_and_reclaimed() -> Result<()> {
         let base = tempfile::tempdir()?;
         let first = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
-        let path = first.path.clone();
+        let path = first.process.path.clone();
         let second = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
-        assert_ne!(path, second.path);
+        assert_ne!(path, second.process.path);
         assert!(!reap(&path)?);
         drop(first);
         assert!(!path.exists());
-        let path = second.path.clone();
+        let path = second.process.path.clone();
         drop(second);
         assert!(!path.exists());
         Ok(())
@@ -753,8 +832,8 @@ mod tests {
         let second = tempfile::tempdir()?;
         let a = ScratchLease::create(first.path(), ScratchLayout::RuntimePrimary)?;
         let b = ScratchLease::create(second.path(), ScratchLayout::RuntimePrimary)?;
-        assert_eq!(a.path.file_name(), b.path.file_name());
-        assert_eq!(a.path.file_name(), Some(OsStr::new(PRIMARY_LEASE)));
+        assert_eq!(a.process.path.file_name(), b.process.path.file_name());
+        assert_eq!(a.process.path.file_name(), Some(OsStr::new(PRIMARY_LEASE)));
         assert!(ScratchLease::create(first.path(), ScratchLayout::RuntimePrimary).is_err());
         let mut command = Command::new("cargo");
         a.configure_build_directory(&mut command)?;
@@ -763,7 +842,8 @@ mod tests {
                 (name == "CARGO_BUILD_BUILD_DIR").then_some(value).flatten()
             }),
             Some(
-                a.path
+                a.process
+                    .path
                     .join("intermediates/nested/{workspace-path-hash}")
                     .as_os_str()
             )
@@ -771,7 +851,8 @@ mod tests {
         let config = format!(
             "build.build-dir={}",
             toml::Value::String(
-                a.path
+                a.process
+                    .path
                     .join("intermediates/primary")
                     .to_str()
                     .context("primary path")?
@@ -794,20 +875,54 @@ mod tests {
             }),
             Some(
                 nested
+                    .process
                     .path
                     .join("intermediates/{workspace-path-hash}")
                     .as_os_str()
             )
         );
-        assert_ne!(a.path, nested.path);
+        assert_ne!(a.process.path, nested.process.path);
         // No child was actually started, so the lease descriptor is closed
         // and the fixed slot is reclaimed just like an ordinary invocation.
-        let path = a.path.clone();
+        let path = a.process.path.clone();
         drop(a);
         assert!(!path.exists());
         let next = ScratchLease::create(first.path(), ScratchLayout::RuntimePrimary)?;
-        assert_eq!(next.path, path);
+        assert_eq!(next.process.path, path);
         Ok(())
+    }
+
+    fn query_build_directory(
+        workspace: &Path,
+        scratch: Option<&ScratchLease>,
+        inherited: Option<&Path>,
+        extra: &[OsString],
+    ) -> Result<PathBuf> {
+        let mut args = vec![
+            "metadata".into(),
+            "--offline".into(),
+            "--no-deps".into(),
+            "--format-version".into(),
+            "1".into(),
+        ];
+        args.extend_from_slice(extra);
+        let mut command = cargo_command(args, scratch)?;
+        command.current_dir(workspace);
+        if let Some(inherited) = inherited {
+            command.env("CARGO_BUILD_BUILD_DIR", inherited);
+        }
+        let output = command.output()?;
+        ensure!(
+            output.status.success(),
+            "stock Cargo metadata: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        Ok(PathBuf::from(
+            metadata["build_directory"]
+                .as_str()
+                .context("missing Cargo build directory")?,
+        ))
     }
 
     #[test]
@@ -818,6 +933,7 @@ mod tests {
         let primary = ScratchLease::create(root.path(), ScratchLayout::RuntimePrimary)?;
         let independent = ScratchLease::create(root.path(), ScratchLayout::Unique)?;
         let template = primary
+            .process
             .path
             .join("intermediates/nested/{workspace-path-hash}");
         let mut directories = Vec::new();
@@ -831,49 +947,18 @@ mod tests {
             fs::write(workspace.join("src/lib.rs"), "pub fn example() {}")?;
             directories.push(workspace);
         }
-        let query = |workspace: &Path,
-                     scratch: Option<&ScratchLease>,
-                     inherited: Option<&Path>,
-                     extra: &[OsString]|
-         -> Result<PathBuf> {
-            let mut args = vec![
-                "metadata".into(),
-                "--offline".into(),
-                "--no-deps".into(),
-                "--format-version".into(),
-                "1".into(),
-            ];
-            args.extend_from_slice(extra);
-            let mut command = cargo_command(args, scratch)?;
-            command.current_dir(workspace);
-            if let Some(inherited) = inherited {
-                command.env("CARGO_BUILD_BUILD_DIR", inherited);
-            }
-            let output = command.output()?;
-            ensure!(
-                output.status.success(),
-                "stock Cargo metadata: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-            Ok(PathBuf::from(
-                metadata["build_directory"]
-                    .as_str()
-                    .context("missing Cargo build directory")?,
-            ))
-        };
         let mut nested_dirs = Vec::new();
         for workspace in &directories {
             assert_eq!(
-                query(workspace, Some(&primary), None, &[])?,
-                primary.path.join("intermediates/primary")
+                query_build_directory(workspace, Some(&primary), None, &[])?,
+                primary.process.path.join("intermediates/primary")
             );
-            let nested = query(workspace, None, Some(&template), &[])?;
-            assert!(nested.starts_with(primary.path.join("intermediates/nested")));
+            let nested = query_build_directory(workspace, None, Some(&template), &[])?;
+            assert!(nested.starts_with(primary.process.path.join("intermediates/nested")));
             nested_dirs.push(nested);
             assert!(
-                query(workspace, Some(&independent), None, &[])?
-                    .starts_with(independent.path.join("intermediates"))
+                query_build_directory(workspace, Some(&independent), None, &[])?
+                    .starts_with(independent.process.path.join("intermediates"))
             );
             let explicit = root.path().join("caller-owned");
             let config = format!(
@@ -881,7 +966,7 @@ mod tests {
                 toml::Value::String(explicit.to_str().context("explicit path")?.into())
             );
             assert_eq!(
-                query(
+                query_build_directory(
                     workspace,
                     Some(&primary),
                     None,
@@ -922,10 +1007,11 @@ mod tests {
     fn unrelated_fork_descriptor_does_not_prevent_private_reclamation() -> Result<()> {
         let base = tempfile::tempdir()?;
         let scratch = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
-        let path = scratch.path.clone();
+        let path = scratch.process.path.clone();
         // dup reproduces the open-file-description lifetime of a transient
         // CLOEXEC copy in an unrelated concurrent fork without a timing race.
         let unrelated = scratch
+            .process
             .descendants
             .as_ref()
             .context("missing scratch lock")?
@@ -940,7 +1026,7 @@ mod tests {
     fn inherited_lease_prevents_reaping_after_parent_drops() -> Result<()> {
         let base = tempfile::tempdir()?;
         let scratch = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
-        let path = scratch.path.clone();
+        let path = scratch.process.path.clone();
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "read value"]);
         command.stdin(std::process::Stdio::piped());
@@ -984,7 +1070,7 @@ mod tests {
                 drop(root);
             }
             let scratch = ScratchLease::create(base.path(), ScratchLayout::RuntimePrimary)?;
-            assert_eq!(scratch.path, path);
+            assert_eq!(scratch.process.path, path);
             assert!(!reap(&path)?);
             drop(scratch);
             assert!(!path.exists());
@@ -1021,16 +1107,16 @@ mod tests {
     fn launcher_owner_protects_root_during_descendant_lock_handoff() -> Result<()> {
         let base = tempfile::tempdir()?;
         let mut scratch = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
-        let path = scratch.path.clone();
+        let path = scratch.process.path.clone();
         let next = open_descendants(&path, false)?;
         // Last descendant has exited and parent has released its old
         // descriptor, but has not yet acquired the new one.
-        drop(scratch.descendants.take());
+        drop(scratch.process.descendants.take());
         assert!(!reap(&path)?);
         let unrelated = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
         assert!(path.exists());
         next.lock()?;
-        scratch.descendants = Some(next);
+        scratch.process.descendants = Some(next);
         drop(unrelated);
         drop(scratch);
         assert!(!path.exists());
@@ -1042,7 +1128,7 @@ mod tests {
     fn wait_for_descendants_reacquires_exclusive_lock_without_losing_root() -> Result<()> {
         let base = tempfile::tempdir()?;
         let mut scratch = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
-        let path = scratch.path.clone();
+        let path = scratch.process.path.clone();
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", "read value"])
@@ -1061,7 +1147,7 @@ mod tests {
                 .map_err(|_| anyhow::anyhow!("descendant waiter panicked"))??;
             Ok(())
         })?;
-        assert!(!scratch.inherited.load(Ordering::Relaxed));
+        assert!(!scratch.process.inherited.load(Ordering::Relaxed));
         assert!(!reap(&path)?);
         drop(scratch);
         assert!(!path.exists());
@@ -1072,8 +1158,9 @@ mod tests {
     fn failed_spawn_does_not_leave_an_inherited_lock() -> Result<()> {
         let base = tempfile::tempdir()?;
         let scratch = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
-        let path = scratch.path.clone();
+        let path = scratch.process.path.clone();
         let unrelated = scratch
+            .process
             .descendants
             .as_ref()
             .context("missing lock")?
@@ -1083,7 +1170,7 @@ mod tests {
                 .spawn(Command::new(path.join("nonexistent")))
                 .is_err()
         );
-        assert!(!scratch.inherited.load(Ordering::Relaxed));
+        assert!(!scratch.process.inherited.load(Ordering::Relaxed));
         drop(scratch);
         assert!(!path.exists());
         drop(unrelated);
@@ -1094,7 +1181,7 @@ mod tests {
     fn independently_spawned_children_keep_the_same_lease_alive() -> Result<()> {
         let base = tempfile::tempdir()?;
         let scratch = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
-        let path = scratch.path.clone();
+        let path = scratch.process.path.clone();
         let spawn = || {
             let mut command = Command::new("/bin/sh");
             command

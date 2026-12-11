@@ -1113,6 +1113,21 @@ fn metadata_refusals_preserve_status_through_native_response() {
     }
 }
 
+#[test]
+fn native_response_preserves_local_failure_over_retryable_context() {
+    use crate::build_runtime::{BlobDestinationError, LocalUploadError};
+    let error = anyhow::Error::new(NativeServiceBusy).context(BlobDestinationError);
+    assert_eq!(
+        native_response("tree_upload", Err(error)).status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let error = anyhow::Error::new(NativeInputRejected).context(LocalUploadError);
+    assert_eq!(
+        native_response("tree_upload", Err(error)).status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
 fn verify_compressed_download(
     client: &NativeCacheClient,
     ticket: crate::build_runtime::wire::Ticket,
@@ -1770,6 +1785,65 @@ const fn bulk_upload_fixture_metadata() -> TreeMetadata {
             nanoseconds: 0,
         },
     }
+}
+
+#[test]
+fn authenticated_peer_content_reports_service_timing_without_changing_bytes() -> Result<()> {
+    use crate::dist::http::transport::PeerServiceTiming;
+    with_native_service(|endpoint, _, _, _| {
+        let bytes = b"timed worker content";
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let manifest = ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob,
+                    mode: Some(0o644),
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        };
+        publish_fixture_result(&endpoint.worker_store, &manifest, &[(blob, bytes)])?;
+        let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+        let token = authorizer
+            .generate_blob_token(blob, BlobRecipient::Node(endpoint.client.current()?.id()?))?;
+        let transport = endpoint.worker_transport(&endpoint.client)?;
+        crate::http_client::io_runtime()?.block_on(async {
+            let response = transport
+                .request(http::Method::POST, crate::dist::http::paths::WORKER_BLOB)?
+                .bearer_auth(token)
+                .header("Content-Type", "application/octet-stream")
+                .body(sccache_binary_codec::encoding().serialize(&blob)?)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await?
+                .error_for_status()?;
+            let timing = PeerServiceTiming::read(response.headers())
+                .context("authenticated content reply omitted server timing")?;
+            assert!(timing.handler > 0);
+            let encoding = BlobEncoding::from_http_value(
+                response
+                    .headers()
+                    .get("x-sccache-cas-encoding")
+                    .context("missing encoding")?
+                    .to_str()?,
+            )?;
+            let mut decoded = Vec::new();
+            crate::build_runtime::transfer_native_blob(
+                Cursor::new(response.bytes().await?),
+                std::io::sink(),
+                &mut decoded,
+                blob,
+                encoding,
+            )?;
+            assert_eq!(decoded, bytes);
+            Ok(())
+        })
+    })
 }
 
 #[test]

@@ -166,7 +166,7 @@ fn selector_value(arg: &OsStr) -> Option<(SelectorValue, Option<&OsStr>)> {
     let short = bytes.strip_prefix(b"-")?;
     let index = short
         .iter()
-        .position(|&byte| !matches!(byte, b'v' | b'q' | b'r'))?;
+        .position(|&byte| !matches!(byte, b'v' | b'q' | b'r' | b'n'))?;
     let flag = match short[index] {
         b'C' => SelectorValue::Directory,
         b'Z' => SelectorValue::Unstable,
@@ -200,6 +200,14 @@ fn push_selector(args: &mut Vec<OsString>, name: &str, value: &OsStr, joined: bo
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Inspection {
+    #[default]
+    None,
+    DryRun,
+    Informational,
+}
+
 #[derive(Default)]
 struct Selectors {
     toolchain: Option<OsString>,
@@ -207,7 +215,7 @@ struct Selectors {
     manifest: Option<PathBuf>,
     common: Vec<OsString>,
     features: Vec<OsString>,
-    informational: bool,
+    inspection: Inspection,
     target_dir: Option<OsString>,
     target_span: Option<std::ops::Range<usize>>,
     no_run: bool,
@@ -232,6 +240,19 @@ impl Selectors {
             if arg == "--" {
                 selected.end = index;
                 break;
+            }
+            // The clean dry-run flag can occur inside a short cluster, but
+            // an option operand (including a -Z value) is not another flag.
+            if selected.inspection != Inspection::Informational
+                && (arg == "--dry-run"
+                    || arg.as_bytes().strip_prefix(b"-").is_some_and(|short| {
+                        short
+                            .iter()
+                            .take_while(|&&byte| matches!(byte, b'v' | b'q' | b'r' | b'n'))
+                            .any(|&byte| byte == b'n')
+                    }))
+            {
+                selected.inspection = Inspection::DryRun;
             }
             if let Some((flag, inline)) = selector_value(arg) {
                 let value = inline.or_else(|| remaining.next().map(|(_, arg)| arg.as_os_str()))?;
@@ -264,7 +285,7 @@ impl Selectors {
             }
             match arg.as_bytes() {
                 b"--help" | b"-h" | b"--version" | b"-V" | b"--list" | b"--unit-graph"
-                | b"--explain" => selected.informational = true,
+                | b"--explain" => selected.inspection = Inspection::Informational,
                 b"--all-features" | b"--no-default-features" => selected.features.push(arg.clone()),
                 b"--no-run" => selected.no_run = true,
                 b"--locked" | b"--offline" | b"--frozen" => selected.common.push(arg.clone()),
@@ -298,6 +319,7 @@ pub(super) struct DirectoryQueries {
     pub(super) target_dir: Option<OsString>,
     pub(super) end: usize,
     pub(super) cli_config: bool,
+    pub(super) dry_run: bool,
 }
 
 /// Nextest global options can precede its subcommand. Resolve the first
@@ -357,7 +379,8 @@ pub(super) fn directory_queries(args: &[OsString]) -> Result<Option<DirectoryQue
     if matches!(args[command].to_str(), Some("run" | "r")) {
         return run::directory_queries(args, command);
     }
-    let Some(mut selected) = Selectors::scan(args).filter(|selected| !selected.informational)
+    let Some(mut selected) =
+        Selectors::scan(args).filter(|selected| selected.inspection != Inspection::Informational)
     else {
         return Ok(None);
     };
@@ -378,6 +401,7 @@ pub(super) fn directory_queries(args: &[OsString]) -> Result<Option<DirectoryQue
         target_dir: selected.target_dir,
         end: selected.end,
         cli_config: selected.cli_config,
+        dry_run: selected.inspection == Inspection::DryRun,
     }))
 }
 
@@ -389,7 +413,9 @@ pub(super) fn uses_persistent_paths(args: &[OsString]) -> bool {
     let Some(command) = command_index(args) else {
         return false;
     };
-    let Some(selected) = Selectors::scan(args).filter(|selected| !selected.informational) else {
+    let Some(selected) =
+        Selectors::scan(args).filter(|selected| selected.inspection != Inspection::Informational)
+    else {
         return false;
     };
     match args[command].to_str() {
@@ -441,7 +467,7 @@ impl ExecutionTarget {
             args[command] == "nextest" && nextest_command(args, command) == Some("archive");
         Ok(Selectors::scan(&args[..end])
             .filter(|selected| {
-                !selected.informational
+                selected.inspection != Inspection::Informational
                     && !selected.no_run
                     && (archive || selected.reused_binaries.is_none())
             })
@@ -463,7 +489,7 @@ impl ExecutionTarget {
 fn discovery_args(args: &[OsString]) -> Option<Discovery> {
     let command = args.get(command_index(args)?)?.to_str()?;
     let selected = Selectors::scan(args)?;
-    if selected.informational {
+    if selected.inspection == Inspection::Informational {
         return None;
     }
     if !matches!(

@@ -2,7 +2,7 @@
 //! In particular, do not reconstruct its package selection or recorded rerun
 //! scope from a partial copy of `CargoBuildScopeOptions`.
 use super::{
-    Discovery, Graph, Selectors, nextest_builds, nextest_command_index, query_output,
+    Discovery, Graph, Inspection, Selectors, nextest_builds, nextest_command_index, query_output,
     selector_value,
 };
 use anyhow::{Context, Result};
@@ -83,7 +83,8 @@ fn graph_args(args: &[OsString], command: usize, selected: &Selectors) -> Result
 }
 
 pub(super) fn plan(args: &[OsString], command: usize) -> Result<Option<Discovery>> {
-    let Some(mut selected) = Selectors::scan(args).filter(|selected| !selected.informational)
+    let Some(mut selected) =
+        Selectors::scan(args).filter(|selected| selected.inspection != Inspection::Informational)
     else {
         return Ok(None);
     };

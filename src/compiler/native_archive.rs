@@ -4,11 +4,13 @@
 use crate::build_runtime::ContentId;
 use crate::errors::{Context, Result};
 use crate::util::{CompilerKeyHasher, debug_display, fmt_duration_as_secs, hash_input_batch};
+#[cfg(test)]
 use fs_err as fs;
 use object::read::archive::ArchiveFile;
 use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
 use std::{
     ffi::OsStr,
+    io::Read as _,
     path::{Path, PathBuf},
     str, time,
 };
@@ -75,6 +77,20 @@ pub async fn hash_all_archives(
     Ok(hashes)
 }
 
+// Owned bytes remain safe if the caller rewrites the file. Bound the
+// read by the opened descriptor's initial length, not a pathname size
+// hint, and reject a short or growing input rather than hashing a prefix.
+fn read_archive_file(path: &Path) -> Result<Vec<u8>> {
+    let file = sccache_bounded_io::open_regular(path)?;
+    let size = file.metadata()?.len();
+    let bytes = sccache_bounded_io::read_file(file, size)?;
+    anyhow::ensure!(
+        bytes.len() as u64 == size,
+        "archive length changed during read"
+    );
+    Ok(bytes)
+}
+
 fn hash_archive(
     path: &Path,
     macho_target: Option<object::Architecture>,
@@ -82,7 +98,7 @@ fn hash_archive(
     normalize_serialization: bool,
 ) -> Result<ArchiveIdentity> {
     // Use owned memory: another process may truncate or rewrite the archive.
-    let mut archive = fs::read(path)
+    let mut archive = read_archive_file(path)
         .with_context(|| format!("Failed to read archive: {}", debug_display(path)))?;
     if usage != ArchiveUse::Members {
         // rustc writes the full archive into .bundled_lib and the basename
@@ -132,7 +148,7 @@ fn hash_archive(
 /// caller must establish that it is not also an independently observed file.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) fn normalized_link_archive(path: &Path) -> Result<Option<Vec<u8>>> {
-    let mut bytes = fs::read(path)?;
+    let mut bytes = read_archive_file(path)?;
     Ok(normalize_archive_headers(&mut bytes).then_some(bytes))
 }
 
@@ -165,14 +181,23 @@ fn normalize_archive_headers(data: &mut [u8]) -> bool {
 }
 
 fn archive_header_ranges(data: &[u8]) -> Option<Vec<(usize, bool)>> {
-    // FAT containers preserve their original slices and offsets. Normalize
-    // each recognized contained archive independently, without rebuilding it.
-    if let Ok(fat) = MachOFatFile32::parse(data) {
-        return fat_header_ranges(data, fat.arches());
+    // All validation precedes mutation, including the final leaf in a
+    // deeply nested FAT container. Keep traversal on a heap work stack.
+    let mut pending = vec![(0, data)];
+    let mut headers = Vec::new();
+    while let Some((base, slice)) = pending.pop() {
+        if let Ok(fat) = MachOFatFile32::parse(slice) {
+            append_fat_slices(slice, base, fat.arches(), &mut pending)?;
+        } else if let Ok(fat) = MachOFatFile64::parse(slice) {
+            append_fat_slices(slice, base, fat.arches(), &mut pending)?;
+        } else {
+            regular_header_ranges(slice, base, &mut headers)?;
+        }
     }
-    if let Ok(fat) = MachOFatFile64::parse(data) {
-        return fat_header_ranges(data, fat.arches());
-    }
+    Some(headers)
+}
+
+fn regular_header_ranges(data: &[u8], base: usize, headers: &mut Vec<(usize, bool)>) -> Option<()> {
     let archive = ArchiveFile::parse(data).ok()?;
     if !data.starts_with(&object::archive::MAGIC) && !data.starts_with(&object::archive::THIN_MAGIC)
     {
@@ -180,7 +205,6 @@ fn archive_header_ranges(data: &[u8]) -> Option<Vec<(usize, bool)>> {
         // serialized input rather than rewriting fields with Unix rules.
         return None;
     }
-    let mut headers = Vec::new();
     let mut offset = 8usize;
     while offset < data.len() {
         let header = data.get(offset..offset.checked_add(60)?)?;
@@ -213,44 +237,44 @@ fn archive_header_ranges(data: &[u8]) -> Option<Vec<(usize, bool)>> {
         if archive.is_thin() && name.starts_with("#1/") {
             return None;
         }
-        headers.push((offset, special));
+        headers.push((base.checked_add(offset)?, special));
         offset = offset
             .checked_add(60)?
             .checked_add(stored)?
             .checked_add(stored % 2)?;
     }
-    (offset == data.len()).then_some(headers)
+    (offset == data.len()).then_some(())
 }
 
-fn fat_header_ranges<A: FatArch>(data: &[u8], arches: &[A]) -> Option<Vec<(usize, bool)>> {
-    let base = data.as_ptr().addr();
-    let mut ranges = Vec::new();
-    let mut headers = Vec::new();
+fn append_fat_slices<'a, A: FatArch>(
+    data: &'a [u8],
+    base: usize,
+    arches: &[A],
+    pending: &mut Vec<(usize, &'a [u8])>,
+) -> Option<()> {
+    let first_slice = 8usize.checked_add(arches.len().checked_mul(std::mem::size_of::<A>())?)?;
+    let mut ranges = Vec::with_capacity(arches.len());
     for arch in arches {
         let slice = arch.data(data).ok()?;
-        let start = slice.as_ptr().addr().checked_sub(base)?;
+        let start = slice.as_ptr().addr().checked_sub(data.as_ptr().addr())?;
         let end = start.checked_add(slice.len())?;
-        // Reject slices overlapping the FAT header or each other. In
-        // particular a malformed self-referential slice must not recurse.
-        if start < 8usize.checked_add(arches.len().checked_mul(std::mem::size_of::<A>())?)?
-            || slice.len() >= data.len()
-        {
+        // A nonempty proper subrange cannot overlap its parent's header.
+        // Empty slices cannot contain an archive and are invalid too.
+        if start < first_slice || start == end || end > data.len() {
             return None;
         }
-        if ranges
-            .iter()
-            .any(|&(first, last)| start < last && first < end)
-        {
-            return None;
-        }
-        ranges.push((start, end));
-        headers.extend(
-            archive_header_ranges(slice)?
-                .into_iter()
-                .map(|(offset, special)| (start + offset, special)),
-        );
+        ranges.push(start..end);
     }
-    Some(headers)
+    // Sort once and check adjacent intervals instead of rescanning every
+    // previously visited slice for every new architecture entry.
+    ranges.sort_unstable_by_key(|range| range.start);
+    if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
+        return None;
+    }
+    for range in ranges.into_iter().rev() {
+        pending.push((base.checked_add(range.start)?, data.get(range)?));
+    }
+    Some(())
 }
 
 fn hash_archive_members(
@@ -314,14 +338,21 @@ fn hash_regular_archive(path: &Path, data: &[u8]) -> Result<ArchiveIdentity> {
             // relative to the selected archive's parent, including ../.
             let name = PathBuf::from(str::from_utf8(name)?);
             let member_path = path.parent().context("archive has no parent")?.join(&name);
-            let file = fs::File::open(&member_path).with_context(|| {
+            let file = sccache_bounded_io::open_regular(&member_path).with_context(|| {
                 format!(
                     "Failed to open thin archive member {}",
                     debug_display(&member_path)
                 )
             })?;
+            let size = file.metadata()?.len();
+            let limit = size.saturating_add(1);
+            let mut reader = file.take(limit);
             let mut member_hash = blake3::Hasher::new();
-            member_hash.update_reader(file)?;
+            member_hash.update_reader(&mut reader)?;
+            anyhow::ensure!(
+                limit - reader.limit() == size,
+                "thin archive member length changed during read"
+            );
             external_members.push(ThinArchiveMember {
                 name,
                 path: member_path,
@@ -341,11 +372,12 @@ fn hash_regular_archive(path: &Path, data: &[u8]) -> Result<ArchiveIdentity> {
 
 fn canonical_gnu_archive(path: &Path, data: &[u8]) -> Result<Option<Vec<u8>>> {
     sccache_build::archive::canonical_gnu_archive(data, |name| {
-        Ok(fs::read(
-            path.parent()
+        read_archive_file(
+            &path
+                .parent()
                 .context("archive has no parent")?
                 .join(str::from_utf8(name)?),
-        )?)
+        )
     })
 }
 
@@ -552,6 +584,134 @@ mod tests {
         assert_ne!(
             all,
             super::hash_archive(&path, None, super::ArchiveUse::Members, false)?.digest
+        );
+        Ok(())
+    }
+
+    // A FAT32 wrapper containing one archive (or another wrapper) in
+    // an aligned, non-overlapping slice. Construct headers in linear time.
+    fn nested_fat_archive(leaf: &[u8], depth: usize) -> Result<Vec<u8>> {
+        let header_size = 28;
+        let mut bytes = Vec::with_capacity(header_size * depth + leaf.len());
+        for remaining in (0..depth).rev() {
+            let size = u32::try_from(header_size * remaining + leaf.len())?;
+            for field in [0xcafe_babe_u32, 1, 0x0100_0007, 0, 28, size, 0] {
+                bytes.extend(field.to_be_bytes());
+            }
+        }
+        bytes.extend(leaf);
+        Ok(bytes)
+    }
+
+    #[test]
+    fn deep_fat_archive_normalization_preserves_container_headers() -> Result<()> {
+        let leaf = archive_bytes(b"object.o", b"payload", 1234)?;
+        let depth = 8192;
+        let mut archive = nested_fat_archive(&leaf, depth)?;
+        let prefix = depth * 28;
+        let original_headers = archive[..prefix].to_vec();
+        let mut expected = leaf;
+        assert!(normalize_archive_headers(&mut expected));
+        assert!(normalize_archive_headers(&mut archive));
+        assert_eq!(&archive[..prefix], original_headers);
+        assert_eq!(&archive[prefix..], expected);
+        assert!(!normalize_archive_headers(&mut archive));
+        Ok(())
+    }
+
+    fn wide_fat_archive(leaf: &[u8], count: u32) -> Result<Vec<u8>> {
+        // Deliberately put architecture entries in reverse physical order.
+        // Slice ordering is independent of the order of the FAT table.
+        let stride = u32::try_from(leaf.len().next_multiple_of(4))?;
+        let header_size = 8 + count * 20;
+        let size = u32::try_from(leaf.len())?;
+        let mut bytes = Vec::new();
+        bytes.extend(0xcafe_babe_u32.to_be_bytes());
+        bytes.extend(count.to_be_bytes());
+        for index in (0..count).rev() {
+            for field in [
+                0x0100_0007_u32,
+                index,
+                header_size + index * stride,
+                size,
+                2,
+            ] {
+                bytes.extend(field.to_be_bytes());
+            }
+        }
+        for _ in 0..count {
+            bytes.extend_from_slice(leaf);
+            bytes.resize(bytes.len() + (stride - size) as usize, 0);
+        }
+        Ok(bytes)
+    }
+
+    #[test]
+    fn wide_fat_archive_normalization_validates_all_slices_before_writing() -> Result<()> {
+        let leaf = archive_bytes(b"object.o", b"payload", 999)?;
+        let count = 4096;
+        let mut archive = wide_fat_archive(&leaf, count)?;
+        let header_size = 8 + count as usize * 20;
+        let stride = leaf.len().next_multiple_of(4);
+        let mut expected = leaf;
+        assert!(normalize_archive_headers(&mut expected));
+
+        // Corrupt the last leaf after a long prefix of valid leaves.
+        let mut malformed = archive.clone();
+        let last = header_size + (count as usize - 1) * stride;
+        malformed[last] = 0;
+        let original = malformed.clone();
+        assert!(!normalize_archive_headers(&mut malformed));
+        assert_eq!(malformed, original);
+
+        // A second architecture pointing at an existing slice is also
+        // invalid, even though each referenced archive parses correctly.
+        let mut overlap = archive.clone();
+        overlap.copy_within(16..20, 36);
+        let original = overlap.clone();
+        assert!(!normalize_archive_headers(&mut overlap));
+        assert_eq!(overlap, original);
+
+        let headers = archive[..header_size].to_vec();
+        assert!(normalize_archive_headers(&mut archive));
+        assert_eq!(&archive[..header_size], headers);
+        for slice in archive[header_size..].chunks_exact(stride) {
+            assert_eq!(&slice[..expected.len()], expected);
+        }
+        assert!(!normalize_archive_headers(&mut archive));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_and_thin_member_reads_reject_special_files() -> Result<()> {
+        use std::{os::unix::fs::symlink, process::Command};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let fifo = root.join("member.o");
+        anyhow::ensure!(
+            Command::new("mkfifo").arg(&fifo).status()?.success(),
+            "create FIFO"
+        );
+        let archive = root.join("archive.a");
+        symlink(&fifo, &archive)?;
+        assert!(hash_archive(&archive, None, ArchiveUse::Members, false).is_err());
+        fs::remove_file(&archive)?;
+        let thin = format!(
+            "!<thin>\n{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            "member.o/", 0, 0, 0, "644", 3
+        );
+        fs::write(&archive, thin)?;
+        assert!(hash_archive(&archive, None, ArchiveUse::Members, false).is_err());
+        assert!(hash_archive(&archive, None, ArchiveUse::Packed, true).is_err());
+        fs::remove_file(&fifo)?;
+        fs::write(root.join("actual.o"), b"abc")?;
+        symlink(root.join("actual.o"), &fifo)?;
+        let observed = hash_archive(&archive, None, ArchiveUse::Members, false)?;
+        assert_eq!(observed.external_members[0].path, fifo);
+        assert_eq!(
+            observed.digest,
+            hash_regular_archive(&archive, &archive_bytes(b"member.o", b"abc", 0)?)?.digest
         );
         Ok(())
     }

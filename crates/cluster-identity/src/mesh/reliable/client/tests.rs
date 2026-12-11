@@ -24,7 +24,7 @@ async fn full_hedge_window_cannot_hide_a_later_reachable_path() -> Result<()> {
         let (link, queues) = Link::new(local, peer, local, [u8::try_from(index)?; 16]);
         let healthy = index == MAX_HEDGES;
         link.record_rtt(Duration::from_millis(if healthy { 2 } else { 1 }));
-        mesh.install(Arc::clone(&link))?;
+        mesh.install(Arc::clone(&link), mesh.topology_epoch())?;
         if healthy {
             let (_data, mut lifecycle, _priority) = queues;
             tokio::spawn(async move {

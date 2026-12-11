@@ -9,7 +9,7 @@ use std::{
     io,
     net::{SocketAddr, TcpListener},
     sync::{Arc, OnceLock, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -35,7 +35,7 @@ use crate::{
     errors::{Context, Result},
 };
 
-use super::super::transport::BoundedReadError;
+use super::super::transport::{BoundedReadError, PeerServiceTiming};
 
 enum RequestBody {
     Network(Body),
@@ -694,11 +694,28 @@ async fn admit(
     let Some(permit) = pools.acquire(class) else {
         return busy_response();
     };
+    let body_started =
+        (request.uri().path() == super::super::paths::WORKER_BLOB).then(Instant::now);
     let mut request = Request::new(peer, request, Arc::clone(&permit), class);
     if let Some(limit) = body_limit {
         request.buffer_body(limit).await;
     }
-    let response = blocking_reply(Arc::clone(&permit), move || operation(request)).await;
+    let timing = body_started.map(|started| (started.elapsed(), Instant::now()));
+    let response = blocking_reply(Arc::clone(&permit), move || {
+        let entered = timing.map(|(body, queued)| (body, queued.elapsed(), Instant::now()));
+        let mut response = operation(request);
+        if let Some((body, queue, handler)) = entered {
+            use crate::latency_trace::nanos;
+            PeerServiceTiming {
+                body: nanos(body),
+                queue: nanos(queue),
+                handler: nanos(handler.elapsed()),
+            }
+            .write(response.headers_mut());
+        }
+        response
+    })
+    .await;
     track_response(peer, permit, response)
 }
 
