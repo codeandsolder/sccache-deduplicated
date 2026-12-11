@@ -710,7 +710,7 @@ recover_node_topology() {
 recover_participant() {
     local phase marker plan snapshot unit role destination expected receipt staged
     local -a active=()
-    local -A config_paths=([scheduler]="$SCHEDULER_SERVICE_CONFIG" [worker]="$WORKER_SERVICE_CONFIG")
+    local -A config_paths=([scheduler]="$SCHEDULER_SERVICE_CONFIG" [worker]="$WORKER_SERVICE_CONFIG" [node]="$NODE_SERVICE_CONFIG")
     marker=$(<"$UPDATE_STATE")
     if [[ ! -f "$participant_dir/phase" ]]; then
         # A participant that never completed preparation could not close.
@@ -1244,6 +1244,8 @@ print(sum(int(v) for v in d.get("dist_compiles",{}).values()))'
 # The unified node replaces the primary local service, not the scheduler.
 # Validate its exact configuration against the candidate before admission is
 # drained or any service is stopped. Never start the old worker alongside it.
+node_migration=""
+node_config_hash=""
 local_exec_start="$(systemctl show -p ExecStart --value "$LOCAL_SERVICE" 2>/dev/null || true)"
 if [[ "$local_exec_start" == *"argv[]=$LIVE --peer node "* ]]; then
     node_mode=1
@@ -1259,7 +1261,26 @@ if [[ "$local_exec_start" == *"argv[]=$LIVE --peer node "* ]]; then
         echo "sccache-release-update: unexpected node service configuration" >&2
         exit 1
     }
-    node_capabilities="$("$release_dir/sccache" --peer validate-node-config --config "$NODE_SERVICE_CONFIG")"
+    node_config_hash=$(sha256_file "$NODE_SERVICE_CONFIG")
+    if ! node_capabilities=$("$release_dir/sccache" --peer validate-node-config --config "$NODE_SERVICE_CONFIG" 2>/dev/null); then
+        # The candidate owns schema migration. Validate its generated
+        # configuration without replacing the live predecessor's identity.
+        node_migration=$("$release_dir/sccache" --peer migrate-node-config --config "$NODE_SERVICE_CONFIG")
+        [[ -n "$node_migration" ]] || {
+            echo 'sccache-release-update: candidate rejected node configuration' >&2
+            exit 1
+        }
+        node_capabilities=$(
+            temporary=$(mktemp --suffix=.toml "$STATE_DIR/.node-preflight.XXXXXXXX")
+            trap 'rm -f -- "$temporary"' EXIT
+            printf '%s\n' "$node_migration" > "$temporary"
+            "$release_dir/sccache" --peer validate-node-config --config "$temporary"
+        )
+    fi
+    [[ $(sha256_file "$NODE_SERVICE_CONFIG") == "$node_config_hash" ]] || {
+        echo 'sccache-release-update: node configuration changed during preflight' >&2
+        exit 1
+    }
     case "$node_capabilities" in
         'submission=true worker=true') node_has_worker=1 ;;
         'submission=true worker=false') ;;
@@ -1465,6 +1486,7 @@ trap 'rc=$?; rm -rf -- "$backup_dir"; exit "$rc"' EXIT
 declare -A peer_config_paths=(
     [scheduler]="$SCHEDULER_SERVICE_CONFIG"
     [worker]="$WORKER_SERVICE_CONFIG"
+    [node]="$NODE_SERVICE_CONFIG"
 )
 # Only migrate configurations consumed by the unified executable. Some
 # client-only hosts retain stopped, pre-native standalone peer services.
@@ -1473,6 +1495,14 @@ declare -A peer_config_commands=([scheduler]=scheduler [worker]=server)
 prepared_configs=()
 touched_configs=()
 declare -A staged_configs=()
+
+if (( node_mode )) && [[ -n "$node_migration" ]]; then
+    cp -a -- "$NODE_SERVICE_CONFIG" "$backup_dir/node.conf"
+    [[ $(sha256_file "$backup_dir/node.conf") == "$node_config_hash" ]]
+    cp -a -- "$backup_dir/node.conf" "$backup_dir/node.conf.new"
+    printf '%s\n' "$node_migration" > "$backup_dir/node.conf.new"
+    prepared_configs+=(node)
+fi
 
 for role in scheduler worker; do
     if [[ "$role" == worker ]] && (( node_mode )); then continue; fi

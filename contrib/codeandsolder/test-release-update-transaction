@@ -79,14 +79,20 @@ case "$1" in
             cluster-status) echo '{}' ;;
             node-status)
                 [[ "$3" == --config && "$4" == /etc/sccache/node.toml ]]
-                [[ $(cat "$4") == 'fixture node' ]]
+                [[ $(cat "$4") == 'fixture node' || ( $(cat "$4") == 'legacy node identity' && "$0" == */live && -f "$(dirname "$0")/old-live" && $(sha256sum "$0" | cut -d' ' -f1) == $(sha256sum "$(dirname "$0")/old-live" | cut -d' ' -f1) ) ]]
                 echo '{"num_servers":1}' ;;
             compose-node-config)
                 printf 'fixture node\n' ;;
             validate-node-config)
-                [[ "$3" == --config && ( "$4" == /etc/sccache/node.toml || "$4" == */topology/node.toml ) ]]
+                [[ "$3" == --config && ( "$4" == /etc/sccache/node.toml || "$4" == */topology/node.toml || "$4" == */.node-preflight.*.toml ) ]]
                 [[ $(cat "$4") == 'fixture node' && ! -v TEST_INVALID_NODE ]]
                 echo 'submission=true worker=true' ;;
+            migrate-node-config)
+                [[ "$3" == --config && ! -v TEST_INVALID_NODE ]]
+                if [[ $(cat "$4") == 'legacy node identity' ]]; then
+                    printf 'fixture node\n'
+                fi
+                ;;
             migrate-scheduler-config)
                 [[ "$3" == --config ]]
                 if [[ -e "$(dirname "$(dirname "$(dirname "$4")")")/fail-config" ]]; then exit 1; fi
@@ -486,13 +492,29 @@ if TEST_INVALID_NODE=1 run_update > "$root/node-invalid.log" 2>&1; then exit 1; 
 [[ ! -e "$root/service-log" ]]
 cmp "$root/live" "$root/old-live"
 cmp "$root/state/release.json" "$root/old-state"
+# The exact candidate must transform the previous schema before cutover.
+printf 'legacy node identity\n' > /etc/sccache/node.toml
+cp -a /etc/sccache/node.toml "$root/old-node"
 result=$("$updater" --plan-only)
 [[ "$result" == *'dist_was_active=1'* ]]
+cmp /etc/sccache/node.toml "$root/old-node"
+# Force a failure after publication, so the rollback has to restore the
+# predecessor's identity configuration as well as binary and receipt.
+touch "$root/fail-state"
+if run_update > "$root/node-rollback.log" 2>&1; then exit 1; fi
+[[ ! -e "$root/fail-state" ]]
+cmp /etc/sccache/node.toml "$root/old-node"
+cmp "$root/live" "$root/old-live"
+cmp "$root/state/release.json" "$root/old-state"
+rm "$root/service-log"
+
 export TEST_NODE_SMOKE="$root/node-smoke"
 SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE=1 run_update > "$root/node-success.log" 2>&1
 [[ -f "$TEST_NODE_SMOKE" && -f "$root/services/sccache-local.service" && ! -e "$root/drain" ]]
 [[ $(cat "$root/service-log") == $'stop sccache-local.service\nstart sccache-local.service' ]]
 cmp /etc/sccache-dist/server.conf "$root/old-worker"
+[[ $(cat /etc/sccache/node.toml) == 'fixture node' ]]
+[[ $(stat -c '%a:%u:%g' /etc/sccache/node.toml) == $(stat -c '%a:%u:%g' "$root/old-node") ]]
 jq -e --arg sha "$sha" '.source_sha == $sha' "$root/state/release.json" >/dev/null
 unset TEST_NODE_SMOKE
 rm "$root/node-mode"
