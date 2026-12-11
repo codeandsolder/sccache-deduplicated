@@ -996,10 +996,7 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
 
 #[test]
 fn scheduler_incremental_metadata_uses_http_but_tree_leases_do_not() -> Result<()> {
-    use crate::build_runtime::{
-        IncrementalHead,
-        wire::{Ticket, TreeIngressReply, TreeIngressRequest},
-    };
+    use crate::build_runtime::wire::{Ticket, TreeIngressReply, TreeIngressRequest};
     with_native_service(|endpoint, _, _, _| {
         let transport = sccache_cluster_identity::ClusterHttpClient::new(
             &endpoint.scheduler_credential,
@@ -1030,23 +1027,45 @@ fn scheduler_incremental_metadata_uses_http_but_tree_leases_do_not() -> Result<(
                 .incremental
                 .context("missing incremental identity")?;
             let family = identity.family();
-            let successor = IncrementalHead {
-                incarnation: [0; 16],
-                tree: root.id()?,
-                generation: 1,
+            #[cfg(target_os = "linux")]
+            let (successor, head, notice, retired) = {
+                let snapshot = tempfile::tempdir()?;
+                std::fs::write(
+                    snapshot.path().join("query-cache"),
+                    b"incremental work product",
+                )?;
+                let store = &endpoint.worker_store;
+                let tree = store.capture_tree(snapshot.path())?;
+                let manifest = Arc::new(tree.manifest().clone());
+                let notice = store
+                    .publish_incremental(identity, store.begin_incremental()?, tree, Vec::new())?
+                    .context("missing publication notice")?;
+                (notice.successor, Some(manifest), Some(notice), true)
             };
+            #[cfg(not(target_os = "linux"))]
+            let (successor, head, notice, retired) = (
+                crate::build_runtime::IncrementalHead {
+                    incarnation: [0; 16],
+                    tree: root.id()?,
+                    generation: 1,
+                },
+                None,
+                None,
+                false,
+            );
+            let stamp = retired.then_some(successor);
             for (request, expected) in [
                 (
                     TreeIngressRequest::IncrementalHead(identity),
-                    TreeIngressReply::IncrementalHead(None),
+                    TreeIngressReply::IncrementalHead(head),
                 ),
                 (
                     TreeIngressRequest::IncrementalStamp(family),
-                    TreeIngressReply::IncrementalStamp(None),
+                    TreeIngressReply::IncrementalStamp(stamp),
                 ),
                 (
                     TreeIngressRequest::IncrementalAnnouncement,
-                    TreeIngressReply::IncrementalAnnouncement(None),
+                    TreeIngressReply::IncrementalAnnouncement(notice),
                 ),
                 (
                     TreeIngressRequest::IncrementalAnnounced { family, successor },
@@ -1057,7 +1076,7 @@ fn scheduler_incremental_metadata_uses_http_but_tree_leases_do_not() -> Result<(
                         family,
                         expected: successor,
                     },
-                    TreeIngressReply::IncrementalRetired(false),
+                    TreeIngressReply::IncrementalRetired(retired),
                 ),
             ] {
                 let body = codec().encode(&request)?;
@@ -1079,13 +1098,20 @@ fn scheduler_incremental_metadata_uses_http_but_tree_leases_do_not() -> Result<(
                     .await?;
                 assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
             }
+            #[cfg(target_os = "linux")]
+            {
+                assert!(endpoint.worker_store.incremental_announcement()?.is_none());
+                assert!(endpoint.worker_store.incremental_head(family)?.is_none());
+            }
+            // Use an active ticket so an accidental HTTP renewal or release
+            // would succeed at the service instead of failing on missing state.
+            let ticket = Ticket([42; 32]);
+            endpoint
+                .ingress
+                .offer(ticket, endpoint.client.current()?.id()?, root)?;
             for request in [
-                TreeIngressRequest::Renew {
-                    ticket: Ticket([0; 32]),
-                },
-                TreeIngressRequest::Release {
-                    ticket: Ticket([0; 32]),
-                },
+                TreeIngressRequest::Renew { ticket },
+                TreeIngressRequest::Release { ticket },
             ] {
                 let rejected = transport
                     .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
@@ -1094,6 +1120,7 @@ fn scheduler_incremental_metadata_uses_http_but_tree_leases_do_not() -> Result<(
                     .send()
                     .await?;
                 assert_eq!(rejected.status(), StatusCode::CONFLICT);
+                endpoint.ingress.refresh(ticket)?;
             }
             Ok(())
         })
