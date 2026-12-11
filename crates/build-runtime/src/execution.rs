@@ -1583,9 +1583,28 @@ impl LinkExecution<'_> {
             .map(|lease| (lease.id(), Arc::clone(lease)))
             .collect();
         let lease = self.store.resident_recipe(root, &inputs, check)?;
-        self.late
-            .borrow_mut()
-            .extend(self.build, Arc::clone(&lease), check)?;
+        {
+            #[cfg(all(
+                feature = "normalized-discovery",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            let _permit = self
+                .observation
+                .map(crate::discovery::runtime::ObservationSession::path_permit)
+                .transpose()?;
+            self.late
+                .borrow_mut()
+                .extend(self.build, Arc::clone(&lease), check)?;
+            #[cfg(all(
+                feature = "normalized-discovery",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            if let Some(session) = self.observation {
+                session.extend_root(lease.manifest())?;
+            }
+        }
         self.run_continuation(command, Some(lease), check)
     }
 
@@ -2008,6 +2027,7 @@ fn run_observed_attempt(
             .filter(|(_, view)| view.has_physical_root())
             .map(|(point, _)| point.clone()),
     );
+    let namespace = build.live_manifest_namespace()?;
     // Reserve room for the guard in addition to the traced evidence.
     let session = crate::discovery::runtime::ObservationSession::with_private_mounts(
         attempt
@@ -2016,6 +2036,7 @@ fn run_observed_attempt(
             .context("runtime receipt limit too small")?,
         private_mounts,
         Some(physical_directories),
+        Some(&namespace),
     )?;
     let guard = build
         .incremental

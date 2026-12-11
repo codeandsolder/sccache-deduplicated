@@ -738,6 +738,50 @@ impl StatBuffer {
         }
     }
 
+    #[cfg(feature = "mapping")]
+    fn logical_identity(
+        self,
+        pid: Pid,
+        identity: crate::runtime_receipt::overlay::LogicalIdentity,
+    ) -> Result<()> {
+        match self {
+            Self::Stat(base, mut bytes) => {
+                put(
+                    &mut bytes,
+                    offset_of!(libc::stat, st_dev),
+                    identity.device.to_ne_bytes(),
+                );
+                put(
+                    &mut bytes,
+                    offset_of!(libc::stat, st_ino),
+                    identity.inode.to_ne_bytes(),
+                );
+                write_bytes(pid, base, &bytes)
+            }
+            Self::Statx(base, mut bytes) => {
+                let mask = u32::from_ne_bytes(get(&bytes, offset_of!(libc::statx, stx_mask)));
+                put(
+                    &mut bytes,
+                    offset_of!(libc::statx, stx_dev_major),
+                    libc::major(identity.device).to_ne_bytes(),
+                );
+                put(
+                    &mut bytes,
+                    offset_of!(libc::statx, stx_dev_minor),
+                    libc::minor(identity.device).to_ne_bytes(),
+                );
+                if mask & libc::STATX_INO != 0 {
+                    put(
+                        &mut bytes,
+                        offset_of!(libc::statx, stx_ino),
+                        identity.inode.to_ne_bytes(),
+                    );
+                }
+                write_bytes(pid, base, &bytes)
+            }
+        }
+    }
+
     fn normalize(self, pid: Pid) -> Result<()> {
         match self {
             Self::Stat(base, original) => {

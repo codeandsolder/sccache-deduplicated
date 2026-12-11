@@ -68,6 +68,30 @@ pub trait CallerNamespace {
     fn children(&mut self, path: &BuildPath) -> Result<Vec<Vec<u8>>>;
 }
 
+impl<T: CallerNamespace + ?Sized> CallerNamespace for &mut T {
+    fn used(&mut self, path: &BuildPath, content: bool) {
+        (**self).used(path, content);
+    }
+    fn used_metadata(&mut self, path: &BuildPath) {
+        (**self).used_metadata(path);
+    }
+    fn negative_witnesses(&mut self, paths: &BTreeSet<BuildPath>) {
+        (**self).negative_witnesses(paths);
+    }
+    fn parent_step(&mut self, from: &BuildPath, to: &BuildPath) -> Result<()> {
+        (**self).parent_step(from, to)
+    }
+    fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+        (**self).discover(path)
+    }
+    fn member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+        (**self).member(path)
+    }
+    fn children(&mut self, path: &BuildPath) -> Result<Vec<Vec<u8>>> {
+        (**self).children(path)
+    }
+}
+
 /// Successful reconciliation either extends the closure or authorizes reuse
 /// of the exact root with these verified negative witnesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,8 +102,8 @@ pub enum Validation {
 
 struct Reconciliation<'a, C> {
     overlay: RuntimeOverlay<'a>,
-    mount_points: &'a BTreeSet<BuildPath>,
-    caller: &'a mut C,
+    mount_points: BTreeSet<BuildPath>,
+    caller: C,
     discovered: BTreeMap<BuildPath, CallerEntry>,
     members: &'a BTreeSet<BuildPath>,
     discovered_members: BTreeMap<BuildPath, CallerEntry>,
@@ -93,15 +117,29 @@ struct Reconciliation<'a, C> {
 impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
     fn new(
         namespace: &'a ManifestNamespace<'a>,
-        caller: &'a mut C,
+        caller: C,
         private_mounts: &'a BTreeMap<BuildPath, crate::TreeManifest>,
         members: &'a BTreeSet<BuildPath>,
     ) -> Result<Self> {
         let mut overlay = RuntimeOverlay::new(namespace);
         overlay.mount_private(private_mounts)?;
-        Ok(Self {
+        Ok(Self::from_overlay(
             overlay,
-            mount_points: namespace.mount_points(),
+            namespace.mount_points().clone(),
+            caller,
+            members,
+        ))
+    }
+
+    fn from_overlay(
+        overlay: RuntimeOverlay<'a>,
+        mount_points: BTreeSet<BuildPath>,
+        caller: C,
+        members: &'a BTreeSet<BuildPath>,
+    ) -> Self {
+        Self {
+            overlay,
+            mount_points,
             caller,
             discovered: BTreeMap::new(),
             members,
@@ -111,7 +149,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             observed_directories: BTreeMap::new(),
             extended: false,
             executed_images: Vec::new(),
-        })
+        }
     }
 
     fn replay<'b>(
@@ -463,10 +501,11 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         kind: &LookupKind,
         outcome: &LookupOutcome,
     ) -> Result<()> {
+        let mount_points = self.mount_points.clone();
         let mut policy = lookup_policy(kind)?;
         if matches!(kind, LookupKind::Open { resolve, .. } if resolve & libc::RESOLVE_NO_XDEV != 0)
         {
-            policy.mount_points = Some(self.mount_points);
+            policy.mount_points = Some(&mount_points);
         }
         let creation =
             matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0);
@@ -527,7 +566,11 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
                         {
                             // An allocation whose descriptor was already closed
                             // cannot participate in any later descriptor operation.
-                            opened.map_or(object, RuntimeOverlay::unnamed_file)
+                            if opened.is_some() {
+                                self.overlay.unnamed_file(Some(path))
+                            } else {
+                                object
+                            }
                         } else {
                             object
                         }
@@ -769,9 +812,10 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
 
     fn observe(&mut self, observation: &RuntimeObservation) -> Result<()> {
         match observation {
-            RuntimeObservation::AnonymousFile { opened } => self
-                .overlay
-                .remember_descriptor(*opened, RuntimeOverlay::unnamed_file(*opened)),
+            RuntimeObservation::AnonymousFile { opened } => {
+                let node = self.overlay.unnamed_file(None);
+                self.overlay.remember_descriptor(*opened, node)
+            }
             RuntimeObservation::Lookup {
                 path,
                 kind,
@@ -1062,6 +1106,157 @@ pub fn reconcile<'a>(
     Ok(Validation::Verified(absence_identity(&replay.absence)?))
 }
 
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct AdmittedOnly;
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl CallerNamespace for AdmittedOnly {
+    fn discover(&mut self, _: &BuildPath) -> Result<CallerEntry> {
+        Ok(CallerEntry::Private)
+    }
+
+    fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+/// Apply each completed topology operation once on the worker. The origin
+/// still independently reconciles the receipt; this replay only provides
+/// the same semantic inode identities to the compiler's syscall ABI.
+pub(crate) struct LiveReplay(Reconciliation<'static, AdmittedOnly>);
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl LiveReplay {
+    pub(crate) fn new(
+        namespace: &ManifestNamespace<'_>,
+        private_mounts: &BTreeMap<BuildPath, crate::TreeManifest>,
+    ) -> Result<Self> {
+        static NO_MEMBERS: BTreeSet<BuildPath> = BTreeSet::new();
+        Ok(Self(Reconciliation::from_overlay(
+            RuntimeOverlay::owned(namespace.clone().into_owned(), private_mounts.clone())?,
+            namespace.mount_points().clone(),
+            AdmittedOnly,
+            &NO_MEMBERS,
+        )))
+    }
+
+    pub(crate) fn extend_root(&mut self, next: &crate::TreeManifest) -> Result<()> {
+        self.0.overlay.extend_root(next)
+    }
+
+    pub(crate) fn record(&mut self, observation: &RuntimeObservation) -> Result<()> {
+        // Read-only operations cannot affect inode topology. Reserved
+        // blocking opens are handled by the observer before reaching here.
+        if matches!(
+            observation,
+            RuntimeObservation::Executed { .. }
+                | RuntimeObservation::AnonymousFile { .. }
+                | RuntimeObservation::Mutation {
+                    outcome: LookupOutcome::Success { .. },
+                    ..
+                }
+                | RuntimeObservation::Lookup {
+                    kind: LookupKind::Open { .. },
+                    outcome: LookupOutcome::Success { .. },
+                    ..
+                }
+        ) {
+            self.0.observe(observation)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn descriptor_identity(
+        &self,
+        opened: u64,
+    ) -> Result<Option<super::overlay::LogicalIdentity>> {
+        self.0
+            .overlay
+            .logical_identity(self.0.overlay.descriptor(opened)?)
+    }
+
+    pub(crate) fn lookup_identity(
+        &mut self,
+        operand: &ObservedPath,
+        kind: &LookupKind,
+        entries: &BTreeMap<BuildPath, PathKind>,
+    ) -> Result<Option<super::overlay::LogicalIdentity>> {
+        self.0.overlay.kernel_entries(entries);
+        let result = (|| {
+            let NamespaceLookup::Present { object, .. } =
+                self.0.overlay.resolve(operand, lookup_policy(kind)?)?
+            else {
+                anyhow::bail!("successful metadata lookup has no admitted inode: {operand:?}");
+            };
+            self.0.overlay.logical_identity(&object)
+        })();
+        self.0.overlay.kernel_entries(&BTreeMap::new());
+        result
+    }
+
+    pub(crate) fn directory_identities(
+        &mut self,
+        operand: &ObservedPath,
+        names: &[DirectoryEntry],
+        entries: &BTreeMap<BuildPath, PathKind>,
+    ) -> Result<Vec<Option<u64>>> {
+        self.0.overlay.kernel_entries(entries);
+        let result = (|| {
+            let NamespaceLookup::Present { path, object } = self
+                .0
+                .overlay
+                .resolve(operand, ResolutionPolicy::ordinary(true))?
+            else {
+                anyhow::bail!("successful directory lookup has no admitted inode");
+            };
+            ensure!(
+                object.kind.is_directory(),
+                "directory metadata for a non-directory"
+            );
+            if super::kernel::mounted(&path) {
+                return Ok(vec![None; names.len()]);
+            }
+            names
+                .iter()
+                .map(|name| {
+                    let target = match name.name.as_slice() {
+                        b"." => path.clone(),
+                        b".." => super::namespace::parent(&path)?,
+                        name => child(&path, name)?,
+                    };
+                    let PathState::Present(node) = self.0.overlay.entry(&target)? else {
+                        anyhow::bail!("directory entry has no admitted inode: {target:?}");
+                    };
+                    Ok(self
+                        .0
+                        .overlay
+                        .logical_identity(&node)?
+                        .map(|identity| identity.inode))
+                })
+                .collect()
+        })();
+        self.0.overlay.kernel_entries(&BTreeMap::new());
+        result
+    }
+}
+
 /// Replay the completed prefix against the worker's own admitted root.
 /// No caller discovery occurs here: the origin still has to reconcile
 /// the complete receipt before it can authorize reuse or publication.
@@ -1076,16 +1271,6 @@ pub(crate) fn shadowed_link_operands<'a>(
     observations: impl IntoIterator<Item = &'a RuntimeObservation>,
     missing: impl IntoIterator<Item = &'a ObservedPath>,
 ) -> Result<BTreeSet<ObservedPath>> {
-    struct AdmittedOnly;
-    impl CallerNamespace for AdmittedOnly {
-        fn discover(&mut self, _: &BuildPath) -> Result<CallerEntry> {
-            Ok(CallerEntry::Private)
-        }
-
-        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
-            Ok(Vec::new())
-        }
-    }
     let members = BTreeSet::new();
     let mut caller = AdmittedOnly;
     let mut replay = Reconciliation::new(namespace, &mut caller, private_mounts, &members)?;

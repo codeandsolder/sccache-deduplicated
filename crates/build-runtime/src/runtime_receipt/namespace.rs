@@ -136,9 +136,10 @@ impl ResolutionPolicy<'_> {
 ///
 /// Manifests must already be verified. Generated writable entries and
 /// sandbox pseudo-filesystems are separate from this immutable baseline.
+#[derive(Clone)]
 pub struct ManifestNamespace<'a> {
-    root: &'a TreeManifest,
-    mounts: BTreeMap<BuildPath, &'a TreeManifest>,
+    root: Cow<'a, TreeManifest>,
+    mounts: BTreeMap<BuildPath, Cow<'a, TreeManifest>>,
     mount_points: BTreeSet<BuildPath>,
 }
 
@@ -188,8 +189,11 @@ impl<'a> ManifestNamespace<'a> {
             mount_points.insert(BuildPath::new(point.to_vec())?);
         }
         Ok(Self {
-            root,
-            mounts,
+            root: Cow::Borrowed(root),
+            mounts: mounts
+                .into_iter()
+                .map(|(path, tree)| (path, Cow::Borrowed(tree)))
+                .collect(),
             mount_points,
         })
     }
@@ -296,32 +300,90 @@ impl<'a> ManifestNamespace<'a> {
         &self.mount_points
     }
 
-    fn location(&self, path: &BuildPath) -> (&'a TreeManifest, usize) {
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn into_owned(self) -> ManifestNamespace<'static> {
+        ManifestNamespace {
+            root: Cow::Owned(self.root.into_owned()),
+            mounts: self
+                .mounts
+                .into_iter()
+                .map(|(path, tree)| (path, Cow::Owned(tree.into_owned())))
+                .collect(),
+            mount_points: self.mount_points,
+        }
+    }
+
+    /// The late-input installer has already verified the append-only root.
+    /// Keep synthetic initial entries (such as lowered response files).
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn extend_root(&mut self, next: &TreeManifest) -> Result<()> {
+        let root = self.root.to_mut();
+        ensure!(root.root == next.root, "late root metadata changed");
+        for (path, entry) in &next.entries {
+            if let Some(previous) = root.entries.get(path) {
+                ensure!(
+                    previous == entry,
+                    "late root replaces logical input {path:?}"
+                );
+            } else {
+                root.entries.insert(path.clone(), entry.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Logical backing tree of a coordinate, independent of additional
+    /// writable bindings of that tree.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "mapping",
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn filesystem_root(&self, path: &BuildPath) -> &[u8] {
+        self.mounts
+            .keys()
+            .find(|point| path.within(point.as_bytes()))
+            .map_or(b"/", BuildPath::as_bytes)
+    }
+
+    fn location(&self, path: &BuildPath) -> (&TreeManifest, usize) {
         self.mounts
             .iter()
             .find(|(point, _)| path.within(point.as_bytes()))
-            .map_or((self.root, 0), |(point, tree)| {
-                (*tree, point.as_bytes().len())
+            .map_or((self.root.as_ref(), 0), |(point, tree)| {
+                (tree.as_ref(), point.as_bytes().len())
             })
     }
 
-    pub(super) fn object_at(&self, path: &BuildPath) -> Result<Option<ManifestObject<'a>>> {
+    pub(super) fn object_at(&self, path: &BuildPath) -> Result<Option<ManifestObject<'_>>> {
         Ok(self.object_identity_at(path)?.map(|(object, _)| object))
     }
 
     pub(super) fn object_identity_at(
         &self,
         path: &BuildPath,
-    ) -> Result<Option<(ManifestObject<'a>, BuildPath)>> {
+    ) -> Result<Option<(ManifestObject<'_>, BuildPath)>> {
         let (tree, offset) = self.location(path);
         Self::object_identity_in_tree(tree, path, offset)
     }
 
-    pub(super) fn object_identity_in_tree(
-        tree: &'a TreeManifest,
+    pub(super) fn object_identity_in_tree<'b>(
+        tree: &'b TreeManifest,
         path: &BuildPath,
         offset: usize,
-    ) -> Result<Option<(ManifestObject<'a>, BuildPath)>> {
+    ) -> Result<Option<(ManifestObject<'b>, BuildPath)>> {
         let suffix = &path.as_bytes()[offset..];
         if suffix.is_empty() || suffix == b"/" {
             return Ok(Some((ManifestObject::Directory(tree.root), path.clone())));
@@ -355,7 +417,7 @@ impl<'a> ManifestNamespace<'a> {
     ///
     /// # Errors
     /// An admitted manifest violates its tree contract.
-    pub fn resolve(&self, path: &ObservedPath, follow_final: bool) -> Result<ManifestLookup<'a>> {
+    pub fn resolve(&self, path: &ObservedPath, follow_final: bool) -> Result<ManifestLookup<'_>> {
         resolve_path(path, ResolutionPolicy::ordinary(follow_final), |path| {
             self.object_at(path)
         })
@@ -388,7 +450,7 @@ impl<'a> ManifestNamespace<'a> {
     ///
     /// # Errors
     /// Path is absent, not a directory, or the tree is invalid.
-    pub fn children(&self, directory: &BuildPath) -> Result<Vec<(Vec<u8>, ManifestObject<'a>)>> {
+    pub fn children(&self, directory: &BuildPath) -> Result<Vec<(Vec<u8>, ManifestObject<'_>)>> {
         ensure!(
             self.object_at(directory)?
                 .is_some_and(ManifestObject::is_directory),

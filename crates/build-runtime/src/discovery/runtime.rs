@@ -15,7 +15,10 @@ use crate::{
     BuildPath, Checkpoint,
     runtime_receipt::{
         DirectoryCursor, DirectoryEntry, LookupKind, LookupOutcome, MutationKind, ObservedPath,
-        RuntimeObservation, RuntimeReceipt, overlay::PathKind,
+        RuntimeObservation, RuntimeReceipt,
+        namespace::ManifestNamespace,
+        overlay::{LogicalIdentity, PathKind},
+        validation::LiveReplay,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -159,7 +162,7 @@ impl DirectoryCall {
         }
     }
 
-    fn prepare(&mut self, receipt: &Receipt, pid: Pid, path: &Path) -> Result<()> {
+    fn prepare(&mut self, receipt: &Receipt<'_>, pid: Pid, path: &Path) -> Result<()> {
         let path = BuildPath::new(path.as_os_str().as_bytes().to_vec())?;
         let mut data = receipt
             .shared
@@ -186,13 +189,13 @@ impl DirectoryCall {
 
     fn observe(
         self,
-        receipt: &Receipt,
+        receipt: &Receipt<'_>,
         pid: Pid,
         path: ObservedPath,
         result: i64,
         kernel_entries: BTreeMap<BuildPath, PathKind>,
     ) -> Result<()> {
-        let (start, result, bytes) = if let Some(read) = self.canonical {
+        let (start, result, mut bytes) = if let Some(read) = self.canonical {
             read.complete(pid, self.buffer, self.format)?
         } else if result < 0 {
             (0, result, Vec::new())
@@ -212,6 +215,16 @@ impl DirectoryCall {
             }
         } else {
             let (entries, next) = directory_entries(&bytes, self.format, start)?;
+            if !bytes.is_empty() {
+                receipt.normalize_directory(
+                    pid,
+                    self.buffer,
+                    &path,
+                    &entries,
+                    &kernel_entries,
+                    &mut bytes,
+                )?;
+            }
             RuntimeObservation::Directory {
                 path,
                 entries,
@@ -519,7 +532,7 @@ fn process_aliases(pid: Pid) -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 fn topology_entry(
-    receipt: &Receipt,
+    receipt: &Receipt<'_>,
     root: &impl std::os::fd::AsFd,
     logical: &BuildPath,
 ) -> Result<Option<PathKind>> {
@@ -581,7 +594,7 @@ fn topology_entry(
 }
 
 fn kernel_entries(
-    receipt: &Receipt,
+    receipt: &Receipt<'_>,
     pid: Pid,
     path: &Path,
     kind: &LookupKind,
@@ -632,7 +645,7 @@ fn kernel_entries(
 }
 
 fn mutation_kernel_entries(
-    receipt: &Receipt,
+    receipt: &Receipt<'_>,
     pid: Pid,
     path: &Path,
     follow: bool,
@@ -693,7 +706,7 @@ fn descriptor_link_operand(
 }
 
 fn prepare_directory_call(
-    receipt: &Receipt,
+    receipt: &Receipt<'_>,
     pid: Pid,
     args: &SyscallArguments,
     path: &Result<Option<PathBuf>>,
@@ -750,7 +763,12 @@ fn descriptor_only(pid: Pid, operation: Operation, kind: &CallKind) -> bool {
     }
 }
 
-pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
+pub(super) fn pending(
+    receipt: &Receipt<'_>,
+    pid: Pid,
+    number: u64,
+    raw: [u64; 6],
+) -> Result<Pending> {
     let args = SyscallArguments(raw);
     let number = libc::c_long::try_from(number)?;
     let (operation, mut path, flags, mut kind) = Operation::decode(number.cast_unsigned(), raw)
@@ -932,7 +950,7 @@ fn blocking_type(file: &File, flags: u64) -> Result<bool> {
 }
 
 fn blocking_path(
-    receipt: &Receipt,
+    receipt: &Receipt<'_>,
     root: &impl std::os::fd::AsFd,
     path: &Path,
     call: &Call,
@@ -966,7 +984,7 @@ fn blocking_path(
 
 /// A potentially blocking IPC open must not prevent a sibling from
 /// opening its other end. Ordinary named file operations remain ordered.
-fn blocking_open(receipt: &Receipt, pid: Pid, pending: &Pending) -> Result<OpenBlocking> {
+fn blocking_open(receipt: &Receipt<'_>, pid: Pid, pending: &Pending) -> Result<OpenBlocking> {
     let Some(flags) = pending.flags.as_ref().ok().copied().flatten() else {
         return Ok(OpenBlocking::No);
     };
@@ -1086,7 +1104,9 @@ pub struct ObservationSession {
 
 struct ReceiptData {
     observations: Vec<Option<RuntimeObservation>>,
-    private_mounts: std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
+    private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
+    live: Option<LiveReplay>,
+    directory_identities: BTreeMap<(u64, u64), LogicalIdentity>,
     remaining: u64,
     descriptors: BTreeMap<(u64, u64), u64>,
     next_descriptor: u64,
@@ -1100,7 +1120,7 @@ impl ObservationSession {
     /// # Errors
     /// The budget cannot contain even the receipt vector length.
     pub fn new(limit: u64) -> Result<Self> {
-        Self::with_private_mounts(limit, std::collections::BTreeMap::new(), None)
+        Self::with_private_mounts(limit, BTreeMap::new(), None, None)
     }
 
     /// Start a bounded receipt with the worker's initial private topology.
@@ -1109,8 +1129,9 @@ impl ObservationSession {
     /// The mount metadata does not fit within the receipt budget.
     pub fn with_private_mounts(
         limit: u64,
-        private_mounts: std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
+        private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
         mut physical_directories: Option<BTreeSet<BuildPath>>,
+        namespace: Option<&ManifestNamespace<'_>>,
     ) -> Result<Self> {
         if let Some(physical) = &mut physical_directories {
             physical.extend(private_mounts.keys().cloned());
@@ -1120,7 +1141,11 @@ impl ObservationSession {
             gate: Arc::default(),
             shared: Arc::new(Mutex::new(ReceiptData {
                 observations: Vec::new(),
+                live: namespace
+                    .map(|namespace| LiveReplay::new(namespace, &private_mounts))
+                    .transpose()?,
                 private_mounts,
+                directory_identities: BTreeMap::new(),
                 descriptors: BTreeMap::new(),
                 next_descriptor: 0,
                 physical_directories,
@@ -1131,6 +1156,19 @@ impl ObservationSession {
                     .context("runtime receipt limit too small")?,
             })),
         })
+    }
+
+    /// Update the admitted topology under the same pathname permit as the
+    /// late-input installation.
+    pub(crate) fn extend_root(&self, next: &crate::TreeManifest) -> Result<()> {
+        let mut data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
+        if let Some(live) = &mut data.live {
+            live.extend_root(next)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn path_permit(&self) -> Result<PathPermit> {
@@ -1208,7 +1246,7 @@ impl ObservationSession {
         let receipt = RuntimeReceipt {
             incremental_guard: None,
             observations: data.observations.into_iter().flatten().collect(),
-            private_mounts: data.private_mounts,
+            private_mounts: data.private_mounts.clone(),
         };
         receipt.validate()?;
         Ok(receipt)
@@ -1286,6 +1324,11 @@ impl Receipt {
             .remaining
             .checked_sub(size)
             .context("runtime dependency receipt exceeds budget")?;
+        if slot.is_none()
+            && let Some(live) = &mut data.live
+        {
+            live.record(&observation)?;
+        }
         if let Some(slot) = slot {
             let entry = data
                 .observations
@@ -1356,6 +1399,32 @@ impl Receipt {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        if metadata.is_dir() {
+            if let Some(path) = descriptor_path(pid, i32::try_from(fd)?)?
+                && !crate::runtime_receipt::kernel::mounted(&BuildPath::new(
+                    path.as_os_str().as_bytes().to_vec(),
+                )?)
+            {
+                let mut data = self
+                    .shared
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+                if let Some(live) = &mut data.live
+                    && let Some(identity) = live.lookup_identity(
+                        &path_bytes(&path)?,
+                        &LookupKind::Metadata {
+                            flags: 0,
+                            mask: u64::MAX,
+                        },
+                        &BTreeMap::new(),
+                    )?
+                {
+                    data.directory_identities
+                        .insert((metadata.dev(), metadata.ino()), identity);
+                }
+            }
+            return Ok(None);
+        }
         if !metadata.is_file() && !metadata.file_type().is_symlink() {
             return Ok(None);
         }
@@ -1498,6 +1567,120 @@ impl Receipt {
         Ok(())
     }
 
+    fn normalize_metadata(&self, pid: Pid, pending: &Pending, call: &Call) -> Result<()> {
+        let Operation::Metadata { result, .. } = pending.operation else {
+            return Ok(());
+        };
+        let CallKind::Lookup(kind @ LookupKind::Metadata { .. }) = &call.kind else {
+            return Ok(());
+        };
+        let mut data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        if data.live.is_none() {
+            return Ok(());
+        }
+        let buffer = result.read(pid)?;
+        let identity = if call.descriptor_only {
+            let fd = match pending.operation.path() {
+                PathArgument::Descriptor(fd) => fd,
+                PathArgument::Name { dir, .. } => dir,
+            };
+            let physical = if fd == libc::AT_FDCWD {
+                format!("/proc/{pid}/cwd")
+            } else {
+                format!("/proc/{pid}/fd/{fd}")
+            };
+            let metadata = fs::metadata(physical)?;
+            let key = (metadata.dev(), metadata.ino());
+            if let Some(opened) = data.descriptors.get(&key).copied() {
+                data.live
+                    .as_ref()
+                    .context("missing live namespace")?
+                    .descriptor_identity(opened)?
+            } else if let Some(identity) = data.directory_identities.get(&key) {
+                Some(*identity)
+            } else if fd == libc::AT_FDCWD {
+                let operand = pending
+                    .path
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))?
+                    .as_deref()
+                    .context("missing runtime cwd")?;
+                data.live
+                    .as_mut()
+                    .context("missing live namespace")?
+                    .lookup_identity(&path_bytes(operand)?, kind, &BTreeMap::new())?
+            } else {
+                // Inherited descriptors are execution resources, not names
+                // in the admitted input tree. Do not follow worker paths.
+                None
+            }
+        } else {
+            let operand = pending
+                .path
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?
+                .as_deref()
+                .context("missing metadata operand")?;
+            let aliases = call
+                .kernel_entries
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            data.live
+                .as_mut()
+                .context("missing live namespace")?
+                .lookup_identity(&path_bytes(operand)?, kind, aliases)?
+        };
+        drop(data);
+        if let Some(identity) = identity {
+            buffer.logical_identity(pid, identity)?;
+        }
+        Ok(())
+    }
+
+    fn normalize_directory(
+        &self,
+        pid: Pid,
+        address: usize,
+        path: &ObservedPath,
+        entries: &[DirectoryEntry],
+        aliases: &BTreeMap<BuildPath, PathKind>,
+        bytes: &mut [u8],
+    ) -> Result<()> {
+        let mut data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
+        let Some(live) = &mut data.live else {
+            return Ok(());
+        };
+        let identities = live.directory_identities(path, entries, aliases)?;
+        drop(data);
+        let mut remaining = &mut *bytes;
+        for identity in identities {
+            let length = usize::from(u16::from_ne_bytes(
+                remaining
+                    .get(16..18)
+                    .context("truncated directory record")?
+                    .try_into()?,
+            ));
+            ensure!(
+                length >= 19 && length <= remaining.len(),
+                "invalid directory record length"
+            );
+            if let Some(ino) = identity {
+                remaining[..8].copy_from_slice(&ino.to_ne_bytes());
+            }
+            remaining = &mut remaining[length..];
+        }
+        ensure!(remaining.is_empty(), "directory identity count mismatch");
+        // Both actual and synthesized directory records pass through this
+        // one numeric identity rewrite before the tracee can consume them.
+        super::write_bytes(pid, address, bytes)
+    }
+
     pub(super) fn syscall(
         &self,
         pid: Pid,
@@ -1509,6 +1692,9 @@ impl Receipt {
             .runtime
             .take()
             .context("missing runtime syscall entry")?;
+        if !failed {
+            self.normalize_metadata(pid, &pending, &call)?;
+        }
         if call.descriptor_only || matches!(call.kind, CallKind::DirectorySeek(None)) {
             return Ok(());
         }
@@ -1687,7 +1873,7 @@ pub fn filter_file(private: &Path) -> Result<File> {
 fn observe_on_tracer(
     mut command: Command,
     monitor: &QueryMonitor,
-    session: &ObservationSession,
+    session: &ObservationSession<'_>,
 ) -> Result<ExitStatus> {
     let receipt = Receipt::new(session);
     // SAFETY: only PTRACE_TRACEME is called before launcher exec. The
@@ -1728,7 +1914,7 @@ fn observe_on_tracer(
 /// Setup, tracing, incomplete receipt, cancellation, or receipt budget failure.
 pub fn observe_command(
     command: Command,
-    session: &ObservationSession,
+    session: &ObservationSession<'_>,
     check: &mut Checkpoint<'_>,
 ) -> Result<ExitStatus> {
     check()?;

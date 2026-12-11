@@ -113,10 +113,11 @@ impl PathKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Inode {
     Immutable(BuildPath),
-    Generated(usize),
+    Generated {
+        birth: Option<BuildPath>,
+        generation: usize,
+    },
     KernelDescriptor(Vec<u8>),
-    #[cfg(all(target_os = "linux", feature = "mapping"))]
-    Unnamed(u64),
     #[cfg(target_os = "linux")]
     DescriptorAlias {
         path: BuildPath,
@@ -133,6 +134,34 @@ pub struct RuntimeNode {
     inode: Inode,
     // The procfs descriptor spelling is not an ordinary namespace path.
     descriptor_spelling: Option<Vec<u8>>,
+}
+
+/// The numbers visible to the compiler, never raw worker-local routing
+/// keys. The full 64-bit device value is encoded using Linux dev_t.
+#[cfg(all(
+    target_os = "linux",
+    feature = "mapping",
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LogicalIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "mapping",
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn digest_number(digest: blake3::Hasher) -> u64 {
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&digest.finalize().as_bytes()[..8]);
+    u64::from_le_bytes(bytes)
 }
 
 impl RuntimeNode {
@@ -240,9 +269,11 @@ enum Change {
 /// Ordered, lazy namespace replay. Directory moves rebase lookups, not
 /// inventories; a compiler moving a large directory does not walk its tree.
 pub struct RuntimeOverlay<'a> {
-    baseline: &'a ManifestNamespace<'a>,
+    baseline: ManifestNamespace<'a>,
     changes: Vec<Change>,
-    private_mounts: Option<&'a std::collections::BTreeMap<BuildPath, crate::TreeManifest>>,
+    next_allocation: usize,
+    private_mounts:
+        Option<std::borrow::Cow<'a, std::collections::BTreeMap<BuildPath, crate::TreeManifest>>>,
     #[cfg(target_os = "linux")]
     descriptors: BTreeMap<u64, RuntimeNode>,
     #[cfg(target_os = "linux")]
@@ -251,10 +282,15 @@ pub struct RuntimeOverlay<'a> {
 
 impl<'a> RuntimeOverlay<'a> {
     #[must_use = "overlay must be used for runtime path resolution"]
-    pub const fn new(baseline: &'a ManifestNamespace<'a>) -> Self {
+    pub fn new(baseline: &ManifestNamespace<'a>) -> Self {
+        Self::from_namespace(baseline.clone())
+    }
+
+    fn from_namespace(baseline: ManifestNamespace<'a>) -> Self {
         Self {
             baseline,
             changes: Vec::new(),
+            next_allocation: 0,
             private_mounts: None,
             #[cfg(target_os = "linux")]
             descriptors: BTreeMap::new(),
@@ -276,6 +312,14 @@ impl<'a> RuntimeOverlay<'a> {
         &mut self,
         mounts: &'a std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
     ) -> Result<()> {
+        self.mount_private_cow(std::borrow::Cow::Borrowed(mounts))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    fn mount_private_cow(
+        &mut self,
+        mounts: std::borrow::Cow<'a, BTreeMap<BuildPath, crate::TreeManifest>>,
+    ) -> Result<()> {
         for path in mounts.keys() {
             ensure!(
                 self.baseline.object_at(path)?.is_none(),
@@ -290,6 +334,84 @@ impl<'a> RuntimeOverlay<'a> {
         }
         self.private_mounts = Some(mounts);
         Ok(())
+    }
+
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn owned(
+        namespace: ManifestNamespace<'static>,
+        mounts: BTreeMap<BuildPath, crate::TreeManifest>,
+    ) -> Result<RuntimeOverlay<'static>> {
+        let mut overlay = RuntimeOverlay::from_namespace(namespace);
+        overlay.mount_private_cow(std::borrow::Cow::Owned(mounts))?;
+        Ok(overlay)
+    }
+
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn extend_root(&mut self, next: &crate::TreeManifest) -> Result<()> {
+        self.baseline.extend_root(next)
+    }
+
+    /// Compiler-visible identity of an ordinary admitted or generated
+    /// inode. The mount point used for a particular lookup is deliberately
+    /// separate from its backing group: a writable binding can preserve a
+    /// hardlink group shared with its read-only backing view.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "mapping",
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn logical_identity(&self, node: &RuntimeNode) -> Result<Option<LogicalIdentity>> {
+        let (birth, generation) = match &node.inode {
+            Inode::Immutable(path) => (Some(path), None),
+            Inode::Generated { birth, generation } => (birth.as_ref(), Some(*generation)),
+            Inode::KernelDescriptor(_) | Inode::DescriptorAlias { .. } => return Ok(None),
+        };
+        if birth.is_some_and(super::kernel::mounted) {
+            // Kernel-owned proc/dev objects have a separate contract.
+            return Ok(None);
+        }
+        let group = birth.map(|path| {
+            self.private_mounts
+                .as_deref()
+                .and_then(|mounts| mounts.keys().find(|point| path.within(point.as_bytes())))
+                .map_or_else(|| self.baseline.filesystem_root(path), BuildPath::as_bytes)
+        });
+        let mut dev = blake3::Hasher::new_derive_key("sccache logical filesystem device v1");
+        if let Some(group) = group {
+            dev.update(b"tree");
+            dev.update(group);
+        } else {
+            dev.update(b"anonymous");
+        }
+        let device = digest_number(dev);
+        let mut ino = blake3::Hasher::new_derive_key("sccache logical filesystem inode v1");
+        if let Some(generation) = generation {
+            ino.update(b"allocated");
+            ino.update(&u64::try_from(generation)?.to_le_bytes());
+        } else {
+            ino.update(b"admitted");
+        }
+        if generation.is_none()
+            && let Some(path) = birth
+        {
+            ino.update(path.as_bytes());
+        }
+        Ok(Some(LogicalIdentity {
+            device: device.max(1),
+            inode: digest_number(ino).max(2),
+        }))
     }
 
     /// Inspect a canonical name after all preceding runtime mutations.
@@ -357,7 +479,7 @@ impl<'a> RuntimeOverlay<'a> {
                 descriptor_spelling: None,
             }));
         }
-        if let Some((point, tree)) = self.private_mounts.and_then(|mounts| {
+        if let Some((point, tree)) = self.private_mounts.as_deref().and_then(|mounts| {
             mounts
                 .iter()
                 .find(|(point, _)| path.within(point.as_bytes()))
@@ -448,7 +570,7 @@ impl<'a> RuntimeOverlay<'a> {
     }
 
     fn initial_children(&self, directory: &BuildPath) -> Result<BTreeSet<Vec<u8>>> {
-        if let Some((point, tree)) = self.private_mounts.and_then(|mounts| {
+        if let Some((point, tree)) = self.private_mounts.as_deref().and_then(|mounts| {
             mounts
                 .iter()
                 .find(|(point, _)| directory.within(point.as_bytes()))
@@ -472,7 +594,7 @@ impl<'a> RuntimeOverlay<'a> {
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        if let Some(mounts) = self.private_mounts {
+        if let Some(mounts) = self.private_mounts.as_deref() {
             for point in mounts.keys() {
                 immediate_name(directory, point, &mut names)?;
             }
@@ -497,25 +619,29 @@ impl<'a> RuntimeOverlay<'a> {
         })
     }
 
-    /// Install a new execution-created inode at its actual canonical name.
-    pub fn create(&mut self, path: BuildPath, kind: PathKind) {
-        let node = RuntimeNode {
+    // Allocate only on successful creation, not on opens, descriptor
+    // duplication, renames or hardlinks. An anonymous inode gets the same
+    // generation discipline as a named inode, without using fd numbers.
+    fn allocate(&mut self, birth: Option<BuildPath>, kind: PathKind) -> RuntimeNode {
+        let generation = self.next_allocation;
+        self.next_allocation += 1;
+        RuntimeNode {
             origin: None,
             kind,
-            inode: Inode::Generated(self.changes.len()),
+            inode: Inode::Generated { birth, generation },
             descriptor_spelling: None,
-        };
+        }
+    }
+
+    /// Install a new execution-created inode at its actual canonical name.
+    pub fn create(&mut self, path: BuildPath, kind: PathKind) {
+        let node = self.allocate(Some(path.clone()), kind);
         self.changes.push(Change::Create { path, node });
     }
 
     #[cfg(all(target_os = "linux", feature = "mapping"))]
-    pub(super) const fn unnamed_file(opened: u64) -> RuntimeNode {
-        RuntimeNode {
-            origin: None,
-            kind: PathKind::File,
-            inode: Inode::Unnamed(opened),
-            descriptor_spelling: None,
-        }
+    pub(super) fn unnamed_file(&mut self, birth: Option<BuildPath>) -> RuntimeNode {
+        self.allocate(birth, PathKind::File)
     }
 
     #[cfg(all(target_os = "linux", feature = "mapping"))]
