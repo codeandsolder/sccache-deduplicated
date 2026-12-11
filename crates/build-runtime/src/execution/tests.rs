@@ -213,6 +213,7 @@ fn shell_output_fixture(
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
+        source_driver: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
@@ -712,6 +713,7 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
+        source_driver: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
@@ -942,6 +944,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
+        source_driver: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
@@ -1005,6 +1008,7 @@ fn generated_identity_spec() -> Result<ExecutionSpec> {
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
+        source_driver: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: Some(CompilerResultIdentity {
             semantic: ContentId::of(b"compiler"),
@@ -2488,6 +2492,97 @@ async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
     Ok(())
 }
 
+// The compiler's own codegen-unit decisions establish actual work-product
+// reuse, rather than merely showing that a seed was mounted. The diagnostic
+// flags are qualification-only; they never alter a production command.
+#[tokio::test]
+#[ignore = "requires nightly Rust, Linux Bubblewrap and ldd"]
+async fn incremental_rustc_reuses_unchanged_codegen_units_after_edit() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let source = temp.path().join("source");
+    fs::create_dir(&source)?;
+    fs::write(
+        source.join("source.rs"),
+        b"#![no_std]\npub mod changed;\npub mod stable;\n",
+    )?;
+    fs::write(
+        source.join("stable.rs"),
+        b"#[inline(never)] pub fn stable() -> u32 { 17 }\n",
+    )?;
+    let (mut spec, policy) = incremental_rustc_fixture(
+        temp.path(),
+        &store,
+        "rustc",
+        &[
+            "--crate-name=provenance_cgu",
+            "-Ccodegen-units=16",
+            "-Clto=off",
+            "-Zquery-dep-graph",
+            "-Zprint-mono-items",
+            "--emit=link=/out/nested/object",
+        ],
+    )?;
+    let mount = BuildPath::new(b"/src".to_vec())?;
+    let mut run = |value: u32| -> Result<CapturedExecution> {
+        fs::write(
+            source.join("changed.rs"),
+            format!("#[inline(never)] pub fn changed() -> u32 {{ {value} }}\n"),
+        )?;
+        spec.mounts
+            .insert(mount.clone(), store.capture_tree(&source)?.id());
+        execute_rustc_test(&spec, &store, &policy)
+    };
+    let cold = run(43)?;
+    let mut first = run(42)?;
+    assert!(!first.incremental_seed_used());
+    first
+        .retain_incremental(&store, Duration::from_secs(60), Vec::new())
+        .await?
+        .context("missing retained compiler session")?;
+    let warm = run(43)?;
+    assert!(warm.incremental_seed_used());
+    let mut decisions = String::new();
+    warm.open_blob(
+        warm.diagnostics()
+            .0
+            .context("missing codegen decisions")?
+            .id,
+    )?
+    .read_to_string(&mut decisions)?;
+    let reuse = decisions
+        .lines()
+        .filter_map(|line| line.strip_prefix("CGU_REUSE "))
+        .collect::<Vec<_>>();
+    ensure!(
+        reuse.iter().any(|entry| entry.ends_with(" PostLto")),
+        "no actual reused CGU: {decisions}"
+    );
+    ensure!(
+        reuse.iter().any(|entry| entry.ends_with(" No")),
+        "no changed CGU recompiled: {decisions}"
+    );
+    assert_eq!(
+        warm.successful_result()
+            .context("warm compilation")?
+            .outputs,
+        cold.successful_result()
+            .context("cold compilation")?
+            .outputs
+    );
+    assert_ne!(
+        warm.successful_result()
+            .context("warm compilation")?
+            .outputs,
+        first
+            .successful_result()
+            .context("original compilation")?
+            .outputs
+    );
+    eprintln!("actual codegen decisions: {reuse:?}");
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires nightly Rust, Linux Bubblewrap and ldd"]
 async fn incremental_rustc_loads_previous_version_across_source_trees() -> Result<()> {
@@ -3770,5 +3865,344 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
             assert_eq!(bytes, b"alias-selected");
         }
     }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux Bubblewrap, ptrace, GCC and ldd"]
+fn source_loader_and_opaque_reads_of_same_inode_remain_distinct() -> Result<()> {
+    use crate::runtime_receipt::namespace::ManifestNamespace;
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source-provenance.c");
+    let helper = dir.path().join("source-provenance");
+    fs::write(
+        &source,
+        include_bytes!("../../tests/fixtures/source_provenance.c"),
+    )?;
+    let built = Command::new("/usr/bin/gcc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&helper)
+        .output()?;
+    ensure!(
+        built.status.success(),
+        "source provenance fixture: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let (mut manifest, _) = shell_with_immutable_file(
+        &store,
+        b"src/source.rs",
+        b"x",
+        &[helper.to_str().context("fixture path")?],
+    )?;
+    let driver = manifest
+        .entries
+        .get(&TreePath::new(helper.as_os_str().as_bytes()[1..].to_vec())?)
+        .context("missing driver")?
+        .clone();
+    let TreeEntry::File { blob, .. } = driver else {
+        anyhow::bail!("fixture is not regular");
+    };
+    let path = BuildPath::new(b"/bin/source-provenance".to_vec())?;
+    manifest
+        .entries
+        .insert(TreePath::new(b"bin/source-provenance".to_vec())?, driver);
+    manifest.entries.insert(
+        TreePath::new(b"src/alias".to_vec())?,
+        TreeEntry::Hardlink(TreePath::new(b"src/source.rs".to_vec())?),
+    );
+    let input = manifest.entries[&TreePath::new(b"src/source.rs".to_vec())?].clone();
+    for name in [b"src/probe.rs".as_slice(), b"src/named.rs", b"src/plain.rs"] {
+        manifest
+            .entries
+            .insert(TreePath::new(name.to_vec())?, input.clone());
+    }
+    let root = store.publish_tree(&manifest, Vec::new())?;
+    let (mut spec, policy) =
+        shell_output_fixture(dir.path(), root, ContentId::of(b"source provenance"), b"")?;
+    spec.command.executable = path.clone();
+    spec.command.arguments.clear();
+    spec.rust_argument_offset = Some(0);
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    let leases = acquire_execution_inputs(&spec, &store)?;
+    for qualified in [false, true] {
+        spec.source_driver = qualified.then(|| crate::SourceDriver {
+            path: path.clone(),
+            content: blob.id,
+        });
+        let namespace =
+            ManifestNamespace::new(&manifest, BTreeMap::new())?.with_execution_layout(&spec)?;
+        let result = execute_observed(
+            &spec,
+            &store,
+            &policy,
+            &leases,
+            || Ok(()),
+            |_| {},
+            ObservationAttempt {
+                early: None,
+                approve_early: None,
+                metadata_limit: 8 << 20,
+                incremental_seed: None,
+                linker: None,
+                approve: &mut |status, receipt, _| {
+                    ensure!(
+                        status.success(),
+                        "source provenance fixture failed: {status}"
+                    );
+                    verify_source_roles(&namespace, &receipt, qualified)?;
+                    Ok(Some(ContentId::of(b"source provenance fixture")))
+                },
+            },
+        )?
+        .context("missing approved source provenance result")?;
+        assert_eq!(
+            result
+                .successful_result()
+                .context("missing output")?
+                .outputs["object"]
+                .test_file_blob()
+                .id,
+            ContentId::of(b"ok")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[derive(Default)]
+struct SourceRoles {
+    source: BTreeSet<BuildPath>,
+    analyzed: BTreeSet<BuildPath>,
+    opaque: BTreeSet<BuildPath>,
+    metadata: BTreeSet<BuildPath>,
+    opaque_metadata: BTreeSet<BuildPath>,
+}
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl crate::runtime_receipt::validation::CallerNamespace for SourceRoles {
+    fn used(&mut self, path: &BuildPath, content: bool) {
+        if content {
+            self.opaque.insert(path.clone());
+        }
+    }
+    fn used_compiler_source(&mut self, path: &BuildPath, analyzed: bool) {
+        self.source.insert(path.clone());
+        if analyzed {
+            self.analyzed.insert(path.clone());
+        } else {
+            self.opaque.insert(path.clone());
+        }
+    }
+    fn used_metadata(&mut self, path: &BuildPath) {
+        self.metadata.insert(path.clone());
+    }
+    fn used_opaque_metadata(&mut self, path: &BuildPath) {
+        self.used_metadata(path);
+        self.opaque_metadata.insert(path.clone());
+    }
+    fn discover(
+        &mut self,
+        _: &BuildPath,
+    ) -> Result<crate::runtime_receipt::validation::CallerEntry> {
+        Ok(crate::runtime_receipt::validation::CallerEntry::Absent)
+    }
+    fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn verify_source_roles(
+    namespace: &crate::runtime_receipt::namespace::ManifestNamespace<'_>,
+    receipt: &crate::runtime_receipt::RuntimeReceipt,
+    qualified: bool,
+) -> Result<()> {
+    use crate::runtime_receipt::{
+        LookupKind, LookupOutcome, RuntimeObservation,
+        source_protocol::SourceAccess,
+        validation::{Validation, reconcile},
+    };
+    let roles: Vec<_> = receipt
+        .observations
+        .iter()
+        .filter_map(|entry| match entry {
+            RuntimeObservation::Lookup {
+                path,
+                kind: LookupKind::Open { .. },
+                source_access,
+                outcome: LookupOutcome::Success { .. },
+                ..
+            } if path.as_bytes() == b"/src/source.rs" => Some(*source_access),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        roles,
+        if qualified {
+            vec![Some(SourceAccess::Text), None]
+        } else {
+            vec![None, None]
+        }
+    );
+    assert_eq!(
+        receipt.analyzed_sources().map(|paths| paths
+            .into_iter()
+            .map(crate::runtime_receipt::ObservedPath::as_bytes)
+            .collect::<Vec<_>>()),
+        qualified.then_some(vec![
+            b"/src/named.rs".as_slice(),
+            b"/src/plain.rs",
+            b"/src/probe.rs",
+            b"/src/source.rs"
+        ])
+    );
+    let mut caller = SourceRoles::default();
+    assert!(matches!(
+        reconcile(
+            namespace,
+            &mut caller,
+            receipt,
+            &BTreeSet::new(),
+            &BTreeSet::new()
+        )?,
+        Validation::Verified(_)
+    ));
+    let source = BuildPath::new(b"/src/source.rs".to_vec())?;
+    assert!(caller.opaque.contains(&source));
+    assert_eq!(caller.source.contains(&source), qualified);
+    assert_eq!(caller.analyzed.contains(&source), qualified);
+    let probe = BuildPath::new(b"/src/probe.rs".to_vec())?;
+    let named = BuildPath::new(b"/src/named.rs".to_vec())?;
+    let plain = BuildPath::new(b"/src/plain.rs".to_vec())?;
+    assert!(caller.opaque_metadata.contains(&named));
+    if qualified {
+        assert!(caller.opaque_metadata.contains(&probe));
+        assert!(!caller.opaque_metadata.contains(&plain));
+        for path in [&probe, &named, &plain] {
+            assert!(caller.analyzed.contains(path));
+            assert!(!caller.opaque.contains(path), "opaque contents: {path:?}");
+            assert!(caller.metadata.contains(path));
+        }
+    }
+    // Early receipts have not certified a completed compiler inventory.
+    let mut prefix = receipt.clone();
+    prefix
+        .observations
+        .retain(|entry| !matches!(entry, RuntimeObservation::CompilationComplete));
+    let mut early = SourceRoles::default();
+    assert!(matches!(
+        reconcile(
+            namespace,
+            &mut early,
+            &prefix,
+            &BTreeSet::new(),
+            &BTreeSet::new()
+        )?,
+        Validation::Verified(_)
+    ));
+    assert!(early.analyzed.is_empty());
+    assert!(early.opaque.contains(&source));
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires installed pinned source provenance driver, Linux Bubblewrap, ptrace and ldd"]
+fn rustc_analysis_inventory_describes_actual_loaded_sources() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let (mut spec, policy) = incremental_rustc_fixture(
+        temp.path(),
+        &store,
+        "sccache-rustc-provenance",
+        &[
+            "--crate-name=source_inventory",
+            "--emit=link=/out/nested/object",
+        ],
+    )?;
+    let lease = store
+        .lookup_tree(spec.root.id)?
+        .context("missing driver root")?;
+    let path = spec.command.executable.clone();
+    let TreeEntry::File { blob, .. } = &lease.manifest().entries[path
+        .as_bytes()
+        .strip_prefix(b"/")
+        .context("driver coordinate")?]
+    else {
+        anyhow::bail!("missing regular provenance driver");
+    };
+    spec.source_driver = Some(crate::SourceDriver {
+        path,
+        content: blob.id,
+    });
+    spec.rust_argument_offset = Some(0);
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    let source = temp.path().join("source");
+    fs::create_dir(&source)?;
+    fs::write(source.join("source.rs"), b"#![no_std]\nmod child;\npub fn value() -> u32 { child::value() }\npub static DATA: &[u8] = include_bytes!(\"data.bin\");\n")?;
+    fs::write(source.join("child.rs"), b"pub fn value() -> u32 { 42 }\n")?;
+    fs::write(source.join("data.bin"), [0xff, 0x80, 0, 0x42])?;
+    fs::write(source.join("unused.rs"), b"compile_error!(\"not loaded\");")?;
+    let source_tree = store.capture_tree(&source)?;
+    spec.mounts
+        .insert(BuildPath::new(b"/src".to_vec())?, source_tree.id());
+    let leases = acquire_execution_inputs(&spec, &store)?;
+    let result = execute_observed(
+        &spec,
+        &store,
+        &policy,
+        &leases,
+        || Ok(()),
+        |_| {},
+        ObservationAttempt {
+            early: None,
+            approve_early: None,
+            metadata_limit: 64 << 20,
+            incremental_seed: None,
+            linker: None,
+            approve: &mut |status, receipt, _| {
+                ensure!(status.success(), "observed compiler failed: {status}");
+                let paths = receipt
+                    .analyzed_sources()
+                    .context("missing completed analysis inventory")?
+                    .into_iter()
+                    .map(crate::runtime_receipt::ObservedPath::as_bytes)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(
+                    paths,
+                    BTreeSet::from([
+                        b"/src/source.rs".as_slice(),
+                        b"/src/child.rs".as_slice(),
+                        b"/src/data.bin".as_slice(),
+                    ])
+                );
+                Ok(Some(ContentId::of(b"compiler analysis fixture")))
+            },
+        },
+    )?
+    .context("missing successful compiler result")?;
+    assert!(result.successful_result().is_some());
     Ok(())
 }

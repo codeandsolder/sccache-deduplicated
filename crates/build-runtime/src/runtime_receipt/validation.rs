@@ -30,11 +30,28 @@ pub trait CallerNamespace {
     /// Directory records require topology; named lookups require content.
     fn used(&mut self, _path: &BuildPath, _content: bool) {}
 
+    /// Content consumed inside a qualified compiler source-loader scope.
+    /// The default retains the ordinary dependency. A consumer which
+    /// distinguishes roles must still retain independent opaque uses.
+    /// The analysis flag is true only for a pre-analysis load whose
+    /// exact operand belongs to the completed compiler inventory. This
+    /// is source ownership evidence, not work-product dependency proof.
+    fn used_compiler_source(&mut self, path: &BuildPath, _analyzed: bool) {
+        self.used(path, true);
+    }
+
     /// A named lookup consumes the inode's metadata, not necessarily
     /// its regular-file contents. The default retains full content for
     /// callers which do not support separate dependency identities.
     fn used_metadata(&mut self, path: &BuildPath) {
         self.used(path, true);
+    }
+
+    /// Explicit metadata consumption outside the compiler's source loader.
+    /// Unlike incidental component traversal this can expose file size,
+    /// timestamps or other attributes directly to native code.
+    fn used_opaque_metadata(&mut self, path: &BuildPath) {
+        self.used_metadata(path);
     }
 
     /// Retain the verified negative witnesses for composing independent attempts.
@@ -72,8 +89,14 @@ impl<T: CallerNamespace + ?Sized> CallerNamespace for &mut T {
     fn used(&mut self, path: &BuildPath, content: bool) {
         (**self).used(path, content);
     }
+    fn used_compiler_source(&mut self, path: &BuildPath, analyzed: bool) {
+        (**self).used_compiler_source(path, analyzed);
+    }
     fn used_metadata(&mut self, path: &BuildPath) {
         (**self).used_metadata(path);
+    }
+    fn used_opaque_metadata(&mut self, path: &BuildPath) {
+        (**self).used_opaque_metadata(path);
     }
     fn negative_witnesses(&mut self, paths: &BTreeSet<BuildPath>) {
         (**self).negative_witnesses(paths);
@@ -112,6 +135,8 @@ struct Reconciliation<'a, C> {
     observed_directories: BTreeMap<BuildPath, (usize, Vec<Vec<u8>>)>,
     extended: bool,
     executed_images: Vec<RuntimeNode>,
+    analyzed_sources: BTreeSet<&'a ObservedPath>,
+    analysis_complete: bool,
 }
 
 impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
@@ -149,6 +174,8 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             observed_directories: BTreeMap::new(),
             extended: false,
             executed_images: Vec::new(),
+            analyzed_sources: BTreeSet::new(),
+            analysis_complete: false,
         }
     }
 
@@ -495,11 +522,54 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         Ok(())
     }
 
+    fn record_lookup_content(
+        &mut self,
+        path: &ObservedPath,
+        kind: &LookupKind,
+        outcome: &LookupOutcome,
+        source_access: Option<super::source_protocol::SourceAccess>,
+        observed: &NamespaceLookup<RuntimeNode>,
+    ) {
+        // An open may supply file bytes (including via a later mmap).
+        // O_PATH and metadata/access probes can only consume inode
+        // attributes. A failed exec can inspect the executable format.
+        if matches!(kind, LookupKind::Metadata { .. })
+            && matches!(outcome, LookupOutcome::Success { .. })
+            && (source_access.is_none() || self.analysis_complete)
+            && let NamespaceLookup::Present { object, .. } = observed
+            && let Some(origin) = &object.origin
+        {
+            self.caller.used_opaque_metadata(origin);
+        }
+        let consumes_content = match kind {
+            LookupKind::Open { flags, .. } => {
+                *flags & libc::O_PATH as u64 == 0
+                    && matches!(outcome, LookupOutcome::Success { .. })
+            }
+            LookupKind::Execute { .. } => true,
+            _ => false,
+        };
+        if consumes_content
+            && let NamespaceLookup::Present { object, .. } = observed
+            && let Some(origin) = &object.origin
+        {
+            if source_access.is_some() {
+                self.caller.used_compiler_source(
+                    origin,
+                    !self.analysis_complete && self.analyzed_sources.contains(path),
+                );
+            } else {
+                self.caller.used(origin, true);
+            }
+        }
+    }
+
     fn lookup_observation(
         &mut self,
         path: &ObservedPath,
         kind: &LookupKind,
         outcome: &LookupOutcome,
+        source_access: Option<super::source_protocol::SourceAccess>,
     ) -> Result<()> {
         let mount_points = self.mount_points.clone();
         let mut policy = lookup_policy(kind)?;
@@ -510,23 +580,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         let creation =
             matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0);
         let observed = self.lookup_with_creation(path, policy, creation)?;
-        // An open may supply file bytes (including via a later mmap).
-        // O_PATH and metadata/access probes can only consume inode
-        // attributes. A failed exec can inspect the executable format.
-        let consumes_content = match kind {
-            LookupKind::Open { flags, .. } => {
-                *flags & libc::O_PATH as u64 == 0
-                    && matches!(outcome, LookupOutcome::Success { .. })
-            }
-            LookupKind::Execute { .. } => true,
-            _ => false,
-        };
-        if consumes_content
-            && let NamespaceLookup::Present { object, .. } = &observed
-            && let Some(origin) = &object.origin
-        {
-            self.caller.used(origin, true);
-        }
+        self.record_lookup_content(path, kind, outcome, source_access, &observed);
 
         match outcome {
             LookupOutcome::Error(errno) => {
@@ -812,6 +866,27 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
 
     fn observe(&mut self, observation: &RuntimeObservation) -> Result<()> {
         match observation {
+            RuntimeObservation::AnalyzedSource { .. } | RuntimeObservation::CompilationComplete => {
+                Ok(())
+            }
+            RuntimeObservation::AnalysisComplete => {
+                self.analysis_complete = true;
+                Ok(())
+            }
+            RuntimeObservation::DescriptorMetadata {
+                opened,
+                source_access,
+            } => {
+                let node = self.overlay.descriptor(*opened)?;
+                if let Some(origin) = &node.origin {
+                    if source_access.is_none() || self.analysis_complete {
+                        self.caller.used_opaque_metadata(origin);
+                    } else {
+                        self.caller.used_metadata(origin);
+                    }
+                }
+                Ok(())
+            }
             RuntimeObservation::AnonymousFile { opened } => {
                 let node = self.overlay.unnamed_file(None);
                 self.overlay.remember_descriptor(*opened, node)
@@ -819,11 +894,12 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             RuntimeObservation::Lookup {
                 path,
                 kind,
+                source_access,
                 outcome,
                 kernel_entries,
             } => {
                 self.install_kernel_entries(kernel_entries)?;
-                let result = self.lookup_observation(path, kind, outcome);
+                let result = self.lookup_observation(path, kind, outcome, *source_access);
                 self.overlay.kernel_entries(&BTreeMap::new());
                 result
             }
@@ -1098,6 +1174,7 @@ pub fn reconcile<'a>(
         "runtime receipt private mounts differ from execution contract"
     );
     let mut replay = Reconciliation::new(namespace, caller, &receipt.private_mounts, members)?;
+    replay.analyzed_sources = receipt.analyzed_sources().unwrap_or_default();
     replay.replay(&receipt.observations)?;
     if replay.extended {
         return Ok(Validation::Retry);
@@ -1439,6 +1516,7 @@ mod tests {
 
     fn open(path: &[u8], flags: i32, outcome: LookupOutcome) -> Result<RuntimeObservation> {
         Ok(RuntimeObservation::Lookup {
+            source_access: None,
             path: operand(path)?,
             kind: LookupKind::Open {
                 flags: u64::try_from(flags)?,
@@ -2201,6 +2279,7 @@ mod tests {
         let mut caller = Caller::default();
         let executable_link = |opened, target: &[u8]| -> Result<RuntimeObservation> {
             Ok(RuntimeObservation::Lookup {
+                source_access: None,
                 path: operand(b"/proc/123/exe")?,
                 kind: LookupKind::Readlink { capacity: 64 },
                 outcome: LookupOutcome::Success {
@@ -2255,6 +2334,7 @@ mod tests {
         let mut caller = Caller::default();
         let exec = |chain| {
             receipt(vec![RuntimeObservation::Lookup {
+                source_access: None,
                 path: operand(b"/cc")?,
                 kind: LookupKind::Execute {
                     flags: 0,

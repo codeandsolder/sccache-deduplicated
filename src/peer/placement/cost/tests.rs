@@ -10,6 +10,7 @@ fn spec(args: &[&str]) -> anyhow::Result<ExecutionSpec> {
         late_link: None,
         runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
+        source_driver: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),

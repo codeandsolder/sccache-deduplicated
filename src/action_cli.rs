@@ -239,6 +239,7 @@ fn prepare(
         late_link: None,
         runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
+        source_driver: None,
         early_outputs: BTreeSet::new(),
         compiler_result: None,
         working_inputs: BTreeSet::new(),

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Provision the release test companion in a disposable pinned Rust installation.
+set -euo pipefail
+[[ $# == 2 && "$2" == /* && -d "$2" ]]
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+repo=$(cd -- "$here/../../.." && pwd -P)
+channel=$1
+[[ "$channel" == "$("$repo/scripts/repository-rust-toolchain" "$here")" ]]
+[[ "$channel" == "$("$repo/scripts/repository-rust-toolchain")" ]]
+rustup component add --toolchain "$channel" rustc-dev
+rustc=$(rustup which --toolchain "$channel" rustc)
+root=$("$rustc" --print sysroot)
+[[ "$rustc" == "$root/bin/rustc" ]]
+destination="$root/bin/sccache-rustc-provenance"
+[[ ! -e "$destination" && ! -L "$destination" ]]
+scratch=$(mktemp -d "$2/provenance-driver.XXXXXXXX")
+stage=$(mktemp "$root/bin/.sccache-rustc-provenance.XXXXXXXX")
+trap 'rm -rf -- "$scratch"; rm -f -- "$stage"' EXIT
+cargo +"$channel" build --locked --release --manifest-path "$here/Cargo.toml" --target-dir "$scratch"
+install -m 0755 "$scratch/release/sccache-rustc-provenance" "$stage"
+[[ $("$stage" -vV) == "$("$rustc" -vV)" ]]
+[[ $("$stage" --print sysroot) == "$root" ]]
+[[ $("$stage" --sccache-source-access-version) == sccache-rustc-source-access-v2 ]]
+mv -T -- "$stage" "$destination"
+printf 'Native Rust provenance companion installed: %s\n' "$destination"

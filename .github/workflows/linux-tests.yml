@@ -106,6 +106,13 @@ jobs:
               ;;
             *) exit 2 ;;
           esac
+      - name: Provision pinned Rust provenance companion
+        if: inputs.tier == 'release-core'
+        shell: bash
+        env:
+          RUST_TOOLCHAIN: ${{ steps.rust.outputs.name }}
+        run: |
+          bash contrib/codeandsolder/native-rust-provenance/prepare "$RUST_TOOLCHAIN" "$CARGO_TARGET_DIR"
       - name: Download optimized test inventory
         if: startsWith(inputs.tier, 'release-')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

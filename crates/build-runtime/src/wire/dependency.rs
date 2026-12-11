@@ -833,9 +833,12 @@ impl DependencyDiscovery {
                     "warm observation changed its approved proof"
                 );
                 proof.validate()?;
-                // The origin approved the union of cold and warm dependencies
-                // under the same complete action identity. Keep the complete
-                // cold replay, not an incomplete warm trace or a chain of seeds.
+                // The origin revalidated this cold replay against the current
+                // source and required its full result evidence to equal the
+                // union of cold and warm observations. The retained guard
+                // binds the external dependency obligations, not necessarily
+                // the source bytes. Replaying the same receipt rehashes the
+                // current bytes; no old result key or receipt chain survives.
                 return Ok(Self::Runtime(Box::new(proof.replay)));
             }
             Self::Runtime(Box::new(RuntimeReplay {

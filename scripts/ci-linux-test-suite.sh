@@ -51,6 +51,7 @@ case "$tier" in
       execution::tests::concurrent_namespace_operations_preserve_observation_order
       execution::tests::process_aliases_resolve_through_caller_symlinks_without_importing_procfs
       execution::tests::descriptor_aliases_preserve_unnamed_and_unlinked_inodes
+      execution::tests::source_loader_and_opaque_reads_of_same_inode_remain_distinct
       execution::tests::distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays
       compiler::native::tests::native_substituted_assembler_observation_replays_and_invalidates
       compiler::native::tests::native_runtime_incremental_external_input_mutation
