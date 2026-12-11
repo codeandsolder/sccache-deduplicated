@@ -190,7 +190,7 @@ fn native_declarations(
                 requirements.add_paths(&manifest.root, repository_root(&manifest.root)?.as_deref());
             }
             Some(source) if source.starts_with("git+") => {
-                requirements.add_pinned_paths(&manifest.root, &graph.source_roots[index])?;
+                requirements.add_pinned_paths(&manifest.root, graph.source_roots[index].path())?;
             }
             Some(_) => requirements.add_paths(&manifest.root, None),
         }
@@ -320,7 +320,7 @@ mod tests {
         let graph = Graph {
             packages: vec![manifest.into()],
             sources: vec![None],
-            source_roots: vec![root.clone()],
+            source_roots: vec![sccache_build::CompilerSource::Filesystem(root.clone())],
             units: vec![Unit {
                 package: 0,
                 domain: BuildDomain::Target,
@@ -396,7 +396,7 @@ mod tests {
             root: false,
         };
         let graph = NativeGraph {
-            source_roots: vec![pinned, font.root.clone(), inactive.root.clone()],
+            source_roots: vec![pinned, font.root.clone(), inactive.root.clone()].into_iter().map(sccache_build::CompilerSource::Filesystem).collect(),
             packages: vec![git.into(), font.into(), inactive.into()],
             sources: vec![
                 Some("git+https://example.invalid/repository#0123456789012345678901234567890123456789".into()),

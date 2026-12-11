@@ -1504,7 +1504,7 @@ impl<'a> Planner<'a> {
         // A Git checkout may contain several sibling crates and shared
         // generated source paths. Canonicalize the complete source root, not
         // the transient location of each individual package.
-        let build_root = &self.graph.source_roots[self.graph.units[unit].package];
+        let build_root = self.graph.source_roots[self.graph.units[unit].package].path();
         set("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1".into());
         set(
             "SCCACHE_CANONICAL_BUILD_ROOT",
@@ -1571,12 +1571,12 @@ impl<'a> Planner<'a> {
     }
 
     fn set_compiler_root(&self, unit: usize, cwd: &Path, env: &mut BTreeMap<OsString, OsString>) {
-        let source_root = &self.graph.source_roots[self.graph.units[unit].package];
+        let source_root = self.graph.source_roots[self.graph.units[unit].package].path();
         // Preserve the full verified source root when it already contains
         // the compiler directory. A nested local package compiled from
         // the invoking workspace needs the enclosing root instead.
         let root = if cwd.starts_with(source_root) {
-            source_root.as_path()
+            source_root
         } else {
             cwd
         };
@@ -1692,6 +1692,7 @@ impl<'a> Planner<'a> {
         self.set_compiler_root(unit, cwd, &mut env);
         Ok(PlanAction::Compile {
             command: self.command(exe, cwd, args, env)?,
+            source: self.graph.source_roots[self.graph.units[unit].package].clone(),
         })
     }
 
@@ -2417,7 +2418,7 @@ mod tests {
             .lower()?;
             let compiler = readiness.take_ready().context("missing compiler action")?;
             let prepared = planner.prepare(compiler)?;
-            let PlanAction::Compile { command } = prepared.action else {
+            let PlanAction::Compile { command, .. } = prepared.action else {
                 bail!("expected compiler");
             };
             assert_eq!(
@@ -2766,14 +2767,14 @@ default-run = "shared"
             }
             let prepared = planner.prepare(index)?;
             prepared.validate()?;
-            if let PlanAction::Compile { command }
+            if let PlanAction::Compile { command, .. }
             | PlanAction::BuildScript { command, .. }
             | PlanAction::Process { command, .. } = &prepared.action
             {
                 assert_eq!(command.umask, planner.options.umask);
                 assert!(command.stdin.is_none());
             }
-            if let PlanAction::Compile { command } = &prepared.action {
+            if let PlanAction::Compile { command, .. } = &prepared.action {
                 assert_script_consumer(planner, index, command)?;
                 assert!(
                     command
@@ -2958,7 +2959,7 @@ default-run = "shared"
         let [metadata] = leaf.1.early_outputs.as_slice() else {
             bail!("leaf has no early metadata");
         };
-        let PlanAction::Compile { command } = &leaf.1.action else {
+        let PlanAction::Compile { command, .. } = &leaf.1.action else {
             bail!("expected leaf compile");
         };
         assert!(
@@ -2974,7 +2975,7 @@ default-run = "shared"
             .context("metadata did not release consumer")?;
         let node = planner.prepare(middle)?;
         assert!(node.label.starts_with("middle "));
-        let PlanAction::Compile { command } = &node.action else {
+        let PlanAction::Compile { command, .. } = &node.action else {
             bail!("expected middle compile");
         };
         let mut extern_arg = b"leaf=".to_vec();
@@ -2988,7 +2989,7 @@ default-run = "shared"
         ready.complete(leaf.0)?;
         let bin = ready.take_ready().context("missing final link")?;
         let node = planner.prepare(bin)?;
-        let PlanAction::Compile { command } = &node.action else {
+        let PlanAction::Compile { command, .. } = &node.action else {
             bail!("expected final link");
         };
         assert!(

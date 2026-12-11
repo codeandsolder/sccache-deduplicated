@@ -904,7 +904,7 @@ fn project_package(
     intermediate: &Path,
     offline: bool,
     request: &sccache_rust_build::RegistryRequest,
-) -> Result<PathBuf> {
+) -> Result<crate::build_runtime::RegistryProjection> {
     let archive = request.archive();
     let destination = archive.destination(&intermediate.join("package-sources"));
     let origin = request.origin();
@@ -915,11 +915,9 @@ fn project_package(
         path: origin.path.clone(),
     };
     let stem = archive.stem();
-    ensure!(
-        content.project_package(&locator, offline, &destination, stem)?,
-        "registry package {stem} not present in the worker CAS"
-    );
-    Ok(destination.join(stem))
+    content
+        .project_package(&locator, offline, &destination, stem)?
+        .with_context(|| format!("registry package {stem} not present in the worker CAS"))
 }
 
 fn execute_plan(

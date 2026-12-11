@@ -248,7 +248,7 @@ pub fn execute_node(
                 )
             })?;
         }
-        PlanAction::Compile { command } => {
+        PlanAction::Compile { command, .. } => {
             ensure!(
                 crate::util::current_umask() == Some(command.umask),
                 "native compiler process mask differs from plan"

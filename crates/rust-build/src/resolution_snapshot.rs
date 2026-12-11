@@ -123,7 +123,7 @@ struct PackageLocator {
 struct MaterializedPackage {
     manifest: Arc<Manifest>,
     source: Option<String>,
-    root: PathBuf,
+    root: sccache_build::CompilerSource,
     unchanged: bool,
 }
 
@@ -180,7 +180,7 @@ impl PackageLocator {
         inputs: &WorkspaceInputs,
     ) -> Result<Self> {
         let manifest = &graph.packages[index];
-        let source_root = &graph.source_roots[index];
+        let source_root = graph.source_roots[index].path();
         let source = graph.sources[index].as_deref();
         let locked = sources
             .locked_parent(manifest, source)?
@@ -213,7 +213,7 @@ impl PackageLocator {
             Some(source) => {
                 let identity = sources.registry_request(locked)?.archive().identity();
                 ensure!(
-                    sources.registry(locked)?.canonicalize()? == manifest.root,
+                    sources.registry(locked)?.root() == manifest.root,
                     "registry package differs from its verified projection"
                 );
                 Origin::Registry {
@@ -244,7 +244,7 @@ impl PackageLocator {
                 );
                 let root = sources.source_root(&manifest, None)?;
                 ensure!(
-                    root == workspace.as_path(),
+                    root.path() == workspace.as_path(),
                     "local package changed workspace"
                 );
                 (manifest, root)
@@ -254,13 +254,16 @@ impl PackageLocator {
                     sources.registry_request(locked)?.archive().identity() == *identity,
                     "registry package checksum changed"
                 );
-                let root = sources.registry(locked)?.canonicalize()?;
-                let manifest = sources.immutable_manifest(&root)?;
+                let projection = sources.registry(locked)?;
+                let manifest = sources.immutable_manifest(projection.root())?;
                 ensure!(
-                    manifest.root == root,
+                    manifest.root == projection.root(),
                     "registry manifest escapes verified projection"
                 );
-                (manifest, root)
+                (
+                    manifest,
+                    sccache_build::CompilerSource::Registry(projection),
+                )
             }
             Origin::Git { source, relative } => {
                 relative_path(relative.as_path())?;
@@ -275,14 +278,14 @@ impl PackageLocator {
                     manifest.root == path,
                     "Git manifest escapes pinned package path"
                 );
-                (manifest, root)
+                (manifest, sccache_build::CompilerSource::Filesystem(root))
             }
         };
         ensure!(
             manifest.package.name == self.name && manifest.package.version == self.version,
             "reprojected package identity changed"
         );
-        let unchanged = self.resolution == resolution_fingerprint(&manifest, &root)?;
+        let unchanged = self.resolution == resolution_fingerprint(&manifest, root.path())?;
         Ok(MaterializedPackage {
             manifest,
             source: source.map(str::to_owned),

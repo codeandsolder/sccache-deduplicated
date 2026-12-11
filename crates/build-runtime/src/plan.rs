@@ -3,11 +3,36 @@
 
 #[cfg(unix)]
 use std::path::Path;
-use std::{collections::BTreeSet, fs::File};
+use std::{collections::BTreeSet, fs::File, path::PathBuf, sync::Arc};
 
 use anyhow::{Result, ensure};
 
-use crate::{BuildPath, CommandSpec};
+use crate::{BuildPath, CommandSpec, RegistryProjection};
+
+/// Compiler source root. An ordinary filesystem path is not a proof of
+/// immutable contents (including a Git checkout). A registry projection
+/// retains the verified archive tree and its build-scoped lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompilerSource {
+    Filesystem(PathBuf),
+    Registry(Arc<RegistryProjection>),
+}
+
+impl CompilerSource {
+    pub fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Filesystem(root) => root,
+            Self::Registry(projection) => projection.root(),
+        }
+    }
+
+    pub fn registry(&self) -> Option<&RegistryProjection> {
+        match self {
+            Self::Filesystem(_) => None,
+            Self::Registry(projection) => Some(projection),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PlanNode {
@@ -28,8 +53,12 @@ pub enum PlanAction {
     /// An explicitly configured result needs a fresh output directory, but
     /// no executable or captured process streams.
     CreateDirectory { path: BuildPath },
-    /// Use the normal sccache compiler frontend and admission path.
-    Compile { command: CommandSpec },
+    /// Use the managed compiler admission path, preserving the source
+    /// identity supplied by the frontend rather than inferring it from argv.
+    Compile {
+        command: CommandSpec,
+        source: CompilerSource,
+    },
     /// A build script owns a fresh generated tree and two captured streams.
     /// This declaration describes outputs, not permission to reuse a result.
     BuildScript {
@@ -262,9 +291,22 @@ impl PlanNode {
                     "directory action must not be precreated"
                 );
             }
-            PlanAction::Compile { command } | PlanAction::Process { command, .. } => {
+            PlanAction::Compile { command, source } => {
                 command.validate_plan()?;
+                ensure!(source.path().is_absolute(), "relative compiler source root");
+                if let Some(registry) = source.registry() {
+                    let root = registry.root().as_os_str().as_encoded_bytes();
+                    ensure!(
+                        command.cwd.within(root),
+                        "compiler cwd escapes registry source"
+                    );
+                    ensure!(
+                        outputs.iter().all(|output| !output.within(root)),
+                        "compiler output overlaps registry source"
+                    );
+                }
             }
+            PlanAction::Process { command, .. } => command.validate_plan()?,
             PlanAction::BuildScript { command, outputs } => {
                 command.validate_plan()?;
                 outputs.validate(command, self)?;
@@ -495,6 +537,7 @@ mod tests {
             directories: vec![],
             required_outputs: vec![path(b"/output")?],
             action: PlanAction::Compile {
+                source: CompilerSource::Filesystem(PathBuf::from("/source")),
                 command: CommandSpec {
                     umask: 0o022,
                     stdin: None,
@@ -507,13 +550,13 @@ mod tests {
         };
         node.validate()?;
         let mut invalid_mask = node.clone();
-        let PlanAction::Compile { command } = &mut invalid_mask.action else {
+        let PlanAction::Compile { command, .. } = &mut invalid_mask.action else {
             anyhow::bail!("invalid fixture");
         };
         command.umask = 0o1000;
         assert!(invalid_mask.validate().is_err());
         let mut stdin = node.clone();
-        let PlanAction::Compile { command } = &mut stdin.action else {
+        let PlanAction::Compile { command, .. } = &mut stdin.action else {
             anyhow::bail!("invalid fixture");
         };
         command.stdin = Some(crate::CommandInput {
@@ -525,7 +568,7 @@ mod tests {
         });
         assert!(stdin.validate().is_err());
         let mut malformed = node.clone();
-        let PlanAction::Compile { command } = &mut malformed.action else {
+        let PlanAction::Compile { command, .. } = &mut malformed.action else {
             anyhow::bail!("invalid fixture");
         };
         command

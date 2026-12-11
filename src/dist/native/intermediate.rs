@@ -2,8 +2,8 @@
 //! cross the existing daemon connection.
 use crate::{
     build_runtime::{
-        Artifact, ContentId, ExecutionSpec, OutputKind, ReferenceBlobProvider, ResultManifest,
-        RetainedPackage, TreeEntry,
+        Artifact, ContentId, ExecutionSpec, OutputKind, ReferenceBlobProvider, RegistryProjection,
+        ResultManifest, RetainedPackage, TreeEntry,
         intermediate_fs::{
             IntermediateContent, IntermediateReference, attach_intermediate, create_intermediate,
             intermediate_session, project_registry_package,
@@ -89,7 +89,7 @@ impl Content {
         offline: bool,
         destination: &Path,
         stem: &str,
-    ) -> Result<bool> {
+    ) -> Result<Option<RegistryProjection>> {
         locator.validate()?;
         let mut connection = connection()?;
         let TransferReply::ReadStarted(length) =
@@ -104,7 +104,7 @@ impl Content {
             anyhow::bail!("unexpected package tree reply");
         };
         let Some(length) = length else {
-            return Ok(false);
+            return Ok(None);
         };
         let mut reader = RetainedReader::started(connection, length);
         let package: RetainedPackage =
@@ -116,7 +116,23 @@ impl Content {
                 .is_none_or(|size| size == package.receipt.source.size),
             "incorrect original package length"
         );
-        let verified = package.verify_registry(locator.identity, stem)?;
+        let parent = destination
+            .parent()
+            .context("missing package destination parent")?;
+        std::fs::create_dir_all(parent)?;
+        let destination = parent.canonicalize()?.join(
+            destination
+                .file_name()
+                .context("missing package destination name")?,
+        );
+        let projection = RegistryProjection::new(
+            destination.join(stem),
+            self.session,
+            package,
+            locator.identity,
+            stem,
+        )?;
+        let verified = projection.verified();
         {
             // The daemon already authorized every member of this exact
             // package closure. No per-file IPC round trips during projection.
@@ -133,12 +149,8 @@ impl Content {
             );
             retained.extend(verified.blobs().iter().map(|(&id, &size)| (id, size)));
         }
-        let parent = destination
-            .parent()
-            .context("missing package destination parent")?;
-        std::fs::create_dir_all(parent)?;
-        project_registry_package(&verified, self.session, destination)?;
-        Ok(true)
+        project_registry_package(&verified, self.session, &destination)?;
+        Ok(Some(projection))
     }
 }
 

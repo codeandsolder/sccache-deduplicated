@@ -139,7 +139,10 @@ impl Fixture {
         })
     }
 
-    fn project(lease: &Path, request: &RegistryRequest) -> Result<PathBuf> {
+    fn project(
+        lease: &Path,
+        request: &RegistryRequest,
+    ) -> Result<sccache_build::RegistryProjection> {
         let archive = request.archive();
         ensure!(
             archive.stem() == "reg-1.0.0" && archive.identity().sha256 == [0xab; 32],
@@ -147,7 +150,7 @@ impl Fixture {
         );
         let root = lease.join(archive.stem());
         package(&root, "reg", "")?;
-        Ok(root)
+        crate::test_support::registry_projection(&root, request)
     }
 
     fn capture(
@@ -198,8 +201,17 @@ fn shared_registry_graph(graph: &Graph, root: &Path) -> Result<()> {
         graph.packages[left].package.version,
         graph.packages[right].package.version
     );
-    assert_eq!(graph.source_roots[left], graph.source_roots[right]);
-    assert!(graph.source_roots[left].starts_with(root));
+    let (
+        sccache_build::CompilerSource::Registry(left_tree),
+        sccache_build::CompilerSource::Registry(right_tree),
+    ) = (&graph.source_roots[left], &graph.source_roots[right])
+    else {
+        anyhow::bail!("registry packages lost their verified projections");
+    };
+    assert!(Arc::ptr_eq(left_tree, right_tree));
+    assert!(left_tree.root().starts_with(root));
+    assert_eq!(left_tree.receipt().source.identity.sha256, [0xab; 32]);
+    assert_eq!(left_tree.receipt().tree, left_tree.manifest().id()?);
     let root_unit = &graph.units[graph.roots[0]];
     assert_eq!(root_unit.edges.len(), 2);
     assert_ne!(root_unit.edges[0].unit, root_unit.edges[1].unit);
@@ -309,6 +321,51 @@ fn registry_aliases_share_archive_projection_without_collapsing_graph_or_snapsho
     shared_registry_graph(&restored, &new)?;
     assert_eq!(graph.units, restored.units);
     assert_eq!(graph.sources, restored.sources);
+    for (before, after) in graph.source_roots.iter().zip(&restored.source_roots) {
+        if let Some(before) = before.registry() {
+            let after = after.registry().context("missing restored package proof")?;
+            assert_eq!(before.receipt(), after.receipt());
+            assert_eq!(before.manifest(), after.manifest());
+            assert_ne!(before.root(), after.root());
+            assert_ne!(before.session(), after.session());
+        }
+    }
+    // Lower the restored graph, not the original physical checkout. A
+    // compiler action must carry the new lease and the same verified tree.
+    let settings = crate::Settings::default();
+    let toolchain =
+        crate::CompilerIdentity::discover(&app, None, None)?.platforms(None, &settings)?;
+    let plan_options = crate::PlanOptions::default();
+    let (planner, mut ready) = crate::Planner::select(
+        &restored,
+        &current.workspace,
+        &settings,
+        &toolchain,
+        &plan_options,
+        new.join("intermediate"),
+        new.join("target"),
+    )?
+    .lower()?;
+    let index = ready
+        .take_ready()
+        .context("missing registry compiler action")?;
+    let node = planner.prepare(index)?;
+    node.validate()?;
+    let sccache_build::PlanAction::Compile { source, command } = node.action else {
+        anyhow::bail!("expected a compiler action");
+    };
+    let projection = source
+        .registry()
+        .context("compiler action discarded registry tree")?;
+    assert!(projection.root().starts_with(&new));
+    assert_eq!(command.cwd.as_path(), projection.root());
+    assert!(
+        restored
+            .source_roots
+            .iter()
+            .filter_map(sccache_build::CompilerSource::registry)
+            .any(|expected| std::ptr::eq(expected, projection))
+    );
     assert_eq!(
         count.load(Ordering::Relaxed),
         2,
@@ -414,7 +471,11 @@ fn restore_reuses_captured_git_objects_without_remote_or_original_lease() -> Res
         .iter()
         .position(|package| package.package.name == "gitdep")
         .context("missing Git package")?;
-    assert!(graph.source_roots[index].starts_with(new.join("sources/git")));
+    assert!(
+        graph.source_roots[index]
+            .path()
+            .starts_with(new.join("sources/git"))
+    );
     assert_eq!(
         fs::read_to_string(graph.packages[index].root.join("src/lib.rs"))?,
         "pub fn value() {}"

@@ -211,7 +211,7 @@ fn resolved_metadata(
     for (index, manifest) in graph.packages.iter().enumerate() {
         let source = graph.sources[index].as_deref();
         let root = if source.is_some() {
-            &graph.source_roots[index]
+            graph.source_roots[index].path()
         } else {
             &manifest.root
         };
@@ -350,7 +350,10 @@ mod tests {
                 Manifest::load(&external, None)?.into(),
             ],
             sources: vec![None, Some(source)],
-            source_roots: vec![local.clone(), external.clone()],
+            source_roots: vec![local.clone(), external.clone()]
+                .into_iter()
+                .map(sccache_build::CompilerSource::Filesystem)
+                .collect(),
             units: vec![
                 Unit {
                     package: 0,

@@ -79,8 +79,8 @@ mod graph;
 pub use graph::{BuildDependency, BuildGraph};
 mod plan;
 pub use plan::{
-    ArtifactPublication, JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode, ScriptCompletion,
-    ScriptOutputs,
+    ArtifactPublication, CompilerSource, JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode,
+    ScriptCompletion, ScriptOutputs,
 };
 mod blob_digest;
 mod identity;
@@ -108,8 +108,8 @@ pub use package::{
     ArchiveLength, OriginRouteCosts, PackageArchive, PackageCatalog, PackageCompression,
     PackageDeliveryLimits, PackageIdentity, PackageOffer, PackageOrigin, PackageReceipt,
     PackageRoute, PackageRouteCost, PackageRouteEstimates, PackageSource, PackageTransferCost,
-    PackageTransportMetadata, RetainedPackage, RetainedRouteEstimates, VerifiedRegistryPackage,
-    sha256_hex, validate_upstream_name,
+    PackageTransportMetadata, RegistryProjection, RetainedPackage, RetainedRouteEstimates,
+    VerifiedRegistryPackage, sha256_hex, validate_upstream_name,
 };
 mod recipe;
 mod residency;
