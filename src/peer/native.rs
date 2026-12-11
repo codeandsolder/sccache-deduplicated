@@ -397,13 +397,15 @@ impl NativeWorker {
     }
 
     pub(super) async fn publish(&self, completed: CompletedWorker) -> Result<CapturedExecution> {
-        completed
-            .publish(
-                &self.store,
-                &self.execution()?.policy,
-                &self.package_transfer,
-            )
-            .await
+        // A publication owns captured execution state and its logical
+        // control exchange. Do not embed that large state in every
+        // upstream dispatcher future.
+        Box::pin(completed.publish(
+            &self.store,
+            &self.execution()?.policy,
+            &self.package_transfer,
+        ))
+        .await
     }
 }
 
