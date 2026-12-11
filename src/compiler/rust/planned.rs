@@ -210,7 +210,7 @@ mod tests {
         else {
             bail!("planned fixture arguments rejected");
         };
-        let hasher = RustHasher {
+        let mut hasher = RustHasher {
             executable: "/toolchain/bin/rustc".into(),
             host: "x86_64-unknown-linux-gnu".into(),
             version: "nightly".into(),
@@ -229,18 +229,46 @@ mod tests {
             outputs: BTreeSet::from([path(&output)?]),
             early_outputs: BTreeSet::new(),
         };
-        let hash = hasher.lower_planned(
-            &declaration,
-            source.clone(),
-            vec![("USER_VALUE".into(), "literal".into())],
-            hasher.host.clone(),
-            hasher.parsed_args.arguments.clone(),
-            None,
-            None,
-            None,
-            None,
-            0,
-        )?;
+        // A compiler spawn here is an error: all compiler information needed
+        // for this host rlib was already supplied by the frontend and hasher.
+        use crate::{
+            config::{Config, HTTPUrl, NativeClientConfig},
+            jobserver::Client,
+            mock_command::MockCommandCreator,
+            session::CompilationSession,
+        };
+        let endpoint = HTTPUrl::from_url(url::Url::parse("http://127.0.0.1:1/")?);
+        let mut config = Config::default();
+        config.dist.scheduler_url = Some(endpoint.clone());
+        let client = super::super::super::native::NativeCompilerClient::new(
+            NativeClientConfig {
+                endpoint,
+                platform_contract: "planned-fixture".into(),
+                request_timeout_secs: 1,
+                build_timeout_secs: 60,
+                renewal_interval_secs: 1,
+                scheduler_recovery_state: None,
+                max_metadata_bytes: 64 * 1024 * 1024,
+                max_result_bytes: 64 * 1024 * 1024,
+            },
+            config.dist.scheduler_url.clone(),
+            &[],
+            config.compiler_aliases.clone(),
+        );
+        let preparation = super::super::super::native::NativePreparation::new(Arc::new(client))
+            .with_plan(Some(declaration));
+        let creator = <Arc<std::sync::Mutex<MockCommandCreator>> as CommandCreatorSync>::new(
+            &Client::new_num(1),
+        );
+        let runtime = tokio::runtime::Runtime::new()?;
+        let hash = runtime.block_on(hasher.generate_hash_key(GenerateHashKeyContext {
+            intent: DiscoveryIntent::Native(preparation),
+            creator: &creator,
+            cwd: source.clone(),
+            env_vars: vec![("USER_VALUE".into(), "literal".into())],
+            pool: runtime.handle(),
+            session: CompilationSession::from_config(&config)?,
+        }))?;
         let actual = hash
             .compilation
             .outputs()

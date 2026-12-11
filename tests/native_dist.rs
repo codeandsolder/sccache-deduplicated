@@ -3918,7 +3918,9 @@ fn registry_source_fixture(root: &Path) -> Result<Vec<u8>> {
     let mut archive = tar::Builder::new(File::create_new(&path)?);
     for (name, bytes) in [
         ("Cargo.toml", b"[package]\nname = \"leased-source\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[package.metadata.sccache-runtime]\npackages = [\"pkg-config\"]\n".as_slice()),
-        ("src/lib.rs", b"pub fn answer() -> u32 { 42 }\n".as_slice()),
+        ("src/lib.rs", b"mod nested; pub fn answer() -> u32 { nested::answer() }\n".as_slice()),
+        ("src/nested.rs", b"pub fn answer() -> u32 { include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/answer.txt\")) }\n".as_slice()),
+        ("answer.txt", b"42\n".as_slice()),
     ] {
         let mut header = tar::Header::new_gnu();
         header.set_mode(0o644);
