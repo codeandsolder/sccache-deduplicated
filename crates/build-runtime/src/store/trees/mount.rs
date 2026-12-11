@@ -167,7 +167,10 @@ impl VirtualFs {
                 .nlink
                 .checked_add(1)
                 .context("FUSE file link count overflow")?;
-            let Kind::Directory(children) = &mut nodes[usize::try_from(parent.0 - 1)?].kind else {
+            let parent_node = nodes
+                .get_mut(&parent)
+                .context("missing FUSE hardlink parent")?;
+            let Kind::Directory(children) = &mut parent_node.kind else {
                 anyhow::bail!("FUSE hardlink parent is not a directory");
             };
             children.push((OsStr::from_bytes(name).to_owned(), ino));
