@@ -4136,6 +4136,7 @@ async fn early_artifact_is_retained_before_terminal_success_and_cannot_change() 
 
 fn runtime_execution_observation(
     name: &[u8],
+    opened: u64,
 ) -> Result<crate::runtime_receipt::RuntimeObservation> {
     use crate::runtime_receipt::{ObservedPath, RuntimeObservation};
     let path = ObservedPath::new(name.to_vec())?;
@@ -4144,7 +4145,7 @@ fn runtime_execution_observation(
         image: path.clone(),
         chain: vec![path],
         interpreter: None,
-        opened: 0,
+        opened,
         kernel_entries: BTreeMap::new(),
     })
 }
@@ -4157,7 +4158,7 @@ fn verify_final_observation_prefix(
 ) -> Result<()> {
     use crate::wire::{DependencyDemand, DependencyRequest};
     let mut final_receipt = prefix.clone();
-    final_receipt.observations = vec![runtime_execution_observation(b"/different")?];
+    final_receipt.observations = vec![runtime_execution_observation(b"/different", 0)?];
     assert!(
         service
             .dependency_request(
@@ -4173,7 +4174,7 @@ fn verify_final_observation_prefix(
     let mut final_receipt = prefix.clone();
     final_receipt
         .observations
-        .push(runtime_execution_observation(b"/cc")?);
+        .push(runtime_execution_observation(b"/cc", 1)?);
     service.dependency_request(
         ticket,
         publisher,
@@ -4207,7 +4208,7 @@ async fn observed_early_artifacts_require_their_exact_runtime_prefix() -> Result
         mode: 0o644,
     };
     let prefix = RuntimeReceipt {
-        observations: vec![runtime_execution_observation(b"/rustc")?],
+        observations: vec![runtime_execution_observation(b"/rustc", 0)?],
         private_mounts: BTreeMap::new(),
         incremental_guard: None,
     };

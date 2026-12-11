@@ -1372,6 +1372,19 @@ images, and mutations. The origin resolves those observations against the
 caller namespace and can extend or refine the root for a new attempt.
 Only a verified complete receipt authorizes a result-cache entry.
 
+Executable selection pins the actual inode and interpreter chain before
+the kernel can close an executable descriptor or replace the process image.
+At the successful exec stop the observer checks the installed inode against
+the pinned selection. The origin binds the executable bytes and every
+interpreter through the same namespace replay used for other runtime
+inputs. Procfs descriptor and executable links refer to previously
+observed inode tokens, including anonymous, renamed and unlinked files;
+their diagnostic pathname text cannot select a replacement inode.
+The tokens are attempt-local and never enter the persistent action key.
+A failed executable selection retains negative interpreter dependencies;
+a script made inaccessible by a close-on-exec descriptor retains the
+actual selected script without inventing a missing interpreter.
+
 When a normalized Rust invocation emits a declared metadata artifact, the
 worker may stage and pin its exact bytes before code generation completes.
 For an observed action, the worker submits the completed observation prefix

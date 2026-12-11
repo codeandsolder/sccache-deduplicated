@@ -724,6 +724,31 @@ fn prepare_directory_call(
     Ok(())
 }
 
+fn descriptor_only(pid: Pid, operation: Operation, kind: &CallKind) -> bool {
+    // Descriptor-only metadata and permission operations do not select
+    // names: the original open (or the command's declared stdin/stdout
+    // contract) already owns the dependency. In particular a deleted
+    // inode's procfs spelling must never be treated as a caller pathname.
+    matches!(
+        kind,
+        CallKind::Lookup(
+            LookupKind::Metadata { .. }
+                | LookupKind::Access { .. }
+                | LookupKind::Readlink { .. }
+                | LookupKind::Filesystem
+                | LookupKind::ChangeDirectory
+        ) | CallKind::Mutation {
+            kind: MutationKind::Metadata { .. } | MutationKind::Truncate,
+            ..
+        }
+    ) && match operation.path() {
+        PathArgument::Descriptor(_) => true,
+        PathArgument::Name { address, .. } => {
+            address == 0 || read_bytes::<1>(pid, address).is_ok_and(|byte| byte == [0])
+        }
+    }
+}
+
 pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
     let args = SyscallArguments(raw);
     let number = libc::c_long::try_from(number)?;
@@ -773,29 +798,7 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
         path = Ok(Some(descriptor));
     }
     let exec_operand = exec::normalize_operand(pid, number, &args, &mut path, &mut kind)?;
-    // Descriptor-only metadata and permission operations do not select
-    // names: the original open (or the command's declared stdin/stdout
-    // contract) already owns the dependency. In particular a deleted
-    // inode's procfs spelling must never be treated as a caller pathname.
-    let descriptor_only = exec_operand.is_empty()
-        || matches!(
-            &kind,
-            CallKind::Lookup(
-                LookupKind::Metadata { .. }
-                    | LookupKind::Access { .. }
-                    | LookupKind::Readlink { .. }
-                    | LookupKind::Filesystem
-                    | LookupKind::ChangeDirectory
-            ) | CallKind::Mutation {
-                kind: MutationKind::Metadata { .. } | MutationKind::Truncate,
-                ..
-            }
-        ) && match operation.path() {
-            PathArgument::Descriptor(_) => true,
-            PathArgument::Name { address, .. } => {
-                address == 0 || read_bytes::<1>(pid, address).is_ok_and(|byte| byte == [0])
-            }
-        };
+    let descriptor_only = exec_operand.is_empty() || descriptor_only(pid, operation, &kind);
     prepare_directory_call(receipt, pid, &args, &path, &mut kind)?;
     let kernel_entries = match (&path, &kind) {
         (Ok(Some(path)), CallKind::Lookup(kind)) if !descriptor_only => {
@@ -818,8 +821,9 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
         }
         _ => Ok(BTreeMap::new()),
     };
-    let exec = if let (Ok(Some(path)), CallKind::Lookup(kind @ LookupKind::Execute { .. })) =
-        (&path, &kind)
+    let exec = if !descriptor_only
+        && let (Ok(Some(path)), CallKind::Lookup(kind @ LookupKind::Execute { .. })) =
+            (&path, &kind)
     {
         Some(exec::Selection::capture(
             receipt,

@@ -37,7 +37,7 @@ pub fn descriptor_link_name(path: &BuildPath) -> bool {
     parts.next() == Some(b"fd") && process_link_name(path)
 }
 
-pub(crate) fn executable_link_name(path: &BuildPath) -> bool {
+pub fn executable_link_name(path: &BuildPath) -> bool {
     path.as_bytes().ends_with(b"/exe") && process_link_name(path)
 }
 
