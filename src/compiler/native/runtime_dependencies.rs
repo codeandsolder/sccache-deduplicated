@@ -910,8 +910,16 @@ pub(super) fn restore_seed(
 #[derive(serde::Serialize)]
 enum RuntimeInputEvidence<'a> {
     Content(&'a TreeEntry),
-    Metadata { size: u64, attributes: TreeMetadata },
+    Metadata {
+        size: u64,
+        attributes: TreeMetadata,
+    },
     Member,
+    /// Retain the inode's declared attributes and topology; the compiler
+    /// owns invalidation of the source contents and their length.
+    CompilerSource {
+        attributes: TreeMetadata,
+    },
 }
 
 fn runtime_evidence(
@@ -923,6 +931,31 @@ fn runtime_evidence(
     live_links: &[crate::build_runtime::ContentId],
     mount_layout: Option<ContentId>,
 ) -> Result<crate::build_runtime::ContentId> {
+    projected_runtime_evidence(
+        root,
+        [content, metadata, topology],
+        negative,
+        live_links,
+        mount_layout,
+        None,
+    )
+}
+
+/// The source graph can own bytes independently of explicit metadata use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceProjection {
+    CompilerOwned,
+    MetadataObserved,
+}
+
+fn projected_runtime_evidence(
+    root: &TreeManifest,
+    [content, metadata, topology]: [&BTreeSet<BuildPath>; 3],
+    negative: ContentId,
+    live_links: &[ContentId],
+    mount_layout: Option<ContentId>,
+    sources: Option<&BTreeMap<TreePath, SourceProjection>>,
+) -> Result<ContentId> {
     let mut content = content
         .iter()
         .filter(|path| path.as_bytes() != b"/")
@@ -946,11 +979,34 @@ fn runtime_evidence(
     // geometry, not on unrelated regular-file bytes. No additional caller
     // directory is inventoried for this identity.
     for (path, entry) in &root.entries {
-        let entry = match entry {
-            TreeEntry::File {
-                blob,
-                metadata: attributes,
-            } if !content.contains(path) => {
+        let source = sources.and_then(|sources| sources.get(path));
+        let entry = match (entry, source) {
+            (
+                TreeEntry::File {
+                    metadata: attributes,
+                    ..
+                },
+                Some(SourceProjection::CompilerOwned),
+            ) => RuntimeInputEvidence::CompilerSource {
+                attributes: *attributes,
+            },
+            (
+                TreeEntry::File {
+                    blob,
+                    metadata: attributes,
+                },
+                Some(SourceProjection::MetadataObserved),
+            ) => RuntimeInputEvidence::Metadata {
+                size: blob.size,
+                attributes: *attributes,
+            },
+            (
+                TreeEntry::File {
+                    blob,
+                    metadata: attributes,
+                },
+                _,
+            ) if !content.contains(path) => {
                 if metadata.contains(path) {
                     RuntimeInputEvidence::Metadata {
                         size: blob.size,
@@ -965,7 +1021,11 @@ fn runtime_evidence(
         entries.insert(path, entry);
     }
     let mut digest = crate::util::CompilerKeyHasher::new();
-    digest.delimiter(b"native-observed-runtime-closure-v4");
+    if sources.is_some() {
+        digest.delimiter(b"native-observed-external-closure-v1");
+    } else {
+        digest.delimiter(b"native-observed-runtime-closure-v4");
+    }
     digest.update(negative.as_bytes());
     if let Some(layout) = mount_layout {
         digest.delimiter(b"observed-mount-layout");
@@ -973,6 +1033,54 @@ fn runtime_evidence(
     }
     digest.update(&sccache_binary_codec::encoding().encode(&(root.root, entries, live_links))?);
     Ok(digest.finish())
+}
+
+/// Candidate compiler-owned file projection. Use the canonical inode, not
+/// the source spelling: an independent byte or metadata read through any
+/// hardlink member is a dependency of the same regular file.
+fn source_projection(
+    root: &TreeManifest,
+    analyzed: &BTreeSet<BuildPath>,
+    opaque_content: &BTreeSet<BuildPath>,
+    opaque_metadata: &BTreeSet<BuildPath>,
+) -> Result<BTreeMap<TreePath, SourceProjection>> {
+    let canonical = |paths: &BTreeSet<BuildPath>| -> Result<BTreeSet<TreePath>> {
+        let mut inodes = BTreeSet::new();
+        for path in paths {
+            if path.as_bytes() == b"/" {
+                continue;
+            }
+            let path = TreePath::new(path.as_bytes()[1..].to_vec())?;
+            match root.entries.get(&path) {
+                Some(TreeEntry::File { .. }) => {
+                    inodes.insert(path);
+                }
+                Some(TreeEntry::Hardlink(target))
+                    if matches!(root.entries.get(target), Some(TreeEntry::File { .. })) =>
+                {
+                    inodes.insert(target.clone());
+                }
+                _ => {}
+            }
+        }
+        Ok(inodes)
+    };
+    let analyzed = canonical(analyzed)?;
+    let external = canonical(opaque_content)?;
+    let metadata = canonical(opaque_metadata)?;
+    Ok(analyzed
+        .difference(&external)
+        .map(|path| {
+            (
+                path.clone(),
+                if metadata.contains(path) {
+                    SourceProjection::MetadataObserved
+                } else {
+                    SourceProjection::CompilerOwned
+                },
+            )
+        })
+        .collect())
 }
 
 /// A dep-info entry describes a compiler input, not every use of that
@@ -1184,6 +1292,50 @@ pub(super) fn resolve_early(
     DependencyDecision::EarlyArtifact { approved: false }
 }
 
+/// Inspect the independent external closure without using it to authorize
+/// seed reuse. Full action evidence remains the publication and seed guard.
+fn log_source_projection(
+    capture: &Capture<'_>,
+    root: &TreeManifest,
+    namespace: &ManifestNamespace<'_>,
+    receipt: &RuntimeReceipt,
+    live_links: &[ContentId],
+) -> Result<()> {
+    if capture.spec.source_driver.is_none()
+        || receipt.analyzed_sources().is_none()
+        || !log::log_enabled!(log::Level::Debug)
+    {
+        return Ok(());
+    }
+    let sources = source_projection(
+        root,
+        &capture.analyzed_source_content,
+        &capture.opaque_content,
+        &capture.opaque_metadata,
+    )?;
+    let external = projected_runtime_evidence(
+        root,
+        [
+            &capture.used_content,
+            &capture.used_metadata,
+            &capture.used_topology,
+        ],
+        absence_identity(&capture.negative)?,
+        live_links,
+        Some(namespace.mount_layout_identity()?),
+        Some(&sources),
+    )?;
+    debug!(
+        "candidate external root projection (not reuse authorization): {external:?}; {} source-only inodes, {} with independent metadata dependencies",
+        sources.len(),
+        sources
+            .values()
+            .filter(|&&role| role == SourceProjection::MetadataObserved)
+            .count()
+    );
+    Ok(())
+}
+
 fn resolve_attempt(
     plan: &mut CompilerPlan,
     native: Option<&NativePreparation>,
@@ -1229,25 +1381,6 @@ fn resolve_attempt(
         &members,
         retained.is_some(),
     )?;
-    if plan.spec.source_driver.is_some() {
-        debug!(
-            "compiler source provenance: {} loader-only content names, {} dual-role content names, {} opaque content names, {} analyzed-only content names, {} independently observed metadata names",
-            capture
-                .compiler_source_content
-                .difference(&capture.opaque_content)
-                .count(),
-            capture
-                .compiler_source_content
-                .intersection(&capture.opaque_content)
-                .count(),
-            capture.opaque_content.len(),
-            capture
-                .analyzed_source_content
-                .difference(&capture.opaque_content)
-                .count(),
-            capture.opaque_metadata.len()
-        );
-    }
     capture.log(validation);
     if let Validation::Verified(_) = validation {
         capture.recheck()?;
@@ -1255,6 +1388,17 @@ fn resolve_attempt(
         // Its completed namespace observations suffice for this artifact.
         if scope == ValidationScope::Early && retained.is_none() {
             return Ok(DependencyDecision::EarlyArtifact { approved: true });
+        }
+        if let Err(error) = log_source_projection(
+            &capture,
+            &root,
+            &namespace,
+            receipt,
+            retained.map_or(plan.runtime_link_contexts.as_slice(), |prior| {
+                prior.link_contexts.as_slice()
+            }),
+        ) {
+            debug!("candidate external root projection unavailable: {error:#}");
         }
         let negative = absence_identity(&capture.negative)?;
         let mut used_content = std::mem::take(&mut capture.used_content);
@@ -1392,6 +1536,69 @@ mod tests {
             entry(b"selected changed"),
         );
         assert_ne!(before, key(&root, negative)?);
+        Ok(())
+    }
+
+    #[test]
+    fn projected_external_closure_retains_dual_role_inode_dependencies() -> Result<()> {
+        let file = |bytes: &[u8]| TreeEntry::File {
+            blob: crate::build_runtime::BlobRef {
+                id: ContentId::of(bytes),
+                size: bytes.len() as u64,
+            },
+            metadata: TreeMetadata::compiler_file(0o644),
+        };
+        let path = |name: &[u8]| TreePath::new(name.to_vec());
+        let absolute = |name: &[u8]| BuildPath::new([b"/", name].concat());
+        let source = path(b"source")?;
+        let alias = path(b"alias")?;
+        let mut root = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([
+                (source.clone(), file(b"old")),
+                (alias.clone(), TreeEntry::Hardlink(source.clone())),
+                (path(b"external")?, file(b"outside")),
+            ]),
+        };
+        let analyzed = BTreeSet::from([absolute(b"source")?]);
+        let external = BTreeSet::from([absolute(b"external")?]);
+        let content = analyzed.union(&external).cloned().collect::<BTreeSet<_>>();
+        let topology = BTreeSet::from([absolute(b"alias")?]);
+        let digest = |root: &TreeManifest,
+                      opaque: &BTreeSet<BuildPath>,
+                      explicit_metadata: &BTreeSet<BuildPath>|
+         -> Result<ContentId> {
+            let sources = source_projection(root, &analyzed, opaque, explicit_metadata)?;
+            projected_runtime_evidence(
+                root,
+                [&content, &content, &topology],
+                ContentId::of(b"absence"),
+                &[],
+                None,
+                Some(&sources),
+            )
+        };
+        let no_metadata = BTreeSet::new();
+        let alias_metadata = BTreeSet::from([absolute(b"alias")?]);
+        let alias_content = external
+            .union(&alias_metadata)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let original = digest(&root, &external, &no_metadata)?;
+        let metadata_guard = digest(&root, &external, &alias_metadata)?;
+        let content_guard = digest(&root, &alias_content, &no_metadata)?;
+        root.entries.insert(source.clone(), file(b"new"));
+        assert_eq!(original, digest(&root, &external, &no_metadata)?);
+        assert_eq!(metadata_guard, digest(&root, &external, &alias_metadata)?);
+        assert_ne!(content_guard, digest(&root, &alias_content, &no_metadata)?);
+        root.entries.insert(source.clone(), file(b"longer source"));
+        assert_eq!(original, digest(&root, &external, &no_metadata)?);
+        assert_ne!(metadata_guard, digest(&root, &external, &alias_metadata)?);
+        root.entries.insert(path(b"external")?, file(b"changed"));
+        assert_ne!(original, digest(&root, &external, &no_metadata)?);
+        root.entries.insert(path(b"external")?, file(b"outside"));
+        root.entries.insert(alias, file(b"longer source"));
+        assert_ne!(original, digest(&root, &external, &no_metadata)?);
         Ok(())
     }
 
