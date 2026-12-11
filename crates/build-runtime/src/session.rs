@@ -453,6 +453,7 @@ struct Session {
     hit_action: Option<ActionKey>,
     capacity: Option<OwnedSemaphorePermit>,
     admission_owner: Option<crate::PeerId>,
+    admission_claimed: bool,
     admission_wait: Option<crate::FlightObservation>,
     recompute_identity: Option<ContentId>,
     replica_offered: bool,
@@ -866,6 +867,7 @@ impl NativeSessions {
                 hit_action,
                 capacity: Some(capacity),
                 admission_owner,
+                admission_claimed: false,
                 admission_wait: None,
                 recompute_identity: None,
                 replica_offered: false,
@@ -900,6 +902,7 @@ impl NativeSessions {
             return Err(NativeLeaseRejected::Expired.into());
         }
         session.expires = self.deadline();
+        session.admission_claimed = true;
         Ok(())
     }
 
@@ -2279,13 +2282,17 @@ impl NativeSessions {
     /// The executor has pinned all input trees and no longer needs origin
     /// transfers. Release unconsumed claims before entering the CPU queue.
     ///
+    /// Returns true only for the first successful transition, so a replay
+    /// cannot double-report the scheduler observation.
+    ///
     /// # Errors
     /// Returns an error for an invalid or unauthorized action ticket.
-    pub fn inputs_staged(&self, ticket: Ticket, publisher: Publisher) -> Result<()> {
+    pub fn inputs_staged(&self, ticket: Ticket, publisher: Publisher) -> Result<bool> {
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         let action = self.pending_worker(&mut state, publisher)?;
-        if !action.inputs_staged {
+        let changed = !action.inputs_staged;
+        if changed {
             // A flight can remain live through another action even when
             // this action no longer needs it. Release only our own claim.
             for (_, flight) in action.demands.values() {
@@ -2305,7 +2312,7 @@ impl NativeSessions {
             state.changes.send_replace(());
         }
         drop(state);
-        Ok(())
+        Ok(changed)
     }
 
     fn authorize_origin(&self, state: &mut Session, sender: crate::PeerId) -> Result<()> {
@@ -2745,18 +2752,24 @@ impl NativeSessions {
     /// # Errors
     /// Returns an error for unauthorized tickets or publication already in progress.
     pub fn close(&self, ticket: Ticket, reader: Publisher) -> Result<()> {
-        self.close_checked(ticket, |state| self.authorize_reader(state, reader))
+        self.close_checked(ticket, |state| {
+            self.authorize_reader(state, reader)?;
+            Ok(true)
+        })
+        .map(|_| ())
     }
 
     fn close_checked(
         &self,
         ticket: Ticket,
-        authorize: impl FnOnce(&mut Session) -> Result<()>,
-    ) -> Result<()> {
+        authorize: impl FnOnce(&mut Session) -> Result<bool>,
+    ) -> Result<bool> {
         let session = self.get(ticket)?;
         let previous = {
             let mut state = Self::lock(&session)?;
-            authorize(&mut state)?;
+            if !authorize(&mut state)? {
+                return Ok(false);
+            }
             ensure!(
                 !matches!(state.phase, Phase::Publishing(_)),
                 "native publication in progress"
@@ -2771,7 +2784,7 @@ impl NativeSessions {
         let removed = self.sessions()?.remove(&ticket);
         drop(removed);
         drop(previous);
-        Ok(())
+        Ok(true)
     }
 
     /// Fail an action from its authenticated publisher, releasing its permit.

@@ -319,7 +319,7 @@ impl Incoming {
                 let Body { bytes, budget } = body;
                 let reply = match handler {
                     Some(service) => match (service.handler)(link.remote, bytes).await {
-                        Ok(bytes) if bytes.len() <= MAX_MESSAGE => Ok(bytes),
+                        Ok(reply) if reply.body.len() <= MAX_MESSAGE => Ok(reply.accept()),
                         Ok(_) => Err(Fault::Rejected("mesh RPC reply exceeds limit".to_owned())),
                         Err(error)
                             if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
