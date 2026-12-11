@@ -93,6 +93,8 @@ struct CoffInputs {
     search: Vec<PathBuf>,
     outputs: BTreeMap<String, PathBuf>,
     default_maps: BTreeSet<String>,
+    reproduce: Option<PathBuf>,
+    linkrepro: Option<PathBuf>,
     flags: BTreeSet<Flag>,
     pdb: PdbInputs,
     response_quoting: Option<OsString>,
@@ -262,10 +264,8 @@ impl CoffInputs {
             | b"lto-cs-profile-file" => {
                 self.direct_files.insert(path(value));
             }
-            b"linkrepro" => {
-                self.outputs
-                    .insert("reproduce".into(), path(value).join("repro.tar"));
-            }
+            b"linkrepro" => self.linkrepro = Some(path(value).join("repro.tar")),
+            b"reproduce" => self.reproduce = Some(path(value)),
             b"order" => {
                 let file = value
                     .strip_prefix(b"@")
@@ -292,7 +292,6 @@ impl CoffInputs {
             | b"manifestfile"
             | b"map"
             | b"lldmap"
-            | b"reproduce"
             | b"output-def"
             | b"lto-obj-path"
             | b"opt-remarks-filename"
@@ -423,6 +422,25 @@ impl CoffInputs {
             }
         }
         Ok(search)
+    }
+
+    /// LLD prioritizes the last /reproduce over the last /linkrepro,
+    /// regardless of relative order. An empty explicit path is still an
+    /// override (the real linker diagnoses it); it is not the cwd.
+    fn select_reproduction(&mut self, ambient: Option<&Path>) -> bool {
+        let selected = self
+            .reproduce
+            .take()
+            .or_else(|| self.linkrepro.take())
+            .or_else(|| ambient.map(Path::to_owned));
+        if let Some(path) = selected {
+            if !path.as_os_str().is_empty() {
+                self.outputs.insert("reproduce".into(), path);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn read_definitions(
@@ -562,8 +580,11 @@ impl CoffInputs {
         if let Some((file, presence)) = import {
             insert(file, presence);
         }
-        // LLD returns immediately after writing a DEF-only import
-        // library: /out is an image-name selector, not another artifact.
+        // Reproduction starts before even the DEF-only import-library
+        // exit; all other ordinary image companions remain inactive.
+        if let Some(file) = self.outputs.remove("reproduce") {
+            insert(file, OutputPresence::Required);
+        }
         if import_only {
             return Ok(outputs);
         }
@@ -636,6 +657,12 @@ impl CoffInputs {
         }
         Ok(result)
     }
+}
+
+pub(super) fn ignores_environment(words: &[OsString]) -> Result<bool> {
+    Ok(CoffInputs::parse(words.to_vec())?
+        .flags
+        .contains(&Flag::IgnoreEnvironment))
 }
 
 pub(super) fn response_quoting(words: &[OsString]) -> Result<Option<OsString>> {
@@ -865,6 +892,11 @@ pub(super) fn discover(
         resolver.queue_library(name)?;
     }
     resolver.scan_pending()?;
+    if plan.select_reproduction(configuration.reproduce.as_deref()) {
+        resolver.closure.paths.opaque = true;
+        resolver.closure.paths.preserve_archive_bytes = true;
+        resolver.closure.paths.archive_projection = false;
+    }
     resolver.closure.outputs =
         plan.output_paths(cwd, &mut resolver.closure.paths, resolver.possible_exports)?;
     Ok(resolver.closure)
