@@ -355,7 +355,7 @@ impl Client {
         let mut retired = Vec::new();
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         sessions.retain(|_, session| {
-            session.expire_idle().map_or(true, |released| {
+            session.expire_idle().is_none_or(|released| {
                 retired.push(released);
                 false
             })
