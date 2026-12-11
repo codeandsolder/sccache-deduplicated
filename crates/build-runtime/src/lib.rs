@@ -52,6 +52,9 @@ pub enum DiscoveryMode {
     /// executes userspace code. Capture the installed invocation coordinates.
     /// The initial launcher runs normally; this is not a purity proof.
     SelectExecutable,
+    /// Stop at a root-replacing exec, admitting only modeled launcher effects.
+    /// No selected image is resumed; unsupported effects abort before entry.
+    GuardedSelectExecutable,
     /// Capture bounded process output and own descendant lifetime, without
     /// observing filesystem or executable inputs.
     CaptureOnly,

@@ -72,6 +72,8 @@ case "$tier" in
       discovery::capture_only_preserves_eof_output_and_status_without_observations
       discovery::discovery_deadline_and_combined_capture_budget
       discovery::discovery_drains_both_pipes_and_preserves_exit_status
+      discovery::guarded_launcher_preserves_terminal_invocation_and_blocks_effects
+      native_driver_wrapper_contracts
       discovery::normalization_only_preserves_writable_and_excluded_metadata
       discovery::successful_exec_observations_retain_aliases_and_actual_images
       dist::http::server::native::tests::native_action_transfers_inputs_executes_and_retains_worker_result
@@ -118,7 +120,7 @@ case "$tier" in
     ;;
   release-core|release-final)
     : "${2:?release test archive required}"
-    filter='not test(/_benchmark$|(^|::)benchmark_/) & not test(=dashboard_fixture_process) & not test(=native_final_binary_smoke) & not test(=compiler::native::tests::native_recorded_compiler_invocation)'
+    filter='not test(/_benchmark$|(^|::)benchmark_/) & not test(=dashboard_fixture_process) & not test(=native_final_binary_smoke) & not test(=compiler::native::tests::native_recorded_compiler_invocation) & not test(=native_driver_wrapper_contracts) & not test(=native_wave7_cross_compiler_contract)'
     if [[ $tier == release-core ]]; then
       filter+=' & not binary(=dashboard_browser)'
     else
@@ -141,16 +143,27 @@ case "$tier" in
     # Reuse the archived harness to exercise the exact published ELF.
     install -m 0755 "$2" "$subject"
     cmp "$2" "$subject"
-    env -u CARGO_BUILD_WARNINGS cargo nextest run --binaries-metadata "$metadata" \
-      --cargo-metadata "$target/nextest/cargo-metadata.json" \
-      --workspace-remap "$PWD" --target-dir-remap "$target" \
-      --profile ci-isolated --run-ignored all --no-fail-fast --no-tests=fail \
-      -E '(binary(=native_dist) & test(=native_final_binary_smoke)) | (binary(=dist) & test(=test_dist_basic))'
-    exit
+    # Individually required selections make a missing named test fatal even
+    # when an archived executable inventory contains other smoke tests.
+    # All selections exercise the same already-installed final executable.
+    smoke_filters=(
+      '(binary(=native_dist) & test(=native_final_binary_smoke)) | (binary(=dist) & test(=test_dist_basic))'
+      'binary(=native_dist) & test(=native_driver_wrapper_contracts)'
+      'binary(=native_dist) & test(=native_wave7_cross_compiler_contract)'
+    )
+    status=0
+    for smoke in "${smoke_filters[@]}"; do
+      env -u CARGO_BUILD_WARNINGS cargo nextest run --binaries-metadata "$metadata" \
+        --cargo-metadata "$target/nextest/cargo-metadata.json" \
+        --workspace-remap "$PWD" --target-dir-remap "$target" \
+        --profile ci-isolated --run-ignored all --no-fail-fast --no-tests=fail \
+        -E "$smoke" || status=$?
+    done
+    exit "$status"
     ;;
   *) exit 2 ;;
 esac
-compile_inventory "${args[@]}" --lib --bins
+compile_inventory "${args[@]}" --lib --bins --test native_dist
 # Both Nextest selections use the same test inventory, without recompilation.
 # Retain a failure from any selection while collecting the others' results.
 status=0

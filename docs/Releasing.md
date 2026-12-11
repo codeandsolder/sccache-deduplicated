@@ -32,7 +32,16 @@ section without relinking. Every fleet role receives that same portable
 executable. Core integration tests start as soon as the test archive is ready;
 the dashboard tests and final-executable smoke wait only for the assembled
 binary and test archive. The final smoke uses the published bytes and checks
-CLI identity, real distributed execution and verified cache replay.
+CLI identity, real distributed execution and verified cache replay. It also runs the
+transparent/opaque wrapper contract (also mandatory on ordinary PRs) and
+the Wave7 external-toolchain regression: five distinct object destinations
+must share a single action key and deliver identical AArch64 ELF objects.
+The latter uses the actual generated launcher logic with a checksum-pinned
+OpenWrt 25.12.0 AArch64 musl GCC 14.3.0 distribution; only the toolchain
+installation path is substituted. The original host used GCC 14.4.0, so
+this is a portable regression for its launcher behavior, not a byte-for-byte
+copy of that SDK. A missing fixture fails release qualification. No
+deployed peer version is used as the executable under test.
 Publication requires both the build and execution jobs to
 pass and verifies the embedded source revision, ABI, capabilities and asset
 generation before publishing an immutable `sccache-ci-<full source SHA>` GitHub Release. Only the
