@@ -493,14 +493,24 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             LookupOutcome::Error(errno) => {
                 if let LookupKind::Execute {
                     missing_interpreters,
+                    inaccessible_script,
                     ..
                 } = kind
-                    && !missing_interpreters.is_empty()
+                    && (!missing_interpreters.is_empty() || *inaccessible_script)
                 {
                     ensure!(
-                        *errno == libc::ENOENT && missing_interpreters.len() <= 8,
+                        *errno == libc::ENOENT
+                            && missing_interpreters.len() <= 8
+                            && (!*inaccessible_script || missing_interpreters.is_empty()),
                         "invalid failed executable interpreter evidence"
                     );
+                    if *inaccessible_script {
+                        ensure!(
+                            matches!(observed, NamespaceLookup::Present { object, .. } if object.kind == PathKind::File),
+                            "inaccessible script does not name an admitted file"
+                        );
+                        return Ok(());
+                    }
                     return self.missing_exec_interpreters(&observed, missing_interpreters);
                 }
                 validate_error(&observed, *errno, kind)
@@ -686,6 +696,17 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         // A magic link target must be an admitted or generated
         // namespace object, not an arbitrary worker-host filename.
         for (path, entry) in kernel_entries {
+            if let PathKind::DescriptorLink { opened, .. } = entry
+                && super::kernel::executable_link_name(path)
+            {
+                let node = self.overlay.descriptor(*opened)?;
+                ensure!(
+                    self.executed_images
+                        .iter()
+                        .any(|image| image.same_inode(node)),
+                    "process executable link does not refer to an observed image"
+                );
+            }
             let PathKind::MagicLink(target) = entry else {
                 continue;
             };
@@ -711,6 +732,38 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
                 );
             }
         }
+        Ok(())
+    }
+
+    fn executed(
+        &mut self,
+        image: &ObservedPath,
+        chain: &[ObservedPath],
+        interpreter: Option<&ObservedPath>,
+        opened: u64,
+    ) -> Result<()> {
+        let (last, scripts) = chain
+            .split_last()
+            .context("missing executed image selection")?;
+        for executable in scripts.iter().chain(interpreter) {
+            let (_, node) = self.present(executable, true)?;
+            ensure!(
+                node.kind == PathKind::File,
+                "executed dependency is not a regular file"
+            );
+        }
+        let (path, installed) = self.present(last, true)?;
+        ensure!(
+            installed.kind == PathKind::File,
+            "installed executable is not a regular file"
+        );
+        ensure!(
+            installed.resolved_spelling(&path) == image.as_bytes(),
+            "installed image contradicts executable selection"
+        );
+        self.overlay
+            .remember_descriptor(opened, installed.clone())?;
+        self.executed_images.push(installed);
         Ok(())
     }
 
@@ -765,21 +818,17 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
                 result
             }
             RuntimeObservation::Executed {
-                path,
                 image,
                 chain,
                 interpreter,
+                opened,
+                kernel_entries,
+                ..
             } => {
-                let (_, installed) = self.present(image, true)?;
-                for executable in chain.iter().chain([path, image]).chain(interpreter.iter()) {
-                    let (_, node) = self.present(executable, true)?;
-                    ensure!(
-                        node.kind == PathKind::File,
-                        "executed dependency is not a regular file"
-                    );
-                }
-                self.executed_images.push(installed);
-                Ok(())
+                self.install_kernel_entries(kernel_entries)?;
+                let result = self.executed(image, chain, interpreter.as_ref(), *opened);
+                self.overlay.kernel_entries(&BTreeMap::new());
+                result
             }
         }
     }
@@ -1155,6 +1204,8 @@ mod tests {
                 image: executable.clone(),
                 chain: vec![executable],
                 interpreter: None,
+                opened: 0,
+                kernel_entries: BTreeMap::new(),
             },
         );
         Ok(RuntimeReceipt {
@@ -1932,6 +1983,7 @@ mod tests {
                 kind: LookupKind::Execute {
                     flags: 0,
                     missing_interpreters: chain,
+                    inaccessible_script: false,
                 },
                 outcome: LookupOutcome::Error(libc::ENOENT),
                 kernel_entries: BTreeMap::new(),

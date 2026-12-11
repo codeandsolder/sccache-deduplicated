@@ -5,6 +5,7 @@
 //! before the launcher's exec.
 
 mod directory;
+mod exec;
 
 use super::{
     DiscoveryMode, Observations, Operation, PathArgument, Pending, QueryMonitor, SyscallArguments,
@@ -233,6 +234,7 @@ pub(super) struct Call {
     kernel_entries: Result<BTreeMap<BuildPath, PathKind>>,
     descriptor_only: bool,
     blocking: Option<BlockedOpen>,
+    exec: Option<Result<exec::Selection>>,
 }
 
 fn path_bytes(path: &Path) -> Result<ObservedPath> {
@@ -301,6 +303,7 @@ fn lookup_kind(
                 0
             },
             missing_interpreters: Vec::new(),
+            inaccessible_script: false,
         },
         Operation::Metadata { .. } => {
             #[cfg(target_arch = "x86_64")]
@@ -552,7 +555,8 @@ fn topology_entry(
             } else {
                 target
             };
-            if crate::runtime_receipt::kernel::descriptor_link_name(logical)
+            if (crate::runtime_receipt::kernel::descriptor_link_name(logical)
+                || crate::runtime_receipt::kernel::executable_link_name(logical))
                 && let Some(opened) = receipt.descriptor_at(root, logical)?
             {
                 Some(PathKind::DescriptorLink { target, opened })
@@ -768,28 +772,30 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
     if let Some(descriptor) = descriptor_link_operand(pid, number, &args, &mut kind) {
         path = Ok(Some(descriptor));
     }
+    let exec_operand = exec::normalize_operand(pid, number, &args, &mut path, &mut kind)?;
     // Descriptor-only metadata and permission operations do not select
     // names: the original open (or the command's declared stdin/stdout
     // contract) already owns the dependency. In particular a deleted
     // inode's procfs spelling must never be treated as a caller pathname.
-    let descriptor_only = matches!(
-        &kind,
-        CallKind::Lookup(
-            LookupKind::Metadata { .. }
-                | LookupKind::Access { .. }
-                | LookupKind::Readlink { .. }
-                | LookupKind::Filesystem
-                | LookupKind::ChangeDirectory
-        ) | CallKind::Mutation {
-            kind: MutationKind::Metadata { .. } | MutationKind::Truncate,
-            ..
-        }
-    ) && match operation.path() {
-        PathArgument::Descriptor(_) => true,
-        PathArgument::Name { address, .. } => {
-            address == 0 || read_bytes::<1>(pid, address).is_ok_and(|byte| byte == [0])
-        }
-    };
+    let descriptor_only = exec_operand.is_empty()
+        || matches!(
+            &kind,
+            CallKind::Lookup(
+                LookupKind::Metadata { .. }
+                    | LookupKind::Access { .. }
+                    | LookupKind::Readlink { .. }
+                    | LookupKind::Filesystem
+                    | LookupKind::ChangeDirectory
+            ) | CallKind::Mutation {
+                kind: MutationKind::Metadata { .. } | MutationKind::Truncate,
+                ..
+            }
+        ) && match operation.path() {
+            PathArgument::Descriptor(_) => true,
+            PathArgument::Name { address, .. } => {
+                address == 0 || read_bytes::<1>(pid, address).is_ok_and(|byte| byte == [0])
+            }
+        };
     prepare_directory_call(receipt, pid, &args, &path, &mut kind)?;
     let kernel_entries = match (&path, &kind) {
         (Ok(Some(path)), CallKind::Lookup(kind)) if !descriptor_only => {
@@ -812,12 +818,27 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
         }
         _ => Ok(BTreeMap::new()),
     };
+    let exec = if let (Ok(Some(path)), CallKind::Lookup(kind @ LookupKind::Execute { .. })) =
+        (&path, &kind)
+    {
+        Some(exec::Selection::capture(
+            receipt,
+            pid,
+            path,
+            kind,
+            &kernel_entries,
+            exec_operand,
+        ))
+    } else {
+        None
+    };
     Ok(Pending {
         runtime: Some(Call {
             kind,
             kernel_entries,
             descriptor_only,
             blocking: None,
+            exec,
         }),
         operation,
         path,
@@ -1333,6 +1354,10 @@ impl Receipt {
         if !metadata.is_file() && !metadata.file_type().is_symlink() {
             return Ok(None);
         }
+        self.register_inode(&metadata).map(Some)
+    }
+
+    fn register_inode(&self, metadata: &fs::Metadata) -> Result<u64> {
         let mut data = self
             .shared
             .lock()
@@ -1344,7 +1369,7 @@ impl Receipt {
         data.descriptors
             .insert((metadata.dev(), metadata.ino()), token);
         drop(data);
-        Ok(Some(token))
+        Ok(token)
     }
 
     fn descriptor_at(
@@ -1512,13 +1537,17 @@ impl Receipt {
             .flatten();
         match call.kind {
             CallKind::Lookup(mut kind) => {
+                let mut kernel_entries = call.kernel_entries?;
                 if let LookupKind::Execute {
                     missing_interpreters,
+                    inaccessible_script,
                     ..
                 } = &mut kind
                     && outcome == LookupOutcome::Error(libc::ENOENT)
                 {
-                    *missing_interpreters = missing_exec_interpreters(pid, &path)?;
+                    let selection = call.exec.context("missing executable entry capture")??;
+                    (kernel_entries, *missing_interpreters, *inaccessible_script) =
+                        selection.missing()?;
                 }
                 self.record_at(
                     slot,
@@ -1526,7 +1555,7 @@ impl Receipt {
                         path,
                         kind,
                         outcome,
-                        kernel_entries: call.kernel_entries?,
+                        kernel_entries,
                     },
                 )
             }
@@ -1563,8 +1592,8 @@ impl Receipt {
         }
     }
 
-    pub(super) fn executed(&mut self, pid: Pid, operand: Option<PathBuf>) -> Result<()> {
-        let Some(path) = operand else {
+    pub(super) fn executed(&mut self, pid: Pid, pending: Option<Pending>) -> Result<()> {
+        let Some(pending) = pending else {
             ensure!(
                 !self.compiler_exec,
                 "unobserved runtime executable transition"
@@ -1572,101 +1601,12 @@ impl Receipt {
             return Ok(());
         };
         self.compiler_exec = true;
-        let image = fs::read_link(format!("/proc/{pid}/exe"))?;
-        let cwd = directory_descriptor(pid, libc::AT_FDCWD)?;
-        let chain = executed_chain(pid, &path, &cwd)?;
-        let interpreter = super::executable::elf_interpreter(pid)?.map(|path| cwd.join(path));
-        self.record(RuntimeObservation::Executed {
-            path: path_bytes(&path)?,
-            image: path_bytes(&image)?,
-            chain,
-            interpreter: interpreter.as_deref().map(path_bytes).transpose()?,
-        })
-    }
-}
-
-/// A failed exec can resolve its invoked inode successfully and still
-/// return ENOENT when the kernel opens a shebang or ELF interpreter.
-/// Inspect the exact executable in the stopped tracee's namespace, not
-/// the observer's host path or the compiler's command-line grammar.
-fn missing_exec_interpreters(pid: Pid, invoked: &ObservedPath) -> Result<Vec<ObservedPath>> {
-    let root = open(
-        format!("/proc/{pid}/root"),
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let cwd = directory_descriptor(pid, libc::AT_FDCWD)?;
-    let mut path = PathBuf::from(std::ffi::OsStr::from_bytes(invoked.as_bytes()));
-    let mut chain = Vec::new();
-    let mut loader = false;
-    loop {
-        let file = match openat2(
-            &root,
-            &path,
-            OFlags::RDONLY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
-        ) {
-            Ok(file) => File::from(file),
-            Err(rustix::io::Errno::NOENT) => return Ok(chain),
-            Err(error) => return Err(error).context("inspect failed exec interpreter"),
-        };
-        ensure!(!loader, "failed ELF exec has no missing loader");
-        let (interpreter, is_loader) = executable_interpreter(file)?;
-        loader = is_loader;
-        path = cwd.join(interpreter.context("failed exec has no interpreter")?);
-        let entry = path_bytes(&path)?;
-        ensure!(
-            !chain.contains(&entry) && chain.len() < 8,
-            "invalid failed exec interpreter chain"
-        );
-        chain.push(entry);
-    }
-}
-
-fn executable_interpreter(mut file: File) -> Result<(Option<PathBuf>, bool)> {
-    if let Some(script) = crate::executable::script_interpreter_reader(&mut file)? {
-        return Ok((Some(script), false));
-    }
-    file.rewind()?;
-    let cache = object::read::ReadCache::new(file);
-    let image = object::File::parse(&cache).context("invalid failed ELF image")?;
-    Ok((crate::executable::elf_interpreter(&image, &cache)?, true))
-}
-
-/// Resolve shebang dependencies relative to the actual tracee root. Opening
-/// /proc/pid/root/<name> with ordinary open would follow absolute symlinks
-/// into the observer's namespace instead.
-fn executed_chain(pid: Pid, invoked: &Path, cwd: &Path) -> Result<Vec<ObservedPath>> {
-    let root = open(
-        format!("/proc/{pid}/root"),
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let image = fs::metadata(format!("/proc/{pid}/exe"))?;
-    let mut path = invoked.to_owned();
-    let mut chain = Vec::new();
-    loop {
-        let entry = path_bytes(&path)?;
-        ensure!(
-            !chain.contains(&entry) && chain.len() < 8,
-            "invalid runtime interpreter chain"
-        );
-        chain.push(entry);
-        let file = File::from(openat2(
-            &root,
-            &path,
-            OFlags::RDONLY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
-        )?);
-        let metadata = file.metadata()?;
-        if metadata.dev() == image.dev() && metadata.ino() == image.ino() {
-            return Ok(chain);
-        }
-        let interpreter = crate::executable::script_interpreter_reader(file)?
-            .context("unmodeled runtime executable format")?;
-        path = cwd.join(interpreter);
+        let selection = pending
+            .runtime
+            .context("missing runtime exec entry")?
+            .exec
+            .context("missing executable entry capture")??;
+        self.record(selection.installed(self, pid)?)
     }
 }
 

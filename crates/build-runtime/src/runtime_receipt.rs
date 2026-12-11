@@ -58,6 +58,8 @@ pub enum LookupKind {
         /// On ENOENT after resolving the invoked file, the actual kernel
         /// interpreter chain, ending in the missing interpreter name.
         missing_interpreters: Vec<ObservedPath>,
+        /// The kernel cannot expose an execveat script through a close-on-exec dirfd.
+        inaccessible_script: bool,
     },
     Enumerate,
     ChangeDirectory,
@@ -146,6 +148,10 @@ pub enum RuntimeObservation {
         /// The invoked spelling and each intermediate shebang interpreter.
         chain: Vec<ObservedPath>,
         interpreter: Option<ObservedPath>,
+        /// Attempt-local token for the installed image, including deleted inodes.
+        opened: u64,
+        /// Aliases captured before exec can close or replace the descriptor table.
+        kernel_entries: std::collections::BTreeMap<crate::BuildPath, overlay::PathKind>,
     },
 }
 
@@ -216,7 +222,18 @@ impl RuntimeReceipt {
                     descriptors.insert(*opened),
                     "duplicate observed open identity"
                 ),
-                RuntimeObservation::Executed { path, chain, .. } => {
+                RuntimeObservation::Executed {
+                    path,
+                    chain,
+                    opened,
+                    kernel_entries,
+                    ..
+                } => {
+                    validate_kernel_entries(kernel_entries, &descriptors)?;
+                    ensure!(
+                        descriptors.insert(*opened),
+                        "duplicate observed executable identity"
+                    );
                     ensure!(
                         chain.first() == Some(path) && chain.len() <= 8,
                         "invalid executable chain"

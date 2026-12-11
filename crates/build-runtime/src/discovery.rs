@@ -1346,15 +1346,13 @@ impl<'a> Tracees<'a> {
         };
         #[cfg(feature = "mapping")]
         let permit = self.runtime_queue.take(old);
-        let operand = match self.pending.remove(&old) {
-            Some(Pending {
-                operation: Operation::Execute(_),
-                path,
-                ..
-            }) => Some(path?.context("executed descriptor has no reconstructible file path")?),
-            None => None,
-            Some(_) => anyhow::bail!("exec replaced an unrelated pending syscall"),
-        };
+        let pending = self.pending.remove(&old);
+        ensure!(
+            pending
+                .as_ref()
+                .is_none_or(|pending| matches!(pending.operation, Operation::Execute(_))),
+            "exec replaced an unrelated pending syscall"
+        );
         ensure!(
             old != pid || !self.awaiting_exit.contains(&pid),
             "tracee {pid} reported exec after a failed resume"
@@ -1367,7 +1365,7 @@ impl<'a> Tracees<'a> {
         if observations.resume_mode().observes()
             || observations.mode == DiscoveryMode::SelectExecutable
         {
-            observations.executed(pid, operand)?;
+            observations.executed(pid, pending)?;
         }
         #[cfg(feature = "mapping")]
         drop(permit);
@@ -1820,11 +1818,18 @@ impl Observations<'_> {
         witness.observe(path);
     }
 
-    fn executed(&mut self, pid: Pid, operand: Option<PathBuf>) -> Result<()> {
+    fn executed(&mut self, pid: Pid, pending: Option<Pending>) -> Result<()> {
         #[cfg(feature = "mapping")]
         if let Some(receipt) = &mut self.runtime {
-            return receipt.executed(pid, operand);
+            return receipt.executed(pid, pending);
         }
+        let operand = pending
+            .map(|pending| {
+                pending
+                    .path?
+                    .context("executed descriptor has no reconstructible file path")
+            })
+            .transpose()?;
         if self.mode == DiscoveryMode::SelectExecutable && self.paths.exec_boundary.is_some() {
             return Ok(());
         }

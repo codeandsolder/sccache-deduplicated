@@ -3395,12 +3395,21 @@ fn descriptor_fixture(dir: &Path) -> Result<PathBuf> {
 fn descriptor_input_manifest(
     store: &NativeStore,
     base: crate::TreeId,
+    helper: &Path,
 ) -> Result<(TreeManifest, crate::TreeId)> {
     let mut manifest = store
         .lookup_tree(base)?
         .context("missing base")?
         .manifest()
         .clone();
+    let executable = manifest
+        .entries
+        .get(&TreePath::new(helper.as_os_str().as_bytes()[1..].to_vec())?)
+        .context("missing caller executable fixture")?
+        .clone();
+    manifest
+        .entries
+        .insert(TreePath::new(b"tmp/caller-helper".to_vec())?, executable);
     let input = store.stage(&b"original"[..])?;
     manifest.entries.insert(
         TreePath::new(b"tmp/caller-input".to_vec())?,
@@ -3463,8 +3472,8 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
     let helper = descriptor_fixture(dir.path())?;
     let store = NativeStore::open(&dir.path().join("store"))?;
     let helper_name = helper.to_str().context("fixture path is not UTF-8")?;
-    let base = shell_root_with_tools(&store, &[helper_name])?;
-    let (manifest, root) = descriptor_input_manifest(&store, base)?;
+    let base = shell_root_with_tools(&store, &[helper_name, "/bin/sh"])?;
+    let (manifest, root) = descriptor_input_manifest(&store, base, &helper)?;
     let (mut spec, policy) = shell_output_fixture(
         dir.path(),
         root,
@@ -3508,6 +3517,11 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
                     caller
                         .used
                         .contains(&BuildPath::new(b"/tmp/caller-input".to_vec())?)
+                );
+                assert!(
+                    caller
+                        .used
+                        .contains(&BuildPath::new(b"/tmp/caller-helper".to_vec())?)
                 );
                 Ok(Some(ContentId::of(b"verified descriptor fixture")))
             },

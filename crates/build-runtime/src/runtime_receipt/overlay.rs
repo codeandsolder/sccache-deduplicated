@@ -79,7 +79,8 @@ impl PathKind {
                 "invalid anonymous kernel descriptor link"
             ),
             Self::DescriptorLink { target, .. } => ensure!(
-                super::kernel::descriptor_link_name(path)
+                (super::kernel::descriptor_link_name(path)
+                    || super::kernel::executable_link_name(path))
                     && !target.is_empty()
                     && !target.contains(&0),
                 "invalid observed descriptor link"
@@ -515,6 +516,13 @@ impl<'a> RuntimeOverlay<'a> {
             inode: Inode::Unnamed(opened),
             descriptor_spelling: None,
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub(super) fn descriptor(&self, opened: u64) -> Result<&RuntimeNode> {
+        self.descriptors
+            .get(&opened)
+            .context("unknown observed inode identity")
     }
 
     #[cfg(all(target_os = "linux", feature = "mapping"))]

@@ -9,6 +9,8 @@
 #include <sys/stat.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <sys/wait.h>
+#include <stdlib.h>
 static int read_value(int fd, const char *expected) {
     char name[128], bytes[64] = {0};
     snprintf(name, sizeof(name), "/proc/thread-self/fd/%d", fd);
@@ -119,7 +121,84 @@ static int check_readonly_extent(void) {
     close(fd);
     return success;
 }
-int main(void) {
+static int wait_success(pid_t child) {
+    int status;
+    return child > 0 && waitpid(child, &status, 0) == child &&
+        WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+static int check_exec_image(void) {
+    // The executable may have no remaining name or may have a replacement
+    // at its old name. /proc/self/exe must still identify the installed ELF.
+    unsigned char magic[4];
+    int fd = open("/proc/self/exe", O_RDONLY);
+    return fd >= 0 && read(fd, magic, 4) == 4 &&
+        !memcmp(magic, "\177ELF", 4) && close(fd) == 0;
+}
+static int run_exec(int fd, const char *path, int flags) {
+    pid_t child = fork();
+    if (child == 0) {
+        char *const args[] = {"descriptor-child", "--exec-image", NULL};
+        if (fd >= 0)
+            syscall(SYS_execveat, fd, path, args, environ, flags);
+        else
+            execve(path, args, environ);
+        perror("executable selection");
+        _exit(80);
+    }
+    return wait_success(child);
+}
+static int copy_image(int fd) {
+    int in = open("/proc/self/exe", O_RDONLY);
+    if (in < 0) return 0;
+    char bytes[4096];
+    ssize_t count;
+    while ((count = read(in, bytes, sizeof(bytes))) > 0) {
+        ssize_t offset = 0;
+        while (offset < count) {
+            ssize_t n = write(fd, bytes + offset, count - offset);
+            if (n <= 0) return 0;
+            offset += n;
+        }
+    }
+    return count == 0 && close(in) == 0;
+}
+static int check_exec_selection(void) {
+    if (!run_exec(-1, "/proc/self/exe", 0)) return 0;
+    int fd = open("/tmp/caller-helper", O_PATH | O_CLOEXEC);
+    if (fd < 0 || unlink("/tmp/caller-helper")) return 0;
+    int replacement = open("/tmp/caller-helper", O_CREAT | O_WRONLY, 0700);
+    if (replacement < 0 || write(replacement, "not an executable", 17) != 17 ||
+        close(replacement)) return 0;
+    // The old caller inode survives replacement and the descriptor closes
+    // during the successful exec transition.
+    if (!run_exec(fd, "", AT_EMPTY_PATH)) return 0;
+    char alias[128];
+    snprintf(alias, sizeof(alias), "/proc/thread-self/fd/%d", fd);
+    if (!run_exec(-1, alias, 0) || close(fd)) return 0;
+    int mem = memfd_create("executable", MFD_CLOEXEC);
+    if (mem < 0 || !copy_image(mem)) return 0;
+    snprintf(alias, sizeof(alias), "/proc/thread-self/fd/%d", mem);
+    fd = open(alias, O_PATH | O_CLOEXEC);
+    if (fd < 0 || close(mem) || !run_exec(fd, "", AT_EMPTY_PATH) || close(fd)) return 0;
+
+    static const char script[] = "#!/bin/sh\nexit 0\n";
+    int script_fd = open("/tmp/exec-script", O_CREAT | O_WRONLY, 0700);
+    if (script_fd < 0 || write(script_fd, script, sizeof(script)-1) != sizeof(script)-1 ||
+        close(script_fd)) return 0;
+    script_fd = open("/tmp/exec-script", O_PATH | O_CLOEXEC);
+    if (script_fd < 0) return 0;
+    char *const args[] = {"script", NULL};
+    // Linux rejects an execveat script if the interpreter would not have
+    // access to its descriptor after the CLOEXEC transition.
+    syscall(SYS_execveat, script_fd, "", args, environ, AT_EMPTY_PATH);
+    if (errno != ENOENT || close(script_fd)) return 0;
+    script_fd = open("/tmp/exec-script", O_PATH);
+    if (script_fd < 0 || !run_exec(script_fd, "", AT_EMPTY_PATH) || close(script_fd)) return 0;
+    return 1;
+}
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--exec-image")) return check_exec_image() ? 0 : 79;
+    if (!check_exec_selection()) return 14;
     if (!check_directory_order()) return 12;
     if (!check_readonly_extent()) return 13;
     if (!check_mount_crossings()) return 11;

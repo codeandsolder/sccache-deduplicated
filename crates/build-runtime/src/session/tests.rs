@@ -4144,6 +4144,8 @@ fn runtime_execution_observation(
         image: path.clone(),
         chain: vec![path],
         interpreter: None,
+        opened: 0,
+        kernel_entries: BTreeMap::new(),
     })
 }
 
@@ -4359,6 +4361,8 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
             image: path.clone(),
             chain: vec![path],
             interpreter: None,
+            opened: 0,
+            kernel_entries: BTreeMap::new(),
         }],
     };
     assert!(receipt.validate().is_err());
@@ -4453,6 +4457,8 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
                     image: path.clone(),
                     chain: vec![path],
                     interpreter: None,
+                    opened: 0,
+                    kernel_entries: BTreeMap::new(),
                 }],
             })
         };
@@ -4692,6 +4698,8 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
                 image: path.clone(),
                 chain: vec![path],
                 interpreter: None,
+                opened: 0,
+                kernel_entries: BTreeMap::new(),
             }],
         })))
     };
@@ -5102,6 +5110,8 @@ fn approve_runtime_attempt(
             image: path.clone(),
             chain: vec![path],
             interpreter: None,
+            opened: 0,
+            kernel_entries: BTreeMap::new(),
         }],
     }));
     let evidence = ContentId::of(b"origin-verified runtime dependency evidence");
