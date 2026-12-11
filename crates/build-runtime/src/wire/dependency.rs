@@ -115,6 +115,7 @@ pub struct LinkResponseSnapshot {
 }
 
 /// A missing worker file is not necessarily a missing caller file.
+///
 /// Shadowed names were admitted but are no longer regular files, or
 /// currently resolve to a non-regular object. They must not be reimported
 /// as speculative caller operands during this live invocation.
@@ -126,7 +127,7 @@ pub enum LinkProbeOutcome {
 }
 
 impl LinkProbeOutcome {
-    fn identity(&self) -> (bool, Option<(&BuildPath, bool)>) {
+    const fn identity(&self) -> (bool, Option<(&BuildPath, bool)>) {
         match self {
             Self::Missing => (false, None),
             Self::Shadowed => (true, None),
@@ -135,7 +136,7 @@ impl LinkProbeOutcome {
     }
 
     /// The actual regular operand, if present.
-    #[must_use]
+    #[must_use = "the returned snapshot identifies the actual regular operand"]
     pub const fn present(&self) -> Option<&LinkResponseSnapshot> {
         match self {
             Self::Present(file) => Some(file),
