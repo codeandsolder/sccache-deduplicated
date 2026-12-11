@@ -245,7 +245,8 @@ async fn three_node_mesh_preserves_surviving_paths_during_interface_loss() -> Re
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn local_address_removal_retires_only_affected_authenticated_link() -> Result<()> {
+async fn local_binding_changes_retire_only_affected_authenticated_link() -> Result<()> {
+    use crate::mesh::MeshInterfaceAddress;
     let directory = tempfile::tempdir()?;
     let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
     let a = credentials(&ca, identity(&directory, "a")?, Role::Node)?;
@@ -264,8 +265,19 @@ async fn local_address_removal_retires_only_affected_authenticated_link() -> Res
             std::future::pending().await
         }
     })?;
-    let available = [ipv4.address.ip(), ipv6.address.ip()];
-    a_mesh.reconcile_local_addresses(&available);
+    let mut available = [
+        MeshInterfaceAddress {
+            address: ipv4.address.ip(),
+            index: 1,
+            name: "wired".into(),
+        },
+        MeshInterfaceAddress {
+            address: ipv6.address.ip(),
+            index: 2,
+            name: "wireless".into(),
+        },
+    ];
+    a_mesh.reconcile_local_interfaces(|| Ok(available.to_vec()))?;
     let healthy = ClusterHttpClient::new(&a, b.id()?, Role::Node, ipv4.address)?
         .mesh_link()
         .await?;
@@ -278,16 +290,24 @@ async fn local_address_removal_retires_only_affected_authenticated_link() -> Res
     tokio::time::timeout(Duration::from_secs(5), entered.notified()).await?;
     // The TCP socket itself is still alive: this exercises immediate
     // invalidation by the local topology snapshot, before a heartbeat fails.
-    a_mesh.reconcile_local_addresses(&available[..1]);
+    available[1].index = 3;
+    a_mesh.reconcile_local_interfaces(|| Ok(available.to_vec()))?;
     tokio::time::timeout(Duration::from_secs(1), removed.disconnected()).await?;
     assert!(pending.await?.is_err());
     let paths = a_mesh.links_to(b.id()?, Role::Node);
     assert_eq!(paths.len(), 1);
     assert!(Arc::ptr_eq(&paths[0], &healthy));
     assert_eq!(healthy.call(7, vec![1]).await?, [1]);
+    // The address is unchanged, but now belongs to another device. A
+    // fresh authenticated connection can use that binding.
+    let moved = v6_client.mesh_link().await?;
+    assert_ne!(moved.info().connection, removed.info().connection);
+    assert_eq!(moved.call(7, vec![2]).await?, [2]);
+    a_mesh.reconcile_local_interfaces(|| Ok(available[..1].to_vec()))?;
+    tokio::time::timeout(Duration::from_secs(1), moved.disconnected()).await?;
     // Even a successful socket handshake cannot resurrect a removed path.
     assert!(v6_client.mesh_link().await.is_err());
-    a_mesh.reconcile_local_addresses(&available);
+    a_mesh.reconcile_local_interfaces(|| Ok(available.to_vec()))?;
     let restored = v6_client.mesh_link().await?;
     assert_ne!(restored.info().connection, removed.info().connection);
     assert_eq!(restored.call(7, vec![2]).await?, [2]);
