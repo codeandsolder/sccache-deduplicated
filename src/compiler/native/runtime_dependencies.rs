@@ -1104,7 +1104,7 @@ pub(super) fn resolve(
 /// a running attempt's immutable namespace. Final validation remains required.
 pub(super) fn resolve_early(
     plan: &mut CompilerPlan,
-    attempt_root: ContentId,
+    attempt_root: crate::build_runtime::TreeId,
     receipt: &RuntimeReceipt,
 ) -> DependencyDecision {
     if plan.spec.root.id == attempt_root {
