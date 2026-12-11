@@ -278,6 +278,8 @@ pub(super) fn link_output_destinations(
 #[derive(Clone)]
 pub(super) struct RetainedRuntimeProof {
     pub(super) proof: IncrementalProof,
+    /// Full evidence revalidated at preflight using the current source bytes.
+    pub(super) evidence: ContentId,
     pub(super) link_contexts: Vec<ContentId>,
     pub(super) link_required: BTreeSet<TreePath>,
 }
@@ -1308,8 +1310,9 @@ pub(super) fn resolve_early(
     DependencyDecision::EarlyArtifact { approved: false }
 }
 
-/// Independently replay the cold receipt against current source bytes. Its
-/// full evidence must still describe the union of cold and warm accesses.
+/// Separate the reusable external proof from complete current result evidence.
+/// Preflight replays the cold receipt against current source bytes. Its full
+/// evidence must still describe the union of cold and warm accesses.
 /// This allows retaining one replay without losing newly observed inputs or
 /// incorrectly publishing a result under the old source identity.
 struct ReplayEvidence {
@@ -1430,17 +1433,6 @@ fn resolve_attempt(
     let link_contexts = retained.map_or(plan.runtime_link_contexts.as_slice(), |prior| {
         prior.link_contexts.as_slice()
     });
-    let replayed = retained
-        .map(|prior| {
-            ReplayEvidence::capture(
-                &capture,
-                &evidence_root,
-                &prior.proof.replay.receipt,
-                link_contexts,
-                mount_layout,
-            )
-        })
-        .transpose()?;
     let validation = reconcile_attempt(
         &namespace,
         &mut capture,
@@ -1465,10 +1457,11 @@ fn resolve_attempt(
             mount_layout,
         )?;
         let incremental_guard = proof.guard(&plan.spec)?;
-        if let Some(replayed) = replayed {
-            if replayed.full != proof.full || replayed.guard(&plan.spec)? != incremental_guard {
-                return Ok(scope.unverified(DependencyDecision::RetryCold));
-            }
+        if retained.is_some_and(|prior| prior.evidence != proof.full) {
+            debug!(
+                "warm dependency closure differs from the current preflight replay; retrying cold"
+            );
+            return Ok(scope.unverified(DependencyDecision::RetryCold));
         }
         let mut used_content = std::mem::take(&mut capture.used_content);
         let used_metadata = std::mem::take(&mut capture.used_metadata);

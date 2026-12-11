@@ -1309,18 +1309,20 @@ fn opaque_compiler_extension(command: &CommandSpec, inputs: &TreeManifest) -> bo
         .any(|path| path.as_bytes().ends_with(b".so"))
 }
 
+struct PreparedToolchain {
+    tree: PreparedTree,
+    additional_identity: Option<ContentId>,
+    coordinates: dist::PathLayout,
+    source_driver: Option<crate::build_runtime::SourceDriver>,
+}
+
 fn prepare_toolchain(
     packager: super::packaging::DeferredToolchain,
     digests: &SourceDigestCache,
     native: Option<&NativePreparation>,
     command: &mut CommandSpec,
     inputs: &TreeManifest,
-) -> Result<(
-    PreparedTree,
-    Option<ContentId>,
-    dist::PathLayout,
-    Option<crate::build_runtime::SourceDriver>,
-)> {
+) -> Result<PreparedToolchain> {
     let opaque = packager.uses_opaque_scope() && opaque_compiler_extension(command, inputs);
     let preserves_environment = packager.preserves_environment();
     let start = Instant::now();
@@ -1395,10 +1397,23 @@ fn prepare_toolchain(
         start.elapsed().as_secs_f64()
     );
     let additional_identity = additional_stage_identity(prepared.manifest(), &additional_code)?;
-    let source_driver = source_driver
+    let source_driver = bind_source_driver(prepared.manifest(), command, source_driver)?;
+    Ok(PreparedToolchain {
+        tree: prepared,
+        additional_identity,
+        coordinates: package.coordinates,
+        source_driver,
+    })
+}
+
+fn bind_source_driver(
+    manifest: &TreeManifest,
+    command: &mut CommandSpec,
+    source_driver: Option<BuildPath>,
+) -> Result<Option<crate::build_runtime::SourceDriver>> {
+    source_driver
         .map(|path| -> Result<_> {
-            let entry = prepared
-                .manifest()
+            let entry = manifest
                 .entries
                 .get(&path.as_bytes()[1..])
                 .context("missing packaged source driver")?;
@@ -1411,13 +1426,7 @@ fn prepare_toolchain(
                 content: blob.id,
             })
         })
-        .transpose()?;
-    Ok((
-        prepared,
-        additional_identity,
-        package.coordinates,
-        source_driver,
-    ))
+        .transpose()
 }
 
 /// Bind supplementary compiler code to the exact prepared tree, not a
@@ -2195,7 +2204,8 @@ impl CompilerPlan {
         let mut candidate = self.clone();
         let decision = match candidate.replay_runtime(native, &proof.replay) {
             Ok(DependencyDecision::Verified {
-                incremental_guard, ..
+                evidence,
+                incremental_guard,
             }) => {
                 let reuse = incremental_guard == proof.guard;
                 debug!(
@@ -2208,6 +2218,7 @@ impl CompilerPlan {
                     candidate.retained_runtime =
                         Some(Box::new(runtime_dependencies::RetainedRuntimeProof {
                             proof: proof.clone(),
+                            evidence,
                             link_contexts,
                             link_required,
                         }));
@@ -2378,7 +2389,12 @@ impl CompilerPlan {
             compiler_projected_dirs,
         } = inputs;
         let inputs = prepare_verified_inputs(mapped, native, verified_tree)?;
-        let (toolchain, additional_identity, toolchain_coordinates, source_driver) = {
+        let PreparedToolchain {
+            tree: toolchain,
+            additional_identity,
+            coordinates: toolchain_coordinates,
+            source_driver,
+        } = {
             let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
             prepare_toolchain(
                 toolchain,
@@ -4946,26 +4962,7 @@ pub mod stable;
                     .is_some_and(|receipt| receipt.incremental_guard.is_some()),
                 "warm attempt not approved"
             );
-            let mut decisions = String::new();
-            warm.open_blob(
-                warm.diagnostics()
-                    .0
-                    .context("missing codegen decisions")?
-                    .id,
-            )?
-            .read_to_string(&mut decisions)?;
-            ensure!(
-                decisions
-                    .lines()
-                    .any(|line| line.starts_with("CGU_REUSE ") && line.ends_with(" PostLto")),
-                "no rustc work product reuse: {decisions}"
-            );
-            ensure!(
-                decisions
-                    .lines()
-                    .any(|line| line.starts_with("CGU_REUSE ") && line.ends_with(" No")),
-                "no rustc recompilation: {decisions}"
-            );
+            check_observed_codegen_reuse(&warm)?;
             let warm_key = warm_plan.spec.action_request()?.action_fingerprint()?;
             assert_eq!(
                 warm_key,
@@ -5007,6 +5004,30 @@ pub mod stable;
                 replayed.spec.action_request()?.action_fingerprint()?
             );
         }
+        Ok(())
+    }
+
+    fn check_observed_codegen_reuse(warm: &crate::build_runtime::CapturedExecution) -> Result<()> {
+        let mut decisions = String::new();
+        warm.open_blob(
+            warm.diagnostics()
+                .0
+                .context("missing codegen decisions")?
+                .id,
+        )?
+        .read_to_string(&mut decisions)?;
+        ensure!(
+            decisions
+                .lines()
+                .any(|line| line.starts_with("CGU_REUSE ") && line.ends_with(" PostLto")),
+            "no rustc work product reuse: {decisions}"
+        );
+        ensure!(
+            decisions
+                .lines()
+                .any(|line| line.starts_with("CGU_REUSE ") && line.ends_with(" No")),
+            "no rustc recompilation: {decisions}"
+        );
         Ok(())
     }
 

@@ -6861,7 +6861,7 @@ impl RustToolchainPackager {
                 vec![argument.into()],
                 super::native_query::Reuse::Verified,
             )?;
-            ensure!(
+            anyhow::ensure!(
                 output.status.success(),
                 "Rust provenance query failed: {}",
                 path.display()
@@ -6869,14 +6869,14 @@ impl RustToolchainPackager {
             Ok(output.stdout)
         };
         let capability = query(&companion, "--sccache-source-access-version")?;
-        ensure!(
+        anyhow::ensure!(
             capability.strip_suffix(b"\n")
                 == Some(
                     crate::build_runtime::runtime_receipt::source_protocol::CAPABILITY.as_bytes()
                 ),
             "unsupported Rust provenance companion ABI"
         );
-        ensure!(
+        anyhow::ensure!(
             query(&companion, "-vV")? == query(&stock, "-vV")?,
             "Rust provenance companion version mismatch"
         );
