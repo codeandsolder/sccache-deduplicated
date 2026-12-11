@@ -580,6 +580,18 @@ impl MountedTree {
             .map_or_else(|| self.view.root(), MaterializedTree::root)
     }
 
+    /// Cross-binding hardlink groups require one physical view, including
+    /// its read-only regions. Their directory records are not the canonical
+    /// stream supplied by the immutable CAS filesystem.
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) const fn has_physical_root(&self) -> bool {
+        self.private_tree.is_some()
+    }
+
     pub(crate) fn manifest(&self) -> &TreeManifest {
         self.overlays
             .as_ref()

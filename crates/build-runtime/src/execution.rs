@@ -1997,6 +1997,17 @@ fn run_observed_attempt(
             incremental.initial_manifest.clone(),
         );
     }
+    // A cross-binding hardlink group materializes its entire backing
+    // view. Canonicalize directory streams even in the read-only region
+    // of that physical tree, not just in declared writable locations.
+    let mut physical_directories = build.writable.clone();
+    physical_directories.extend(
+        build
+            .views
+            .iter()
+            .filter(|(_, view)| view.has_physical_root())
+            .map(|(point, _)| point.clone()),
+    );
     // Reserve room for the guard in addition to the traced evidence.
     let session = crate::discovery::runtime::ObservationSession::with_private_mounts(
         attempt
@@ -2004,7 +2015,7 @@ fn run_observed_attempt(
             .checked_sub(33)
             .context("runtime receipt limit too small")?,
         private_mounts,
-        Some(build.writable.clone()),
+        Some(physical_directories),
     )?;
     let guard = build
         .incremental

@@ -114,7 +114,12 @@ static int check_directory_order(void) {
 static int check_readonly_extent(void) {
     int fd = open("/extent-fixture", O_RDONLY | O_DIRECTORY);
     if (fd < 0) return 0;
-    int success = lseek(fd, 0, SEEK_END) == 4 &&
+    int success = directory_entry(fd, ".", 1) &&
+        directory_entry(fd, "..", 2) &&
+        directory_entry(fd, "a", 3) &&
+        directory_entry(fd, "z", 4) &&
+        directory_entry(fd, NULL, 0) &&
+        lseek(fd, 0, SEEK_END) == 4 &&
         directory_entry(fd, NULL, 0) &&
         lseek(fd, -1, SEEK_END) == 3 &&
         directory_entry(fd, "z", 4);

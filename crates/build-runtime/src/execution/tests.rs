@@ -3396,6 +3396,7 @@ fn descriptor_input_manifest(
     store: &NativeStore,
     base: crate::TreeId,
     helper: &Path,
+    cross_mount_hardlink: bool,
 ) -> Result<(TreeManifest, crate::TreeId)> {
     let mut manifest = store
         .lookup_tree(base)?
@@ -3431,6 +3432,12 @@ fn descriptor_input_manifest(
             },
         );
     }
+    if cross_mount_hardlink {
+        manifest.entries.insert(
+            TreePath::new(b"tmp/caller-input".to_vec())?,
+            TreeEntry::Hardlink(TreePath::new(b"extent-fixture/a".to_vec())?),
+        );
+    }
     let root = store.publish_tree(&manifest, vec![input])?;
     Ok((manifest, root))
 }
@@ -3443,6 +3450,32 @@ fn descriptor_input_manifest(
 #[test]
 #[ignore = "requires Linux Bubblewrap, ptrace, GCC and ldd"]
 fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let helper = descriptor_fixture(dir.path())?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let helper_name = helper.to_str().context("fixture path is not UTF-8")?;
+    let base = shell_root_with_tools(&store, &[helper_name, "/bin/sh"])?;
+    for cross_mount_hardlink in [false, true] {
+        let (manifest, root) =
+            descriptor_input_manifest(&store, base, &helper, cross_mount_hardlink)?;
+        verify_descriptor_fixture(dir.path(), &helper, &store, &manifest, root)
+            .with_context(|| format!("cross-mount hardlink: {cross_mount_hardlink}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn verify_descriptor_fixture(
+    dir: &Path,
+    helper: &Path,
+    store: &NativeStore,
+    manifest: &TreeManifest,
+    root: crate::TreeId,
+) -> Result<()> {
     use crate::runtime_receipt::{
         namespace::ManifestNamespace,
         validation::{CallerEntry, CallerNamespace, Validation, reconcile},
@@ -3468,26 +3501,16 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
             Ok(Vec::new())
         }
     }
-    let dir = tempfile::tempdir()?;
-    let helper = descriptor_fixture(dir.path())?;
-    let store = NativeStore::open(&dir.path().join("store"))?;
-    let helper_name = helper.to_str().context("fixture path is not UTF-8")?;
-    let base = shell_root_with_tools(&store, &[helper_name, "/bin/sh"])?;
-    let (manifest, root) = descriptor_input_manifest(&store, base, &helper)?;
-    let (mut spec, policy) = shell_output_fixture(
-        dir.path(),
-        root,
-        ContentId::of(b"descriptor provenance"),
-        b"",
-    )?;
+    let (mut spec, policy) =
+        shell_output_fixture(dir, root, ContentId::of(b"descriptor provenance"), b"")?;
     spec.command.executable = BuildPath::new(helper.as_os_str().as_bytes().to_vec())?;
     spec.command.arguments.clear();
     spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
-    let leases = acquire_execution_inputs(&spec, &store)?;
-    let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?.with_execution_layout(&spec)?;
+    let leases = acquire_execution_inputs(&spec, store)?;
+    let ns = ManifestNamespace::new(manifest, BTreeMap::new())?.with_execution_layout(&spec)?;
     let result = execute_observed(
         &spec,
-        &store,
+        store,
         &policy,
         &leases,
         || Ok(()),

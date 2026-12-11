@@ -167,7 +167,7 @@ impl DirectoryCall {
             .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
         if !crate::runtime_receipt::kernel::mounted(&path)
             && data
-                .writable
+                .physical_directories
                 .as_ref()
                 .is_none_or(|roots| roots.iter().any(|root| path.within(root.as_bytes())))
         {
@@ -1090,7 +1090,7 @@ struct ReceiptData {
     remaining: u64,
     descriptors: BTreeMap<(u64, u64), u64>,
     next_descriptor: u64,
-    writable: Option<BTreeSet<BuildPath>>,
+    physical_directories: Option<BTreeSet<BuildPath>>,
     directory_snapshot: directory::Snapshot,
 }
 
@@ -1110,10 +1110,10 @@ impl ObservationSession {
     pub fn with_private_mounts(
         limit: u64,
         private_mounts: std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
-        mut writable: Option<BTreeSet<BuildPath>>,
+        mut physical_directories: Option<BTreeSet<BuildPath>>,
     ) -> Result<Self> {
-        if let Some(writable) = &mut writable {
-            writable.extend(private_mounts.keys().cloned());
+        if let Some(physical) = &mut physical_directories {
+            physical.extend(private_mounts.keys().cloned());
         }
         let header = sccache_binary_codec::encoding().encoded_size(&private_mounts)?;
         Ok(Self {
@@ -1123,7 +1123,7 @@ impl ObservationSession {
                 private_mounts,
                 descriptors: BTreeMap::new(),
                 next_descriptor: 0,
-                writable,
+                physical_directories,
                 directory_snapshot: directory::Snapshot::default(),
                 remaining: limit
                     .checked_sub(header)
