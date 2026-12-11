@@ -9,10 +9,10 @@ use std::time::Duration;
 /// Server-side phases of a peer-content header response. Durations use
 /// nanoseconds measured by the serving process, never synchronized clocks.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct PeerServiceTiming {
-    pub body_ns: u64,
-    pub queue_ns: u64,
-    pub handler_ns: u64,
+pub struct PeerServiceTiming {
+    pub body: u64,
+    pub queue: u64,
+    pub handler: u64,
 }
 
 impl PeerServiceTiming {
@@ -20,10 +20,9 @@ impl PeerServiceTiming {
 
     #[cfg(feature = "dist-server")]
     pub(crate) fn write(self, headers: &mut http::HeaderMap) {
-        if let Ok(value) = http::HeaderValue::from_str(&format!(
-            "{},{},{}",
-            self.body_ns, self.queue_ns, self.handler_ns,
-        )) {
+        if let Ok(value) =
+            http::HeaderValue::from_str(&format!("{},{},{}", self.body, self.queue, self.handler,))
+        {
             headers.insert(Self::HEADER, value);
         }
     }
@@ -31,17 +30,17 @@ impl PeerServiceTiming {
     pub(crate) fn read(headers: &http::HeaderMap) -> Option<Self> {
         let mut values = headers.get(Self::HEADER)?.to_str().ok()?.split(',');
         let timing = Self {
-            body_ns: values.next()?.parse().ok()?,
-            queue_ns: values.next()?.parse().ok()?,
-            handler_ns: values.next()?.parse().ok()?,
+            body: values.next()?.parse().ok()?,
+            queue: values.next()?.parse().ok()?,
+            handler: values.next()?.parse().ok()?,
         };
         values.next().is_none().then_some(timing)
     }
 
-    pub(crate) fn add(&mut self, other: Self) {
-        self.body_ns = self.body_ns.saturating_add(other.body_ns);
-        self.queue_ns = self.queue_ns.saturating_add(other.queue_ns);
-        self.handler_ns = self.handler_ns.saturating_add(other.handler_ns);
+    pub(crate) const fn add(&mut self, other: Self) {
+        self.body = self.body.saturating_add(other.body);
+        self.queue = self.queue.saturating_add(other.queue);
+        self.handler = self.handler.saturating_add(other.handler);
     }
 }
 
@@ -250,14 +249,11 @@ mod tests {
         );
         let mut timing = PeerServiceTiming::read(&headers).context("missing service timing")?;
         timing.add(PeerServiceTiming {
-            body_ns: 7,
-            queue_ns: 8,
-            handler_ns: 9,
+            body: 7,
+            queue: 8,
+            handler: 9,
         });
-        assert_eq!(
-            (timing.body_ns, timing.queue_ns, timing.handler_ns),
-            (17, 28, 39)
-        );
+        assert_eq!((timing.body, timing.queue, timing.handler), (17, 28, 39));
         #[cfg(feature = "dist-server")]
         {
             timing.write(&mut headers);

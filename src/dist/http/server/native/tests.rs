@@ -1777,7 +1777,7 @@ fn authenticated_peer_content_reports_service_timing_without_changing_bytes() ->
                 .error_for_status()?;
             let timing = PeerServiceTiming::read(response.headers())
                 .context("authenticated content reply omitted server timing")?;
-            assert!(timing.handler_ns > 0);
+            assert!(timing.handler > 0);
             let encoding = BlobEncoding::from_http_value(
                 response
                     .headers()

@@ -244,15 +244,15 @@ impl BlobDeliveryStats {
             ),
             (
                 "sccache.result.server_request_body_ns",
-                self.peer.server.body_ns.to_string(),
+                self.peer.server.body.to_string(),
             ),
             (
                 "sccache.result.server_blocking_queue_ns",
-                self.peer.server.queue_ns.to_string(),
+                self.peer.server.queue.to_string(),
             ),
             (
                 "sccache.result.server_handler_ns",
-                self.peer.server.handler_ns.to_string(),
+                self.peer.server.handler.to_string(),
             ),
             (
                 "sccache.result.slot_wait_ns",
@@ -279,6 +279,10 @@ impl BlobDeliveryStats {
             "sccache.result.local_bytes",
             self.peer.local_bytes.to_string(),
         ));
+        self.annotate_route(span);
+    }
+
+    fn annotate_route(self, span: &mut crate::latency_trace::LatencySpan) {
         if let Some(route) = self.peer.last_header_failure {
             span.attributes.push((
                 "sccache.result.last_failed_route",

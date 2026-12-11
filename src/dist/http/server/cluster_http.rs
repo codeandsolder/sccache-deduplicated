@@ -707,9 +707,9 @@ async fn admit(
         if let Some((body, queue, handler)) = entered {
             use crate::latency_trace::nanos;
             PeerServiceTiming {
-                body_ns: nanos(body),
-                queue_ns: nanos(queue),
-                handler_ns: nanos(handler.elapsed()),
+                body: nanos(body),
+                queue: nanos(queue),
+                handler: nanos(handler.elapsed()),
             }
             .write(response.headers_mut());
         }
