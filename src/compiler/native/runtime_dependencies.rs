@@ -1591,7 +1591,7 @@ mod tests {
         assert_eq!(original, digest(&root, &external, &no_metadata)?);
         assert_eq!(metadata_guard, digest(&root, &external, &alias_metadata)?);
         assert_ne!(content_guard, digest(&root, &alias_content, &no_metadata)?);
-        root.entries.insert(source.clone(), file(b"longer source"));
+        root.entries.insert(source, file(b"longer source"));
         assert_eq!(original, digest(&root, &external, &no_metadata)?);
         assert_ne!(metadata_guard, digest(&root, &external, &alias_metadata)?);
         root.entries.insert(path(b"external")?, file(b"changed"));

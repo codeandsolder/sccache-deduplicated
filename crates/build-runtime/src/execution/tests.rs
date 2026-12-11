@@ -3980,6 +3980,56 @@ fn source_loader_and_opaque_reads_of_same_inode_remain_distinct() -> Result<()> 
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+#[derive(Default)]
+struct SourceRoles {
+    source: BTreeSet<BuildPath>,
+    analyzed: BTreeSet<BuildPath>,
+    opaque: BTreeSet<BuildPath>,
+    metadata: BTreeSet<BuildPath>,
+    opaque_metadata: BTreeSet<BuildPath>,
+}
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl crate::runtime_receipt::validation::CallerNamespace for SourceRoles {
+    fn used(&mut self, path: &BuildPath, content: bool) {
+        if content {
+            self.opaque.insert(path.clone());
+        }
+    }
+    fn used_compiler_source(&mut self, path: &BuildPath, analyzed: bool) {
+        self.source.insert(path.clone());
+        if analyzed {
+            self.analyzed.insert(path.clone());
+        } else {
+            self.opaque.insert(path.clone());
+        }
+    }
+    fn used_metadata(&mut self, path: &BuildPath) {
+        self.metadata.insert(path.clone());
+    }
+    fn used_opaque_metadata(&mut self, path: &BuildPath) {
+        self.used_metadata(path);
+        self.opaque_metadata.insert(path.clone());
+    }
+    fn discover(
+        &mut self,
+        _: &BuildPath,
+    ) -> Result<crate::runtime_receipt::validation::CallerEntry> {
+        Ok(crate::runtime_receipt::validation::CallerEntry::Absent)
+    }
+    fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn verify_source_roles(
     namespace: &crate::runtime_receipt::namespace::ManifestNamespace<'_>,
     receipt: &crate::runtime_receipt::RuntimeReceipt,
@@ -3988,44 +4038,8 @@ fn verify_source_roles(
     use crate::runtime_receipt::{
         LookupKind, LookupOutcome, RuntimeObservation,
         source_protocol::SourceAccess,
-        validation::{CallerEntry, CallerNamespace, Validation, reconcile},
+        validation::{Validation, reconcile},
     };
-    #[derive(Default)]
-    struct Roles {
-        source: BTreeSet<BuildPath>,
-        analyzed: BTreeSet<BuildPath>,
-        opaque: BTreeSet<BuildPath>,
-        metadata: BTreeSet<BuildPath>,
-        opaque_metadata: BTreeSet<BuildPath>,
-    }
-    impl CallerNamespace for Roles {
-        fn used(&mut self, path: &BuildPath, content: bool) {
-            if content {
-                self.opaque.insert(path.clone());
-            }
-        }
-        fn used_compiler_source(&mut self, path: &BuildPath, analyzed: bool) {
-            self.source.insert(path.clone());
-            if analyzed {
-                self.analyzed.insert(path.clone());
-            } else {
-                self.opaque.insert(path.clone());
-            }
-        }
-        fn used_metadata(&mut self, path: &BuildPath) {
-            self.metadata.insert(path.clone());
-        }
-        fn used_opaque_metadata(&mut self, path: &BuildPath) {
-            self.used_metadata(path);
-            self.opaque_metadata.insert(path.clone());
-        }
-        fn discover(&mut self, _: &BuildPath) -> Result<CallerEntry> {
-            Ok(CallerEntry::Absent)
-        }
-        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
-            Ok(Vec::new())
-        }
-    }
     let roles: Vec<_> = receipt
         .observations
         .iter()
@@ -4060,7 +4074,7 @@ fn verify_source_roles(
             b"/src/source.rs"
         ])
     );
-    let mut caller = Roles::default();
+    let mut caller = SourceRoles::default();
     assert!(matches!(
         reconcile(
             namespace,
@@ -4093,7 +4107,7 @@ fn verify_source_roles(
     prefix
         .observations
         .retain(|entry| !matches!(entry, RuntimeObservation::CompilationComplete));
-    let mut early = Roles::default();
+    let mut early = SourceRoles::default();
     assert!(matches!(
         reconcile(
             namespace,
