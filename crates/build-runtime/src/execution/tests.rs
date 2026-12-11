@@ -2766,10 +2766,10 @@ fn live_linker_preserves_codegen_and_post_link_processing() -> Result<()> {
         root,
         ContentId::of(b"live-link"),
         &live_link_script(
-            br#"test -f /out/nested/late.a
+            br"test -f /out/nested/late.a
 test ! -e /src/late.a
 printf 'post-link\n' >> /out/nested/object
-"#,
+",
         ),
     )?;
     let control = BuildPath::new(b"/other".to_vec())?;
@@ -3268,6 +3268,45 @@ fn descriptor_fixture(dir: &Path) -> Result<PathBuf> {
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+fn descriptor_input_manifest(
+    store: &NativeStore,
+    base: crate::TreeId,
+) -> Result<(TreeManifest, crate::TreeId)> {
+    let mut manifest = store
+        .lookup_tree(base)?
+        .context("missing base")?
+        .manifest()
+        .clone();
+    let input = store.stage(&b"original"[..])?;
+    manifest.entries.insert(
+        TreePath::new(b"tmp/caller-input".to_vec())?,
+        TreeEntry::File {
+            blob: input.reference(),
+            metadata: metadata(0o644),
+        },
+    );
+    manifest.entries.insert(
+        TreePath::new(b"extent-fixture".to_vec())?,
+        TreeEntry::Directory(metadata(0o755)),
+    );
+    for name in [b"extent-fixture/a".as_slice(), b"extent-fixture/z"] {
+        manifest.entries.insert(
+            TreePath::new(name.to_vec())?,
+            TreeEntry::File {
+                blob: input.reference(),
+                metadata: metadata(0o644),
+            },
+        );
+    }
+    let root = store.publish_tree(&manifest, vec![input])?;
+    Ok((manifest, root))
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 #[ignore = "requires Linux Bubblewrap, ptrace, GCC and ldd"]
 fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
@@ -3301,33 +3340,7 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
     let store = NativeStore::open(&dir.path().join("store"))?;
     let helper_name = helper.to_str().context("fixture path is not UTF-8")?;
     let base = shell_root_with_tools(&store, &[helper_name])?;
-    let mut manifest = store
-        .lookup_tree(base)?
-        .context("missing base")?
-        .manifest()
-        .clone();
-    let input = store.stage(&b"original"[..])?;
-    manifest.entries.insert(
-        TreePath::new(b"tmp/caller-input".to_vec())?,
-        TreeEntry::File {
-            blob: input.reference(),
-            metadata: metadata(0o644),
-        },
-    );
-    manifest.entries.insert(
-        TreePath::new(b"extent-fixture".to_vec())?,
-        TreeEntry::Directory(metadata(0o755)),
-    );
-    for name in [b"extent-fixture/a".as_slice(), b"extent-fixture/z"] {
-        manifest.entries.insert(
-            TreePath::new(name.to_vec())?,
-            TreeEntry::File {
-                blob: input.reference(),
-                metadata: metadata(0o644),
-            },
-        );
-    }
-    let root = store.publish_tree(&manifest, vec![input])?;
+    let (manifest, root) = descriptor_input_manifest(&store, base)?;
     let (mut spec, policy) = shell_output_fixture(
         dir.path(),
         root,

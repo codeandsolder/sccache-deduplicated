@@ -924,7 +924,7 @@ mod tests {
 
         let contradictory = LinkResponse {
             invocation,
-            snapshots: BTreeMap::from([(regular.clone(), None), (contents.clone(), correct)]),
+            snapshots: BTreeMap::from([(regular.clone(), None), (contents, correct)]),
         };
         assert!(contradictory.validate().is_err());
         request.snapshots.insert(regular, None);
