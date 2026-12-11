@@ -188,6 +188,15 @@ jobs:
               bash scripts/ci-linux-test-suite.sh focused "$TEST_BINARY" "$TEST_FILTER"
               ;;
           esac
+      - name: Provision pinned OpenWrt wrapper qualification fixture
+        if: inputs.tier == 'release-final'
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/wave7-compiler-fixture"
+          bash .release-policy/scripts/ci-prepare-openwrt-wrapper.sh "$fixture"
+          echo "TEST_CROSS_GCC_WRAPPER=$fixture/wave7-gcc" >> "$GITHUB_ENV"
+          echo "TEST_CROSS_GCC_STAGING=$fixture/staging" >> "$GITHUB_ENV"
       - name: Smoke-test the final packaged executable using the same harness
         if: inputs.tier == 'release-final'
         shell: bash

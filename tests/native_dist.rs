@@ -100,8 +100,13 @@ impl Process {
             .env("SCCACHE_NO_DAEMON", "1")
             .env(
                 "SCCACHE_LOG",
-                "info,native_placement_replay=trace,native_body_transfer=trace",
+                if role == "node" {
+                    "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_placement_replay=trace,native_body_transfer=trace"
+                } else {
+                    "info,native_placement_replay=trace,native_body_transfer=trace"
+                },
             )
+            .env("RUST_BACKTRACE", "1")
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output);
@@ -4778,11 +4783,21 @@ impl DirectCompilerFixture<'_> {
         configure: impl FnOnce(&mut Command),
     ) -> Result<std::process::Output> {
         let output = self.run_raw(compiler, args, input, configure)?;
-        ensure!(
-            output.status.success(),
-            "{args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        if !output.status.success() {
+            if let Some(process) = &self.service.process {
+                let status = fs::read_to_string(format!("/proc/{}/status", process.child.id()));
+                eprintln!("origin node process: {status:?}");
+                let stat = fs::read_to_string(format!("/proc/{}/stat", process.child.id()));
+                eprintln!("origin node stat (last field is wait status): {stat:?}");
+                let memory = fs::read_to_string("/sys/fs/cgroup/memory.events");
+                eprintln!("cgroup memory events: {memory:?}");
+                eprintln!("origin node log: {}", fs::read_to_string(&process.log)?);
+            }
+            anyhow::bail!(
+                "{args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         Ok(output)
     }
 
@@ -4827,6 +4842,20 @@ fn direct_compiler_fixture(
     toolchain: Option<&str>,
     test: impl FnOnce(&DirectCompilerFixture<'_>) -> Result<()>,
 ) -> Result<()> {
+    direct_compiler_fixture_with_inputs(toolchain, FixtureInputs::SeededInstallation, test)
+}
+
+#[derive(Clone, Copy)]
+enum FixtureInputs {
+    SeededInstallation,
+    DiscoveredOnDemand,
+}
+
+fn direct_compiler_fixture_with_inputs(
+    toolchain: Option<&str>,
+    inputs: FixtureInputs,
+    test: impl FnOnce(&DirectCompilerFixture<'_>) -> Result<()>,
+) -> Result<()> {
     let mut compiler = toolchain.map_or_else(
         || Command::new("rustc"),
         |toolchain| {
@@ -4846,9 +4875,18 @@ fn direct_compiler_fixture(
         .prefix("native-driver-outputs-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    // Retain the production execution budget; installed compiler inputs are
-    // shared, but every compiler action and result starts cold.
-    let fleet = Fleet::start_warm(&root, 1200)?;
+    // Both modes start with cold action/result indices. Only contracts
+    // exercising broad compiler installations need the large shared seed.
+    let fleet = match inputs {
+        FixtureInputs::SeededInstallation => Fleet::start_warm(&root, 1200)?,
+        FixtureInputs::DiscoveredOnDemand => Fleet::start_with_trace(
+            &root,
+            BTreeMap::new(),
+            sccache::build_runtime::PackageTransferCost::default(),
+            None,
+            1200,
+        )?,
+    };
     let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
     // /tmp is always writable in the worker sandbox and would mask missing
     // private scratch declarations. The project directory is writable in
@@ -4877,8 +4915,15 @@ fn direct_compiler_fixture(
 type DirectCompilerStage = (&'static str, fn(&DirectCompilerFixture<'_>) -> Result<()>);
 
 fn direct_compiler_stages(stages: &[DirectCompilerStage]) -> Result<()> {
+    direct_compiler_stages_with_inputs(FixtureInputs::SeededInstallation, stages)
+}
+
+fn direct_compiler_stages_with_inputs(
+    inputs: FixtureInputs,
+    stages: &[DirectCompilerStage],
+) -> Result<()> {
     let setup = Instant::now();
-    direct_compiler_fixture(None, |fixture| {
+    direct_compiler_fixture_with_inputs(None, inputs, |fixture| {
         eprintln!("shared compiler fleet setup: {:.2?}", setup.elapsed());
         for (name, stage) in stages {
             let start = Instant::now();
@@ -5479,16 +5524,23 @@ pub fn value() -> i32 { unsafe { native_value() } }
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_driver_wrapper_contracts() -> Result<()> {
-    direct_compiler_stages(&[
-        (
-            "wrapper executable chain",
-            native_driver_observes_wrapper_executable_chain,
-        ),
-        (
-            "script interpreter and environment",
-            native_script_driver_retains_interpreter_and_wrapper_environment,
-        ),
-    ])
+    direct_compiler_stages_with_inputs(
+        FixtureInputs::DiscoveredOnDemand,
+        &[
+            (
+                "wrapper executable chain",
+                native_driver_observes_wrapper_executable_chain,
+            ),
+            (
+                "transparent script selection and object reuse",
+                native_transparent_script_driver,
+            ),
+            (
+                "nonterminal script retains exact driver execution",
+                native_nonterminal_script_driver,
+            ),
+        ],
+    )
 }
 
 #[test]
@@ -7836,11 +7888,10 @@ int main(int argc, char **argv) {
     Ok(())
 }
 
-/// A script driver is an interpreter chain, and may consume arbitrary
-/// caller environment even if the underlying GCC ignores those variables.
-fn native_script_driver_retains_interpreter_and_wrapper_environment(
-    fixture: &DirectCompilerFixture<'_>,
-) -> Result<()> {
+/// A transparent launcher may select arguments from arbitrary environment
+/// and output coordinates. Only the selected compiler's object semantics
+/// determine whether distinct destinations can share a result.
+fn native_transparent_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let cwd = fixture.cwd;
     let driver = cwd.join("script-gcc");
@@ -7848,42 +7899,207 @@ fn native_script_driver_retains_interpreter_and_wrapper_environment(
         &driver,
         br#"#!/bin/sh
 # This wrapper owns only compilation, not a linker target query.
+branch=0
 for arg in "$@"; do
-    if [ "$arg" = "-dumpmachine" ]; then exit 71; fi
+    case "$arg" in
+      -dumpmachine) exit 71 ;;
+      special.o) branch=1 ;;
+      -l*|-L*|-shared|-static) exec /usr/bin/gcc "$@" ;;
+    esac
 done
-exec /usr/bin/gcc "-DWRAPPER_SELECTED=$WRAPPER_VALUE" "-DASSEMBLER_SELECTED=$AS" "$@"
+exec /usr/bin/gcc "-DWRAPPER_SELECTED=$WRAPPER_VALUE" "-DASSEMBLER_SELECTED=$AS" "-DOUTPUT_SELECTED=$branch" -I"$STAGING_DIR/include" -L"$STAGING_DIR/lib" "$@"
 "#,
     )?;
     fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
     fs::write(
         cwd.join("script.c"),
-        b"int value = WRAPPER_SELECTED + ASSEMBLER_SELECTED;\n",
+        b"#include <value.h>\nint value = WRAPPER_SELECTED + ASSEMBLER_SELECTED + OUTPUT_SELECTED + INCLUDED;\n",
     )?;
-    let compile = |value: &str, assembler: &str| {
+    fs::create_dir_all(cwd.join("staging/include"))?;
+    fs::create_dir(cwd.join("staging/lib"))?;
+    fs::write(
+        cwd.join("staging/include/value.h"),
+        b"#define INCLUDED 11\n",
+    )?;
+    let compile = |value: &str, assembler: &str, output: &str| {
         fixture.run_configured(
             &driver,
-            &["-c", "script.c", "-o", "script.o"],
+            &["-c", "script.c", "-o", output],
             None,
             |command| {
-                command.env("WRAPPER_VALUE", value).env("AS", assembler);
+                command
+                    .env("WRAPPER_VALUE", value)
+                    .env("AS", assembler)
+                    .env("STAGING_DIR", cwd.join("staging"));
             },
         )
     };
-    let (first, _) = action_report(&compile("17", "3")?)?;
+    let (first, _) = action_report(&compile("17", "3", "script.o")?)?;
     let bytes = fs::read(cwd.join("script.o"))?;
     fs::remove_file(cwd.join("script.o"))?;
-    assert_eq!(
-        action_report(&compile("17", "3")?)?,
-        (first.clone(), "hit".into())
-    );
-    let (changed, _) = action_report(&compile("29", "3")?)?;
+    for output in ["script.o", "renamed.o", "another.o"] {
+        assert_eq!(
+            action_report(&compile("17", "3", output)?)?,
+            (first.clone(), "hit".into())
+        );
+        assert_eq!(fs::read(cwd.join(output))?, bytes);
+    }
+    let (branch, _) = action_report(&compile("17", "3", "special.o")?)?;
+    assert_ne!(branch, first);
+    assert_ne!(fs::read(cwd.join("special.o"))?, bytes);
+    let (changed, _) = action_report(&compile("29", "3", "script.o")?)?;
     assert_ne!(changed, first);
     assert_ne!(fs::read(cwd.join("script.o"))?, bytes);
     let previous = fs::read(cwd.join("script.o"))?;
-    let (other, origin) = action_report(&compile("29", "5")?)?;
+    let (other, origin) = action_report(&compile("29", "5", "script.o")?)?;
     assert_ne!(other, changed);
     assert_eq!(origin, "worker");
     assert_ne!(fs::read(cwd.join("script.o"))?, previous);
+
+    // Kconfig's null-source capability probes must share across changing
+    // output names even with launcher-injected search flags.
+    let null_probe = |output: &str| {
+        fixture.run_configured(
+            &driver,
+            &[
+                "-Werror",
+                "-fstack-protector-strong",
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                output,
+            ],
+            None,
+            |command| {
+                command
+                    .env("WRAPPER_VALUE", "17")
+                    .env("AS", "3")
+                    .env("STAGING_DIR", cwd.join("staging"));
+            },
+        )
+    };
+    let (key, _) = action_report(&null_probe("probe-first")?)?;
+    let null_bytes = fs::read(cwd.join("probe-first"))?;
+    for output in ["probe-second", "probe-third", "probe-fourth", "probe-fifth"] {
+        assert_eq!(
+            action_report(&null_probe(output)?)?,
+            (key.clone(), "hit".into())
+        );
+        assert_eq!(fs::read(cwd.join(output))?, null_bytes);
+    }
+    Ok(())
+}
+
+/// A launcher that retains post-exec work must not be reduced to the child
+/// compiler. The exact action keeps output coordinates in its identity.
+fn native_nonterminal_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let cwd = fixture.cwd;
+    let driver = cwd.join("nonterminal-gcc");
+    fs::write(
+        &driver,
+        br#"#!/bin/sh
+# Queries must describe the actual compiler, but object production includes
+# a launcher-owned output effect that cannot be represented by GCC alone.
+compile=no
+output=
+for arg in "$@"; do
+    case "$arg" in
+      -\#\#\#|-E|-M|-MM|-fsyntax-only) exec /usr/bin/gcc "$@" ;;
+      -c) compile=yes ;;
+    esac
+    if [ "$previous" = "-o" ]; then output=$arg; fi
+    previous=$arg
+done
+if [ "$compile" != yes ] || [ -z "$output" ]; then
+    exec /usr/bin/gcc "$@"
+fi
+/usr/bin/gcc "$@" || exit $?
+printf 'wrapper-postprocessing' >> "$output"
+"#,
+    )?;
+    fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
+    fs::write(cwd.join("opaque.c"), b"int opaque(void) { return 73; }\n")?;
+    let compile = |output| fixture.run(&driver, &["-c", "opaque.c", "-o", output], None);
+    let (first, _) = action_report(&compile("opaque-first.o")?)?;
+    let bytes = fs::read(cwd.join("opaque-first.o"))?;
+    assert!(bytes.ends_with(b"wrapper-postprocessing"));
+    let (second, _) = action_report(&compile("opaque-second.o")?)?;
+    assert_ne!(first, second);
+    assert_eq!(fs::read(cwd.join("opaque-second.o"))?, bytes);
+    fs::remove_file(cwd.join("opaque-first.o"))?;
+    assert_eq!(
+        action_report(&compile("opaque-first.o")?)?,
+        (first, "hit".into())
+    );
+    assert_eq!(fs::read(cwd.join("opaque-first.o"))?, bytes);
+    Ok(())
+}
+
+/// The packaged-release lane must exercise the Wave7 argument-selection
+/// contract against an independently provisioned `AArch64` musl toolchain.
+#[test]
+#[ignore = "requires pinned OpenWrt cross-toolchain fixture and native distributed test fleet"]
+fn native_wave7_cross_compiler_contract() -> Result<()> {
+    direct_compiler_fixture_with_inputs(
+        None,
+        FixtureInputs::DiscoveredOnDemand,
+        native_external_script_driver,
+    )
+}
+
+fn native_external_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let driver = PathBuf::from(
+        std::env::var_os("TEST_CROSS_GCC_WRAPPER")
+            .context("missing required OpenWrt wrapper fixture")?,
+    );
+    let staging = std::env::var_os("TEST_CROSS_GCC_STAGING")
+        .context("missing required OpenWrt staging fixture")?;
+    ensure!(driver.is_file(), "OpenWrt wrapper fixture does not exist");
+    ensure!(
+        Path::new(&staging).is_dir(),
+        "OpenWrt staging fixture does not exist"
+    );
+    let probe = |output| {
+        fixture.run_configured(
+            &driver,
+            &[
+                "-Werror",
+                "-fstack-protector-strong",
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                output,
+            ],
+            None,
+            |command| {
+                command.env("STAGING_DIR", &staging);
+            },
+        )
+    };
+    let (key, origin) = action_report(&probe("external-first")?)?;
+    assert_eq!(origin, "worker");
+    let bytes = fs::read(fixture.cwd.join("external-first"))?;
+    // ELF64, little endian, relocatable AArch64 object, not the host GCC.
+    assert_eq!(bytes.get(..6), Some(b"\x7fELF\x02\x01".as_slice()));
+    assert_eq!(bytes.get(16..20), Some([1, 0, 183, 0].as_slice()));
+    for output in [
+        "external-second",
+        "external-third",
+        "external-fourth",
+        "external-fifth",
+    ] {
+        assert_eq!(action_report(&probe(output)?)?, (key.clone(), "hit".into()));
+        assert_eq!(fs::read(fixture.cwd.join(output))?, bytes);
+    }
+    eprintln!(
+        "external wrapper produced one action key: {key}, {} bytes",
+        bytes.len()
+    );
     Ok(())
 }
 

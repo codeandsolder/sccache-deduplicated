@@ -134,6 +134,7 @@ policy! {
     worker_completion_ack_ms, worker_completion_ack, 500;
     package_upstream_connect_ms, package_upstream_connect, 5_000;
     compiler_discovery_ms, compiler_discovery, 120_000;
+    compiler_launcher_ms, compiler_launcher, 5_000;
     zfs_settlement_ms, zfs_settlement, 60_000;
     metrics_request_ms, metrics_request, 2_000;
     registry_index_request_ms, registry_index_request, 60_000;

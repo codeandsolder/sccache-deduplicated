@@ -911,6 +911,13 @@ struct CompilerJob<C: CommandCreatorSync> {
     command: Vec<OsString>,
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    selected_driver: Option<crate::compiler::wrapper::SelectedDriver>,
 }
 
 enum PreparedCompile<C: CommandCreatorSync> {
@@ -937,6 +944,13 @@ impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
                     command,
                     cwd,
                     environment,
+                    #[cfg(all(
+                        feature = "dist-client",
+                        target_os = "linux",
+                        target_env = "gnu",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ))]
+                    selected_driver,
                 } = *job;
                 anyhow::ensure!(
                     stdin.is_some() == hasher.requires_stdin(),
@@ -944,7 +958,20 @@ impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
                 );
                 hasher.set_stdin(stdin)?;
                 let body = service
-                    .start_compile_task(compiler, hasher, command, cwd, environment)
+                    .start_compile_task(
+                        compiler,
+                        hasher,
+                        command,
+                        cwd,
+                        environment,
+                        #[cfg(all(
+                            feature = "dist-client",
+                            target_os = "linux",
+                            target_env = "gnu",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        selected_driver,
+                    )
                     .and_then(|res| async { Ok(Response::CompileFinished(res)) })
                     .boxed();
                 Ok(Message::WithBody(
@@ -1684,18 +1711,99 @@ where
     /// the initial information and an optional body which will eventually
     /// contain the results of the compilation.
     async fn prepare_compile(&self, compile: Compile) -> Result<PreparedCompile<C>> {
-        let exe = compile.exe;
+        let exe = PathBuf::from(compile.exe);
         let cmd = compile.args;
         let cwd: PathBuf = compile.cwd.into();
         let mut env_vars = compile.env_vars;
         let mut me = self.clone();
         me.cache_control = consume_cache_control(&mut env_vars);
 
-        let info = me
-            .compiler_info(exe.into(), cwd.clone(), &cmd, &env_vars)
-            .await;
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if me.native_compiler().is_some() {
+            let selected = me.lower_launcher(&exe, &cmd, &cwd, &env_vars).await;
+            match selected {
+                Ok(Some(job)) => return Ok(PreparedCompile::Job(Box::new(job))),
+                Ok(None) => {}
+                Err(error) => debug!("compiler launcher remains opaque: {error:#}"),
+            }
+        }
+        let info = me.compiler_info(exe, cwd.clone(), &cmd, &env_vars).await;
         activity::phase(Phase::ParseArguments);
         Ok(me.check_compiler(info, cmd, cwd, env_vars).await)
+    }
+
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    async fn lower_launcher(
+        &self,
+        executable: &Path,
+        args: &[OsString],
+        cwd: &Path,
+        environment: &[(OsString, OsString)],
+    ) -> Result<Option<CompilerJob<C>>> {
+        // Explicit administrator-authorized aliases already have their own
+        // contract. Do not execute them or reinterpret an alias on the
+        // selected compiler after the actual kernel boundary.
+        if self.compiler_aliases.resolve(executable.to_owned())? != executable {
+            return Ok(None);
+        }
+        let client = self.native_compiler().context("missing native compiler")?;
+        let Some(selected) = crate::compiler::preparation::limit_detection(
+            client,
+            crate::compiler::wrapper::select(
+                executable.to_owned(),
+                args.to_vec(),
+                cwd.to_owned(),
+                environment.to_vec(),
+                &self.rt,
+            ),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let crate::compiler::wrapper::LoweredInvocation {
+            driver,
+            arguments,
+            cwd,
+            environment,
+        } = selected;
+        debug!(
+            "guarded launcher selected compiler {}",
+            driver.invoked.display()
+        );
+        let compiler = self
+            .compiler_info_resolved(driver.invoked.clone(), &cwd, &arguments, &environment)
+            .await?;
+        driver.verify_live()?;
+        activity::phase(Phase::ParseArguments);
+        let CompilerArguments::Ok(hasher) =
+            compiler.parse_arguments(&arguments, &cwd, &environment)
+        else {
+            return Ok(None);
+        };
+        if !hasher.supports_launcher_lowering() {
+            return Ok(None);
+        }
+        activity::output(hasher.output_pretty().into_owned());
+        Ok(Some(CompilerJob {
+            service: self.clone(),
+            compiler,
+            hasher,
+            command: arguments,
+            cwd,
+            environment,
+            selected_driver: Some(driver),
+        }))
     }
 
     /// Run a compile entirely in the current process (used in client-side mode).
@@ -1758,10 +1866,23 @@ where
         env: &[(OsString, OsString)],
     ) -> Result<Box<dyn Compiler<C>>> {
         let path = self.compiler_aliases.resolve(path)?;
-        let detection = get_compiler_info::<C>(
+        self.compiler_info_resolved(path, &cwd, args, env).await
+    }
+
+    async fn compiler_info_resolved(
+        &self,
+        path: PathBuf,
+        cwd: &Path,
+        args: &[OsString],
+        env: &[(OsString, OsString)],
+    ) -> Result<Box<dyn Compiler<C>>> {
+        // Compiler detection carries sizeable platform-specific async state.
+        // Keep that future at a single heap-owned boundary: nested detection
+        // admission and launcher selection must not copy it onto the stack.
+        let detection = Box::pin(get_compiler_info::<C>(
             self.creator.clone(),
             &path,
-            &cwd,
+            cwd,
             args,
             env,
             &self.rt,
@@ -1780,7 +1901,7 @@ where
                     .native_compiler()
                     .map(|client| client.compiler_probes()),
             },
-        );
+        ));
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let result = if let Some(client) = self.native_compiler() {
             crate::compiler::preparation::limit_detection(client, detection).await
@@ -1830,6 +1951,13 @@ where
                             command: cmd,
                             cwd,
                             environment: env_vars,
+                            #[cfg(all(
+                                feature = "dist-client",
+                                target_os = "linux",
+                                target_env = "gnu",
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            ))]
+                            selected_driver: None,
                         }));
                     }
                     CompilerArguments::CannotCache(why, extra_info) => {
@@ -1880,13 +2008,20 @@ where
         clippy::too_many_lines,
         reason = "compile lifecycle handling keeps result mapping, statistics lock scope, cache errors, and dist status in one ordered state machine"
     )]
-    pub async fn start_compile_task(
+    async fn start_compile_task(
         self,
         compiler: Box<dyn Compiler<C>>,
         mut hasher: Box<dyn CompilerHasher<C>>,
         arguments: Vec<OsString>,
         cwd: PathBuf,
         env_vars: Vec<(OsString, OsString)>,
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        selected_driver: Option<crate::compiler::wrapper::SelectedDriver>,
     ) -> Result<CompileFinished> {
         activity::phase(Phase::ResolveDistribution);
         self.merge_stats(ServerStats {
@@ -1928,6 +2063,8 @@ where
                     env_vars,
                     cache_control,
                     pool: me.rt.clone(),
+                    #[cfg(all(feature = "dist-client", target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+                    selected_driver,
                 },
             ))
                 .catch_unwind()

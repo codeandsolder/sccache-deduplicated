@@ -1709,6 +1709,8 @@ fn observe_on_tracer(
         paths: super::DiscoveryPaths::default(),
         incomplete: None,
         mode: DiscoveryMode::Observe,
+        launcher_state: None,
+        initial_launcher: None,
     };
     let status = trace(root, &mut observations, &mut tracees)?;
     observations
