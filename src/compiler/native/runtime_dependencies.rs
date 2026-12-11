@@ -1060,6 +1060,36 @@ impl ValidationScope {
             Self::Early => DependencyDecision::EarlyArtifact { approved: false },
         }
     }
+
+    fn verified(
+        self,
+        spec: &ExecutionSpec,
+        receipt: &RuntimeReceipt,
+        evidence: ContentId,
+    ) -> Result<DependencyDecision> {
+        let incremental_guard = if spec.rust_incremental_family()?.is_some() {
+            incremental_evidence(spec, evidence)?
+        } else {
+            evidence
+        };
+        if receipt
+            .incremental_guard
+            .is_some_and(|previous| previous != incremental_guard)
+        {
+            debug!(
+                "retained incremental external dependency proof changed; retrying cold: {:?} -> {incremental_guard:?}",
+                receipt.incremental_guard
+            );
+            return Ok(self.unverified(DependencyDecision::RetryCold));
+        }
+        Ok(match self {
+            Self::Complete => DependencyDecision::Verified {
+                evidence,
+                incremental_guard,
+            },
+            Self::Early => DependencyDecision::EarlyArtifact { approved: true },
+        })
+    }
 }
 
 pub(super) fn resolve(
@@ -1074,9 +1104,16 @@ pub(super) fn resolve(
 /// a running attempt's immutable namespace. Final validation remains required.
 pub(super) fn resolve_early(
     plan: &mut CompilerPlan,
+    attempt_root: ContentId,
     receipt: &RuntimeReceipt,
-) -> Result<DependencyDecision> {
-    resolve_attempt(plan, None, receipt, ValidationScope::Early)
+) -> DependencyDecision {
+    if plan.spec.root.id == attempt_root {
+        match resolve_attempt(plan, None, receipt, ValidationScope::Early) {
+            Ok(decision) => return decision,
+            Err(error) => debug!("early metadata proof not yet complete: {error:#}"),
+        }
+    }
+    DependencyDecision::EarlyArtifact { approved: false }
 }
 
 fn resolve_attempt(
@@ -1165,28 +1202,7 @@ fn resolve_attempt(
         if scope == ValidationScope::Complete && refine(plan, &root, used_content, used_topology)? {
             return Ok(DependencyDecision::Retry);
         }
-        let incremental_guard = if plan.spec.rust_incremental_family()?.is_some() {
-            incremental_evidence(&plan.spec, evidence)?
-        } else {
-            evidence
-        };
-        if receipt
-            .incremental_guard
-            .is_some_and(|previous| previous != incremental_guard)
-        {
-            debug!(
-                "retained incremental external dependency proof changed; retrying cold: {:?} -> {incremental_guard:?}",
-                receipt.incremental_guard
-            );
-            return Ok(scope.unverified(DependencyDecision::RetryCold));
-        }
-        return Ok(match scope {
-            ValidationScope::Complete => DependencyDecision::Verified {
-                evidence,
-                incremental_guard,
-            },
-            ValidationScope::Early => DependencyDecision::EarlyArtifact { approved: true },
-        });
+        return scope.verified(&plan.spec, receipt, evidence);
     }
     if scope == ValidationScope::Early {
         return Ok(DependencyDecision::EarlyArtifact { approved: false });

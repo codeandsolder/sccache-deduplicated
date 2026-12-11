@@ -182,9 +182,9 @@ impl<'a> DependencyExecution<'a> {
         let Some(total) = self.early_request_bytes.checked_add(size) else {
             return Ok(false);
         };
-        if !total
+        if total
             .checked_add(8)
-            .is_some_and(|bytes| bytes <= self.client.metadata_limit)
+            .is_none_or(|bytes| bytes > self.client.metadata_limit)
         {
             return Ok(false);
         }

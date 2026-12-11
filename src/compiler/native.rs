@@ -938,17 +938,7 @@ impl NativeCompilerClient {
                             current.resolve_live_link_round(&native, request, scope, &mut pending_link)?
                         }
                         DependencyRequest::EarlyArtifact(prefix) => {
-                            if current.spec.root.id != attempt_root {
-                                DependencyDecision::EarlyArtifact { approved: false }
-                            } else {
-                                match runtime_dependencies::resolve_early(&mut current, &prefix.receipt) {
-                                    Ok(decision) => decision,
-                                    Err(error) => {
-                                        debug!("early metadata proof not yet complete: {error:#}");
-                                        DependencyDecision::EarlyArtifact { approved: false }
-                                    }
-                                }
-                            }
+                            runtime_dependencies::resolve_early(&mut current, attempt_root, &prefix.receipt)
                         }
                         DependencyRequest::Runtime(receipt) => {
                             let decision = if current.spec.root.id == attempt_root {
