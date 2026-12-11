@@ -737,6 +737,11 @@ struct PreparedBuild {
     writable: BTreeSet<BuildPath>,
     incremental: Option<IncrementalWorkspace>,
     observed: bool,
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     source_driver: Option<BuildPath>,
 }
 
@@ -1114,6 +1119,7 @@ impl PreparedBuild {
         } else {
             overlay_capacity(&invocation, &leases, &writable, incremental.is_some())
         };
+        #[cfg(all(feature = "normalized-discovery", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
         let source_driver = spec.source_driver.as_ref().map(|driver| {
             let (point, lease) = backing(&leases, &driver.path)?;
             let relative = relative(&driver.path, point)?.as_os_str().as_bytes();
@@ -1168,6 +1174,11 @@ impl PreparedBuild {
             writable,
             incremental,
             observed,
+            #[cfg(all(
+                feature = "normalized-discovery",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             source_driver,
         })
     }
