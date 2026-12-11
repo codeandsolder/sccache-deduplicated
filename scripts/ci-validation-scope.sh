@@ -23,7 +23,7 @@ while IFS= read -r -d '' path; do
     esac
     case "$path" in
         # These entrypoints define selection/execution and release qualification.
-        .github/workflows/ci.yml|.github/workflows/publish-ci-client.yml|.github/workflows/release-platform-validation.yml|scripts/ci-validation-scope.sh|scripts/test-ci-validation-scope.sh|scripts/ci-host-validation.sh)
+        .github/workflows/ci.yml|.github/workflows/linux-tests.yml|.github/workflows/publish-ci-client.yml|.github/workflows/release-platform-validation.yml|scripts/ci-validation-base.sh|scripts/ci-validation-scope.sh|scripts/test-ci-validation-scope.sh|scripts/ci-host-validation.sh)
             dependency=true; host=true; runtime=true; windows=true ;;
     esac
     case "$path" in
