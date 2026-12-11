@@ -70,6 +70,7 @@ pub(super) struct SelectedToolchain {
     pub(super) additional_code: Vec<std::path::PathBuf>,
     pub(super) source_driver: Option<crate::build_runtime::BuildPath>,
     pub(super) verified_tree: Option<TreeId>,
+    pub(super) installed: Option<crate::build_runtime::PreparedTree>,
 }
 
 /// Input discovery runs before the toolchain scope is selected from the
@@ -212,12 +213,13 @@ impl DeferredToolchain {
         self,
         opaque: bool,
         command: &crate::build_runtime::CommandSpec,
+        native: Option<&super::native::NativePreparation>,
     ) -> Result<SelectedToolchain> {
         let verified_tree = match &self {
             Self::DirectDriver(_, verified) => *verified,
             _ => None,
         };
-        let (package, preprocessed_c, additional_code, source_driver) = match self {
+        let (package, preprocessed_c, additional_code, source_driver, installed) = match self {
             Self::C(toolchain, policy) => {
                 let preprocessed = matches!(
                     policy,
@@ -254,7 +256,7 @@ impl DeferredToolchain {
                     !preprocessed || package.search.is_some(),
                     "C toolchain did not establish its execution environment"
                 );
-                (package, preprocessed, additional_code, None)
+                (package, preprocessed, additional_code, None, None)
             }
             Self::Rust(toolchain, policy) => {
                 let scope = if opaque {
@@ -267,9 +269,7 @@ impl DeferredToolchain {
                 } else {
                     None
                 };
-                let package = toolchain
-                    .package_builder(scope, driver.as_deref())?
-                    .into_native_toolchain()?;
+                let (package, installed) = toolchain.prepare_package(scope, driver.as_deref(), native)?;
                 let source_driver = driver
                     .map(|physical| -> Result<_> {
                         use std::os::unix::ffi::OsStrExt;
@@ -279,9 +279,9 @@ impl DeferredToolchain {
                         )
                     })
                     .transpose()?;
-                (package, false, Vec::new(), source_driver)
+                (package, false, Vec::new(), source_driver, installed)
             }
-            Self::DirectDriver(toolchain, _) => (toolchain, false, Vec::new(), None),
+            Self::DirectDriver(toolchain, _) => (toolchain, false, Vec::new(), None, None),
         };
         Ok(SelectedToolchain {
             package,
@@ -289,6 +289,7 @@ impl DeferredToolchain {
             additional_code,
             source_driver,
             verified_tree,
+            installed,
         })
     }
 }
@@ -368,7 +369,7 @@ mod tests {
             cwd: "/".into(),
         }
         .into_spec()?;
-        let selection = toolchain.discover(false, &command)?;
+        let selection = toolchain.discover(false, &command, None)?;
         assert!(!selection.preprocessed_c);
         let toolchain = selection.package;
         assert_eq!(toolchain.mapping.prepare()?.id(), expected_toolchain);

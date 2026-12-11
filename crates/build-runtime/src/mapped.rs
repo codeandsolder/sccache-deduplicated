@@ -18,6 +18,7 @@ use crate::source::{metadata, unchanged};
 mod digest_cache;
 mod discovery;
 mod installation;
+mod installed_tree;
 mod projection;
 mod script_result;
 use crate::{
@@ -30,6 +31,7 @@ pub use digest_cache::{
     hash_descriptor,
 };
 pub use installation::{InstallationCatalog, InstallationReport};
+pub use installed_tree::InstalledTreeRecord;
 pub use projection::ReferenceReplacement;
 pub use script_result::PreparedScriptResult;
 
