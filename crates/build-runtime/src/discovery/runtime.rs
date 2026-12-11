@@ -1377,10 +1377,6 @@ impl Receipt {
             .task_ended(pid)
     }
 
-    pub(super) fn path_permit(&self) -> Result<PathPermit> {
-        self.gate.acquire()
-    }
-
     pub(super) fn release_for_blocking_open(
         &self,
         pid: Pid,
