@@ -2131,16 +2131,17 @@ impl CompilerPlan {
                     "incremental preflight: prior guard {:?}, replay guard {incremental_guard:?}, reuse {reuse}",
                     proof.guard
                 );
-                let link_contexts = std::mem::take(&mut candidate.runtime_link_contexts);
-                let link_required = std::mem::take(&mut candidate.runtime_link_required);
-                candidate.retained_runtime = reuse.then(|| {
-                    Box::new(runtime_dependencies::RetainedRuntimeProof {
-                        proof: proof.clone(),
-                        link_contexts,
-                        link_required,
-                    })
-                });
-                *self = candidate;
+                if reuse {
+                    let link_contexts = std::mem::take(&mut candidate.runtime_link_contexts);
+                    let link_required = std::mem::take(&mut candidate.runtime_link_required);
+                    candidate.retained_runtime =
+                        Some(Box::new(runtime_dependencies::RetainedRuntimeProof {
+                            proof: proof.clone(),
+                            link_contexts,
+                            link_required,
+                        }));
+                    *self = candidate;
+                }
                 reuse
             }
             Ok(decision) => {
@@ -4880,6 +4881,35 @@ void payload(void) {
         Ok(())
     }
 
+    fn assert_rejected_incremental_preflight_isolation(
+        plan: &CompilerPlan,
+        store: &NativeStore,
+    ) -> Result<()> {
+        let seed =
+            crate::build_runtime::ObservedIncrementalSeed::select(&plan.spec, store, 64 << 20)?
+                .context("missing prior incremental proof for isolation test")?;
+        let mut candidate = plan.clone();
+        assert!(matches!(
+            candidate.preflight_incremental(None, seed.proof()),
+            crate::build_runtime::wire::DependencyDecision::Incremental { reuse: false }
+        ));
+        assert_eq!(
+            candidate.spec, plan.spec,
+            "rejected proof modified cold action"
+        );
+        assert!(
+            candidate
+                .inputs
+                .iter()
+                .map(PreparedTree::id)
+                .eq(plan.inputs.iter().map(PreparedTree::id))
+        );
+        assert_eq!(candidate.runtime_link_contexts, plan.runtime_link_contexts);
+        assert_eq!(candidate.runtime_link_required, plan.runtime_link_required);
+        assert!(candidate.retained_runtime.is_none());
+        Ok(())
+    }
+
     fn verify_runtime_incremental_input_mutation(dual_role: bool) -> Result<()> {
         let _ = env_logger::builder()
             .is_test(true)
@@ -4936,6 +4966,7 @@ pub fn value() -> u32 { 42 }
             first.spec.rust_incremental_family()?,
             second.spec.rust_incremental_family()?
         );
+        assert_rejected_incremental_preflight_isolation(&second, &fixture.store)?;
         let (result, _, receipts) = execute_observed_fixture(&second, &fixture.store, &policy)?;
         assert!(
             receipts

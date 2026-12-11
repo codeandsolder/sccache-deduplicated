@@ -23,4 +23,6 @@ mandatory until compiler-owned work-product invalidation and prior opaque
 dependency retention are qualified end to end.
 
 Build with the pinned toolchain's rustc-dev component through managed Cargo.
-Install the companion next to the stock rustc executable in its matching\nsysroot. The relative ELF runpath selects that toolchain's own libraries.\nDo not replace stock rustc.
+Install the companion next to the stock rustc executable in its matching
+sysroot. The relative ELF runpath selects that toolchain's own libraries.
+Do not replace stock rustc.
