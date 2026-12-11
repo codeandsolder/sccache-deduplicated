@@ -55,6 +55,70 @@ async fn full_hedge_window_cannot_hide_a_later_reachable_path() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reliable_exchange_survives_concurrent_route_measurements() -> Result<()> {
+    let local = PeerId::from_digest([3; 32]);
+    let remote = PeerId::from_digest([4; 32]);
+    let mesh = Arc::new(Mesh::new(local, Role::Node, Policy::default()));
+    let mut links = Vec::new();
+    let mut responders = Vec::new();
+    for index in 1_u8..=64 {
+        let path = NetworkPath::new(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, index)),
+        );
+        let peer = RemotePeer {
+            id: remote,
+            role: Role::Scheduler,
+            local_path: path,
+            remote_path: NetworkPath::new(path.remote, path.local),
+        };
+        let (link, queues) = Link::new(local, peer, local, [index; 16]);
+        mesh.install(Arc::clone(&link), mesh.topology_epoch())?;
+        links.push(Arc::clone(&link));
+        let (_data, mut lifecycle, _priority) = queues;
+        responders.push(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            async move {
+                while let Some(frame) = lifecycle.recv().await {
+                    if let Frame::Call {
+                        id,
+                        method: OPEN,
+                        body,
+                    } = frame.frame
+                    {
+                        link.reply(id, Ok(body));
+                    }
+                }
+            },
+        )));
+    }
+    let measuring = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut sample = 0_u64;
+        loop {
+            for link in &links {
+                sample = sample.wrapping_mul(6364136223846793005).wrapping_add(1);
+                link.record_rtt(Duration::from_micros(1 + sample % 10000));
+            }
+            tokio::task::yield_now().await;
+        }
+    }));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for sequence in 0_u32..256 {
+            let payload = sequence.to_le_bytes();
+            assert_eq!(
+                mesh.exchange((remote, Role::Scheduler), OPEN, &payload)
+                    .await?,
+                payload
+            );
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    drop(measuring);
+    drop(responders);
+    Ok(())
+}
+
 #[test]
 fn lost_cancellation_cannot_be_implicitly_acknowledged_by_window_advancement() -> Result<()> {
     let session = SenderSession::new()?;
