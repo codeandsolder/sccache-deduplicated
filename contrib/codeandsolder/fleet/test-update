@@ -58,6 +58,10 @@ case "${args[1]}" in
         if [[ -n ${args[5]:-} ]]; then
             [[ ${args[5]} == 17:18 ]]
             touch "$state/transition"
+        fi
+        if [[ -n ${args[6]:-} ]]; then
+            [[ ${args[6]} == 9:10 ]]
+            touch "$state/cache-transition"
         fi ;;
     *) exit 64 ;;
 esac
@@ -70,6 +74,9 @@ from=24 to=24 old_contract=17:9:legacy-24 new_contract=17:9:legacy-24
 if [[ -e "$state/transition" ]]; then
     to=25
     new_contract=18:9:legacy-24,host-config-eighteen,wire-eighteen
+fi
+if [[ -e "$state/cache-transition" || "$mode" == unapproved-cache ]]; then
+    new_contract=18:10:legacy-24,cache-ten,host-config-eighteen,wire-eighteen
 fi
 if [[ "$mode" == epoch-mismatch && "$host" == origin-b ]]; then from=23; to=23; fi
 if [[ "$mode" == contract-mismatch && "$host" == origin-b ]]; then old_contract=17:9:legacy-23; new_contract=$old_contract; fi
@@ -209,4 +216,13 @@ printf 'success\n' > "$root/mode"
 "$here/update" "$root/inventory" --state-dir "$root/journal" > "$root/output" 2>&1 || { cat "$root/output" >&2; exit 1; }
 [[ ! -e "$root/journal/active.json" ]]
 echo 'Cross-wire transition and reverse stop barriers verified'
+run unapproved-cache 75
+[[ -z $(find "$root/state" -name 'activation-attempt-*' -print -quit) ]]
+extra+=(--cache-transition 9:10)
+run success 0
+receipt=$(find "$root/journal/migrations" -name '*.json' -print -quit)
+jq -e '.cache_transition == "9:10" and .decision == "commit" and .candidate_contract == "18:10:legacy-24,cache-ten,host-config-eighteen,wire-eighteen"' "$receipt" >/dev/null
+run failure 1
+for h in scheduler-host origin-a origin-b; do [[ -e "$root/state/quiesced-$h" && -e "$root/state/rolled-back-$h" ]]; done
+echo 'Explicit cache transition uses the same durable fleet barriers'
 echo 'Fleet update: all preparations precede interruption; busy hosts activate; unresolved or mismatched generations refuse; failed activation rolls back; post-commit smoke never rolls back'
