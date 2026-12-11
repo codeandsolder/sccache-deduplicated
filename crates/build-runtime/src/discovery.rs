@@ -37,7 +37,7 @@ use std::{
         unix::process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{ChildStderr, ChildStdout, Command, Output, Stdio},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -48,6 +48,7 @@ use std::{
 use std::time::{Duration, Instant};
 
 mod executable;
+mod launcher;
 #[cfg(feature = "mapping")]
 pub mod runtime;
 mod witness;
@@ -84,6 +85,16 @@ pub struct ExecBoundary {
     pub cwd: PathBuf,
     pub argv: Vec<OsString>,
     pub environment: Vec<OsString>,
+    /// Identity of the installed executable, obtained while the guarded
+    /// launcher is stopped at exec. Ordinary selection does not hash it.
+    pub guarded_image: Option<GuardedImage>,
+}
+
+/// The executable bytes and inode version actually installed by the kernel.
+#[derive(Clone, Debug)]
+pub struct GuardedImage {
+    pub digest: crate::ContentId,
+    pub version: crate::FileVersion,
 }
 
 impl std::fmt::Debug for ExecBoundary {
@@ -126,6 +137,7 @@ impl ExecBoundary {
             cwd,
             argv,
             environment: entries(&environment)?,
+            guarded_image: None,
         })
     }
 }
@@ -760,6 +772,14 @@ impl StatBuffer {
 }
 
 impl DiscoveryMode {
+    const fn selects(self) -> bool {
+        matches!(self, Self::SelectExecutable | Self::GuardedSelectExecutable)
+    }
+
+    const fn traces_syscalls(self) -> bool {
+        matches!(self, Self::Witness | Self::GuardedSelectExecutable)
+    }
+
     const fn observes(self) -> bool {
         matches!(
             self,
@@ -816,6 +836,17 @@ fn filter(mode: DiscoveryMode, runtime: bool) -> Result<Vec<libc::sock_filter>> 
             k: 0x4000_0000,
         });
         rules.push(statement(ret, libc::SECCOMP_RET_KILL_PROCESS));
+    }
+    if mode == DiscoveryMode::GuardedSelectExecutable {
+        let mut opens = vec![libc::SYS_openat, libc::SYS_openat2];
+        #[cfg(target_arch = "x86_64")]
+        opens.push(libc::SYS_open);
+        for call in opens {
+            rules.push(equal(u32::try_from(call)?));
+            rules.push(statement(ret, libc::SECCOMP_RET_USER_NOTIF));
+        }
+        rules.push(statement(ret, libc::SECCOMP_RET_ALLOW));
+        return Ok(rules);
     }
     // Linker selection only needs the successful exec event (and the
     // execveat operand before its descriptor disappears).
@@ -1113,7 +1144,7 @@ impl<'a> Tracees<'a> {
     }
 
     fn resume_mode(&mut self, pid: Pid, signal: Option<Signal>, mode: DiscoveryMode) -> Result<()> {
-        self.resume(pid, signal, mode == DiscoveryMode::Witness)
+        self.resume(pid, signal, mode.traces_syscalls())
     }
 
     fn validate_wait(&self, status: WaitStatus) -> Result<()> {
@@ -1348,6 +1379,50 @@ impl<'a> Tracees<'a> {
         Ok(())
     }
 
+    fn guarded_syscall(&mut self, pid: Pid, observations: &Observations<'_>) -> Result<()> {
+        let info = self
+            .stopped_operation(
+                pid,
+                ptrace::syscall_info(pid),
+                "read guarded launcher syscall",
+            )?
+            .context("guarded launcher disappeared at syscall stop")?;
+        ensure!(
+            info.arch == AUDIT_ARCH,
+            "unexpected guarded launcher syscall ABI"
+        );
+        match info.op {
+            libc::PTRACE_SYSCALL_INFO_ENTRY => {
+                // SAFETY: the kernel discriminant identifies the entry member.
+                let event = unsafe { info.u.entry };
+                ensure!(
+                    launcher::permit_syscall(event.nr, event.args),
+                    "unmodeled launcher syscall {}",
+                    event.nr
+                );
+                if let Some(operation @ Operation::Execute(_)) =
+                    Operation::decode(event.nr, event.args)
+                {
+                    self.pending.insert(
+                        pid,
+                        Pending {
+                            operation,
+                            path: operation.path().resolve(pid),
+                            flags: Ok(None),
+                            #[cfg(feature = "mapping")]
+                            runtime: None,
+                        },
+                    );
+                }
+            }
+            libc::PTRACE_SYSCALL_INFO_EXIT => {
+                self.pending.remove(&pid);
+            }
+            _ => anyhow::bail!("unexpected guarded launcher syscall stop"),
+        }
+        self.resume_mode(pid, None, observations.resume_mode())
+    }
+
     fn executed(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
         // A killed task cannot execute userspace after an exec stop. If
         // the kernel no longer exposes the former TID, drain through
@@ -1380,9 +1455,7 @@ impl<'a> Tracees<'a> {
             self.remove(pid);
         }
         self.insert(pid)?;
-        if observations.resume_mode().observes()
-            || observations.mode == DiscoveryMode::SelectExecutable
-        {
+        if observations.resume_mode().observes() || observations.mode.selects() {
             observations.executed(pid, pending)?;
         }
         #[cfg(feature = "mapping")]
@@ -1666,6 +1739,8 @@ struct Observations<'a> {
     paths: DiscoveryPaths,
     incomplete: Option<anyhow::Error>,
     mode: DiscoveryMode,
+    launcher_state: Option<launcher::ProcessState>,
+    initial_launcher: Option<launcher::InitialLauncher>,
 }
 
 impl Observations<'_> {
@@ -1848,7 +1923,7 @@ impl Observations<'_> {
                     .context("executed descriptor has no reconstructible file path")
             })
             .transpose()?;
-        if self.mode == DiscoveryMode::SelectExecutable && self.paths.exec_boundary.is_some() {
+        if self.mode.selects() && self.paths.exec_boundary.is_some() {
             return Ok(());
         }
         let image = fs::read_link(format!("/proc/{pid}/exe"))?;
@@ -1864,8 +1939,22 @@ impl Observations<'_> {
         } else {
             invoked
         };
-        if self.mode == DiscoveryMode::SelectExecutable {
-            self.paths.exec_boundary = Some(ExecBoundary::capture(pid, invoked, image, cwd)?);
+        if self.mode.selects() {
+            if self.mode == DiscoveryMode::GuardedSelectExecutable {
+                let initial = self
+                    .launcher_state
+                    .as_ref()
+                    .context("missing initial launcher state")?;
+                ensure!(
+                    *initial == launcher::ProcessState::capture(pid)?,
+                    "launcher changed inherited process state"
+                );
+            }
+            let mut boundary = ExecBoundary::capture(pid, invoked, image, cwd)?;
+            if self.mode == DiscoveryMode::GuardedSelectExecutable {
+                boundary.guarded_image = Some(launcher::installed_image(pid)?);
+            }
+            self.paths.exec_boundary = Some(boundary);
             return Ok(());
         }
         let mut chain = executable::script_chain(&invoked, &image, &cwd)?;
@@ -2071,6 +2160,21 @@ fn start_trace(
             &PathBuf::from(format!("/proc/{root}/cwd")),
         );
     }
+    if observations.mode == DiscoveryMode::GuardedSelectExecutable {
+        observations
+            .initial_launcher
+            .as_ref()
+            .context("missing initial launcher identity")?
+            .verify(root)?;
+        let state = launcher::ProcessState::capture(root)?;
+        ensure!(
+            state.inherited_stdio_only(),
+            "launcher inherited non-stdio descriptors"
+        );
+        observations.launcher_state = Some(state);
+        #[cfg(feature = "mapping")]
+        log::debug!("Guarded launcher initial state captured for {root}");
+    }
     if observations.resume_mode().observes() {
         observations.executed(root, None)?;
     }
@@ -2137,6 +2241,10 @@ fn trace(
                 _,
                 libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK,
             ) => {
+                ensure!(
+                    observations.mode != DiscoveryMode::GuardedSelectExecutable,
+                    "guarded launcher created a child"
+                );
                 observations.descriptor_origins.disable();
                 if let Some(child) = tracees.event(pid)? {
                     if tracees.insert(child)? {
@@ -2161,13 +2269,19 @@ fn trace(
                 tracees.enter_syscall(pid, observations)?;
             }
             WaitStatus::PtraceSyscall(pid) => {
-                if observations.mode == DiscoveryMode::Witness {
+                if observations.mode == DiscoveryMode::GuardedSelectExecutable {
+                    tracees.guarded_syscall(pid, observations)?;
+                } else if observations.mode == DiscoveryMode::Witness {
                     tracees.witness_syscall(pid, observations)?;
                 } else {
                     tracees.leave_syscall(pid, observations)?;
                 }
             }
             WaitStatus::Stopped(pid, signal) => {
+                ensure!(
+                    observations.mode != DiscoveryMode::GuardedSelectExecutable,
+                    "guarded launcher received signal {signal}"
+                );
                 let newborn = tracees.newborn.remove(&pid) || tracees.insert(pid)?;
                 let deliver = if newborn && signal == Signal::SIGSTOP {
                     None
@@ -2230,7 +2344,16 @@ pub fn query(
     })
 }
 
-fn configure_tracer(command: &mut Command, mode: DiscoveryMode) -> Result<()> {
+fn configure_tracer(
+    command: &mut Command,
+    mode: DiscoveryMode,
+) -> Result<Option<std::os::unix::net::UnixDatagram>> {
+    let (receiver, sender) = if mode == DiscoveryMode::GuardedSelectExecutable {
+        let (receiver, sender) = std::os::unix::net::UnixDatagram::pair()?;
+        (Some(receiver), Some(sender))
+    } else {
+        (None, None)
+    };
     let rules = filter(mode, false)?;
     let count = u16::try_from(rules.len())?;
     // SAFETY: the pre-exec closure only invokes kernel syscalls; the filter
@@ -2242,19 +2365,115 @@ fn configure_tracer(command: &mut Command, mode: DiscoveryMode) -> Result<()> {
                 filter: rules.as_ptr().cast_mut(),
             };
             ptrace::traceme().map_err(io::Error::from)?;
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-                || libc::prctl(
-                    libc::PR_SET_SECCOMP,
-                    libc::SECCOMP_MODE_FILTER,
-                    &raw const program,
-                ) != 0
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(sender) = &sender {
+                // Cargo's jobserver and other inherited descriptors are not
+                // part of the worker invocation. Mark them close-on-exec
+                // without closing the listener transport or exec-error pipe.
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3_u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                launcher::install_listener(&program, sender)?;
+            } else if libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &raw const program,
+            ) != 0
             {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    Ok(())
+    Ok(receiver)
+}
+
+fn capture_query_output(
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    monitor: &QueryMonitor,
+    control: &QueryControl<'_>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    // A panic or error in the reader must also wake the blocked tracer.
+    struct StopOnDrop<'a>(&'a QueryMonitor, bool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.stop();
+            }
+        }
+    }
+    let mut stop = StopOnDrop(monitor, true);
+    let result = drain_output(
+        stdout,
+        stderr,
+        &monitor.complete,
+        || {
+            Ok(if monitor.finished.load(Ordering::Acquire) {
+                if monitor.failed.load(Ordering::Relaxed) {
+                    CaptureState::Failed
+                } else {
+                    CaptureState::Complete
+                }
+            } else {
+                CaptureState::Running
+            })
+        },
+        control,
+    );
+    stop.1 = result.is_err();
+    result
+}
+
+fn query_observations<'a>(
+    command: &Command,
+    private: &'a Path,
+    excluded: &BTreeSet<PathBuf>,
+    mode: DiscoveryMode,
+) -> Result<Observations<'a>> {
+    let probe_witness = (mode == DiscoveryMode::Witness).then(|| {
+        let mut witness = ProbeWitness::default();
+        if let Some(cwd) = command.get_current_dir() {
+            witness.bind_launch(Path::new(command.get_program()), cwd);
+        } else {
+            witness.invalidate();
+        }
+        witness
+    });
+    let initial_launcher = if mode == DiscoveryMode::GuardedSelectExecutable {
+        Some(launcher::InitialLauncher::capture(command)?)
+    } else {
+        None
+    };
+    let excluded = excluded
+        .iter()
+        .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
+        .collect();
+    Ok(Observations {
+        #[cfg(feature = "mapping")]
+        runtime: None,
+        private,
+        excluded,
+        writable: BTreeSet::new(),
+        physical_metadata: BTreeMap::new(),
+        descriptor_origins: DescriptorOrigins::default(),
+        paths: DiscoveryPaths {
+            probe_witness,
+            ..DiscoveryPaths::default()
+        },
+        incomplete: None,
+        mode,
+        launcher_state: None,
+        initial_launcher,
+    })
 }
 
 fn query_on_tracer(
@@ -2277,82 +2496,70 @@ fn query_on_tracer(
         command.stdin(Stdio::piped());
     }
     let private = private.canonicalize()?;
-    let excluded = excluded
-        .iter()
-        .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
-        .collect();
-    let probe_witness = (mode == DiscoveryMode::Witness).then(|| {
-        let mut witness = ProbeWitness::default();
-        if let Some(cwd) = command.get_current_dir() {
-            witness.bind_launch(Path::new(command.get_program()), cwd);
-        } else {
-            witness.invalidate();
-        }
-        witness
-    });
-    configure_tracer(&mut command, mode)?;
+    let mut observations = query_observations(&command, &private, excluded, mode)?;
+    #[cfg(feature = "mapping")]
+    if mode.selects() {
+        log::debug!(
+            "Executable selection: launching {}",
+            command.get_program().to_string_lossy()
+        );
+    }
+    let listener_transport = configure_tracer(&mut command, mode)?;
     control.check()?;
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let root = Pid::from_raw(i32::try_from(child.id())?);
+    #[cfg(feature = "mapping")]
+    if mode.selects() {
+        log::debug!("Executable selection: spawned {root}");
+    }
     let mut tracees = Tracees::new(&monitor);
     tracees.insert(root)?;
+    let listener = listener_transport
+        .as_ref()
+        .map(launcher::receive_listener)
+        .transpose()?;
+    #[cfg(feature = "mapping")]
+    if mode.selects() {
+        log::debug!("Executable selection: tracer transport ready for {root}");
+    }
     drop(child.stdin.take());
     let stdout = child.stdout.take().context("missing discovery stdout")?;
     let stderr = child.stderr.take().context("missing discovery stderr")?;
-    let mut observations = Observations {
-        #[cfg(feature = "mapping")]
-        runtime: None,
-        private: &private,
-        excluded,
-        writable: BTreeSet::new(),
-        physical_metadata: BTreeMap::new(),
-        descriptor_origins: DescriptorOrigins::default(),
-        paths: DiscoveryPaths {
-            probe_witness,
-            ..DiscoveryPaths::default()
-        },
-        incomplete: None,
-        mode,
-    };
     let output = std::thread::scope(|scope| -> Result<Output> {
+        let broker = listener
+            .map(|listener| {
+                let monitor = &monitor;
+                std::thread::Builder::new()
+                    .name("launcher-read-open".into())
+                    .spawn_scoped(scope, move || {
+                        let result = launcher::broker(&listener, root, monitor);
+                        if result.is_err() {
+                            monitor.stop();
+                        }
+                        result
+                    })
+            })
+            .transpose()?;
         let reader = std::thread::Builder::new()
             .name("discovery-output".into())
             .spawn_scoped(scope, || {
-                // A panic or error in the reader must also wake the blocked tracer.
-                struct StopOnDrop<'a>(&'a QueryMonitor, bool);
-                impl Drop for StopOnDrop<'_> {
-                    fn drop(&mut self) {
-                        if self.1 {
-                            self.0.stop();
-                        }
-                    }
-                }
-                let mut stop = StopOnDrop(&monitor, true);
-                let result = drain_output(
-                    stdout,
-                    stderr,
-                    &monitor.complete,
-                    || {
-                        Ok(if monitor.finished.load(Ordering::Acquire) {
-                            if monitor.failed.load(Ordering::Relaxed) {
-                                CaptureState::Failed
-                            } else {
-                                CaptureState::Complete
-                            }
-                        } else {
-                            CaptureState::Running
-                        })
-                    },
-                    control,
-                );
-                stop.1 = result.is_err();
-                result
-            })?;
+                capture_query_output(stdout, stderr, &monitor, control)
+            })
+            .inspect_err(|_| monitor.stop())?;
         let status = trace(root, &mut observations, &mut tracees);
+        #[cfg(feature = "mapping")]
+        if mode.selects() {
+            log::debug!("Executable selection: trace completed for {root}: {status:?}");
+        }
         drop(tracees);
+        if let Some(broker) = broker {
+            broker
+                .join()
+                .map_err(|_| anyhow::anyhow!("launcher read-open broker panicked"))??;
+        }
         let (stdout, stderr) = reader
             .join()
             .map_err(|_| anyhow::anyhow!("discovery output reader panicked"))??;
@@ -3170,6 +3377,81 @@ fn selected_exec_captures_installed_arguments_without_executing_target() -> Resu
 }
 
 #[test]
+#[ignore = "requires Linux ptrace and seccomp user notification"]
+fn guarded_launcher_preserves_terminal_invocation_and_blocks_effects() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let private = root.join("private");
+    let nested = root.join("nested");
+    fs::create_dir(&private)?;
+    fs::create_dir(&nested)?;
+    let launcher = root.join("launcher");
+    let input = root.join("input");
+    let marker = root.join("marker");
+    fs::write(&input, b"private input")?;
+    let run = |body: &str, args: &[&str]| -> Result<(Output, DiscoveryPaths)> {
+        fs::write(&launcher, format!("#!/bin/sh\n{body}\n"))?;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+        let mut command = Command::new(&launcher);
+        command
+            .current_dir(&root)
+            .env_clear()
+            .env("SELECTED", "environment value")
+            .env("MARKER", &marker)
+            .args(args);
+        test_query(
+            command,
+            &private,
+            &BTreeSet::new(),
+            None,
+            DiscoveryMode::GuardedSelectExecutable,
+        )
+    };
+    let body = r#"
+for arg in "$@"; do
+    case "$arg" in
+      -o*) export FLAG="$arg" ;;
+    esac
+done
+cd nested
+exec /bin/sh -c 'printf executed > "$MARKER"' selected "$SELECTED" "$FLAG" "$@"
+"#;
+    let (output, observed) = run(body, &["-oresult", "source"])?;
+    let selected = observed
+        .exec_boundary
+        .context("missing guarded selection")?;
+    assert_eq!(output.status.signal(), Some(libc::SIGKILL));
+    assert_eq!(selected.cwd, nested);
+    assert_eq!(selected.invoked, Path::new("/bin/sh"));
+    assert_eq!(
+        selected.argv[4..],
+        ["environment value", "-oresult", "-oresult", "source"].map(OsString::from)
+    );
+    assert!(
+        selected
+            .environment
+            .contains(&OsString::from("FLAG=-oresult"))
+    );
+    assert!(!marker.exists(), "selected image executed");
+
+    for body in [
+        r#"printf modified > "$MARKER"; exec /usr/bin/true"#,
+        r#"/usr/bin/true; printf continued > "$MARKER""#,
+        "printf diagnostic >&2; exec /usr/bin/true",
+        "exec 3<input; exec /usr/bin/true",
+        "trap '' INT; exec /usr/bin/true",
+        "umask 077; exec /usr/bin/true",
+        "read value; exec /usr/bin/true",
+    ] {
+        assert!(run(body, &[]).is_err(), "guard admitted {body}");
+        assert!(!marker.exists(), "rejected launcher performed a write");
+        assert_eq!(fs::read(&input)?, b"private input");
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Linux ptrace, seccomp and GCC"]
 fn successful_execveat_retains_pre_exec_descriptor_path() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -3393,6 +3675,8 @@ fn interrupted_exit_retains_inputs_without_inventing_writes() -> Result<()> {
         paths: DiscoveryPaths::default(),
         incomplete: None,
         mode: DiscoveryMode::Observe,
+        launcher_state: None,
+        initial_launcher: None,
     };
     observations.interrupted(pending(libc::O_RDONLY as u64));
     assert!(observations.paths.opened_files.contains(&input));

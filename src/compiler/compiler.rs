@@ -420,6 +420,13 @@ pub struct CacheCompileContext<'a, T: CommandCreatorSync> {
     pub env_vars: Vec<(OsString, OsString)>,
     pub cache_control: CacheControl,
     pub pool: tokio::runtime::Handle,
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) selected_driver: Option<super::wrapper::SelectedDriver>,
 }
 
 /// An interface to a compiler for hash key generation, the result of
@@ -436,6 +443,17 @@ where
         &mut self,
         context: GenerateHashKeyContext<'_, T>,
     ) -> Result<HashResult>;
+
+    /// Only typed C object actions can replace an opaque launcher invocation.
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn supports_launcher_lowering(&self) -> bool {
+        false
+    }
 
     /// Whether this parsed invocation consumes source from the caller's stdin.
     fn requires_stdin(&self) -> bool {
@@ -476,6 +494,11 @@ where
                 env_vars,
                 cache_control,
                 pool,
+                #[cfg(all(
+                    target_env = "gnu",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                selected_driver,
             } = context;
             let mode = cache_control.native_mode()?;
             let native = service.native_compiler().context(
@@ -488,6 +511,11 @@ where
             );
             let preparation = native.acquire_preparation().await?;
             let invocation = super::native::NativePreparation::new(Arc::clone(native));
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            let invocation = invocation.with_selected_driver(selected_driver)?;
             let start = Instant::now();
             activity::phase(Phase::HashInputs);
             let result = preparation
@@ -2736,6 +2764,13 @@ LLVM version: 6.0",
                     arguments,
                     cwd: cwd.to_owned(),
                     env_vars: vec![],
+                    #[cfg(all(
+                        feature = "dist-client",
+                        target_os = "linux",
+                        target_env = "gnu",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ))]
+                    selected_driver: None,
                     cache_control: CacheControl::Default,
                     pool: pool.clone(),
                 }))

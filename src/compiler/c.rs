@@ -1902,6 +1902,19 @@ where
     T: CommandCreatorSync,
     I: CCompilerImpl,
 {
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn supports_launcher_lowering(&self) -> bool {
+        matches!(
+            self.compiler.kind(),
+            CCompilerKind::Gcc | CCompilerKind::Clang
+        )
+    }
+
     fn requires_stdin(&self) -> bool {
         matches!(
             self.compiler.kind(),

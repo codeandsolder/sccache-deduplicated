@@ -31,7 +31,11 @@ case "$1" in
       --binaries-metadata)
         if [[ "$3" == "$TEST_SCRATCH/target/nextest-release/target/nextest/binaries-metadata.json" ]]; then
           cat "$TEST_SCRATCH/target/nextest-release/target/debug/sccache" >> "$TEST_SCRATCH/smoke-subjects"
-          [[ "${*: -1}" == '(binary(=native_dist) & test(=native_final_binary_smoke)) | (binary(=dist) & test(=test_dist_basic))' ]]
+          printf '%s\n' "${*: -1}" >> "$TEST_SCRATCH/smoke-filters"
+          [[ " $* " == *' --no-tests=fail '* ]]
+          if [[ "${*: -1}" == 'binary(=native_dist) & test(=native_wave7_cross_compiler_contract)' ]]; then
+            exit "${WAVE7_STATUS:-0}"
+          fi
         else
           [[ "$(cat "$3")" == '{"metadata":"fixture"}' ]]
         fi
@@ -56,12 +60,16 @@ export CARGO_BUILD_WARNINGS=deny
 bash scripts/ci-linux-test-suite.sh routine
 rg -qx -- '--lib' "$scratch/compile"
 rg -qx -- '--bins' "$scratch/compile"
+rg -qx -- '--test' "$scratch/compile"
+rg -qx -- 'native_dist' "$scratch/compile"
 if rg -qx -- '--tests' "$scratch/compile"; then exit 1; fi
 rg -qx -- 'default' "$scratch/run"
 rg -qx -- '--doc' "$scratch/doctests"
 # Rustdoc must use the exact same workspace, target, features and profile.
 diff -u <(sed '1d; /^--lib$/,$d' "$scratch/compile") <(sed '1d; /^--doc$/d' "$scratch/doctests")
 rg -qx -- 'only' "$scratch/pr-smoke"
+rg -Fq 'test(=native_driver_wrapper_contracts)' "$scratch/pr-smoke"
+rg -Fq 'test(=discovery::guarded_launcher_preserves_terminal_invocation_and_blocks_effects)' "$scratch/pr-smoke"
 rg -Fq 'test(=discovery::discovery_deadline_and_combined_capture_budget)' "$scratch/pr-smoke"
 rg -Fq 'test(=compiler::probe_memo::tests::mature_compiler_probe_contracts)' "$scratch/pr-smoke"
 rg -Fq 'test(=sandbox::tests::executes_isolated_process_with_readonly_inputs_and_private_outputs)' "$scratch/pr-smoke"
@@ -118,6 +126,8 @@ bash scripts/ci-linux-test-suite.sh release-core "$scratch/release.tar.zst"
 rg -qx -- 'all' "$scratch/run"
 rg -Fq 'not test(=native_final_binary_smoke)' "$scratch/run"
 rg -Fq 'not test(=compiler::native::tests::native_recorded_compiler_invocation)' "$scratch/run"
+rg -Fq 'not test(=native_driver_wrapper_contracts)' "$scratch/run"
+rg -Fq 'not test(=native_wave7_cross_compiler_contract)' "$scratch/run"
 rg -Fq 'not binary(=dashboard_browser)' "$scratch/run"
 bash scripts/ci-linux-test-suite.sh release-final "$scratch/release.tar.zst"
 rg -Fxq 'binary(=dashboard_browser) & test(=dashboard_package_and_browser)' "$scratch/run"
@@ -129,8 +139,18 @@ printf 'archived\n' > "$scratch/target/nextest-release/target/debug/sccache"
 printf 'peer\n' > "$scratch/peer"
 printf 'dashboard\n' > "$scratch/target/scheduler-dashboard/sccache"
 bash scripts/ci-linux-test-suite.sh smoke "$scratch/peer"
-printf 'peer\n' > "$scratch/expected-subjects"
+printf 'peer\npeer\npeer\n' > "$scratch/expected-subjects"
 cmp "$scratch/expected-subjects" "$scratch/smoke-subjects"
+cat > "$scratch/expected-filters" <<'FILTERS'
+(binary(=native_dist) & test(=native_final_binary_smoke)) | (binary(=dist) & test(=test_dist_basic))
+binary(=native_dist) & test(=native_driver_wrapper_contracts)
+binary(=native_dist) & test(=native_wave7_cross_compiler_contract)
+FILTERS
+cmp "$scratch/expected-filters" "$scratch/smoke-filters"
+# A missing cross-compiler test (nextest --no-tests=fail) blocks the package.
+result=0
+WAVE7_STATUS=23 bash scripts/ci-linux-test-suite.sh smoke "$scratch/peer" || result=$?
+[[ "$result" == 23 ]]
 [[ ! -e "$scratch/compile" ]]
 printf 'Routine unit tests and doctests share a build graph; archived release tests do not rebuild.\n'
 printf 'The one final executable receives the focused smoke, without rebuilding or rerunning the full contract.\n'

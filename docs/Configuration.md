@@ -177,6 +177,7 @@ worker_result_replay_ms = 600_000
 worker_completion_ack_ms = 500
 package_upstream_connect_ms = 5_000
 compiler_discovery_ms = 120_000
+compiler_launcher_ms = 5_000
 zfs_settlement_ms = 60_000
 metrics_request_ms = 2_000
 registry_index_request_ms = 60_000

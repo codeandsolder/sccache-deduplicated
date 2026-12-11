@@ -83,6 +83,11 @@ pub(super) struct NativePreparation {
     client: Arc<NativeCompilerClient>,
     observed: Arc<InvocationDigests>,
     live_link: bool,
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    selected_driver: Option<Arc<super::wrapper::SelectedDriver>>,
 }
 
 impl NativePreparation {
@@ -91,13 +96,44 @@ impl NativePreparation {
             client,
             observed: Arc::default(),
             live_link: false,
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            selected_driver: None,
         }
     }
 
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn with_selected_driver(
+        mut self,
+        selected: Option<super::wrapper::SelectedDriver>,
+    ) -> Result<Self> {
+        if let Some(driver) = &selected {
+            driver.verify_live()?;
+        }
+        self.selected_driver = selected.map(Arc::new);
+        Ok(self)
+    }
+
     pub(super) fn installed_file_digests(&self, paths: &[PathBuf]) -> Result<Vec<BlobRef>> {
-        self.client
+        let digests = self
+            .client
             .toolchain_digests
-            .file_digests(paths, Some(&self.observed))
+            .file_digests(paths, Some(&self.observed))?;
+        #[cfg(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(driver) = &self.selected_driver {
+            for (path, blob) in paths.iter().zip(&digests) {
+                driver.verify_digest(path, blob.id)?;
+            }
+        }
+        Ok(digests)
     }
 
     fn prepare_toolchain_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
@@ -1341,6 +1377,13 @@ fn prepare_toolchain(
             package.mapping.prepare_with_cache(digests, None)?
         }
     };
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(driver) = native.and_then(|native| native.selected_driver.as_ref()) {
+        driver.verify_toolchain(prepared.manifest(), command.executable.as_bytes())?;
+    }
     debug!(
         "native toolchain preparation took {:.3}s",
         start.elapsed().as_secs_f64()
