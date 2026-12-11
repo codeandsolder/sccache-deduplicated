@@ -1133,6 +1133,7 @@ struct NativeOutput {
     source: PathBuf,
     destination: PathBuf,
     remote: Option<BuildPath>,
+    private_directory: Option<BuildPath>,
     required: bool,
     kind: OutputKind,
 }
@@ -1145,6 +1146,7 @@ impl NativeOutput {
             source: path.clone(),
             destination: path,
             remote: None,
+            private_directory: None,
             required: !output.optional,
             kind: OutputKind::File,
         }
@@ -1155,9 +1157,18 @@ impl NativeOutput {
             source,
             destination,
             remote: None,
+            private_directory: None,
             required: true,
             kind: OutputKind::GeneratedTree,
         }
+    }
+
+    fn in_private_directory(mut self, directory: &str) -> Result<Self> {
+        let name = self.source.file_name().context("missing output filename")?;
+        let path = Path::new(directory).join(name);
+        self.remote = Some(BuildPath::new(path.as_os_str().as_bytes().to_vec())?);
+        self.private_directory = Some(BuildPath::new(directory.as_bytes().to_vec())?);
+        Ok(self)
     }
 
     fn is_stream(&self) -> bool {
@@ -2274,14 +2285,12 @@ impl CompilerPlan {
         let mut layout = pkg::CompilerInputs::new(transformer);
         layout.directory(cwd)?;
         let (outputs, scratch_directories) = outputs;
-        let mut scratch = scratch_directories
-            .iter()
-            .map(|path| BuildPath::new(layout.directory(path)?.into_bytes()))
-            .collect::<Result<BTreeSet<_>>>()?;
         let PreparedOutputLayout {
             paths,
             destinations,
-        } = prepare_output_layout(outputs, &mut layout)?;
+            private_roots,
+            mut scratch,
+        } = prepare_output_layout(outputs, &scratch_directories, &mut layout)?;
         let observes_runtime = packagers.observes_runtime();
         let (inputs, toolchain) = packagers.discover_inputs()?;
         let compiler_result = toolchain.compiler_result(key);
@@ -2317,7 +2326,7 @@ impl CompilerPlan {
         let (inputs, root) = prepare_execution_layout(
             layout,
             &mut scratch,
-            &paths,
+            (&paths, &private_roots),
             &command,
             observes_runtime,
             toolchain,
@@ -2353,7 +2362,7 @@ impl CompilerPlan {
             retained_runtime: None,
             runtime_private_outputs: BTreeSet::new(),
             runtime_projected_dirs: compiler_projected_dirs,
-            runtime_private_roots: BTreeSet::new(),
+            runtime_private_roots: private_roots,
             spec,
             inputs,
             destinations,
@@ -2372,12 +2381,13 @@ impl CompilerPlan {
 fn prepare_execution_layout(
     layout: pkg::CompilerInputs,
     scratch: &mut BTreeSet<BuildPath>,
-    paths: &BTreeMap<String, OutputSpec>,
+    outputs: (&BTreeMap<String, OutputSpec>, &BTreeSet<BuildPath>),
     command: &crate::build_runtime::CommandSpec,
     observes_runtime: bool,
     toolchain: PreparedTree,
     inputs: PreparedTree,
 ) -> Result<(Vec<PreparedTree>, ExecutionRoot)> {
+    let (paths, private_roots) = outputs;
     let mut layout = layout.into_native_mapping()?;
     if observes_runtime && runtime_dependencies::private_temp(command) {
         runtime_dependencies::declare_temp(
@@ -2389,7 +2399,28 @@ fn prepare_execution_layout(
     }
     let layout = layout.prepare()?;
     let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
-    let inputs = vec![toolchain, inputs, layout];
+    let mut inputs = vec![toolchain, inputs, layout];
+    if !private_roots.is_empty() {
+        let mut private = MappedTree::new(directories);
+        for root in private_roots {
+            let relative = TreePath::new(root.as_bytes()[1..].to_vec())?;
+            ensure!(
+                inputs
+                    .iter()
+                    .all(|tree| !tree.manifest().entries.keys().any(|entry| {
+                        entry == &relative
+                            || entry
+                                .as_bytes()
+                                .strip_prefix(relative.as_bytes())
+                                .is_some_and(|tail| tail.starts_with(b"/"))
+                    })),
+                "private compiler output directory overlaps an admitted input"
+            );
+            private.add_directory(relative)?;
+            scratch.insert(root.clone());
+        }
+        inputs.push(private.prepare()?);
+    }
     let mut recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
     if observes_runtime {
         recipe.capture_hardlinks(&inputs)?;
@@ -2431,15 +2462,24 @@ fn capture_coordinates(
 struct PreparedOutputLayout {
     paths: BTreeMap<String, OutputSpec>,
     destinations: BTreeMap<String, PathBuf>,
+    private_roots: BTreeSet<BuildPath>,
+    scratch: BTreeSet<BuildPath>,
 }
 
 fn prepare_output_layout(
     outputs: Vec<NativeOutput>,
+    scratch_directories: &[PathBuf],
     layout: &mut pkg::CompilerInputs,
 ) -> Result<PreparedOutputLayout> {
+    let scratch = scratch_directories
+        .iter()
+        .map(|path| BuildPath::new(layout.directory(path)?.into_bytes()))
+        .collect::<Result<BTreeSet<_>>>()?;
     let mut paths = BTreeMap::new();
     let mut destinations = BTreeMap::new();
+    let mut private_roots = BTreeSet::new();
     for output in outputs {
+        private_roots.extend(output.private_directory.iter().cloned());
         let path = output.remote_path(layout)?;
         ensure!(
             paths
@@ -2461,6 +2501,8 @@ fn prepare_output_layout(
     Ok(PreparedOutputLayout {
         paths,
         destinations,
+        private_roots,
+        scratch,
     })
 }
 
@@ -2772,6 +2814,15 @@ fn prepare_dispatch(
         let outputs = link.outputs();
         *split = Some(RustLinkExecution::Split(Box::new(link)));
         outputs
+    } else if let Some(directory) = compilation.native_private_output_directory() {
+        ensure!(
+            append_files.is_empty(),
+            "private outputs cannot append to caller files"
+        );
+        expected
+            .into_iter()
+            .map(|output| NativeOutput::file(cwd, output).in_private_directory(directory))
+            .collect::<Result<Vec<_>>>()?
     } else if compilation.native_relocatable_output()
         || compilation.native_relocatable_split_dwarf()
     {
@@ -2813,6 +2864,7 @@ fn prepare_dispatch(
             destination: source.clone(),
             source,
             remote: None,
+            private_directory: None,
             required: true,
             kind: OutputKind::GeneratedFiles,
         });
@@ -3636,8 +3688,15 @@ mod tests {
             assert!(compilation.native_link_layout().is_none());
             expected
                 .into_iter()
-                .map(|output| NativeOutput::file(cwd, output))
-                .collect()
+                .map(|output| {
+                    let output = NativeOutput::file(cwd, output);
+                    if let Some(directory) = compilation.native_private_output_directory() {
+                        output.in_private_directory(directory)
+                    } else {
+                        Ok(output)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?
         };
         if compilation.native_rust_incremental() {
             remote
@@ -4252,6 +4311,22 @@ mod tests {
         );
         let fingerprint = first.spec.action_request()?.action_fingerprint()?;
         let other = second.spec.action_request()?.action_fingerprint()?;
+        if fingerprint != other {
+            let first_tree = first.spec.root.recipe.compose_prepared(&first.inputs)?;
+            let second_tree = second.spec.root.recipe.compose_prepared(&second.inputs)?;
+            for path in first_tree.entries.keys().chain(
+                second_tree
+                    .entries
+                    .keys()
+                    .filter(|path| !first_tree.entries.contains_key(*path)),
+            ) {
+                let a = first_tree.entries.get(path);
+                let b = second_tree.entries.get(path);
+                if a != b {
+                    eprintln!("runtime input difference {path:?}: {a:?} vs {b:?}");
+                }
+            }
+        }
         assert_eq!(
             fingerprint,
             other,

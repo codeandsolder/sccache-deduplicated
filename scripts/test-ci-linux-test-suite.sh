@@ -117,6 +117,7 @@ bash scripts/ci-linux-test-suite.sh release-core "$scratch/release.tar.zst"
 [[ ! -e "$scratch/compile" && ! -e "$scratch/doctests" ]]
 rg -qx -- 'all' "$scratch/run"
 rg -Fq 'not test(=native_final_binary_smoke)' "$scratch/run"
+rg -Fq 'not test(=compiler::native::tests::native_recorded_compiler_invocation)' "$scratch/run"
 rg -Fq 'not binary(=dashboard_browser)' "$scratch/run"
 bash scripts/ci-linux-test-suite.sh release-final "$scratch/release.tar.zst"
 rg -Fxq 'binary(=dashboard_browser) & test(=dashboard_package_and_browser)' "$scratch/run"
