@@ -900,6 +900,7 @@ mod tests {
         let primary = ScratchLease::create(root.path(), ScratchLayout::RuntimePrimary)?;
         let independent = ScratchLease::create(root.path(), ScratchLayout::Unique)?;
         let template = primary
+            .process
             .path
             .join("intermediates/nested/{workspace-path-hash}");
         let mut directories = Vec::new();

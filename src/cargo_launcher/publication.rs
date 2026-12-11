@@ -11,6 +11,7 @@ use std::{
 
 const CURRENT: &str = "current";
 const PREVIOUS: &str = "previous";
+const PENDING: &str = ".pending";
 
 pub(super) fn current(root: &Path) -> PathBuf {
     root.join(CURRENT)
@@ -26,35 +27,57 @@ fn remove_tree(path: &Path) -> Result<()> {
     }
 }
 
-/// All transitions take place beneath a live process lease. An interrupted
-/// publication may leave two generations; the next owner never trusts either
-/// as a freshness input. A failed build restores the preceding intermediate
-/// tree, not the separate caller-owned final aliases.
+/// Transitions take place beneath a live process lease. The pending marker
+/// distinguishes a partially built generation from a committed one whose
+/// previous generation has not yet been reclaimed. A failed or interrupted
+/// build restores the preceding intermediate tree, not the separate
+/// caller-owned final aliases.
 struct Generation {
     current: PathBuf,
     previous: PathBuf,
+    pending: PathBuf,
 }
 
 impl Generation {
-    fn begin(root: &Path) -> Result<Self> {
-        let current = current(root);
-        let previous = root.join(PREVIOUS);
-        if current.try_exists()? {
-            remove_tree(&previous)?;
-            fs::rename(&current, &previous)?;
+    fn recover(&self) -> Result<()> {
+        if self.pending.try_exists()? {
+            remove_tree(&self.current)?;
+            // Clear the marker before restoring the old tree. An interruption
+            // before the rename is recoverable from the previous tree alone.
+            fs::remove_file(&self.pending)?;
         }
-        fs::create_dir(&current)?;
-        Ok(Self { current, previous })
+        if self.current.try_exists()? {
+            remove_tree(&self.previous)?;
+        } else if self.previous.try_exists()? {
+            fs::rename(&self.previous, &self.current)?;
+        }
+        Ok(())
+    }
+
+    fn begin(root: &Path) -> Result<Self> {
+        let generation = Self {
+            current: current(root),
+            previous: root.join(PREVIOUS),
+            pending: root.join(PENDING),
+        };
+        generation.recover()?;
+        if generation.current.try_exists()? {
+            fs::rename(&generation.current, &generation.previous)?;
+        }
+        // Never create a new current tree until the pending marker exists.
+        fs::File::create_new(&generation.pending)?;
+        fs::create_dir(&generation.current)?;
+        Ok(generation)
     }
 
     fn finish(self, success: bool) -> Result<()> {
         if success {
+            // Removing the marker commits the current generation. A crash
+            // during subsequent reclamation cannot resurrect the old tree.
+            fs::remove_file(&self.pending)?;
             remove_tree(&self.previous)?;
         } else {
-            remove_tree(&self.current)?;
-            if self.previous.try_exists()? {
-                fs::rename(&self.previous, &self.current)?;
-            }
+            self.recover()?;
         }
         Ok(())
     }
@@ -101,6 +124,47 @@ mod tests {
         );
         assert_eq!(fs::read(current(&root).join("value"))?, b"new");
         assert!(!root.join(PREVIOUS).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_rotation_restores_the_last_committed_generation() -> Result<()> {
+        for boundary in 0..5 {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let original = current(root);
+            fs::create_dir(&original)?;
+            fs::write(original.join("value"), b"committed")?;
+            // Model interruption after rotation, marker creation, partial
+            // build, commit, and reclamation, without normal unwinding.
+            fs::rename(&original, root.join(PREVIOUS))?;
+            if boundary >= 1 {
+                fs::File::create_new(root.join(PENDING))?;
+            }
+            if boundary >= 2 {
+                fs::create_dir(&original)?;
+                fs::write(original.join("value"), b"replacement")?;
+            }
+            if boundary >= 3 {
+                fs::remove_file(root.join(PENDING))?;
+            }
+            if boundary >= 4 {
+                remove_tree(&root.join(PREVIOUS))?;
+            }
+            // The next build starts empty. If it fails, it must restore the
+            // last committed tree even if its predecessor died mid-build.
+            let generation = Generation::begin(root)?;
+            assert!(!generation.current.join("value").exists());
+            generation.finish(false)?;
+            let expected: &[u8] = if boundary < 3 {
+                b"committed"
+            } else {
+                b"replacement"
+            };
+            assert_eq!(fs::read(original.join("value"))?, expected);
+            assert!(!root.join(PREVIOUS).exists());
+            assert!(!root.join(PENDING).exists());
+        }
         Ok(())
     }
 
