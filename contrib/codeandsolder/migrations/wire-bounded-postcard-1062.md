@@ -9,3 +9,5 @@ executor identities and revocations are preserved. Retain the old registry,
 configuration and leaf bytes for rollback. Use a drained coordinated fleet
 transition; rollback requires restoring these bytes before restarting old
 peers. The separate cache migration is required before starting new peers.
+
+Schema-change: ac56b602d6a775054c77a5de52064e71146d943cf96e977ceefa33061acf03f5
