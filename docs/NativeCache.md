@@ -6,6 +6,12 @@ lease metadata; workers own content-addressed payloads. Compilers execute
 remotely in an isolated runtime, and verified results are delivered from
 their owners. There is no alternate compilation or artifact-cache backend.
 
+### Logical filesystem metadata
+
+Native normalized execution exposes logical inode and device identities for admitted input and generated objects, independent of the worker backing filesystem. Bind mount IDs describe the admitted namespace, not host mount IDs. In this execution mode optional per-file physical overlays are suppressed to preserve actual mount-crossing semantics.
+
+Successful `statfs` and `fstatfs` calls on those logical objects expose a consistent filesystem type, 4096-byte blocks, virtual capacity of 1 TiB and 2^32 inode slots, and a filesystem ID derived from the same logical backing group as stat's device ID. The capacity is a deterministic compiler-facing value, not a reservation or guarantee of available disk space. Kernel-enforced read-only, no-execute, nodev and nosuid restrictions remain visible; physical allocation and mount tuning are not compiler inputs. Failed syscalls retain their actual kernel error. Kernel-owned resources such as procfs and inherited external descriptors retain their separate behavior.
+
 ## Content identity and lookup contract
 
 The native store uses a **BLAKE3-256 content identity** over the exact bytes of
