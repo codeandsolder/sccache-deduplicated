@@ -383,7 +383,16 @@ fn observes_worker_namespace_lookup_outcomes_and_directory_entries() -> Result<(
     assert!(receipt.observations.iter().any(|entry| matches!(entry, RuntimeObservation::Mutation {path, target: Some(target), outcome: LookupOutcome::Success {..}, ..} if path.as_bytes() == b"/tmp/transient" && target.as_bytes() == b"/tmp/renamed")));
     assert!(!receipt.observations.iter().any(|entry| {
         match entry {
-            RuntimeObservation::AnonymousFile { .. } => false,
+            RuntimeObservation::AnonymousFile { .. }
+            | RuntimeObservation::AnalysisComplete
+            | RuntimeObservation::CompilationComplete => false,
+            RuntimeObservation::AnalyzedSource { path } => {
+                path.as_bytes()
+                    .starts_with(root.path().as_os_str().as_bytes())
+                    || path
+                        .as_bytes()
+                        .starts_with(output.path().as_os_str().as_bytes())
+            }
             RuntimeObservation::Lookup { path, .. }
             | RuntimeObservation::Directory { path, .. }
             | RuntimeObservation::DirectoryExtent { path, .. }

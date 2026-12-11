@@ -3861,6 +3861,13 @@ fn verify_source_roles(
             vec![None, None]
         }
     );
+    assert_eq!(
+        receipt.analyzed_sources().map(|paths| paths
+            .into_iter()
+            .map(|path| path.as_bytes())
+            .collect::<Vec<_>>()),
+        qualified.then_some(vec![b"/src/source.rs".as_slice()])
+    );
     let mut caller = Roles::default();
     assert!(matches!(
         reconcile(

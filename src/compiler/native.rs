@@ -2267,7 +2267,6 @@ impl CompilerPlan {
         preparation: (&SourceDigestCache, Option<&NativePreparation>),
     ) -> Result<Self> {
         let (toolchain_digests, native) = preparation;
-        let (platform, key) = identity;
         let coordinates =
             capture_coordinates(native.map(|native| native.client.as_ref()), &transformer)?;
         let source_coordinates = transformer.fork_layout().into_layout();
@@ -2284,7 +2283,7 @@ impl CompilerPlan {
         } = prepare_output_layout(outputs, &mut layout)?;
         let observes_runtime = packagers.observes_runtime();
         let (inputs, toolchain) = packagers.discover_inputs()?;
-        let compiler_result = toolchain.compiler_result(key);
+        let compiler_result = toolchain.compiler_result(identity.1);
         let rust_argument_offset = toolchain.is_rust().then_some(0);
         let normalized_environment = !toolchain.preserves_environment();
         let mut command = command.into_spec()?;
@@ -2326,7 +2325,7 @@ impl CompilerPlan {
         let compiler_result = prepare_compiler_identity(
             compiler_result,
             source_prefix_maps,
-            key,
+            identity.1,
             inputs[1].manifest(),
             additional_identity,
         )?;
@@ -2339,7 +2338,7 @@ impl CompilerPlan {
             compiler_result,
             working_inputs: BTreeSet::new(),
             scratch,
-            platform,
+            platform: identity.0,
             root,
             mounts: BTreeMap::new(),
             command,

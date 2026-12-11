@@ -35,6 +35,10 @@ int main(void) {
     if (!read_source("/src/source.rs") || !read_source("/src/alias")) return 1;
     marker(0, 0);
     if (!read_source("/src/source.rs")) return 2;
+    marker(4, "/src/source.rs");
+    marker(5, 0);
     int out = open("/out/nested/object", O_WRONLY | O_CREAT, 0600);
-    return out < 0 || write(out, "ok", 2) != 2 || close(out);
+    if (out < 0 || write(out, "ok", 2) != 2 || close(out)) return 3;
+    marker(6, 0);
+    return 0;
 }
