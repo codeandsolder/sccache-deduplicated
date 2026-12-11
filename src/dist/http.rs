@@ -728,23 +728,27 @@ mod server {
         handler: &Arc<S>,
     ) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
         let handler = Arc::downgrade(handler);
-        mesh.register_control(MESH_JOB_STATE, move |peer, body| {
-            let handler = handler.clone();
-            async move {
-                anyhow::ensure!(
-                    peer.role == Role::Node,
-                    "job transition requires worker identity"
-                );
-                let (job, state): (JobId, JobState) =
-                    sccache_cluster_identity::mesh::decode(&body)?;
-                let handler = handler.upgrade().context("scheduler is shutting down")?;
-                let result = tokio::task::spawn_blocking(move || {
-                    handler.handle_update_job_state(job, peer.id, state)
-                })
-                .await??;
-                sccache_cluster_identity::mesh::encode(&result)
-            }
-        })
+        mesh.register_reliable(
+            MESH_JOB_STATE,
+            sccache_cluster_identity::mesh::ReliablePolicy::control(),
+            move |peer, body| {
+                let handler = handler.clone();
+                async move {
+                    anyhow::ensure!(
+                        peer.role == Role::Node,
+                        "job transition requires worker identity"
+                    );
+                    let (job, state): (JobId, JobState) =
+                        sccache_cluster_identity::mesh::decode(&body)?;
+                    let handler = handler.upgrade().context("scheduler is shutting down")?;
+                    let result = tokio::task::spawn_blocking(move || {
+                        handler.handle_update_job_state(job, peer.id, state)
+                    })
+                    .await??;
+                    sccache_cluster_identity::mesh::encode(&result)
+                }
+            },
+        )
     }
 
     fn register_incarnation<S: dist::SchedulerIncoming + 'static>(
@@ -766,8 +770,10 @@ mod server {
             }
         })?;
         let observer = Arc::downgrade(handler);
-        let observe =
-            mesh.register_control(paths::MESH_OBSERVE_INCARNATION, move |peer, body| {
+        let observe = mesh.register_reliable(
+            paths::MESH_OBSERVE_INCARNATION,
+            sccache_cluster_identity::mesh::ReliablePolicy::control(),
+            move |peer, body| {
                 let observer = observer.clone();
                 async move {
                     anyhow::ensure!(
@@ -779,7 +785,8 @@ mod server {
                     let state = handler.incarnation_state()?;
                     sccache_cluster_identity::mesh::encode(&state)
                 }
-            })?;
+            },
+        )?;
         Ok([watch, observe])
     }
 
@@ -1624,29 +1631,22 @@ mod server {
         ) -> Result<R> {
             use crate::build_runtime::{NativeLeaseRejected, wire::LeaseRenewalFailure};
             use sccache_cluster_identity::mesh::{decode, encode};
-            let body = encode(&request)?;
-            let result = transport::replay_control(
-                sccache_timing::timeouts().cluster_assignment(),
-                |_| async {
-                    let link =
-                        if let Some(link) = self.routes.existing_mesh_link(worker, Role::Node)? {
-                            link
-                        } else {
-                            let routes = self.addresses(worker).map_err(|error| {
-                                std::io::Error::new(std::io::ErrorKind::NotConnected, error)
-                            })?;
-                            self.routes
-                                .mesh_link(worker, Role::Node, &routes)
-                                .await
-                                .map_err(|error| {
-                                    std::io::Error::new(std::io::ErrorKind::NotConnected, error)
-                                })?
-                        };
-                    let bytes = link.call_control(method, body.clone()).await?;
-                    decode::<std::result::Result<R, LeaseRenewalFailure>>(&bytes)?
-                        .map_err(Into::into)
-                },
-            )
+            let hints = self.addresses(worker).ok();
+            let timeout = sccache_timing::timeouts().cluster_assignment();
+            let result: Result<R> = async {
+                let bytes = self
+                    .routes
+                    .reliable_control(
+                        worker,
+                        Role::Node,
+                        hints.as_ref(),
+                        method,
+                        encode(&request)?,
+                        timeout,
+                    )
+                    .await?;
+                decode::<std::result::Result<R, LeaseRenewalFailure>>(&bytes)?.map_err(Into::into)
+            }
             .await;
             result.map_err(|error| match error.downcast_ref::<LeaseRenewalFailure>() {
                 Some(LeaseRenewalFailure::Expired) => error.context(NativeLeaseRejected::Expired),
@@ -2362,29 +2362,20 @@ mod server {
             job_id: JobId,
             state: JobState,
         ) -> Result<UpdateJobStateResult> {
-            let deadline =
-                tokio::time::Instant::now() + sccache_timing::timeouts().cluster_state_update();
-            let body = sccache_cluster_identity::mesh::encode(&(job_id, state))?;
             let scheduler = self.peer.scheduler_id();
             let routes = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);
-            let mut last = None;
-            for _ in 0..2 {
-                let attempt = tokio::time::timeout_at(deadline, async {
-                    let link = self
-                        .routes
-                        .mesh_link(scheduler, Role::Scheduler, &routes)
-                        .await?;
-                    let reply = link.call_control(MESH_JOB_STATE, body.clone()).await?;
-                    sccache_cluster_identity::mesh::decode::<UpdateJobStateResult>(&reply)
-                })
-                .await;
-                match attempt {
-                    Ok(Ok(reply)) => return Ok(reply),
-                    Ok(Err(error)) => last = Some(error),
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            Err(last.context("mesh job state transition failed")?)
+            let reply = self
+                .routes
+                .reliable_control(
+                    scheduler,
+                    Role::Scheduler,
+                    Some(&routes),
+                    MESH_JOB_STATE,
+                    sccache_cluster_identity::mesh::encode(&(job_id, state))?,
+                    sccache_timing::timeouts().cluster_state_update(),
+                )
+                .await?;
+            sccache_cluster_identity::mesh::decode(&reply)
         }
     }
     #[cfg(test)]
