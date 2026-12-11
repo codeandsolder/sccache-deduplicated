@@ -335,6 +335,44 @@ impl From<&fs::Metadata> for FileVersion {
     }
 }
 
+/// A caller namespace changed during optimistic capture. Discard the whole
+/// capture, not just the changed witness: the other observations may depend
+/// on the old directory or inode. Only this typed conflict is retryable.
+#[derive(Debug)]
+struct CaptureChanged(BuildPath);
+
+impl std::fmt::Display for CaptureChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "runtime caller namespace changed during capture: {:?}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for CaptureChanged {}
+
+fn ensure_stable<T: PartialEq>(path: &BuildPath, previous: &T, current: &T) -> Result<()> {
+    if previous != current {
+        return Err(CaptureChanged(path.clone()).into());
+    }
+    Ok(())
+}
+
+fn retry_capture<T>(attempts: u32, mut capture: impl FnMut() -> Result<T>) -> Result<T> {
+    ensure!(attempts > 0, "zero runtime capture attempts");
+    for _ in 1..attempts {
+        match capture() {
+            Err(error) if error.is::<CaptureChanged>() => {
+                debug!("discarding unstable runtime capture: {error:#}");
+            }
+            result => return result,
+        }
+    }
+    capture()
+}
+
 impl<'a> Capture<'a> {
     fn new(plan: &'a CompilerPlan) -> Self {
         Self {
@@ -542,16 +580,10 @@ impl<'a> Capture<'a> {
 
     fn recheck(&self) -> Result<()> {
         for (path, previous) in &self.witnesses {
-            ensure!(
-                self.candidate(path)? == *previous,
-                "runtime caller lookup changed during capture: {path:?}"
-            );
+            ensure_stable(path, previous, &self.candidate(path)?)?;
         }
         for (path, previous) in &self.directories {
-            ensure!(
-                self.names(path)? == *previous,
-                "runtime caller directory changed during capture: {path:?}"
-            );
+            ensure_stable(path, previous, &self.names(path)?)?;
         }
         Ok(())
     }
@@ -572,10 +604,15 @@ impl<'a> Capture<'a> {
             native.prepare_mapping(mapping)
         } else {
             mapping.prepare()
-        }
-        .context("capture runtime-discovered caller inputs")?;
+        };
+        // If a file disappeared during preparation, prefer the typed
+        // namespace conflict over the incidental capture error. A stable
+        // namespace with a real I/O failure still reports that failure.
         self.recheck()?;
-        Ok((members, tree))
+        Ok((
+            members,
+            tree.context("capture runtime-discovered caller inputs")?,
+        ))
     }
 }
 
@@ -1097,7 +1134,12 @@ pub(super) fn resolve(
     native: Option<&NativePreparation>,
     receipt: &RuntimeReceipt,
 ) -> Result<DependencyDecision> {
-    resolve_attempt(plan, native, receipt, ValidationScope::Complete)
+    let RuntimeDependencies::Observe { max_attempts } = plan.spec.runtime_dependencies else {
+        anyhow::bail!("runtime capture requires an observed action");
+    };
+    retry_capture(max_attempts, || {
+        resolve_attempt(plan, native, receipt, ValidationScope::Complete)
+    })
 }
 
 /// A prefix can authorize exact metadata bytes, but cannot refine or extend
@@ -1214,6 +1256,44 @@ fn resolve_attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn runtime_capture_restarts_after_concurrent_directory_publication() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = BuildPath::new(directory.path().as_os_str().as_bytes().to_vec())?;
+        let names = || -> Result<BTreeSet<_>> {
+            fs::read_dir(directory.path())?
+                .map(|entry| Ok(entry?.file_name()))
+                .collect()
+        };
+        let original = directory.path().join("original");
+        fs::write(&original, b"input")?;
+        let mut published = false;
+        let approved = retry_capture(2, || {
+            let before = names()?;
+            if !published {
+                fs::write(directory.path().join("new-artifact"), b"new")?;
+                published = true;
+            }
+            ensure_stable(&path, &before, &names()?)?;
+            Ok(before)
+        })?;
+        assert_eq!(approved, names()?);
+        assert_eq!(approved.len(), 2);
+        // Continuous changes must never yield a partial approved capture.
+        let mut generation = 0;
+        let error = retry_capture(2, || {
+            let before = names()?;
+            generation += 1;
+            fs::write(directory.path().join(generation.to_string()), b"new")?;
+            ensure_stable(&path, &before, &names()?)?;
+            Ok(before)
+        })
+        .expect_err("unstable capture cannot be approved");
+        assert!(error.is::<CaptureChanged>());
+        assert_eq!(generation, 2);
+        Ok(())
+    }
+
     #[test]
     fn semantic_runtime_identity_binds_selected_bytes_and_directory_topology() -> Result<()> {
         use crate::build_runtime::{BlobRef, ContentId};

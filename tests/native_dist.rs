@@ -3502,20 +3502,38 @@ fn same_host_worker_owns_independent_store_and_commits_results() -> Result<()> {
     let first = compile(&direct)?;
     fs::remove_file(source.join("probe.o"))?;
     assert_eq!(compile(&service.caller_config)?, first);
-    verify_compiler_provenance(provenance, &first)?;
+    let (key, result) = verify_compiler_provenance(provenance, &first)?;
     let stats = service.stats()?;
     assert_eq!(stats.cache_hits.all(), 1);
     assert_eq!(stats.cache_misses.all(), 1);
     assert_eq!(stats.dist_compiles.values().sum::<usize>(), 1);
     assert_eq!(stats.dist_errors, 0);
     service.stop()?;
-    let (scheduler, worker) = fleet.finish()?;
-    assert_eq!(scheduler.entries, 1);
-    assert_eq!(worker.actions, 1);
+    let scheduler_directory = fleet.scheduler_directory.clone();
+    let worker_directory = fleet.worker_directory.clone();
+    fleet.finish()?;
+    // Observed actions also persist a discovery receipt. Verify the actual
+    // compiler result in both independent stores, rather than counting records.
+    let scheduler = open_scheduler_catalog(&scheduler_directory)?;
+    let receipt = scheduler
+        .lookup(key)?
+        .context("missing scheduler result receipt")?;
+    assert_eq!(receipt.result(), result);
+    let worker = NativeStore::open(&worker_directory)?;
+    let lease = worker
+        .lookup(key)?
+        .context("missing worker-owned compiler result")?;
+    assert_eq!(lease.manifest().id()?, result);
     Ok(())
 }
 
-fn verify_compiler_provenance(directory: PathBuf, output: &[u8]) -> Result<()> {
+fn verify_compiler_provenance(
+    directory: PathBuf,
+    output: &[u8],
+) -> Result<(
+    sccache::build_runtime::ActionKey,
+    sccache::build_runtime::ResultId,
+)> {
     use sccache::build_runtime::{
         BlobRef, ContentId,
         provenance::{Origin, ProvenanceJournal},
@@ -3531,8 +3549,17 @@ fn verify_compiler_provenance(directory: PathBuf, output: &[u8]) -> Result<()> {
     assert_eq!(closure.actions.len(), 2);
     let mut hit = false;
     let mut executed = false;
+    let mut verified = None;
     for id in closure.actions {
         let action = graph.action(id).context("missing compiler provenance")?;
+        let identity = (action.action(), action.result());
+        if let Some(previous) = verified {
+            assert_eq!(
+                previous, identity,
+                "replay changed verified compiler result identity"
+            );
+        }
+        verified = Some(identity);
         match action.origin() {
             Origin::CacheHit => hit = true,
             Origin::Executed => executed = true,
@@ -3546,7 +3573,7 @@ fn verify_compiler_provenance(directory: PathBuf, output: &[u8]) -> Result<()> {
         assert!(!action.outputs().is_empty());
     }
     assert!(hit && executed);
-    Ok(())
+    verified.context("missing verified compiler result identity")
 }
 
 #[test]

@@ -249,6 +249,8 @@ pub struct RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     standalone_source_projection: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    private_output_directory: Option<&'static str>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     projected_dependency_dirs: BTreeSet<PathBuf>,
     stdin: Option<Arc<[u8]>>,
     exact_outputs: bool,
@@ -1441,6 +1443,8 @@ fn native_normalizes_cwd(arguments: &[Argument<ArgData>]) -> bool {
 const NATIVE_REMAPPED_CWD: &str = "/sccache/cwd";
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 const STANDALONE_SOURCE_ROOT: &str = "/__sccache/native/rust-source";
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+const NATIVE_OUTPUT_DIRECTORY: &str = "/out/rust";
 
 // Coverage filenames are report identities, not merely reproducibility
 // metadata. Unlike ordinary codegen they must retain the source namespace.
@@ -1457,6 +1461,15 @@ fn native_coverage_enabled(arguments: &[Argument<ArgData>]) -> bool {
             _ => None,
         })
         .unwrap_or(false)
+}
+
+fn explicit_cwd_remap(arguments: &[Argument<ArgData>]) -> Option<&str> {
+    arguments.iter().rev().find_map(|arg| match arg.get_data() {
+        Some(Unstable(ArgOption { opt, value })) if option_is(opt, "remap-cwd-prefix") => {
+            value.as_deref()
+        }
+        _ => None,
+    })
 }
 
 /// Ordered source-map prefixes used by the compiler's actual execution.
@@ -1488,12 +1501,7 @@ impl RustPathRemapping {
                 prefixes.push((from, PathBuf::from(to)));
             }
         }
-        if let Some(prefix) = arguments.iter().rev().find_map(|arg| match arg.get_data() {
-            Some(Unstable(ArgOption { opt, value })) if option_is(opt, "remap-cwd-prefix") => {
-                value.as_deref()
-            }
-            _ => None,
-        }) {
+        if let Some(prefix) = explicit_cwd_remap(arguments) {
             prefixes.push((cwd.to_owned(), PathBuf::from(prefix)));
         }
         Self { prefixes }
@@ -4752,21 +4760,26 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let _ = artifacts;
 
-        // rustc's worker scheduling controls are not frontend result inputs.
-        // Keep the actual argv (including linker job limits) unchanged and
-        // let the independently captured linker action retain its own identity.
+        // Scheduling controls for qualified ordinary rustc invocations are
+        // worker policy, not result inputs. The dependency pass validated the
+        // original arguments; lower them before both hashing and execution so
+        // runtime receipts bind the same actual declaration. Keep the original
+        // controls for opaque compiler code and native linker invocations.
         let normalize_jobs = native_discovery
             && !opaque
             && !is_clippy_driver(&self.executable)
             && !self.parsed_args.exact_outputs
+            && self.parsed_args.link_mode == RustLinkMode::None
             && super::rust_key_arguments::parallel_frontend_qualified(&self.version);
+        if normalize_jobs {
+            effective_arguments.retain(|argument| !execution_parallelism_argument(argument));
+        }
         let hash_os_string_arguments = effective_arguments
             .iter()
             .filter(|argument| {
                 self.parsed_args.link_mode != RustLinkMode::Split
                     || !native_link_only_argument(argument)
             })
-            .filter(|argument| !normalize_jobs || !execution_parallelism_argument(argument))
             .map(|argument| {
                 let mut argument = argument.clone();
                 if let Some(paths) = &canonical_paths {
@@ -5376,6 +5389,17 @@ where
                 &arguments,
                 source_files.iter().chain(&observed_dirs),
             );
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let relocate_output_directory = native_discovery
+            && !opaque
+            && !custom_backend
+            && !is_clippy_driver(&self.executable)
+            && !self.parsed_args.exact_outputs
+            && self.parsed_args.link_mode == RustLinkMode::None
+            && self.parsed_args.emit.contains("link")
+            && !native_coverage_enabled(&arguments)
+            && native_normalizes_cwd(&arguments)
+            && !operands::requires_physical_layout(&arguments);
         Ok(HashResult {
             key,
             compilation: Box::new(RustCompilation {
@@ -5383,6 +5407,9 @@ where
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 standalone_source_projection,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                private_output_directory: relocate_output_directory
+                    .then_some(NATIVE_OUTPUT_DIRECTORY),
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 result_policy: super::packaging::RustResultPolicy::new(
                     // A no-codegen query cannot prove the external closure
@@ -5560,6 +5587,11 @@ impl Compilation for RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_rust_incremental(&self) -> bool {
         self.incremental
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_private_output_directory(&self) -> Option<&'static str> {
+        self.private_output_directory
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -10148,6 +10180,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 standalone_source_projection: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                private_output_directory: None,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 projected_dependency_dirs: BTreeSet::new(),
@@ -10449,6 +10483,8 @@ const _: () = {{
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            private_output_directory: None,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             projected_dependency_dirs: BTreeSet::new(),
@@ -10742,6 +10778,8 @@ const _: () = {{
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            private_output_directory: None,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             projected_dependency_dirs: BTreeSet::new(),
@@ -10835,6 +10873,8 @@ const _: () = {{
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            private_output_directory: None,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]

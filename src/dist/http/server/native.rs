@@ -1354,12 +1354,7 @@ pub(super) async fn worker_ingress_control(
         let operation: crate::build_runtime::wire::TreeIngressRequest =
             decode_metadata(&data, limit)?;
         ensure!(
-            matches!(
-                operation,
-                crate::build_runtime::wire::TreeIngressRequest::Offer { .. }
-                    | crate::build_runtime::wire::TreeIngressRequest::Refresh { .. }
-                    | crate::build_runtime::wire::TreeIngressRequest::Commit { .. }
-            ),
+            operation.lease_control().is_none(),
             "wrong worker ingress control lane"
         );
         encode(&service.handle(operation).await?, limit)
