@@ -1,0 +1,628 @@
+//! Effect checks for a launcher that will be discarded at its next exec.
+//! Pathname validation alone cannot authorize an open: a replacement between
+//! validation and open could activate a device or consume a FIFO.
+use anyhow::{Context, Result, ensure};
+use nix::unistd::Pid;
+use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, fstat, fstatfs, open, openat2};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    os::fd::{AsRawFd, OwnedFd},
+    path::{Path, PathBuf},
+};
+
+/// State surviving exec which cannot be expressed as compiler argv/env/cwd.
+/// This is necessary evidence, not sufficient evidence of transparency:
+/// a write followed by restoration of this state is still a side effect.
+#[derive(PartialEq, Eq)]
+pub(super) struct ProcessState {
+    status: BTreeMap<String, String>,
+    descriptors: BTreeMap<i32, (PathBuf, Vec<u8>)>,
+    limits: Vec<u8>,
+}
+
+impl ProcessState {
+    pub(super) fn capture(pid: Pid) -> Result<Self> {
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        let status_text = fs::read_to_string(proc.join("status"))?;
+        let mut status = BTreeMap::new();
+        // Caught dispositions reset during exec, but ignored dispositions
+        // and the signal mask survive it. FDSize is allocation capacity, not
+        // an inherited descriptor. Compare the actual descriptor table.
+        for field in [
+            "Umask",
+            "Uid",
+            "Gid",
+            "Groups",
+            "NSpgid",
+            "NSsid",
+            "SigBlk",
+            "SigIgn",
+            "CapInh",
+            "CapPrm",
+            "CapEff",
+            "CapBnd",
+            "CapAmb",
+            "NoNewPrivs",
+            "Seccomp",
+            "Seccomp_filters",
+            "Cpus_allowed",
+            "Mems_allowed",
+        ] {
+            let value = status_text
+                .lines()
+                .find_map(|line| line.split_once(':').filter(|(key, _)| *key == field))
+                .with_context(|| format!("missing launcher state field {field}"))?
+                .1;
+            status.insert(field.to_owned(), value.trim().to_owned());
+        }
+        let mut descriptors = BTreeMap::new();
+        for entry in fs::read_dir(proc.join("fd"))? {
+            let entry = entry?;
+            let number: i32 = entry
+                .file_name()
+                .to_str()
+                .context("non-numeric descriptor")?
+                .parse()?;
+            let link = fs::read_link(entry.path())?;
+            let info = sccache_bounded_io::read(
+                fs::File::open(proc.join("fdinfo").join(number.to_string()))?,
+                64 * 1024,
+            )?;
+            descriptors.insert(number, (link, info));
+            ensure!(
+                descriptors.len() <= 1024,
+                "launcher inherited too many descriptors"
+            );
+        }
+        let limits = sccache_bounded_io::read(fs::File::open(proc.join("limits"))?, 64 * 1024)?;
+        Ok(Self {
+            status,
+            descriptors,
+            limits,
+        })
+    }
+
+    pub(super) fn inherited_stdio_only(&self) -> bool {
+        self.descriptors.keys().copied().eq(0..=2)
+    }
+}
+
+/// Read-only pathname resolution pins the object with O_PATH before its
+/// contents can be opened. A procfd reopen refers to that exact inode even
+/// when the original name is replaced. Never reopen a special file.
+struct PinnedRead {
+    inode: OwnedFd,
+}
+
+impl PinnedRead {
+    fn resolve(
+        directory: &OwnedFd,
+        path: &Path,
+        flags: OFlags,
+        resolve: ResolveFlags,
+    ) -> io::Result<Self> {
+        let pin_flags =
+            OFlags::PATH | OFlags::CLOEXEC | (flags & (OFlags::NOFOLLOW | OFlags::DIRECTORY));
+        let inode = openat2(
+            directory,
+            path,
+            pin_flags,
+            Mode::empty(),
+            resolve | ResolveFlags::NO_MAGICLINKS,
+        )?;
+        Ok(Self { inode })
+    }
+
+    fn reopen(self, flags: OFlags) -> Result<OwnedFd> {
+        ensure!(
+            read_only_flags(flags),
+            "launcher attempted a mutable file open"
+        );
+        let metadata = fstat(&self.inode)?;
+        let kind = FileType::from_raw_mode(metadata.st_mode);
+        ensure!(
+            matches!(kind, FileType::RegularFile | FileType::Directory),
+            "launcher attempted to open a non-regular filesystem object"
+        );
+        // procfs/sysfs and other kernel pseudo-files can implement arbitrary
+        // behavior behind a regular-file mode. Admit ordinary storage only.
+        let fs_type = fstatfs(&self.inode)?.f_type;
+        ensure!(
+            matches!(
+                fs_type,
+                0xef53
+                    | 0x9123_683e
+                    | 0x2fc1_2fc1
+                    | 0x0102_1994
+                    | 0x794c_7630
+                    | 0x5846_5342
+                    | 0x0102_1997
+                    | 0xf2f5_2010
+                    | 0x3153_464a
+                    | 0x5265_4973
+            ),
+            "launcher attempted to open an unmodeled filesystem type {fs_type:#x}"
+        );
+        if flags.contains(OFlags::PATH) {
+            return Ok(self.inode);
+        }
+        let procfd = PathBuf::from(format!("/proc/self/fd/{}", self.inode.as_raw_fd()));
+        // NOFOLLOW applied to the original name, not the deliberate procfd
+        // magic link. A pinned symlink was already rejected above.
+        let reopened = open(
+            &procfd,
+            (flags - OFlags::NOFOLLOW) | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let actual = fstat(&reopened)?;
+        ensure!(
+            actual.st_dev == metadata.st_dev && actual.st_ino == metadata.st_ino,
+            "launcher read-open identity changed"
+        );
+        Ok(reopened)
+    }
+}
+
+fn read_only_flags(flags: OFlags) -> bool {
+    let allowed = OFlags::CLOEXEC
+        | OFlags::NOFOLLOW
+        | OFlags::DIRECTORY
+        | OFlags::NONBLOCK
+        | OFlags::NOCTTY
+        | OFlags::NOATIME
+        | OFlags::PATH
+        | OFlags::DIRECT
+        | OFlags::SYNC
+        | OFlags::DSYNC
+        | OFlags::LARGEFILE;
+    (flags - allowed).is_empty()
+}
+
+/// The seccomp listener is transferred before the initial exec. It is
+/// close-on-exec and therefore is not visible to the launcher.
+pub(super) fn install_listener(
+    program: &libc::sock_fprog,
+    transport: &std::os::unix::net::UnixDatagram,
+) -> io::Result<()> {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+    use std::{
+        io::IoSlice,
+        mem::MaybeUninit,
+        os::fd::{AsFd, FromRawFd},
+    };
+    // SAFETY: program points to the immutable filter for this syscall; the
+    // kernel returns an owned descriptor on success.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER,
+            libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
+            program,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = i32::try_from(fd).map_err(io::Error::other)?;
+    // SAFETY: the successful seccomp syscall returned a fresh descriptor.
+    let listener = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    let descriptors = [listener.as_fd()];
+    if !control.push(SendAncillaryMessage::ScmRights(&descriptors)) {
+        return Err(io::Error::other("seccomp listener transfer overflow"));
+    }
+    if sendmsg(
+        transport,
+        &[IoSlice::new(&[1])],
+        &mut control,
+        SendFlags::NOSIGNAL,
+    )? != 1
+    {
+        return Err(io::Error::other("incomplete seccomp listener transfer"));
+    }
+    Ok(())
+}
+
+pub(super) fn receive_listener(transport: &std::os::unix::net::UnixDatagram) -> Result<OwnedFd> {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+    use std::{io::IoSliceMut, mem::MaybeUninit};
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let mut byte = [0];
+    let received = recvmsg(
+        transport,
+        &mut [IoSliceMut::new(&mut byte)],
+        &mut control,
+        RecvFlags::CMSG_CLOEXEC | RecvFlags::DONTWAIT,
+    )?;
+    ensure!(
+        received.bytes == 1 && byte == [1],
+        "invalid seccomp listener transfer"
+    );
+    let mut listener = None;
+    for message in control.drain() {
+        let RecvAncillaryMessage::ScmRights(descriptors) = message else {
+            anyhow::bail!("unexpected seccomp listener message");
+        };
+        for fd in descriptors {
+            ensure!(listener.replace(fd).is_none(), "multiple seccomp listeners");
+        }
+    }
+    listener.context("missing seccomp listener")
+}
+
+enum OpenOutcome {
+    Descriptor(OwnedFd),
+    Error(i32),
+}
+
+fn tracee_directory(pid: Pid, fd: i32) -> io::Result<OwnedFd> {
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let path = if fd == libc::AT_FDCWD {
+        proc.join("cwd")
+    } else {
+        proc.join("fd").join(fd.to_string())
+    };
+    open(
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(Into::into)
+}
+
+fn no_controlling_terminal(pid: Pid) -> Result<bool> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, fields) = stat.rsplit_once(')').context("invalid launcher stat")?;
+    // Fields after comm start with state (3); tty_nr is field 7.
+    Ok(fields.split_whitespace().nth(4).context("missing tty_nr")? == "0")
+}
+
+fn file_open(pid: Pid, call: &libc::seccomp_data) -> Result<(OpenOutcome, bool)> {
+    let args = call.args;
+    let number = libc::c_long::from(call.nr);
+    let (directory, address, raw_flags, resolve) = if number == libc::SYS_openat2 {
+        ensure!(args[3] == 24, "unmodeled openat2 structure size");
+        let bytes = super::read_bytes::<24>(pid, usize::try_from(args[2])?)?;
+        let flags = u64::from_ne_bytes(bytes[..8].try_into()?);
+        let mode = u64::from_ne_bytes(bytes[8..16].try_into()?);
+        let resolve = u64::from_ne_bytes(bytes[16..].try_into()?);
+        ensure!(mode == 0, "launcher requested openat2 creation mode");
+        (
+            descriptor(args[0]),
+            args[1],
+            flags,
+            ResolveFlags::from_bits_retain(resolve),
+        )
+    } else {
+        #[cfg(target_arch = "x86_64")]
+        if number == libc::SYS_open {
+            return open_path(pid, libc::AT_FDCWD, args[0], args[1], ResolveFlags::empty());
+        }
+        ensure!(
+            number == libc::SYS_openat,
+            "unexpected launcher open notification"
+        );
+        (descriptor(args[0]), args[1], args[2], ResolveFlags::empty())
+    };
+    open_path(pid, directory, address, raw_flags, resolve)
+}
+
+fn open_path(
+    pid: Pid,
+    directory: i32,
+    address: u64,
+    raw_flags: u64,
+    resolve: ResolveFlags,
+) -> Result<(OpenOutcome, bool)> {
+    let path = super::read_path(pid, usize::try_from(address)?)?;
+    let flags = OFlags::from_bits_retain(u32::try_from(raw_flags)?);
+    let cloexec = flags.contains(OFlags::CLOEXEC);
+    // An absolute path ignores dirfd except for openat2's explicit
+    // relative-root policies.
+    let dir = if path.is_absolute()
+        && !resolve.intersects(ResolveFlags::IN_ROOT | ResolveFlags::BENEATH)
+    {
+        tracee_directory(pid, libc::AT_FDCWD)?
+    } else {
+        tracee_directory(pid, directory)?
+    };
+    let pinned = match PinnedRead::resolve(&dir, &path, flags, resolve) {
+        Ok(pinned) => pinned,
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES)
+            ) =>
+        {
+            ensure!(
+                read_only_flags(flags),
+                "launcher attempted a mutable file open"
+            );
+            return Ok((
+                OpenOutcome::Error(error.raw_os_error().context("missing open error")?),
+                cloexec,
+            ));
+        }
+        Err(error) => return Err(error).context("unmodeled launcher pathname lookup"),
+    };
+    // Noninteractive Bash attempts a controlling-terminal open before
+    // interpreting a script. Without a controlling terminal the real
+    // Linux tty driver returns ENXIO. Never actually open the device.
+    let metadata = fstat(&pinned.inode)?;
+    if FileType::from_raw_mode(metadata.st_mode) == FileType::CharacterDevice
+        && metadata.st_rdev == rustix::fs::makedev(5, 0)
+        && flags == (OFlags::RDWR | OFlags::NONBLOCK)
+        && no_controlling_terminal(pid)?
+    {
+        return Ok((OpenOutcome::Error(libc::ENXIO), cloexec));
+    }
+    match pinned.reopen(flags) {
+        Ok(fd) => Ok((OpenOutcome::Descriptor(fd), cloexec)),
+        Err(error) => {
+            if let Some(errno) = error.downcast_ref::<rustix::io::Errno>() {
+                return Ok((OpenOutcome::Error(errno.raw_os_error()), cloexec));
+            }
+            Err(error)
+        }
+    }
+}
+
+fn descriptor(value: u64) -> i32 {
+    let bytes = value.to_le_bytes();
+    i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Only private process state and read-only observations are admitted.
+/// Unknown syscalls stop the probe before entry, rather than fabricating a
+/// failed operation that could cause the launcher to choose a different path.
+pub(super) fn permit_syscall(number: u64, args: [u64; 6]) -> bool {
+    let Ok(number) = libc::c_long::try_from(number) else {
+        return false;
+    };
+    let fd = descriptor(args[0]);
+    #[cfg(target_arch = "x86_64")]
+    match number {
+        libc::SYS_open
+        | libc::SYS_stat
+        | libc::SYS_lstat
+        | libc::SYS_access
+        | libc::SYS_readlink
+        | libc::SYS_arch_prctl
+        | libc::SYS_getrlimit
+        | libc::SYS_getpgrp => return true,
+        libc::SYS_dup2 => return fd >= 3 && descriptor(args[1]) >= 3,
+        _ => {}
+    }
+    match number {
+        libc::SYS_openat
+        | libc::SYS_openat2
+        | libc::SYS_newfstatat
+        | libc::SYS_fstat
+        | libc::SYS_statx
+        | libc::SYS_faccessat
+        | libc::SYS_faccessat2
+        | libc::SYS_readlinkat
+        | libc::SYS_getcwd
+        | libc::SYS_chdir
+        | libc::SYS_fchdir
+        | libc::SYS_brk
+        | libc::SYS_mprotect
+        | libc::SYS_munmap
+        | libc::SYS_mremap
+        | libc::SYS_rt_sigaction
+        | libc::SYS_rt_sigprocmask
+        | libc::SYS_rt_sigreturn
+        | libc::SYS_sigaltstack
+        | libc::SYS_set_tid_address
+        | libc::SYS_set_robust_list
+        | libc::SYS_rseq
+        | libc::SYS_getrandom
+        | libc::SYS_getpid
+        | libc::SYS_getppid
+        | libc::SYS_gettid
+        | libc::SYS_getuid
+        | libc::SYS_geteuid
+        | libc::SYS_getgid
+        | libc::SYS_getegid
+        | libc::SYS_getresuid
+        | libc::SYS_getresgid
+        | libc::SYS_getgroups
+        | libc::SYS_getpgid
+        | libc::SYS_getsid
+        | libc::SYS_uname
+        | libc::SYS_clock_gettime
+        | libc::SYS_gettimeofday
+        | libc::SYS_getrusage
+        | libc::SYS_execve
+        | libc::SYS_execveat
+        | libc::SYS_exit
+        | libc::SYS_exit_group => true,
+        libc::SYS_read
+        | libc::SYS_readv
+        | libc::SYS_pread64
+        | libc::SYS_preadv
+        | libc::SYS_getdents64
+        | libc::SYS_lseek
+        | libc::SYS_close
+        | libc::SYS_dup => fd >= 3,
+        libc::SYS_dup3 => fd >= 3 && descriptor(args[1]) >= 3,
+        libc::SYS_fcntl => match descriptor(args[1]) {
+            libc::F_GETFD | libc::F_GETFL => true,
+            libc::F_DUPFD | libc::F_DUPFD_CLOEXEC | libc::F_SETFD => fd >= 3,
+            _ => false,
+        },
+        libc::SYS_ioctl => matches!(args[1], x if x == u64::from(libc::TCGETS)
+            || x == u64::from(libc::TCGETS2) || x == u64::from(libc::TIOCGPGRP)),
+        libc::SYS_mmap => {
+            let anonymous = args[3] & libc::MAP_ANONYMOUS as u64 != 0;
+            let private = args[3] & libc::MAP_TYPE as u64 == libc::MAP_PRIVATE as u64;
+            (anonymous || descriptor(args[4]) >= 3)
+                && (private || args[2] & libc::PROT_WRITE as u64 == 0)
+        }
+        libc::SYS_futex => args[1] & libc::FUTEX_PRIVATE_FLAG as u64 != 0,
+        libc::SYS_prlimit64 => args[0] == 0 && args[2] == 0,
+        _ => false,
+    }
+}
+
+/// Service only open syscalls on the tracee's single thread. ADDFD with
+/// SEND installs the pinned descriptor and completes the syscall atomically.
+/// We never ask the kernel to continue an unchecked pathname open.
+pub(super) fn broker(listener: OwnedFd, root: Pid, monitor: &super::QueryMonitor) -> Result<()> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let mut pollfds = [
+        PollFd::new(&listener, PollFlags::IN),
+        PollFd::new(&monitor.complete, PollFlags::IN),
+    ];
+    while !monitor.stopped.load(std::sync::atomic::Ordering::Acquire)
+        && !monitor.finished.load(std::sync::atomic::Ordering::Acquire)
+    {
+        match poll(
+            &mut pollfds,
+            Some(&rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: 50_000_000,
+            }),
+        ) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Ok(_) => {}
+            Err(error) => return Err(error.into()),
+        }
+        if !pollfds[1].revents().is_empty() {
+            return Ok(());
+        }
+        if !pollfds[0].revents().contains(PollFlags::IN) {
+            continue;
+        }
+        // SAFETY: kernel ABI requires a zeroed request struct for RECV.
+        let mut notification: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+        // SAFETY: listener is the owned kernel notification descriptor and
+        // notification points to the kernel ABI's writable structure.
+        if unsafe {
+            libc::ioctl(
+                listener.as_raw_fd(),
+                libc::SECCOMP_IOCTL_NOTIF_RECV,
+                &raw mut notification,
+            )
+        } < 0
+        {
+            let error = io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::EINTR)) {
+                continue;
+            }
+            return Err(error.into());
+        }
+        ensure!(
+            notification.pid == u32::try_from(root.as_raw())?
+                && notification.data.arch == super::AUDIT_ARCH,
+            "unexpected launcher open notification identity"
+        );
+        let (outcome, cloexec) = file_open(root, &notification.data)?;
+        let result = match outcome {
+            OpenOutcome::Descriptor(fd) => {
+                let add = libc::seccomp_notif_addfd {
+                    id: notification.id,
+                    flags: u32::try_from(libc::SECCOMP_ADDFD_FLAG_SEND)?,
+                    srcfd: u32::try_from(fd.as_raw_fd())?,
+                    newfd: 0,
+                    newfd_flags: if cloexec {
+                        u32::try_from(libc::O_CLOEXEC)?
+                    } else {
+                        0
+                    },
+                };
+                // SAFETY: add describes a live owned source descriptor; SEND
+                // atomically resolves the matching notification.
+                unsafe {
+                    libc::ioctl(
+                        listener.as_raw_fd(),
+                        libc::SECCOMP_IOCTL_NOTIF_ADDFD,
+                        &raw const add,
+                    )
+                }
+            }
+            OpenOutcome::Error(errno) => {
+                let response = libc::seccomp_notif_resp {
+                    id: notification.id,
+                    val: 0,
+                    error: -errno,
+                    flags: 0,
+                };
+                // SAFETY: response is the kernel ABI's initialized structure.
+                unsafe {
+                    libc::ioctl(
+                        listener.as_raw_fd(),
+                        libc::SECCOMP_IOCTL_NOTIF_SEND,
+                        &raw const response,
+                    )
+                }
+            }
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOENT) {
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Read as _, os::unix::fs::symlink};
+
+    #[test]
+    fn read_open_remains_bound_to_validated_inode_after_replacement() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("input");
+        fs::write(&file, b"original")?;
+        let dir = open(
+            temp.path(),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let pinned = PinnedRead::resolve(
+            &dir,
+            Path::new("input"),
+            OFlags::RDONLY,
+            ResolveFlags::empty(),
+        )?;
+        fs::rename(&file, temp.path().join("previous"))?;
+        symlink("/dev/zero", &file)?;
+        let mut contents = Vec::new();
+        fs::File::from(pinned.reopen(OFlags::RDONLY)?).read_to_end(&mut contents)?;
+        assert_eq!(contents, b"original");
+        let replacement = PinnedRead::resolve(
+            &dir,
+            Path::new("input"),
+            OFlags::RDONLY,
+            ResolveFlags::empty(),
+        )?;
+        assert!(replacement.reopen(OFlags::RDONLY).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn read_open_never_activates_special_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = open(
+            temp.path(),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        symlink("/dev/tty", temp.path().join("tty"))?;
+        symlink("/proc/self/status", temp.path().join("status"))?;
+        rustix::fs::mknodat(&dir, "fifo", FileType::Fifo, Mode::RUSR, 0)?;
+        for name in ["tty", "status", "fifo"] {
+            let pinned =
+                PinnedRead::resolve(&dir, Path::new(name), OFlags::RDONLY, ResolveFlags::empty())?;
+            assert!(pinned.reopen(OFlags::RDONLY).is_err(), "{name}");
+        }
+        Ok(())
+    }
+}
