@@ -66,7 +66,14 @@ if [[ $mode == mismatch && $host == origin-b ]]; then sha=2222222222222222222222
 changed=1
 if [[ $mode == noop ]]; then changed=0; fi
 touch "$state/prepared-$host"
-printf 'READY %s %s\n' "$sha" "$changed"
+from=24 to=24 old_contract=17:9:legacy-24 new_contract=17:9:legacy-24
+if [[ -e "$state/transition" ]]; then
+    to=25
+    new_contract=18:9:legacy-24,host-config-eighteen,wire-eighteen
+fi
+if [[ "$mode" == epoch-mismatch && "$host" == origin-b ]]; then from=23; to=23; fi
+if [[ "$mode" == contract-mismatch && "$host" == origin-b ]]; then old_contract=17:9:legacy-23; new_contract=$old_contract; fi
+printf 'READY %s %s %s %s %s %s\n' "$sha" "$changed" "$from" "$to" "$old_contract" "$new_contract"
 read -r command
 [[ $command != ABORT ]] || exit 0
 [[ $command == CLOSE ]]
@@ -134,7 +141,7 @@ run() {
     [[ -z $(find "$root/state" -name 'locked-*' -print -quit) ]]
 }
 extra=()
-for mode in noop mismatch unresolved; do
+for mode in noop mismatch epoch-mismatch contract-mismatch unresolved; do
     if [[ $mode == noop ]]; then run "$mode" 0; else run "$mode" 75; fi
     [[ -z $(find "$root/state" -name 'activation-attempt-*' -print -quit) ]]
 done
@@ -180,6 +187,8 @@ done
 # scheduler readiness. On failure every candidate is stopped before rollback.
 extra=(--ssh-config "$root/ssh.conf" --protocol-transition 17:18)
 run success 0
+receipt=$(find "$root/journal/migrations" -name '*.json' -print -quit)
+jq -e '.decision == "commit" and .rollout_from == "24" and .rollout_to == "25" and .previous_contract == "17:9:legacy-24" and .candidate_contract == "18:9:legacy-24,host-config-eighteen,wire-eighteen"' "$receipt" >/dev/null
 for h in scheduler-host origin-a origin-b; do [[ -e "$root/state/stopped-$h" && -e "$root/state/opened-$h" ]]; done
 run stop-failure 1
 [[ -z $(find "$root/state" -name 'activation-attempt-*' -print -quit) ]]

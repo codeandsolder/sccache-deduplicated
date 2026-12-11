@@ -238,7 +238,7 @@ pub use tree_fs::{MaterializationStats, MaterializedTree, TreeStaging, materiali
 
 #[cfg(any(target_os = "linux", all(unix, feature = "store")))]
 mod file_version;
-#[cfg(all(unix, feature = "store"))]
+#[cfg(any(target_os = "linux", all(unix, feature = "store")))]
 pub use file_version::FileVersion;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod mapped;

@@ -41,6 +41,7 @@ mod cgroup;
 mod late_inputs;
 mod link_relay;
 mod response;
+mod rust_link;
 pub use cgroup::CompilerCgroup;
 pub use link_relay::{LinkExit, LinkReply, LinkRequest};
 mod early;
@@ -261,6 +262,7 @@ struct OutputLocation {
     directory: File,
     relative: PathBuf,
     baseline: Option<GeneratedBaseline>,
+    previous_file: Option<crate::FileVersion>,
 }
 
 impl OutputLocation {
@@ -287,6 +289,38 @@ impl OutputLocation {
             Err(Errno::NOENT) if !required => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// An untouched optional replacement is not a new artifact. Deletion
+    /// cannot be represented by an absent result.
+    fn completed_file(&self, file: Option<File>, required: bool) -> Result<Option<File>> {
+        let Some(previous) = self.previous_file else {
+            return Ok(file);
+        };
+        let file = file.context("declared read-before-write output removed its input")?;
+        let stat = rustix::fs::fstat(&file)?;
+        if !required && crate::FileVersion::from(&stat) == previous {
+            return Ok(None);
+        }
+        Ok(Some(file))
+    }
+
+    fn observe_file(&mut self, kind: OutputKind, caller_input: bool) -> Result<()> {
+        if kind == OutputKind::File
+            && let Some(file) = self.open(kind, false)?
+        {
+            let stat = rustix::fs::fstat(&file)?;
+            ensure!(
+                rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                    == rustix::fs::FileType::RegularFile
+                    && stat.st_nlink == 1,
+                "read-before-write output must be an unaliased regular input"
+            );
+            if caller_input {
+                self.previous_file = Some(crate::FileVersion::from(&stat));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -373,6 +407,8 @@ impl GeneratedBaseline {
     fn additions(
         &self,
         mut actual: TreeManifest,
+        named: &BTreeMap<&[u8], &String>,
+        captured: &BTreeMap<String, Artifact>,
         check: &mut Checkpoint<'_>,
     ) -> Result<TreeManifest> {
         ensure!(
@@ -385,6 +421,16 @@ impl GeneratedBaseline {
                 .entries
                 .get(path)
                 .context("generated output removed an input")?;
+            if named
+                .get(path.as_bytes())
+                .is_some_and(|name| captured.contains_key(*name))
+            {
+                ensure!(
+                    matches!(after, TreeEntry::File { .. }),
+                    "named replacement output is not a regular file"
+                );
+                continue;
+            }
             let unchanged = match (before, after) {
                 (TreeEntry::Directory(before), TreeEntry::Directory(after)) => {
                     before.mode == after.mode
@@ -565,31 +611,33 @@ fn writable_locations(
     for output in spec.outputs.values() {
         let (mount, tree) = backing(leases, &output.path)?;
         let path = relative(&output.path, mount)?;
-        let existing = if path.as_os_str().is_empty() {
+        if path.as_os_str().is_empty() {
             ensure!(
                 output.kind.is_tree(),
                 "file output cannot replace a mount root"
             );
-            true
-        } else {
-            let parent = path
-                .parent()
-                .context("output cannot replace a mount root")?;
-            require_directory(tree, parent)?;
-            tree.manifest()
-                .entries
-                .contains_key(&TreePath::new(path.as_os_str().as_bytes().to_vec())?)
-        };
-        if existing {
-            ensure!(
-                output.kind.is_tree(),
-                "declared file output already exists in immutable input"
-            );
-            require_directory(tree, path)?;
             writable.insert(output.path.clone());
-        } else {
-            writable.insert(output_parent(&output.path)?);
+            continue;
         }
+        let parent = path
+            .parent()
+            .context("output cannot replace a mount root")?;
+        require_directory(tree, parent)?;
+        let key = TreePath::new(path.as_os_str().as_bytes().to_vec())?;
+        if let Some(entry) = tree.manifest().entries.get(&key) {
+            if output.kind.is_tree() {
+                require_directory(tree, path)?;
+                writable.insert(output.path.clone());
+                continue;
+            }
+            ensure!(
+                spec.compiler_result.is_none()
+                    && output.kind == OutputKind::File
+                    && matches!(entry, TreeEntry::File { .. }),
+                "existing file output is not a regular replacement input"
+            );
+        }
+        writable.insert(output_parent(&output.path)?);
     }
     // Remove redundant nested bindings only within the same backing tree.
     let mut result = BTreeSet::new();
@@ -626,7 +674,18 @@ fn capture_locations(
             directory: File::open(view.writable_path(relative(parent, point)?)?)?,
             relative: relative(&output.path, parent)?.to_owned(),
             baseline: None,
+            previous_file: None,
         };
+        let immutable = if point.as_bytes() == b"/" {
+            immutable_root.unwrap_or_else(|| view.manifest())
+        } else {
+            view.manifest()
+        };
+        let backing_path = relative(&output.path, point)?;
+        let caller_input = immutable
+            .entries
+            .contains_key(backing_path.as_os_str().as_bytes());
+        location.observe_file(output.kind, caller_input)?;
         if matches!(
             output.kind,
             OutputKind::GeneratedTree | OutputKind::GeneratedFiles
@@ -634,13 +693,9 @@ fn capture_locations(
         {
             location.baseline = Some(GeneratedBaseline::capture(
                 &directory,
-                relative(&output.path, point)?,
+                backing_path,
                 view.manifest(),
-                if point.as_bytes() == b"/" {
-                    immutable_root.unwrap_or_else(|| view.manifest())
-                } else {
-                    view.manifest()
-                },
+                immutable,
                 check,
             )?);
         }
@@ -1583,7 +1638,7 @@ fn capture_process_result(
         early::strip_artifact_messages(&stderr, check)?;
     }
     let stderr = capture.diagnostic(stderr, check)?;
-    let (outputs, early_leases) = if status.success() {
+    let (mut outputs, early_leases) = if status.success() {
         let verified = early
             .map(|early| early.finish(&mut capture, check))
             .transpose()?
@@ -1595,14 +1650,28 @@ fn capture_process_result(
     } else {
         (BTreeMap::new(), Vec::new())
     };
+    let replaced = if status.success() {
+        capture.normalize_rust_link(spec, locations, &mut outputs, check)?
+    } else {
+        None
+    };
+    let manifest = ResultManifest {
+        outputs,
+        stdout,
+        stderr,
+    };
+    // Structured normalization may replace a captured blob. Preserve it if
+    // another artifact or diagnostic actually references the original bytes.
+    if let Some(id) = replaced
+        && !manifest.blobs()?.contains_key(&id)
+    {
+        capture.files.remove(&id);
+        capture.staged.remove(&id);
+    }
     Ok(CapturedExecution {
         status,
         timings: ExecutionTimings::default(),
-        manifest: ResultManifest {
-            outputs,
-            stdout,
-            stderr,
-        },
+        manifest,
         files: capture.files,
         staged: capture.staged,
         encoding: NativeStore::physical_encoding(),
@@ -1709,23 +1778,24 @@ impl Capture {
         check: &mut Checkpoint<'_>,
     ) -> Result<Artifact> {
         let tree = crate::source::capture_tree(directory, check, |path, file, stat, check| {
-            if let Some(baseline) = &location.baseline
-                && let Some(blob) = baseline.existing_file(path, stat)?
-            {
-                return Ok(blob);
-            }
-            let reference = if let Some(name) = named.get(path.as_bytes()) {
-                let Some(Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. }) =
+            let reference = if let Some(name) = named.get(path.as_bytes())
+                && let Some(Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. }) =
                     captured.get(*name)
-                else {
-                    anyhow::bail!("named output changed before directory capture");
-                };
+            {
                 ensure!(
                     blob.size == u64::try_from(stat.st_size)?,
                     "named output changed size before directory capture"
                 );
                 *blob
+            } else if let Some(baseline) = &location.baseline
+                && let Some(blob) = baseline.existing_file(path, stat)?
+            {
+                return Ok(blob);
             } else {
+                ensure!(
+                    !named.contains_key(path.as_bytes()),
+                    "named output appeared after file capture"
+                );
                 self.file(crate::source::open_pinned_data(&file, stat)?, check)?
             };
             crate::source::unchanged(stat, &rustix::fs::fstat(&file)?)?;
@@ -1735,7 +1805,7 @@ impl Capture {
             return Ok(Artifact::Tree(tree));
         }
         let mut generated = if let Some(baseline) = &location.baseline {
-            baseline.additions(tree, check)?
+            baseline.additions(tree, named, captured, check)?
         } else {
             tree
         };
@@ -1791,10 +1861,10 @@ impl Capture {
             let location = locations
                 .get(name)
                 .context("declared output location missing")?;
-            let Some(file) = location
+            let file = location
                 .open(output.kind, output.required)
-                .with_context(|| format!("open declared output {name}"))?
-            else {
+                .with_context(|| format!("open declared output {name}"))?;
+            let Some(file) = location.completed_file(file, output.required)? else {
                 continue;
             };
             let artifact = match output.kind {

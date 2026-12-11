@@ -9,6 +9,8 @@ use std::{borrow::Cow, io::Write};
 
 mod projection;
 #[cfg(all(target_os = "linux", feature = "store"))]
+pub(crate) use projection::Segment;
+#[cfg(all(target_os = "linux", feature = "store"))]
 pub(crate) use projection::normalized_reader;
 #[cfg(all(test, unix, feature = "store"))]
 pub(crate) use projection::tests::small_test_archive;

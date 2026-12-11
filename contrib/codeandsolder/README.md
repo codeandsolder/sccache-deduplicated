@@ -4,7 +4,7 @@ These are the source-of-truth copies of the machine-wide Cargo/sccache wrappers,
 
 ## Contract
 
-- `cargo-wrapper` invokes the native Linux sccache launcher with `--cargo-final` and preserves Cargo arguments except for the stock fix proxy adapter. The launcher uses the unmodified upstream Cargo selected by rustup, and leases a unique temporary build directory via Cargo's standard `CARGO_BUILD_BUILD_DIR` workspace template. Final Cargo target-directory semantics remain unchanged. An explicit standard `CARGO_BUILD_BUILD_DIR` is respected instead of creating a per-command lease; the caller owns its lifetime and cleanup (for example, one multi-command CI transaction). Explicit command-line Cargo configuration also takes precedence. Use `sccache --cargo-all -- <Cargo arguments>` for normal persistent intermediate retention and project build-dir configuration. Neither explicit directory selection changes the mandatory remote compiler routing. Stock Cargo fix uses a managed workspace router because its primary-unit fix proxy otherwise bypasses the outer RUSTC_WRAPPER. The launcher projects Clippy fix into Cargo fix with its selected Clippy lint arguments; Cargo applies the edits locally, but compiler invocations still use the same managed cache. Runtime dependency discovery uses the equivalent read-only check graph.
+- `cargo-wrapper` invokes the native Linux sccache launcher with `--cargo-final` and preserves Cargo arguments except for the stock fix proxy adapter. The launcher uses the unmodified upstream Cargo selected by rustup, and leases a unique temporary build directory via Cargo's standard `CARGO_BUILD_BUILD_DIR` workspace template. Compile-only commands publish final artifacts to the selected target directory; managed Cargo run/test/bench and fresh Nextest execution uses an invocation-owned final target (use build or --no-run for publication). Test harness exports and Nextest inventories retain a durable scoped build directory so their executable paths survive launcher exit; Nextest archive creation uses private inputs. An explicit standard `CARGO_BUILD_BUILD_DIR` selects a caller-owned retention root instead of creating a per-command lease; the launcher scopes fingerprints by exact final target path and workspace under `.sccache-retained`. Execution leases own and reclaim intermediate state; exclusive runtimes retain stable literal paths for compiler CAS reuse. The caller owns its lifetime and cleanup (for example, one multi-command CI transaction). Explicit command-line Cargo configuration takes precedence; the launcher resolves literal overrides through Cargo and partitions the resulting root as well. Use `sccache --cargo-all -- <Cargo arguments>` for persistent workspace-and-target-scoped intermediates under the configured build or target directory. Neither explicit directory selection changes the mandatory remote compiler routing. Stock Cargo fix uses a managed workspace router because its primary-unit fix proxy otherwise bypasses the outer RUSTC_WRAPPER. The launcher projects Clippy fix into Cargo fix with its selected Clippy lint arguments; Cargo applies the edits locally, but compiler invocations still use the same managed cache. Runtime dependency discovery uses the equivalent read-only check graph.
 - The scratch lease is held across the Cargo process tree and reclaimed after exit or on a subsequent invocation after an interrupted build. Physical paths need not be deterministic: the distributed compiler maps the actual output tree to canonical paths. External Cargo subcommands inherit the standard build-dir configuration.
 - Configure upstream Cargo's `build.jobs` (site default 16) and managed `rustc-wrapper` in Cargo configuration. The launcher does not alter Cargo's resolver, explicit job settings or inherited jobserver. Remove the fork-only `ephemeral-intermediates` setting when migrating hosts.
 - `rustup-wrapper` routes `rustup run <toolchain> cargo ...` to the site Cargo launcher; non-Cargo commands remain ordinary rustup behavior.
@@ -22,7 +22,7 @@ These are the source-of-truth copies of the machine-wide Cargo/sccache wrappers,
 - The scheduler's optional quiescence endpoint is diagnostic/manual maintenance infrastructure, not an update prerequisite. The updater never waits for it.
 - The scheduler configuration no longer accepts `job_slack`; worker configuration no longer accepts `builder`. Install the matching updater on every applicable fleet host before deploying releases advertising `scheduler-config-v3` or `worker-config-v2`. It validates both configurations using the candidate's migration commands before stopping services, retains the original files and metadata, and atomically installs or rolls back each configuration together with the binary. These schema-only migrations do not require a rollout/CAS epoch bump. They reserialize the TOML or JSON document without changing unrelated values and refuse non-native legacy worker builders.
 - Peer logging uses the existing stderr/journal logger, with an explicit optional `--log-filter FILTER` argument. The ineffective `--syslog` flag is removed. Before installing a candidate advertising `peer-log-filter-v1`, remove `--syslog info` from managed peer ExecStart arguments and reload the unit definitions. This can be done without restarting the old process; it never successfully installed a second logger. The updater refuses obsolete arguments before stopping services.
-- Canonical bundles also carry a `rollout_epoch`. The updater requires it to match `SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH` (default `2`) before touching live binaries. Increment the release epoch for any change that needs coordinated host-side migration; old hosts then refuse the release until the migration is performed and their expected epoch is advanced. The separate `cache_epoch` records the persistent storage/identity generation and changes only for incompatible stored data; wire-only upgrades preserve the CAS and result catalog.
+- Canonical bundles declare independent wire and persistent cache identities and the immutable set of migration requirements from the source revision. They do not carry a deployment generation. The updater derives `rollout_epoch` from the exact installed receipt: ordinary updates retain it, and one coordinated migration advances it once for all pending requirements. `EXPECTED_ROLLOUT_EPOCH` is used only for initial enrollment, not for updates. The independent `cache_epoch` changes only for incompatible stored data; wire-only upgrades preserve the CAS and result catalog.
 
 ## Fleet release promotion
 
@@ -269,24 +269,38 @@ the local publication time in the installed receipt, and the build metadata
 distinguishes it from a qualified public release. The standard fleet
 transaction still enforces the protocol transition and rollback barriers.
 
-## Coordinated wire protocol transition
+## Coordinated compatibility transition
 
-For an incompatible wire-only release, provision the matching updater,
-coordinator and forced SSH command on every origin first. The exact qualified
-release must advance the rollout epoch but retain the cache epoch. Set
-`EXPECTED_ROLLOUT_EPOCH` in each root-owned host configuration to the approved
-candidate epoch. Do not change the installed release receipt. Verify the
-inventory contains the scheduler and every managed origin, and that no
-independent updater is active. From the controller, use an explicit tag and
-the installed and candidate wire versions, for example:
+For an incompatible wire or host-only release, add an immutable migration
+declaration under [migrations](migrations/README), and independently advance
+the relevant wire identity. The source manifest contains the sorted set of
+all requirements, not a rollout counter. The existing wire transaction
+continues to reject persistent-cache changes until a separate coordinated
+storage migration is available.
+
+Provision the matching updater, metadata helper, coordinator and forced
+SSH command together on every origin while no fleet transaction is active.
+Do not edit installed receipts or preconfigure a candidate rollout epoch.
+Verify the inventory contains the scheduler and every managed origin.
+From the controller, select the exact qualified tag and installed/candidate
+wire versions (equal versions are valid for a host-only migration):
 
 ```sh
 /usr/local/libexec/sccache-fleet-update /etc/sccache/fleet-update.conf \
     --tag sccache-ci-RELEASE_SHA --protocol-transition 17:18
 ```
 
-All participants must match the specified installed wire version and the same
-candidate. The coordinator closes every origin before requesting STOP. Each
+The updater validates the installed executable digest, existing migration
+requirements and unchanged cache identity before preparing any service
+mutation. Each participant proposes the same old generation and its next
+generation, plus the old and new complete compatibility contracts. The
+coordinator requires agreement before CLOSE, records the transition in its
+durable journal, and retains the committed migration receipt under
+`STATE_DIR/migrations/TRANSACTION.json`. All accumulated requirements
+consume exactly one generation. A rollback restores the original receipt
+byte-for-byte, including its generation; it consumes no new epoch.
+
+All participants must match the specified installed wire version, old compatibility contract, and the same candidate. The coordinator closes every origin before requesting STOP. Each
 participant persists a transaction-specific systemd condition fence, stops
 all managed compiler/peer services and activation sockets, and acknowledges
 STOPPED. No new-generation service is started until every participant has
@@ -374,3 +388,29 @@ readiness and commit on every host before reopening origins. Retain the old
 asset link and files only in the rollback generation until acceptance. Restore
 all old binaries and configurations before restarting the old generation on
 failure. Neither wire protocol nor CAS epoch changes solely for this migration.
+
+## Automatic LAN IPv6 firewall (UFW hosts)
+
+For trusted LAN links, install `fleet/lan6-firewall` as
+`/usr/local/libexec/sccache-lan6-firewall` and create
+`/etc/sccache/lan6-firewall.conf` with one trusted interface name per line.
+Do not include arbitrary WAN-facing or overlay interfaces. The helper accepts
+TCP 10501 and 10602 only from direct IPv6 networks containing a valid assigned
+address on that ingress interface, including DHCPv6 /128 addresses with a
+covering on-link route. No address prefix is configured manually.
+
+Declare `:sccache-lan6 - [0:0]` in the filter table of
+`/etc/ufw/before6.rules` and add
+`-A ufw6-before-input -j sccache-lan6` after invalid-packet rejection.
+In the executable `/etc/ufw/after.init` start case, run
+`/usr/local/libexec/sccache-lan6-firewall sync /etc/sccache/lan6-firewall.conf`
+to reapply the rules after UFW loads. Enable a systemd service with
+`ExecStart=/usr/local/libexec/sccache-lan6-firewall watch /etc/sccache/lan6-firewall.conf`,
+`After=ufw.service`, `Restart=on-failure`, and `WantedBy=multi-user.target`.
+The watcher uses kernel link/address/route notifications plus periodic
+reconciliation; it changes only the dedicated chain atomically.
+Existing IPv4, overlay and default firewall policies remain in force.
+
+Requires Bash, iproute2, jq, iptables and util-linux. As root,
+`fleet/test-lan6-firewall` verifies policy and renumbering inside an isolated
+network namespace.

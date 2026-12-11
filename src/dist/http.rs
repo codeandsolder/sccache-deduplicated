@@ -1861,9 +1861,8 @@ mod server {
             request: crate::build_runtime::wire::TreeIngressRequest,
         ) -> crate::build_runtime::TreeIngressFuture<'_> {
             Box::pin(async move {
-                use crate::build_runtime::{
-                    NativeLeaseRejected, NativeServiceBusy,
-                    wire::{MESH_WORKER_TREE_LEASE, TreeIngressRequest, WorkerLeaseControl},
+                use crate::build_runtime::wire::{
+                    MESH_WORKER_TREE_LEASE, TreeIngressRequest, WorkerLeaseControl,
                 };
                 match request {
                     TreeIngressRequest::Renew { ticket } => {
@@ -1888,21 +1887,7 @@ mod server {
                 }
                 self.worker_control(worker, "/api/v1/distserver/tree_ingress", &request)
                     .await
-                    .map_err(|error| {
-                        match error
-                            .downcast_ref::<wreq::Error>()
-                            .and_then(wreq::Error::status)
-                        {
-                            Some(StatusCode::SERVICE_UNAVAILABLE) => {
-                                error.context(NativeServiceBusy)
-                            }
-                            Some(StatusCode::GONE) => error.context(NativeLeaseRejected::Expired),
-                            Some(StatusCode::FORBIDDEN) => {
-                                error.context(NativeLeaseRejected::Unauthorized)
-                            }
-                            _ => error.context("worker ingress control failed"),
-                        }
-                    })
+                    .map_err(crate::dist::native::classify_worker_ingress_error)
             })
         }
     }

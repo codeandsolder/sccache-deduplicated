@@ -79,14 +79,20 @@ case "$1" in
             cluster-status) echo '{}' ;;
             node-status)
                 [[ "$3" == --config && "$4" == /etc/sccache/node.toml ]]
-                [[ $(cat "$4") == 'fixture node' ]]
+                [[ $(cat "$4") == 'fixture node' || ( $(cat "$4") == 'legacy node identity' && "$0" == */live && -f "$(dirname "$0")/old-live" && $(sha256sum "$0" | cut -d' ' -f1) == $(sha256sum "$(dirname "$0")/old-live" | cut -d' ' -f1) ) ]]
                 echo '{"num_servers":1}' ;;
             compose-node-config)
                 printf 'fixture node\n' ;;
             validate-node-config)
-                [[ "$3" == --config && ( "$4" == /etc/sccache/node.toml || "$4" == */topology/node.toml ) ]]
+                [[ "$3" == --config && ( "$4" == /etc/sccache/node.toml || "$4" == */topology/node.toml || "$4" == */.node-preflight.*.toml ) ]]
                 [[ $(cat "$4") == 'fixture node' && ! -v TEST_INVALID_NODE ]]
                 echo 'submission=true worker=true' ;;
+            migrate-node-config)
+                [[ "$3" == --config && ! -v TEST_INVALID_NODE ]]
+                if [[ $(cat "$4") == 'legacy node identity' ]]; then
+                    printf 'fixture node\n'
+                fi
+                ;;
             migrate-scheduler-config)
                 [[ "$3" == --config ]]
                 if [[ -e "$(dirname "$(dirname "$(dirname "$4")")")/fail-config" ]]; then exit 1; fi
@@ -130,7 +136,7 @@ rustflags=-C target-cpu=x86-64-v2
 features=dist-client,dist-server,direct-metrics,scheduler-dashboard
 dashboard_generation=sccache-dashboard-generation-v1:0000000000000000000000000000000000000000000000000000000000000000
 dist_protocol=5
-rollout_epoch=6
+migration_requirements=legacy-6
 cache_epoch=17
 tls_backend=boringssl-static
 capabilities=peer,scheduler-config-v3,worker-config-v2,dashboard-embedded-v1,node-config-v1,node-compiler-cgroup-v2,node-ready-notify-v1,node-storage-plan-v1,node-reclaim-worker-mounts-v1,peer-log-filter-v1,direct-metrics
@@ -141,7 +147,7 @@ mkdir "$root/old"
 sed "s/^source_sha=.*/source_sha=$old/" "$release/build.txt" > "$root/old/build.txt"
 cp "$release/SHA256SUMS" "$root/old/"
 "$root/host-native-metadata" state-publish "$root/state" "$root/old" "sccache-ci-$old" 2026-11-20T00:00:00Z \
-    "$(sha256sum "$root/live" | cut -d' ' -f1)"
+    "$(sha256sum "$root/live" | cut -d' ' -f1)" 6
 cp "$root/state/release.json" "$root/old-state"
 cat > "$root/bin/curl" <<'MOCK'
 #!/bin/bash
@@ -486,13 +492,29 @@ if TEST_INVALID_NODE=1 run_update > "$root/node-invalid.log" 2>&1; then exit 1; 
 [[ ! -e "$root/service-log" ]]
 cmp "$root/live" "$root/old-live"
 cmp "$root/state/release.json" "$root/old-state"
+# The exact candidate must transform the previous schema before cutover.
+printf 'legacy node identity\n' > /etc/sccache/node.toml
+cp -a /etc/sccache/node.toml "$root/old-node"
 result=$("$updater" --plan-only)
 [[ "$result" == *'dist_was_active=1'* ]]
+cmp /etc/sccache/node.toml "$root/old-node"
+# Force a failure after publication, so the rollback has to restore the
+# predecessor's identity configuration as well as binary and receipt.
+touch "$root/fail-state"
+if run_update > "$root/node-rollback.log" 2>&1; then exit 1; fi
+[[ ! -e "$root/fail-state" ]]
+cmp /etc/sccache/node.toml "$root/old-node"
+cmp "$root/live" "$root/old-live"
+cmp "$root/state/release.json" "$root/old-state"
+rm "$root/service-log"
+
 export TEST_NODE_SMOKE="$root/node-smoke"
 SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE=1 run_update > "$root/node-success.log" 2>&1
 [[ -f "$TEST_NODE_SMOKE" && -f "$root/services/sccache-local.service" && ! -e "$root/drain" ]]
 [[ $(cat "$root/service-log") == $'stop sccache-local.service\nstart sccache-local.service' ]]
 cmp /etc/sccache-dist/server.conf "$root/old-worker"
+[[ $(cat /etc/sccache/node.toml) == 'fixture node' ]]
+[[ $(stat -c '%a:%u:%g' /etc/sccache/node.toml) == $(stat -c '%a:%u:%g' "$root/old-node") ]]
 jq -e --arg sha "$sha" '.source_sha == $sha' "$root/state/release.json" >/dev/null
 unset TEST_NODE_SMOKE
 rm "$root/node-mode"
@@ -512,7 +534,7 @@ wire_disconnect() (
     exec {input}>"$channel/in"
     exec {output}<"$channel/out"
     IFS= read -r -t 20 -u "$output" reply
-    [[ "$reply" == "READY $sha 1" ]]
+    [[ "$reply" == "READY $sha 1 6 7 5:17:legacy-6 6:17:legacy-6,host-config-six,wire-six" ]]
     printf 'CLOSE\n' >&"$input"
     IFS= read -r -t 20 -u "$output" reply
     [[ "$reply" == CLOSED ]]
@@ -531,7 +553,7 @@ wire_disconnect() (
         IFS= read -r -t 30 -u "$output" reply
         [[ "$reply" == ACTIVATED ]]
         [[ ! -e /etc/sccache/update-state/protocol-stopped ]]
-        [[ $(jq -er .dist_protocol "$root/state/release.json") == 6 ]]
+        [[ $(jq -er .dist_protocol "$root/state/release.json") == 6 && $(jq -er .rollout_epoch "$root/state/release.json") == 7 ]]
         if [[ "$decision" == commit ]]; then
             printf 'COMMIT\n' >&"$input"
             IFS= read -r -t 20 -u "$output" reply
@@ -554,14 +576,14 @@ wire_disconnect() (
     [[ $(</etc/sccache/update-state/state) == "ready $transaction" ]]
     [[ ! -e /etc/sccache/update-state/protocol-stopped ]]
     [[ -z $(find /etc/systemd/system -name zz-sccache-wire-fence.conf -print -quit) ]]
-    if [[ "$decision" == abort ]]; then unchanged; else [[ $(jq -er .dist_protocol "$root/state/release.json") == 6 ]]; fi
+    if [[ "$decision" == abort ]]; then unchanged; else [[ $(jq -er .dist_protocol "$root/state/release.json") == 6 && $(jq -er .rollout_epoch "$root/state/release.json") == 7 ]]; fi
     rm -rf "$channel"
 )
 wire_build="$root/cache/$tag/build.txt"
 cp "$wire_build" "$root/same-wire-build"
-sed -i 's/^dist_protocol=5$/dist_protocol=6/;s/^rollout_epoch=6$/rollout_epoch=7/' "$wire_build"
+sed -i 's/^dist_protocol=5$/dist_protocol=6/;s/^migration_requirements=legacy-6$/migration_requirements=legacy-6,host-config-six,wire-six/' "$wire_build"
 (cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
-printf 'EXPECTED_ROLLOUT_EPOCH=7\n' > /etc/sccache/release-update.conf
+# The installed receipt, not a preconfigured candidate epoch, allocates 7.
 # An operator must name the actual installed and candidate wire versions;
 # cache-format transitions require a different explicit migration.
 reset_generation
@@ -608,7 +630,7 @@ printf 'EXPECTED_ROLLOUT_EPOCH=6\n' > /etc/sccache/release-update.conf
 topology_reset() {
     reset_generation
     cp "$root/cache/$tag/sccache-linux-x86_64-v2" "$root/live"
-    "$root/host-native-metadata" state-publish "$root/state" "$root/cache/$tag" "$tag" 2026-11-25T00:00:00Z "$(sha256sum "$root/live" | cut -d ' ' -f1)"
+    "$root/host-native-metadata" state-publish "$root/state" "$root/cache/$tag" "$tag" 2026-11-25T00:00:00Z "$(sha256sum "$root/live" | cut -d ' ' -f1)" 6
     printf 'fixture scheduler\n' > /etc/sccache-dist/scheduler.conf
     printf 'fixture worker\n' > /etc/sccache-dist/server.conf
     printf 'fixture submission\n' > /etc/sccache/client-shared.toml
@@ -639,7 +661,7 @@ topology_disconnect() (
     exec {input}>"$channel/in"
     exec {output}<"$channel/out"
     IFS= read -r -t 20 -u "$output" reply
-    [[ "$reply" == "READY $sha 1" ]]
+    [[ "$reply" == "READY $sha 1 6 6 5:17:legacy-6 5:17:legacy-6" ]]
     printf 'CLOSE\n' >&"$input"
     IFS= read -r -t 20 -u "$output" reply
     [[ "$reply" == CLOSED ]]

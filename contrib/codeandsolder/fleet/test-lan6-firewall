@@ -1,0 +1,53 @@
+#!/bin/bash
+# Isolated integration test; requires root and iproute2, jq, iptables, util-linux.
+set -euo pipefail
+script="$(dirname "$(realpath "$0")")/lan6-firewall"
+if [[ ${1:-} != isolated ]]; then
+    exec unshare -n -- "$0" isolated
+fi
+config=$(mktemp)
+watcher=
+trap 'if [[ -n "$watcher" ]]; then kill "$watcher" 2>/dev/null || :; wait "$watcher" 2>/dev/null || :; fi; rm -f "$config"' EXIT
+printf 'trusted0\n' > "$config"
+ip link add trusted0 type dummy
+ip link add untrusted0 type dummy
+ip link set trusted0 up
+ip link set untrusted0 up
+ip -6 addr add 2001:db8:1::42/128 dev trusted0 nodad
+ip -6 route add 2001:db8:1::/64 dev trusted0 proto ra
+ip -6 addr add fd42:1::42/64 dev trusted0 nodad
+ip -6 route add fd42:2::/64 dev trusted0
+ip -6 route add fd42:3::/64 via fd42:1::1 dev trusted0
+ip -6 addr add fd42:4::42/64 dev untrusted0 nodad
+ip6tables -N sccache-lan6
+has_rule() {
+    ip6tables -C sccache-lan6 -s "$1" -i trusted0 -p tcp -m multiport --dports 10501,10602 -j ACCEPT 2>/dev/null
+}
+rule_count() {
+    ip6tables -S sccache-lan6 | awk '/^-A / {n++} END {print n+0}'
+}
+"$script" sync "$config"
+has_rule 2001:db8:1::/64
+has_rule fd42:1::/64
+[[ $(rule_count) == 2 ]]
+"$script" watch "$config" &
+watcher=$!
+# Allow initial subscription, then verify automatic renumbering.
+sleep 0.3
+ip -6 addr del 2001:db8:1::42/128 dev trusted0
+ip -6 addr add 2001:db8:5::42/128 dev trusted0 nodad
+ip -6 route add 2001:db8:5::/64 dev trusted0 proto ra
+for ((i=0;i<50;i++)); do
+    if has_rule 2001:db8:5::/64 && ! has_rule 2001:db8:1::/64; then break; fi
+    sleep 0.1
+done
+has_rule 2001:db8:5::/64
+if has_rule 2001:db8:1::/64; then exit 1; fi
+[[ $(rule_count) == 2 ]]
+ip link set trusted0 down
+for ((i=0;i<50;i++)); do
+    [[ $(rule_count) == 0 ]] && break
+    sleep 0.1
+done
+[[ $(rule_count) == 0 ]]
+echo 'PASS: assigned-address matching, DHCPv6 /128, ULA, exclusions, renumbering, link down'

@@ -6,7 +6,9 @@ on:
     branches: [main]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # A manually rerun main push retains its original SHA and event,
+  # but must not lose its pending slot to subsequent development pushes.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'push' && github.run_attempt > 1 && '-release-rerun' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -14,7 +16,7 @@ permissions:
 
 jobs:
   strict-rust:
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@27073f3ec1a8e1ab0181c9bd46dbc33e7a4154ca # ci-release
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@d2c40c5f7e149ae40284f96a9ecbab7fa31e421a # ci-release
     with:
       rustflags: ""
       rust-targets: wasm32-unknown-unknown

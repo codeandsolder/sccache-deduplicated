@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepare only disposable CI runners for the native namespace tests.
 set -euo pipefail
-sudo apt-get update -qq
+sudo apt-get update -qq -o APT::Update::Error-Mode=any
 packages=(gcc g++ clang lld strace bubblewrap ripgrep fuse3 xz-utils)
 if [[ ${1:-} != --routine ]]; then
   packages+=(binutils-mingw-w64-x86-64 llvm gdb)

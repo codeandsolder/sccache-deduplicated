@@ -182,8 +182,9 @@ fn shell_with_immutable_file(
     store: &NativeStore,
     path: &[u8],
     contents: &[u8],
+    tools: &[&str],
 ) -> Result<(TreeManifest, crate::TreeId)> {
-    let shell = shell_root(store)?;
+    let shell = shell_root_with_tools(store, tools)?;
     let mut manifest = store
         .lookup_tree(shell)?
         .context("missing shell")?
@@ -791,9 +792,8 @@ fn verify_writable_mounts_and_invalid_outputs(
     spec.outputs = file_outputs;
     spec.command.arguments[1] = b"printf new > object".to_vec();
 
-    // A preexisting input cannot silently serve as a compiler output.
-    spec.outputs.get_mut("object").context("output")?.path =
-        BuildPath::new(b"/src/input".to_vec())?;
+    // A directory cannot serve as a regular-file replacement.
+    spec.outputs.get_mut("object").context("output")?.path = BuildPath::new(b"/src".to_vec())?;
     assert!(execute_test(spec, store, policy, None, || Ok(())).is_err());
     spec.outputs.get_mut("object").context("output")?.path =
         BuildPath::new(b"/src/missing/object".to_vec())?;
@@ -854,6 +854,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
             directory: File::open(dir.path())?,
             relative: "object".into(),
             baseline: None,
+            previous_file: None,
         },
     )]);
     assert!(
@@ -913,6 +914,271 @@ fn generated_identity_spec() -> Result<ExecutionSpec> {
     })
 }
 
+// Use real rustc output at the worker's capture boundary, without the
+// expensive whole-toolchain sandbox fixture. The exact manifest and blob
+// closure are then materialized by the normal downstream tree mechanism.
+struct SplitLinkCaptureFixture {
+    root: tempfile::TempDir,
+    rustc: PathBuf,
+    spec: ExecutionSpec,
+}
+
+impl SplitLinkCaptureFixture {
+    fn new() -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("out"))?;
+        let compiler = Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()?;
+        ensure!(compiler.status.success(), "rustc sysroot lookup failed");
+        let rustc = PathBuf::from(std::str::from_utf8(&compiler.stdout)?.trim()).join("bin/rustc");
+        let mut spec = generated_identity_spec()?;
+        spec.command.executable = BuildPath::new(b"/compiler/bin/rustc".to_vec())?;
+        spec.rust_argument_offset = Some(0);
+        spec.command.arguments = [
+            crate::RUST_INCREMENTAL_ARGUMENT,
+            "-Z",
+            "no-link",
+            "--crate-name=input",
+            "--crate-type=bin",
+            "--edition=2024",
+            "--emit=link,dep-info",
+            "--out-dir=out",
+            "-Ccodegen-units=16",
+            "input.rs",
+        ]
+        .map(|arg| arg.as_bytes().to_vec())
+        .to_vec();
+        Ok(Self { root, rustc, spec })
+    }
+
+    fn source(&self, value: u32) -> Result<()> {
+        fs::write(
+            self.root.path().join("input.rs"),
+            format!(
+                r#"
+#![feature(link_cfg)]
+#![allow(internal_features)]
+#[link(name = "m", cfg(all(unix, not(target_os = "windows"))))]
+unsafe extern "C" {{ fn cos(x: f64) -> f64; }}
+pub fn value() -> u32 {{ {value} }}
+pub fn other() -> u32 {{ 17 }}
+fn main() {{
+    assert_eq!(unsafe {{ cos(std::hint::black_box(0.0)) }}, 1.0);
+    println!("{{}}", value());
+}}
+"#
+            ),
+        )?;
+        Ok(())
+    }
+
+    fn codegen(&self, baseline: Option<GeneratedBaseline>) -> Result<CapturedExecution> {
+        let stdout = tempfile::tempfile_in(self.root.path())?;
+        let stderr = tempfile::tempfile_in(self.root.path())?;
+        let status = Command::new(&self.rustc)
+            .current_dir(self.root.path())
+            .args(
+                self.spec.command.arguments[1..]
+                    .iter()
+                    .map(|arg| OsStr::from_bytes(arg)),
+            )
+            .arg("-Cincremental=state")
+            .stdout(Stdio::from(stdout.try_clone()?))
+            .stderr(Stdio::from(stderr.try_clone()?))
+            .status()?;
+        let result = capture_process_result(
+            ProcessResult {
+                status,
+                stdout,
+                stderr,
+            },
+            &self.spec,
+            &BTreeMap::from([(
+                "generated".into(),
+                OutputLocation {
+                    directory: File::open(self.root.path().join("out"))?,
+                    relative: PathBuf::new(),
+                    baseline,
+                    previous_file: None,
+                },
+            )]),
+            Capture {
+                files: BTreeMap::new(),
+                staged: BTreeMap::new(),
+                budget: None,
+                remaining: 16 * 1024 * 1024,
+                scratch: self.root.path().to_owned(),
+            },
+            None,
+            &mut || Ok(()),
+        )?;
+        if !result.status().success() {
+            let mut diagnostic = String::new();
+            if let Some(stderr) = result.diagnostics().1 {
+                result
+                    .open_blob(stderr.id)?
+                    .read_to_string(&mut diagnostic)?;
+            }
+            anyhow::bail!("rustc failed: {diagnostic}");
+        }
+        let manifest = result
+            .successful_result()
+            .context("missing generated result")?;
+        self.spec.validate_result(manifest, None)?;
+        assert_eq!(
+            result.files.keys().copied().collect::<BTreeSet<_>>(),
+            manifest.blobs()?.into_keys().collect()
+        );
+        Ok(result)
+    }
+
+    fn clear_output(&self) -> Result<()> {
+        fs::remove_dir_all(self.root.path().join("out"))?;
+        fs::create_dir(self.root.path().join("out"))?;
+        Ok(())
+    }
+
+    fn replay(&self, result: &CapturedExecution) -> Result<ContentId> {
+        let manifest = result
+            .successful_result()
+            .context("missing generated result")?;
+        let Artifact::GeneratedTree(tree) = &manifest.outputs["generated"] else {
+            anyhow::bail!("missing generated tree");
+        };
+        let root = self.root.path();
+        let staged = crate::materialize_tree(tree, root, &mut || Ok(()), |blob, path, _| {
+            crate::copy_verified(result.open_blob(blob.id)?, blob, File::create(path)?)
+        })?;
+        fs::remove_dir_all(root.join("out"))?;
+        staged.publish(&root.join("out"))?;
+        let replay = Command::new(&self.rustc)
+            .current_dir(root)
+            .arg("-Zlink-only")
+            .args(
+                self.spec.command.arguments[3..self.spec.command.arguments.len() - 1]
+                    .iter()
+                    .map(|arg| OsStr::from_bytes(arg)),
+            )
+            .arg("out/input.rlink")
+            .output()?;
+        ensure!(
+            replay.status.success(),
+            "link replay failed: {}",
+            String::from_utf8_lossy(&replay.stderr)
+        );
+        let exe = root.join("out/input");
+        let run = Command::new(&exe).output()?;
+        assert!(run.status.success());
+        assert_eq!(run.stdout, b"43\n");
+        let linked = ContentId::of(&fs::read(exe)?);
+        self.clear_output()?;
+        Ok(linked)
+    }
+}
+
+#[test]
+#[ignore = "requires qualified nightly rustc and host linker"]
+fn incremental_split_link_capture_has_identical_complete_results() -> Result<()> {
+    let fixture = SplitLinkCaptureFixture::new()?;
+    fixture.source(42)?;
+    let first = fixture.codegen(None)?;
+    fixture.clear_output()?;
+    fixture.source(43)?;
+    let warm = fixture.codegen(None)?;
+    let warm_link = fixture.replay(&warm)?;
+    fs::remove_dir_all(fixture.root.path().join("state"))?;
+    let cold = fixture.codegen(None)?;
+    assert_eq!(warm.successful_result(), cold.successful_result());
+    assert_ne!(first.successful_result(), warm.successful_result());
+    assert_eq!(warm_link, fixture.replay(&cold)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires qualified nightly rustc and host linker"]
+fn incremental_split_link_capture_preserves_explicit_auxiliary_outputs() -> Result<()> {
+    let mut fixture = SplitLinkCaptureFixture::new()?;
+    for arg in &mut fixture.spec.command.arguments {
+        match arg.as_slice() {
+            b"--emit=link,dep-info" => *arg = b"--emit=link,dep-info,llvm-ir,asm,llvm-bc".to_vec(),
+            b"-Ccodegen-units=16" => *arg = b"-Ccodegen-units=1".to_vec(),
+            _ => {}
+        }
+    }
+    fixture.source(42)?;
+    fixture.codegen(None)?;
+    fixture.clear_output()?;
+    fixture.source(43)?;
+    let warm = fixture.codegen(None)?;
+    let manifest = warm
+        .successful_result()
+        .context("missing generated result")?;
+    let Artifact::GeneratedTree(tree) = &manifest.outputs["generated"] else {
+        anyhow::bail!("missing generated tree");
+    };
+    for name in ["input.bc", "input.ll", "input.s", "input.d"] {
+        let TreeEntry::File { blob, .. } = &tree.entries[name.as_bytes()] else {
+            anyhow::bail!("missing explicit emit {name}");
+        };
+        assert_eq!(
+            blob.id,
+            ContentId::of(&fs::read(fixture.root.path().join("out").join(name))?)
+        );
+    }
+    let warm_link = fixture.replay(&warm)?;
+    fs::remove_dir_all(fixture.root.path().join("state"))?;
+    let cold = fixture.codegen(None)?;
+    assert_eq!(warm.successful_result(), cold.successful_result());
+    assert_eq!(warm_link, fixture.replay(&cold)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires qualified nightly rustc and host linker"]
+fn split_link_capture_preserves_colliding_immutable_input() -> Result<()> {
+    let fixture = SplitLinkCaptureFixture::new()?;
+    fixture.source(43)?;
+    let normalized = fixture.codegen(None)?;
+    let manifest = normalized
+        .successful_result()
+        .context("missing generated result")?;
+    let Artifact::GeneratedTree(tree) = &manifest.outputs["generated"] else {
+        anyhow::bail!("missing generated tree");
+    };
+    let path = tree
+        .entries
+        .keys()
+        .find(|path| path.as_bytes().ends_with(b".0000000.rcgu.o"))
+        .context("missing canonical compiler temporary")?;
+    fixture.clear_output()?;
+    let output = fixture.root.path().join("out");
+    let file = output.join(host_path(path.as_bytes()));
+    let bytes = b"immutable caller input at canonical compiler path";
+    fs::write(&file, bytes)?;
+    let directory = File::open(&output)?;
+    let input = crate::source::capture_tree(&directory, &mut || Ok(()), |_, _, _, _| {
+        Ok(BlobRef {
+            id: ContentId::of(bytes),
+            size: u64::try_from(bytes.len())?,
+        })
+    })?;
+    let baseline =
+        GeneratedBaseline::capture(&directory, Path::new(""), &input, &input, &mut || Ok(()))?;
+    let captured = fixture.codegen(Some(baseline))?;
+    let result = captured
+        .successful_result()
+        .context("missing generated result")?;
+    let Artifact::GeneratedTree(actual) = &result.outputs["generated"] else {
+        anyhow::bail!("missing generated tree");
+    };
+    assert!(!actual.entries.contains_key(path));
+    assert_eq!(fs::read(file)?, bytes);
+    assert_ne!(manifest, result);
+    assert_eq!(fixture.replay(&captured)?, fixture.replay(&normalized)?);
+    Ok(())
+}
+
 #[test]
 fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> Result<()> {
     use crate::OutputKind;
@@ -949,6 +1215,7 @@ fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> R
                 directory: File::open(&dir)?,
                 relative: PathBuf::new(),
                 baseline: None,
+                previous_file: None,
             },
         )]);
         Ok(ResultManifest {
@@ -1362,7 +1629,8 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
     use crate::{OutputKind, TreeLayer};
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(&temp.path().join("store"))?;
-    let (immutable, base) = shell_with_immutable_file(&store, b"out/library", b"external")?;
+    let (immutable, base) =
+        shell_with_immutable_file(&store, b"out/library", b"external", &["/bin/sh"])?;
     let (mut codegen, policy) = shell_output_fixture(
         temp.path(),
         base,
@@ -1428,6 +1696,106 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
     Ok(())
 }
 
+/// A named file can be both an immutable input and a privately
+/// replaced output. Never publish the original inode or a spurious
+/// optional artifact merely because it was present before execution.
+#[test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
+fn file_replacement_preserves_read_before_write_and_optional_presence() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let (original, base) =
+        shell_with_immutable_file(&store, b"out/source", b"original", &["/bin/sh", "/bin/rm"])?;
+    let (mut spec, policy) = shell_output_fixture(
+        temp.path(), base, ContentId::of(b"replacement"),
+        br#"IFS= read -r old < /out/source || :; printf '%s replaced' "$old" > /out/source; printf object > /out/nested/object; printf extra > /out/pass.001"#,
+    )?;
+    spec.outputs.insert(
+        "replacement".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/source".to_vec())?,
+            required: false,
+            kind: OutputKind::File,
+        },
+    );
+    spec.outputs.insert(
+        "generated".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out".to_vec())?,
+            required: true,
+            kind: OutputKind::GeneratedFiles,
+        },
+    );
+    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let manifest = result.successful_result().context("replacement failed")?;
+    spec.action_request()?.validate_result(manifest)?;
+    let blob = manifest.outputs["replacement"].test_file_blob();
+    assert_eq!(blob.id, ContentId::of(b"original replaced"));
+    let Artifact::GeneratedFiles(tree) = &manifest.outputs["generated"] else {
+        anyhow::bail!("wrong generated output kind");
+    };
+    assert_eq!(tree.entries.len(), 1);
+    assert!(tree.entries.contains_key(b"pass.001".as_slice()));
+    assert_eq!(
+        store
+            .lookup_tree(base)?
+            .context("missing input tree")?
+            .manifest(),
+        &original
+    );
+
+    // An optional file that is not touched remains an input only, even
+    // under the independently generated file-set directory.
+    spec.command.arguments[1] = b"printf object > /out/nested/object".to_vec();
+    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let manifest = result
+        .successful_result()
+        .context("optional output action failed")?;
+    spec.action_request()?.validate_result(manifest)?;
+    assert!(!manifest.outputs.contains_key("replacement"));
+    let Artifact::GeneratedFiles(tree) = &manifest.outputs["generated"] else {
+        anyhow::bail!("wrong generated output kind");
+    };
+    assert!(tree.entries.is_empty());
+
+    // A promised file may legitimately retain its original contents.
+    spec.outputs
+        .get_mut("replacement")
+        .context("replacement")?
+        .required = true;
+    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let manifest = result
+        .successful_result()
+        .context("unchanged required output failed")?;
+    assert_eq!(
+        manifest.outputs["replacement"].test_file_blob().id,
+        ContentId::of(b"original")
+    );
+
+    // An absent artifact leaves the caller's path alone: deletion is not
+    // that contract, and append deltas must never include original bytes.
+    let replacement = spec.outputs.get_mut("replacement").context("replacement")?;
+    replacement.required = false;
+    spec.command.arguments[1] = b"printf object > /out/nested/object; : > /out/source".to_vec();
+    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let manifest = result
+        .successful_result()
+        .context("empty replacement failed")?;
+    assert_eq!(
+        manifest.outputs["replacement"].test_file_blob().id,
+        ContentId::of(b"")
+    );
+    spec.command.arguments[1] = b"printf object > /out/nested/object; /bin/rm /out/source".to_vec();
+    assert!(execute_test(&spec, &store, &policy, None, || Ok(())).is_err());
+    spec.command.arguments[1] = b"printf object > /out/nested/object; : > /out/source".to_vec();
+    spec.outputs
+        .get_mut("replacement")
+        .context("replacement")?
+        .kind = OutputKind::AppendFile;
+    assert!(execute_test(&spec, &store, &policy, None, || Ok(())).is_err());
+    Ok(())
+}
+
 /// Dynamic compiler dumps share a writable directory with source files and
 /// independently named output files. The latter must not be captured twice.
 #[test]
@@ -1435,7 +1803,8 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
 fn generated_files_capture_only_additions_and_preserve_required_files() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(&temp.path().join("store"))?;
-    let (_, base) = shell_with_immutable_file(&store, b"out/source", b"immutable source")?;
+    let (_, base) =
+        shell_with_immutable_file(&store, b"out/source", b"immutable source", &["/bin/sh"])?;
     let (mut spec, policy) = shell_output_fixture(temp.path(), base,
         ContentId::of(b"generated files"),
         b"printf object > /out/nested/object; printf dump > /out/pass.001; printf sidecar > /out/aux.txt")?;
@@ -1583,7 +1952,8 @@ fi
 printf '%s' "$source" > /out/nested/object
 printf '%s\n' "$source" > "$state/previous"
 "#;
-    let (mut manifest, _) = shell_with_immutable_file(&store, b"bin/rustc", compiler)?;
+    let (mut manifest, _) =
+        shell_with_immutable_file(&store, b"bin/rustc", compiler, &["/bin/sh"])?;
     let path = TreePath::new(b"bin/rustc".to_vec())?;
     let Some(TreeEntry::File {
         metadata: executable,

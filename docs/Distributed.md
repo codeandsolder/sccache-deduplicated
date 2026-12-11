@@ -131,8 +131,11 @@ overruns the queue nor closes an unrelated lifecycle path. Every node accepts in
 its configured execution core count.
 Coordinate protocol-
 incompatible upgrades across the scheduler, workers and clients; the current
-release protocol, rollout epoch and independent persistent cache epoch are recorded in
+wire protocol and independent persistent cache identity are recorded in
 [release-protocol.env](../contrib/codeandsolder/release-protocol.env).
+Source migration declarations accumulate independently of deployment. The
+coordinator allocates a single next rollout epoch against the verified
+installed fleet receipts when the accumulated requirements are deployed.
 
 There are three axes of security in this setup:
 
