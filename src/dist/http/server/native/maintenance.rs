@@ -154,6 +154,22 @@ impl MaintenanceGate {
         Ok(Some(Arc::new(ActiveRequest(Arc::clone(self)))))
     }
 
+    /// Mesh lifecycle handlers and HTTP requests share the same admission
+    /// fence. The blocking transition retains its guard across cancellation.
+    pub(super) async fn control<T: Send + 'static>(
+        self: &Arc<Self>,
+        operation: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let active = self
+            .admit()?
+            .ok_or(crate::build_runtime::NativeServiceBusy)?;
+        tokio::task::spawn_blocking(move || {
+            let _active = active;
+            operation()
+        })
+        .await?
+    }
+
     pub(super) fn protect(self: &Arc<Self>, router: Router) -> Router {
         let gate = Arc::clone(self);
         router.layer(middleware::from_fn(
