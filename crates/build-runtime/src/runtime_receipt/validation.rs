@@ -781,6 +781,9 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
 
     fn observe(&mut self, observation: &RuntimeObservation) -> Result<()> {
         match observation {
+            RuntimeObservation::AnalyzedSource { .. }
+            | RuntimeObservation::AnalysisComplete
+            | RuntimeObservation::CompilationComplete => Ok(()),
             RuntimeObservation::AnonymousFile { opened } => self
                 .overlay
                 .remember_descriptor(*opened, RuntimeOverlay::unnamed_file(*opened)),

@@ -1278,7 +1278,12 @@ impl Receipt {
             .shared
             .lock()
             .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
-        data.source.marker(pid, args[1], &path)
+        let observation = data.source.marker(pid, args[1], &path)?;
+        drop(data);
+        if let Some(observation) = observation {
+            self.record(observation)?;
+        }
+        Ok(())
     }
 
     fn source_access(
@@ -1676,6 +1681,13 @@ impl Receipt {
             );
             return Ok(());
         };
+        if !self.compiler_exec {
+            self.shared
+                .lock()
+                .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?
+                .source
+                .bind_primary(pid);
+        }
         self.compiler_exec = true;
         let selection = pending
             .runtime

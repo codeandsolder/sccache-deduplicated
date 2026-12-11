@@ -136,6 +136,12 @@ pub enum MutationKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RuntimeObservation {
+    /// Successfully loaded local source in the compiler's analysis inventory.
+    AnalyzedSource { path: ObservedPath },
+    /// The compiler finished emitting its analysis inventory.
+    AnalysisComplete,
+    /// The compiler returned success after completing code generation/linking.
+    CompilationComplete,
     /// A file created without a pathname by a kernel file constructor.
     AnonymousFile { opened: u64 },
     Lookup {
@@ -222,10 +228,76 @@ impl RuntimeReceipt {
                     RuntimeObservation::Lookup {
                         source_access: Some(_),
                         ..
-                    }
+                    } | RuntimeObservation::AnalyzedSource { .. }
+                        | RuntimeObservation::AnalysisComplete
+                        | RuntimeObservation::CompilationComplete
                 )),
             "unqualified compiler source provenance"
         );
+        Ok(())
+    }
+
+    /// Completed source inventory, if the admitted compiler finished both
+    /// analysis and compilation. An early receipt may carry an unfinished
+    /// inventory, but it must never authorize incremental work products.
+    #[must_use = "an absent inventory is not proof of compiler ownership"]
+    pub fn analyzed_sources(&self) -> Option<std::collections::BTreeSet<&ObservedPath>> {
+        self.observations
+            .iter()
+            .any(|entry| matches!(entry, RuntimeObservation::CompilationComplete))
+            .then(|| {
+                self.observations
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        RuntimeObservation::AnalyzedSource { path } => Some(path),
+                        _ => None,
+                    })
+                    .collect()
+            })
+    }
+
+    fn validate_analysis_inventory(&self) -> Result<()> {
+        use std::collections::BTreeSet;
+        let mut loaded = BTreeSet::new();
+        let mut analyzed = BTreeSet::new();
+        let mut analysis_complete = false;
+        let mut compilation_complete = false;
+        for entry in &self.observations {
+            match entry {
+                RuntimeObservation::Lookup {
+                    path,
+                    kind: LookupKind::Open { .. },
+                    source_access:
+                        Some(
+                            source_protocol::SourceAccess::Text
+                            | source_protocol::SourceAccess::Binary,
+                        ),
+                    outcome: LookupOutcome::Success { .. },
+                    ..
+                } => {
+                    loaded.insert(path);
+                }
+                RuntimeObservation::AnalyzedSource { path } => {
+                    path.validate()?;
+                    ensure!(
+                        !analysis_complete && loaded.contains(path) && analyzed.insert(path),
+                        "invalid analyzed source"
+                    );
+                }
+                RuntimeObservation::AnalysisComplete => {
+                    ensure!(!analysis_complete, "duplicate analysis completion");
+                    analysis_complete = true;
+                }
+                RuntimeObservation::CompilationComplete => {
+                    ensure!(
+                        analysis_complete && !compilation_complete,
+                        "invalid compilation completion"
+                    );
+                    compilation_complete = true;
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -251,6 +323,7 @@ impl RuntimeReceipt {
     /// lookup results or malformed mutation operands.
     pub fn validate(&self) -> Result<()> {
         self.validate_private_mounts()?;
+        self.validate_analysis_inventory()?;
         ensure!(
             self.incremental_guard.is_none()
                 || self
@@ -263,6 +336,9 @@ impl RuntimeReceipt {
         let mut descriptors = std::collections::BTreeSet::new();
         for observation in &self.observations {
             match observation {
+                RuntimeObservation::AnalyzedSource { .. }
+                | RuntimeObservation::AnalysisComplete
+                | RuntimeObservation::CompilationComplete => {}
                 RuntimeObservation::AnonymousFile { opened } => ensure!(
                     descriptors.insert(*opened),
                     "duplicate observed open identity"

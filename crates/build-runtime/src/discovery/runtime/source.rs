@@ -2,8 +2,11 @@
 use crate::{
     BuildPath,
     runtime_receipt::{
-        LookupKind,
-        source_protocol::{END_SOURCE_ACCESS, SourceAccess},
+        LookupKind, ObservedPath, RuntimeObservation,
+        source_protocol::{
+            ANALYSIS_COMPLETE, ANALYZED_SOURCE, COMPILATION_COMPLETE, END_SOURCE_ACCESS,
+            SourceAccess,
+        },
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -18,6 +21,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct SourceScopes {
     driver: Option<BuildPath>,
+    primary: Option<Pid>,
     active: BTreeMap<Pid, (PathBuf, SourceAccess)>,
 }
 
@@ -31,11 +35,27 @@ impl SourceScopes {
         Ok(())
     }
 
+    pub(super) fn bind_primary(&mut self, pid: Pid) {
+        if self.driver.is_some() && self.primary.is_none() {
+            self.primary = Some(pid);
+        }
+    }
+
     pub(super) fn qualified(&self, pid: Pid, ip: u64) -> Result<bool> {
         let Some(driver) = &self.driver else {
             return Ok(false);
         };
         let proc = PathBuf::from(format!("/proc/{pid}"));
+        let status = fs::read_to_string(proc.join("status"))?;
+        let tgid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Tgid:"))
+            .context("missing task thread group")?
+            .trim()
+            .parse::<i32>()?;
+        if self.primary != Some(Pid::from_raw(tgid)) {
+            return Ok(false);
+        }
         let admitted = proc
             .join("root")
             .join(std::ffi::OsStr::from_bytes(&driver.as_bytes()[1..]));
@@ -53,13 +73,41 @@ impl SourceScopes {
             .any(|line| mapping_contains(line, ip, &actual)))
     }
 
-    pub(super) fn marker(&mut self, pid: Pid, operation: u64, path: &[u8]) -> Result<()> {
+    pub(super) fn marker(
+        &mut self,
+        pid: Pid,
+        operation: u64,
+        path: &[u8],
+    ) -> Result<Option<RuntimeObservation>> {
+        if matches!(
+            operation,
+            ANALYZED_SOURCE | ANALYSIS_COMPLETE | COMPILATION_COMPLETE
+        ) {
+            ensure!(
+                !self.active.contains_key(&pid),
+                "analysis marker inside source scope"
+            );
+            return Ok(Some(match operation {
+                ANALYZED_SOURCE => RuntimeObservation::AnalyzedSource {
+                    path: ObservedPath::new(path.to_vec())?,
+                },
+                ANALYSIS_COMPLETE | COMPILATION_COMPLETE => {
+                    ensure!(path.is_empty(), "unexpected completion marker operand");
+                    if operation == ANALYSIS_COMPLETE {
+                        RuntimeObservation::AnalysisComplete
+                    } else {
+                        RuntimeObservation::CompilationComplete
+                    }
+                }
+                _ => unreachable!(),
+            }));
+        }
         if operation == END_SOURCE_ACCESS {
             ensure!(
                 path.is_empty() && self.active.remove(&pid).is_some(),
                 "unpaired source scope end"
             );
-            return Ok(());
+            return Ok(None);
         }
         let access = SourceAccess::decode(operation).context("unknown compiler source access")?;
         ensure!(
@@ -77,7 +125,7 @@ impl SourceScopes {
             "nested compiler source scope"
         );
         self.active.insert(pid, (path, access));
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn access(&self, pid: Pid, path: &Path, kind: &LookupKind) -> Option<SourceAccess> {
