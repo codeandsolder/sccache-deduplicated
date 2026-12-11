@@ -37,6 +37,12 @@ distinguish different compiler implementations and dependencies.
 
 ## Inputs and result identity
 
+For qualified modern rustc library/metadata invocations without opaque compiler
+code or native linking, caller job limits are validated during dependency
+discovery but worker execution uses its own default scheduling. Both the
+semantic key and runtime receipt therefore describe the same invocation.
+Codegen partitioning and opaque or linker scheduling options remain inputs.
+
 - The compiler's dependency information declares selected source and binary
   inputs. Explicit extern paths and name-only extern search operands retain
   their distinct meanings. Unselected files in dependency search directories

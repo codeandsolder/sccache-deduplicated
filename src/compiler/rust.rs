@@ -4752,21 +4752,26 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let _ = artifacts;
 
-        // rustc's worker scheduling controls are not frontend result inputs.
-        // Keep the actual argv (including linker job limits) unchanged and
-        // let the independently captured linker action retain its own identity.
+        // Scheduling controls for qualified ordinary rustc invocations are
+        // worker policy, not result inputs. The dependency pass validated the
+        // original arguments; lower them before both hashing and execution so
+        // runtime receipts bind the same actual declaration. Keep the original
+        // controls for opaque compiler code and native linker invocations.
         let normalize_jobs = native_discovery
             && !opaque
             && !is_clippy_driver(&self.executable)
             && !self.parsed_args.exact_outputs
+            && self.parsed_args.link_mode == RustLinkMode::None
             && super::rust_key_arguments::parallel_frontend_qualified(&self.version);
+        if normalize_jobs {
+            effective_arguments.retain(|argument| !execution_parallelism_argument(argument));
+        }
         let hash_os_string_arguments = effective_arguments
             .iter()
             .filter(|argument| {
                 self.parsed_args.link_mode != RustLinkMode::Split
                     || !native_link_only_argument(argument)
             })
-            .filter(|argument| !normalize_jobs || !execution_parallelism_argument(argument))
             .map(|argument| {
                 let mut argument = argument.clone();
                 if let Some(paths) = &canonical_paths {
