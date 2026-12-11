@@ -1253,10 +1253,9 @@ fn resolve_attempt(
         let used_metadata = std::mem::take(&mut capture.used_metadata);
         let used_topology = std::mem::take(&mut capture.used_topology);
         drop(capture);
-        let mount_layout = (receipt.observes_mount_crossing()
-            || retained.is_some_and(|prior| prior.proof.replay.receipt.observes_mount_crossing()))
-        .then(|| namespace.mount_layout_identity())
-        .transpose()?;
+        // statx (including descriptor-only queries) can expose mount
+        // identity regardless of whether a pathname crossed a boundary.
+        let mount_layout = Some(namespace.mount_layout_identity()?);
         for path in &response_entries {
             root.entries.remove(path);
         }

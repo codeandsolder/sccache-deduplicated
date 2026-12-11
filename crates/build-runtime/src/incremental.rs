@@ -398,7 +398,7 @@ impl ExecutionSpec {
             ),
         )?);
         let disambiguator = ContentId(typed_digest(
-            b"sccache-rust-incremental-disambiguator-v3\0",
+            b"sccache-rust-incremental-disambiguator-v4\0",
             &(
                 toolchain.tree,
                 stable.metadata,
