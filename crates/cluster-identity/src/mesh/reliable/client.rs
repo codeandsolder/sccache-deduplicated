@@ -28,13 +28,22 @@ const MAX_HEDGES: usize = 8;
 const RETRY_MIN: Duration = Duration::from_millis(25);
 const RETRY_MAX: Duration = Duration::from_millis(250);
 type Principal = (PeerId, Role);
+type ConnectivityOwner = Arc<dyn Send + Sync>;
+
+struct Disposition {
+    accepted: bool,
+    // Preserve the caller's actual path-maintenance lifetime after the
+    // foreground exchange returns or is cancelled. Different callers can
+    // own different path maintainers for this authenticated principal.
+    _connectivity: Option<ConnectivityOwner>,
+}
 
 struct SendWindow {
     next: u64,
     active: BTreeSet<u64>,
     users: usize,
     touched: Instant,
-    released: BTreeMap<u64, bool>,
+    released: BTreeMap<u64, Disposition>,
     floor: u64,
     invalid: bool,
 }
@@ -46,6 +55,11 @@ impl SendWindow {
                 .first_key_value()
                 .map_or(self.next, |(&number, _)| number),
         );
+    }
+
+    fn invalidate(&mut self) -> BTreeMap<u64, Disposition> {
+        self.invalid = true;
+        std::mem::take(&mut self.released)
     }
 }
 
@@ -79,34 +93,30 @@ impl SenderSession {
     // Idle retirement and acquiring a session for a new call must be
     // serialized. In particular OPEN and waiting for window capacity are
     // already users even though they have not allocated a sequence yet.
-    fn keep_alive(window: &mut SendWindow) -> bool {
-        if window.invalid {
-            return false;
-        }
-        if window.users != 0
-            || !window.active.is_empty()
-            || window.touched.elapsed() < idle_lifetime() / 2
-        {
-            return true;
-        }
-        window.invalid = true;
-        window.released.clear();
-        false
+    fn keep_alive(window: &SendWindow) -> bool {
+        !window.invalid
+            && (window.users != 0
+                || !window.active.is_empty()
+                || window.touched.elapsed() < idle_lifetime() / 2)
+    }
+
+    fn expire_idle(&self) -> Option<BTreeMap<u64, Disposition>> {
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        (!Self::keep_alive(&window)).then(|| window.invalidate())
     }
 
     fn alive(&self) -> bool {
-        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::keep_alive(&mut window)
+        self.expire_idle().is_none()
     }
 
-    fn acquire(self: &Arc<Self>) -> Option<SessionUse> {
+    fn acquire(self: &Arc<Self>) -> std::result::Result<SessionUse, BTreeMap<u64, Disposition>> {
         let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        if !Self::keep_alive(&mut window) {
-            return None;
+        if !Self::keep_alive(&window) {
+            return Err(window.invalidate());
         }
         window.users += 1;
         drop(window);
-        Some(SessionUse(Arc::clone(self)))
+        Ok(SessionUse(Arc::clone(self)))
     }
 
     fn allocate(&self) -> Result<Option<u64>> {
@@ -125,13 +135,20 @@ impl SenderSession {
         Ok(Some(number))
     }
 
-    fn release(&self, number: u64, accepted: bool) {
+    fn release(&self, number: u64, accepted: bool, mut connectivity: Option<ConnectivityOwner>) {
         let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
         if window.active.remove(&number) && !window.invalid {
-            window.released.insert(number, accepted);
+            window.released.insert(
+                number,
+                Disposition {
+                    accepted,
+                    _connectivity: connectivity.take(),
+                },
+            );
         }
         window.touched = Instant::now();
         drop(window);
+        drop(connectivity);
         self.changes.send_replace(());
     }
 
@@ -146,10 +163,10 @@ impl SenderSession {
             accepted: [0; 4],
             cancelled: [0; 4],
         };
-        for (&number, &accepted) in &window.released {
+        for (&number, disposition) in &window.released {
             let offset = number - window.floor;
             let word = usize::try_from(offset / 64).ok()?;
-            let bitmap = if accepted {
+            let bitmap = if disposition.accepted {
                 &mut batch.accepted
             } else {
                 &mut batch.cancelled
@@ -162,19 +179,23 @@ impl SenderSession {
 
     fn acknowledged(&self, batch: &Retirement) {
         let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        for (number, _) in batch.numbers() {
-            window.released.remove(&number);
-        }
+        let retired = batch
+            .numbers()
+            .filter_map(|(number, _)| window.released.remove(&number))
+            .collect::<Vec<_>>();
         window.advance();
         drop(window);
+        // Path owners may own tasks or other application resources.
+        // Never destroy them under the send-window lock.
+        drop(retired);
         self.changes.send_replace(());
     }
 
     fn invalidate(&self) {
         let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        window.invalid = true;
-        window.released.clear();
+        let released = window.invalidate();
         drop(window);
+        drop(released);
         self.changes.send_replace(());
     }
 
@@ -197,7 +218,11 @@ impl SenderSession {
         }
     }
 
-    async fn reserve(self: &Arc<Self>, receiver: Session) -> Result<Call> {
+    async fn reserve(
+        self: &Arc<Self>,
+        receiver: Session,
+        connectivity: Option<ConnectivityOwner>,
+    ) -> Result<Call> {
         let mut changes = self.changes.subscribe();
         loop {
             if let Some(number) = self.allocate()? {
@@ -206,6 +231,7 @@ impl SenderSession {
                     receiver,
                     number,
                     accepted: false,
+                    connectivity,
                 });
             }
             changes.changed().await?;
@@ -247,6 +273,9 @@ async fn retire_completed(
                 break;
             };
             let Ok(body) = encode(&batch) else {
+                if let Some(current) = session.upgrade() {
+                    current.invalidate();
+                }
                 break;
             };
             let result = tokio::time::timeout(
@@ -293,6 +322,7 @@ struct Call {
     receiver: Session,
     number: u64,
     accepted: bool,
+    connectivity: Option<ConnectivityOwner>,
 }
 
 impl Call {
@@ -308,7 +338,8 @@ impl Drop for Call {
     fn drop(&mut self) {
         // Both normal acknowledgement and logical cancellation retire the
         // exact exchange. A shared event-driven worker batches these notices.
-        self.session.release(self.number, self.accepted);
+        self.session
+            .release(self.number, self.accepted, self.connectivity.take());
     }
 }
 
@@ -319,11 +350,27 @@ pub(super) struct Client {
 
 impl Client {
     fn session(&self, peer: Principal, lane: Lane) -> Result<SessionUse> {
+        // Retiring a sender can release application-owned connectivity.
+        // Destroy those owners only after releasing the session-map lock.
+        let mut retired = Vec::new();
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        sessions.retain(|_, session| session.alive());
-        if let Some(session) = sessions.get(&(peer, lane)).and_then(SenderSession::acquire) {
-            drop(sessions);
-            return Ok(session);
+        sessions.retain(|_, session| {
+            if let Some(released) = session.expire_idle() {
+                retired.push(released);
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(session) = sessions.get(&(peer, lane)) {
+            match session.acquire() {
+                Ok(acquired) => {
+                    drop(sessions);
+                    drop(retired);
+                    return Ok(acquired);
+                }
+                Err(released) => retired.push(released),
+            }
         }
         sessions.remove(&(peer, lane));
         ensure!(
@@ -333,9 +380,11 @@ impl Client {
         let session = Arc::new(SenderSession::new()?);
         let acquired = session
             .acquire()
+            .ok()
             .context("new reliable RPC session expired")?;
         sessions.insert((peer, lane), session);
         drop(sessions);
+        drop(retired);
         Ok(acquired)
     }
 
@@ -369,6 +418,9 @@ impl Mesh {
     /// Execute a registered logical unary operation. The same exchange can
     /// be hedged across or resumed on authenticated paths without a second
     /// execution. A receiver restart is not a new authorization to replay.
+    /// An optional connectivity owner keeps caller-provided path maintenance
+    /// alive until retirement is confirmed or the sender session expires.
+    /// Use None when path maintenance is independently process-owned.
     ///
     /// # Errors
     /// The caller's budget expired, the receiver lost the session, or the
@@ -376,12 +428,12 @@ impl Mesh {
     /// a new logical operation.
     pub async fn call_reliable(
         self: &Arc<Self>,
-        peer: PeerId,
-        role: Role,
+        peer: (PeerId, Role),
         lane: Lane,
         method: u16,
         body: Vec<u8>,
         timeout: Duration,
+        connectivity: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Vec<u8>> {
         let limit = match lane {
             Lane::Control => MAX_CONTROL_PAYLOAD,
@@ -393,7 +445,7 @@ impl Mesh {
         );
         tokio::time::timeout(
             timeout,
-            Box::pin(self.logical_call((peer, role), lane, method, body)),
+            Box::pin(self.logical_call(peer, lane, method, body, connectivity)),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "reliable RPC deadline expired"))?
@@ -405,6 +457,7 @@ impl Mesh {
         lane: Lane,
         method: u16,
         body: Vec<u8>,
+        connectivity: Option<ConnectivityOwner>,
     ) -> Result<Vec<u8>> {
         let transport_method = match lane {
             Lane::Control => INVOKE_CONTROL,
@@ -427,7 +480,7 @@ impl Mesh {
             })
             .await?;
         session.start_retirement(self, peer, receiver);
-        let mut call = session.reserve(receiver).await?;
+        let mut call = session.reserve(receiver, connectivity).await?;
         let request = Invoke {
             sequence: call.sequence(),
             method,

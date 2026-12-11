@@ -497,12 +497,12 @@ async fn logical_mutation_survives_loss_of_original_authenticated_path() -> Resu
         let mesh = Arc::clone(&a_mesh);
         async move {
             mesh.call_reliable(
-                peer,
-                Role::Node,
+                (peer, Role::Node),
                 Lane::Ordinary,
                 19,
                 vec![42],
                 Duration::from_secs(10),
+                None,
             )
             .await
         }
@@ -526,5 +526,107 @@ async fn logical_mutation_survives_loss_of_original_authenticated_path() -> Resu
         [42]
     );
     assert_eq!(count.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_logical_call_reconnects_to_retire_without_a_foreground_owner() -> Result<()> {
+    use crate::mesh::{Lane, ReliablePolicy};
+    use tokio::sync::Notify;
+
+    struct SignalOnDrop(Arc<Notify>);
+    impl Drop for SignalOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    struct MaintainPath {
+        task: tokio::task::JoinHandle<()>,
+        _released: SignalOnDrop,
+    }
+    impl Drop for MaintainPath {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Node)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Node)?;
+    let primary = Endpoint::start(&b).await?;
+    let secondary = Endpoint::start_at(&b, "127.0.0.2:0").await?;
+    let a_mesh = a.mesh()?;
+    let b_mesh = b.mesh()?;
+    let peer = b.id()?;
+    let entered = Arc::new(Notify::new());
+    let cancelled = Arc::new(Notify::new());
+    let _operation = b_mesh.register_reliable(
+        19,
+        ReliablePolicy {
+            lane: Lane::Control,
+            timeout: Duration::from_secs(30),
+            max_request: 16,
+            max_reply: 16,
+        },
+        {
+            let entered = Arc::clone(&entered);
+            let cancelled = Arc::clone(&cancelled);
+            move |_, _| {
+                let entered = Arc::clone(&entered);
+                let cancelled = Arc::clone(&cancelled);
+                async move {
+                    let _pending = SignalOnDrop(cancelled);
+                    entered.notify_one();
+                    std::future::pending::<Result<Vec<u8>>>().await
+                }
+            }
+        },
+    )?;
+    let first = ClusterHttpClient::new(&a, peer, Role::Node, primary.address)?
+        .mesh_link()
+        .await?;
+    let permit_dial = Arc::new(Notify::new());
+    let retired = Arc::new(Notify::new());
+    let alternate = ClusterHttpClient::new(&a, peer, Role::Node, secondary.address)?;
+    let (connected, connection) = oneshot::channel();
+    let paths = Arc::new(MaintainPath {
+        task: tokio::spawn({
+            let permit_dial = Arc::clone(&permit_dial);
+            async move {
+                permit_dial.notified().await;
+                let _ = connected.send(alternate.mesh_link().await);
+            }
+        }),
+        _released: SignalOnDrop(Arc::clone(&retired)),
+    });
+    let call = tokio::spawn({
+        let mesh = Arc::clone(&a_mesh);
+        async move {
+            mesh.call_reliable(
+                (peer, Role::Node),
+                Lane::Control,
+                19,
+                Vec::new(),
+                Duration::from_secs(30),
+                Some(paths),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified()).await?;
+    drop(primary);
+    tokio::time::timeout(Duration::from_secs(5), first.disconnected()).await?;
+    call.abort();
+    assert!(call.await.is_err_and(|error| error.is_cancelled()));
+    // There is no foreground request left to own connectivity. The exact
+    // pending cancellation must own the later connection until confirmed.
+    permit_dial.notify_one();
+    let surviving = tokio::time::timeout(Duration::from_secs(5), connection).await???;
+    tokio::time::timeout(Duration::from_secs(5), cancelled.notified()).await?;
+    tokio::time::timeout(Duration::from_secs(5), retired.notified()).await?;
+    assert!(!surviving.closed());
     Ok(())
 }

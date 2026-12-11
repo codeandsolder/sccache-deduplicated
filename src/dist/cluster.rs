@@ -654,14 +654,14 @@ impl ClusterRoutes {
         timeout: Duration,
     ) -> Result<Vec<u8>> {
         let mesh = (self.current)()?.mesh()?;
-        let _demand = self.demand(peer, role, hints)?;
+        let demand = self.demand(peer, role, hints)?;
         mesh.call_reliable(
-            peer,
-            role,
+            (peer, role),
             sccache_cluster_identity::mesh::Lane::Control,
             method,
             body,
             timeout,
+            Some(demand),
         )
         .await
     }
