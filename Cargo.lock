@@ -1468,7 +1468,7 @@ dependencies = [
 [[package]]
 name = "http2"
 version = "0.5.20"
-source = "git+https://github.com/codeandsolder/cargo-patches.git?tag=wreq-transport-v0.0.2#f7f3160031fa6ddb6cd8eb586259c8640235bd63"
+source = "git+https://github.com/codeandsolder/cargo-patches.git?tag=wreq-transport-v0.0.3#5f095ea426e2bf79653319e53dc251afe7efbb4a"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2207,7 +2207,7 @@ dependencies = [
 [[package]]
 name = "lurkmoar"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=441f96e3324ddc7accf7666fa1473877c7697b51#441f96e3324ddc7accf7666fa1473877c7697b51"
+source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=bffd44ef228c6256876dc840ef34f2f3ff647227#bffd44ef228c6256876dc840ef34f2f3ff647227"
 dependencies = [
  "bytes",
  "flate2",
@@ -2333,7 +2333,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "netty"
 version = "0.2.5"
-source = "git+https://github.com/codeandsolder/cargo-patches.git?tag=wreq-transport-v0.0.2#f7f3160031fa6ddb6cd8eb586259c8640235bd63"
+source = "git+https://github.com/codeandsolder/cargo-patches.git?tag=wreq-transport-v0.0.3#5f095ea426e2bf79653319e53dc251afe7efbb4a"
 dependencies = [
  "bytes",
  "futures-channel",
@@ -3936,7 +3936,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4775,7 +4775,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "wreq"
 version = "0.16.1"
-source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=9d2dba62870c4e4372056f4f6d0c18d7ac0a7fee#9d2dba62870c4e4372056f4f6d0c18d7ac0a7fee"
+source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=7819f86be9e005882a7469fac21414fddda2efc1#7819f86be9e005882a7469fac21414fddda2efc1"
 dependencies = [
  "base64 0.23.1",
  "btls",
