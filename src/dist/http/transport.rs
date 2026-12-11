@@ -6,6 +6,44 @@ use crate::errors::{Context, Result};
 #[cfg(any(feature = "dist-server", test))]
 use std::time::Duration;
 
+/// Server-side phases of a peer-content header response. Durations use
+/// nanoseconds measured by the serving process, never synchronized clocks.
+#[derive(Clone, Copy, Default)]
+pub struct PeerServiceTiming {
+    pub body: u64,
+    pub queue: u64,
+    pub handler: u64,
+}
+
+impl PeerServiceTiming {
+    const HEADER: &str = "x-sccache-peer-service-ns";
+
+    #[cfg(feature = "dist-server")]
+    pub(crate) fn write(self, headers: &mut http::HeaderMap) {
+        if let Ok(value) =
+            http::HeaderValue::from_str(&format!("{},{},{}", self.body, self.queue, self.handler))
+        {
+            headers.insert(Self::HEADER, value);
+        }
+    }
+
+    pub(crate) fn read(headers: &http::HeaderMap) -> Option<Self> {
+        let mut values = headers.get(Self::HEADER)?.to_str().ok()?.split(',');
+        let timing = Self {
+            body: values.next()?.parse().ok()?,
+            queue: values.next()?.parse().ok()?,
+            handler: values.next()?.parse().ok()?,
+        };
+        values.next().is_none().then_some(timing)
+    }
+
+    pub(crate) const fn add(&mut self, other: Self) {
+        self.body = self.body.saturating_add(other.body);
+        self.queue = self.queue.saturating_add(other.queue);
+        self.handler = self.handler.saturating_add(other.handler);
+    }
+}
+
 /// Maximum encoded control-plane response size.
 pub const CONTROL_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const ERROR_RESPONSE_LIMIT: usize = 64 * 1024;
@@ -163,6 +201,41 @@ async fn send<T: serde::de::DeserializeOwned>(req: wreq::RequestBuilder) -> Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn peer_service_timing_rejects_incomplete_or_malformed_headers() -> Result<()> {
+        let mut headers = http::HeaderMap::new();
+        assert!(PeerServiceTiming::read(&headers).is_none());
+        for malformed in ["", "1,2", "1,2,3,4", "1,-2,3", "1,2,18446744073709551616"] {
+            headers.insert(
+                PeerServiceTiming::HEADER,
+                http::HeaderValue::from_str(malformed)?,
+            );
+            assert!(PeerServiceTiming::read(&headers).is_none());
+        }
+        headers.insert(
+            PeerServiceTiming::HEADER,
+            http::HeaderValue::from_static("10,20,30"),
+        );
+        let mut timing = PeerServiceTiming::read(&headers).context("missing service timing")?;
+        timing.add(PeerServiceTiming {
+            body: 7,
+            queue: 8,
+            handler: 9,
+        });
+        assert_eq!((timing.body, timing.queue, timing.handler), (17, 28, 39));
+        #[cfg(feature = "dist-server")]
+        {
+            timing.write(&mut headers);
+            assert_eq!(
+                headers
+                    .get(PeerServiceTiming::HEADER)
+                    .context("missing timing header")?,
+                "17,28,39"
+            );
+        }
+        Ok(())
+    }
+
     use super::*;
 
     #[cfg(any(feature = "dist-client", feature = "dist-server"))]

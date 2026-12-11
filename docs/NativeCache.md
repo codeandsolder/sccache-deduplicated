@@ -1961,7 +1961,9 @@ leaving worker capacity for independent content. The flight remains owned by
 the actual retrieval until verification completes, even if its initiating
 request is cancelled. Remote admission is bounded before queueing blocking
 jobs, so queued transfers cannot consume the worker reserved for completion
-of already retrieved content.
+of already retrieved content. Reference publication has independent bounded
+authorization capacity; a saturated cold-read lane cannot delay publication
+of an already retained artifact.
 The daemon coalesces verified exact-content retrievals across independently
 authorized retention sessions, including overlapping IPC readers. The shared
 backing descriptor is held only by live transfers and consumers, not by an
