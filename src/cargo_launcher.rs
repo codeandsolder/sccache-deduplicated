@@ -528,13 +528,13 @@ impl ScratchLease {
 
 struct PreparedCommand {
     command: Command,
-    publication: Option<PathBuf>,
+    publication: Option<publication::Operation>,
 }
 
 impl PreparedCommand {
     fn execute(mut self, scratch: Option<&ScratchLease>) -> Result<i32> {
-        if let Some(root) = self.publication {
-            return publication::execute(root, self.command);
+        if let Some(operation) = self.publication {
+            return operation.execute(self.command);
         }
         if let Some(scratch) = scratch {
             return execute_leased(scratch, self.command);

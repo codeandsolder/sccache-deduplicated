@@ -166,7 +166,7 @@ fn selector_value(arg: &OsStr) -> Option<(SelectorValue, Option<&OsStr>)> {
     let short = bytes.strip_prefix(b"-")?;
     let index = short
         .iter()
-        .position(|&byte| !matches!(byte, b'v' | b'q' | b'r'))?;
+        .position(|&byte| !matches!(byte, b'v' | b'q' | b'r' | b'n'))?;
     let flag = match short[index] {
         b'C' => SelectorValue::Directory,
         b'Z' => SelectorValue::Unstable,
@@ -211,6 +211,7 @@ struct Selectors {
     target_dir: Option<OsString>,
     target_span: Option<std::ops::Range<usize>>,
     no_run: bool,
+    dry_run: bool,
     reused_binaries: Option<PathBuf>,
     cargo_metadata: Option<PathBuf>,
     cli_config: bool,
@@ -232,6 +233,18 @@ impl Selectors {
             if arg == "--" {
                 selected.end = index;
                 break;
+            }
+            // The clean dry-run flag can occur inside a short cluster, but
+            // an option operand (including a -Z value) is not another flag.
+            if arg == "--dry-run"
+                || arg.as_bytes().strip_prefix(b"-").is_some_and(|short| {
+                    short
+                        .iter()
+                        .take_while(|&&byte| matches!(byte, b'v' | b'q' | b'r' | b'n'))
+                        .any(|&byte| byte == b'n')
+                })
+            {
+                selected.dry_run = true;
             }
             if let Some((flag, inline)) = selector_value(arg) {
                 let value = inline.or_else(|| remaining.next().map(|(_, arg)| arg.as_os_str()))?;
@@ -298,6 +311,7 @@ pub(super) struct DirectoryQueries {
     pub(super) target_dir: Option<OsString>,
     pub(super) end: usize,
     pub(super) cli_config: bool,
+    pub(super) dry_run: bool,
 }
 
 /// Nextest global options can precede its subcommand. Resolve the first
@@ -378,6 +392,7 @@ pub(super) fn directory_queries(args: &[OsString]) -> Result<Option<DirectoryQue
         target_dir: selected.target_dir,
         end: selected.end,
         cli_config: selected.cli_config,
+        dry_run: selected.dry_run,
     }))
 }
 
