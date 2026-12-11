@@ -1092,29 +1092,18 @@ impl Inner {
             Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.mode() & 0o222 != 0
-            || metadata.uid() != rustix::process::geteuid().as_raw()
-        {
-            return Ok(None);
-        }
-        let mut reader = match BlobReader::open_indexed(file, encoding, metadata.len(), size) {
-            Ok(reader) => reader,
-            // A malformed or truncated container needs verified replacement,
-            // not a transport retry. Preserve real OS and index errors.
-            Err(error) if blob_codec::is_invalid_blob_payload(&error) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        if !self.integrity.verify(
-            &self.db,
-            &mut reader,
+        let Some(reader) = integrity::open_stable_reader(
+            file,
             BlobRef { id, size },
             encoding,
-            crate::FileVersion::from(&metadata),
-        )? {
+            |reader, version| {
+                self.integrity
+                    .verify(&self.db, reader, BlobRef { id, size }, encoding, version)
+            },
+        )?
+        else {
             return Ok(None);
-        }
+        };
         // Batch new mature observations outside publication exclusion.
         self.checkpoint_integrity(false)?;
         Ok(Some((reader, encoding)))
