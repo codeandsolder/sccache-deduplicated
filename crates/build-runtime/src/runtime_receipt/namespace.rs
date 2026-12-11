@@ -362,9 +362,10 @@ impl<'a> ManifestNamespace<'a> {
         self.mounts
             .iter()
             .find(|(point, _)| path.within(point.as_bytes()))
-            .map_or((self.root.as_ref(), 0), |(point, tree)| {
-                (tree.as_ref(), point.as_bytes().len())
-            })
+            .map_or_else(
+                || (self.root.as_ref(), 0),
+                |(point, tree)| (tree.as_ref(), point.as_bytes().len()),
+            )
     }
 
     pub(super) fn object_at(&self, path: &BuildPath) -> Result<Option<ManifestObject<'_>>> {

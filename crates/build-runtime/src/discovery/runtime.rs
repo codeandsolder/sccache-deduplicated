@@ -1163,6 +1163,7 @@ impl ObservationSession {
         if let Some(live) = &mut data.live {
             live.extend_root(next)?;
         }
+        drop(data);
         Ok(())
     }
 
@@ -1241,7 +1242,7 @@ impl ObservationSession {
         let receipt = RuntimeReceipt {
             incremental_guard: None,
             observations: data.observations.into_iter().flatten().collect(),
-            private_mounts: data.private_mounts.clone(),
+            private_mounts: data.private_mounts,
         };
         receipt.validate()?;
         Ok(receipt)

@@ -131,7 +131,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         ))
     }
 
-    fn from_overlay(
+    const fn from_overlay(
         overlay: RuntimeOverlay<'a>,
         mount_points: BTreeSet<BuildPath>,
         caller: C,

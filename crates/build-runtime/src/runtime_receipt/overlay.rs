@@ -137,7 +137,7 @@ pub struct RuntimeNode {
 }
 
 /// The numbers visible to the compiler, never raw worker-local routing
-/// keys. The full 64-bit device value is encoded using Linux dev_t.
+/// keys. The full 64-bit device value is encoded using Linux `dev_t`.
 #[cfg(all(
     target_os = "linux",
     feature = "mapping",
@@ -158,7 +158,7 @@ pub(crate) struct LogicalIdentity {
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn digest_number(digest: blake3::Hasher) -> u64 {
+fn digest_number(digest: &blake3::Hasher) -> u64 {
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&digest.finalize().as_bytes()[..8]);
     u64::from_le_bytes(bytes)
@@ -286,7 +286,7 @@ impl<'a> RuntimeOverlay<'a> {
         Self::from_namespace(baseline.clone())
     }
 
-    fn from_namespace(baseline: ManifestNamespace<'a>) -> Self {
+    const fn from_namespace(baseline: ManifestNamespace<'a>) -> Self {
         Self {
             baseline,
             changes: Vec::new(),
@@ -395,7 +395,7 @@ impl<'a> RuntimeOverlay<'a> {
         } else {
             dev.update(b"anonymous");
         }
-        let device = digest_number(dev);
+        let device = digest_number(&dev);
         let mut ino = blake3::Hasher::new_derive_key("sccache logical filesystem inode v1");
         if let Some(generation) = generation {
             ino.update(b"allocated");
@@ -410,7 +410,7 @@ impl<'a> RuntimeOverlay<'a> {
         }
         Ok(Some(LogicalIdentity {
             device: device.max(1),
-            inode: digest_number(ino).max(2),
+            inode: digest_number(&ino).max(2),
         }))
     }
 
@@ -622,7 +622,7 @@ impl<'a> RuntimeOverlay<'a> {
     // Allocate only on successful creation, not on opens, descriptor
     // duplication, renames or hardlinks. An anonymous inode gets the same
     // generation discipline as a named inode, without using fd numbers.
-    fn allocate(&mut self, birth: Option<BuildPath>, kind: PathKind) -> RuntimeNode {
+    const fn allocate(&mut self, birth: Option<BuildPath>, kind: PathKind) -> RuntimeNode {
         let generation = self.next_allocation;
         self.next_allocation += 1;
         RuntimeNode {
