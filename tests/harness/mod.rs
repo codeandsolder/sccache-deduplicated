@@ -149,6 +149,9 @@ impl FixtureOrigin {
 }
 
 /// Prepare an isolated origin without starting it or taking a listener.
+///
+/// # Errors
+/// Missing cluster configuration, invalid node settings or fixture storage failure.
 #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
 pub fn prepare_origin_node(
     config: sccache::config::FileConfig,

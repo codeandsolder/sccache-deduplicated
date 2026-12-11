@@ -593,6 +593,25 @@ fn shared_command_fixture(
     Ok((declared, manifest_path, trace_path))
 }
 
+fn shared_origin_configuration(root: &Path, fleet: &Fleet) -> Result<(TcpListener, PathBuf)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut worker = native_worker_config(
+        root,
+        fleet.cluster.clone(),
+        listener.local_addr()?,
+        fleet.scheduler_url.clone(),
+        fleet.cache_url.clone(),
+        PLATFORM,
+        sccache::build_runtime::PackageTransferCost::default(),
+    );
+    worker.native_worker.execution_cores = Some(0);
+    worker.native_worker.execution = None;
+    worker.native_worker.package_import = None;
+    let worker_path = root.join("shared-worker.json");
+    fs::write(&worker_path, serde_json::to_vec(&worker)?)?;
+    Ok((listener, worker_path))
+}
+
 /// This explicit root test is run only in the disposable hosted CI lane.
 #[test]
 #[ignore = "requires sudo and Linux host namespace capabilities on a disposable CI runner"]
@@ -632,21 +651,7 @@ fn shared_daemon_credential_isolation() -> Result<()> {
     };
     let path = temporary.path().join("shared-distribution.json");
     fs::write(&path, serde_json::to_vec(&config)?)?;
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let mut worker = native_worker_config(
-        temporary.path(),
-        fleet.cluster.clone(),
-        listener.local_addr()?,
-        fleet.scheduler_url.clone(),
-        fleet.cache_url.clone(),
-        PLATFORM,
-        sccache::build_runtime::PackageTransferCost::default(),
-    );
-    worker.native_worker.execution_cores = Some(0);
-    worker.native_worker.execution = None;
-    worker.native_worker.package_import = None;
-    let worker_path = temporary.path().join("shared-worker.json");
-    fs::write(&worker_path, serde_json::to_vec(&worker)?)?;
+    let (listener, worker_path) = shared_origin_configuration(temporary.path(), &fleet)?;
     let mount = temporary.path().join("private-fuse");
     let backing = temporary.path().join("fuse-backing");
     let spool = temporary.path().join("fuse-spool");

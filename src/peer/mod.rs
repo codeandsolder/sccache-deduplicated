@@ -368,9 +368,7 @@ unsafe fn run(command: Command) -> Result<i32> {
         },
         // SAFETY: the startup contract transfers exclusive listener ownership.
         Command::Server(config, fds) => unsafe {
-            let activation = inherited_listeners(&fds)?;
-            sccache::util::prepare_foreground_service(&activation.raw_fds())?;
-            start_activated_worker(*config, activation)
+            start_activated_worker(*config, inherited_listeners(&fds)?)
         },
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
         // SAFETY: fresh executable startup transfers the inherited descriptors.
@@ -404,12 +402,16 @@ unsafe fn inherited_listeners(fds: &[i32]) -> Result<dist::http::activation::Lis
     unsafe { dist::http::activation::ListenerActivation::from_inherited_fds(fds) }
 }
 
-fn start_activated_worker(
+/// # Safety
+/// Called at executable startup with no other owned nonstandard descriptors.
+unsafe fn start_activated_worker(
     config: server_config::Config,
     activation: dist::http::activation::ListenerActivation,
 ) -> Result<i32> {
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: this entry point has the single-threaded startup contract.
+        unsafe { sccache::util::prepare_foreground_service(&activation.raw_fds()) }?;
         node::start_worker(config, activation)
     }
     #[cfg(not(target_os = "linux"))]
