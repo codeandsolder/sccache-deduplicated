@@ -1843,33 +1843,52 @@ selection use unique scratch leases rather than claiming the primary slot.
 No container-wide Cargo configuration forces unrelated builds into that
 slot. Different runtime sessions own disjoint mount namespaces and backing
 directories. An explicit `CARGO_BUILD_BUILD_DIR` is a caller-owned retention
-root: the launcher appends Cargo's `{workspace-path-hash}` template unless it
-already contains one. This isolates Cargo fingerprints and check artifacts
-between worktrees without partitioning the content-addressed compiler cache.
+root: the launcher resolves the effective directory through Cargo and scopes
+mutable state beneath `.sccache-retained/<final-target-path-hash>/{workspace-path-hash}`.
+The target hash uses the literal absolute final output coordinate, since Cargo
+can retain integration-test executables with embedded `CARGO_BIN_EXE` paths.
+Changing that coordinate must invalidate Cargo freshness even for the same
+workspace. This does not partition the content-addressed compiler cache.
 Explicit CLI build-directory overrides retain Cargo's precedence and are
-partitioned as well. The launcher asks the selected Cargo to resolve the
-effective root, including relative paths in CLI configuration files; it
-does not reinterpret those paths relative to its own working directory.
+scoped as well. Relative CLI configuration-file paths retain Cargo's own
+resolution semantics. The outer command selects its scoped directory via CLI;
+raw recursive Cargo inherits a separate workspace-partitioned nested tree.
 `sccache --cargo-all -- <cargo arguments>` retains materialized intermediates
-under the selected Cargo build or target directory, partitioned by workspace.
+under the selected Cargo build or target directory using the same scope.
 Arbitrary external subcommands inherit an explicitly selected root template
 and remain responsible for their own additional output configuration.
 
 Final target aliases are caller-owned mutable publication paths, not runtime
-inputs. For built-in `cargo run`, `cargo test` and `cargo bench` that
-execute their artifacts, the managed launcher selects a private final target
+inputs. For `cargo run`, `cargo test`, `cargo bench`, fresh Nextest run/bench, and
+Nextest archive creation, the managed launcher selects a private final target
 and keeps it alive until all execution descendants exit. The exclusive
 runtime uses a stable private final path even with caller-retained
 intermediates, preserving literal CARGO_BIN_EXE paths across sessions.
 Cargo itself still
 selects and invokes the configured runner; application/test arguments are
 unchanged. This prevents a different workspace from replacing a final
-executable while the runner is waiting to open it. An explicit retained
-build directory remains workspace-local compiler state, including test
-binaries, generated files and build-script outputs. The caller must not
+executable while the runner is waiting to open it. Execution leases own the complete intermediate transaction, including test
+binaries, generated files and build-script outputs, and reclaim it with the
+private final target. Even two exclusive runtimes with equal literal target
+paths must not share those mutable execution inputs. Stable runtime paths
+permit compiler CAS reuse without sharing mutable execution fingerprints. The caller must not
 concurrently mutate or clean the same retained workspace transaction.
-`build`, `test --no-run` and `bench --no-run` retain their publication
-semantics. For durable or hardware-qualified execution outside the invocation,
+`build`, `test --no-run`, `bench --no-run`, and compile-only Nextest
+commands retain publication semantics. Test harness paths reported by
+`--no-run` and Nextest list are durable even without an explicit retained
+root: the launcher uses the scoped configured build/target directory rather
+than a temporary lease. These intentionally exported inputs belong to the
+caller; use distinct publication targets for concurrently used inventories.
+Nextest archive creation publishes only the archive from a private transaction.
+
+For fresh Nextest runs, benchmarks, listings and archives, the runtime
+profile uses Nextest's own forwarded Cargo unit graph. Discovery does not
+execute tests or build scripts, and archive discovery queries the equivalent
+list operation without creating an archive. Nextest owns build scope and
+rerun selection; the same package inventory and immutable runtime
+requirement collector used by ordinary Cargo consumes that graph.
+Prebuilt Nextest runs use the caller's explicit runtime declarations.
+Nextest runs from prebuilt metadata or archives retain their explicitly supplied inputs. For durable or hardware-qualified execution outside the invocation,
 use an explicit destination bundle. Raw recursive stock Cargo and arbitrary
 external runners own their own target selection; do not share their mutable
 publication paths. A caller-selected final publication directory is also

@@ -1187,6 +1187,20 @@ pub unsafe fn daemonize(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()>
         Daemonize::new().start().context("failed to daemonize")?;
     }
 
+    // SAFETY: the caller guarantees the startup ownership contract.
+    unsafe { prepare_foreground_service(preserve_fds) }
+}
+
+/// Prepare a foreground service without detaching from its supervisor.
+///
+/// # Safety
+/// Same single-threaded startup and descriptor ownership contract as daemonize.
+/// # Errors
+/// Returns an error if inherited descriptor cleanup or signal setup fails.
+#[cfg(not(windows))]
+pub unsafe fn prepare_foreground_service(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()> {
+    use std::env;
+
     // SAFETY: startup owns the unpreserved descriptors by contract.
     unsafe { inherited_fds::close_inherited_fds(preserve_fds) }
         .context("failed to close inherited descriptors")?;

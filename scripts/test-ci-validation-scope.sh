@@ -31,7 +31,8 @@ assert_scope "$host" contrib/codeandsolder/fleet/update scripts/ci-linux-test-su
 assert_scope "$runtime" contrib/codeandsolder/runtime/Dockerfile.base
 assert_scope "$all" .github/workflows/ci.yml
 assert_scope "$all" .github/workflows/publish-ci-client.yml
-assert_scope "$all" scripts/ci-validation-scope.sh
+assert_scope "$all" scripts/ci-validation-base.sh scripts/ci-validation-scope.sh
+assert_scope "$all" .github/workflows/linux-tests.yml
 assert_scope "$all" .github/workflows/release-platform-validation.yml
 assert_scope "$all" scripts/ci-host-validation.sh
 assert_scope "$none" crates/scheduler-dashboard/src/lib.rs src/peer/native_dispatch.rs
@@ -56,4 +57,38 @@ git -C "$fixture" rm -q contrib/codeandsolder/runtime/Dockerfile.base
 git -C "$fixture" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm changed
 actual=$(git -C "$fixture" diff --name-only --no-renames -z HEAD^ HEAD -- | "$selector")
 [[ "$actual" == $'dependency=false\nhost=true\nruntime=true\nwindows=true' ]]
-printf 'CI validation scope contracts passed\n'
+# Reproduce the actual GitHub race: event base remains at the old main,
+# but the synthetic merge includes a later main commit and the same PR head.
+resolver="$PWD/scripts/ci-validation-base.sh"
+event_base=$(git -C "$fixture" rev-parse HEAD)
+git -C "$fixture" config user.name fixture
+git -C "$fixture" config user.email fixture@example.invalid
+git -C "$fixture" switch -qc pr
+printf 'pr change\n' > "$fixture/docs/pr.md"
+git -C "$fixture" add docs/pr.md
+git -C "$fixture" commit -qm pr
+pr_head=$(git -C "$fixture" rev-parse HEAD)
+git -C "$fixture" switch -qc synthetic-main "$event_base"
+mkdir -p "$fixture/contrib/codeandsolder/runtime"
+printf 'unrelated main change\n' > "$fixture/contrib/codeandsolder/runtime/Dockerfile.base"
+git -C "$fixture" add contrib
+git -C "$fixture" commit -qm main
+actual_base=$(git -C "$fixture" rev-parse HEAD)
+git -C "$fixture" merge --no-ff -qm synthetic-merge pr
+subject=$(git -C "$fixture" rev-parse HEAD)
+# Match the depth-two checkout used by the workflows, not a fully fetched
+# development repository that might accidentally hide missing parents.
+shallow="$fixture/shallow"
+git clone -q --depth 2 --branch synthetic-main "file://$fixture" "$shallow"
+resolved=$(cd "$shallow" && "$resolver" pull_request "$event_base" "$pr_head")
+[[ "$resolved" == "$actual_base" ]]
+actual=$(git -C "$shallow" diff --name-only --no-renames -z "$resolved" HEAD -- | "$selector")
+[[ "$actual" == "$none" ]]
+# A stale payload is acceptable; a different PR head or non-merge subject
+# is not. Push checks keep the exact predecessor supplied by the event.
+if (cd "$shallow" && "$resolver" pull_request "$event_base" "$actual_base"); then exit 1; fi
+if (cd "$shallow" && "$resolver" push "$event_base" "$pr_head"); then exit 1; fi
+[[ "$(cd "$shallow" && "$resolver" push "$event_base" "$subject")" == "$event_base" ]]
+git -C "$shallow" switch -q --detach "$pr_head"
+if (cd "$shallow" && "$resolver" pull_request "$event_base" "$pr_head"); then exit 1; fi
+printf 'CI validation scope and exact-base contracts passed\n'

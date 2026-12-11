@@ -128,14 +128,18 @@ ancestor-directory configuration to unrelated Cargo processes. An
 independent launcher that clears the inherited build-directory selection
 creates a separate unique lease, including inside the managed runtime.
 Concurrent runtimes own separate physical /tmp mounts; they do not share
-locks or files. Explicit caller-owned build directories are workspace
-partitioned. Managed built-in run, test and bench execution uses a private
+locks or files. Explicit caller-owned build directories are scoped by workspace and literal
+final target coordinate. Managed Cargo run/test/bench and fresh Nextest execution use a private
 final target for the lifetime of the invocation and its descendants; a
 different workspace cannot replace the final executable while a configured
 runner waits. Compile-only invocations (including --no-run) retain the
-selected final publication directory. Retained intermediates remain the
-caller's workspace-local transaction; avoid concurrent mutation or cleanup
-of that same transaction. External subcommands and raw recursive Cargo own
+selected final publication directory. Test harness exports and Nextest list
+retain their scoped build directory even when no explicit root was provided;
+the returned paths remain usable after the runtime exits. Nextest archive
+creation owns private inputs and publishes the archive. Prebuilt Nextest
+inputs retain their explicit locations. Execution leases also own and reclaim intermediate state;
+stable exclusive runtime paths permit compiler CAS reuse. Avoid concurrent
+mutation or cleanup of the same retained transaction. External subcommands and raw recursive Cargo own
 their additional target selection.
 The rootful build runtime is intended for trusted build work, not as a
 security boundary for untrusted code. It does not expose the Docker socket
