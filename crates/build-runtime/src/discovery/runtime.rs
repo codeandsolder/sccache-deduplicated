@@ -162,7 +162,7 @@ impl DirectoryCall {
         }
     }
 
-    fn prepare(&mut self, receipt: &Receipt<'_>, pid: Pid, path: &Path) -> Result<()> {
+    fn prepare(&mut self, receipt: &Receipt, pid: Pid, path: &Path) -> Result<()> {
         let path = BuildPath::new(path.as_os_str().as_bytes().to_vec())?;
         let mut data = receipt
             .shared
@@ -189,7 +189,7 @@ impl DirectoryCall {
 
     fn observe(
         self,
-        receipt: &Receipt<'_>,
+        receipt: &Receipt,
         pid: Pid,
         path: ObservedPath,
         result: i64,
@@ -532,7 +532,7 @@ fn process_aliases(pid: Pid) -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 fn topology_entry(
-    receipt: &Receipt<'_>,
+    receipt: &Receipt,
     root: &impl std::os::fd::AsFd,
     logical: &BuildPath,
 ) -> Result<Option<PathKind>> {
@@ -594,7 +594,7 @@ fn topology_entry(
 }
 
 fn kernel_entries(
-    receipt: &Receipt<'_>,
+    receipt: &Receipt,
     pid: Pid,
     path: &Path,
     kind: &LookupKind,
@@ -645,7 +645,7 @@ fn kernel_entries(
 }
 
 fn mutation_kernel_entries(
-    receipt: &Receipt<'_>,
+    receipt: &Receipt,
     pid: Pid,
     path: &Path,
     follow: bool,
@@ -706,7 +706,7 @@ fn descriptor_link_operand(
 }
 
 fn prepare_directory_call(
-    receipt: &Receipt<'_>,
+    receipt: &Receipt,
     pid: Pid,
     args: &SyscallArguments,
     path: &Result<Option<PathBuf>>,
@@ -763,12 +763,7 @@ fn descriptor_only(pid: Pid, operation: Operation, kind: &CallKind) -> bool {
     }
 }
 
-pub(super) fn pending(
-    receipt: &Receipt<'_>,
-    pid: Pid,
-    number: u64,
-    raw: [u64; 6],
-) -> Result<Pending> {
+pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -> Result<Pending> {
     let args = SyscallArguments(raw);
     let number = libc::c_long::try_from(number)?;
     let (operation, mut path, flags, mut kind) = Operation::decode(number.cast_unsigned(), raw)
@@ -950,7 +945,7 @@ fn blocking_type(file: &File, flags: u64) -> Result<bool> {
 }
 
 fn blocking_path(
-    receipt: &Receipt<'_>,
+    receipt: &Receipt,
     root: &impl std::os::fd::AsFd,
     path: &Path,
     call: &Call,
@@ -984,7 +979,7 @@ fn blocking_path(
 
 /// A potentially blocking IPC open must not prevent a sibling from
 /// opening its other end. Ordinary named file operations remain ordered.
-fn blocking_open(receipt: &Receipt<'_>, pid: Pid, pending: &Pending) -> Result<OpenBlocking> {
+fn blocking_open(receipt: &Receipt, pid: Pid, pending: &Pending) -> Result<OpenBlocking> {
     let Some(flags) = pending.flags.as_ref().ok().copied().flatten() else {
         return Ok(OpenBlocking::No);
     };
@@ -1873,7 +1868,7 @@ pub fn filter_file(private: &Path) -> Result<File> {
 fn observe_on_tracer(
     mut command: Command,
     monitor: &QueryMonitor,
-    session: &ObservationSession<'_>,
+    session: &ObservationSession,
 ) -> Result<ExitStatus> {
     let receipt = Receipt::new(session);
     // SAFETY: only PTRACE_TRACEME is called before launcher exec. The
@@ -1914,7 +1909,7 @@ fn observe_on_tracer(
 /// Setup, tracing, incomplete receipt, cancellation, or receipt budget failure.
 pub fn observe_command(
     command: Command,
-    session: &ObservationSession<'_>,
+    session: &ObservationSession,
     check: &mut Checkpoint<'_>,
 ) -> Result<ExitStatus> {
     check()?;
