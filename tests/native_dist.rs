@@ -6853,7 +6853,13 @@ fn native_script_driver_retains_interpreter_and_wrapper_environment(
     let driver = cwd.join("script-gcc");
     fs::write(
         &driver,
-        b"#!/bin/sh\nexec /usr/bin/gcc \"-DWRAPPER_SELECTED=$WRAPPER_VALUE\" \"-DASSEMBLER_SELECTED=$AS\" \"$@\"\n",
+        br#"#!/bin/sh
+# This wrapper owns only compilation, not a linker target query.
+for arg in "$@"; do
+    if [ "$arg" = "-dumpmachine" ]; then exit 71; fi
+done
+exec /usr/bin/gcc "-DWRAPPER_SELECTED=$WRAPPER_VALUE" "-DASSEMBLER_SELECTED=$AS" "$@"
+"#,
     )?;
     fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
     fs::write(
