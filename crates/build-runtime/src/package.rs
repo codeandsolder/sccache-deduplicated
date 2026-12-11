@@ -195,7 +195,7 @@ pub fn validate_upstream_name(name: &str) -> Result<()> {
 
 /// Verified archive provenance and its normalized content tree. This is
 /// transport metadata, not a declaration of any installed filesystem.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PackageReceipt {
     pub source: PackageSource,
     pub tree: crate::TreeId,

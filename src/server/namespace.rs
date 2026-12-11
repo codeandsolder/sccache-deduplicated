@@ -217,7 +217,7 @@ impl NativeTransfer {
                         return Ok::<_, anyhow::Error>(None);
                     };
                     let mut file = tempfile::tempfile()?;
-                    sccache_binary_codec::encoding().encode_into(&mut file, &package)?;
+                    sccache_binary_codec::encoding().encode_into(&mut file, package.as_ref())?;
                     file.rewind()?;
                     Ok(Some(file))
                 })
@@ -229,6 +229,26 @@ impl NativeTransfer {
                 if size != 0 {
                     self.intermediate_read = Some(IntermediateRead::new(file, size, None));
                 }
+                Ok(TransferReply::ReadStarted(Some(size)))
+            }
+            TransferRequest::IntermediatePackageReceipt { session, receipt } => {
+                use std::io::Seek;
+                ensure!(
+                    self.intermediate_read.is_none(),
+                    "intermediate read already active"
+                );
+                let group = self.client.intermediate(uid, session)?;
+                let package = group.retained_package(receipt)?;
+                let file = tokio::task::spawn_blocking(move || {
+                    let mut file = tempfile::tempfile()?;
+                    sccache_binary_codec::encoding().encode_into(&mut file, package.as_ref())?;
+                    file.rewind()?;
+                    Ok::<_, anyhow::Error>(file)
+                })
+                .await??;
+                let size = file.metadata()?.len();
+                ensure!(size > 0, "empty retained package metadata");
+                self.intermediate_read = Some(IntermediateRead::new(file, size, None));
                 Ok(TransferReply::ReadStarted(Some(size)))
             }
             TransferRequest::IntermediateChunk => {

@@ -62,6 +62,8 @@ mod crate_types;
 mod input_evidence;
 mod input_roles;
 mod operands;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod planned;
 use input_roles::{
     RustInputRoles, extern_bindings, extern_operands, hash_rust_extern_bindings,
     split_link_coordinate_identity,
@@ -242,6 +244,8 @@ struct RustDelivery {
 /// A struct on which to hang a `Compilation` impl.
 #[derive(Debug, Clone)]
 pub struct RustCompilation {
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    planned: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     incremental: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -732,6 +736,80 @@ fn dep_info_rules(dep_info: &str) -> Result<DepInfoRules<'_>> {
         targets,
         records,
     })
+}
+
+/// Deliver the dependency records emitted by the actual worker. Only
+/// filesystem coordinates change; observed environment values are data.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn relocate_planned_dep_info(
+    text: &str,
+    plan: &crate::build_runtime::CompilerPlanRequest,
+    transformer: &dist::PathTransformer,
+    omit_dep_target: bool,
+) -> Result<String> {
+    let rules = dep_info_rules(text)?;
+    let relocate = |spelling: &str| -> Result<String> {
+        let path = decode_make_prerequisite(spelling);
+        if Path::new(&path).is_absolute() {
+            Ok(transformer
+                .to_local(&path)?
+                .to_str()
+                .context("non-UTF8 dep-info path")?
+                .replace(' ', "\\ "))
+        } else {
+            Ok(spelling.to_owned())
+        }
+    };
+    let prerequisites = rules
+        .prerequisites
+        .iter()
+        .map(|name| relocate(name))
+        .collect::<Result<Vec<_>>>()?;
+    let joined = prerequisites.join(" ");
+    let mut result = String::new();
+    for target in plan
+        .dep_info
+        .iter()
+        .filter(|_| !omit_dep_target)
+        .chain(plan.outputs.iter())
+    {
+        result.push_str(
+            target
+                .as_path()
+                .to_str()
+                .context("non-UTF8 dep-info output")?,
+        );
+        result.push_str(": ");
+        result.push_str(&joined);
+        result.push_str("\n\n");
+    }
+    for path in prerequisites {
+        result.push_str(&path);
+        result.push_str(":\n");
+    }
+    for line in rules.records.lines() {
+        if line.starts_with("# env-dep:") {
+            result.push_str(line);
+            result.push('\n');
+        } else if let Some(record) = line.strip_prefix("# checksum:") {
+            // rustc's checksum records contain the algorithm/digest and
+            // length followed by a potentially space-containing filename.
+            let (digest, rest) = record
+                .split_once(' ')
+                .context("invalid dep-info checksum")?;
+            let (length, filename) = rest
+                .split_once(' ')
+                .context("invalid dep-info checksum length")?;
+            result.push_str("# checksum:");
+            result.push_str(digest);
+            result.push(' ');
+            result.push_str(length);
+            result.push(' ');
+            result.push_str(&relocate(filename)?);
+            result.push('\n');
+        }
+    }
+    Ok(result)
 }
 
 fn decode_make_prerequisite(spelling: &str) -> String {
@@ -3486,7 +3564,9 @@ where
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let compiler_shlibs_digests: Cow<'_, [ContentId]> = if let Some(native) = &native {
+        let compiler_shlibs_digests: Cow<'_, [ContentId]> = if let Some(native) = &native
+            && native.planned().is_none()
+        {
             let executable = self.executable.clone();
             let sysroot = self.sysroot.clone();
             let directory = cwd.clone();
@@ -3862,6 +3942,23 @@ where
                 );
                 canonical_paths = None;
             }
+        }
+
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if let Some(plan) = native.and_then(|native| native.planned()) {
+            eligibility.require_ready()?;
+            return self.lower_planned(
+                plan,
+                cwd,
+                env_vars,
+                target,
+                effective_arguments,
+                canonical_paths,
+                target_spec.cloned(),
+                dlltool_plan,
+                clippy_policy,
+                external_linkers,
+            );
         }
 
         // Validate the original argument set during discovery before removing
@@ -5385,6 +5482,8 @@ where
             key,
             compilation: Box::new(RustCompilation {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                planned: false,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 standalone_source_projection,
@@ -5628,6 +5727,11 @@ impl Compilation for RustCompilation {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_omit_dep_info_target(&self) -> bool {
+        omit_dep_info_target(&self.arguments)
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_delivery_messages(&self) -> (Vec<u8>, Vec<u8>) {
         (
             self.delivery.discovery.clone(),
@@ -5680,6 +5784,7 @@ impl Compilation for RustCompilation {
             executable,
             cwd,
             native_link,
+            planned,
             ..
         } = *self;
         let physical_sysroot = sysroot.canonicalize()?;
@@ -5708,7 +5813,7 @@ impl Compilation for RustCompilation {
             executable,
             cwd,
             environment: env_vars,
-            preserve_libraries: env_dep_names.contains(OsStr::new("LD_LIBRARY_PATH")),
+            preserve_libraries: planned || env_dep_names.contains(OsStr::new("LD_LIBRARY_PATH")),
         };
         let (codegen_only, link_metadata, link_archives) =
             native_link.map_or_else(Default::default, |layout| {
@@ -10149,6 +10254,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             assert!(!normalize_native_delivery_arguments(&mut arguments));
             let compilation = RustCompilation {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                planned: false,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 standalone_source_projection: false,
@@ -10450,6 +10557,8 @@ const _: () = {{
             .context("canonical Rust paths are unavailable")?;
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            planned: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
@@ -10743,6 +10852,8 @@ const _: () = {{
 
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            planned: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
@@ -10836,6 +10947,8 @@ const _: () = {{
         };
 
         let compilation = RustCompilation {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            planned: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]

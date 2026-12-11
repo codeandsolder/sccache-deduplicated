@@ -268,6 +268,41 @@ pub fn open() -> Result<(Ticket, ServerConnection)> {
     Ok((token, conn))
 }
 
+/// Resolve an exact package receipt authorized by this build session.
+/// The public intermediate connection is independent of the action stream.
+pub(crate) fn retained_package(
+    reference: &crate::build_runtime::RegistrySourceRef,
+) -> Result<RetainedPackage> {
+    let mut conn = connection()?;
+    let TransferReply::ReadStarted(Some(length)) =
+        conn.transfer(TransferRequest::IntermediatePackageReceipt {
+            session: reference.session,
+            receipt: reference.receipt,
+        })?
+    else {
+        anyhow::bail!("unexpected retained package receipt reply");
+    };
+    let mut reader = RetainedReader::started(conn, length);
+    let package: RetainedPackage =
+        sccache_binary_codec::encoding().decode_from(&mut reader, length)?;
+    ensure!(
+        reader.unread() == 0 && package.receipt == reference.receipt,
+        "retained package receipt mismatch"
+    );
+    Ok(package)
+}
+
+/// A provider for a whole retained closure. Every requested blob is checked
+/// by the daemon against the session, not a caller-supplied filename.
+pub(crate) fn session_source(session: Ticket) -> ReferenceBlobProvider {
+    ReferenceBlobProvider::retained(session, move |blob| {
+        Ok(Box::new(RetainedReader::open(IntermediateReference {
+            session,
+            blob,
+        })?))
+    })
+}
+
 pub(crate) fn source(reference: IntermediateReference) -> ReferenceBlobProvider {
     ReferenceBlobProvider::retained(reference.session, move |blob| {
         ensure!(

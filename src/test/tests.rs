@@ -254,6 +254,7 @@ fn test_server_unsupported_compiler() {
     let path = Some(f.paths);
     let runtime = Runtime::new().unwrap();
     let invocation = CompileInvocation {
+        planned: None,
         exe,
         cmdline,
         cwd,
@@ -299,6 +300,7 @@ fn test_server_rejects_compilation_without_native_scheduler() {
     let args = vec!["-c".into(), "file.c".into(), "-o".into(), "file.o".into()];
     let runtime = Runtime::new().unwrap();
     let invocation = CompileInvocation {
+        planned: None,
         exe: &gcc,
         cmdline: args,
         cwd: fixture.tempdir.path(),

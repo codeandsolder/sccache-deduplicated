@@ -83,6 +83,7 @@ pub(super) struct NativePreparation {
     client: Arc<NativeCompilerClient>,
     observed: Arc<InvocationDigests>,
     live_link: bool,
+    planned: Option<Arc<crate::build_runtime::CompilerPlanRequest>>,
 }
 
 impl NativePreparation {
@@ -91,7 +92,78 @@ impl NativePreparation {
             client,
             observed: Arc::default(),
             live_link: false,
+            planned: None,
         }
+    }
+
+    pub(super) fn with_plan(
+        mut self,
+        planned: Option<crate::build_runtime::CompilerPlanRequest>,
+    ) -> Self {
+        self.planned = planned.map(Arc::new);
+        self
+    }
+
+    pub(super) fn planned(&self) -> Option<&crate::build_runtime::CompilerPlanRequest> {
+        self.planned.as_deref()
+    }
+
+    fn registry_layer(
+        &self,
+        transformer: &dist::PathTransformer,
+    ) -> Result<Option<(PreparedTree, TreeLayer)>> {
+        let Some(plan) = self.planned() else {
+            return Ok(None);
+        };
+        let Some(reference) = &plan.registry else {
+            return Ok(None);
+        };
+        let (package, provider) = match &self.client.endpoint {
+            Endpoint::Direct(endpoint) => {
+                let group = endpoint
+                    .intermediates
+                    .get(unsafe { libc::geteuid() }, reference.session)?;
+                let package = group.retained_package(reference.receipt)?;
+                let provider = ReferenceBlobProvider::retained(reference.session, move |blob| {
+                    Ok(Box::new(group.read(blob)?))
+                });
+                ((*package).clone(), provider)
+            }
+            Endpoint::Namespace { .. } => (
+                crate::dist::native::intermediate::retained_package(reference)?,
+                crate::dist::native::intermediate::session_source(reference.session),
+            ),
+        };
+        let source = plan.source.as_path();
+        let stem = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("registry source has no package stem")?;
+        let projection = crate::build_runtime::RegistryProjection::new(
+            source.to_owned(),
+            reference.session,
+            package,
+            reference.receipt.source.identity,
+            stem,
+        )?;
+        let tree = PreparedTree::from_registry_projection(&projection, &provider)?;
+        let logical = transformer
+            .logical_absolute_path(source)
+            .context("registry source has no logical placement")?;
+        let destination = TreePath::new(
+            logical
+                .strip_prefix('/')
+                .context("registry source must be absolute")?
+                .as_bytes()
+                .to_vec(),
+        )?;
+        let layer = TreeLayer {
+            tree: tree.id(),
+            source: Some(TreePath::new(stem.as_bytes().to_vec())?),
+            destination: Some(destination),
+            kind: TreeLayerKind::Immutable,
+        };
+        Ok(Some((tree, layer)))
     }
 
     pub(super) fn installed_file_digests(&self, paths: &[PathBuf]) -> Result<Vec<BlobRef>> {
@@ -1434,6 +1506,7 @@ struct CompilerPlan {
     runtime_private_outputs: BTreeSet<BuildPath>,
     runtime_projected_dirs: BTreeSet<BuildPath>,
     runtime_private_roots: BTreeSet<BuildPath>,
+    runtime_immutable_roots: BTreeSet<BuildPath>,
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
     destinations: BTreeMap<String, PathBuf>,
@@ -2270,6 +2343,17 @@ impl CompilerPlan {
         let (platform, key) = identity;
         let coordinates =
             capture_coordinates(native.map(|native| native.client.as_ref()), &transformer)?;
+        let registry = native
+            .map(|native| native.registry_layer(&transformer))
+            .transpose()?
+            .flatten();
+        let runtime_immutable_roots = registry
+            .as_ref()
+            .and_then(|(_, layer)| layer.destination.as_ref())
+            .map(|path| BuildPath::new([b"/".as_slice(), path.as_bytes()].concat()))
+            .transpose()?
+            .into_iter()
+            .collect();
         let source_coordinates = transformer.fork_layout().into_layout();
         let mut layout = pkg::CompilerInputs::new(transformer);
         layout.directory(cwd)?;
@@ -2322,6 +2406,7 @@ impl CompilerPlan {
             observes_runtime,
             toolchain,
             inputs,
+            registry,
         )?;
         let compiler_result = prepare_compiler_identity(
             compiler_result,
@@ -2354,6 +2439,7 @@ impl CompilerPlan {
             runtime_private_outputs: BTreeSet::new(),
             runtime_projected_dirs: compiler_projected_dirs,
             runtime_private_roots: BTreeSet::new(),
+            runtime_immutable_roots,
             spec,
             inputs,
             destinations,
@@ -2377,6 +2463,7 @@ fn prepare_execution_layout(
     observes_runtime: bool,
     toolchain: PreparedTree,
     inputs: PreparedTree,
+    registry: Option<(PreparedTree, TreeLayer)>,
 ) -> Result<(Vec<PreparedTree>, ExecutionRoot)> {
     let mut layout = layout.into_native_mapping()?;
     if observes_runtime && runtime_dependencies::private_temp(command) {
@@ -2389,8 +2476,12 @@ fn prepare_execution_layout(
     }
     let layout = layout.prepare()?;
     let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
-    let inputs = vec![toolchain, inputs, layout];
+    let mut inputs = vec![toolchain, inputs, layout];
     let mut recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
+    if let Some((tree, layer)) = registry {
+        recipe.layers.push(layer);
+        inputs.push(tree);
+    }
     if observes_runtime {
         recipe.capture_hardlinks(&inputs)?;
     }
@@ -2672,6 +2763,42 @@ impl NativeLink {
         Ok((plan, artifact))
     }
 
+    fn worker_dep_info(
+        &self,
+        generated: &ResultManifest,
+        provider: &ReferenceBlobProvider,
+        path: &Path,
+    ) -> Result<String> {
+        use std::io::Read;
+        for (index, (_, physical, _)) in self.workspace.outputs().enumerate() {
+            let Ok(relative) = path.strip_prefix(physical) else {
+                continue;
+            };
+            let Artifact::GeneratedTree(tree) = generated
+                .outputs
+                .get(&format!("codegen-{index}"))
+                .context("missing codegen tree")?
+            else {
+                anyhow::bail!("unexpected codegen result kind");
+            };
+            let relative = TreePath::new(relative.as_os_str().as_bytes().to_vec())?;
+            let Some(TreeEntry::File { blob, .. }) = tree.entries.get(&relative) else {
+                anyhow::bail!("missing worker dependency file");
+            };
+            let mut data = Vec::new();
+            provider
+                .open(*blob)?
+                .take(blob.size + 1)
+                .read_to_end(&mut data)?;
+            ensure!(
+                data.len() as u64 == blob.size && ContentId::of(&data) == blob.id,
+                "invalid worker dependency file"
+            );
+            return Ok(String::from_utf8(data)?);
+        }
+        anyhow::bail!("dependency file outside declared codegen roots")
+    }
+
     fn publish(&self, artifact: &Path) -> Result<()> {
         self.workspace.publish(
             artifact,
@@ -2765,7 +2892,10 @@ fn prepare_dispatch(
             layout.clone(),
             remote,
             &transformer,
-            expected,
+            expected
+                .into_iter()
+                .filter(|output| layout.dep_info.as_ref() != Some(&output.path))
+                .collect(),
             cwd.to_owned(),
             aliases,
         )?;
@@ -2930,6 +3060,29 @@ fn deliver_compiler_messages(
     output
 }
 
+struct PlannedDepInfo<'a> {
+    plan: &'a crate::build_runtime::CompilerPlanRequest,
+    path: &'a Path,
+    transformer: dist::PathTransformer,
+    omit_target: bool,
+}
+
+impl PlannedDepInfo<'_> {
+    fn publish(&self, text: &str) -> Result<()> {
+        let text = super::rust::relocate_planned_dep_info(
+            text,
+            self.plan,
+            &self.transformer,
+            self.omit_target,
+        )?;
+        use std::io::Write;
+        sccache_atomic_file::replace(self.path, sccache_atomic_file::Durability::Atomic, |file| {
+            file.write_all(text.as_bytes()).map_err(Into::into)
+        })?;
+        Ok(())
+    }
+}
+
 async fn execute_split_link(
     native: &NativePreparation,
     plan: CompilerPlan,
@@ -2937,6 +3090,7 @@ async fn execute_split_link(
     mode: ActionMode,
     pool: &tokio::runtime::Handle,
     reports: &mut Vec<crate::protocol::NativeCompileReport>,
+    dep_info: Option<&PlannedDepInfo<'_>>,
 ) -> Result<NativeBuildResult> {
     use crate::protocol::{NativeCompileReport, NativeStage};
     let client = &native.client;
@@ -2966,10 +3120,15 @@ async fn execute_split_link(
             .context("missing successful codegen manifest")?;
         let admission = client.acquire_preparation().await?;
         crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
-        let (link, mut link_plan, artifact) = admission
+        let dep_path = dep_info.map(|dep| dep.path.to_owned());
+        let (link, mut link_plan, artifact, dep_text) = admission
             .scope(super::preparation::blocking(pool, move || {
                 let (link_plan, artifact) = link.plan(&plan, &manifest, &lease.provider)?;
-                Ok::<_, anyhow::Error>((link, link_plan, artifact))
+                let dep_text = dep_path
+                    .as_ref()
+                    .map(|path| link.worker_dep_info(&manifest, &lease.provider, path))
+                    .transpose()?;
+                Ok::<_, anyhow::Error>((link, link_plan, artifact, dep_text))
             }))
             .await??;
         drop(admission);
@@ -2998,6 +3157,9 @@ async fn execute_split_link(
         if linked.output.status.success() {
             pool.spawn_blocking(move || link.publish(&artifact))
                 .await??;
+            if let Some((dep, text)) = dep_info.zip(dep_text.as_deref()) {
+                dep.publish(text)?;
+            }
         }
         generated.output.stdout.append(&mut linked.output.stdout);
         generated.output.stderr.append(&mut linked.output.stderr);
@@ -3128,6 +3290,14 @@ pub(super) async fn compile(
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
     let mut remote = compilation.generate_native_command(&mut transformer)?;
+    let dep_info = invocation.planned().and_then(|plan| {
+        plan.dep_info.as_ref().map(|path| PlannedDepInfo {
+            plan,
+            path: path.as_path(),
+            transformer: transformer.fork_layout(),
+            omit_target: compilation.native_omit_dep_info_target(),
+        })
+    });
     let mode = if compilation.native_requires_refresh() {
         ActionMode::Refresh
     } else {
@@ -3135,7 +3305,10 @@ pub(super) async fn compile(
     };
     let native = invocation.clone();
     let directory = cwd.clone();
-    let early_metadata = !delivery.1.is_empty();
+    let early_metadata = !delivery.1.is_empty()
+        || invocation
+            .planned()
+            .is_some_and(|plan| !plan.early_outputs.is_empty());
     let (mut plan, split, stdout_artifact, direct_link) = preparation
         .scope(super::preparation::blocking(pool, move || {
             let mut split = None;
@@ -3170,7 +3343,16 @@ pub(super) async fn compile(
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
     let mut reports = Vec::new();
     let mut result = if let Some(RustLinkExecution::Split(link)) = split {
-        execute_split_link(&invocation, plan, *link, mode, pool, &mut reports).await?
+        execute_split_link(
+            &invocation,
+            plan,
+            *link,
+            mode,
+            pool,
+            &mut reports,
+            dep_info.as_ref(),
+        )
+        .await?
     } else {
         if let Some(RustLinkExecution::Whole(inputs)) = split {
             plan = prepare_whole_link(&invocation, plan, inputs, pool).await?;
@@ -3201,6 +3383,11 @@ pub(super) async fn compile(
             .await;
         }
         let (result, executed_key) = result?;
+        if result.output.status.success()
+            && let Some(dep) = &dep_info
+        {
+            dep.publish(&std::fs::read_to_string(dep.path)?)?;
+        }
         reports.push(record_compiler_stage(
             &result,
             executed_key,

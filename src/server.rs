@@ -911,6 +911,7 @@ struct CompilerJob<C: CommandCreatorSync> {
     command: Vec<OsString>,
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
+    planned: Option<crate::build_runtime::CompilerPlanRequest>,
 }
 
 enum PreparedCompile<C: CommandCreatorSync> {
@@ -937,6 +938,7 @@ impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
                     command,
                     cwd,
                     environment,
+                    planned,
                 } = *job;
                 anyhow::ensure!(
                     stdin.is_some() == hasher.requires_stdin(),
@@ -944,7 +946,7 @@ impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
                 );
                 hasher.set_stdin(stdin)?;
                 let body = service
-                    .start_compile_task(compiler, hasher, command, cwd, environment)
+                    .start_compile_task(compiler, hasher, command, cwd, environment, planned)
                     .and_then(|res| async { Ok(Response::CompileFinished(res)) })
                     .boxed();
                 Ok(Message::WithBody(
@@ -1688,6 +1690,12 @@ where
         let cmd = compile.args;
         let cwd: PathBuf = compile.cwd.into();
         let mut env_vars = compile.env_vars;
+        let planned = compile.planned;
+        if let Some(plan) = &planned {
+            plan.validate(&crate::build_runtime::BuildPath::new(
+                cwd.as_os_str().as_encoded_bytes().to_vec(),
+            )?)?;
+        }
         let mut me = self.clone();
         me.cache_control = consume_cache_control(&mut env_vars);
 
@@ -1695,7 +1703,7 @@ where
             .compiler_info(exe.into(), cwd.clone(), &cmd, &env_vars)
             .await;
         activity::phase(Phase::ParseArguments);
-        Ok(me.check_compiler(info, cmd, cwd, env_vars).await)
+        Ok(me.check_compiler(info, cmd, cwd, env_vars, planned).await)
     }
 
     /// Run a compile entirely in the current process (used in client-side mode).
@@ -1801,6 +1809,7 @@ where
         cmd: Vec<OsString>,
         cwd: PathBuf,
         env_vars: Vec<(OsString, OsString)>,
+        planned: Option<crate::build_runtime::CompilerPlanRequest>,
     ) -> PreparedCompile<C> {
         match compiler {
             Err(e) => {
@@ -1820,6 +1829,14 @@ where
                 // the provided commandline.
                 match c.parse_arguments(&cmd, &cwd, &env_vars) {
                     CompilerArguments::Ok(hasher) => {
+                        if planned.is_some() && hasher.language() != crate::compiler::Language::Rust
+                        {
+                            return PreparedCompile::immediate(
+                                CompileResponse::RejectedCompilation(
+                                    "planned action requires Rust compiler".into(),
+                                ),
+                            );
+                        }
                         debug!("parse_arguments: Ok ({} arguments)", cmd.len());
                         activity::output(hasher.output_pretty().into_owned());
 
@@ -1830,6 +1847,7 @@ where
                             command: cmd,
                             cwd,
                             environment: env_vars,
+                            planned,
                         }));
                     }
                     CompilerArguments::CannotCache(why, extra_info) => {
@@ -1847,6 +1865,13 @@ where
                         ));
                     }
                     CompilerArguments::NotCompilation => {
+                        if planned.is_some() {
+                            return PreparedCompile::immediate(
+                                CompileResponse::RejectedCompilation(
+                                    "planned compiler action cannot be a compiler query".into(),
+                                ),
+                            );
+                        }
                         if !crate::compiler::is_compiler_query(&c.kind(), &cmd, &cwd) {
                             return PreparedCompile::immediate(
                                 CompileResponse::RejectedCompilation(
@@ -1887,6 +1912,7 @@ where
         arguments: Vec<OsString>,
         cwd: PathBuf,
         env_vars: Vec<(OsString, OsString)>,
+        planned: Option<crate::build_runtime::CompilerPlanRequest>,
     ) -> Result<CompileFinished> {
         activity::phase(Phase::ResolveDistribution);
         self.merge_stats(ServerStats {
@@ -1926,6 +1952,7 @@ where
                     arguments,
                     cwd,
                     env_vars,
+                    planned,
                     cache_control,
                     pool: me.rt.clone(),
                 },
@@ -2970,6 +2997,7 @@ mod tests {
             tokio::runtime::Handle::current(),
         );
         let request = Compile {
+            planned: None,
             client_pid: 123,
             exe: "rustc".into(),
             cwd: "/build".into(),
@@ -3024,6 +3052,7 @@ mod tests {
             execution_timeout_secs: 120,
         };
         let request = Compile {
+            planned: None,
             client_pid: std::process::id(),
             exe: "rustc".into(),
             cwd: "/build".into(),

@@ -93,7 +93,7 @@ pub enum Response {
 /// Maximum application payload in a transfer frame. The framing envelope
 /// stays well below the default 8 MiB IPC frame limit.
 pub const TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
-pub const NAMESPACE_PROTOCOL_VERSION: u32 = 28;
+pub const NAMESPACE_PROTOCOL_VERSION: u32 = 29;
 /// Bound authorization work and metadata per local IPC frame.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub const MAX_INTERMEDIATE_AUTHORIZATION_BLOBS: usize = 256;
@@ -136,6 +136,10 @@ pub enum TransferRequest {
         offline: bool,
     },
     Abort,
+    IntermediatePackageReceipt {
+        session: crate::build_runtime::wire::Ticket,
+        receipt: crate::build_runtime::PackageReceipt,
+    },
     IntermediateProjectArchives {
         session: crate::build_runtime::wire::Ticket,
         originals: Vec<crate::build_runtime::BlobRef>,
@@ -160,6 +164,7 @@ impl TransferRequest {
                 | Self::IntermediateRead { .. }
                 | Self::IntermediateChunk
                 | Self::IntermediatePackage { .. }
+                | Self::IntermediatePackageReceipt { .. }
                 | Self::IntermediateProjectArchives { .. }
         )
     }
@@ -179,6 +184,7 @@ impl std::fmt::Debug for TransferRequest {
             Self::IntermediateRead { .. } => "IntermediateRead",
             Self::IntermediateChunk => "IntermediateChunk",
             Self::IntermediatePackage { .. } => "IntermediatePackage",
+            Self::IntermediatePackageReceipt { .. } => "IntermediatePackageReceipt",
             Self::Abort => "Abort",
             Self::IntermediateProjectArchives { .. } => "IntermediateProjectArchives",
         };
@@ -430,6 +436,8 @@ pub struct Compile {
     pub args: Vec<OsString>,
     /// The environment variables present when the compiler was executed, as (var, val).
     pub env_vars: Vec<(OsString, OsString)>,
+    /// Typed native frontend declaration; absent for external compiler callers.
+    pub planned: Option<crate::build_runtime::CompilerPlanRequest>,
 }
 
 impl std::fmt::Debug for Compile {
@@ -440,6 +448,7 @@ impl std::fmt::Debug for Compile {
             .field("cwd", &self.cwd)
             .field("argument_count", &self.args.len())
             .field("environment_count", &self.env_vars.len())
+            .field("planned", &self.planned.is_some())
             .finish()
     }
 }
@@ -500,6 +509,7 @@ mod tests {
     fn compile_debug_redacts_arguments_and_environment_without_changing_wire() -> anyhow::Result<()>
     {
         let compile = Compile {
+            planned: None,
             client_pid: 123,
             exe: "rustc".into(),
             cwd: "/build".into(),
@@ -516,6 +526,37 @@ mod tests {
         };
         assert_eq!(decoded.args, compile.args);
         assert_eq!(decoded.env_vars, compile.env_vars);
+        Ok(())
+    }
+
+    #[test]
+    fn planned_compiler_request_survives_ipc_without_a_manifest() -> anyhow::Result<()> {
+        use crate::build_runtime::{BuildPath, CompilerPlanRequest};
+        let path = |bytes: &[u8]| BuildPath::new(bytes.to_vec());
+        let plan = CompilerPlanRequest {
+            source: path(b"/source")?,
+            registry: None,
+            artifacts: [path(b"/target/dependency.rmeta")?].into_iter().collect(),
+            generated: Some(path(b"/generated")?),
+            dep_info: Some(path(b"/target/app.d")?),
+            outputs: [path(b"/target/app.rlib")?].into_iter().collect(),
+            early_outputs: Default::default(),
+        };
+        plan.validate(&path(b"/source")?)?;
+        let request = Request::Compile(Compile {
+            client_pid: 123,
+            exe: "/toolchain/bin/rustc".into(),
+            cwd: "/source".into(),
+            args: vec!["lib.rs".into()],
+            env_vars: Vec::new(),
+            planned: Some(plan.clone()),
+        });
+        let bytes = crate::ipc::encode(&request)?;
+        assert!(bytes.len() < 1024);
+        let Request::Compile(decoded) = crate::ipc::decode(&bytes)? else {
+            anyhow::bail!("unexpected request");
+        };
+        assert_eq!(decoded.planned, Some(plan));
         Ok(())
     }
 

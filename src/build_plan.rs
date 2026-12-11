@@ -30,8 +30,12 @@ use crate::{
 
 mod early;
 
-fn invocation(command: &CommandSpec) -> CompileInvocation<'_> {
+fn invocation(
+    command: &CommandSpec,
+    planned: sccache_build::CompilerPlanRequest,
+) -> CompileInvocation<'_> {
     CompileInvocation {
+        planned: Some(planned),
         exe: command.executable.as_path(),
         cwd: command.cwd.as_path(),
         cmdline: command
@@ -248,12 +252,15 @@ pub fn execute_node(
                 )
             })?;
         }
-        PlanAction::Compile { command, .. } => {
+        PlanAction::Compile { command, inputs } => {
             ensure!(
                 crate::util::current_umask() == Some(command.umask),
                 "native compiler process mask differs from plan"
             );
-            let invocation = invocation(command);
+            let invocation = invocation(
+                command,
+                inputs.request(&command.cwd, &node.required_outputs, &node.early_outputs)?,
+            );
             let cargo = command
                 .environment
                 .contains_key(b"CARGO_MANIFEST_DIR".as_slice());

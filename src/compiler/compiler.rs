@@ -418,6 +418,7 @@ pub struct CacheCompileContext<'a, T: CommandCreatorSync> {
     pub arguments: Vec<OsString>,
     pub cwd: PathBuf,
     pub env_vars: Vec<(OsString, OsString)>,
+    pub planned: Option<crate::build_runtime::CompilerPlanRequest>,
     pub cache_control: CacheControl,
     pub pool: tokio::runtime::Handle,
 }
@@ -474,6 +475,7 @@ where
                 arguments,
                 cwd,
                 env_vars,
+                planned,
                 cache_control,
                 pool,
             } = context;
@@ -487,7 +489,8 @@ where
                 arguments.len()
             );
             let preparation = native.acquire_preparation().await?;
-            let invocation = super::native::NativePreparation::new(Arc::clone(native));
+            let invocation =
+                super::native::NativePreparation::new(Arc::clone(native)).with_plan(planned);
             let start = Instant::now();
             activity::phase(Phase::HashInputs);
             let result = preparation
@@ -584,6 +587,11 @@ pub trait Compilation: Send {
             .filter(|output| output.key == "d")
             .map(|output| output.path)
             .collect()
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_omit_dep_info_target(&self) -> bool {
+        false
     }
 
     /// Compiler-generated deltas appended to an existing regular file.
@@ -2729,6 +2737,7 @@ LLVM version: 6.0",
                     arguments,
                     cwd: cwd.to_owned(),
                     env_vars: vec![],
+                    planned: None,
                     cache_control: CacheControl::Default,
                     pool: pool.clone(),
                 }))

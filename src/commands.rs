@@ -468,6 +468,7 @@ fn request_compile<W, X, Y>(
     args: &[X],
     cwd: Y,
     env_vars: Vec<(OsString, OsString)>,
+    planned: Option<crate::build_runtime::CompilerPlanRequest>,
 ) -> Result<CompileResponse>
 where
     W: AsRef<Path>,
@@ -480,6 +481,7 @@ where
         cwd: cwd.as_ref().to_owned().into(),
         args: args.iter().map(|a| a.as_ref().to_owned()).collect(),
         env_vars,
+        planned,
     });
     trace!("request_compile: {req:?}");
     let mut response = conn
@@ -617,6 +619,7 @@ fn handle_compile_finished(
 }
 
 pub struct CompileInvocation<'a> {
+    pub planned: Option<crate::build_runtime::CompilerPlanRequest>,
     pub exe: &'a Path,
     pub cmdline: Vec<OsString>,
     pub cwd: &'a Path,
@@ -759,14 +762,17 @@ where
         &invocation.cmdline,
         invocation.cwd,
         invocation.env_vars.clone(),
+        invocation.planned.clone(),
     )?;
     let CompileInvocation {
+        planned,
         cmdline,
         cwd,
         env_vars,
         ..
     } = invocation;
     let invocation = CompileInvocation {
+        planned,
         exe: &exe_path,
         cmdline,
         cwd,
@@ -808,6 +814,7 @@ where
         cwd: invocation.cwd.as_os_str().to_owned(),
         args: invocation.cmdline.clone(),
         env_vars: invocation.env_vars.clone(),
+        planned: invocation.planned.clone(),
     };
     let observer = crate::client::CompileObserver::connect(&get_addr(), &(&compile).into())?;
     let creator = C::new(jobserver);
@@ -993,6 +1000,7 @@ fn run_compile_command(
 ) -> Result<i32> {
     CompileSession::new(config, false)?.execute(
         CompileInvocation {
+            planned: None,
             exe,
             cmdline,
             cwd,
@@ -1298,6 +1306,7 @@ mod test {
         let client = Client::new_num(1);
         let creator = Arc::new(Mutex::new(MockCommandCreator::new(&client)));
         let invocation = CompileInvocation {
+            planned: None,
             exe: Path::new("/rust/bin/rustc"),
             cmdline: vec!["build.rs".into(), "--emit=link".into()],
             cwd: Path::new("/work/project"),
@@ -1321,6 +1330,7 @@ mod test {
         let creator = Arc::new(Mutex::new(MockCommandCreator::new(&client)));
         let mut conn = ServerConnection::new(Box::new(DisconnectedConnection))?;
         let invocation = CompileInvocation {
+            planned: None,
             exe: Path::new("cc"),
             cmdline: vec![OsString::from("foo.c")],
             cwd: Path::new("/"),

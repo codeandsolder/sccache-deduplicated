@@ -47,6 +47,119 @@ pub struct CompilerInputs {
     pub artifacts: BTreeSet<BuildPath>,
     /// The completed build script's own generated tree, when present.
     pub generated: Option<BuildPath>,
+    pub dep_info: Option<BuildPath>,
+}
+
+/// Compact source declaration crossing the caller/executor boundary. The
+/// receipt is resolved through the authenticated retained build session,
+/// never through a path heuristic or a fresh registry download.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RegistrySourceRef {
+    pub session: crate::wire::Ticket,
+    pub receipt: crate::PackageReceipt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompilerPlanRequest {
+    pub source: BuildPath,
+    pub registry: Option<RegistrySourceRef>,
+    pub artifacts: BTreeSet<BuildPath>,
+    pub generated: Option<BuildPath>,
+    pub dep_info: Option<BuildPath>,
+    pub outputs: BTreeSet<BuildPath>,
+    pub early_outputs: BTreeSet<BuildPath>,
+}
+
+impl CompilerPlanRequest {
+    /// Validate the independent action declaration in the receiving executor.
+    /// Paths identify caller coordinates; no file content is trusted here.
+    /// # Errors
+    /// Invalid or conflicting input/output paths and undeclared early outputs.
+    pub fn validate(&self, cwd: &BuildPath) -> Result<()> {
+        self.source.validate()?;
+        cwd.validate()?;
+        ensure!(!self.outputs.is_empty(), "compiler plan has no outputs");
+        ensure!(
+            self.early_outputs.is_subset(&self.outputs),
+            "undeclared early compiler output"
+        );
+        ensure!(
+            self.dep_info
+                .as_ref()
+                .is_none_or(|path| !self.outputs.contains(path)),
+            "duplicate dep-info output"
+        );
+        for output in self.outputs.iter().chain(self.dep_info.iter()) {
+            output.validate()?;
+            ensure!(
+                output.as_bytes() != b"/",
+                "root cannot be a compiler output"
+            );
+        }
+        for artifact in &self.artifacts {
+            artifact.validate()?;
+            ensure!(
+                artifact.as_bytes() != b"/"
+                    && !self.outputs.contains(artifact)
+                    && self.dep_info.as_ref() != Some(artifact),
+                "invalid prerequisite compiler artifact"
+            );
+        }
+        if let Some(generated) = &self.generated {
+            generated.validate()?;
+            ensure!(
+                generated.as_bytes() != b"/"
+                    && self
+                        .outputs
+                        .iter()
+                        .chain(self.dep_info.iter())
+                        .all(|output| !output.within(generated.as_bytes())),
+                "compiler output overlaps generated input"
+            );
+        }
+        if self.registry.is_some() {
+            ensure!(
+                self.source.as_bytes() != b"/" && cwd.within(self.source.as_bytes()),
+                "compiler cwd escapes registry source"
+            );
+            ensure!(
+                self.outputs
+                    .iter()
+                    .chain(self.dep_info.iter())
+                    .all(|output| !output.within(self.source.as_bytes())),
+                "compiler output overlaps registry source"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl CompilerInputs {
+    /// Lower only the portable receipt and session reference, not the
+    /// potentially large manifest or blob inventory, into a compiler request.
+    /// # Errors
+    /// Invalid source coordinates or conflicting input/output paths.
+    pub fn request(
+        &self,
+        cwd: &BuildPath,
+        outputs: &[BuildPath],
+        early: &[BuildPath],
+    ) -> Result<CompilerPlanRequest> {
+        let request = CompilerPlanRequest {
+            source: BuildPath::new(self.source.path().as_os_str().as_encoded_bytes().to_vec())?,
+            registry: self.source.registry().map(|projection| RegistrySourceRef {
+                session: projection.session(),
+                receipt: projection.receipt(),
+            }),
+            artifacts: self.artifacts.clone(),
+            generated: self.generated.clone(),
+            dep_info: self.dep_info.clone(),
+            outputs: outputs.iter().cloned().collect(),
+            early_outputs: early.iter().cloned().collect(),
+        };
+        request.validate(cwd)?;
+        Ok(request)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -308,36 +421,7 @@ impl PlanNode {
             }
             PlanAction::Compile { command, inputs } => {
                 command.validate_plan()?;
-                let source = &inputs.source;
-                for artifact in &inputs.artifacts {
-                    artifact.validate()?;
-                    ensure!(
-                        artifact.as_bytes() != b"/" && !outputs.contains(artifact),
-                        "invalid prerequisite compiler artifact"
-                    );
-                }
-                if let Some(generated) = &inputs.generated {
-                    generated.validate()?;
-                    ensure!(
-                        generated.as_bytes() != b"/"
-                            && outputs
-                                .iter()
-                                .all(|output| !output.within(generated.as_bytes())),
-                        "compiler output overlaps generated input"
-                    );
-                }
-                ensure!(source.path().is_absolute(), "relative compiler source root");
-                if let Some(registry) = source.registry() {
-                    let root = registry.root().as_os_str().as_encoded_bytes();
-                    ensure!(
-                        command.cwd.within(root),
-                        "compiler cwd escapes registry source"
-                    );
-                    ensure!(
-                        outputs.iter().all(|output| !output.within(root)),
-                        "compiler output overlaps registry source"
-                    );
-                }
+                inputs.request(&command.cwd, &self.required_outputs, &self.early_outputs)?;
             }
             PlanAction::Process { command, .. } => command.validate_plan()?,
             PlanAction::BuildScript { command, outputs } => {
@@ -574,6 +658,7 @@ mod tests {
                     source: CompilerSource::Filesystem(PathBuf::from("/source")),
                     artifacts: BTreeSet::new(),
                     generated: None,
+                    dep_info: None,
                 },
                 command: CommandSpec {
                     umask: 0o022,

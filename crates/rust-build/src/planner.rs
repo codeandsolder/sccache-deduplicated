@@ -1600,7 +1600,14 @@ impl<'a> Planner<'a> {
     /// output directories. A procedural macro must be available as executable
     /// code even when its caller only needs metadata. Its own prerequisite
     /// libraries therefore use the full-artifact closure.
-    fn compile_inputs(&self, index: usize, unit: usize, script: bool) -> Result<CompilerInputs> {
+    fn compile_inputs(
+        &self,
+        index: usize,
+        unit: usize,
+        target: &Target,
+        tag: &str,
+        script: bool,
+    ) -> Result<CompilerInputs> {
         let mut artifacts = BTreeSet::new();
         let mut visited = BTreeSet::new();
         let mut pending = vec![(index, self.metadata_consumer(index))];
@@ -1646,6 +1653,11 @@ impl<'a> Planner<'a> {
         Ok(CompilerInputs {
             source: self.graph.source_roots[self.graph.units[unit].package].clone(),
             artifacts,
+            dep_info: Some(path(
+                &self
+                    .output_dir(self.host(unit, script))
+                    .join(format!("{}-{tag}.d", crate_name(&target.name))),
+            )?),
             generated: if script {
                 None
             } else {
@@ -1750,7 +1762,7 @@ impl<'a> Planner<'a> {
         self.set_compiler_root(unit, cwd, &mut env);
         Ok(PlanAction::Compile {
             command: self.command(exe, cwd, args, env)?,
-            inputs: self.compile_inputs(index, unit, script)?,
+            inputs: self.compile_inputs(index, unit, target, tag, script)?,
         })
     }
 

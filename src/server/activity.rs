@@ -2054,6 +2054,7 @@ mod tests {
     async fn phase_context_survives_spawn_and_registration_lifecycle() -> anyhow::Result<()> {
         let registry = Registry::default();
         let request = Compile {
+            planned: None,
             client_pid: std::process::id(),
             exe: "/usr/bin/rustc".into(),
             cwd: "/build".into(),

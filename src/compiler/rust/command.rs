@@ -80,6 +80,57 @@ impl RustCompilation {
         transformer: &mut PathTransformer,
     ) -> Result<Vec<(String, String)>> {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if self.planned {
+            let mut environment = self
+                .env_vars
+                .iter()
+                .filter(|(name, _)| {
+                    name != "SCCACHE_EXPERIMENTAL_CANONICAL_RUST"
+                        && !name.as_encoded_bytes().starts_with(b"SCCACHE_CANONICAL_")
+                })
+                .map(|(name, value)| {
+                    // The native frontend owns these path coordinates.
+                    // All other values and absences are observable inputs.
+                    let owned = matches!(
+                        name.to_str(),
+                        Some(
+                            "CARGO_MANIFEST_DIR"
+                                | "CARGO_MANIFEST_PATH"
+                                | "CARGO_TARGET_DIR"
+                                | "CARGO_TARGET_TMPDIR"
+                                | "OUT_DIR"
+                                | "RUSTC"
+                                | "RUSTDOC"
+                        )
+                    ) || name.as_encoded_bytes().starts_with(b"CARGO_BIN_EXE_");
+                    let value = if owned {
+                        self.canonical_paths.as_ref().map_or_else(
+                            || value.clone(),
+                            |paths| paths.env_value_to_canonical(name, value),
+                        )
+                    } else {
+                        value.clone()
+                    };
+                    Ok((
+                        name.to_str()
+                            .context("non-UTF8 Rust environment name")?
+                            .to_owned(),
+                        value
+                            .into_string()
+                            .map_err(|_| anyhow!("non-UTF8 Rust environment value"))?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // The frontend selects a worker-owned temporary namespace. It
+            // must not write into a caller source or lease directory.
+            environment.retain(|(name, _)| name != "TMPDIR");
+            environment.push((
+                "TMPDIR".into(),
+                crate::compiler::native::runtime_dependencies::TEMP_DIRECTORY.into(),
+            ));
+            return Ok(environment);
+        }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let whole_link = self
             .native_link
             .as_ref()

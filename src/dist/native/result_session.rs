@@ -1,8 +1,14 @@
 //! A build-scoped lease for immutable intermediate artifacts.
 use super::{NativeCacheClient, RetainedFile, renewal::Renewal};
-use crate::build_runtime::{BlobRef, ContentId, ResultManifest, wire::Ticket};
+use crate::build_runtime::{
+    BlobRef, ContentId, PackageReceipt, ResultManifest, RetainedPackage, wire::Ticket,
+};
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 pub(super) fn early_groups(
     names: BTreeMap<String, Ticket>,
@@ -41,6 +47,7 @@ pub struct NativeResultSession {
     group: Ticket,
     renewals: Option<Renewal>,
     blobs: Mutex<BTreeMap<ContentId, u64>>,
+    packages: Mutex<BTreeMap<PackageReceipt, Arc<RetainedPackage>>>,
 }
 
 impl NativeResultSession {
@@ -51,6 +58,7 @@ impl NativeResultSession {
             group,
             renewals: None,
             blobs: Mutex::new(BTreeMap::new()),
+            packages: Mutex::new(BTreeMap::new()),
         };
         let renewals = Renewal::start_retention(session.client.clone(), group, interval)?;
 
@@ -120,7 +128,7 @@ impl NativeResultSession {
         upstream: String,
         path: String,
         offline: bool,
-    ) -> Result<Option<crate::build_runtime::RetainedPackage>> {
+    ) -> Result<Option<Arc<RetainedPackage>>> {
         self.check()?;
         let locator = super::PackageLocator {
             identity,
@@ -142,10 +150,30 @@ impl NativeResultSession {
             };
             if self.client.retain_package(self.group, &package)? {
                 self.record_blobs(package.manifest.blobs()?)?;
+                let package = Arc::new(package);
+                let mut retained = self
+                    .packages
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("intermediate package map poisoned"))?;
+                // Distinct upstream archives can normalize to the same tree.
+                // Keep each exact receipt, not just its portable content ID.
+                retained.insert(package.receipt, Arc::clone(&package));
                 return Ok(Some(package));
             }
         }
         anyhow::bail!("package owner disappeared before build retention")
+    }
+
+    /// Return only a package receipt acquired by this live retention group.
+    /// No registry request or new scheduler acquisition is needed.
+    pub fn retained_package(&self, receipt: PackageReceipt) -> Result<Arc<RetainedPackage>> {
+        self.check()?;
+        self.packages
+            .lock()
+            .map_err(|_| anyhow::anyhow!("intermediate package map poisoned"))?
+            .get(&receipt)
+            .cloned()
+            .context("package receipt not retained by this build")
     }
 
     /// Authorize exact originals before deriving any link-facing view.
