@@ -1260,7 +1260,7 @@ impl ValidationScope {
         receipt: &RuntimeReceipt,
         evidence: ContentId,
         incremental_guard: ContentId,
-    ) -> Result<DependencyDecision> {
+    ) -> DependencyDecision {
         if receipt
             .incremental_guard
             .is_some_and(|previous| previous != incremental_guard)
@@ -1269,15 +1269,15 @@ impl ValidationScope {
                 "retained incremental external dependency proof changed; retrying cold: {:?} -> {incremental_guard:?}",
                 receipt.incremental_guard
             );
-            return Ok(self.unverified(DependencyDecision::RetryCold));
+            return self.unverified(DependencyDecision::RetryCold);
         }
-        Ok(match self {
+        match self {
             Self::Complete => DependencyDecision::Verified {
                 evidence,
                 incremental_guard,
             },
             Self::Early => DependencyDecision::EarlyArtifact { approved: true },
-        })
+        }
     }
 }
 
@@ -1369,11 +1369,10 @@ impl ReplayEvidence {
         if spec.rust_incremental_family()?.is_none() {
             return Ok(self.full);
         }
-        if let Some(external) = self.external {
-            external_guard(spec, external)
-        } else {
-            incremental_evidence(spec, self.full)
-        }
+        self.external.map_or_else(
+            || incremental_evidence(spec, self.full),
+            |external| external_guard(spec, external),
+        )
     }
 }
 
@@ -1480,7 +1479,7 @@ fn resolve_attempt(
         {
             return Ok(DependencyDecision::Retry);
         }
-        return scope.verified(receipt, proof.full, incremental_guard);
+        return Ok(scope.verified(receipt, proof.full, incremental_guard));
     }
     if scope == ValidationScope::Early {
         return Ok(DependencyDecision::EarlyArtifact { approved: false });

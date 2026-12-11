@@ -248,9 +248,9 @@ impl DeferredToolchain {
                     .map(|physical| -> Result<_> {
                         use std::os::unix::ffi::OsStrExt;
                         let logical = package.coordinates.runtime_logical_path(&physical);
-                        Ok(crate::build_runtime::BuildPath::new(
+                        crate::build_runtime::BuildPath::new(
                             logical.as_os_str().as_bytes().to_vec(),
-                        )?)
+                        )
                     })
                     .transpose()?;
                 (package, false, Vec::new(), source_driver)

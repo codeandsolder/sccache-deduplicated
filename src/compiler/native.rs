@@ -1323,6 +1323,7 @@ fn prepare_toolchain(
     command: &mut CommandSpec,
     inputs: &TreeManifest,
 ) -> Result<PreparedToolchain> {
+    let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
     let opaque = packager.uses_opaque_scope() && opaque_compiler_extension(command, inputs);
     let preserves_environment = packager.preserves_environment();
     let start = Instant::now();
@@ -2394,16 +2395,13 @@ impl CompilerPlan {
             additional_identity,
             coordinates: toolchain_coordinates,
             source_driver,
-        } = {
-            let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
-            prepare_toolchain(
-                toolchain,
-                toolchain_digests,
-                native,
-                &mut command,
-                inputs.manifest(),
-            )?
-        };
+        } = prepare_toolchain(
+            toolchain,
+            toolchain_digests,
+            native,
+            &mut command,
+            inputs.manifest(),
+        )?;
         runtime_dependencies::configure_temp(
             &mut command,
             observes_runtime,
@@ -4945,10 +4943,10 @@ pub mod stable;
                 Vec::new(),
             ))?
             .context("missing original retained work products")?;
+        let cold_dir = tempfile::tempdir_in(fixture.root.path())?;
+        let cold_store = NativeStore::open(&cold_dir.path().join("store"))?;
         for value in [43, 456, 42] {
             let next = plan(value)?;
-            let cold_dir = tempfile::tempdir_in(fixture.root.path())?;
-            let cold_store = NativeStore::open(&cold_dir.path().join("store"))?;
             let (cold, cold_plan, _) = execute_observed_fixture(&next, &cold_store, &policy)?;
             let (mut warm, warm_plan, receipts) =
                 execute_observed_fixture(&next, &fixture.store, &policy)?;
@@ -4963,6 +4961,12 @@ pub mod stable;
                 "warm attempt not approved"
             );
             check_observed_codegen_reuse(&warm)?;
+            assert!(!cold.incremental_seed_used());
+            eprintln!(
+                "edit {value}: cold {:?}; warm {:?}",
+                cold.timings(),
+                warm.timings()
+            );
             let warm_key = warm_plan.spec.action_request()?.action_fingerprint()?;
             assert_eq!(
                 warm_key,
@@ -4986,24 +4990,29 @@ pub mod stable;
                     Vec::new(),
                 ))?
                 .context("missing retained warm successor")?;
-            let seed = crate::build_runtime::ObservedIncrementalSeed::select(
-                &next.spec,
-                &fixture.store,
-                64 << 20,
-            )?
-            .context("missing warm replay")?;
-            let mut replayed = next.clone();
-            let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } =
-                replayed.replay_runtime(None, &seed.proof().replay)?
-            else {
-                anyhow::bail!("retained replay does not verify current source");
-            };
-            replayed.spec.resolve_dependencies(Some(evidence))?;
-            assert_eq!(
-                warm_key,
-                replayed.spec.action_request()?.action_fingerprint()?
-            );
+            assert_observed_replay_key(next, &fixture.store, &warm_plan)?;
         }
+        Ok(())
+    }
+
+    fn assert_observed_replay_key(
+        mut replayed: CompilerPlan,
+        store: &NativeStore,
+        warm_plan: &CompilerPlan,
+    ) -> Result<()> {
+        let seed =
+            crate::build_runtime::ObservedIncrementalSeed::select(&replayed.spec, store, 64 << 20)?
+                .context("missing warm replay")?;
+        let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } =
+            replayed.replay_runtime(None, &seed.proof().replay)?
+        else {
+            anyhow::bail!("retained replay does not verify current source");
+        };
+        replayed.spec.resolve_dependencies(Some(evidence))?;
+        assert_eq!(
+            warm_plan.spec.action_request()?.action_fingerprint()?,
+            replayed.spec.action_request()?.action_fingerprint()?
+        );
         Ok(())
     }
 
