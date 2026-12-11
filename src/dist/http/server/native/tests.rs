@@ -1077,7 +1077,7 @@ fn scheduler_incremental_metadata_uses_http_but_tree_leases_do_not() -> Result<(
                     .body(body)
                     .send()
                     .await?;
-                assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+                assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
             }
             for request in [
                 TreeIngressRequest::Renew {
@@ -1093,7 +1093,7 @@ fn scheduler_incremental_metadata_uses_http_but_tree_leases_do_not() -> Result<(
                     .body(codec().encode(&request)?)
                     .send()
                     .await?;
-                assert!(!rejected.status().is_success());
+                assert_eq!(rejected.status(), StatusCode::CONFLICT);
             }
             Ok(())
         })
