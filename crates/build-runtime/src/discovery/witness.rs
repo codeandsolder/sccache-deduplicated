@@ -213,16 +213,25 @@ impl ProbeWitness {
                 .is_some_and(|binding| binding.requested == cwd.as_os_str())
     }
 
-    /// Validate the consumer's launch directory even for independent probes:
-    /// a failed chdir must never become a successful memo hit.
-    #[must_use = "reuse requires a current witness for the consumer directory"]
-    pub fn is_current_in(&self, cwd: &Path) -> bool {
-        self.cwd.is_some()
-            && self.applies_to(cwd)
-            && cwd.is_absolute()
-            && cwd.is_dir()
-            && accessat(CWD, cwd, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
-            && self.is_current()
+    /// Validate the consumer's launch directory and the retained observations.
+    ///
+    /// # Errors
+    /// The caller's query deadline or cancellation was reached.
+    pub fn validate_in(
+        &self,
+        cwd: &Path,
+        control: &crate::QueryControl<'_>,
+    ) -> anyhow::Result<bool> {
+        control.check()?;
+        if self.cwd.is_none()
+            || !self.applies_to(cwd)
+            || !cwd.is_absolute()
+            || !cwd.is_dir()
+            || accessat(CWD, cwd, Access::EXEC_OK, AtFlags::EACCESS).is_err()
+        {
+            return Ok(false);
+        }
+        self.validate(control)
     }
 
     pub(super) const fn viable(&self) -> bool {
@@ -350,24 +359,34 @@ impl ProbeWitness {
         }
     }
 
-    /// Check every recorded success and failure against the current namespace.
-    #[must_use = "reuse requires a current filesystem witness"]
-    pub fn is_current(&self) -> bool {
-        !self.volatile
-            && (!self.cwd_sensitive || self.cwd.as_ref().is_some_and(WorkingDirectory::is_current))
-            && !self.paths.is_empty()
-            && self.paths.len() <= MAX_PATHS
-            && self.path_bytes <= MAX_PATH_BYTES
-            && self
+    /// Check recorded success and failure against the current namespace.
+    ///
+    /// # Errors
+    /// The caller's query deadline or cancellation was reached.
+    pub fn validate(&self, control: &crate::QueryControl<'_>) -> anyhow::Result<bool> {
+        control.check()?;
+        if self.volatile
+            || (self.cwd_sensitive && !self.cwd.as_ref().is_some_and(WorkingDirectory::is_current))
+            || self.paths.is_empty()
+            || self.paths.len() > MAX_PATHS
+            || self.path_bytes > MAX_PATH_BYTES
+            || self
                 .paths
                 .keys()
                 .map(|path| path.as_encoded_bytes().len())
                 .sum::<usize>()
-                == self.path_bytes
-            && self
-                .paths
-                .iter()
-                .all(|(path, original)| original.is_current(Path::new(path)))
+                != self.path_bytes
+        {
+            return Ok(false);
+        }
+        for (path, original) in &self.paths {
+            control.check()?;
+            if !original.is_current(Path::new(path)) {
+                return Ok(false);
+            }
+        }
+        control.check()?;
+        Ok(true)
     }
 }
 
@@ -455,19 +474,46 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_validation_is_not_a_stale_witness() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let directory = tempfile::tempdir()?;
+        let mut witness = ProbeWitness::default();
+        for index in 0..16 {
+            witness.observe(&directory.path().join(index.to_string()));
+        }
+        let checkpoints = AtomicUsize::new(0);
+        let control = crate::QueryControl {
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            output_limit: 0,
+            cancelled: &|| checkpoints.fetch_add(1, Ordering::Relaxed) >= 4,
+        };
+        assert!(witness.validate(&control).is_err());
+        assert!(witness.validate(&crate::QueryControl {
+            cancelled: &|| false,
+            ..control
+        })?);
+        Ok(())
+    }
+
+    #[test]
     fn absence_is_revalidated_and_witness_budget_is_bounded() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("not-present");
+        let control = crate::QueryControl {
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            output_limit: 0,
+            cancelled: &|| false,
+        };
         let mut witness = ProbeWitness::default();
         witness.observe(&path);
-        assert!(witness.is_current());
+        assert!(witness.validate(&control)?);
         std::fs::write(&path, b"now present")?;
-        assert!(!witness.is_current());
+        assert!(!witness.validate(&control)?);
         let mut witness = ProbeWitness::default();
         for index in 0..=MAX_PATHS {
             witness.observe(&directory.path().join(index.to_string()));
         }
-        assert!(!witness.is_current());
+        assert!(!witness.validate(&control)?);
         assert!(witness.paths.is_empty());
         Ok(())
     }

@@ -2,7 +2,7 @@
 //! compiler/proxy objects. Every reuse verifies the actual filesystem inputs
 //! (including absent lookups and selected executable/interpreter images).
 use crate::build_runtime::ContentId;
-use crate::build_runtime::{DiscoveryMode, discovery::ProbeWitness};
+use crate::build_runtime::{DiscoveryMode, QueryControl, discovery::ProbeWitness};
 use crate::server::shared::{
     digests::MemoTransport,
     probe_store::{MAX_ENTRY_BYTES, ProbeStore, Update},
@@ -147,7 +147,12 @@ impl Invocation {
                 .is_ok_and(|script| script.is_none())
     }
 
-    fn execute(&self, mode: DiscoveryMode) -> Result<(Output, Option<ProbeWitness>)> {
+    fn execute(
+        &self,
+        mode: DiscoveryMode,
+        control: &QueryControl<'_>,
+    ) -> Result<(Output, Option<ProbeWitness>)> {
+        control.check()?;
         let private = tempfile::Builder::new()
             .prefix("sccache-probe-")
             .tempdir()?;
@@ -167,8 +172,14 @@ impl Invocation {
             Some(ProbeInput::Stdin(source)) => Some(source.as_slice()),
             None => None,
         };
-        let (output, observed) =
-            super::probe::run(command, private.path(), &BTreeSet::new(), stdin, mode)?;
+        let (output, observed) = crate::build_runtime::discovery::query(
+            command,
+            private.path(),
+            &BTreeSet::new(),
+            stdin,
+            mode,
+            control,
+        )?;
         Ok((output, observed.probe_witness))
     }
 }
@@ -186,9 +197,15 @@ struct Entry {
 }
 
 impl Entry {
-    fn is_current(&self, cwd: &Path) -> bool {
-        self.stdout.len().saturating_add(self.stderr.len()) <= OUTPUT_LIMIT
-            && self.witness.is_current_in(cwd)
+    const fn output_size(&self) -> usize {
+        self.stdout.len().saturating_add(self.stderr.len())
+    }
+
+    fn validate(&self, cwd: &Path, control: &QueryControl<'_>) -> Result<bool> {
+        if self.output_size() > OUTPUT_LIMIT {
+            return Ok(false);
+        }
+        self.witness.validate_in(cwd, control)
     }
 
     fn output(self) -> Output {
@@ -216,24 +233,26 @@ impl Record {
         crate::ipc::decode(bytes).ok()
     }
 
-    fn publication(output: &Output, witness: Option<ProbeWitness>) -> Update {
+    fn publication(
+        output: &Output,
+        witness: Option<ProbeWitness>,
+        control: &QueryControl<'_>,
+    ) -> Result<Update> {
         if !Self::eligible(output) {
-            return Update::Discard;
+            return Ok(Update::Discard);
         }
-        let record = witness.filter(ProbeWitness::is_current).map_or_else(
-            || Self::CaptureSince(SystemTime::now()),
-            |witness| {
-                Self::Observed(Entry {
-                    stdout: output.stdout.clone(),
-                    stderr: output.stderr.clone(),
-                    witness,
-                })
-            },
-        );
-        match crate::ipc::encode(&record) {
+        let record = match witness {
+            Some(witness) if witness.validate(control)? => Self::Observed(Entry {
+                stdout: output.stdout.clone(),
+                stderr: output.stderr.clone(),
+                witness,
+            }),
+            _ => Self::CaptureSince(SystemTime::now()),
+        };
+        Ok(match crate::ipc::encode(&record) {
             Ok(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::Publish(bytes),
             _ => Update::Discard,
-        }
+        })
     }
 
     fn eligible(output: &Output) -> bool {
@@ -281,13 +300,24 @@ impl ProbeMemo {
     /// Synchronous queries already running under an admitted blocking
     /// preparation use exactly the same verified transaction as detection.
     pub(super) fn run_sync(&self, invocation: &Invocation) -> Result<Output> {
+        super::preparation::with_discovery_control(|control| {
+            self.run_controlled(invocation, control)
+        })
+    }
+
+    fn run_controlled(
+        &self,
+        invocation: &Invocation,
+        control: &QueryControl<'_>,
+    ) -> Result<Output> {
+        control.check()?;
         // An initial PATH search occurs before the tracer attaches.
         // Opaque scripts may also reenter the managed daemon. Host-sensitive
         // queries depend on state a filesystem witness cannot verify. None
         // can hold a reusable query slot while executing.
         if invocation.host_sensitive || !invocation.witnessable() {
             return invocation
-                .execute(DiscoveryMode::CaptureOnly)
+                .execute(DiscoveryMode::CaptureOnly, control)
                 .map(|(output, _)| output);
         }
         // A shared slot retains the first observed result. If it is scoped
@@ -301,14 +331,18 @@ impl ProbeMemo {
             {
                 return Ok((None, Update::Keep));
             }
-            Self::query_record(invocation, candidate).map(|(output, update)| (Some(output), update))
+            Self::query_record(invocation, candidate, control)
+                .map(|(output, update)| (Some(output), update))
         })?;
+        control.check()?;
         if let Some(output) = result {
             return Ok(output);
         }
-        self.transact(invocation.key(), |candidate| {
-            Self::query(invocation, candidate)
-        })
+        let output = self.transact(invocation.key(), |candidate| {
+            Self::query_record(invocation, candidate.and_then(Record::decode), control)
+        })?;
+        control.check()?;
+        Ok(output)
     }
 
     fn transact<T>(
@@ -324,27 +358,34 @@ impl ProbeMemo {
         }
     }
 
+    #[cfg(test)]
     fn query(invocation: &Invocation, candidate: Option<&[u8]>) -> Result<(Output, Update)> {
-        Self::query_record(invocation, candidate.and_then(Record::decode))
+        super::preparation::with_discovery_control(|control| {
+            Self::query_record(invocation, candidate.and_then(Record::decode), control)
+        })
     }
 
     fn query_record(
         invocation: &Invocation,
         candidate: Option<Record>,
+        control: &QueryControl<'_>,
     ) -> Result<(Output, Update)> {
-        let cancellation = super::preparation::cancellation_token();
-        ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
+        control.check()?;
         match candidate {
-            Some(Record::Observed(previous)) if previous.is_current(&invocation.cwd) => {
-                ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
+            Some(Record::Observed(previous)) if previous.validate(&invocation.cwd, control)? => {
+                control.check()?;
+                ensure!(
+                    previous.output_size() as u64 <= control.output_limit,
+                    "compiler discovery output exceeded its budget"
+                );
                 trace!("verified compiler probe memo hit");
                 return Ok((previous.output(), Update::Keep));
             }
             Some(Record::CaptureSince(created))
                 if created.elapsed().is_ok_and(|age| age < CAPTURE_HINT_AGE) =>
             {
-                let (output, _) = invocation.execute(DiscoveryMode::CaptureOnly)?;
-                ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
+                let (output, _) = invocation.execute(DiscoveryMode::CaptureOnly, control)?;
+                control.check()?;
                 let update = if Record::eligible(&output) {
                     Update::Keep
                 } else {
@@ -354,10 +395,9 @@ impl ProbeMemo {
             }
             _ => {}
         }
-        let (output, witness) = invocation.execute(DiscoveryMode::Witness)?;
-        ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
-        let update = Record::publication(&output, witness);
-        ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
+        let (output, witness) = invocation.execute(DiscoveryMode::Witness, control)?;
+        let update = Record::publication(&output, witness, control)?;
+        control.check()?;
         Ok((output, update))
     }
 }
@@ -551,6 +591,20 @@ int main(int argc, char **argv) {
         let warm = memo.run(query(), &pool).await?;
         let warm_elapsed = started.elapsed();
         assert_eq!(warm.stdout, first.stdout);
+        // The private source pathname is allocated afresh on each physical
+        // execution, so retaining it proves a real warm hit. A caller with a
+        // smaller output budget must fail without evicting that observation.
+        let control = QueryControl {
+            deadline: std::time::Instant::now() + Duration::from_secs(10),
+            output_limit: u64::try_from(warm.stdout.len() + warm.stderr.len())? - 1,
+            cancelled: &|| false,
+        };
+        let error = memo
+            .run_controlled(&query(), &control)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("warm probe exceeded its output budget"))?;
+        assert!(error.to_string().contains("output exceeded its budget"));
+        assert_eq!(memo.run(query(), &pool).await?.stdout, first.stdout);
         eprintln!("shared={shared}: concurrent cold pair {cold:?}, warm hit {warm_elapsed:?}");
         fs_err::write(include.join("optional.h"), b"FOUND_HEADER\n")?;
         let changed = memo.run(query(), &pool).await?;
@@ -637,7 +691,11 @@ int main(int argc, char **argv) {
             stdout: b"not a reusable result".to_vec(),
             stderr: Vec::new(),
         };
-        let Update::Publish(bytes) = Record::publication(&output, None) else {
+        let Update::Publish(bytes) =
+            super::super::preparation::with_discovery_control(|control| {
+                Record::publication(&output, None, control)
+            })?
+        else {
             anyhow::bail!("missing capture policy");
         };
         assert!(matches!(
@@ -649,7 +707,9 @@ int main(int argc, char **argv) {
             ..output
         };
         assert!(matches!(
-            Record::publication(&failed, None),
+            super::super::preparation::with_discovery_control(|control| Record::publication(
+                &failed, None, control
+            ))?,
             Update::Discard
         ));
         Ok(())
@@ -821,7 +881,10 @@ int main(int argc, char **argv) {
                 let mut memo = Vec::new();
                 for _ in 0..16 {
                     let start = Instant::now();
-                    let (fresh, _) = query().execute(DiscoveryMode::CaptureOnly)?;
+                    let (fresh, _) =
+                        super::super::preparation::with_discovery_control(|control| {
+                            query().execute(DiscoveryMode::CaptureOnly, control)
+                        })?;
                     capture.push(start.elapsed());
                     let start = Instant::now();
                     let (hit, update) = ProbeMemo::query(&query(), Some(&bytes))?;
@@ -888,13 +951,20 @@ int main(int argc, char **argv) {
                 let mut reusable = 0;
                 for _ in 0..7 {
                     let started = Instant::now();
-                    let (output, witness) = query().execute(mode)?;
+                    let (output, witness) =
+                        super::super::preparation::with_discovery_control(|control| {
+                            query().execute(mode, control)
+                        })?;
                     ensure!(
                         output.status.success(),
                         "probe failed: {}",
                         String::from_utf8_lossy(&output.stderr)
                     );
-                    reusable += usize::from(witness.is_some_and(|witness| witness.is_current()));
+                    if let Some(witness) = witness {
+                        reusable += usize::from(super::super::preparation::with_discovery_control(
+                            |control| witness.validate(control),
+                        )?);
+                    }
                     elapsed.push(started.elapsed());
                 }
                 elapsed.sort_unstable();
