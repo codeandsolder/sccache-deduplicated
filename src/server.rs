@@ -1724,12 +1724,8 @@ where
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        if let Some(client) = me.native_compiler() {
-            let selected = crate::compiler::preparation::limit_detection(
-                client,
-                me.lower_launcher(&exe, &cmd, &cwd, &env_vars),
-            )
-            .await;
+        if me.native_compiler().is_some() {
+            let selected = me.lower_launcher(&exe, &cmd, &cwd, &env_vars).await;
             match selected {
                 Ok(Some(job)) => return Ok(PreparedCompile::Job(Box::new(job))),
                 Ok(None) => {}
@@ -1760,12 +1756,16 @@ where
         if self.compiler_aliases.resolve(executable.to_owned())? != executable {
             return Ok(None);
         }
-        let Some(selected) = crate::compiler::wrapper::select(
-            executable.to_owned(),
-            args.to_vec(),
-            cwd.to_owned(),
-            environment.to_vec(),
-            &self.rt,
+        let client = self.native_compiler().context("missing native compiler")?;
+        let Some(selected) = crate::compiler::preparation::limit_detection(
+            client,
+            crate::compiler::wrapper::select(
+                executable.to_owned(),
+                args.to_vec(),
+                cwd.to_owned(),
+                environment.to_vec(),
+                &self.rt,
+            ),
         )
         .await?
         else {
@@ -1777,6 +1777,7 @@ where
             cwd,
             environment,
         } = selected;
+        debug!("guarded launcher selected compiler {:?}", driver.invoked);
         let compiler = self
             .compiler_info_resolved(driver.invoked.clone(), &cwd, &arguments, &environment)
             .await?;
@@ -1872,7 +1873,10 @@ where
         args: &[OsString],
         env: &[(OsString, OsString)],
     ) -> Result<Box<dyn Compiler<C>>> {
-        let detection = get_compiler_info::<C>(
+        // Compiler detection carries sizeable platform-specific async state.
+        // Keep that future at a single heap-owned boundary: nested detection
+        // admission and launcher selection must not copy it onto the stack.
+        let detection = Box::pin(get_compiler_info::<C>(
             self.creator.clone(),
             &path,
             cwd,
@@ -1894,7 +1898,7 @@ where
                     .native_compiler()
                     .map(|client| client.compiler_probes()),
             },
-        );
+        ));
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let result = if let Some(client) = self.native_compiler() {
             crate::compiler::preparation::limit_detection(client, detection).await

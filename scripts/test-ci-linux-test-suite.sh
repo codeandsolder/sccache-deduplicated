@@ -31,7 +31,11 @@ case "$1" in
       --binaries-metadata)
         if [[ "$3" == "$TEST_SCRATCH/target/nextest-release/target/nextest/binaries-metadata.json" ]]; then
           cat "$TEST_SCRATCH/target/nextest-release/target/debug/sccache" >> "$TEST_SCRATCH/smoke-subjects"
-          [[ "${*: -1}" == '(binary(=native_dist) & (test(=native_final_binary_smoke) | test(=native_driver_wrapper_contracts) | test(=native_wave7_cross_compiler_contract))) | (binary(=dist) & test(=test_dist_basic))' ]]
+          printf '%s\n' "${*: -1}" >> "$TEST_SCRATCH/smoke-filters"
+          [[ " $* " == *' --no-tests=fail '* ]]
+          if [[ "${*: -1}" == 'binary(=native_dist) & test(=native_wave7_cross_compiler_contract)' ]]; then
+            exit "${WAVE7_STATUS:-0}"
+          fi
         else
           [[ "$(cat "$3")" == '{"metadata":"fixture"}' ]]
         fi
@@ -135,8 +139,18 @@ printf 'archived\n' > "$scratch/target/nextest-release/target/debug/sccache"
 printf 'peer\n' > "$scratch/peer"
 printf 'dashboard\n' > "$scratch/target/scheduler-dashboard/sccache"
 bash scripts/ci-linux-test-suite.sh smoke "$scratch/peer"
-printf 'peer\n' > "$scratch/expected-subjects"
+printf 'peer\npeer\npeer\n' > "$scratch/expected-subjects"
 cmp "$scratch/expected-subjects" "$scratch/smoke-subjects"
+cat > "$scratch/expected-filters" <<'FILTERS'
+(binary(=native_dist) & test(=native_final_binary_smoke)) | (binary(=dist) & test(=test_dist_basic))
+binary(=native_dist) & test(=native_driver_wrapper_contracts)
+binary(=native_dist) & test(=native_wave7_cross_compiler_contract)
+FILTERS
+cmp "$scratch/expected-filters" "$scratch/smoke-filters"
+# A missing cross-compiler test (nextest --no-tests=fail) blocks the package.
+result=0
+WAVE7_STATUS=23 bash scripts/ci-linux-test-suite.sh smoke "$scratch/peer" || result=$?
+[[ "$result" == 23 ]]
 [[ ! -e "$scratch/compile" ]]
 printf 'Routine unit tests and doctests share a build graph; archived release tests do not rebuild.\n'
 printf 'The one final executable receives the focused smoke, without rebuilding or rerunning the full contract.\n'

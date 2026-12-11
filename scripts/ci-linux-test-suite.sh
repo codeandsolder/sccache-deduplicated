@@ -143,12 +143,23 @@ case "$tier" in
     # Reuse the archived harness to exercise the exact published ELF.
     install -m 0755 "$2" "$subject"
     cmp "$2" "$subject"
-    env -u CARGO_BUILD_WARNINGS cargo nextest run --binaries-metadata "$metadata" \
-      --cargo-metadata "$target/nextest/cargo-metadata.json" \
-      --workspace-remap "$PWD" --target-dir-remap "$target" \
-      --profile ci-isolated --run-ignored all --no-fail-fast --no-tests=fail \
-      -E '(binary(=native_dist) & (test(=native_final_binary_smoke) | test(=native_driver_wrapper_contracts) | test(=native_wave7_cross_compiler_contract))) | (binary(=dist) & test(=test_dist_basic))'
-    exit
+    # Individually required selections make a missing named test fatal even
+    # when an archived executable inventory contains other smoke tests.
+    # All selections exercise the same already-installed final executable.
+    smoke_filters=(
+      '(binary(=native_dist) & test(=native_final_binary_smoke)) | (binary(=dist) & test(=test_dist_basic))'
+      'binary(=native_dist) & test(=native_driver_wrapper_contracts)'
+      'binary(=native_dist) & test(=native_wave7_cross_compiler_contract)'
+    )
+    status=0
+    for smoke in "${smoke_filters[@]}"; do
+      env -u CARGO_BUILD_WARNINGS cargo nextest run --binaries-metadata "$metadata" \
+        --cargo-metadata "$target/nextest/cargo-metadata.json" \
+        --workspace-remap "$PWD" --target-dir-remap "$target" \
+        --profile ci-isolated --run-ignored all --no-fail-fast --no-tests=fail \
+        -E "$smoke" || status=$?
+    done
+    exit "$status"
     ;;
   *) exit 2 ;;
 esac
