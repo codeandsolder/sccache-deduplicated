@@ -249,6 +249,8 @@ pub struct RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     standalone_source_projection: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    private_output_directory: Option<&'static str>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     projected_dependency_dirs: BTreeSet<PathBuf>,
     stdin: Option<Arc<[u8]>>,
     exact_outputs: bool,
@@ -1441,6 +1443,8 @@ fn native_normalizes_cwd(arguments: &[Argument<ArgData>]) -> bool {
 const NATIVE_REMAPPED_CWD: &str = "/sccache/cwd";
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 const STANDALONE_SOURCE_ROOT: &str = "/__sccache/native/rust-source";
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+const NATIVE_OUTPUT_DIRECTORY: &str = "/out/rust";
 
 // Coverage filenames are report identities, not merely reproducibility
 // metadata. Unlike ordinary codegen they must retain the source namespace.
@@ -5381,6 +5385,17 @@ where
                 &arguments,
                 source_files.iter().chain(&observed_dirs),
             );
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let relocate_output_directory = native_discovery
+            && !opaque
+            && !custom_backend
+            && !is_clippy_driver(&self.executable)
+            && !self.parsed_args.exact_outputs
+            && self.parsed_args.link_mode == RustLinkMode::None
+            && self.parsed_args.emit.contains("link")
+            && !native_coverage_enabled(&arguments)
+            && native_normalizes_cwd(&arguments)
+            && !operands::requires_physical_layout(&arguments);
         Ok(HashResult {
             key,
             compilation: Box::new(RustCompilation {
@@ -5388,6 +5403,9 @@ where
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 standalone_source_projection,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                private_output_directory: relocate_output_directory
+                    .then_some(NATIVE_OUTPUT_DIRECTORY),
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 result_policy: super::packaging::RustResultPolicy::new(
                     // A no-codegen query cannot prove the external closure
@@ -5565,6 +5583,11 @@ impl Compilation for RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_rust_incremental(&self) -> bool {
         self.incremental
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_private_output_directory(&self) -> Option<&'static str> {
+        self.private_output_directory
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -10153,6 +10176,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 standalone_source_projection: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                private_output_directory: None,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 projected_dependency_dirs: BTreeSet::new(),
@@ -10454,6 +10479,8 @@ const _: () = {{
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            private_output_directory: None,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             projected_dependency_dirs: BTreeSet::new(),
@@ -10747,6 +10774,8 @@ const _: () = {{
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            private_output_directory: None,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             projected_dependency_dirs: BTreeSet::new(),
@@ -10840,6 +10869,8 @@ const _: () = {{
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            private_output_directory: None,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]

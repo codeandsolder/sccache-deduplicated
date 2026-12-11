@@ -60,7 +60,17 @@ impl RustCompilation {
         );
         for (index, argument) in self.arguments.iter().enumerate() {
             let mut argument = argument.clone();
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let private = self
+                .private_output_directory
+                .filter(|_| matches!(argument.get_data(), Some(ArgData::OutDir(_))));
             super::operands::map_paths(&mut argument, |_, path| {
+                // Lower only the typed delivery operand, never an input
+                // that happens to reside in the caller's output directory.
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                if let Some(directory) = private {
+                    return Some(directory.into());
+                }
                 transformer.as_dist(path).map(std::path::PathBuf::from)
             })
             .with_context(|| format!("cannot lower native Rust path operand {index}"))?;
