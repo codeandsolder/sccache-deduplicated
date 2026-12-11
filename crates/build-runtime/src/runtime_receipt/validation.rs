@@ -90,7 +90,41 @@ struct Reconciliation<'a, C> {
     executed_images: Vec<RuntimeNode>,
 }
 
-impl<C: CallerNamespace> Reconciliation<'_, C> {
+impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
+    fn new(
+        namespace: &'a ManifestNamespace<'a>,
+        caller: &'a mut C,
+        private_mounts: &'a BTreeMap<BuildPath, crate::TreeManifest>,
+        members: &'a BTreeSet<BuildPath>,
+    ) -> Result<Self> {
+        let mut overlay = RuntimeOverlay::new(namespace);
+        overlay.mount_private(private_mounts)?;
+        Ok(Self {
+            overlay,
+            mount_points: namespace.mount_points(),
+            caller,
+            discovered: BTreeMap::new(),
+            members,
+            discovered_members: BTreeMap::new(),
+            absence: BTreeSet::new(),
+            enumerated: BTreeSet::new(),
+            observed_directories: BTreeMap::new(),
+            extended: false,
+            executed_images: Vec::new(),
+        })
+    }
+
+    fn replay<'b>(
+        &mut self,
+        observations: impl IntoIterator<Item = &'b RuntimeObservation>,
+    ) -> Result<()> {
+        for observation in observations {
+            self.observe(observation)
+                .with_context(|| format!("runtime observation {observation:?}"))?;
+        }
+        Ok(())
+    }
+
     fn discover(&mut self, path: &BuildPath, record_absence: bool) -> Result<CallerEntry> {
         let entry = if let Some(entry) = self.discovered.get(path) {
             entry.clone()
@@ -960,31 +994,70 @@ pub fn reconcile<'a>(
         receipt.private_mounts.keys().eq(authorized_private_mounts),
         "runtime receipt private mounts differ from execution contract"
     );
-    let mut overlay = RuntimeOverlay::new(namespace);
-    overlay.mount_private(&receipt.private_mounts)?;
-    let mut replay = Reconciliation {
-        overlay,
-        mount_points: namespace.mount_points(),
-        caller,
-        discovered: BTreeMap::new(),
-        members,
-        discovered_members: BTreeMap::new(),
-        absence: BTreeSet::new(),
-        enumerated: BTreeSet::new(),
-        observed_directories: BTreeMap::new(),
-        extended: false,
-        executed_images: Vec::new(),
-    };
-    for observation in &receipt.observations {
-        replay
-            .observe(observation)
-            .with_context(|| format!("runtime observation {observation:?}"))?;
-    }
+    let mut replay = Reconciliation::new(namespace, caller, &receipt.private_mounts, members)?;
+    replay.replay(&receipt.observations)?;
     if replay.extended {
         return Ok(Validation::Retry);
     }
     replay.caller.negative_witnesses(&replay.absence);
     Ok(Validation::Verified(absence_identity(&replay.absence)?))
+}
+
+/// Replay the completed prefix against the worker's own admitted root.
+/// No caller discovery occurs here: the origin still has to reconcile
+/// the complete receipt before it can authorize reuse or publication.
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) fn shadowed_link_operands<'a>(
+    namespace: &'a ManifestNamespace<'a>,
+    private_mounts: &'a BTreeMap<BuildPath, crate::TreeManifest>,
+    observations: impl IntoIterator<Item = &'a RuntimeObservation>,
+    missing: impl IntoIterator<Item = &'a ObservedPath>,
+) -> Result<BTreeSet<ObservedPath>> {
+    struct AdmittedOnly;
+    impl CallerNamespace for AdmittedOnly {
+        fn discover(&mut self, _: &BuildPath) -> Result<CallerEntry> {
+            Ok(CallerEntry::Private)
+        }
+
+        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
+            Ok(Vec::new())
+        }
+    }
+    let members = BTreeSet::new();
+    let mut caller = AdmittedOnly;
+    let mut replay = Reconciliation::new(namespace, &mut caller, private_mounts, &members)?;
+    replay.replay(observations)?;
+    let mut shadowed = BTreeSet::new();
+    for operand in missing {
+        match replay
+            .overlay
+            .resolve(operand, ResolutionPolicy::ordinary(true))?
+        {
+            NamespaceLookup::Failed {
+                path,
+                reason: LookupFailure::Absent,
+                ..
+            } => {
+                if replay.overlay.entry(&path)? == PathState::PrivateAbsent {
+                    shadowed.insert(operand.clone());
+                }
+            }
+            NamespaceLookup::Failed {
+                reason: LookupFailure::NotDirectory,
+                ..
+            } => {
+                shadowed.insert(operand.clone());
+            }
+            other => anyhow::bail!(
+                "missing live linker operand contradicts runtime prefix: {operand:?}: {other:?}"
+            ),
+        }
+    }
+    Ok(shadowed)
 }
 
 /// Identity of a complete set of independently verified absent names.
@@ -1162,6 +1235,74 @@ mod tests {
                 &BTreeSet::new()
             )?,
             Validation::Verified(initial)
+        );
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn live_link_misses_follow_the_observed_overlay_not_the_baseline() -> Result<()> {
+        let manifest = baseline()?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let mutation = |name: &[u8], kind, target| -> Result<_> {
+            Ok(RuntimeObservation::Mutation {
+                path: operand(name)?,
+                target,
+                kind,
+                kernel_entries: BTreeMap::new(),
+                outcome: LookupOutcome::Success {
+                    resolved: None,
+                    link: None,
+                    opened: None,
+                },
+            })
+        };
+        let receipt = receipt(vec![
+            mutation(b"/lib/selected", MutationKind::Remove, None)?,
+            mutation(b"/tmp/generated", MutationKind::CreateDirectory, None)?,
+            mutation(
+                b"/src",
+                MutationKind::Rename { flags: 0 },
+                Some(operand(b"/tmp/moved")?),
+            )?,
+            open(
+                b"/tmp/generated/object",
+                libc::O_CREAT | libc::O_WRONLY,
+                opened(b"/tmp/generated/object")?,
+            )?,
+        ])?;
+        let missing = [
+            b"/lib/selected".as_slice(),
+            b"/tmp/generated/missing",
+            b"/tmp/generated/object/child",
+            b"/src/missing",
+            b"/tmp/moved/missing",
+            b"/lib/unadmitted",
+        ]
+        .into_iter()
+        .map(operand)
+        .collect::<Result<BTreeSet<_>>>()?;
+        let shadowed = shadowed_link_operands(
+            &ns,
+            &receipt.private_mounts,
+            &receipt.observations,
+            &missing,
+        )?;
+        assert_eq!(
+            shadowed,
+            [
+                b"/lib/selected".as_slice(),
+                b"/tmp/generated/missing",
+                b"/tmp/generated/object/child",
+                b"/src/missing",
+            ]
+            .into_iter()
+            .map(operand)
+            .collect::<Result<BTreeSet<_>>>()?
         );
         Ok(())
     }

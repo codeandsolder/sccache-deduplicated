@@ -1111,6 +1111,27 @@ impl ObservationSession {
         self.gate.acquire()
     }
 
+    /// The caller holds the pathname permit while inspecting and replaying
+    /// the namespace. Reserved blocking opens have not completed yet and
+    /// cannot change pathname topology.
+    #[cfg(feature = "mapping")]
+    pub(crate) fn shadowed_link_operands(
+        &self,
+        namespace: &crate::runtime_receipt::namespace::ManifestNamespace<'_>,
+        missing: &BTreeSet<ObservedPath>,
+    ) -> Result<BTreeSet<ObservedPath>> {
+        let data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
+        crate::runtime_receipt::validation::shadowed_link_operands(
+            namespace,
+            &data.private_mounts,
+            data.observations.iter().flatten(),
+            missing,
+        )
+    }
+
     /// Record a successful worker-owned creation before releasing the
     /// waiting compiler. Such mutations are outside the traced process tree.
     pub(crate) fn created_node(&self, path: &BuildPath, mode: u32) -> Result<()> {

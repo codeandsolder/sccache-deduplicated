@@ -265,6 +265,20 @@ impl<'a> ManifestNamespace<'a> {
         Ok(self)
     }
 
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn with_runtime_mounts(
+        mut self,
+        mounts: impl IntoIterator<Item = BuildPath>,
+    ) -> Self {
+        self.mount_points.extend(mounts);
+        self
+    }
+
     /// Identify the mount boundaries available to mount-sensitive lookups.
     /// This deliberately excludes host mount IDs and backing paths.
     ///

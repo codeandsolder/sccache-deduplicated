@@ -30,16 +30,15 @@ enum Baseline {
 }
 
 impl super::PreparedBuild {
-    fn missing_link_operand(
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn live_manifest_namespace(
         &self,
-        path: &crate::runtime_receipt::ObservedPath,
-    ) -> Result<LinkProbeOutcome> {
-        use crate::runtime_receipt::namespace::{
-            ManifestNamespace, ManifestObject, NamespaceLookup,
-        };
-        if !self.observed {
-            return Ok(LinkProbeOutcome::Missing);
-        }
+    ) -> Result<crate::runtime_receipt::namespace::ManifestNamespace<'_>> {
+        use crate::runtime_receipt::namespace::ManifestNamespace;
         let root = self
             .views
             .get(&BuildPath::new(b"/".to_vec())?)
@@ -50,19 +49,13 @@ impl super::PreparedBuild {
             .filter(|(point, _)| point.as_bytes() != b"/")
             .map(|(point, view)| (point.clone(), view.manifest()))
             .collect();
-        let namespace = ManifestNamespace::new(root.manifest(), mounts)?;
-        let admitted = matches!(
-            namespace.resolve(path, true)?,
-            NamespaceLookup::Present {
-                object: ManifestObject::Entry(TreeEntry::File { .. }),
-                ..
-            }
-        );
-        Ok(if admitted {
-            LinkProbeOutcome::Shadowed
-        } else {
-            LinkProbeOutcome::Missing
-        })
+        let mut writable = self.writable.clone();
+        if self.incremental.is_some() {
+            writable.insert(BuildPath::new(
+                crate::RUST_INCREMENTAL_DIRECTORY.as_bytes().to_vec(),
+            )?);
+        }
+        Ok(ManifestNamespace::new(root.manifest(), mounts)?.with_runtime_mounts(writable))
     }
 
     fn link_operand_baseline(&self, path: &BuildPath) -> Result<Baseline> {
@@ -192,7 +185,7 @@ impl<'a> LinkNamespace<'a> {
         let root = self.root()?;
         let path = Path::new(std::ffi::OsStr::from_bytes(probe.path.as_bytes()));
         let Some(pinned) = pin(root, path, check)? else {
-            return build.missing_link_operand(&probe.path);
+            return Ok(LinkProbeOutcome::Missing);
         };
         let before = fstat(&pinned)?;
         if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {

@@ -2639,14 +2639,23 @@ fn assert_live_link_probes(
             bytes: None,
         }),
     );
-    for absent in [
-        b"/tmp/missing".as_slice(),
-        b"/tmp/outside",
-        b"/tmp/generated/not-a-directory",
-    ] {
+    for absent in [b"/tmp/missing".as_slice(), b"/tmp/outside"] {
         expected.insert(
             query(absent, LinkProbeKind::Contents)?,
             LinkProbeOutcome::Missing,
+        );
+    }
+    for shadowed in [
+        b"/tmp/subdir/absent".as_slice(),
+        b"/tmp/generated/not-a-directory",
+    ] {
+        expected.insert(
+            query(shadowed, LinkProbeKind::Contents)?,
+            if execution.build.observed {
+                LinkProbeOutcome::Shadowed
+            } else {
+                LinkProbeOutcome::Missing
+            },
         );
     }
     for kind in [LinkProbeKind::RegularFile, LinkProbeKind::Contents] {

@@ -1530,6 +1530,28 @@ impl LinkExecution<'_> {
                 .context("linker probe batch exceeds metadata limit")?;
             snapshots.insert(probe.clone(), snapshot);
         }
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(session) = self.observation {
+            use crate::wire::LinkProbeOutcome;
+            let missing = snapshots
+                .iter()
+                .filter(|(_, outcome)| **outcome == LinkProbeOutcome::Missing)
+                .map(|(probe, _)| probe.path.clone())
+                .collect::<BTreeSet<_>>();
+            if !missing.is_empty() {
+                let namespace = self.build.live_manifest_namespace()?;
+                let shadowed = session.shadowed_link_operands(&namespace, &missing)?;
+                for (probe, outcome) in &mut snapshots {
+                    if *outcome == LinkProbeOutcome::Missing && shadowed.contains(&probe.path) {
+                        *outcome = LinkProbeOutcome::Shadowed;
+                    }
+                }
+            }
+        }
         Ok(snapshots)
     }
 
