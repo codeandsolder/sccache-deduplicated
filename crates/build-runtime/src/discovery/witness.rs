@@ -429,11 +429,11 @@ mod tests {
             // unfollowed observations, including failed lookups.
             assert_eq!(
                 Some(&observation.followed),
-                Stamp::capture(stat(path)).as_ref()
+                Stamp::capture(stat(*path)).as_ref()
             );
             assert_eq!(
                 Some(&observation.lexical),
-                Stamp::capture(lstat(path)).as_ref()
+                Stamp::capture(lstat(*path)).as_ref()
             );
         }
 
