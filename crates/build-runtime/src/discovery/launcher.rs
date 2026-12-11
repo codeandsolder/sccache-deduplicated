@@ -164,6 +164,109 @@ impl PinnedRead {
     }
 }
 
+/// The initial exec must install the script interpreter, not a compiler
+/// which replaced the script between inspection and process creation.
+pub(super) struct InitialLauncher {
+    program: PathBuf,
+    arguments: Vec<std::ffi::OsString>,
+    interpreter: crate::FileVersion,
+}
+
+impl InitialLauncher {
+    pub(super) fn capture(command: &std::process::Command) -> Result<Self> {
+        use std::io::Read as _;
+        let program = PathBuf::from(command.get_program());
+        ensure!(
+            program.is_absolute(),
+            "guarded launcher must have an absolute path"
+        );
+        let root = open(
+            "/",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let mut current = program.clone();
+        let mut depth = 0;
+        loop {
+            let pinned =
+                PinnedRead::resolve(&root, &current, OFlags::RDONLY, ResolveFlags::empty())?;
+            let mut file = fs::File::from(pinned.reopen(OFlags::RDONLY)?);
+            let mut prefix = Vec::new();
+            (&mut file).take(256).read_to_end(&mut prefix)?;
+            if let Some(interpreter) = crate::executable::shebang_interpreter(&prefix)? {
+                ensure!(
+                    interpreter.is_absolute() && depth < 4,
+                    "unmodeled launcher interpreter chain"
+                );
+                current = interpreter;
+                depth += 1;
+            } else {
+                ensure!(
+                    depth > 0 && prefix.starts_with(b"\x7fELF"),
+                    "launcher does not install an ELF script interpreter"
+                );
+                return Ok(Self {
+                    program,
+                    arguments: command.get_args().map(std::ffi::OsStr::to_owned).collect(),
+                    interpreter: crate::FileVersion::from(&file.metadata()?),
+                });
+            }
+        }
+    }
+
+    pub(super) fn verify(&self, pid: Pid) -> Result<()> {
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        ensure!(
+            crate::FileVersion::from(&fs::metadata(proc.join("exe"))?) == self.interpreter,
+            "initial launcher interpreter changed"
+        );
+        let image = fs::read_link(proc.join("exe"))?;
+        let boundary = super::ExecBoundary::capture(
+            pid,
+            self.program.clone(),
+            image,
+            fs::read_link(proc.join("cwd"))?,
+        )?;
+        let prefix = boundary
+            .argv
+            .strip_suffix(self.arguments.as_slice())
+            .context("initial launcher arguments changed")?;
+        ensure!(
+            prefix.len() >= 2
+                && prefix[1..]
+                    .iter()
+                    .any(|arg| arg == self.program.as_os_str()),
+            "initial exec no longer installed the script invocation"
+        );
+        Ok(())
+    }
+}
+
+pub(super) fn installed_image(pid: Pid) -> Result<super::GuardedImage> {
+    use std::io::Read as _;
+    let path = PathBuf::from(format!("/proc/{pid}/exe"));
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    // The kernel has installed the file and holds its executable write
+    // exclusion. Bound the hash independently of the tracee's memory limits.
+    const MAX_IMAGE: u64 = 256 * 1024 * 1024;
+    ensure!(
+        metadata.is_file() && metadata.len() <= MAX_IMAGE,
+        "unmodeled selected executable size"
+    );
+    let version = crate::FileVersion::from(&metadata);
+    let mut digest = blake3::Hasher::new();
+    digest.update_reader((&file).take(MAX_IMAGE + 1))?;
+    ensure!(
+        crate::FileVersion::from(&file.metadata()?) == version,
+        "selected executable changed during capture"
+    );
+    Ok(super::GuardedImage {
+        digest: crate::ContentId(*digest.finalize().as_bytes()),
+        version,
+    })
+}
+
 fn read_only_flags(flags: OFlags) -> bool {
     let allowed = OFlags::CLOEXEC
         | OFlags::NOFOLLOW

@@ -5458,8 +5458,8 @@ fn native_driver_wrapper_contracts() -> Result<()> {
             native_driver_observes_wrapper_executable_chain,
         ),
         (
-            "script interpreter and environment",
-            native_script_driver_retains_interpreter_and_wrapper_environment,
+            "transparent script selection and object reuse",
+            native_transparent_script_driver,
         ),
     ])
 }
@@ -7809,11 +7809,10 @@ int main(int argc, char **argv) {
     Ok(())
 }
 
-/// A script driver is an interpreter chain, and may consume arbitrary
-/// caller environment even if the underlying GCC ignores those variables.
-fn native_script_driver_retains_interpreter_and_wrapper_environment(
-    fixture: &DirectCompilerFixture<'_>,
-) -> Result<()> {
+/// A transparent launcher may select arguments from arbitrary environment
+/// and output coordinates. Only the selected compiler's object semantics
+/// determine whether distinct destinations can share a result.
+fn native_transparent_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let cwd = fixture.cwd;
     let driver = cwd.join("script-gcc");
@@ -7821,42 +7820,96 @@ fn native_script_driver_retains_interpreter_and_wrapper_environment(
         &driver,
         br#"#!/bin/sh
 # This wrapper owns only compilation, not a linker target query.
+branch=0
 for arg in "$@"; do
-    if [ "$arg" = "-dumpmachine" ]; then exit 71; fi
+    case "$arg" in
+      -dumpmachine) exit 71 ;;
+      special.o) branch=1 ;;
+      -l*|-L*|-shared|-static) exec /usr/bin/gcc "$@" ;;
+    esac
 done
-exec /usr/bin/gcc "-DWRAPPER_SELECTED=$WRAPPER_VALUE" "-DASSEMBLER_SELECTED=$AS" "$@"
+exec /usr/bin/gcc "-DWRAPPER_SELECTED=$WRAPPER_VALUE" "-DASSEMBLER_SELECTED=$AS" "-DOUTPUT_SELECTED=$branch" -I"$STAGING_DIR/include" -L"$STAGING_DIR/lib" "$@"
 "#,
     )?;
     fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
     fs::write(
         cwd.join("script.c"),
-        b"int value = WRAPPER_SELECTED + ASSEMBLER_SELECTED;\n",
+        b"#include <value.h>\nint value = WRAPPER_SELECTED + ASSEMBLER_SELECTED + OUTPUT_SELECTED + INCLUDED;\n",
     )?;
-    let compile = |value: &str, assembler: &str| {
+    fs::create_dir_all(cwd.join("staging/include"))?;
+    fs::create_dir(cwd.join("staging/lib"))?;
+    fs::write(
+        cwd.join("staging/include/value.h"),
+        b"#define INCLUDED 11\n",
+    )?;
+    let compile = |value: &str, assembler: &str, output: &str| {
         fixture.run_configured(
             &driver,
-            &["-c", "script.c", "-o", "script.o"],
+            &["-c", "script.c", "-o", output],
             None,
             |command| {
-                command.env("WRAPPER_VALUE", value).env("AS", assembler);
+                command
+                    .env("WRAPPER_VALUE", value)
+                    .env("AS", assembler)
+                    .env("STAGING_DIR", cwd.join("staging"));
             },
         )
     };
-    let (first, _) = action_report(&compile("17", "3")?)?;
+    let (first, _) = action_report(&compile("17", "3", "script.o")?)?;
     let bytes = fs::read(cwd.join("script.o"))?;
     fs::remove_file(cwd.join("script.o"))?;
-    assert_eq!(
-        action_report(&compile("17", "3")?)?,
-        (first.clone(), "hit".into())
-    );
-    let (changed, _) = action_report(&compile("29", "3")?)?;
+    for output in ["script.o", "renamed.o", "another.o"] {
+        assert_eq!(
+            action_report(&compile("17", "3", output)?)?,
+            (first.clone(), "hit".into())
+        );
+        assert_eq!(fs::read(cwd.join(output))?, bytes);
+    }
+    let (branch, _) = action_report(&compile("17", "3", "special.o")?)?;
+    assert_ne!(branch, first);
+    assert_ne!(fs::read(cwd.join("special.o"))?, bytes);
+    let (changed, _) = action_report(&compile("29", "3", "script.o")?)?;
     assert_ne!(changed, first);
     assert_ne!(fs::read(cwd.join("script.o"))?, bytes);
     let previous = fs::read(cwd.join("script.o"))?;
-    let (other, origin) = action_report(&compile("29", "5")?)?;
+    let (other, origin) = action_report(&compile("29", "5", "script.o")?)?;
     assert_ne!(other, changed);
     assert_eq!(origin, "worker");
     assert_ne!(fs::read(cwd.join("script.o"))?, previous);
+
+    // Kconfig's null-source capability probes must share across changing
+    // output names even with launcher-injected search flags.
+    let null_probe = |output: &str| {
+        fixture.run_configured(
+            &driver,
+            &[
+                "-Werror",
+                "-fstack-protector-strong",
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                output,
+            ],
+            None,
+            |command| {
+                command
+                    .env("WRAPPER_VALUE", "17")
+                    .env("AS", "3")
+                    .env("STAGING_DIR", cwd.join("staging"));
+            },
+        )
+    };
+    let (key, _) = action_report(&null_probe("probe-first")?)?;
+    let null_bytes = fs::read(cwd.join("probe-first"))?;
+    for output in ["probe-second", "probe-third", "probe-fourth", "probe-fifth"] {
+        assert_eq!(
+            action_report(&null_probe(output)?)?,
+            (key.clone(), "hit".into())
+        );
+        assert_eq!(fs::read(cwd.join(output))?, null_bytes);
+    }
     Ok(())
 }
 

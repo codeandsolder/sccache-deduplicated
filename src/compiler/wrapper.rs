@@ -1,0 +1,278 @@
+//! Lower only a guarded, terminal launcher invocation into the existing
+//! typed C frontend. The observed selection is per request, never memoized.
+use crate::build_runtime::{
+    ContentId, DiscoveryMode, FileVersion, TreeEntry, TreeManifest, TreePath,
+    discovery::ExecBoundary,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ffi::{OsStr, OsString},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        process::ExitStatusExt,
+    },
+    path::{Component, Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Clone, Debug)]
+pub(crate) struct SelectedDriver {
+    pub(crate) invoked: PathBuf,
+    image: PathBuf,
+    version: FileVersion,
+    digest: ContentId,
+}
+
+impl SelectedDriver {
+    /// Check the live coordinate before compiler discovery. The immutable
+    /// package is checked independently, using its manifest rather than a
+    /// second read of the executable pathname.
+    pub(crate) fn verify_live(&self) -> Result<()> {
+        ensure!(
+            self.invoked.canonicalize()? == self.image
+                && FileVersion::from(&std::fs::metadata(&self.invoked)?) == self.version,
+            "selected compiler changed after launcher exec"
+        );
+        Ok(())
+    }
+
+    pub(super) fn verify_digest(&self, path: &Path, digest: ContentId) -> Result<()> {
+        if path == self.invoked {
+            self.verify_live()?;
+            ensure!(
+                digest == self.digest,
+                "selected compiler digest changed after launcher exec"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_toolchain(
+        &self,
+        manifest: &TreeManifest,
+        executable: &[u8],
+    ) -> Result<()> {
+        self.verify_live()?;
+        let path = resolve_file(manifest, Path::new(OsStr::from_bytes(executable)))?;
+        let mut entry = manifest
+            .entries
+            .get(&path)
+            .context("selected compiler missing from prepared toolchain")?;
+        if let TreeEntry::Hardlink(target) = entry {
+            entry = manifest
+                .entries
+                .get(target)
+                .context("selected compiler hardlink missing from prepared toolchain")?;
+        }
+        ensure!(
+            matches!(entry, TreeEntry::File { blob, .. } if blob.id == self.digest),
+            "prepared compiler differs from the kernel-selected image"
+        );
+        Ok(())
+    }
+}
+
+/// Follow the prepared namespace's symlinks, including symlinked parent
+/// directories. Host canonicalization alone does not identify a packaged
+/// executable. The manifest has already validated hardlink targets.
+fn resolve_file(manifest: &TreeManifest, executable: &Path) -> Result<TreePath> {
+    fn components(path: &Path) -> VecDeque<OsString> {
+        path.components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name.to_owned()),
+                Component::ParentDir => Some("..".into()),
+                _ => None,
+            })
+            .collect()
+    }
+    ensure!(
+        executable.is_absolute(),
+        "selected compiler path is relative"
+    );
+    let mut remaining = components(executable);
+    let mut resolved = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = remaining.pop_front() {
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(part);
+        let path = TreePath::new(resolved.as_os_str().as_bytes().to_vec())?;
+        let entry = manifest
+            .entries
+            .get(&path)
+            .context("missing selected compiler path component")?;
+        if let TreeEntry::Symlink { target, .. } = entry {
+            links += 1;
+            ensure!(links <= 40, "selected compiler symlink cycle");
+            let target = Path::new(OsStr::from_bytes(target));
+            resolved.pop();
+            if target.is_absolute() {
+                resolved.clear();
+            }
+            let mut prefix = components(target);
+            prefix.append(&mut remaining);
+            remaining = prefix;
+        } else if !remaining.is_empty() {
+            ensure!(
+                matches!(entry, TreeEntry::Directory(_)),
+                "non-directory selected compiler path component"
+            );
+        }
+    }
+    TreePath::new(resolved.as_os_str().as_bytes().to_vec())
+}
+
+pub(crate) struct LoweredInvocation {
+    pub(crate) driver: SelectedDriver,
+    pub(crate) arguments: Vec<OsString>,
+    pub(crate) cwd: PathBuf,
+    pub(crate) environment: Vec<(OsString, OsString)>,
+}
+
+impl LoweredInvocation {
+    fn from_boundary(boundary: ExecBoundary) -> Result<Self> {
+        let ExecBoundary {
+            invoked,
+            image,
+            cwd,
+            argv,
+            environment,
+            guarded_image,
+        } = boundary;
+        let identity = guarded_image.context("missing guarded compiler identity")?;
+        let mut arguments = argv.into_iter();
+        // CommandSpec installs the executable pathname as argv[0]. A
+        // different spelling (including an interpreter's argv) is not
+        // representable by that contract.
+        ensure!(
+            arguments.next().as_deref() == Some(invoked.as_os_str()),
+            "selected compiler argv[0] differs from executable"
+        );
+        let driver = SelectedDriver {
+            invoked,
+            image,
+            version: identity.version,
+            digest: identity.digest,
+        };
+        driver.verify_live()?;
+        let mut variables = BTreeMap::new();
+        for entry in environment {
+            let bytes = entry.into_vec();
+            let separator = bytes
+                .iter()
+                .position(|byte| *byte == b'=')
+                .context("invalid selected compiler environment")?;
+            ensure!(separator > 0, "empty selected compiler environment name");
+            let name = OsString::from_vec(bytes[..separator].to_vec());
+            let value = OsString::from_vec(bytes[separator + 1..].to_vec());
+            ensure!(
+                variables.insert(name, value).is_none(),
+                "duplicate selected compiler environment name"
+            );
+        }
+        Ok(Self {
+            driver,
+            arguments: arguments.collect(),
+            cwd,
+            environment: variables.into_iter().collect(),
+        })
+    }
+}
+
+/// Run the original argv, not a synthetic compiler query. Rejected probes
+/// leave the opaque managed driver path as the authority.
+pub(crate) async fn select(
+    executable: PathBuf,
+    arguments: Vec<OsString>,
+    cwd: PathBuf,
+    environment: Vec<(OsString, OsString)>,
+    pool: &tokio::runtime::Handle,
+) -> Result<Option<LoweredInvocation>> {
+    super::preparation::blocking(pool, move || {
+        if crate::build_runtime::executable::script_interpreter(&executable)?.is_none() {
+            return Ok(None);
+        }
+        let private = tempfile::Builder::new()
+            .prefix("sccache-launcher-")
+            .tempdir()?;
+        let mut command = Command::new(executable);
+        command
+            .current_dir(cwd)
+            .env_clear()
+            .envs(environment)
+            .args(arguments);
+        let (output, observations) = super::probe::run(
+            command,
+            private.path(),
+            &BTreeSet::new(),
+            None,
+            DiscoveryMode::GuardedSelectExecutable,
+        )?;
+        ensure!(
+            output.status.signal() == Some(libc::SIGKILL)
+                && output.stdout.is_empty()
+                && output.stderr.is_empty(),
+            "launcher did not reach a silent terminal exec"
+        );
+        let boundary = observations
+            .exec_boundary
+            .context("launcher did not select a compiler")?;
+        LoweredInvocation::from_boundary(boundary).map(Some)
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_runtime::{BlobRef, TreeMetadata, TreeTimestamp};
+
+    #[test]
+    fn selected_compiler_resolves_in_prepared_namespace() -> Result<()> {
+        let mut entries = BTreeMap::new();
+        for dir in [b"opt".as_slice(), b"opt/bin"] {
+            entries.insert(
+                TreePath::new(dir.to_vec())?,
+                TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+            );
+        }
+        entries.insert(
+            TreePath::new(b"bin".to_vec())?,
+            TreeEntry::Symlink {
+                target: b"/opt/bin".to_vec(),
+                modified: TreeTimestamp::COMPILER,
+            },
+        );
+        entries.insert(
+            TreePath::new(b"opt/bin/cc".to_vec())?,
+            TreeEntry::Symlink {
+                target: b"gcc".to_vec(),
+                modified: TreeTimestamp::COMPILER,
+            },
+        );
+        let blob = BlobRef {
+            id: ContentId::of(b"compiler"),
+            size: 8,
+        };
+        entries.insert(
+            TreePath::new(b"opt/bin/gcc".to_vec())?,
+            TreeEntry::File {
+                blob,
+                metadata: TreeMetadata::compiler_file(0o755),
+            },
+        );
+        let manifest = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries,
+        };
+        manifest.validate()?;
+        assert_eq!(
+            resolve_file(&manifest, Path::new("/bin/cc"))?,
+            TreePath::new(b"opt/bin/gcc".to_vec())?
+        );
+        Ok(())
+    }
+}

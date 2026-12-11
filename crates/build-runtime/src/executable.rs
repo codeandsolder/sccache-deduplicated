@@ -59,6 +59,10 @@ pub fn script_interpreter(path: &Path) -> Result<Option<PathBuf>> {
 pub(crate) fn script_interpreter_reader(reader: impl Read) -> Result<Option<PathBuf>> {
     let mut prefix = Vec::new();
     reader.take(256).read_to_end(&mut prefix)?;
+    shebang_interpreter(&prefix)
+}
+
+pub(crate) fn shebang_interpreter(prefix: &[u8]) -> Result<Option<PathBuf>> {
     let Some(line) = prefix.strip_prefix(b"#!") else {
         return Ok(None);
     };

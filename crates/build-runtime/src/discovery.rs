@@ -85,6 +85,16 @@ pub struct ExecBoundary {
     pub cwd: PathBuf,
     pub argv: Vec<OsString>,
     pub environment: Vec<OsString>,
+    /// Identity of the installed executable, obtained while the guarded
+    /// launcher is stopped at exec. Ordinary selection does not hash it.
+    pub guarded_image: Option<GuardedImage>,
+}
+
+/// The executable bytes and inode version actually installed by the kernel.
+#[derive(Clone, Debug)]
+pub struct GuardedImage {
+    pub digest: crate::ContentId,
+    pub version: crate::FileVersion,
 }
 
 impl std::fmt::Debug for ExecBoundary {
@@ -127,6 +137,7 @@ impl ExecBoundary {
             cwd,
             argv,
             environment: entries(&environment)?,
+            guarded_image: None,
         })
     }
 }
@@ -1711,6 +1722,7 @@ struct Observations<'a> {
     incomplete: Option<anyhow::Error>,
     mode: DiscoveryMode,
     launcher_state: Option<launcher::ProcessState>,
+    initial_launcher: Option<launcher::InitialLauncher>,
 }
 
 impl Observations<'_> {
@@ -1920,7 +1932,11 @@ impl Observations<'_> {
                     "launcher changed inherited process state"
                 );
             }
-            self.paths.exec_boundary = Some(ExecBoundary::capture(pid, invoked, image, cwd)?);
+            let mut boundary = ExecBoundary::capture(pid, invoked, image, cwd)?;
+            if self.mode == DiscoveryMode::GuardedSelectExecutable {
+                boundary.guarded_image = Some(launcher::installed_image(pid)?);
+            }
+            self.paths.exec_boundary = Some(boundary);
             return Ok(());
         }
         let mut chain = executable::script_chain(&invoked, &image, &cwd)?;
@@ -2127,6 +2143,11 @@ fn start_trace(
         );
     }
     if observations.mode == DiscoveryMode::GuardedSelectExecutable {
+        observations
+            .initial_launcher
+            .as_ref()
+            .context("missing initial launcher identity")?
+            .verify(root)?;
         let state = launcher::ProcessState::capture(root)?;
         ensure!(
             state.inherited_stdio_only(),
@@ -2379,6 +2400,11 @@ fn query_on_tracer(
         }
         witness
     });
+    let initial_launcher = if mode == DiscoveryMode::GuardedSelectExecutable {
+        Some(launcher::InitialLauncher::capture(&command)?)
+    } else {
+        None
+    };
     let listener_transport = configure_tracer(&mut command, mode)?;
     control.check()?;
     let mut child = command
@@ -2410,6 +2436,7 @@ fn query_on_tracer(
         incomplete: None,
         mode,
         launcher_state: None,
+        initial_launcher,
     };
     let output = std::thread::scope(|scope| -> Result<Output> {
         let broker = listener
@@ -3586,6 +3613,7 @@ fn interrupted_exit_retains_inputs_without_inventing_writes() -> Result<()> {
         incomplete: None,
         mode: DiscoveryMode::Observe,
         launcher_state: None,
+        initial_launcher: None,
     };
     observations.interrupted(pending(libc::O_RDONLY as u64));
     assert!(observations.paths.opened_files.contains(&input));
