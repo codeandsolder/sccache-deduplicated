@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref || github.sha }}
-          fetch-depth: ${{ startsWith(inputs.tier, 'release-') && '0' || '1' }}
+          fetch-depth: ${{ startsWith(inputs.tier, 'release-') && '0' || (inputs.tier == 'routine' && '2' || '1') }}
           persist-credentials: false
       - name: Checkout exact release qualification policy
         if: startsWith(inputs.tier, 'release-')
@@ -148,13 +148,16 @@ jobs:
         if: inputs.tier == 'routine' && (github.event_name == 'pull_request' || github.event_name == 'push')
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          EVENT: ${{ github.event_name }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          base=$(scripts/ci-validation-base.sh "$EVENT" "$EVENT_BASE" "$SOURCE_SHA")
+          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$base"
           fi
-          scripts/ci-release-schema.sh "$BASE_SHA"
+          scripts/ci-release-schema.sh "$base"
 
       - name: Verify test runner environment isolation
         if: inputs.tier == 'routine'
