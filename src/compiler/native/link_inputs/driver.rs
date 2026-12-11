@@ -278,19 +278,49 @@ fn has_response_files(arguments: &[OsString]) -> bool {
     })
 }
 
+/// Read-only tool information has the same verified observation contract
+/// as compiler-identification and loader queries. Do not retain an
+/// unvalidated result or introduce a second cache for linker planning.
+fn query_information(
+    program: &Path,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    arguments: Vec<OsString>,
+) -> Result<std::process::Output> {
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(memo) = crate::compiler::preparation::probe_memo() {
+        return memo.run_sync(&crate::compiler::probe_memo::Invocation::from_environment(
+            program,
+            cwd,
+            environment.clone(),
+            arguments,
+            None,
+        ));
+    }
+    Ok(Command::new(program)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(environment)
+        .args(arguments)
+        .output()?)
+}
+
 fn query_version(
     program: &Path,
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
     arguments: &[OsString],
 ) -> Result<Vec<u8>> {
-    let mut query = Command::new(program);
-    query.current_dir(cwd).env_clear().envs(environment);
     // rust-lld is a multiplexer. Preserve its leading flavor selector.
-    if let Some(pair) = arguments.get(..2).filter(|pair| pair[0] == "-flavor") {
-        query.args(pair);
-    }
-    let version = query.arg("--version").output()?;
+    let mut query = arguments
+        .get(..2)
+        .filter(|pair| pair[0] == "-flavor")
+        .map_or_else(Vec::new, <[OsString]>::to_vec);
+    query.push("--version".into());
+    let version = query_information(program, cwd, environment, query)?;
     ensure!(
         version.status.success(),
         "query selected tool version: {}",
@@ -311,6 +341,21 @@ fn query_linker_version(
         environment.remove(OsStr::new(key));
     }
     query_version(program, cwd, &environment, arguments)
+}
+
+/// Only an invocation that actually selects a linker needs its target
+/// classified. Compile-only wrappers need not implement -dumpmachine.
+fn native_driver_target(
+    program: &Path,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    mut arguments: Vec<OsString>,
+) -> Result<bool> {
+    arguments.push("-dumpmachine".into());
+    let target = query_information(program, cwd, environment, arguments)?;
+    ensure!(target.status.success(), "query C link target");
+    let target = std::str::from_utf8(&target.stdout)?.trim();
+    Ok(target.contains("linux") && native_arch(target.split('-').next().unwrap_or_default()))
 }
 
 pub(super) struct DriverPlan {
@@ -975,7 +1020,7 @@ impl DriverPlan {
             (executable, flavor),
             (cwd, environment),
             (expanded, response_files, response_budget),
-            target.native,
+            Some(target.native),
             DriverMode::CapturedLink {
                 generated,
                 logical_cwd: &capture.cwd,
@@ -1000,25 +1045,13 @@ impl DriverPlan {
         let mut response_budget = ResponseBudget::default();
         let (expanded, response_files) =
             expand_capture(input, capture, syntax, &mut response_budget)?;
-        let mut query = Command::new(&input.compiler);
-        let target = query
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(&environment)
-            .args(driver_search_arguments(&expanded))
-            .arg("-dumpmachine")
-            .output()?;
-        ensure!(target.status.success(), "query C link target");
-        let target = std::str::from_utf8(&target.stdout)?.trim();
-        let native =
-            target.contains("linux") && native_arch(target.split('-').next().unwrap_or(""));
         Self::from_driver(
             input,
             capture,
             (executable, "gnu-cc"),
             (cwd, environment),
             (expanded, response_files, response_budget),
-            native,
+            None,
             DriverMode::Direct { stdin },
         )
     }
@@ -1033,11 +1066,12 @@ impl DriverPlan {
             closure::ResponseFiles,
             ResponseBudget,
         ),
-        native: bool,
+        native: Option<bool>,
         mode: DriverMode<'_>,
     ) -> Result<Self> {
         let opaque_driver = flavor.ends_with("-cc")
             && super::super::super::c_driver_environment::opaque_driver_extension(&expanded);
+        let target_arguments = native.is_none().then(|| driver_search_arguments(&expanded));
         let ResolvedDriver {
             linker,
             arguments,
@@ -1070,6 +1104,12 @@ impl DriverPlan {
                 compilation,
                 discovery,
             });
+        };
+        let native = match target_arguments {
+            Some(arguments) => {
+                native_driver_target(&input.compiler, &cwd, &environment, arguments)?
+            }
+            None => native.context("missing captured linker target")?,
         };
         let version = query_linker_version(&linker, &cwd, &environment, &arguments)?;
         let bfd = version.starts_with(b"GNU ld");
