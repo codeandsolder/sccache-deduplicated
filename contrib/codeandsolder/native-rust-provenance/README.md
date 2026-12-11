@@ -26,3 +26,11 @@ Build with the pinned toolchain's rustc-dev component through managed Cargo.
 Install the companion next to the stock rustc executable in its matching
 sysroot. The relative ELF runpath selects that toolchain's own libraries.
 Do not replace stock rustc.
+
+Release-core qualification provisions the companion from the exact selected
+source revision using `prepare PINNED_TOOLCHAIN ABSOLUTE_SCRATCH_DIRECTORY`.
+The managed Cargo build is temporary, and installation verifies the full
+compiler version, sysroot and source-access ABI before atomic publication.
+Use this on disposable qualification installations, not production sysroots.
+The routine Linux gate exercises the synthetic dual-role observer fixture;
+the release-core inventory additionally exercises real rustc analysis.
