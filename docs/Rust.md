@@ -43,6 +43,12 @@ discovery but worker execution uses its own default scheduling. Both the
 semantic key and runtime receipt therefore describe the same invocation.
 Codegen partitioning and opaque or linker scheduling options remain inputs.
 
+Ordinary Rust library codegen uses a private, fixed worker output directory.
+Only the typed output-directory operand and declared artifact destinations
+are relocated; dependency search paths and other input operands retain their
+original mapping. Opaque compiler code, exact output naming, native linking,
+and path-sensitive coverage retain their execution layout.
+
 - The compiler's dependency information declares selected source and binary
   inputs. Explicit extern paths and name-only extern search operands retain
   their distinct meanings. Unselected files in dependency search directories
