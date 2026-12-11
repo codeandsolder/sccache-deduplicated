@@ -3470,7 +3470,6 @@ fn same_host_worker_owns_independent_store_and_commits_results() -> Result<()> {
         None,
         CompilerAliases::default(),
         Some(provenance.clone()),
-        None,
         ConnectionLimits::default(),
     )?;
     let direct = root.join("direct.toml");
@@ -4722,6 +4721,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         &root,
         &fleet,
         Some(provenance.clone()),
+        None,
         ConnectionLimits::default(),
     )?;
     let workspace = root.join("workspace");

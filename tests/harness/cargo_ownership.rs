@@ -268,7 +268,8 @@ fn retained_cargo_execution_owns_final_target_and_fingerprints() -> Result<()> {
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, None, ConnectionLimits::default())?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let fixture = Fixture::new(&root, &service)?;
 
@@ -474,7 +475,8 @@ fn retained_publication_revalidates_inputs_at_stable_coordinates() -> Result<()>
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, None, ConnectionLimits::default())?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let fixture = Fixture::new(&root, &service)?;
     verify_relocated_publication(&fixture)?;

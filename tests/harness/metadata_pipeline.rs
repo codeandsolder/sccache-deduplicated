@@ -71,7 +71,7 @@ fn write_workspace(root: &Path) -> Result<()> {
 fn run_variant(root: &Path, workspace: &Path, pipelined: bool) -> Result<()> {
     fs::create_dir(root)?;
     let fleet = Fleet::start_warm(root, 120)?;
-    let mut service = cargo_fixture_service(root, &fleet, None, ConnectionLimits::default())?;
+    let mut service = cargo_fixture_service(root, &fleet, None, None, ConnectionLimits::default())?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let target = root.join("target");
     let mut command = native_fixture_command(&service, workspace, root)?;
