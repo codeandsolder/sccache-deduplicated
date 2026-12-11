@@ -1,3 +1,4 @@
+use crate::build_runtime::wire::ReservationControl;
 use sccache_cluster_identity::{
     ClusterCa, EnrollmentAuthority, Identity, PeerConfig, PeerCredentials, Registry, Role,
     TlsCredentials,
@@ -988,7 +989,6 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
         let ready = endpoint.maintenance.status()?;
         assert!(ready.requested && ready.frozen && ready.ready);
         assert_eq!(ready.native_requests, 0);
-        use crate::build_runtime::wire::ReservationControl;
         for operation in [
             ReservationControl::OpenRetention,
             ReservationControl::OpenAdmission,

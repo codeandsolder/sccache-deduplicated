@@ -133,6 +133,7 @@ where
                 let result = gate
                     .control(move || operation(sessions, peer.id, request))
                     .await;
+                drop(gate);
                 match result {
                     Ok(reply) => Ok(reply),
                     Err(error) => {

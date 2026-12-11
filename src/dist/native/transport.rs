@@ -1327,13 +1327,13 @@ mod tests {
     #[cfg(all(feature = "dist-server", target_os = "linux", feature = "native-store"))]
     #[tokio::test]
     async fn cancelled_tree_owner_closes_ticket_over_authenticated_transport() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
         use crate::build_runtime::wire::{
             ActionLifecycle, ActionLifecycleRequest, LeaseRenewalFailure, MESH_ACTION_LIFECYCLE,
         };
         use sccache_cluster_identity::mesh::{ReliablePolicy, decode, encode};
+        let directory = tempfile::tempdir()?;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
         let (client, _, _server, _unavailable) = discovery_fixture_with_services(
             directory.path(),
             release.clone(),
