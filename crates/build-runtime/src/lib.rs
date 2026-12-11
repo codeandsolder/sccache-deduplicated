@@ -79,8 +79,8 @@ mod graph;
 pub use graph::{BuildDependency, BuildGraph};
 mod plan;
 pub use plan::{
-    ArtifactPublication, CompilerSource, JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode,
-    ScriptCompletion, ScriptOutputs,
+    ArtifactPublication, CompilerInputs, CompilerSource, JOBSERVER_ENV, PlanAction, PlanCompletion,
+    PlanNode, ScriptCompletion, ScriptOutputs,
 };
 mod blob_digest;
 mod identity;

@@ -934,6 +934,38 @@ impl PreparedTree {
         provider: &ReferenceBlobProvider,
     ) -> Result<Self> {
         let (id, blobs) = manifest.identity_and_blobs()?;
+        Self::from_verified_references(id, Arc::new(manifest), &blobs, provider)
+    }
+
+    /// Prepare the authoritative immutable registry snapshot without reopening
+    /// its physical projection, validating the manifest again, or hashing files.
+    /// A matching retained provider must serve the authorized blob closure.
+    /// This does not establish that the caller's mutable view is unchanged.
+    /// # Errors
+    /// Returns an error when the provider belongs to a different lease or the
+    /// prepared content closure is inconsistent.
+    pub fn from_registry_projection(
+        projection: &crate::RegistryProjection,
+        provider: &ReferenceBlobProvider,
+    ) -> Result<Self> {
+        ensure!(
+            provider.session == Some(projection.session()),
+            "registry provider belongs to another lease"
+        );
+        Self::from_verified_references(
+            projection.receipt().tree,
+            projection.shared_manifest(),
+            projection.verified().blobs(),
+            provider,
+        )
+    }
+
+    fn from_verified_references(
+        id: TreeId,
+        manifest: Arc<TreeManifest>,
+        blobs: &BTreeMap<ContentId, u64>,
+        provider: &ReferenceBlobProvider,
+    ) -> Result<Self> {
         let sources = ContentSources(
             blobs
                 .iter()
@@ -951,8 +983,8 @@ impl PreparedTree {
         );
         Ok(Self {
             id,
-            manifest: Arc::new(manifest),
-            content: sources.finish(&blobs)?,
+            manifest,
+            content: sources.finish(blobs)?,
             hardlink_sources: Arc::default(),
         })
     }
@@ -1487,6 +1519,109 @@ mod tests {
                 .select_paths([TreePath::new(b"missing".to_vec())?])
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn registry_snapshot_prepares_from_lease_without_touching_projection() -> Result<()> {
+        use crate::{
+            PackageCompression, PackageIdentity, PackageReceipt, PackageSource, RegistryProjection,
+            RetainedPackage, TreeLayer, TreeLayerKind, TreeRecipe, wire::Ticket,
+        };
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("package-1.0.0");
+        let stem = TreePath::new(b"package-1.0.0".to_vec())?;
+        let data = b"[package]";
+        let blob = BlobRef {
+            id: ContentId::of(data),
+            size: data.len() as u64,
+        };
+        let metadata = TreeMetadata::compiler_file(0o644);
+        let manifest = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([
+                (
+                    stem.clone(),
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+                (
+                    stem.join(b"Cargo.toml")?,
+                    TreeEntry::File { blob, metadata },
+                ),
+            ]),
+        };
+        let identity = PackageIdentity {
+            sha256: [7; 32],
+            compression: PackageCompression::Gzip,
+        };
+        let receipt = PackageReceipt {
+            source: PackageSource { identity, size: 19 },
+            tree: manifest.id()?,
+        };
+        let package = RetainedPackage { receipt, manifest };
+        let session = Ticket([3; 32]);
+        let wrong_identity = PackageIdentity {
+            sha256: [8; 32],
+            ..identity
+        };
+        assert!(
+            RegistryProjection::new(
+                root.clone(),
+                session,
+                package.clone(),
+                wrong_identity,
+                "package-1.0.0"
+            )
+            .is_err()
+        );
+        let mut corrupt = package.clone();
+        corrupt.receipt.tree = TreeId([0; 32]);
+        assert!(
+            RegistryProjection::new(root.clone(), session, corrupt, identity, "package-1.0.0")
+                .is_err()
+        );
+        let projection =
+            RegistryProjection::new(root.clone(), session, package, identity, "package-1.0.0")?;
+        assert!(!root.exists());
+        let provider = ReferenceBlobProvider::retained(session, |_| {
+            anyhow::bail!("preparation must not read bytes")
+        });
+        let other =
+            ReferenceBlobProvider::retained(Ticket([4; 32]), |_| anyhow::bail!("wrong lease"));
+        assert!(PreparedTree::from_registry_projection(&projection, &other).is_err());
+        assert!(
+            PreparedTree::from_registry_projection(
+                &projection,
+                &ReferenceBlobProvider::new(|_| anyhow::bail!("no lease"))
+            )
+            .is_err()
+        );
+        let tree = PreparedTree::from_registry_projection(&projection, &provider)?;
+        assert_eq!(tree.id(), receipt.tree);
+        assert!(std::ptr::eq(tree.manifest(), projection.manifest()));
+        assert_eq!(tree.referenced_blobs().collect::<Vec<_>>(), vec![blob]);
+        assert_eq!(
+            tree.retained_sessions(blob).collect::<Vec<_>>(),
+            vec![session]
+        );
+        let recipe = TreeRecipe {
+            directories: TreeMetadata::COMPILER_DIRECTORY,
+            hardlinks: BTreeSet::new(),
+            layers: vec![TreeLayer {
+                tree: tree.id(),
+                kind: TreeLayerKind::Immutable,
+                source: Some(stem),
+                destination: Some(TreePath::new(b"build".to_vec())?),
+            }],
+        };
+        let composed = recipe.compose(&BTreeMap::from([(tree.id(), tree.manifest())]))?;
+        assert_eq!(
+            composed
+                .entries
+                .get(&TreePath::new(b"build/Cargo.toml".to_vec())?),
+            Some(&TreeEntry::File { blob, metadata })
+        );
+        assert_eq!(composed.entries.len(), 2);
         Ok(())
     }
 

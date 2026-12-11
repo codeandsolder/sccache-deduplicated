@@ -277,11 +277,14 @@ impl RetainedPackage {
 /// Verified registry source projected into one retained build namespace.
 /// The lease is routing provenance, not part of the portable tree identity.
 /// Consumers must keep the namespace alive and authorize retained content.
+/// The physical projection is a mutable view, not evidence that the files
+/// still have these contents. The manifest identifies the original CAS tree.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RegistryProjection {
     root: PathBuf,
     session: crate::wire::Ticket,
-    package: RetainedPackage,
+    receipt: PackageReceipt,
+    manifest: Arc<crate::TreeManifest>,
     blobs: Arc<std::collections::BTreeMap<crate::ContentId, u64>>,
 }
 
@@ -306,7 +309,8 @@ impl RegistryProjection {
         Ok(Self {
             root,
             session,
-            package,
+            receipt: package.receipt,
+            manifest: Arc::new(package.manifest),
             blobs,
         })
     }
@@ -318,10 +322,15 @@ impl RegistryProjection {
         self.session
     }
     pub const fn receipt(&self) -> PackageReceipt {
-        self.package.receipt
+        self.receipt
     }
-    pub const fn manifest(&self) -> &crate::TreeManifest {
-        &self.package.manifest
+    pub fn manifest(&self) -> &crate::TreeManifest {
+        &self.manifest
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub(crate) fn shared_manifest(&self) -> Arc<crate::TreeManifest> {
+        Arc::clone(&self.manifest)
     }
 
     pub fn verified(&self) -> VerifiedRegistryPackage<'_> {

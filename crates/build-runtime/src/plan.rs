@@ -34,6 +34,21 @@ impl CompilerSource {
     }
 }
 
+/// Source and prerequisite artifacts selected by a native compiler frontend.
+/// The artifact inventory is a candidate closure, not a claim that rustc
+/// will read every entry. Additional effects and native library inputs still
+/// require execution-time observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompilerInputs {
+    pub source: CompilerSource,
+    /// Rust library outputs reachable through this action's crate graph.
+    /// Metadata-only consumers may receive early metadata instead of an
+    /// unfinished library. Paths describe outputs, not content identities.
+    pub artifacts: BTreeSet<BuildPath>,
+    /// The completed build script's own generated tree, when present.
+    pub generated: Option<BuildPath>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlanNode {
     pub label: String,
@@ -57,7 +72,7 @@ pub enum PlanAction {
     /// identity supplied by the frontend rather than inferring it from argv.
     Compile {
         command: CommandSpec,
-        source: CompilerSource,
+        inputs: CompilerInputs,
     },
     /// A build script owns a fresh generated tree and two captured streams.
     /// This declaration describes outputs, not permission to reuse a result.
@@ -291,8 +306,26 @@ impl PlanNode {
                     "directory action must not be precreated"
                 );
             }
-            PlanAction::Compile { command, source } => {
+            PlanAction::Compile { command, inputs } => {
                 command.validate_plan()?;
+                let source = &inputs.source;
+                for artifact in &inputs.artifacts {
+                    artifact.validate()?;
+                    ensure!(
+                        artifact.as_bytes() != b"/" && !outputs.contains(artifact),
+                        "invalid prerequisite compiler artifact"
+                    );
+                }
+                if let Some(generated) = &inputs.generated {
+                    generated.validate()?;
+                    ensure!(
+                        generated.as_bytes() != b"/"
+                            && outputs
+                                .iter()
+                                .all(|output| !output.within(generated.as_bytes())),
+                        "compiler output overlaps generated input"
+                    );
+                }
                 ensure!(source.path().is_absolute(), "relative compiler source root");
                 if let Some(registry) = source.registry() {
                     let root = registry.root().as_os_str().as_encoded_bytes();
@@ -537,7 +570,11 @@ mod tests {
             directories: vec![],
             required_outputs: vec![path(b"/output")?],
             action: PlanAction::Compile {
-                source: CompilerSource::Filesystem(PathBuf::from("/source")),
+                inputs: CompilerInputs {
+                    source: CompilerSource::Filesystem(PathBuf::from("/source")),
+                    artifacts: BTreeSet::new(),
+                    generated: None,
+                },
                 command: CommandSpec {
                     umask: 0o022,
                     stdin: None,

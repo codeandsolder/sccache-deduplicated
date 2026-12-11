@@ -11,8 +11,8 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use sccache_build::{
-    ArtifactPublication, BuildGraph, BuildPath, CommandSpec, JOBSERVER_ENV, PlanAction,
-    PlanCompletion, PlanNode, ScriptOutputs,
+    ArtifactPublication, BuildGraph, BuildPath, CommandSpec, CompilerInputs, JOBSERVER_ENV,
+    PlanAction, PlanCompletion, PlanNode, ScriptOutputs,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1596,6 +1596,64 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Follow the compiler dependency graph, not the contents of the shared
+    /// output directories. A procedural macro must be available as executable
+    /// code even when its caller only needs metadata. Its own prerequisite
+    /// libraries therefore use the full-artifact closure.
+    fn compile_inputs(&self, index: usize, unit: usize, script: bool) -> Result<CompilerInputs> {
+        let mut artifacts = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        let mut pending = vec![(index, self.metadata_consumer(index))];
+        while let Some((consumer, prefer_metadata)) = pending.pop() {
+            for &producer in &self.nodes[consumer].deps {
+                // Script execution, test binaries and publications are not
+                // Rust library dependencies. Their effects are independent
+                // inputs, not an excuse to traverse their compiler graphs.
+                let Action::Compile {
+                    unit,
+                    target,
+                    test: false,
+                    script: false,
+                    ..
+                } = self.nodes[producer].action
+                else {
+                    continue;
+                };
+                if self.target(unit, target).kind != TargetKind::Library {
+                    continue;
+                }
+                if !visited.insert((producer, prefer_metadata)) {
+                    continue;
+                }
+                if prefer_metadata && let Some(metadata) = self.early_path(producer) {
+                    artifacts.insert(path(metadata)?);
+                } else {
+                    for output in &self.nodes[producer].outputs {
+                        if matches!(
+                            output.extension().and_then(OsStr::to_str),
+                            Some("rlib" | "rmeta" | "so" | "dll" | "dylib")
+                        ) {
+                            artifacts.insert(path(output)?);
+                        }
+                    }
+                }
+                pending.push((
+                    producer,
+                    prefer_metadata && self.metadata_consumer(producer),
+                ));
+            }
+        }
+        Ok(CompilerInputs {
+            source: self.graph.source_roots[self.graph.units[unit].package].clone(),
+            artifacts,
+            generated: if script {
+                None
+            } else {
+                self.script_out(unit).map(path).transpose()?
+            },
+        })
+    }
+
     fn compile_action(&self, index: usize) -> Result<PlanAction> {
         let Action::Compile {
             unit,
@@ -1692,7 +1750,7 @@ impl<'a> Planner<'a> {
         self.set_compiler_root(unit, cwd, &mut env);
         Ok(PlanAction::Compile {
             command: self.command(exe, cwd, args, env)?,
-            source: self.graph.source_roots[self.graph.units[unit].package].clone(),
+            inputs: self.compile_inputs(index, unit, script)?,
         })
     }
 
@@ -2959,7 +3017,7 @@ default-run = "shared"
         let [metadata] = leaf.1.early_outputs.as_slice() else {
             bail!("leaf has no early metadata");
         };
-        let PlanAction::Compile { command, .. } = &leaf.1.action else {
+        let PlanAction::Compile { command, inputs } = &leaf.1.action else {
             bail!("expected leaf compile");
         };
         assert!(
@@ -2968,6 +3026,7 @@ default-run = "shared"
                 .iter()
                 .any(|arg| arg == b"dep-info,metadata,link")
         );
+        assert!(inputs.artifacts.is_empty());
         assert!(ready.take_ready().is_none());
         ready.artifact_ready(leaf.0, metadata)?;
         let middle = ready
@@ -2975,12 +3034,13 @@ default-run = "shared"
             .context("metadata did not release consumer")?;
         let node = planner.prepare(middle)?;
         assert!(node.label.starts_with("middle "));
-        let PlanAction::Compile { command, .. } = &node.action else {
+        let PlanAction::Compile { command, inputs } = &node.action else {
             bail!("expected middle compile");
         };
         let mut extern_arg = b"leaf=".to_vec();
         extern_arg.extend_from_slice(metadata.as_bytes());
         assert!(command.arguments.iter().any(|arg| arg == &extern_arg));
+        assert_eq!(inputs.artifacts, BTreeSet::from([metadata.clone()]));
         ready.complete(middle)?;
         assert!(
             ready.take_ready().is_none(),
@@ -2989,7 +3049,7 @@ default-run = "shared"
         ready.complete(leaf.0)?;
         let bin = ready.take_ready().context("missing final link")?;
         let node = planner.prepare(bin)?;
-        let PlanAction::Compile { command, .. } = &node.action else {
+        let PlanAction::Compile { command, inputs } = &node.action else {
             bail!("expected final link");
         };
         assert!(
@@ -2998,6 +3058,29 @@ default-run = "shared"
                 .iter()
                 .any(|arg| arg.starts_with(b"middle=") && arg.ends_with(b".rlib"))
         );
+        let libraries = inputs
+            .artifacts
+            .iter()
+            .filter(|artifact| {
+                artifact
+                    .as_path()
+                    .extension()
+                    .is_some_and(|extension| extension == "rlib")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(libraries.len(), 2);
+        assert!(libraries.iter().any(|artifact| {
+            artifact
+                .as_path()
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"libleaf-"))
+        }));
+        assert!(libraries.iter().any(|artifact| {
+            artifact
+                .as_path()
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"libmiddle-"))
+        }));
         ready.complete(bin)?;
         let publication = ready.take_ready().context("missing final publication")?;
         assert!(matches!(

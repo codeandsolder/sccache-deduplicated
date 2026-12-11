@@ -351,10 +351,11 @@ fn registry_aliases_share_archive_projection_without_collapsing_graph_or_snapsho
         .context("missing registry compiler action")?;
     let node = planner.prepare(index)?;
     node.validate()?;
-    let sccache_build::PlanAction::Compile { source, command } = node.action else {
+    let sccache_build::PlanAction::Compile { inputs, command } = node.action else {
         anyhow::bail!("expected a compiler action");
     };
-    let projection = source
+    let projection = inputs
+        .source
         .registry()
         .context("compiler action discarded registry tree")?;
     assert!(projection.root().starts_with(&new));
