@@ -263,7 +263,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             path: missing,
             reason: LookupFailure::Absent,
             final_component,
-        } = &observed
+        } = observed
         {
             // The final name allocated by a successful creation is a
             // precondition, not a selected input. Recheck that precondition
@@ -518,7 +518,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         kind: &LookupKind,
         outcome: &LookupOutcome,
         source_access: Option<super::source_protocol::SourceAccess>,
-        observed: &NamespaceLookup,
+        observed: &NamespaceLookup<RuntimeNode>,
     ) {
         // An open may supply file bytes (including via a later mmap).
         // O_PATH and metadata/access probes can only consume inode
