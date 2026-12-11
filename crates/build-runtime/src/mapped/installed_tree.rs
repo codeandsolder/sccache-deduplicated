@@ -2,7 +2,7 @@
 //! retains metadata, not a second local object store. Reopening missing
 //! bytes still uses the original version-checked source locator.
 use super::*;
-use rustix::fs::{FileType, lstat};
+use rustix::fs::{Access, AtFlags, FileType, accessat, lstat};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -81,6 +81,7 @@ impl InstalledTreeRecord {
                     || !file.version.is_mature()
                     || FileVersion::from(&stat) != file.version
                     || u64::try_from(stat.st_size)? != blob.size
+                    || accessat(CWD, &path, Access::READ_OK, AtFlags::EACCESS).is_err()
                 {
                     return Ok(None);
                 }

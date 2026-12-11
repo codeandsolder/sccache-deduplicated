@@ -1,0 +1,299 @@
+use super::*;
+use crate::{
+    build_runtime::{MappedTree, SourceDigestCache, TreeEntry, TreePath},
+    server::shared::{digests::test_transport, probe_store::ProbeStore},
+};
+use std::{
+    num::NonZeroUsize,
+    os::unix::{
+        ffi::OsStringExt,
+        fs::{PermissionsExt, symlink},
+    },
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
+
+const HOST: &str = "x86_64-unknown-linux-gnu";
+const CROSS: &str = "wasm32-unknown-unknown";
+
+struct Fixture {
+    sysroot: PathBuf,
+    library: PathBuf,
+    nested: PathBuf,
+    selected_link: PathBuf,
+    second_target: PathBuf,
+    ignored_target: PathBuf,
+    ledger_target: PathBuf,
+}
+
+impl Fixture {
+    fn new(root: &Path) -> Result<Self> {
+        let sysroot = root.join("sysroot");
+        let rustlib = sysroot.join("lib/rustlib");
+        let host = rustlib.join(HOST).join("lib");
+        let nested = host.join("nested");
+        fs::create_dir_all(nested.join("empty"))?;
+        let library = host.join("libstd.rlib");
+        fs::write(&library, b"aaaa")?;
+        fs::hard_link(&library, host.join("hardlink.rlib"))?;
+        fs::write(
+            host.join(OsString::from_vec(b"nonunicode-\xff.rlib".to_vec())),
+            b"raw name",
+        )?;
+        let cross = rustlib.join(CROSS).join("lib");
+        fs::create_dir_all(&cross)?;
+        fs::write(cross.join("libstd.rlib"), b"cross")?;
+        for target in [HOST, CROSS] {
+            fs::write(
+                rustlib.join(format!("manifest-rust-std-{target}")),
+                b"installed",
+            )?;
+        }
+        let custom = rustlib.join("custom");
+        fs::create_dir(&custom)?;
+        fs::write(custom.join("extension"), b"extension")?;
+        // Negative followed lookup, not just absence of a directory entry:
+        // the ledger can become present without changing rustlib membership.
+        let ledger_target = root.join("ledger-target");
+        symlink(&ledger_target, rustlib.join("manifest-rust-std-custom"))?;
+        let first = root.join("first");
+        let second_target = root.join("second");
+        fs::write(&first, b"same external bytes")?;
+        fs::write(&second_target, b"same external bytes")?;
+        let selected_link = sysroot.join("lib/selected.so");
+        symlink(&first, &selected_link)?;
+        let ignored_target = root.join("ignored-target");
+        fs::create_dir(&ignored_target)?;
+        symlink(&ignored_target, nested.join("ignored-link"))?;
+        fs::create_dir(sysroot.join("bin"))?;
+        fs::copy("/bin/true", sysroot.join("bin/rustc"))?;
+        Ok(Self {
+            sysroot,
+            library,
+            nested,
+            selected_link,
+            second_target,
+            ignored_target,
+            ledger_target,
+        })
+    }
+
+    fn packager(&self, target: &str) -> RustToolchainPackager {
+        fixture_rust_toolchain(&self.sysroot, HOST, target, self.sysroot.join("bin/rustc"))
+    }
+}
+
+fn fresh(packager: &RustToolchainPackager) -> Result<PreparedTree> {
+    let mut builder = packager.base_builder();
+    packager.add_libraries(&mut builder, |_, _| {})?;
+    builder.into_native_mapping()?.prepare()
+}
+
+fn no_capture(_: MappedTree) -> Result<PreparedTree> {
+    bail!("warm installed tree unexpectedly reconstructed its inventory")
+}
+
+#[test]
+fn installed_rust_tree_reuses_across_private_executors_and_invalidates_changes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let fixtures = (0..7)
+        .map(|index| Fixture::new(&root.join(index.to_string())))
+        .collect::<Result<Vec<_>>>()?;
+    // One maturity window for all independent mutation cases.
+    std::thread::sleep(Duration::from_secs(4));
+    let store = Arc::new(ProbeStore::default());
+    let scope = ContentId::of(b"installed-tree-test");
+    let (writer, writer_thread) = test_transport(scope, Arc::clone(&store))?;
+    let (reader, reader_thread) = test_transport(scope, store)?;
+    let writer = ProbeMemo::shared(writer);
+    let reader = ProbeMemo::shared(reader);
+    let mut original = Vec::new();
+    for fixture in &fixtures {
+        let packager = fixture.packager(HOST);
+        let (cold, _) = packager.memo_libraries(&writer, MappedTree::prepare)?;
+        let (warm, _) = packager.memo_libraries(&reader, no_capture)?;
+        assert_eq!(cold.id(), warm.id());
+        assert_eq!(cold.id(), fresh(&packager)?.id());
+        assert_eq!(cold.hardlink_sources(), warm.hardlink_sources());
+        original.push(cold.id());
+    }
+
+    // Same-size rewrite with original mtime; ctime still invalidates.
+    let modified = fs::metadata(&fixtures[0].library)?.modified()?;
+    fs::write(&fixtures[0].library, b"bbbb")?;
+    fs::File::open(&fixtures[0].library)?
+        .set_times(std::fs::FileTimes::new().set_modified(modified))?;
+    fs::write(fixtures[1].nested.join("empty/new.rlib"), b"new file")?;
+    fs::remove_file(fixtures[2].library.clone())?;
+    fs::remove_file(&fixtures[3].selected_link)?;
+    symlink(&fixtures[3].second_target, &fixtures[3].selected_link)?;
+    fs::write(
+        &fixtures[4].ledger_target,
+        b"now classified as an installed target",
+    )?;
+    fs::remove_dir(&fixtures[5].ignored_target)?;
+    fs::write(&fixtures[5].ignored_target, b"now a selected file")?;
+    fs::set_permissions(&fixtures[6].library, std::fs::Permissions::from_mode(0o755))?;
+
+    for (fixture, previous) in fixtures.iter().zip(original) {
+        let packager = fixture.packager(HOST);
+        let captures = AtomicUsize::new(0);
+        let (actual, _) = packager.memo_libraries(&reader, |mapping| {
+            captures.fetch_add(1, Ordering::Relaxed);
+            mapping.prepare()
+        })?;
+        assert_eq!(captures.load(Ordering::Relaxed), 1);
+        assert_ne!(previous, actual.id());
+        assert_eq!(actual.id(), fresh(&packager)?.id());
+    }
+    drop(writer);
+    drop(reader);
+    writer_thread.join().expect("writer broker panicked")?;
+    reader_thread.join().expect("reader broker panicked")?;
+    Ok(())
+}
+
+#[test]
+fn installed_rust_tree_matches_complete_inventory_for_target_and_explicit_aliases() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let fixture = Fixture::new(&temp.path().canonicalize()?)?;
+    let alias = temp.path().join("additional-alias");
+    symlink(&fixture.library, &alias)?;
+    let ledger = fixture.sysroot.join("lib/rustlib/components");
+    fs::write(&ledger, b"explicitly selected ledger")?;
+    std::thread::sleep(Duration::from_secs(4));
+    let memo = ProbeMemo::default();
+    for canonical in [true, false] {
+        for target in [HOST, CROSS] {
+            let make = || {
+                let mut packager = fixture.packager(target);
+                packager.canonical = canonical;
+                packager.declared_inputs =
+                    vec![fixture.library.clone(), alias.clone(), ledger.clone()];
+                packager
+            };
+            let packager = make();
+            let (installed, files) = packager.memo_libraries(&memo, MappedTree::prepare)?;
+            let runtime = packager
+                .runtime_builder(RustToolchainScope::Compiler, Some(&files))?
+                .into_native_toolchain()?
+                .mapping
+                .prepare()?;
+            let split = installed.union(runtime)?;
+            let complete = make()
+                .package_builder(RustToolchainScope::Compiler)?
+                .into_native_toolchain()?
+                .mapping
+                .prepare()?;
+            assert_eq!(split.id(), complete.id());
+            assert_eq!(split.manifest(), complete.manifest());
+            assert_eq!(split.hardlink_sources(), complete.hardlink_sources());
+            let logical = |path: &str| -> Result<TreePath> {
+                let path = if canonical {
+                    Path::new("rust").join(path)
+                } else {
+                    fixture.sysroot.strip_prefix("/")?.join(path)
+                };
+                TreePath::new(path.as_os_str().as_encoded_bytes().to_vec())
+            };
+            let cross = logical(&format!("lib/rustlib/{CROSS}/lib/libstd.rlib"))?;
+            assert_eq!(
+                split.manifest().entries.contains_key(&cross),
+                target == CROSS
+            );
+            assert!(matches!(
+                split
+                    .manifest()
+                    .entries
+                    .get(&logical("lib/rustlib/components")?),
+                Some(TreeEntry::File { .. })
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Compare the real shared-memo path against a fresh executor performing
+/// the same installation selection with the existing descriptor digest memo.
+/// The actual installed host/cross libraries, not synthetic bytes, are used.
+#[test]
+#[ignore = "benchmarks the installed Rust host and cross toolchains"]
+fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
+    let rustc = |args: &[&str]| -> Result<String> {
+        let output = process::Command::new("rustc").args(args).output()?;
+        anyhow::ensure!(output.status.success(), "rustc query failed");
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    let sysroot = PathBuf::from(rustc(&["--print", "sysroot"])?);
+    let version = rustc(&["-vV"])?;
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .context("missing rustc host")?;
+    let rustlib = sysroot.join("lib/rustlib");
+    let mut targets = vec![host.to_owned()];
+    let mut cross = fs::read_dir(&rustlib)?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            (name != host
+                && entry.path().is_dir()
+                && rustlib.join(format!("manifest-rust-std-{name}")).is_file())
+            .then_some(name)
+        })
+        .collect::<Vec<_>>();
+    cross.sort();
+    targets.extend(cross.into_iter().take(1));
+    let (transport, thread) = test_transport(
+        ContentId::of(b"real-installed-tree"),
+        Arc::new(ProbeStore::default()),
+    )?;
+    let descriptor_count = Arc::new(AtomicUsize::new(0));
+    let provider = transport.digest_provider();
+    let cache = || {
+        let provider = Arc::clone(&provider);
+        let count = Arc::clone(&descriptor_count);
+        SourceDigestCache::new(NonZeroUsize::new(32768).unwrap()).with_descriptor_provider(Some(
+            Arc::new(move |files, resolve| {
+                count.fetch_add(files.len(), Ordering::Relaxed);
+                provider(files, resolve)
+            }),
+        ))
+    };
+    let memo = ProbeMemo::shared(transport);
+    for target in targets {
+        let packager = fixture_rust_toolchain(&sysroot, host, &target, sysroot.join("bin/rustc"));
+        let start = Instant::now();
+        let (cold, _) =
+            packager.memo_libraries(&memo, |mapping| mapping.prepare_with_cache(&cache(), None))?;
+        let cold_time = start.elapsed();
+        descriptor_count.store(0, Ordering::Relaxed);
+        let start = Instant::now();
+        for _ in 0..5 {
+            let mut builder = packager.base_builder();
+            packager.add_libraries(&mut builder, |_, _| {})?;
+            let baseline = builder
+                .into_native_mapping()?
+                .prepare_with_cache(&cache(), None)?;
+            assert_eq!(baseline.id(), cold.id());
+        }
+        let baseline = start.elapsed() / 5;
+        let baseline_descriptors = descriptor_count.swap(0, Ordering::Relaxed) / 5;
+        let start = Instant::now();
+        for _ in 0..20 {
+            let (warm, _) = packager.memo_libraries(&memo, no_capture)?;
+            assert_eq!(warm.id(), cold.id());
+        }
+        let warm = start.elapsed() / 20;
+        assert_eq!(descriptor_count.load(Ordering::Relaxed), 0);
+        eprintln!(
+            "installed-tree benchmark: target={target} entries={} cold={cold_time:?} baseline={baseline:?} warm={warm:?} baseline_descriptors={baseline_descriptors} warm_descriptors=0",
+            cold.manifest().entries.len()
+        );
+    }
+    drop(memo);
+    drop(provider);
+    thread.join().expect("benchmark broker panicked")?;
+    Ok(())
+}

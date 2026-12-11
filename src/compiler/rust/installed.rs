@@ -6,7 +6,10 @@ use super::*;
 use crate::{
     build_runtime::{InstalledTreeRecord, PreparedTree},
     compiler::{native::NativePreparation, probe_memo::ProbeMemo},
-    server::shared::probe_store::{MAX_ENTRY_BYTES, Update},
+    server::{
+        activity::{IntervalKind, TraceInterval},
+        shared::probe_store::{MAX_ENTRY_BYTES, Update},
+    },
 };
 use serde::Deserialize;
 
@@ -46,30 +49,40 @@ impl RustToolchainPackager {
         memo: &ProbeMemo,
         prepare: impl FnOnce(crate::build_runtime::MappedTree) -> Result<PreparedTree>,
     ) -> Result<(PreparedTree, pkg::InstalledFiles)> {
+        let _memo = TraceInterval::new(IntervalKind::InstalledToolchainMemo);
         let key = self.installed_key()?;
         memo.installed_tree(key, |previous| {
             crate::compiler::preparation::checkpoint()?;
-            if let Some(record) =
-                previous.and_then(|bytes| crate::ipc::decode::<Record>(bytes).ok())
-                && record.witness.current()
-                && let Ok(Some(tree)) = record.tree.restore()
-                && record.witness.current()
-            {
-                trace!("verified installed Rust tree memo hit");
-                return Ok(((tree, record.files), Update::Keep));
+            if let Some(previous) = previous {
+                let _validation = TraceInterval::new(IntervalKind::InstalledToolchainValidation);
+                if let Ok(record) = crate::ipc::decode::<Record>(previous)
+                    && record.witness.current()
+                    && let Ok(Some(tree)) = record.tree.restore()
+                    && record.witness.current()
+                {
+                    trace!("verified installed Rust tree memo hit");
+                    return Ok(((tree, record.files), Update::Keep));
+                }
             }
             let mut witness = pkg::InventoryWitness::default();
-            let mut builder = self.base_builder();
-            self.add_libraries(&mut builder, |path, kind| {
-                if let Some(kind) = kind {
-                    witness.walk_entry(path, kind);
-                } else {
-                    witness.observe(path);
-                }
-            })?;
-            builder.witness_inventory(&mut witness);
-            let files = builder.installed_files();
-            let tree = prepare(builder.into_native_mapping()?)?;
+            let (mapping, files) = {
+                let _inventory = TraceInterval::new(IntervalKind::InstalledToolchainInventory);
+                let mut builder = self.base_builder();
+                self.add_libraries(&mut builder, |path, kind| {
+                    if let Some(kind) = kind {
+                        witness.walk_entry(path, kind);
+                    } else {
+                        witness.observe(path);
+                    }
+                })?;
+                builder.witness_inventory(&mut witness);
+                let files = builder.installed_files();
+                (builder.into_native_mapping()?, files)
+            };
+            let tree = {
+                let _digest = TraceInterval::new(IntervalKind::ToolchainDigestCapture);
+                prepare(mapping)?
+            };
             let update = if witness.current() {
                 InstalledTreeRecord::from_prepared(&tree)
                     .and_then(|record| {
@@ -89,3 +102,6 @@ impl RustToolchainPackager {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;
