@@ -358,6 +358,16 @@ impl ProbeMemo {
         }
     }
 
+    /// Reuse the same bounded, caller-scoped store for installed tree
+    /// observations. Keys are independently domain-separated by the caller.
+    pub(super) fn installed_tree<T>(
+        &self,
+        key: [u8; 32],
+        work: impl FnOnce(Option<&[u8]>) -> Result<(T, Update)>,
+    ) -> Result<T> {
+        self.transact(ProbeKey(key), work)
+    }
+
     #[cfg(test)]
     fn query(invocation: &Invocation, candidate: Option<&[u8]>) -> Result<(Output, Update)> {
         super::preparation::with_discovery_control(|control| {

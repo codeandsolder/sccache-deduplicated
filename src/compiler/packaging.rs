@@ -68,6 +68,7 @@ pub(super) struct SelectedToolchain {
     pub(super) package: NativeToolchain,
     pub(super) preprocessed_c: bool,
     pub(super) additional_code: Vec<std::path::PathBuf>,
+    pub(super) installed: Option<crate::build_runtime::PreparedTree>,
 }
 
 /// Input discovery runs before the toolchain scope is selected from the
@@ -198,8 +199,9 @@ impl DeferredToolchain {
         self,
         opaque: bool,
         command: &crate::build_runtime::CommandSpec,
+        native: Option<&super::native::NativePreparation>,
     ) -> Result<SelectedToolchain> {
-        let (package, preprocessed_c, additional_code) = match self {
+        let (package, preprocessed_c, additional_code, installed) = match self {
             Self::C(toolchain, policy) => {
                 let preprocessed = matches!(
                     policy,
@@ -227,7 +229,7 @@ impl DeferredToolchain {
                     !preprocessed || package.search.is_some(),
                     "C toolchain did not establish its execution environment"
                 );
-                (package, preprocessed, additional_code)
+                (package, preprocessed, additional_code, None)
             }
             Self::Rust(toolchain, _) => {
                 let scope = if opaque {
@@ -235,18 +237,16 @@ impl DeferredToolchain {
                 } else {
                     RustToolchainScope::Compiler
                 };
-                (
-                    toolchain.package_builder(scope)?.into_native_toolchain()?,
-                    false,
-                    Vec::new(),
-                )
+                let (package, installed) = toolchain.prepare_package(scope, native)?;
+                (package, false, Vec::new(), installed)
             }
-            Self::DirectDriver(toolchain) => (toolchain, false, Vec::new()),
+            Self::DirectDriver(toolchain) => (toolchain, false, Vec::new(), None),
         };
         Ok(SelectedToolchain {
             package,
             preprocessed_c,
             additional_code,
+            installed,
         })
     }
 }
@@ -320,7 +320,7 @@ mod tests {
             cwd: "/".into(),
         }
         .into_spec()?;
-        let selection = toolchain.discover(false, &command)?;
+        let selection = toolchain.discover(false, &command, None)?;
         assert!(!selection.preprocessed_c);
         let toolchain = selection.package;
         assert_eq!(toolchain.mapping.prepare()?.id(), expected_toolchain);

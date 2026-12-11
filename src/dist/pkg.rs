@@ -26,6 +26,17 @@ use crate::errors::{Context, Result, bail};
 ))]
 pub use self::toolchain_imp::ToolchainPackageBuilder;
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod installed;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) use installed::{InstalledFiles, InventoryWitness};
+
 mod inputs;
 pub(crate) use inputs::{CompilerInputs, InputRole};
 
@@ -324,12 +335,21 @@ mod toolchain_imp {
         ///
         /// Returns an error if directory traversal, metadata lookup, or file insertion fails.
         pub fn add_dir_contents(&mut self, dir_path: &Path) -> Result<()> {
+            self.add_dir_contents_observed(dir_path, |_, _| {})
+        }
+
+        pub(crate) fn add_dir_contents_observed(
+            &mut self,
+            dir_path: &Path,
+            mut observe: impl FnMut(&Path, std::fs::FileType),
+        ) -> Result<()> {
             // Although by not following symlinks we could break a custom
             // constructed toolchain with links everywhere, this is just a
             // best-effort auto packaging
             for entry in WalkDir::new(dir_path).follow_links(false) {
                 let entry = entry?;
                 let file_type = entry.file_type();
+                observe(entry.path(), file_type);
                 if file_type.is_dir() {
                     continue;
                 }
@@ -345,6 +365,75 @@ mod toolchain_imp {
                 trace!("walkdir add_file {}", entry.path().display());
                 // It's either a file, or a symlink pointing to a file
                 self.add_file(entry.path().to_owned())?;
+            }
+            Ok(())
+        }
+
+        /// Record actual physical resolution, including intermediate aliases
+        /// that need not occur as entries in the selected directory walk.
+        pub(crate) fn witness_inventory(&self, witness: &mut super::InventoryWitness) {
+            for node in &self.physical.nodes {
+                witness.ancestor(node);
+            }
+            for link in self.physical.links.keys() {
+                witness.observe(link);
+            }
+        }
+
+        /// Record exactly which spellings and logical file placements this
+        /// installation inventory supplies. A later selection may still add
+        /// other aliases or files outside this closure.
+        pub(crate) fn installed_files(&self) -> super::InstalledFiles {
+            use std::os::unix::ffi::OsStrExt;
+            let mut destinations = BTreeMap::new();
+            let mut spellings = BTreeSet::new();
+            for (destination, file) in &self.file_set {
+                destinations.insert(
+                    destination.as_os_str().as_bytes().to_vec(),
+                    file.source.resolved.as_os_str().as_bytes().to_vec(),
+                );
+                for path in std::iter::once(&file.source.resolved).chain(&file.source.aliases) {
+                    spellings.insert(path.as_os_str().as_bytes().to_vec());
+                }
+            }
+            super::InstalledFiles {
+                destinations,
+                spellings,
+            }
+        }
+
+        /// Reuse the exact installed file, not just another file with equal
+        /// bytes. Keep any freshly discovered loader aliases and topology.
+        pub(crate) fn reuse_installed_files(
+            &mut self,
+            installed: &super::InstalledFiles,
+        ) -> Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+            let mut reused = Vec::new();
+            for (destination, file) in &self.file_set {
+                if let Some(expected) = installed
+                    .destinations
+                    .get(destination.as_os_str().as_bytes())
+                {
+                    anyhow::ensure!(
+                        file.source.resolved.as_os_str().as_bytes() == expected,
+                        "conflicting installed toolchain file source"
+                    );
+                    anyhow::ensure!(
+                        file.generated.is_none(),
+                        "generated toolchain file overlaps installed inventory"
+                    );
+                    file.source.validate()?;
+                    anyhow::ensure!(
+                        relative_tree_path(self.roots.map(&file.source.resolved).into_owned())
+                            == *destination,
+                        "toolchain root mapping changed after discovery"
+                    );
+                    reused.push(destination.clone());
+                }
+            }
+            for path in reused {
+                self.file_set.remove(&path);
             }
             Ok(())
         }

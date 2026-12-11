@@ -100,8 +100,16 @@ impl NativePreparation {
             .file_digests(paths, Some(&self.observed))
     }
 
-    fn prepare_toolchain_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
+    pub(super) fn prepare_toolchain_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
         mapping.prepare_with_cache(&self.client.toolchain_digests, Some(&self.observed))
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn installed_tree_memo(&self) -> Arc<super::probe_memo::ProbeMemo> {
+        self.client.compiler_probes()
     }
 
     pub(super) fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
@@ -1287,7 +1295,8 @@ fn prepare_toolchain(
         package,
         preprocessed_c,
         additional_code,
-    } = packager.discover(opaque, command)?;
+        installed,
+    } = packager.discover(opaque, command, native)?;
     if let Some(search) = package.search {
         if let Some(path) = search.path {
             command.environment.insert(b"PATH".to_vec(), path);
@@ -1345,6 +1354,11 @@ fn prepare_toolchain(
         "native toolchain preparation took {:.3}s",
         start.elapsed().as_secs_f64()
     );
+    let prepared = if let Some(installed) = installed {
+        installed.union(prepared)?
+    } else {
+        prepared
+    };
     let additional_identity = additional_stage_identity(prepared.manifest(), &additional_code)?;
     Ok((prepared, additional_identity, package.coordinates))
 }
