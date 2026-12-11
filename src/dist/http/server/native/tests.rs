@@ -333,11 +333,7 @@ impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
             }
             async {
                 let transport = self.transport(worker)?;
-                let response = transport
-                    .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
-                    .header("Content-Type", "application/octet-stream")
-                    .body(codec().encode(&request)?)
-                    .send()
+                let response = tree_ingress_http(&transport, codec().encode(&request)?)
                     .await?
                     .error_for_status()?;
                 crate::dist::native::decode_response_async(response, 1024 * 1024).await
@@ -1013,6 +1009,19 @@ fn incremental_http_fixture_identity(
         .context("missing incremental identity")
 }
 
+async fn tree_ingress_http(
+    transport: &sccache_cluster_identity::ClusterHttpClient,
+    body: Vec<u8>,
+) -> Result<wreq::Response> {
+    transport
+        .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
+        .header("Content-Type", "application/octet-stream")
+        .body(body)
+        .send()
+        .await
+        .map_err(Into::into)
+}
+
 async fn assert_tree_leases_mesh_only(
     endpoint: &TestEndpoint,
     transport: &sccache_cluster_identity::ClusterHttpClient,
@@ -1043,12 +1052,7 @@ async fn assert_tree_leases_mesh_only(
             WorkerLeaseControl::Release(ticket),
         ),
     ] {
-        let rejected = transport
-            .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
-            .header("Content-Type", "application/octet-stream")
-            .body(codec().encode(&request)?)
-            .send()
-            .await?;
+        let rejected = tree_ingress_http(transport, codec().encode(&request)?).await?;
         assert_eq!(rejected.status(), StatusCode::CONFLICT);
         endpoint.ingress.refresh(ticket)?;
         let reply = mesh
@@ -1148,18 +1152,9 @@ fn scheduler_incremental_metadata_uses_http_but_tree_leases_do_not() -> Result<(
                 ),
             ] {
                 let body = codec().encode(&request)?;
-                let rejected = node
-                    .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
-                    .header("Content-Type", "application/octet-stream")
-                    .body(body.clone())
-                    .send()
-                    .await?;
+                let rejected = tree_ingress_http(&node, body.clone()).await?;
                 assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
-                let response = transport
-                    .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
-                    .header("Content-Type", "application/octet-stream")
-                    .body(body)
-                    .send()
+                let response = tree_ingress_http(&transport, body)
                     .await?
                     .error_for_status()?;
                 let actual: TreeIngressReply =
