@@ -200,6 +200,14 @@ fn push_selector(args: &mut Vec<OsString>, name: &str, value: &OsStr, joined: bo
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Inspection {
+    #[default]
+    None,
+    DryRun,
+    Informational,
+}
+
 #[derive(Default)]
 struct Selectors {
     toolchain: Option<OsString>,
@@ -207,11 +215,10 @@ struct Selectors {
     manifest: Option<PathBuf>,
     common: Vec<OsString>,
     features: Vec<OsString>,
-    informational: bool,
+    inspection: Inspection,
     target_dir: Option<OsString>,
     target_span: Option<std::ops::Range<usize>>,
     no_run: bool,
-    dry_run: bool,
     reused_binaries: Option<PathBuf>,
     cargo_metadata: Option<PathBuf>,
     cli_config: bool,
@@ -244,7 +251,9 @@ impl Selectors {
                         .any(|&byte| byte == b'n')
                 })
             {
-                selected.dry_run = true;
+                if selected.inspection != Inspection::Informational {
+                    selected.inspection = Inspection::DryRun;
+                }
             }
             if let Some((flag, inline)) = selector_value(arg) {
                 let value = inline.or_else(|| remaining.next().map(|(_, arg)| arg.as_os_str()))?;
@@ -277,7 +286,7 @@ impl Selectors {
             }
             match arg.as_bytes() {
                 b"--help" | b"-h" | b"--version" | b"-V" | b"--list" | b"--unit-graph"
-                | b"--explain" => selected.informational = true,
+                | b"--explain" => selected.inspection = Inspection::Informational,
                 b"--all-features" | b"--no-default-features" => selected.features.push(arg.clone()),
                 b"--no-run" => selected.no_run = true,
                 b"--locked" | b"--offline" | b"--frozen" => selected.common.push(arg.clone()),
@@ -371,7 +380,8 @@ pub(super) fn directory_queries(args: &[OsString]) -> Result<Option<DirectoryQue
     if matches!(args[command].to_str(), Some("run" | "r")) {
         return run::directory_queries(args, command);
     }
-    let Some(mut selected) = Selectors::scan(args).filter(|selected| !selected.informational)
+    let Some(mut selected) =
+        Selectors::scan(args).filter(|selected| selected.inspection != Inspection::Informational)
     else {
         return Ok(None);
     };
@@ -392,7 +402,7 @@ pub(super) fn directory_queries(args: &[OsString]) -> Result<Option<DirectoryQue
         target_dir: selected.target_dir,
         end: selected.end,
         cli_config: selected.cli_config,
-        dry_run: selected.dry_run,
+        dry_run: selected.inspection == Inspection::DryRun,
     }))
 }
 
@@ -404,7 +414,9 @@ pub(super) fn uses_persistent_paths(args: &[OsString]) -> bool {
     let Some(command) = command_index(args) else {
         return false;
     };
-    let Some(selected) = Selectors::scan(args).filter(|selected| !selected.informational) else {
+    let Some(selected) =
+        Selectors::scan(args).filter(|selected| selected.inspection != Inspection::Informational)
+    else {
         return false;
     };
     match args[command].to_str() {
@@ -456,7 +468,7 @@ impl ExecutionTarget {
             args[command] == "nextest" && nextest_command(args, command) == Some("archive");
         Ok(Selectors::scan(&args[..end])
             .filter(|selected| {
-                !selected.informational
+                selected.inspection != Inspection::Informational
                     && !selected.no_run
                     && (archive || selected.reused_binaries.is_none())
             })
@@ -478,7 +490,7 @@ impl ExecutionTarget {
 fn discovery_args(args: &[OsString]) -> Option<Discovery> {
     let command = args.get(command_index(args)?)?.to_str()?;
     let selected = Selectors::scan(args)?;
-    if selected.informational {
+    if selected.inspection == Inspection::Informational {
         return None;
     }
     if !matches!(
