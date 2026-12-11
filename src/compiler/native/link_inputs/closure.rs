@@ -143,6 +143,8 @@ pub(super) struct BfdOutputFormat {
 
 #[derive(Clone, Default)]
 pub(super) struct LinkerSearch {
+    /// A complete worker receipt, not planning, authorizes actual lookup outcomes.
+    pub observed: bool,
     pub default_paths: Vec<PathBuf>,
     pub output_format: Option<BfdOutputFormat>,
     pub bfd: bool,
@@ -1330,15 +1332,17 @@ impl Resolver<'_> {
                 Operand::File(path) => self.file(&path, None, LibraryMode::Dynamic, false)?,
                 Operand::Script(path) => self.file(&path, None, LibraryMode::Dynamic, true)?,
                 Operand::OpaqueFile(path) => {
-                    let path = self.find(&path, None)?;
-                    self.record_opaque(&path)?;
+                    if let Some(path) = self.find(&path, None)? {
+                        self.record_opaque(&path)?;
+                    }
                 }
                 Operand::Plugin(plugin) => self.closure.plugins.push(plugin),
                 Operand::SymbolsOrDirectory(path) => {
                     if !(self.physical)(&self.cwd.join(&path))?.is_dir() {
                         self.file(&path, None, LibraryMode::Dynamic, false)?;
-                        let path = self.find(&path, None)?;
-                        self.record_opaque(&path)?;
+                        if let Some(path) = self.find(&path, None)? {
+                            self.record_opaque(&path)?;
+                        }
                     }
                 }
                 Operand::Library(name, mode) => self.library(&name, mode)?,
@@ -1358,7 +1362,8 @@ impl Resolver<'_> {
                     continue;
                 };
                 let path = match self.find(path, None) {
-                    Ok(path) => path,
+                    Ok(Some(path)) => path,
+                    Ok(None) => continue,
                     Err(error)
                         if error
                             .downcast_ref::<super::super::link_capture::NeedLinkProbe>()
@@ -1426,26 +1431,29 @@ impl Resolver<'_> {
         }
     }
 
-    fn find(&self, path: &Path, script: Option<&Path>) -> Result<PathBuf> {
+    fn find(&self, path: &Path, script: Option<&Path>) -> Result<Option<PathBuf>> {
         if path.is_absolute() {
             if let (Some(script), Some(root)) = (script, &self.sysroot)
                 && script.starts_with(root)
             {
-                return Ok(root.join(path.strip_prefix("/")?));
+                return Ok(Some(root.join(path.strip_prefix("/")?)));
             }
-            return Ok(path.to_owned());
+            return Ok(Some(path.to_owned()));
         }
         // GNU ld resolves INPUT and INCLUDE relative to cwd, then search
         // directories; the path of a thin archive member is handled separately.
         let local = self.cwd.join(path);
         if self.exists(&local)? {
-            return Ok(local);
+            return Ok(Some(local));
         }
         for directory in &self.search {
             let candidate = directory.join(path);
             if self.exists(&candidate)? {
-                return Ok(candidate);
+                return Ok(Some(candidate));
             }
+        }
+        if self.configuration.observed {
+            return Ok(None);
         }
         bail!("linker input {} not found", path.display())
     }
@@ -1494,7 +1502,12 @@ impl Resolver<'_> {
         Ok(false)
     }
 
-    fn script_file(&mut self, path: &Path, script: &Path, mode: LibraryMode) -> Result<PathBuf> {
+    fn script_file(
+        &mut self,
+        path: &Path,
+        script: &Path,
+        mode: LibraryMode,
+    ) -> Result<Option<PathBuf>> {
         // BFD searches bare INPUT/GROUP names like libraries: it opens and
         // skips incompatible search candidates before accepting a match.
         if path.is_absolute() || !self.bfd || self.exists(&self.cwd.join(path))? {
@@ -1503,8 +1516,11 @@ impl Resolver<'_> {
         for directory in self.search.clone() {
             let candidate = directory.join(path);
             if self.exists(&candidate)? && !self.skip_incompatible(&candidate, mode)? {
-                return Ok(candidate);
+                return Ok(Some(candidate));
             }
+        }
+        if self.configuration.observed {
+            return Ok(None);
         }
         bail!("linker input {} not found for target", path.display())
     }
@@ -1533,6 +1549,9 @@ impl Resolver<'_> {
                     return self.file(&candidate, None, mode, false);
                 }
             }
+        }
+        if self.configuration.observed {
+            return Ok(());
         }
         bail!("linker library {} not found", name.to_string_lossy())
     }
@@ -1619,21 +1638,24 @@ impl Resolver<'_> {
         Ok(())
     }
 
-    fn record(&mut self, path: &Path) -> Result<()> {
-        if (self.file_state)(path)? == LinkFileState::Caller {
+    fn record(&mut self, path: &Path) -> Result<bool> {
+        if (self.file_state)(path)? != LinkFileState::Caller {
+            return Ok(false);
+        }
+        if !self.exists(path)? {
             ensure!(
-                self.exists(path)?,
+                self.configuration.observed,
                 "missing linker input {}",
                 path.display()
             );
-            self.closure.files.insert(path.to_owned());
+            return Ok(false);
         }
-        Ok(())
+        self.closure.files.insert(path.to_owned());
+        Ok(true)
     }
 
     fn record_opaque(&mut self, path: &Path) -> Result<()> {
-        self.record(path)?;
-        if (self.file_state)(path)? == LinkFileState::Caller {
+        if self.record(path)? {
             self.closure.opaque_files.insert(path.to_owned());
         }
         Ok(())
@@ -1646,9 +1668,11 @@ impl Resolver<'_> {
         mode: LibraryMode,
         force_script: bool,
     ) -> Result<()> {
-        let path = match script {
+        let Some(path) = (match script {
             Some(script) if !force_script => self.script_file(path, script, mode)?,
             _ => self.find(path, script)?,
+        }) else {
+            return Ok(());
         };
         if (self.file_state)(&path)? != LinkFileState::Caller {
             return Ok(());
@@ -1658,7 +1682,9 @@ impl Resolver<'_> {
             // -R can specify a runtime directory rather than an input file.
             return Ok(());
         }
-        self.record(&path)?;
+        if !self.record(&path)? {
+            return Ok(());
+        }
         if !self.visited.insert(path.clone()) {
             return Ok(());
         }
@@ -2030,6 +2056,45 @@ mod tests {
                 &|path, budget| budget.read(path),
             )?;
             assert!(closure.files.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn observed_missing_inputs_preserve_other_selected_operands() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("selected.o"), b"!<arch>\n")?;
+        for coff in [false, true] {
+            let arguments = if coff {
+                vec!["/out:image.exe", "absent.obj", "selected.o", "missing.lib"]
+            } else {
+                vec!["-o", "image", "absent.o", "selected.o", "-lmissing"]
+            }
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+            let discover = |observed| {
+                LinkClosure::discover(
+                    &arguments,
+                    root,
+                    LinkerSearch {
+                        observed,
+                        coff,
+                        ..Default::default()
+                    },
+                    &|path| Ok(path.to_owned()),
+                    &|_| false,
+                )
+            };
+            assert!(discover(false).is_err());
+            let closure = discover(true)?;
+            assert_eq!(closure.files, BTreeSet::from([root.join("selected.o")]));
+            assert!(closure.outputs.contains_key(&root.join(if coff {
+                "image.exe"
+            } else {
+                "image"
+            })));
         }
         Ok(())
     }

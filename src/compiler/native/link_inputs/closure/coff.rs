@@ -678,6 +678,7 @@ fn boolean_flag(name: &[u8]) -> bool {
 /// inactive member a discovery error. The real linker remains the authority
 /// for extraction order, symbol resolution, and missing-library diagnostics.
 struct Resolver<'a> {
+    observed: bool,
     cwd: &'a Path,
     physical: &'a dyn Fn(&Path) -> Result<PathBuf>,
     file_state: &'a dyn Fn(&Path) -> Result<super::LinkFileState>,
@@ -782,7 +783,11 @@ impl Resolver<'_> {
             return Ok(RecordedInput::Virtual);
         }
         if !self.exists(path)? {
-            ensure!(!required, "missing linker input {}", resolved.display());
+            ensure!(
+                !required || self.observed,
+                "missing linker input {}",
+                resolved.display()
+            );
             return Ok(RecordedInput::Absent);
         }
         self.closure.files.insert(resolved.clone());
@@ -873,6 +878,7 @@ pub(super) fn discover(
         file_state,
     )?;
     let mut resolver = Resolver {
+        observed: configuration.observed,
         cwd,
         physical,
         file_state,

@@ -1362,6 +1362,7 @@ impl DriverPlan {
             tools,
             gcc_lto,
             search: closure::LinkerSearch {
+                observed: capture.observes_runtime(),
                 default_paths: default_search,
                 output_format,
                 bfd,
