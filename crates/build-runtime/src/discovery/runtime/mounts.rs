@@ -120,13 +120,13 @@ fn unique_mounts(
         ) else {
             continue;
         };
-        if attr.stx_mask & libc::STATX_MNT_ID_UNIQUE != 0 {
-            if let Some(previous) = unique.insert(attr.stx_mnt_id, point.clone()) {
-                ensure!(
-                    previous == *point,
-                    "different mountpoints share a unique mount ID"
-                );
-            }
+        if attr.stx_mask & libc::STATX_MNT_ID_UNIQUE != 0
+            && let Some(previous) = unique.insert(attr.stx_mnt_id, point.clone())
+        {
+            ensure!(
+                previous == *point,
+                "different mountpoints share a unique mount ID"
+            );
         }
     }
     Ok(unique)
