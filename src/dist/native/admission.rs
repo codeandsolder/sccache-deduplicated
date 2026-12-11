@@ -4,7 +4,7 @@
 use super::{NativeAdmission, NativeCacheClient, Ticket};
 use crate::build_runtime::{
     ActionMode, ExecutionSpec, TreeId, TreeManifest,
-    wire::{RecomputeReserveReply, RecomputeReserveRequest, TraceContext},
+    wire::{RecomputeReserveReply, RecomputeReserveRequest, ReservationControl, TraceContext},
 };
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, time::Duration};
@@ -19,12 +19,12 @@ impl<'a> Reservation<'a> {
         let timeout = client.action_timeout(timeout.min(client.timeout))?;
         let ticket = crate::http_client::io_runtime()?.block_on(client.action_wait(Box::pin(
             super::retry_busy(timeout, || {
-                client.control_with_timeout_async("admission_open", &(), timeout)
+                client.reservation_control(ReservationControl::OpenAdmission, timeout)
             }),
         )))?;
         Ok(Self {
             client,
-            ticket: Some(ticket),
+            ticket: Some(ticket.context("admission open returned no reservation")?),
         })
     }
 
@@ -83,12 +83,24 @@ impl<'a> Reservation<'a> {
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        if let Some(ticket) = self.ticket.take()
-            && let Err(error) = self
-                .client
-                .cleanup_control::<_, ()>("admission_cancel", &ticket)
-        {
-            debug!("native admission cleanup failed: {error:#}");
+        if let Some(ticket) = self.ticket.take() {
+            let timeout = if self.client.action.is_some() {
+                self.client
+                    .timeout
+                    .min(sccache_timing::timeouts().native_cleanup())
+            } else {
+                self.client.timeout
+            };
+            let result = crate::http_client::io_runtime().and_then(|runtime| {
+                runtime.block_on(
+                    self.client
+                        .unscoped()
+                        .reservation_control(ReservationControl::CancelAdmission(ticket), timeout),
+                )
+            });
+            if let Err(error) = result {
+                debug!("native admission cleanup failed: {error:#}");
+            }
         }
     }
 }

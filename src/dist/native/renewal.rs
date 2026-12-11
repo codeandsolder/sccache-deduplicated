@@ -181,9 +181,12 @@ impl Drop for Renewal {
 }
 
 fn retryable_renewal_error(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<LeaseRenewalFailure>()
-        .is_some_and(|failure| failure.retryable())
+    // Renewal identifies an existing lease, never creates a new one.
+    // After receiver restart its definitive expiry can be observed safely.
+    error.is::<sccache_cluster_identity::mesh::ReliableSessionLost>()
+        || error
+            .downcast_ref::<LeaseRenewalFailure>()
+            .is_some_and(|failure| failure.retryable())
         || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
             matches!(
                 error.kind(),

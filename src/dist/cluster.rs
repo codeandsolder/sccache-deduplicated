@@ -165,6 +165,7 @@ pub struct ClusterRoutes {
     current: Arc<Current>,
     paths: Mutex<LruCache<PathKey, Arc<TransportPath>>>,
     book: Arc<RouteBook>,
+    demands: Mutex<HashMap<(PeerId, Role), Weak<mesh::Demand>>>,
     roster_routes: OnceLock<tokio::sync::watch::Sender<RosterRoutes>>,
 }
 
@@ -174,6 +175,7 @@ impl ClusterRoutes {
             current: Arc::new(current),
             paths: Mutex::new(LruCache::new(ROUTE_POOL_CAPACITY)),
             book: Arc::default(),
+            demands: Mutex::default(),
             roster_routes: OnceLock::new(),
         }
     }
@@ -603,6 +605,65 @@ impl ClusterRoutes {
             }
         }
         Err(last.context("no authenticated mesh route available")?)
+    }
+
+    /// Publish current authenticated route hints to a live reliable RPC demand.
+    pub(super) fn update_demand(&self, peer: PeerId, role: Role, hints: &RouteSet, verified: bool) {
+        let demand = self
+            .demands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(peer, role))
+            .and_then(Weak::upgrade);
+        if let Some(demand) = demand {
+            demand.update(peer, role, hints, verified);
+        }
+    }
+
+    pub(super) fn demand(
+        self: &Arc<Self>,
+        peer: PeerId,
+        role: Role,
+        hints: Option<&RouteSet>,
+    ) -> Result<Arc<mesh::Demand>> {
+        let mut demands = self.demands.lock().unwrap_or_else(PoisonError::into_inner);
+        demands.retain(|_, demand| demand.strong_count() > 0);
+        if let Some(demand) = demands.get(&(peer, role)).and_then(Weak::upgrade) {
+            drop(demands);
+            if let Some(hints) = hints {
+                demand.update(peer, role, hints, true);
+            }
+            return Ok(demand);
+        }
+        let demand = Arc::new(mesh::Demand::new(Arc::clone(self), peer, role, hints)?);
+        demands.insert((peer, role), Arc::downgrade(&demand));
+        drop(demands);
+        Ok(demand)
+    }
+
+    /// Keep a logical control exchange alive independently of any one
+    /// authenticated physical link. The shared demand dials every eligible
+    /// path and reacts to address changes while the exchange is outstanding.
+    pub(super) async fn reliable_control(
+        self: &Arc<Self>,
+        peer: PeerId,
+        role: Role,
+        hints: Option<&RouteSet>,
+        method: u16,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let mesh = (self.current)()?.mesh()?;
+        let _demand = self.demand(peer, role, hints)?;
+        mesh.call_reliable(
+            peer,
+            role,
+            sccache_cluster_identity::mesh::Lane::Control,
+            method,
+            body,
+            timeout,
+        )
+        .await
     }
 
     /// Open or reuse a client pinned to the enrolled peer and chosen endpoint.
