@@ -171,7 +171,6 @@ impl RustHasher {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,13 +189,19 @@ mod tests {
         let output = target.join("libplanned.rlib");
         let dep_info = target.join("planned.d");
         let arguments = vec![
-            "--crate-name".into(), "planned".into(),
-            "--crate-type=rlib".into(), "--emit=dep-info,link".into(),
-            "--out-dir".into(), target.clone().into_os_string(),
-            "--extern".into(), format!("dependency={}", artifact.display()).into(),
+            "--crate-name".into(),
+            "planned".into(),
+            "--crate-type=rlib".into(),
+            "--emit=dep-info,link".into(),
+            "--out-dir".into(),
+            target.clone().into_os_string(),
+            "--extern".into(),
+            format!("dependency={}", artifact.display()).into(),
             "lib.rs".into(),
         ];
-        let CompilerArguments::Ok(parsed) = parse_arguments(&arguments, &source, NativeLinkPolicy::Split) else {
+        let CompilerArguments::Ok(parsed) =
+            parse_arguments(&arguments, &source, NativeLinkPolicy::Split)
+        else {
             bail!("planned fixture arguments rejected");
         };
         let hasher = RustHasher {
@@ -219,17 +224,33 @@ mod tests {
             early_outputs: BTreeSet::new(),
         };
         let hash = hasher.lower_planned(
-            &declaration, source.clone(),
+            &declaration,
+            source.clone(),
             vec![("USER_VALUE".into(), "literal".into())],
-            hasher.host.clone(), hasher.parsed_args.arguments.clone(), None,
-            None, None, None, 0,
+            hasher.host.clone(),
+            hasher.parsed_args.arguments.clone(),
+            None,
+            None,
+            None,
+            None,
+            0,
         )?;
-        let actual = hash.compilation.outputs().map(|output| output.path).collect::<BTreeSet<_>>();
+        let actual = hash
+            .compilation
+            .outputs()
+            .map(|output| output.path)
+            .collect::<BTreeSet<_>>();
         assert_eq!(actual, BTreeSet::from([output, dep_info]));
         assert!(hash.compilation.native_caller_outputs().is_empty());
-        let command = hash.compilation.generate_native_command(&mut dist::PathTransformer::new())?;
+        let command = hash
+            .compilation
+            .generate_native_command(&mut dist::PathTransformer::new())?;
         assert!(command.arguments.iter().any(|arg| arg.contains("dep-info")));
-        assert!(command.env_vars.contains(&("USER_VALUE".into(), "literal".into())));
+        assert!(
+            command
+                .env_vars
+                .contains(&("USER_VALUE".into(), "literal".into()))
+        );
         Ok(())
     }
 
@@ -247,10 +268,16 @@ mod tests {
         };
         let mut transformer = dist::PathTransformer::new();
         transformer.add_root_mapping("/origin/source".into(), "/build");
-        let input = "/target/probe.rlink: /build/a\ b.rs relative.rs\n\n/build/a\ b.rs:\nrelative.rs:\n\n# env-dep:VALUE=/build/literal\n";
+        let input = "/target/probe.rlink: /build/a\\ b.rs relative.rs\n\n/build/a\\ b.rs:\nrelative.rs:\n\n# env-dep:VALUE=/build/literal\n";
         let result = relocate_planned_dep_info(input, &declaration, &transformer, false)?;
-        assert_eq!(result, "/origin/target/probe.d: /origin/source/a\ b.rs relative.rs\n\n/origin/target/probe: /origin/source/a\ b.rs relative.rs\n\n/origin/source/a\ b.rs:\nrelative.rs:\n# env-dep:VALUE=/build/literal\n");
-        assert!(!relocate_planned_dep_info(input, &declaration, &transformer, true)?.contains("probe.d:"));
+        assert_eq!(
+            result,
+            "/origin/target/probe.d: /origin/source/a\\ b.rs relative.rs\n\n/origin/target/probe: /origin/source/a\\ b.rs relative.rs\n\n/origin/source/a\\ b.rs:\nrelative.rs:\n# env-dep:VALUE=/build/literal\n"
+        );
+        assert!(
+            !relocate_planned_dep_info(input, &declaration, &transformer, true)?
+                .contains("probe.d:")
+        );
         Ok(())
     }
 }
