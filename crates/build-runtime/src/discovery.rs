@@ -37,7 +37,7 @@ use std::{
         unix::process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{ChildStderr, ChildStdout, Command, Output, Stdio},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -2369,6 +2369,64 @@ fn configure_tracer(
     Ok(receiver)
 }
 
+fn capture_query_output(
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    monitor: &QueryMonitor,
+    control: &QueryControl<'_>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    // A panic or error in the reader must also wake the blocked tracer.
+    struct StopOnDrop<'a>(&'a QueryMonitor, bool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.stop();
+            }
+        }
+    }
+    let mut stop = StopOnDrop(monitor, true);
+    let result = drain_output(
+        stdout,
+        stderr,
+        &monitor.complete,
+        || {
+            Ok(if monitor.finished.load(Ordering::Acquire) {
+                if monitor.failed.load(Ordering::Relaxed) {
+                    CaptureState::Failed
+                } else {
+                    CaptureState::Complete
+                }
+            } else {
+                CaptureState::Running
+            })
+        },
+        control,
+    );
+    stop.1 = result.is_err();
+    result
+}
+
+fn query_launch_evidence(
+    command: &Command,
+    mode: DiscoveryMode,
+) -> Result<(Option<ProbeWitness>, Option<launcher::InitialLauncher>)> {
+    let probe_witness = (mode == DiscoveryMode::Witness).then(|| {
+        let mut witness = ProbeWitness::default();
+        if let Some(cwd) = command.get_current_dir() {
+            witness.bind_launch(Path::new(command.get_program()), cwd);
+        } else {
+            witness.invalidate();
+        }
+        witness
+    });
+    let initial_launcher = if mode == DiscoveryMode::GuardedSelectExecutable {
+        Some(launcher::InitialLauncher::capture(command)?)
+    } else {
+        None
+    };
+    Ok((probe_witness, initial_launcher))
+}
+
 fn query_on_tracer(
     mut command: Command,
     private: &Path,
@@ -2393,25 +2451,12 @@ fn query_on_tracer(
         .iter()
         .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
         .collect();
-    let probe_witness = (mode == DiscoveryMode::Witness).then(|| {
-        let mut witness = ProbeWitness::default();
-        if let Some(cwd) = command.get_current_dir() {
-            witness.bind_launch(Path::new(command.get_program()), cwd);
-        } else {
-            witness.invalidate();
-        }
-        witness
-    });
-    let initial_launcher = if mode == DiscoveryMode::GuardedSelectExecutable {
-        Some(launcher::InitialLauncher::capture(&command)?)
-    } else {
-        None
-    };
+    let (probe_witness, initial_launcher) = query_launch_evidence(&command, mode)?;
     #[cfg(feature = "mapping")]
     if mode.selects() {
         log::debug!(
-            "Executable selection: launching {:?}",
-            command.get_program()
+            "Executable selection: launching {}",
+            command.get_program().to_string_lossy()
         );
     }
     let listener_transport = configure_tracer(&mut command, mode)?;
@@ -2462,7 +2507,7 @@ fn query_on_tracer(
                 std::thread::Builder::new()
                     .name("launcher-read-open".into())
                     .spawn_scoped(scope, move || {
-                        let result = launcher::broker(listener, root, monitor);
+                        let result = launcher::broker(&listener, root, monitor);
                         if result.is_err() {
                             monitor.stop();
                         }
@@ -2473,40 +2518,9 @@ fn query_on_tracer(
         let reader = std::thread::Builder::new()
             .name("discovery-output".into())
             .spawn_scoped(scope, || {
-                // A panic or error in the reader must also wake the blocked tracer.
-                struct StopOnDrop<'a>(&'a QueryMonitor, bool);
-                impl Drop for StopOnDrop<'_> {
-                    fn drop(&mut self) {
-                        if self.1 {
-                            self.0.stop();
-                        }
-                    }
-                }
-                let mut stop = StopOnDrop(&monitor, true);
-                let result = drain_output(
-                    stdout,
-                    stderr,
-                    &monitor.complete,
-                    || {
-                        Ok(if monitor.finished.load(Ordering::Acquire) {
-                            if monitor.failed.load(Ordering::Relaxed) {
-                                CaptureState::Failed
-                            } else {
-                                CaptureState::Complete
-                            }
-                        } else {
-                            CaptureState::Running
-                        })
-                    },
-                    control,
-                );
-                stop.1 = result.is_err();
-                result
+                capture_query_output(stdout, stderr, &monitor, control)
             })
-            .map_err(|error| {
-                monitor.stop();
-                error
-            })?;
+            .inspect_err(|_| monitor.stop())?;
         let status = trace(root, &mut observations, &mut tracees);
         #[cfg(feature = "mapping")]
         if mode.selects() {

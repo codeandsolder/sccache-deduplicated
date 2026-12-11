@@ -88,7 +88,7 @@ impl ProcessState {
     }
 }
 
-/// Read-only pathname resolution pins the object with O_PATH before its
+/// Read-only pathname resolution pins the object with `O_PATH` before its
 /// contents can be opened. A procfd reopen refers to that exact inode even
 /// when the original name is replaced. Never reopen a special file.
 struct PinnedRead {
@@ -244,12 +244,12 @@ impl InitialLauncher {
 
 pub(super) fn installed_image(pid: Pid) -> Result<super::GuardedImage> {
     use std::io::Read as _;
+    const MAX_IMAGE: u64 = 256 * 1024 * 1024;
     let path = PathBuf::from(format!("/proc/{pid}/exe"));
     let file = fs::File::open(path)?;
     let metadata = file.metadata()?;
     // The kernel has installed the file and holds its executable write
     // exclusion. Bound the hash independently of the tracee's memory limits.
-    const MAX_IMAGE: u64 = 256 * 1024 * 1024;
     ensure!(
         metadata.is_file() && metadata.len() <= MAX_IMAGE,
         "unmodeled selected executable size"
@@ -473,7 +473,7 @@ fn open_path(
     }
 }
 
-fn descriptor(value: u64) -> i32 {
+const fn descriptor(value: u64) -> i32 {
     let bytes = value.to_le_bytes();
     i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
@@ -557,8 +557,7 @@ pub(super) fn permit_syscall(number: u64, args: [u64; 6]) -> bool {
             libc::F_DUPFD | libc::F_DUPFD_CLOEXEC | libc::F_SETFD => fd >= 3,
             _ => false,
         },
-        libc::SYS_ioctl => matches!(args[1], x if x == u64::from(libc::TCGETS)
-            || x == u64::from(libc::TCGETS2) || x == u64::from(libc::TIOCGPGRP)),
+        libc::SYS_ioctl => [libc::TCGETS, libc::TCGETS2, libc::TIOCGPGRP].contains(&args[1]),
         libc::SYS_mmap => {
             let anonymous = args[3] & libc::MAP_ANONYMOUS as u64 != 0;
             let private = args[3] & libc::MAP_TYPE as u64 == libc::MAP_PRIVATE as u64;
@@ -574,10 +573,10 @@ pub(super) fn permit_syscall(number: u64, args: [u64; 6]) -> bool {
 /// Service only open syscalls on the tracee's single thread. ADDFD with
 /// SEND installs the pinned descriptor and completes the syscall atomically.
 /// We never ask the kernel to continue an unchecked pathname open.
-pub(super) fn broker(listener: OwnedFd, root: Pid, monitor: &super::QueryMonitor) -> Result<()> {
+pub(super) fn broker(listener: &OwnedFd, root: Pid, monitor: &super::QueryMonitor) -> Result<()> {
     use rustix::event::{PollFd, PollFlags, poll};
     let mut pollfds = [
-        PollFd::new(&listener, PollFlags::IN),
+        PollFd::new(listener, PollFlags::IN),
         PollFd::new(&monitor.complete, PollFlags::IN),
     ];
     while !monitor.stopped.load(std::sync::atomic::Ordering::Acquire)
