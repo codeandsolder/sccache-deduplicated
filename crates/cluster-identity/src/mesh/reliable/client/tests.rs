@@ -96,7 +96,9 @@ async fn reliable_exchange_survives_concurrent_route_measurements() -> Result<()
         let mut sample = 0_u64;
         loop {
             for link in &links {
-                sample = sample.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                sample = sample
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
                 link.record_rtt(Duration::from_micros(1 + sample % 10000));
             }
             tokio::task::yield_now().await;
