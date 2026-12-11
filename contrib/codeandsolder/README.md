@@ -308,7 +308,12 @@ acknowledged. The scheduler host activates first; remaining hosts activate
 only after its readiness acknowledgement. The fence survives reboot while
 that host remains stopped. Each host removes its fence marker only after
 installing the accepted executable and configuration. Commit and gate opening
-remain separate durable rounds.
+remain separate durable rounds. When crossing the split-to-node enrollment
+boundary (wire 22), the updater additionally snapshots the scheduler registry
+and node/worker leaves after STOP, converts the registry offline, preserves
+its ownership, and retires the old leaves while keeping the existing keys.
+These identity snapshots are part of durable abort recovery, not an
+independent operator migration.
 
 For an interrupted/failed transition, the coordinator decides abort durably,
 requests a reverse stop barrier across all participants, and only then
