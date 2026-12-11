@@ -393,6 +393,11 @@ mounts+=(--mount "type=bind,src=$(dirname "$update_state"),dst=/etc/sccache/upda
 mounts+=(--mount "type=bind,src=$session/tmp,dst=/tmp")
 printf '%s\n%s\n%s\n' "$image" "$profile_key" "$request" > "$session/runtime-session"
 mounts+=(--mount "type=bind,src=$session/runtime-session,dst=/run/sccache-runtime-session,readonly")
+# The client deliberately does not inherit the host's daemon or per-user
+# configuration. An explicit config path must name a regular TOML file;
+# mount the empty defaults separately from the writable session /tmp.
+: > "$session/client.toml"
+mounts+=(--mount "type=bind,src=$session/client.toml,dst=/run/sccache-runtime-client.toml,readonly")
 # FUSE resolves the authenticated UID through NSS. Do not mount the
 # host's account database or invent a different effective identity.
 uid=$(id -u)
@@ -456,7 +461,7 @@ docker run --rm --init --interactive "${terminal[@]}" --pull never --read-only \
     --hostname sccache-build --workdir "$cwd" \
     "${build_env[@]}" --env "HOME=$home" --env "CARGO_HOME=$cargo_home" \
     --env LANG=C.UTF-8 --env TZ=UTC \
-    --env SCCACHE_CONF=/dev/null --env SCCACHE_SERVER_UDS=/run/sccache-shared/sccache.sock \
+    --env SCCACHE_CONF=/run/sccache-runtime-client.toml --env SCCACHE_SERVER_UDS=/run/sccache-shared/sccache.sock \
     --env SCCACHE_START_SERVER=0 --env SCCACHE_NO_AUTO_START_SERVER=1 \
     "${report[@]}" \
     --env RUSTC_WRAPPER=/usr/local/libexec/sccache-client \
