@@ -6,7 +6,6 @@ use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -38,6 +37,18 @@ impl PluginLoader {
             Self::Ignored
         } else {
             Self::Deferred
+        }
+    }
+
+    const fn information(self, coff: bool) -> closure::InformationOptions {
+        if coff {
+            return closure::InformationOptions::Unknown;
+        }
+        match self {
+            Self::Bfd => closure::InformationOptions::Bfd,
+            Self::Gold => closure::InformationOptions::Gold,
+            Self::Ignored => closure::InformationOptions::Lld,
+            Self::Deferred => closure::InformationOptions::Unknown,
         }
     }
 }
@@ -300,12 +311,20 @@ fn query_information(
             None,
         ));
     }
-    Ok(Command::new(program)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(environment)
-        .args(arguments)
-        .output()?)
+    let private = tempfile::Builder::new()
+        .prefix("sccache-tool-information-")
+        .tempdir()?;
+    DiscoveryPaths::query_native(
+        program,
+        &arguments,
+        cwd,
+        environment,
+        private.path(),
+        &BTreeSet::new(),
+        None,
+        crate::build_runtime::DiscoveryMode::CaptureOnly,
+    )
+    .map(|(output, _)| output)
 }
 
 fn query_version(
@@ -1135,16 +1154,6 @@ impl DriverPlan {
             // ELF lld uses the explicit search paths supplied by its driver.
             (Vec::new(), None)
         };
-        let information = if coff {
-            closure::InformationOptions::Unknown
-        } else {
-            match plugin_loader {
-                PluginLoader::Bfd => closure::InformationOptions::Bfd,
-                PluginLoader::Gold => closure::InformationOptions::Gold,
-                PluginLoader::Ignored => closure::InformationOptions::Lld,
-                PluginLoader::Deferred => closure::InformationOptions::Unknown,
-            }
-        };
         Ok(Self {
             executable,
             arguments,
@@ -1159,7 +1168,7 @@ impl DriverPlan {
                 default_paths: default_search,
                 output_format,
                 bfd,
-                information,
+                information: plugin_loader.information(coff),
                 coff,
                 coff_library_path: coff_library_path(capture),
                 reproduce: reproduce_destination(plugin_loader, capture),
@@ -1274,15 +1283,10 @@ fn gnu_linker_defaults(
 ) -> Result<(Vec<PathBuf>, Option<closure::BfdOutputFormat>)> {
     // GNU ld's default script reflects the selected emulation and
     // sysroot; neither is necessarily the compiler's host default.
-    let mut command = Command::new(linker);
-    command
-        .current_dir(cwd)
-        .env_clear()
-        .envs(environment)
-        .arg("--verbose");
+    let mut query = vec![OsString::from("--verbose")];
     let selection = closure::BfdDefaults::from_arguments(arguments.to_vec())?;
     if let Some(emulation) = selection.emulation {
-        command.arg("-m").arg(emulation);
+        query.extend(["-m".into(), emulation]);
     }
     if let Some(sysroot) = selection.sysroot {
         let sysroot = if sysroot.is_absolute() {
@@ -1290,18 +1294,18 @@ fn gnu_linker_defaults(
         } else {
             sysroot
         };
-        command.arg("--sysroot").arg(sysroot);
+        query.extend(["--sysroot".into(), sysroot.into_os_string()]);
     }
     match selection.endian {
         closure::OutputEndian::Default => {}
         closure::OutputEndian::Big => {
-            command.arg("-EB");
+            query.push("-EB".into());
         }
         closure::OutputEndian::Little => {
-            command.arg("-EL");
+            query.push("-EL".into());
         }
     }
-    let output = command.output()?;
+    let output = query_information(linker, cwd, environment, query)?;
     ensure!(output.status.success(), "query GNU ld search directories");
     let name = if selection.format.is_some() || selection.custom_script {
         selection.format
