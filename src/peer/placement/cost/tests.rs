@@ -8,6 +8,7 @@ fn spec(args: &[&str]) -> anyhow::Result<ExecutionSpec> {
     let root = TreeId([0; 32]);
     Ok(ExecutionSpec {
         late_link: None,
+        runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,

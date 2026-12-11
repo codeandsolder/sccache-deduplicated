@@ -617,22 +617,22 @@ impl NativeCacheClient {
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
-    pub(super) async fn await_link(
+    pub(super) async fn await_dependency(
         &self,
         ticket: crate::build_runtime::wire::Ticket,
         sequence: u32,
         deadline: std::time::Instant,
-    ) -> Result<crate::build_runtime::wire::LinkResolution> {
-        use crate::build_runtime::wire::{LinkWatch, MESH_WAIT_LINK};
+    ) -> Result<crate::build_runtime::wire::DependencyResolution> {
+        use crate::build_runtime::wire::{DependencyWatch, MESH_WAIT_DEPENDENCY};
         let super::ActionRole::Worker(job) = self.role else {
-            anyhow::bail!("link observation requires worker identity");
+            anyhow::bail!("dependency observation requires worker identity");
         };
         self.mesh_watch(
             self.peer.scheduler_id(),
             sccache_cluster_identity::Role::Scheduler,
             &self.cache_routes(),
-            MESH_WAIT_LINK,
-            &LinkWatch {
+            MESH_WAIT_DEPENDENCY,
+            &DependencyWatch {
                 ticket,
                 job: job.0,
                 sequence,

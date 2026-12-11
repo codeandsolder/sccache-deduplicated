@@ -243,6 +243,7 @@ printf '%s' '{"linker-flavor":"gnu-lld","os":"linux","arch":"x86_64"}'
         cwd: cwd.clone(),
         environment: BTreeMap::new(),
         responses: BTreeMap::new(),
+        live: None,
         existing_paths: BTreeMap::new(),
     };
     for _ in 0..2 {
@@ -277,6 +278,8 @@ pub(super) struct CapturedInputs {
     executable: crate::build_runtime::BuildPath,
     pub environment: BTreeMap<OsString, OsString>,
     pub trees: Vec<PreparedTree>,
+    pub outputs: auxiliary::AuxiliaryOutputs,
+    pub coordinates: crate::dist::PathLayout,
     pub metadata_projection: bool,
     /// None means some part of this invocation is not a proven ordinary
     /// final-link consumer. A set contains only exclusive archive placements.
@@ -679,6 +682,7 @@ impl LinkInputs {
         let DirectDriverPlan {
             tools,
             inputs,
+            outputs,
             metadata_projection,
             archive_projection,
             environment,
@@ -689,6 +693,7 @@ impl LinkInputs {
         } else {
             inputs.prepare()?
         };
+        let coordinates = tools.coordinates;
         let tools = if let Some(native) = native {
             native.prepare_toolchain_mapping(tools.mapping)?
         } else {
@@ -698,6 +703,8 @@ impl LinkInputs {
             executable,
             environment,
             trees: vec![tools, inputs],
+            outputs,
+            coordinates,
             metadata_projection,
             archive_projection,
         })
@@ -997,7 +1004,26 @@ impl LinkInputs {
                 search,
                 driver.response_files.keys().cloned().collect(),
                 &|path| self.physical(path),
-                generated,
+                &|path| {
+                    if generated(path) {
+                        return Ok(closure::LinkFileState::Generated);
+                    }
+                    capture.ensure_file_known(path)?;
+                    Ok(if capture.shadowed(path) {
+                        closure::LinkFileState::Shadowed
+                    } else {
+                        closure::LinkFileState::Caller
+                    })
+                },
+                &|path, budget| {
+                    if let Some(bytes) = capture.contents_snapshot(path)? {
+                        budget.charge_argument(path.as_os_str())?;
+                        budget.charge(u64::try_from(bytes.len())?)?;
+                        Ok(bytes.to_vec())
+                    } else {
+                        budget.read(&self.physical(path)?)
+                    }
+                },
             )
         } else {
             Ok(closure::LinkClosure::default())
@@ -1139,13 +1165,8 @@ impl LinkInputs {
             plugins,
             &compatible,
         )?;
-        Ok(pkg::NativeToolchain {
-            mapping: tools.into_native_mapping()?,
-            search: Some(pkg::NativeSearchEnvironment {
-                path: None,
-                libraries,
-            }),
-        })
+        tools.set_native_search(None, libraries);
+        tools.into_native_toolchain()
     }
 
     /// Metadata is a frontend role, but an opaque link extension can read

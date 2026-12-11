@@ -30,12 +30,32 @@ pub(super) enum CPackagingPolicy {
     SourceReplay,
     ExactSourceReplay,
     ProjectedSourceReplay(Box<crate::build_runtime::CommandSpec>),
+    ProjectedPreprocessed(Box<crate::build_runtime::CommandSpec>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RustResultPolicy {
     Semantic,
     Exact,
+    Observed { semantic: bool },
+}
+
+impl RustResultPolicy {
+    pub(super) const fn new(observe: bool, semantic: bool, observed_semantic: bool) -> Self {
+        if observe {
+            Self::Observed {
+                semantic: semantic && observed_semantic,
+            }
+        } else if semantic {
+            Self::Semantic
+        } else {
+            Self::Exact
+        }
+    }
+
+    pub(super) const fn observes_runtime(self) -> bool {
+        matches!(self, Self::Observed { .. })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,7 +75,7 @@ pub(super) struct SelectedToolchain {
 pub struct NativePackaging(CompilerInventory);
 
 enum CompilerInventory {
-    C(CInputsPackager, CToolchainPackager, CPackagingPolicy),
+    C(CInputsPackager, CToolchainPackager, CPackagingPolicy, bool),
     Rust(RustInputsPackager, RustToolchainPackager, RustResultPolicy),
     DirectDriver(MappedTree, NativeToolchain, DirectDriverStage),
 }
@@ -71,8 +91,9 @@ impl NativePackaging {
         inputs: CInputsPackager,
         toolchain: CToolchainPackager,
         policy: CPackagingPolicy,
+        observe: bool,
     ) -> Self {
-        Self(CompilerInventory::C(inputs, toolchain, policy))
+        Self(CompilerInventory::C(inputs, toolchain, policy, observe))
     }
 
     pub(super) const fn rust(
@@ -98,9 +119,18 @@ impl NativePackaging {
         )
     }
 
+    pub(super) const fn observes_runtime(&self) -> bool {
+        matches!(
+            self.0,
+            CompilerInventory::DirectDriver(..)
+                | CompilerInventory::C(_, _, _, true)
+                | CompilerInventory::Rust(_, _, RustResultPolicy::Observed { .. })
+        )
+    }
+
     pub(super) fn discover_inputs(self) -> Result<(NativeInputPlan, DeferredToolchain)> {
         Ok(match self.0 {
-            CompilerInventory::C(inputs, toolchain, policy) => (
+            CompilerInventory::C(inputs, toolchain, policy, _) => (
                 inputs.native_mapping()?,
                 DeferredToolchain::C(toolchain, policy),
             ),
@@ -116,6 +146,7 @@ impl NativePackaging {
                     link_archives: std::collections::BTreeSet::new(),
                     source_prefix_maps: None,
                     verified_tree: None,
+                    compiler_projected_dirs: std::collections::BTreeSet::new(),
                 },
                 DeferredToolchain::DirectDriver(toolchain),
             ),
@@ -153,8 +184,12 @@ impl DeferredToolchain {
                 _,
                 CPackagingPolicy::Full
                     | CPackagingPolicy::Preprocessed
+                    | CPackagingPolicy::ProjectedPreprocessed(_)
                     | CPackagingPolicy::SourceReplay
-            ) | Self::Rust(_, RustResultPolicy::Semantic)
+            ) | Self::Rust(
+                _,
+                RustResultPolicy::Semantic | RustResultPolicy::Observed { semantic: true }
+            )
         )
         .then(|| CompilerResultIdentity { semantic: *key })
     }
@@ -171,15 +206,18 @@ impl DeferredToolchain {
                     CPackagingPolicy::SourceReplay
                         | CPackagingPolicy::ExactSourceReplay
                         | CPackagingPolicy::ProjectedSourceReplay(_)
-                ) || (matches!(policy, CPackagingPolicy::Preprocessed)
-                    && !opaque);
+                ) || (matches!(
+                    policy,
+                    CPackagingPolicy::Preprocessed | CPackagingPolicy::ProjectedPreprocessed(_)
+                ) && !opaque);
                 let scope = if preprocessed {
                     CToolchainScope::Preprocessed
                 } else {
                     CToolchainScope::Full
                 };
                 let physical = match &policy {
-                    CPackagingPolicy::ProjectedSourceReplay(physical) => physical.as_ref(),
+                    CPackagingPolicy::ProjectedSourceReplay(physical)
+                    | CPackagingPolicy::ProjectedPreprocessed(physical) => physical.as_ref(),
                     _ => command,
                 };
                 let selected = (!opaque && toolchain.supports_stage_planning()).then_some(physical);
@@ -228,6 +266,7 @@ mod tests {
                 NativeToolchain {
                     mapping: MappedTree::new(metadata),
                     search: None,
+                    coordinates: crate::dist::PathLayout::default(),
                 },
                 stage,
             );
@@ -261,6 +300,7 @@ mod tests {
             inputs,
             NativeToolchain {
                 mapping: tools,
+                coordinates: crate::dist::PathLayout::default(),
                 search: Some(NativeSearchEnvironment {
                     path: Some(b"/tools".to_vec()),
                     libraries: Some(b"/lib".to_vec()),

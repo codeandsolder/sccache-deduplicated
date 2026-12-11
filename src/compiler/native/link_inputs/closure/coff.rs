@@ -446,7 +446,7 @@ impl CoffInputs {
     fn read_definitions(
         &mut self,
         cwd: &Path,
-        physical: &dyn Fn(&Path) -> Result<PathBuf>,
+        read_contents: &dyn Fn(&Path, &mut ResponseBudget) -> Result<Vec<u8>>,
         budget: &mut ResponseBudget,
         snapshots: &mut BTreeMap<PathBuf, Vec<u8>>,
     ) -> Result<()> {
@@ -455,7 +455,7 @@ impl CoffInputs {
         };
         let mut read = |file: &Path, budget: &mut ResponseBudget| {
             let logical = cwd.join(file);
-            let bytes = budget.read(&physical(&logical)?)?;
+            let bytes = read_contents(&logical, budget)?;
             let definition = definition::Definition::parse(&bytes);
             if let Some(previous) = snapshots.insert(logical, bytes.clone()) {
                 ensure!(
@@ -678,9 +678,10 @@ fn boolean_flag(name: &[u8]) -> bool {
 /// inactive member a discovery error. The real linker remains the authority
 /// for extraction order, symbol resolution, and missing-library diagnostics.
 struct Resolver<'a> {
+    observed: bool,
     cwd: &'a Path,
     physical: &'a dyn Fn(&Path) -> Result<PathBuf>,
-    virtual_file: &'a dyn Fn(&Path) -> bool,
+    file_state: &'a dyn Fn(&Path) -> Result<super::LinkFileState>,
     search: Vec<PathBuf>,
     excluded: BTreeSet<Vec<u8>>,
     flags: BTreeSet<Flag>,
@@ -693,11 +694,19 @@ struct Resolver<'a> {
     budget: ResponseBudget,
 }
 
+enum RecordedInput {
+    Absent,
+    Virtual,
+    Physical(PathBuf),
+}
+
 impl Resolver<'_> {
     fn exists(&self, path: &Path) -> Result<bool> {
         let path = self.cwd.join(path);
-        if (self.virtual_file)(&path) {
-            return Ok(true);
+        match (self.file_state)(&path)? {
+            super::LinkFileState::Generated => return Ok(true),
+            super::LinkFileState::Shadowed => return Ok(false),
+            super::LinkFileState::Caller => {}
         }
         match (self.physical)(&path)?.metadata() {
             Ok(metadata) => Ok(metadata.is_file()),
@@ -761,24 +770,32 @@ impl Resolver<'_> {
         Ok(())
     }
 
-    fn record(&mut self, path: &Path, required: bool) -> Result<Option<PathBuf>> {
+    fn record(&mut self, path: &Path, required: bool) -> Result<RecordedInput> {
         self.closure.paths.observe(self.cwd, path);
         let resolved = self.cwd.join(path);
-        if (self.virtual_file)(&resolved) {
+        let state = (self.file_state)(&resolved)?;
+        if state == super::LinkFileState::Shadowed {
+            return Ok(RecordedInput::Absent);
+        }
+        if state == super::LinkFileState::Generated {
             self.closure.paths.opaque = true;
             self.possible_exports = true;
-            return Ok(None);
+            return Ok(RecordedInput::Virtual);
         }
         if !self.exists(path)? {
-            ensure!(!required, "missing linker input {}", resolved.display());
-            return Ok(None);
+            ensure!(
+                !required || self.observed,
+                "missing linker input {}",
+                resolved.display()
+            );
+            return Ok(RecordedInput::Absent);
         }
         self.closure.files.insert(resolved.clone());
-        Ok(Some(resolved))
+        Ok(RecordedInput::Physical(resolved))
     }
 
     fn record_opaque(&mut self, path: &Path, required: bool) -> Result<()> {
-        if let Some(resolved) = self.record(path, required)? {
+        if let RecordedInput::Physical(resolved) = self.record(path, required)? {
             self.closure.opaque_files.insert(resolved);
         }
         Ok(())
@@ -797,7 +814,7 @@ impl Resolver<'_> {
         let name = OsStr::from_bytes(name);
         let beside = |file: &Path| file.parent().unwrap_or_else(|| Path::new("")).join(name);
         for candidate in [path.to_owned(), beside(dependent), beside(&self.primary)] {
-            if self.record(&candidate, false)?.is_some() {
+            if !matches!(self.record(&candidate, false)?, RecordedInput::Absent) {
                 break;
             }
         }
@@ -806,7 +823,7 @@ impl Resolver<'_> {
 
     fn scan_pending(&mut self) -> Result<()> {
         while let Some((path, required)) = self.pending.pop_front() {
-            let Some(resolved) = self.record(&path, required)? else {
+            let RecordedInput::Physical(resolved) = self.record(&path, required)? else {
                 continue;
             };
             if !self.visited.insert(resolved.clone()) {
@@ -842,17 +859,29 @@ pub(super) fn discover(
     configuration: &LinkerSearch,
     response_files: BTreeSet<PathBuf>,
     physical: &dyn Fn(&Path) -> Result<PathBuf>,
-    virtual_file: &dyn Fn(&Path) -> bool,
+    file_state: &dyn Fn(&Path) -> Result<super::LinkFileState>,
+    read_contents: &dyn Fn(&Path, &mut ResponseBudget) -> Result<Vec<u8>>,
 ) -> Result<LinkClosure> {
     let mut plan = CoffInputs::parse(words)?;
     let mut budget = ResponseBudget::default();
     let mut closure = LinkClosure::default();
-    plan.read_definitions(cwd, physical, &mut budget, &mut closure.snapshots)?;
+    plan.read_definitions(cwd, read_contents, &mut budget, &mut closure.snapshots)?;
     let search = plan.search_paths(cwd, configuration, physical, &mut closure)?;
+    // Direct names and the initial cwd candidate of positional files do
+    // not depend on archive extraction or ordered fallback searches.
+    super::preflight_paths(
+        cwd,
+        plan.direct_files
+            .iter()
+            .chain(&plan.files)
+            .map(PathBuf::as_path),
+        file_state,
+    )?;
     let mut resolver = Resolver {
+        observed: configuration.missing == super::MissingInputPolicy::Observed,
         cwd,
         physical,
-        virtual_file,
+        file_state,
         search,
         excluded: BTreeSet::new(),
         flags: plan.flags.clone(),

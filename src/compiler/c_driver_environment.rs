@@ -82,6 +82,48 @@ pub(super) fn normalize_epoch(value: Option<&OsStr>) -> OsString {
     )
 }
 
+/// Candidate clocks are strictly earlier canonical representatives. The
+/// compiler must establish equivalence before either is used for execution.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn source_epoch_candidates(
+    environment: &[(OsString, OsString)],
+) -> Option<(usize, [Option<u64>; 2])> {
+    let (index, (_, value)) = environment
+        .iter()
+        .enumerate()
+        .find(|(_, (name, _))| name == "SOURCE_DATE_EPOCH")?;
+    let epoch = value.to_str()?.parse::<u64>().ok()?;
+    let day = epoch - epoch % 86_400;
+    (epoch != 0).then_some((index, [Some(0), (day != 0 && day < epoch).then_some(day)]))
+}
+
+/// Qualify a real source-replay clock, not just its hash. If the compiler
+/// observes a different expansion, diagnostics or dependency closure, the
+/// original epoch remains the actual execution input.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn qualify_source_epoch(
+    mut environment: Vec<(OsString, OsString)>,
+    mut equivalent: impl FnMut(&[(OsString, OsString)]) -> Result<bool>,
+) -> Vec<(OsString, OsString)> {
+    let Some((index, candidates)) = source_epoch_candidates(&environment) else {
+        return environment;
+    };
+    let original = environment[index].1.clone();
+    for candidate in candidates.into_iter().flatten() {
+        environment[index].1 = candidate.to_string().into();
+        match equivalent(&environment) {
+            Ok(true) => return environment,
+            Ok(false) => {}
+            Err(error) => {
+                log::debug!("source clock qualification unavailable: {error:#}");
+                break;
+            }
+        }
+    }
+    environment[index].1 = original;
+    environment
+}
+
 fn deterministic_environment(
     environment: Vec<(OsString, OsString)>,
 ) -> BTreeMap<OsString, OsString> {
@@ -603,6 +645,66 @@ mod tests {
             assert!(default.contains("00:00:00"));
             if timestamp_is_epoch {
                 assert!(default.contains("Thu Jan  1 00:00:00 1970"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn source_clock_qualification_uses_compiler_expansion_not_timestamp_spelling() -> Result<()> {
+        use std::{
+            io::Write as _,
+            process::{Command, Stdio},
+        };
+        for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
+            if !Path::new(compiler).is_file() {
+                continue;
+            }
+            let run = |source: &[u8], environment: &[(OsString, OsString)]| -> Result<Vec<u8>> {
+                let mut child = Command::new(compiler)
+                    .args(["-E", "-P", "-x", "c", "-"])
+                    .env_clear()
+                    .envs(environment.iter().cloned())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                child
+                    .stdin
+                    .take()
+                    .context("missing stdin")?
+                    .write_all(source)?;
+                let output = child.wait_with_output()?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "compiler rejected clock: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(output.stdout)
+            };
+            for (source, epoch, expected) in [
+                (b"const char *stamp = __DATE__;".as_slice(), "1", "0"),
+                (b"const char *stamp = __DATE__;", "86401", "86400"),
+                (b"const char *stamp = __TIME__;", "86401", "86401"),
+                (b"int value = 42;", "86401", "0"),
+            ] {
+                let original =
+                    deterministic_environment(vec![("SOURCE_DATE_EPOCH".into(), epoch.into())])
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                let before = run(source, &original)?;
+                let qualified = qualify_source_epoch(original, |candidate| {
+                    Ok(run(source, candidate)? == before)
+                });
+                assert_eq!(
+                    qualified
+                        .iter()
+                        .find(|(name, _)| name == "SOURCE_DATE_EPOCH")
+                        .map(|(_, value)| value.as_os_str()),
+                    Some(OsStr::new(expected)),
+                );
+                assert_eq!(before, run(source, &qualified)?);
             }
         }
         Ok(())

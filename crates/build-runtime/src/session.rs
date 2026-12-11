@@ -239,10 +239,10 @@ impl ManifestCatalog {
     }
 }
 
-mod link;
+mod dependency;
 
 struct PendingAction {
-    link: Option<link::LinkState>,
+    dependency: Option<dependency::DependencyState>,
     recompute: Option<RecomputeConstraint>,
     request: ActionRequest,
     permit: OwnerCompilePermit,
@@ -262,12 +262,18 @@ impl PendingAction {
             bail!("action publication requires an assigned worker");
         };
         let manifest = self.result.context("missing result declaration")?;
-        let lease = if let Some(link) = self.link {
+        let lease = if let Some(dependency) = self.dependency {
+            let fingerprint = self
+                .request
+                .resolved_dependencies(dependency.evidence())?
+                .action_fingerprint()?;
             self.permit
-                .publish_link(
+                .publish_discovery(
                     peer,
-                    link.discovery.context("missing linker discovery")?,
-                    self.request.resolved_link()?.action_fingerprint()?,
+                    dependency
+                        .discovery
+                        .context("missing dependency discovery")?,
+                    fingerprint,
                     manifest,
                     timeout,
                 )
@@ -367,7 +373,7 @@ impl Backfill {
 }
 
 enum InputSelection {
-    Link(Box<crate::wire::LinkDemand>),
+    Dependency(Box<crate::wire::DependencyDemand>),
     Complete,
     Waiting,
     Claimed {
@@ -470,7 +476,7 @@ impl Session {
         // Only delegated worker actions have a negotiated result preview.
         self.allocation.as_ref()?;
         match &self.phase {
-            Phase::Pending(action) if action.link.is_none() => action.result.as_ref(),
+            Phase::Pending(action) if action.dependency.is_none() => action.result.as_ref(),
             Phase::Publishing(manifest) => manifest.as_ref(),
             _ => None,
         }
@@ -1149,7 +1155,16 @@ impl NativeSessions {
     fn resolve_action_inputs(
         &self,
         request: &ActionRequest,
+        declared: BTreeMap<TreeId, TreeManifest>,
+    ) -> Result<InputResolution> {
+        self.resolve_action_inputs_with(request, declared, |_| Ok(()))
+    }
+
+    fn resolve_action_inputs_with(
+        &self,
+        request: &ActionRequest,
         mut declared: BTreeMap<TreeId, TreeManifest>,
+        validate_root: impl FnOnce(&TreeManifest) -> Result<()>,
     ) -> Result<InputResolution> {
         ensure!(
             declared.keys().all(|id| request.input_trees.contains(id)),
@@ -1175,6 +1190,7 @@ impl NativeSessions {
         let (root_id, blobs) = composed.identity_and_blobs()?;
         request.root.verify(root_id)?;
         self.limits.check_blobs(Kind::Tree, &blobs)?;
+        validate_root(&composed)?;
         Ok(Ok(Arc::new(inputs)))
     }
 
@@ -1478,10 +1494,10 @@ impl NativeSessions {
             Phase::Pending(pending) => {
                 let action = &mut **pending;
                 action.request.validate_output_contract(&manifest)?;
-                if let Some(link) = &action.link {
+                if let Some(dependency) = &action.dependency {
                     ensure!(
-                        link.discovery.is_some() && action.inputs_staged,
-                        "link continuation has not completed"
+                        dependency.discovery.is_some() && action.inputs_staged,
+                        "dependency continuation has not completed"
                     );
                 }
                 action.early.validate_result(&manifest)?;
@@ -2339,11 +2355,11 @@ impl NativeSessions {
         };
         let action = &**pending;
         if action.inputs_staged {
-            if let Some(link) = &action.link {
-                return Ok(link
+            if let Some(dependency) = &action.dependency {
+                return Ok(dependency
                     .pending_demand()
                     .map_or(InputSelection::Waiting, |demand| {
-                        InputSelection::Link(Box::new(demand.clone()))
+                        InputSelection::Dependency(Box::new(demand.clone()))
                     }));
             }
             return Ok(InputSelection::Complete);
@@ -2411,7 +2427,7 @@ impl NativeSessions {
             let selected = self.select_input(ticket, sender)?;
             match selected {
                 InputSelection::Complete => return Ok(InputPoll::Complete),
-                InputSelection::Link(demand) => return Ok(InputPoll::Link(demand)),
+                InputSelection::Dependency(demand) => return Ok(InputPoll::Dependency(demand)),
                 InputSelection::Waiting => return Ok(InputPoll::Waiting),
                 InputSelection::Claimed {
                     demand,

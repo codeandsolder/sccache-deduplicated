@@ -43,7 +43,7 @@ pub use pipe::{DaemonStream, NativeExchange};
 
 #[derive(Serialize, Deserialize)]
 enum Event {
-    LinkDemand(Box<crate::build_runtime::wire::LinkDemand>),
+    DependencyDemand(Box<crate::build_runtime::wire::DependencyDemand>),
     Progress(NativeProgress),
     EarlyArtifact(EarlyArtifactReceipt),
     NeedTree(TreeId),
@@ -137,13 +137,13 @@ struct RemoteInputs<'a> {
 }
 
 impl InputProvider for RemoteInputs<'_> {
-    fn resolve_link(
+    fn resolve_dependency(
         &mut self,
-        demand: &crate::build_runtime::wire::LinkDemand,
-    ) -> Result<crate::build_runtime::wire::LinkResolution> {
+        demand: &crate::build_runtime::wire::DependencyDemand,
+    ) -> Result<crate::build_runtime::wire::DependencyResolution> {
         send(
             self.stream,
-            &Event::LinkDemand(Box::new(demand.clone())),
+            &Event::DependencyDemand(Box::new(demand.clone())),
             self.limit,
         )?;
         receive(self.stream, self.limit)
@@ -313,7 +313,7 @@ fn serve_inner(
                         missing.iter().all(|(id, size)| blobs.get(id) == Some(size)),
                         "invalid missing result closure"
                     );
-                    if spec.late_link.is_none()
+                    if !spec.discovers_dependencies()
                         && let Some(replacement) = delivery.consider_recompute(
                             &spec,
                             missing,
@@ -417,7 +417,7 @@ fn serve_result_bytes(
 }
 
 pub struct ActionSubmission {
-    pub(crate) link_resolver: Option<super::client::OriginLinkResolver>,
+    pub(crate) dependency_resolver: Option<super::client::OriginDependencyResolver>,
     pub spec: ExecutionSpec,
     pub mode: ActionMode,
     pub inputs: Vec<PreparedTree>,
@@ -436,7 +436,7 @@ pub async fn run_action(
     submission: ActionSubmission,
 ) -> Result<NativeBuildResult> {
     let ActionSubmission {
-        link_resolver,
+        dependency_resolver,
         spec,
         mode,
         inputs,
@@ -460,7 +460,8 @@ pub async fn run_action(
     let cancellation = action.cancellation().clone().drop_guard();
     let result = connection_task(connection, move |connection| {
         crate::server::activity::sync_scope(activity, || {
-            let mut inputs = LocalInputs::new(&spec, &inputs)?.with_link_resolver(link_resolver);
+            let mut inputs =
+                LocalInputs::new(&spec, &inputs)?.with_dependency_resolver(dependency_resolver);
             let destinations = verify_destinations(&spec, &destinations)?;
             ensure!(
                 matches!(
@@ -745,8 +746,8 @@ fn receive_result_event(
     loop {
         match receive(stream, event_limit)? {
             Event::Progress(progress) => progress.apply(),
-            Event::LinkDemand(demand) => {
-                let resolution = inputs.resolve_link(&demand)?;
+            Event::DependencyDemand(demand) => {
+                let resolution = inputs.resolve_dependency(&demand)?;
                 send(stream, &resolution, limit)?;
             }
             Event::EarlyArtifact(receipt) => {

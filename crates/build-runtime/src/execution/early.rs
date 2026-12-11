@@ -93,6 +93,30 @@ pub struct EarlyArtifact {
     pub lease: Arc<TreeLease>,
 }
 
+impl EarlyArtifact {
+    /// The exact immutable artifact that a consumer will receive.
+    ///
+    /// # Errors
+    /// The artifact is not a regular file with a declared mode.
+    pub fn receipt(&self) -> Result<crate::wire::EarlyArtifactReceipt> {
+        let Artifact::File {
+            blob,
+            mode: Some(mode),
+        } = self.artifact
+        else {
+            anyhow::bail!("invalid early file artifact");
+        };
+        Ok(crate::wire::EarlyArtifactReceipt {
+            name: self.name.clone(),
+            blob,
+            mode,
+        })
+    }
+}
+
+pub(super) type EarlyApproval<'a> =
+    dyn FnMut(&EarlyArtifact, &mut Checkpoint<'_>) -> Result<bool> + 'a;
+
 /// Select the precise declared file outputs eligible for early metadata.
 pub struct EarlyArtifactObserver<'a> {
     pub outputs: &'a BTreeSet<String>,
@@ -113,6 +137,7 @@ pub(super) struct VerifiedEarly {
 pub(super) struct EarlyCapture<'a, 'b> {
     requested: BTreeMap<BuildPath, String>,
     retained: BTreeMap<String, Retained>,
+    attempted: BTreeSet<String>,
     cwd: &'a Path,
     locations: &'a BTreeMap<String, OutputLocation>,
     store: &'a NativeStore,
@@ -143,6 +168,7 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
         Ok(Self {
             requested,
             retained: BTreeMap::new(),
+            attempted: BTreeSet::new(),
             cwd: spec.command.cwd.as_path(),
             locations,
             store,
@@ -151,7 +177,12 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
         })
     }
 
-    fn line(&mut self, line: &[u8], check: &mut Checkpoint<'_>) -> Result<()> {
+    fn line(
+        &mut self,
+        line: &[u8],
+        check: &mut Checkpoint<'_>,
+        approve: &mut EarlyApproval<'_>,
+    ) -> Result<()> {
         let Some(message) = artifact_message(line) else {
             return Ok(());
         };
@@ -164,7 +195,7 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
         let Some(name) = self.requested.get(&path) else {
             return Ok(());
         };
-        if self.retained.contains_key(name) {
+        if self.attempted.contains(name) {
             return Ok(());
         }
         check()?;
@@ -230,12 +261,17 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
             return Ok(());
         }
         check()?;
-        (self.ready)(EarlyArtifact {
+        let early = EarlyArtifact {
             name: name.clone(),
             path,
             artifact: artifact.clone(),
             lease: Arc::clone(&lease),
-        })?;
+        };
+        self.attempted.insert(name.clone());
+        if !approve(&early, check)? {
+            return Ok(());
+        }
+        (self.ready)(early)?;
         self.remaining -= size;
         self.retained
             .insert(name.clone(), Retained { artifact, lease });
@@ -338,6 +374,7 @@ impl MetadataEvents {
         stderr: &File,
         capture: &mut EarlyCapture<'_, '_>,
         check: &mut Checkpoint<'_>,
+        approve: &mut EarlyApproval<'_>,
     ) -> Result<()> {
         // Drain/coalesce notifications first. Concurrent writes after this
         // drain remain visible to the next poll.
@@ -367,7 +404,7 @@ impl MetadataEvents {
             for &byte in &buffer[..read] {
                 if byte == b'\n' {
                     if !self.discard {
-                        capture.line(&self.line, check)?;
+                        capture.line(&self.line, check, approve)?;
                     }
                     self.line.clear();
                     self.discard = false;
@@ -401,6 +438,7 @@ mod tests {
         let path = BuildPath::new(root.join("lib.rmeta").as_os_str().as_bytes().to_vec())?;
         let spec = ExecutionSpec {
             late_link: None,
+            runtime_dependencies: crate::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
@@ -613,16 +651,19 @@ mod tests {
         early.line(
             br#"{"$message_type":"artifact","emit":"metadata","artifact":"unrelated"}"#,
             &mut || Ok(()),
+            &mut |_, _| Ok(true),
         )?;
         early.line(
             br#"{"$message_type":"artifact","emit":"link","artifact":"lib.rmeta"}"#,
             &mut || Ok(()),
+            &mut |_, _| Ok(true),
         )?;
         assert!(
             early
                 .line(
                     br#"{"$message_type":"artifact","emit":"metadata","artifact":"lib.rmeta"}"#,
-                    &mut || Ok(())
+                    &mut || Ok(()),
+                    &mut |_, _| Ok(true)
                 )
                 .is_err()
         );

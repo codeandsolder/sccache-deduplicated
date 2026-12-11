@@ -221,7 +221,7 @@ impl SandboxPlan {
         invocation: &SandboxInvocation,
         status: File,
     ) -> Result<Command> {
-        self.command_with_proc(bubblewrap, invocation, status, true)
+        self.command_with_proc(bubblewrap, invocation, status, true, None)
     }
 
     /// Build a metadata discovery command without a procfs mount.
@@ -243,7 +243,7 @@ impl SandboxPlan {
         invocation: &SandboxInvocation,
         status: File,
     ) -> Result<Command> {
-        self.command_with_proc(bubblewrap, invocation, status, false)
+        self.command_with_proc(bubblewrap, invocation, status, false, None)
     }
 
     /// Execute a discovery query and verify the actual child exit record.
@@ -275,12 +275,28 @@ impl SandboxPlan {
         Ok(output)
     }
 
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn observation_command(
+        &self,
+        bubblewrap: &Path,
+        invocation: &SandboxInvocation,
+        status: File,
+        filter: File,
+    ) -> Result<Command> {
+        self.command_with_proc(bubblewrap, invocation, status, true, Some(filter))
+    }
+
     fn command_with_proc(
         &self,
         bubblewrap: &Path,
         invocation: &SandboxInvocation,
         status: File,
         mount_proc: bool,
+        observation_filter: Option<File>,
     ) -> Result<Command> {
         ensure!(
             bubblewrap.is_absolute(),
@@ -312,6 +328,9 @@ impl SandboxPlan {
         } else {
             command.arg("--disable-userns");
         }
+        if let Some(filter) = &observation_filter {
+            command.arg("--seccomp").arg(filter.as_raw_fd().to_string());
+        }
         // SAFETY: umask is an async-signal-safe syscall; the child alone
         // changes its creation mask before exec, never the worker process.
         unsafe {
@@ -319,7 +338,7 @@ impl SandboxPlan {
                 rustix::process::umask(mask);
                 // Only the child inherits this private status descriptor.
                 rustix::io::fcntl_setfd(&status, rustix::io::FdFlags::empty())?;
-                if let Some(filter) = &namespace_filter {
+                for filter in namespace_filter.iter().chain(&observation_filter) {
                     rustix::io::fcntl_setfd(filter, rustix::io::FdFlags::empty())?;
                 }
                 Ok(())

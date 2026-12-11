@@ -64,8 +64,10 @@ mod unix {
         ensure!(lease.tree().id() == id, "incorrect package lookup");
         let entries = lease.tree().manifest().entries.len();
         let recipe = TreeRecipe {
+            hardlinks: std::collections::BTreeSet::new(),
             directories: policy.directory,
             layers: vec![TreeLayer {
+                kind: sccache_build::TreeLayerKind::Immutable,
                 tree: id,
                 source: None,
                 destination: Some(TreePath::new(b"toolchain".to_vec())?),

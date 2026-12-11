@@ -266,9 +266,12 @@ manifests, including their selected subtrees and logical destinations.
 The combined root is neither uploaded nor published to either CAS index.
 Conflicting file entries are rejected, directory metadata normalization
 is explicit in the recipe. The native action identity (schema
-`native-linux-bwrap-v4`) hashes the composed root manifest rather than the
+`native-linux-bwrap-v5`) hashes the composed root manifest rather than the
 recipe fingerprint or constituent tree IDs. Mount identities remain bound to
-their exact destination paths. The scheduler independently composes and
+their exact destination paths. Read-only CAS inode identities are derived
+from their logical paths, with hardlink members sharing the target's inode.
+Unrelated admitted entries do not renumber existing files. This is a new
+observable filesystem contract, not a change to stored CAS content. The scheduler independently composes and
 verifies the declared root digest before admitting a miss, applies tree
 limits to the composed root, and binds the exact delivery recipe to the
 ticket. The worker also verifies the resolved root before execution.
@@ -893,7 +896,7 @@ snapshot supported by redb) without opening a writable store:
 ```sh
 sccache --peer native-audit --index /path/to/index.redb
 sccache --peer native-audit --index /path/to/index.redb \
-  --schema native-linux-bwrap-v4 --without environment/CARGO_SOME_SETTING
+  --schema native-linux-bwrap-v5 --without environment/CARGO_SOME_SETTING
 ```
 
 Repeat `--without` to evaluate a group jointly. The report counts pairs of
@@ -1360,6 +1363,44 @@ only. A commit must acquire the producing worker's exact result closure
 before its action receipt can become authoritative. Client delivery uses
 recipient-scoped worker blob capabilities; no scheduler result upload or
 payload fallback exists.
+
+### Observed dependency closure and early Rust metadata
+
+Observed compiler actions execute in an admitted immutable namespace and
+record successful and failed path operations, directory enumeration, executed
+images, and mutations. The origin resolves those observations against the
+caller namespace and can extend or refine the root for a new attempt.
+Only a verified complete receipt authorizes a result-cache entry.
+
+Executable selection pins the actual inode and interpreter chain before
+the kernel can close an executable descriptor or replace the process image.
+At the successful exec stop the observer checks the installed inode against
+the pinned selection. The origin binds the executable bytes and every
+interpreter through the same namespace replay used for other runtime
+inputs. Procfs descriptor and executable links refer to previously
+observed inode tokens, including anonymous, renamed and unlinked files;
+their diagnostic pathname text cannot select a replacement inode.
+The tokens are attempt-local and never enter the persistent action key.
+A failed executable selection retains negative interpreter dependencies;
+a script made inaccessible by a close-on-exec descriptor retains the
+actual selected script without inventing a missing interpreter.
+
+When a normalized Rust invocation emits a declared metadata artifact, the
+worker may stage and pin its exact bytes before code generation completes.
+For an observed action, the worker submits the completed observation prefix
+and the exact artifact receipt to the origin. Approval does not modify the
+active root or authorize the full action. A missing dependency, insufficient
+prefix budget, or incomplete proof defers delivery until the final result.
+The scheduler accepts early publication only for the approved name, blob and
+mode; the dependent build retains the corresponding worker-owned content.
+The origin continues processing dependency requests while observing early
+artifact notifications.
+
+The final runtime receipt must extend the submitted observation prefixes
+and the final successful result must agree with any already delivered
+artifact. Prefix evidence has a separate bounded metadata budget and is
+not part of the persisted complete dependency receipt. Early delivery
+changes execution scheduling, not cache identity or graph publication order.
 
 ### Worker-owned result leases and metadata catalog
 

@@ -13,10 +13,15 @@ use crate::{
     RetainedPackage, TreeId, TreeManifest, identity::typed_digest,
 };
 
-mod link;
-pub use link::{
-    LINK_DISCOVERY_OUTPUT, LinkContinuation, LinkDemand, LinkDiscovery, LinkRequest,
-    LinkResolution, LinkSupply,
+mod dependency;
+#[cfg(all(unix, feature = "store"))]
+pub(crate) use dependency::DependencySequence;
+pub use dependency::{
+    DEPENDENCY_DISCOVERY_OUTPUT, DependencyDecision, DependencyDemand, DependencyDiscovery,
+    DependencyLimits, DependencyRequest, DependencyResolution, DependencySupply,
+    EarlyArtifactProof, IncrementalProof, LinkContinuation, LinkProbe, LinkProbeKind,
+    LinkProbeOutcome, LinkRequest, LinkResponse, LinkResponseSnapshot, RuntimeDependencies,
+    RuntimeReplay, RuntimeSeed,
 };
 
 /// Correlation only; never included in an action fingerprint or execution spec.
@@ -323,6 +328,7 @@ pub enum Publisher {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRequest {
     pub(crate) late_link: Option<LinkContinuation>,
+    pub(crate) runtime_dependencies: RuntimeDependencies,
     pub incremental: Option<crate::IncrementalIdentity>,
     pub early_outputs: BTreeSet<String>,
     pub(crate) result_fingerprint: Option<ActionFingerprint>,
@@ -394,12 +400,19 @@ impl ActionRequest {
                     .components
                     .insert(
                         "native/link-discovery".into(),
-                        ContentId(typed_digest(b"native-link-discovery-v1\0", continuation)?),
+                        ContentId(typed_digest(b"native-link-discovery-v3\0", continuation)?),
                     )
                     .is_none(),
                 "reserved linker discovery component"
             );
         }
+        self.runtime_dependencies.validate_contract(
+            self.result_fingerprint.is_some(),
+            self.late_link.is_some(),
+            &self.root,
+        )?;
+        self.bind_runtime_identity(&mut fingerprint)?;
+        self.dependency_limits()?;
         self.root.recipe.validate()?;
         ensure!(
             self.root
@@ -409,7 +422,15 @@ impl ActionRequest {
                 .all(|layer| self.input_trees.contains(&layer.tree)),
             "native root recipe references an undeclared input"
         );
-        if self.result_fingerprint.is_none() {
+        // An observed execution uses the exact root for admission and
+        // attempt approval. A completed receipt instead binds the
+        // selected namespace, including metadata and negative witnesses.
+        if self.result_fingerprint.is_none()
+            && !matches!(
+                self.runtime_dependencies,
+                RuntimeDependencies::Verified { .. }
+            )
+        {
             ensure!(
                 fingerprint
                     .components
@@ -421,13 +442,78 @@ impl ActionRequest {
         Ok(fingerprint)
     }
 
-    /// Complete a late-bound action under its fully resolved root.
+    fn bind_runtime_identity(&self, fingerprint: &mut ActionFingerprint) -> Result<()> {
+        if self.runtime_dependencies != RuntimeDependencies::Static {
+            if self.result_fingerprint.is_some() {
+                // A receipt can only establish a closure for the command and
+                // execution context actually observed. Do not bind unconsumed
+                // tree bytes, but do bind the exact pre-execution declaration.
+                ensure!(
+                    fingerprint
+                        .components
+                        .insert(
+                            "native/runtime-context".into(),
+                            ContentId(typed_digest(
+                                b"native-runtime-context-v1\0",
+                                &self.fingerprint
+                            )?),
+                        )
+                        .is_none(),
+                    "reserved runtime context component"
+                );
+            }
+            ensure!(
+                fingerprint
+                    .components
+                    .insert(
+                        "native/runtime-dependencies".into(),
+                        ContentId(typed_digest(
+                            b"native-runtime-dependencies-v2\0",
+                            &self.runtime_dependencies
+                        )?)
+                    )
+                    .is_none(),
+                "reserved runtime dependency component"
+            );
+        }
+        Ok(())
+    }
+
+    #[must_use = "discovery actions require origin continuation"]
+    pub const fn discovers_dependencies(&self) -> bool {
+        self.late_link.is_some() || self.runtime_dependencies.observes()
+    }
+
     /// # Errors
-    /// The action has no continuation declaration.
-    pub fn resolved_link(&self) -> Result<Self> {
-        ensure!(self.late_link.is_some(), "not a late-bound linker action");
+    /// Invalid discovery request limits.
+    pub fn dependency_limits(&self) -> Result<DependencyLimits> {
+        DependencyLimits::new(
+            self.late_link.as_ref(),
+            self.runtime_dependencies,
+            self.incremental.is_some(),
+            self.early_outputs.len(),
+        )
+    }
+
+    /// Complete a late-bound action under its fully resolved root.
+    ///
+    /// # Errors
+    /// Missing continuation or runtime approval.
+    pub fn resolved_dependencies(&self, evidence: Option<ContentId>) -> Result<Self> {
+        ensure!(
+            self.discovers_dependencies(),
+            "not a dependency discovery action"
+        );
+        ensure!(
+            self.runtime_dependencies.observes() == evidence.is_some(),
+            "missing or unexpected runtime approval"
+        );
         let mut final_request = self.clone();
         final_request.late_link = None;
+        final_request.runtime_dependencies = evidence
+            .map_or(RuntimeDependencies::Static, |evidence| {
+                RuntimeDependencies::Verified { evidence }
+            });
         Ok(final_request)
     }
 
@@ -585,11 +671,11 @@ pub struct InputDemand {
 }
 
 pub const MESH_WAIT_INPUT: u16 = 5;
-pub const MESH_WAIT_LINK: u16 = 18;
+pub const MESH_WAIT_DEPENDENCY: u16 = 18;
 
-/// Observe an already registered, sequence-bound linker request.
+/// Observe an already registered, sequence-bound dependency request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LinkWatch {
+pub struct DependencyWatch {
     pub ticket: Ticket,
     pub job: u64,
     pub sequence: u32,
@@ -599,7 +685,7 @@ pub struct LinkWatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputPoll {
     Waiting,
-    Link(Box<LinkDemand>),
+    Dependency(Box<DependencyDemand>),
     Demand {
         input: InputDemand,
         offer: Box<RoutedTreeOffer>,

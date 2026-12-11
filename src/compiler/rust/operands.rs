@@ -140,6 +140,51 @@ pub(super) fn map_paths(
     Some(())
 }
 
+/// An ordinary fully remapped Rust invocation can execute a source tree
+/// at a stable cwd without changing its relative operand geometry.
+/// Explicit absolute remap ancestors and escaped relative operands need
+/// their original namespace instead.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn standalone_source_projection(
+    cwd: &Path,
+    arguments: &[Argument<ArgData>],
+    inputs: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> bool {
+    use super::super::canonical_paths::physical_operand;
+    if !super::super::canonical_native::project_coordinate(cwd) || cwd.components().count() <= 2 {
+        return false;
+    }
+    let Ok(real_cwd) = cwd.canonicalize() else {
+        return false;
+    };
+    let topology_preserved = inputs.into_iter().all(|input| {
+        let input = input.as_ref();
+        let Ok(relative) = input.strip_prefix(cwd) else {
+            return true;
+        };
+        let Some(expected) = physical_operand(&real_cwd, relative) else {
+            return false;
+        };
+        expected.starts_with(&real_cwd)
+            && input.canonicalize().is_ok_and(|actual| actual == expected)
+    });
+    topology_preserved
+        && arguments.iter().all(|argument| {
+            let mut argument = argument.clone();
+            map_paths(&mut argument, |role, path| {
+                let compatible = if role == Role::Prefix {
+                    !path.is_absolute() || !cwd.starts_with(path) || path == cwd
+                } else if path.is_absolute() {
+                    role != Role::Source
+                } else {
+                    physical_operand(cwd, path).is_some_and(|resolved| resolved.starts_with(cwd))
+                };
+                compatible.then(|| path.to_owned())
+            })
+            .is_some()
+        })
+}
+
 /// Resolve relative physical inputs before independent output/input roots
 /// are installed. Preserve source spelling if the relocated cwd still
 /// reaches exactly the same mapped file.
@@ -186,6 +231,40 @@ mod tests {
     use super::*;
     use crate::compiler::args::ArgDisposition;
     use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn standalone_projection_qualifies_real_source_geometry() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let cwd = root.join("source");
+        std::fs::create_dir(&cwd)?;
+        let source = cwd.join("lib.rs");
+        std::fs::write(&source, b"pub fn value() -> u32 { 42 }")?;
+        let args = [Argument::Raw("lib.rs".into())];
+        assert!(standalone_source_projection(&cwd, &args, [&source]));
+        assert!(!standalone_source_projection(
+            &cwd,
+            &[Argument::Raw("../lib.rs".into())],
+            [&source]
+        ));
+        let absolute = [Argument::Raw(source.clone().into_os_string())];
+        assert!(!standalone_source_projection(&cwd, &absolute, [&source]));
+        let alias = cwd.join("alias.rs");
+        std::os::unix::fs::symlink(&source, &alias)?;
+        assert!(!standalone_source_projection(&cwd, &args, [&alias]));
+        let remap = Argument::WithValue(
+            "--remap-path-prefix",
+            ArgData::PassThrough(format!("{}=/debug", root.display()).into()),
+            ArgDisposition::Separated,
+        );
+        assert!(!standalone_source_projection(
+            &cwd,
+            &[args[0].clone(), remap],
+            [&source]
+        ));
+        Ok(())
+    }
 
     #[test]
     fn only_typed_paths_relocate_and_non_unicode_bytes_survive() -> anyhow::Result<()> {

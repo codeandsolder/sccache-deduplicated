@@ -1,0 +1,1328 @@
+//! Resolve missing worker paths in the original caller coordinates and
+//! prepare only the inputs requested by actual execution.
+use super::{CompilerPlan, NativePreparation};
+use crate::{
+    build_runtime::{
+        BuildPath, ContentId, ExecutionRoot, ExecutionSpec, MappedMetadata, MappedTree,
+        PreparedTree, TreeEntry, TreeLayer, TreeLayerKind, TreeManifest, TreeMetadata, TreePath,
+        runtime_receipt::{
+            RuntimeReceipt,
+            namespace::ManifestNamespace,
+            overlay::PathKind,
+            validation::{CallerEntry, CallerNamespace, Validation, absence_identity, reconcile},
+        },
+        wire::{DependencyDecision, IncrementalProof, RuntimeDependencies},
+    },
+    dist::PathLayout,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
+};
+
+/// Dedicated worker-owned temporary namespace. Unlike /tmp itself, this
+/// location is deliberately empty at admission and has no caller counterpart.
+pub(in crate::compiler) const TEMP_DIRECTORY: &str = "/tmp/sccache-runtime-temp";
+
+pub(super) fn configure_temp(
+    command: &mut crate::build_runtime::CommandSpec,
+    observes: bool,
+    normalized_environment: bool,
+    rust: bool,
+) {
+    if observes
+        && (normalized_environment
+            || (!rust
+                && command
+                    .environment
+                    .get(b"TMPDIR".as_slice())
+                    .is_some_and(|value| value == b"/tmp")))
+    {
+        command
+            .environment
+            .insert(b"TMPDIR".to_vec(), TEMP_DIRECTORY.as_bytes().to_vec());
+    }
+}
+
+pub(super) fn private_temp(command: &crate::build_runtime::CommandSpec) -> bool {
+    command
+        .environment
+        .get(b"TMPDIR".as_slice())
+        .is_some_and(|value| value == TEMP_DIRECTORY.as_bytes())
+}
+
+pub(super) fn declare_temp(
+    layout: &mut MappedTree,
+    scratch: &mut BTreeSet<BuildPath>,
+    inputs: &[&crate::build_runtime::TreeManifest],
+    outputs: &BTreeMap<String, crate::build_runtime::OutputSpec>,
+) -> Result<()> {
+    let temp = BuildPath::new(TEMP_DIRECTORY.as_bytes().to_vec())?;
+    let relative = TreePath::new(temp.as_bytes()[1..].to_vec())?;
+    // This is a new private namespace, not a mount hiding caller files.
+    // Refuse collisions with any admitted input or output.
+    ensure!(
+        inputs.iter().all(|tree| {
+            !tree.entries.keys().any(|entry| {
+                entry == &relative
+                    || entry
+                        .as_bytes()
+                        .strip_prefix(relative.as_bytes())
+                        .is_some_and(|tail| tail.starts_with(b"/"))
+            })
+        }) && outputs
+            .values()
+            .all(|output| !output.path.within(TEMP_DIRECTORY.as_bytes())
+                && !temp.within(output.path.as_bytes())),
+        "reserved runtime temporary directory overlaps admitted inputs or outputs"
+    );
+    layout.add_directory(relative)?;
+    scratch.insert(temp);
+    Ok(())
+}
+
+pub(super) const fn policy(observe: bool) -> RuntimeDependencies {
+    if observe {
+        RuntimeDependencies::Observe { max_attempts: 16 }
+    } else {
+        RuntimeDependencies::Static
+    }
+}
+
+fn host_path(path: &BuildPath) -> &Path {
+    Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()))
+}
+
+/// Kernel-generated objects are resources of the execution namespace, not
+/// immutable caller files. In particular sysfs and cgroupfs report synthetic
+/// sizes and expose the caller's machine rather than the worker's machine.
+/// Classify the actual filesystem of the inode, not its spelling: bind
+/// mounts and symlinks into arbitrary directories obey the same contract.
+fn kernel_managed(path: &Path) -> Result<bool> {
+    use rustix::fs::{Mode, OFlags, fstatfs, open};
+    let descriptor = open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let filesystem = fstatfs(&descriptor)?.f_type;
+    Ok(matches!(
+        filesystem,
+        libc::PROC_SUPER_MAGIC
+            | libc::SYSFS_MAGIC
+            | libc::CGROUP_SUPER_MAGIC
+            | libc::CGROUP2_SUPER_MAGIC
+            | libc::DEVPTS_SUPER_MAGIC
+            | libc::DEBUGFS_MAGIC
+            | libc::TRACEFS_MAGIC
+            | libc::SECURITYFS_MAGIC
+            | libc::SELINUX_MAGIC
+            | libc::BPF_FS_MAGIC
+            | libc::NSFS_MAGIC
+    ))
+}
+
+/// All declared source and toolchain relocations participate. If two
+/// physical roots claim the same logical name, neither is silently chosen.
+struct Coordinates<'a>(&'a [PathLayout]);
+
+impl Coordinates<'_> {
+    fn candidates(&self, logical: &Path) -> Vec<PathBuf> {
+        let mut candidates: Vec<_> = self
+            .0
+            .iter()
+            .flat_map(|layout| layout.runtime_candidates(logical))
+            .collect();
+        if let Some(depth) = candidates.iter().map(|(depth, _)| *depth).max() {
+            candidates.retain(|(candidate, _)| *candidate == depth);
+            return candidates
+                .into_iter()
+                .map(|(_, path)| path)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+        }
+        // An ancestor inserted solely to contain a relocated root is not
+        // a projection of the coincidentally named caller directory.
+        if self.0.iter().any(|layout| {
+            layout.runtime_synthetic_ancestor(logical)
+                || layout.runtime_logical_path(logical) != logical
+        }) {
+            return Vec::new();
+        }
+        vec![logical.to_owned()]
+    }
+
+    fn moved_literal(&self, logical: &Path) -> bool {
+        self.0
+            .iter()
+            .any(|layout| layout.source_projection_moves(logical))
+    }
+
+    fn parent_step(&self, from: &BuildPath, to: &BuildPath) -> Result<()> {
+        if self.0.iter().all(|layout| {
+            layout.source_projection_parent_compatible(host_path(from), host_path(to))
+        }) {
+            return Ok(());
+        }
+        Err(crate::compiler::artifact_relocation::RelocationFailure::SourceProjection)
+            .with_context(|| format!("runtime parent step {from:?} -> {to:?}"))
+    }
+
+    fn logical(&self, physical: &Path) -> Result<PathBuf> {
+        let choices: BTreeSet<_> = self
+            .0
+            .iter()
+            .map(|layout| layout.runtime_logical_path(physical))
+            .filter(|logical| logical != physical)
+            .collect();
+        ensure!(choices.len() <= 1, "ambiguous runtime symlink relocation");
+        Ok(choices
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| physical.to_owned()))
+    }
+}
+
+/// Resolve an output role against the same directory topology as the
+/// actual worker. The filename may not exist yet, and its parent's
+/// spelling can contain symlinks or parent traversal.
+fn output_destination(
+    namespace: &ManifestNamespace<'_>,
+    coordinates: &Coordinates<'_>,
+    path: &Path,
+) -> Result<Option<BuildPath>> {
+    use crate::build_runtime::runtime_receipt::{ObservedPath, namespace::NamespaceLookup};
+    let parent = path.parent().context("missing linker output parent")?;
+    let name = path.file_name().context("missing linker output name")?;
+    let observed = ObservedPath::new(parent.as_os_str().as_bytes().to_vec())?;
+    if let NamespaceLookup::Present { path, object } = namespace.resolve(&observed, true)? {
+        ensure!(
+            object.is_directory(),
+            "linker output parent is not a directory"
+        );
+        return Ok(Some(BuildPath::new(
+            host_path(&path).join(name).as_os_str().as_bytes().to_vec(),
+        )?));
+    }
+    // A live linker can name an output directory that the current root
+    // has not captured yet. Resolve the real caller parent if available,
+    // preserving symlink traversal rather than lexically deleting '..'.
+    let mut resolved = BTreeSet::new();
+    for physical in coordinates.candidates(parent) {
+        match physical.canonicalize() {
+            Ok(parent) => {
+                ensure!(
+                    parent.is_dir(),
+                    "caller linker output parent is not a directory"
+                );
+                let logical = coordinates.logical(&parent)?.join(name);
+                resolved.insert(BuildPath::new(logical.as_os_str().as_bytes().to_vec())?);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("resolve caller linker output parent"),
+        }
+    }
+    ensure!(resolved.len() <= 1, "ambiguous linker output coordinate");
+    if let Some(path) = resolved.into_iter().next() {
+        return Ok(Some(path));
+    }
+    // A not-yet-created parent has no old caller output to exclude.
+    // Canonically spelled generated names can still be declared now.
+    Ok(BuildPath::new(path.as_os_str().as_bytes().to_vec()).ok())
+}
+
+fn manifest_namespace<'a>(
+    plan: &'a CompilerPlan,
+    root: &'a TreeManifest,
+) -> Result<ManifestNamespace<'a>> {
+    let mounts = plan
+        .spec
+        .mounts
+        .iter()
+        .map(|(path, id)| {
+            let tree = plan
+                .inputs
+                .iter()
+                .find(|tree| tree.id() == *id)
+                .context("missing declared namespace mount")?;
+            Ok((path.clone(), tree.manifest()))
+        })
+        .collect::<Result<_>>()?;
+    ManifestNamespace::new(root, mounts)
+}
+
+pub(super) fn link_output_destinations(
+    plan: &CompilerPlan,
+    outputs: &super::link_inputs::auxiliary::AuxiliaryOutputs,
+    cwd: &Path,
+) -> Result<BTreeSet<BuildPath>> {
+    let root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
+    let namespace = manifest_namespace(plan, &root)?;
+    let coordinates = Coordinates(&plan.runtime_coordinates);
+    let mut paths = BTreeSet::new();
+    for (path, output) in &outputs.files {
+        if !output.append
+            && let Some(path) = output_destination(&namespace, &coordinates, &cwd.join(path))?
+        {
+            paths.insert(path);
+        }
+    }
+    Ok(paths)
+}
+
+/// Prior cold observation revalidated by this origin before seed restoration.
+#[derive(Clone)]
+pub(super) struct RetainedRuntimeProof {
+    pub(super) proof: IncrementalProof,
+    pub(super) link_contexts: Vec<ContentId>,
+    pub(super) link_required: BTreeSet<TreePath>,
+}
+
+struct Capture<'a> {
+    coordinates: Coordinates<'a>,
+    spec: &'a ExecutionSpec,
+    private_outputs: &'a BTreeSet<BuildPath>,
+    projected_dirs: &'a BTreeSet<BuildPath>,
+    private_roots: &'a BTreeSet<BuildPath>,
+    mapping: MappedTree,
+    members: MappedTree,
+    /// Recheck all lookup witnesses after hashing. A path appearing during
+    /// preparation cannot silently change the approved action.
+    witnesses: BTreeMap<BuildPath, Candidate>,
+    content_paths: BTreeSet<BuildPath>,
+    directories: BTreeMap<BuildPath, Vec<Vec<u8>>>,
+    used_content: BTreeSet<BuildPath>,
+    used_metadata: BTreeSet<BuildPath>,
+    used_topology: BTreeSet<BuildPath>,
+    negative: BTreeSet<BuildPath>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Candidate {
+    Private,
+    Absent,
+    Present {
+        physical: PathBuf,
+        kind: PathKind,
+        version: FileVersion,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileVersion {
+    device: u64,
+    inode: u64,
+    mode: u32,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl From<&fs::Metadata> for FileVersion {
+    fn from(metadata: &fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            mode: metadata.mode(),
+            size: metadata.size(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+impl<'a> Capture<'a> {
+    fn new(plan: &'a CompilerPlan) -> Self {
+        Self {
+            coordinates: Coordinates(&plan.runtime_coordinates),
+            spec: &plan.spec,
+            private_outputs: &plan.runtime_private_outputs,
+            projected_dirs: &plan.runtime_projected_dirs,
+            private_roots: &plan.runtime_private_roots,
+            mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
+            members: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
+            witnesses: BTreeMap::new(),
+            content_paths: BTreeSet::new(),
+            directories: BTreeMap::new(),
+            used_content: BTreeSet::new(),
+            used_metadata: BTreeSet::new(),
+            used_topology: BTreeSet::new(),
+            negative: BTreeSet::new(),
+        }
+    }
+
+    fn private(&self, path: &BuildPath) -> bool {
+        // A writable overlay is not a private namespace: Rust may use
+        // its source directory as an output/scratch directory, and a
+        // previously unadmitted caller input can still be selected there.
+        // Generated inode provenance is established by observed mutations,
+        // not by the fact that its parent directory is writable.
+        self.private_outputs.contains(path)
+            || self
+                .private_roots
+                .iter()
+                .any(|root| path.within(root.as_bytes()))
+            || self
+                .spec
+                .late_link
+                .as_ref()
+                .is_some_and(|link| path.within(link.control.as_bytes()))
+            || self
+                .spec
+                .outputs
+                .values()
+                .any(|output| output.path == *path && !output.kind.is_tree())
+            || (private_temp(&self.spec.command)
+                && path.within(TEMP_DIRECTORY.as_bytes())
+                && self
+                    .spec
+                    .scratch
+                    .iter()
+                    .any(|scratch| scratch.as_bytes() == TEMP_DIRECTORY.as_bytes()))
+            || path.within(b"/proc")
+            || path.within(b"/dev")
+    }
+
+    fn candidate(&self, path: &BuildPath) -> Result<Candidate> {
+        if self.private(path) {
+            return Ok(Candidate::Private);
+        }
+        let candidates = self.coordinates.candidates(host_path(path));
+        if candidates.is_empty() {
+            // A literal absolute reference to a moved source name is not
+            // an absent caller input. Do not silently hide it or create a
+            // second artificial inode; execute the physical namespace.
+            if self.coordinates.moved_literal(host_path(path)) {
+                return match fs::symlink_metadata(host_path(path)) {
+                    Ok(_) => Err(
+                        crate::compiler::artifact_relocation::RelocationFailure::SourceProjection,
+                    )
+                    .with_context(|| format!("runtime literal source path {path:?}")),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(Candidate::Absent)
+                    }
+                    Err(error) => {
+                        Err(error).with_context(|| format!("inspect literal source path {path:?}"))
+                    }
+                };
+            }
+            return Ok(Candidate::Private);
+        }
+        let mut found = None;
+        let mut kernel_resource = false;
+        for physical in candidates {
+            let metadata = match fs::symlink_metadata(&physical) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("runtime caller path {}", physical.display()));
+                }
+            };
+            if kernel_managed(&physical)
+                .with_context(|| format!("classify runtime caller path {}", physical.display()))?
+            {
+                kernel_resource = true;
+                continue;
+            }
+            let kind = if metadata.is_dir() {
+                PathKind::Directory
+            } else if metadata.is_file() {
+                PathKind::File
+            } else if metadata.is_symlink() {
+                let target = fs::read_link(&physical)?;
+                let target = if target.is_absolute() {
+                    self.coordinates.logical(&target)?
+                } else {
+                    target
+                };
+                PathKind::Symlink(target.as_os_str().as_bytes().to_vec())
+            } else {
+                anyhow::bail!(
+                    "runtime caller input is not a regular file, directory or symlink: {}",
+                    physical.display()
+                );
+            };
+            let version = FileVersion::from(&metadata);
+            if let Some(Candidate::Present {
+                version: previous,
+                kind: previous_kind,
+                ..
+            }) = &found
+            {
+                // Relocated aliases of the same inode are harmless. Distinct
+                // physical trees must not silently shadow one another.
+                ensure!(
+                    *previous == version && *previous_kind == kind,
+                    "ambiguous caller placement for {path:?}"
+                );
+            } else {
+                found = Some(Candidate::Present {
+                    physical,
+                    kind,
+                    version,
+                });
+            }
+        }
+        Ok(found.unwrap_or(if kernel_resource {
+            Candidate::Private
+        } else {
+            Candidate::Absent
+        }))
+    }
+
+    fn names(&self, path: &BuildPath) -> Result<Vec<Vec<u8>>> {
+        // The compiler selected the exact crate dependency set in its
+        // origin-side, no-codegen query. The worker enumerates that
+        // admitted projection, not unrelated crate candidates. Named
+        // runtime lookups still resolve normally against the caller.
+        if self.private(path) || self.projected_dirs.contains(path) {
+            return Ok(Vec::new());
+        }
+        let mut names = BTreeSet::new();
+        for physical in self.coordinates.candidates(host_path(path)) {
+            match kernel_managed(&physical) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error)
+                    if error.downcast_ref::<rustix::io::Errno>()
+                        == Some(&rustix::io::Errno::NOENT) =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("classify runtime caller directory {}", physical.display())
+                    });
+                }
+            }
+            let entries = match fs::read_dir(&physical) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("runtime caller directory {}", physical.display())
+                    });
+                }
+            };
+            for entry in entries {
+                names.insert(entry?.file_name().as_bytes().to_vec());
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    fn log(&self, validation: Validation) {
+        if validation == Validation::Retry {
+            debug!(
+                "runtime closure additional paths: {:?}",
+                self.witnesses
+                    .iter()
+                    .filter_map(|(path, candidate)| match candidate {
+                        Candidate::Present { .. } => Some(host_path(path)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            );
+            debug!(
+                "runtime closure materialized paths: {:?}",
+                self.content_paths.iter().map(host_path).collect::<Vec<_>>()
+            );
+        } else {
+            debug!(
+                "runtime closure keyed negative witnesses: {:?}",
+                self.negative.iter().map(host_path).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    fn recheck(&self) -> Result<()> {
+        for (path, previous) in &self.witnesses {
+            ensure!(
+                self.candidate(path)? == *previous,
+                "runtime caller lookup changed during capture: {path:?}"
+            );
+        }
+        for (path, previous) in &self.directories {
+            ensure!(
+                self.names(path)? == *previous,
+                "runtime caller directory changed during capture: {path:?}"
+            );
+        }
+        Ok(())
+    }
+    fn prepare_trees(
+        mut self,
+        native: Option<&NativePreparation>,
+    ) -> Result<(PreparedTree, PreparedTree)> {
+        let mapping = std::mem::replace(
+            &mut self.mapping,
+            MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
+        );
+        let members = std::mem::replace(
+            &mut self.members,
+            MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
+        )
+        .prepare()?;
+        let tree = if let Some(native) = native {
+            native.prepare_mapping(mapping)
+        } else {
+            mapping.prepare()
+        }
+        .context("capture runtime-discovered caller inputs")?;
+        self.recheck()?;
+        Ok((members, tree))
+    }
+}
+
+impl CallerNamespace for Capture<'_> {
+    fn used(&mut self, path: &BuildPath, content: bool) {
+        if content {
+            self.used_content.insert(path.clone());
+        } else {
+            self.used_topology.insert(path.clone());
+        }
+    }
+
+    fn used_metadata(&mut self, path: &BuildPath) {
+        self.used_metadata.insert(path.clone());
+    }
+
+    fn negative_witnesses(&mut self, paths: &BTreeSet<BuildPath>) {
+        self.negative.extend(paths.iter().cloned());
+    }
+
+    fn parent_step(&mut self, from: &BuildPath, to: &BuildPath) -> Result<()> {
+        self.coordinates.parent_step(from, to)
+    }
+
+    fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+        let candidate = self.candidate(path)?;
+        let result = match &candidate {
+            Candidate::Private => CallerEntry::Private,
+            Candidate::Absent => CallerEntry::Absent,
+            Candidate::Present { physical, kind, .. } => {
+                self.content_paths.insert(path.clone());
+                let destination = TreePath::new(path.as_bytes()[1..].to_vec())?;
+                match kind {
+                    PathKind::Directory => self.mapping.add_directory(destination)?,
+                    PathKind::File => self.mapping.add_file(
+                        destination,
+                        physical.canonicalize()?,
+                        MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
+                    )?,
+                    PathKind::CharacterDevice
+                    | PathKind::MagicLink(_)
+                    | PathKind::AnonymousLink(_)
+                    | PathKind::DescriptorLink { .. }
+                    | PathKind::Fifo
+                    | PathKind::Socket => {
+                        anyhow::bail!("kernel resource cannot be captured as a caller input")
+                    }
+                    PathKind::Symlink(target) => self.mapping.add_observed_symlink(
+                        destination,
+                        physical,
+                        target.clone(),
+                        TreeMetadata::COMPILER_DIRECTORY.modified,
+                    )?,
+                }
+                CallerEntry::Present(kind.clone())
+            }
+        };
+        self.witnesses.insert(path.clone(), candidate);
+        Ok(result)
+    }
+
+    fn member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+        let candidate = self.candidate(path)?;
+        if matches!(
+            &candidate,
+            Candidate::Present {
+                kind: PathKind::File,
+                ..
+            }
+        ) {
+            let destination = TreePath::new(path.as_bytes()[1..].to_vec())?;
+            self.members
+                .add_bytes(destination, Vec::new(), TreeMetadata::MEMBERSHIP_FILE)?;
+            self.witnesses.insert(path.clone(), candidate);
+            Ok(CallerEntry::Present(PathKind::File))
+        } else {
+            self.discover(path)
+        }
+    }
+
+    fn children(&mut self, path: &BuildPath) -> Result<Vec<Vec<u8>>> {
+        let names = self.names(path)?;
+        self.directories.insert(path.clone(), names.clone());
+        Ok(names)
+    }
+}
+
+fn retain_observable_inode_groups(
+    root: &TreeManifest,
+    content: &mut BTreeSet<TreePath>,
+    topology: &BTreeSet<TreePath>,
+) {
+    // Retain inode equivalence and link counts of all admitted aliases
+    // when an actual access or directory record can observe the group.
+    let mut groups = BTreeMap::<TreePath, Vec<TreePath>>::new();
+    for (path, entry) in &root.entries {
+        if let TreeEntry::Hardlink(target) = entry {
+            groups.entry(target.clone()).or_default().push(path.clone());
+        }
+    }
+    for (target, aliases) in groups {
+        if std::iter::once(&target)
+            .chain(&aliases)
+            .any(|path| content.contains(path) || topology.contains(path))
+        {
+            content.insert(target);
+            content.extend(aliases);
+        }
+    }
+}
+
+/// Refine only speculative runtime layers, never a frontend or linker
+/// input. A reduced root must execute again before any result is approved.
+fn refine(
+    plan: &mut CompilerPlan,
+    root: &TreeManifest,
+    content: BTreeSet<BuildPath>,
+    topology: BTreeSet<BuildPath>,
+) -> Result<bool> {
+    if !plan
+        .spec
+        .root
+        .recipe
+        .layers
+        .iter()
+        .any(|layer| layer.kind.is_runtime())
+    {
+        return Ok(false);
+    }
+    let relative = |paths: BTreeSet<BuildPath>| -> Result<BTreeSet<TreePath>> {
+        paths
+            .into_iter()
+            .filter(|path| path.as_bytes() != b"/")
+            .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
+            .collect()
+    };
+    let mut content = relative(content)?;
+    content.extend(plan.runtime_link_required.iter().cloned());
+    let topology = relative(topology)?;
+    retain_observable_inode_groups(root, &mut content, &topology);
+    let mut recipe = plan.spec.root.recipe.clone();
+    let mut layers = Vec::new();
+    let mut added = Vec::<PreparedTree>::new();
+    let mut marker = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+    let mut downgraded = BTreeSet::new();
+    for layer in &recipe.layers {
+        if !layer.kind.is_runtime() {
+            layers.push(layer.clone());
+            continue;
+        }
+        let tree = plan
+            .inputs
+            .iter()
+            .find(|tree| tree.id() == layer.tree)
+            .context("missing runtime layer")?;
+        let mut selected = Vec::new();
+        for (path, entry) in &tree.manifest().entries {
+            if content.contains(path)
+                || (topology.contains(path)
+                    && (layer.kind.is_membership() || !matches!(entry, TreeEntry::File { .. })))
+            {
+                selected.push(path.clone());
+            } else if topology.contains(path)
+                && matches!(entry, TreeEntry::File { .. })
+                && downgraded.insert(path.clone())
+            {
+                marker.add_bytes(path.clone(), Vec::new(), TreeMetadata::MEMBERSHIP_FILE)?;
+            }
+        }
+        if selected.is_empty() {
+            continue;
+        }
+        let projected = tree.select_paths(selected)?;
+        layers.push(TreeLayer {
+            tree: projected.id(),
+            ..layer.clone()
+        });
+        added.push(projected);
+    }
+    let marker = marker.prepare()?;
+    if !marker.manifest().entries.is_empty() {
+        layers.push(TreeLayer {
+            tree: marker.id(),
+            kind: TreeLayerKind::RuntimeMembership,
+            source: None,
+            destination: None,
+        });
+        added.push(marker);
+    }
+    recipe.layers = layers;
+    recipe.hardlinks.clear();
+    let mut packages = plan.inputs.clone();
+    packages.extend(added.iter().cloned());
+    recipe.capture_hardlinks(&packages)?;
+    let refined = ExecutionRoot::resolve_prepared(recipe, &packages)?;
+    if refined.id == plan.spec.root.id {
+        return Ok(false);
+    }
+    debug!(
+        "runtime closure refined from {:?} to {:?}",
+        plan.spec.root.id, refined.id
+    );
+    plan.spec.root = refined;
+    plan.inputs.extend(added);
+    plan.spec.validate()?;
+    Ok(true)
+}
+
+/// Reconstruct only the final attempt's retained caller nodes. No old
+/// provisional lookups or bytes are needed to reproduce a cache identity.
+pub(super) fn restore_seed(
+    plan: &mut CompilerPlan,
+    native: Option<&NativePreparation>,
+    seed: &crate::build_runtime::wire::RuntimeSeed,
+) -> Result<()> {
+    let base = crate::build_runtime::PreparedComposition::new(
+        plan.spec.root.recipe.clone(),
+        &plan.inputs,
+    )?;
+    let mut capture = Capture::new(plan);
+    // Auto-generated parent entries may be synthetic ancestors of a
+    // relocated toolchain. Trust only directories already established by
+    // the initial plan. All other retained directories must still be real
+    // caller directories; never follow a newly substituted ancestor link.
+    for path in &seed.directories {
+        if let Some(entry) = base.entry(path) {
+            ensure!(
+                matches!(entry, TreeEntry::Directory(_)),
+                "retained runtime parent changed type: {path:?}"
+            );
+            continue;
+        }
+        let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
+        ensure!(
+            capture.discover(&path)? == CallerEntry::Present(PathKind::Directory),
+            "retained runtime parent changed type or disappeared: {path:?}"
+        );
+    }
+    for path in &seed.content {
+        if base.entry(path).is_some() && !base.is_membership(path) {
+            continue;
+        }
+        let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
+        ensure!(
+            matches!(capture.discover(&path)?, CallerEntry::Present(_)),
+            "retained runtime input disappeared: {path:?}"
+        );
+    }
+    for path in &seed.membership {
+        if base.entry(path).is_some() {
+            continue;
+        }
+        let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
+        ensure!(
+            matches!(capture.member(&path)?, CallerEntry::Present(_)),
+            "retained directory member disappeared: {path:?}"
+        );
+    }
+    let (members, tree) = capture.prepare_trees(native)?;
+    plan.extend_membership(members)?;
+    plan.extend_inputs_inner(vec![tree], TreeLayerKind::RuntimeContent, true)?;
+    plan.bind_runtime_hardlinks()?;
+    Ok(())
+}
+
+// Keep execution-root identity separate from reusable result identity.
+// The admitted root remains immutable throughout the approved attempt,
+// while the verified closure binds each observed input according to use.
+#[derive(serde::Serialize)]
+enum RuntimeInputEvidence<'a> {
+    Content(&'a TreeEntry),
+    Metadata { size: u64, attributes: TreeMetadata },
+    Member,
+}
+
+fn runtime_evidence(
+    root: &TreeManifest,
+    content: &BTreeSet<BuildPath>,
+    metadata: &BTreeSet<BuildPath>,
+    topology: &BTreeSet<BuildPath>,
+    negative: crate::build_runtime::ContentId,
+    live_links: &[crate::build_runtime::ContentId],
+    mount_layout: Option<ContentId>,
+) -> Result<crate::build_runtime::ContentId> {
+    let mut content = content
+        .iter()
+        .filter(|path| path.as_bytes() != b"/")
+        .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let metadata = metadata
+        .iter()
+        .filter(|path| path.as_bytes() != b"/")
+        .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let topology = topology
+        .iter()
+        .filter(|path| path.as_bytes() != b"/")
+        .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let observed_names = metadata.union(&topology).cloned().collect();
+    retain_observable_inode_groups(root, &mut content, &observed_names);
+    let mut entries = BTreeMap::new();
+    // Keep admitted topology, even for an unobserved member. Inode
+    // assignment, link counts and directory ordering depend on namespace
+    // geometry, not on unrelated regular-file bytes. No additional caller
+    // directory is inventoried for this identity.
+    for (path, entry) in &root.entries {
+        let entry = match entry {
+            TreeEntry::File {
+                blob,
+                metadata: attributes,
+            } if !content.contains(path) => {
+                if metadata.contains(path) {
+                    RuntimeInputEvidence::Metadata {
+                        size: blob.size,
+                        attributes: *attributes,
+                    }
+                } else {
+                    RuntimeInputEvidence::Member
+                }
+            }
+            _ => RuntimeInputEvidence::Content(entry),
+        };
+        entries.insert(path, entry);
+    }
+    let mut digest = crate::util::CompilerKeyHasher::new();
+    digest.delimiter(b"native-observed-runtime-closure-v4");
+    digest.update(negative.as_bytes());
+    if let Some(layout) = mount_layout {
+        digest.delimiter(b"observed-mount-layout");
+        digest.update(layout.as_bytes());
+    }
+    digest.update(&sccache_binary_codec::encoding().encode(&(root.root, entries, live_links))?);
+    Ok(digest.finish())
+}
+
+/// A dep-info entry describes a compiler input, not every use of that
+/// input by a reused work product. In particular the assembler can consume
+/// an ordinary Rust source dependency independently. Until the compiler can
+/// provide a work-product-level dependency proof, bind a retained observed
+/// session to the complete verified action, including its command context.
+fn incremental_evidence(
+    spec: &ExecutionSpec,
+    evidence: crate::build_runtime::ContentId,
+) -> Result<crate::build_runtime::ContentId> {
+    let mut resolved = spec.clone();
+    resolved.resolve_dependencies(Some(evidence))?;
+    let key = resolved.action_request()?.action_fingerprint()?.key()?;
+    let mut digest = crate::util::CompilerKeyHasher::new();
+    digest.delimiter(b"native-observed-incremental-approval-v2");
+    digest.update(&key.0);
+    Ok(digest.finish())
+}
+
+type ReceiptNamespace = (TreeManifest, BTreeSet<BuildPath>, BTreeSet<TreePath>);
+
+fn receipt_namespace(plan: &CompilerPlan) -> Result<ReceiptNamespace> {
+    let (mut root, members) = plan
+        .spec
+        .root
+        .recipe
+        .compose_prepared_membership(&plan.inputs)?;
+    let members = members
+        .into_iter()
+        .map(|path| BuildPath::new([b"/", path.as_bytes()].concat()))
+        .collect::<Result<BTreeSet<_>>>()?;
+    plan.spec.root.verify(root.id()?)?;
+    let mut response_entries = BTreeSet::new();
+    if let Some(response) = crate::build_runtime::runtime_response_tree(&plan.spec, &root)? {
+        for (path, entry) in response.entries {
+            response_entries.insert(path.clone());
+            ensure!(
+                root.entries.insert(path, entry).is_none(),
+                "generated response file shadows immutable input"
+            );
+        }
+        root.validate()?;
+    }
+    Ok((root, members, response_entries))
+}
+
+fn reconcile_attempt(
+    namespace: &ManifestNamespace<'_>,
+    capture: &mut Capture<'_>,
+    receipt: &RuntimeReceipt,
+    private_mounts: &BTreeSet<BuildPath>,
+    members: &BTreeSet<BuildPath>,
+    warm: bool,
+) -> Result<Validation> {
+    let prior_usage = (warm && log::log_enabled!(log::Level::Debug)).then(|| {
+        (
+            capture.used_content.clone(),
+            capture.used_metadata.clone(),
+            capture.used_topology.clone(),
+            capture.negative.clone(),
+        )
+    });
+    let validation = reconcile(namespace, capture, receipt, private_mounts, members)?;
+    if let Some((content, metadata, topology, negative)) = prior_usage {
+        for (role, current, previous) in [
+            ("content", &capture.used_content, &content),
+            ("metadata", &capture.used_metadata, &metadata),
+            ("topology", &capture.used_topology, &topology),
+            ("absence", &capture.negative, &negative),
+        ] {
+            debug!(
+                "warm runtime additional {role}: {:?}",
+                current
+                    .difference(previous)
+                    .map(host_path)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    Ok(validation)
+}
+
+fn replay_retained(
+    prior: &RetainedRuntimeProof,
+    current_contexts: &[ContentId],
+    namespace: &ManifestNamespace<'_>,
+    capture: &mut Capture<'_>,
+    private_mounts: &BTreeSet<BuildPath>,
+    members: &BTreeSet<BuildPath>,
+) -> bool {
+    if !current_contexts.is_empty() && current_contexts != prior.link_contexts {
+        return false;
+    }
+    match reconcile(
+        namespace,
+        capture,
+        &prior.proof.replay.receipt,
+        private_mounts,
+        members,
+    ) {
+        Ok(Validation::Verified(_)) => true,
+        Ok(Validation::Retry) => false,
+        Err(error) => {
+            debug!("retained dependency proof changed during execution: {error:#}");
+            false
+        }
+    }
+}
+
+fn extend_discovered_inputs(
+    plan: &mut CompilerPlan,
+    members: PreparedTree,
+    tree: PreparedTree,
+) -> Result<DependencyDecision> {
+    let previous = plan.spec.root.id;
+    plan.extend_membership(members)?;
+    plan.extend_inputs_inner(vec![tree], TreeLayerKind::RuntimeContent, true)?;
+    ensure!(
+        plan.spec.root.id != previous,
+        "runtime input discovery did not extend the root"
+    );
+    Ok(DependencyDecision::Retry)
+}
+
+fn authorized_private_mounts(spec: &ExecutionSpec) -> Result<BTreeSet<BuildPath>> {
+    let mut private_mounts = BTreeSet::new();
+    if spec.rust_incremental_family()?.is_some() {
+        private_mounts.insert(BuildPath::new(
+            crate::build_runtime::RUST_INCREMENTAL_DIRECTORY
+                .as_bytes()
+                .to_vec(),
+        )?);
+    }
+    Ok(private_mounts)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValidationScope {
+    Complete,
+    Early,
+}
+
+impl ValidationScope {
+    fn unverified(self, complete: DependencyDecision) -> DependencyDecision {
+        match self {
+            Self::Complete => complete,
+            Self::Early => DependencyDecision::EarlyArtifact { approved: false },
+        }
+    }
+
+    fn verified(
+        self,
+        spec: &ExecutionSpec,
+        receipt: &RuntimeReceipt,
+        evidence: ContentId,
+    ) -> Result<DependencyDecision> {
+        let incremental_guard = if spec.rust_incremental_family()?.is_some() {
+            incremental_evidence(spec, evidence)?
+        } else {
+            evidence
+        };
+        if receipt
+            .incremental_guard
+            .is_some_and(|previous| previous != incremental_guard)
+        {
+            debug!(
+                "retained incremental external dependency proof changed; retrying cold: {:?} -> {incremental_guard:?}",
+                receipt.incremental_guard
+            );
+            return Ok(self.unverified(DependencyDecision::RetryCold));
+        }
+        Ok(match self {
+            Self::Complete => DependencyDecision::Verified {
+                evidence,
+                incremental_guard,
+            },
+            Self::Early => DependencyDecision::EarlyArtifact { approved: true },
+        })
+    }
+}
+
+pub(super) fn resolve(
+    plan: &mut CompilerPlan,
+    native: Option<&NativePreparation>,
+    receipt: &RuntimeReceipt,
+) -> Result<DependencyDecision> {
+    resolve_attempt(plan, native, receipt, ValidationScope::Complete)
+}
+
+/// A prefix can authorize exact metadata bytes, but cannot refine or extend
+/// a running attempt's immutable namespace. Final validation remains required.
+pub(super) fn resolve_early(
+    plan: &mut CompilerPlan,
+    attempt_root: crate::build_runtime::TreeId,
+    receipt: &RuntimeReceipt,
+) -> DependencyDecision {
+    if plan.spec.root.id == attempt_root {
+        match resolve_attempt(plan, None, receipt, ValidationScope::Early) {
+            Ok(decision) => return decision,
+            Err(error) => debug!("early metadata proof not yet complete: {error:#}"),
+        }
+    }
+    DependencyDecision::EarlyArtifact { approved: false }
+}
+
+fn resolve_attempt(
+    plan: &mut CompilerPlan,
+    native: Option<&NativePreparation>,
+    receipt: &RuntimeReceipt,
+    scope: ValidationScope,
+) -> Result<DependencyDecision> {
+    let (mut root, members, response_entries) = receipt_namespace(plan)?;
+    let namespace = manifest_namespace(plan, &root)?.with_execution_layout(&plan.spec)?;
+    let mut capture = Capture::new(plan);
+    let private_mounts = authorized_private_mounts(&plan.spec)?;
+    // A warm compiler can skip reads entirely. Independently replay the cold
+    // attempt in a fresh overlay, retaining its dependencies alongside the
+    // actual warm observations. Never replay mutations into the warm overlay.
+    let retained = if let Some(guard) = receipt.incremental_guard {
+        let prior = plan
+            .retained_runtime
+            .as_deref()
+            .context("missing approved incremental proof")?;
+        ensure!(
+            prior.proof.guard == guard,
+            "incremental proof changed after preflight"
+        );
+        if !replay_retained(
+            prior,
+            &plan.runtime_link_contexts,
+            &namespace,
+            &mut capture,
+            &private_mounts,
+            &members,
+        ) {
+            return Ok(scope.unverified(DependencyDecision::RetryCold));
+        }
+        Some(prior)
+    } else {
+        None
+    };
+    let validation = reconcile_attempt(
+        &namespace,
+        &mut capture,
+        receipt,
+        &private_mounts,
+        &members,
+        retained.is_some(),
+    )?;
+    capture.log(validation);
+    if let Validation::Verified(_) = validation {
+        capture.recheck()?;
+        // A cold compiler has no reused work products to qualify.
+        // Its completed namespace observations suffice for this artifact.
+        if scope == ValidationScope::Early && retained.is_none() {
+            return Ok(DependencyDecision::EarlyArtifact { approved: true });
+        }
+        let negative = absence_identity(&capture.negative)?;
+        let mut used_content = std::mem::take(&mut capture.used_content);
+        let used_metadata = std::mem::take(&mut capture.used_metadata);
+        let used_topology = std::mem::take(&mut capture.used_topology);
+        drop(capture);
+        let mount_layout = (receipt.observes_mount_crossing()
+            || retained.is_some_and(|prior| prior.proof.replay.receipt.observes_mount_crossing()))
+        .then(|| namespace.mount_layout_identity())
+        .transpose()?;
+        for path in &response_entries {
+            root.entries.remove(path);
+        }
+        let evidence = runtime_evidence(
+            &root,
+            &used_content,
+            &used_metadata,
+            &used_topology,
+            negative,
+            retained.map_or(plan.runtime_link_contexts.as_slice(), |prior| {
+                prior.link_contexts.as_slice()
+            }),
+            mount_layout,
+        )?;
+        // Metadata observations require the actual file attributes on the
+        // next attempt, not a zero-size directory membership marker.
+        used_content.extend(used_metadata);
+        if let Some(prior) = retained {
+            for path in &prior.link_required {
+                used_content.insert(BuildPath::new([b"/", path.as_bytes()].concat())?);
+            }
+        }
+        if scope == ValidationScope::Complete && refine(plan, &root, used_content, used_topology)? {
+            return Ok(DependencyDecision::Retry);
+        }
+        return scope.verified(&plan.spec, receipt, evidence);
+    }
+    if scope == ValidationScope::Early {
+        return Ok(DependencyDecision::EarlyArtifact { approved: false });
+    }
+    let (members, tree) = capture.prepare_trees(native)?;
+    extend_discovered_inputs(plan, members, tree)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn semantic_runtime_identity_binds_selected_bytes_and_directory_topology() -> Result<()> {
+        use crate::build_runtime::{BlobRef, ContentId};
+        let entry = |bytes: &[u8]| TreeEntry::File {
+            blob: BlobRef {
+                id: ContentId::of(bytes),
+                size: bytes.len() as u64,
+            },
+            metadata: TreeMetadata::compiler_file(0o644),
+        };
+        let selected = BuildPath::new(b"/selected".to_vec())?;
+        let member = BuildPath::new(b"/member".to_vec())?;
+        let metadata = BTreeSet::from([BuildPath::new(b"/attributes".to_vec())?]);
+        let content = BTreeSet::from([selected]);
+        let topology = BTreeSet::from([member]);
+        let mut root = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([
+                (TreePath::new(b"selected".to_vec())?, entry(b"original")),
+                (TreePath::new(b"member".to_vec())?, entry(b"unused")),
+                (TreePath::new(b"attributes".to_vec())?, entry(b"old")),
+                (TreePath::new(b"unobserved".to_vec())?, entry(b"unobserved")),
+            ]),
+        };
+        let negative = ContentId::of(b"absence");
+        let key = |root: &TreeManifest, negative| {
+            runtime_evidence(root, &content, &metadata, &topology, negative, &[], None)
+        };
+        let before = key(&root, negative)?;
+        root.entries.insert(
+            TreePath::new(b"member".to_vec())?,
+            entry(b"new unused bytes"),
+        );
+        root.entries
+            .insert(TreePath::new(b"unobserved".to_vec())?, entry(b"different"));
+        root.entries
+            .insert(TreePath::new(b"attributes".to_vec())?, entry(b"new"));
+        assert_eq!(before, key(&root, negative)?);
+        root.entries
+            .insert(TreePath::new(b"attributes".to_vec())?, entry(b"longer"));
+        assert_ne!(before, key(&root, negative)?);
+        root.entries
+            .insert(TreePath::new(b"attributes".to_vec())?, entry(b"old"));
+        let additional = TreePath::new(b"new-name".to_vec())?;
+        root.entries.insert(additional.clone(), entry(b""));
+        assert_ne!(before, key(&root, negative)?);
+        root.entries.remove(&additional);
+        assert_ne!(before, key(&root, ContentId::of(b"new absence"))?);
+        root.entries.insert(
+            TreePath::new(b"selected".to_vec())?,
+            entry(b"selected changed"),
+        );
+        assert_ne!(before, key(&root, negative)?);
+        Ok(())
+    }
+
+    #[test]
+    fn linker_output_parent_follows_actual_namespace_traversal() -> Result<()> {
+        let mut root = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::new(),
+        };
+        for name in [
+            b"work".as_slice(),
+            b"work/sub",
+            b"elsewhere",
+            b"elsewhere/deep",
+            b"elsewhere/out",
+            b"work/out",
+        ] {
+            root.entries.insert(
+                TreePath::new(name.to_vec())?,
+                TreeEntry::Directory(root.root),
+            );
+        }
+        root.entries.insert(
+            TreePath::new(b"work/alias".to_vec())?,
+            TreeEntry::Symlink {
+                target: b"/elsewhere/deep".to_vec(),
+                modified: root.root.modified,
+            },
+        );
+        root.validate()?;
+        let namespace = ManifestNamespace::new(&root, BTreeMap::new())?;
+        let coordinates = Coordinates(&[]);
+        for (operand, expected) in [
+            ("/work/sub/../out/probe", "/work/out/probe"),
+            ("/work/alias/../out/probe", "/elsewhere/out/probe"),
+        ] {
+            let path = output_destination(&namespace, &coordinates, Path::new(operand))?
+                .context("missing resolved output")?;
+            assert_eq!(path.as_bytes(), expected.as_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn caller_kernel_resources_are_not_snapshot_inputs() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let ordinary = directory.path().join("cgroup.controllers");
+        fs::write(&ordinary, b"ordinary project data")?;
+        assert!(!kernel_managed(directory.path())?);
+        assert!(!kernel_managed(&ordinary)?);
+        assert!(kernel_managed(Path::new("/proc"))?);
+        let alias = directory.path().join("alias");
+        std::os::unix::fs::symlink("/proc", &alias)?;
+        // The ordinary filesystem owns this link; traversal of its target
+        // is separately classified. Do not lose caller alias dependencies.
+        assert!(!kernel_managed(&alias)?);
+        Ok(())
+    }
+}

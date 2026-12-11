@@ -293,7 +293,7 @@ impl<'a> ResultPlan<'a> {
             }
             None => Ok(()),
         }
-        .context(crate::compiler::artifact_relocation::RelocationFailure)?;
+        .context(crate::compiler::artifact_relocation::RelocationFailure::Companion)?;
         let diagnostic = |file: Option<fs::File>| -> Result<Vec<u8>> {
             let mut bytes = Vec::new();
             if let Some(mut file) = file {

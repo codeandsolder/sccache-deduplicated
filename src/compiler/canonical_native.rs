@@ -17,7 +17,7 @@ use std::path::Path;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod execution;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) use execution::{ExecutionProjection, expected_preprocessing};
+pub(super) use execution::ExecutionProjection;
 
 /// GCC's C-family frontend splits at the last equals sign. Clang and
 /// GNU as split at the first. Map operands are lexical byte strings.
@@ -411,19 +411,7 @@ impl NativeSourcePaths {
     ) -> crate::dist::pkg::SourcePrefixMaps {
         use std::os::unix::ffi::OsStrExt as _;
 
-        let mut parents = marker_parents.max(if input.is_relative() {
-            parent_depth(input)
-        } else {
-            0
-        });
-        // The syscall observer can retain a lexical ../ traversal or return
-        // a resolved descriptor path. Include actual relative linemarkers
-        // as well, so descriptor-relative header reads are not missed.
-        for path in observations.files.iter().chain(&observations.directories) {
-            if let Ok(relative) = path.strip_prefix(cwd) {
-                parents = parents.max(parent_depth(relative));
-            }
-        }
+        let parents = Self::relative_parent_count(cwd, input, observations, marker_parents);
         // Never translate the entire machine filesystem. The actual
         // compiler's Cargo prefix maps take precedence over these relative
         // coordinates when the two overlap.
@@ -445,6 +433,29 @@ impl NativeSourcePaths {
         // Last matching map wins; the most specific root must win.
         maps.reverse();
         maps
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn relative_parent_count(
+        cwd: &Path,
+        input: &Path,
+        observations: &super::discovery::DiscoveryPaths,
+        marker_parents: usize,
+    ) -> usize {
+        let mut parents = marker_parents.max(if input.is_relative() {
+            parent_depth(input)
+        } else {
+            0
+        });
+        // The syscall observer can retain a lexical ../ traversal or return
+        // a resolved descriptor path. Include actual relative linemarkers
+        // as well, so descriptor-relative header reads are not missed.
+        for path in observations.files.iter().chain(&observations.directories) {
+            if let Ok(relative) = path.strip_prefix(cwd) {
+                parents = parents.max(parent_depth(relative));
+            }
+        }
+        parents
     }
 
     pub(super) fn compiler_options(&self) -> impl Iterator<Item = OsString> + '_ {
@@ -662,7 +673,7 @@ fn cmake_probe_root(cwd: &Path) -> Option<&Path> {
 
 /// Never turn the root filesystem or toolchain/system namespaces into a
 /// project coordinate. The same test applies to declared and inferred roots.
-fn project_coordinate(path: &Path) -> bool {
+pub(super) fn project_coordinate(path: &Path) -> bool {
     path.is_absolute()
         && path.parent().is_some()
         && ![

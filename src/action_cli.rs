@@ -237,6 +237,7 @@ fn prepare(
     inputs.push(root);
     let spec = ExecutionSpec {
         late_link: None,
+        runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
         early_outputs: BTreeSet::new(),
         compiler_result: None,
@@ -267,7 +268,7 @@ fn prepare(
     let receipt = validate_delivery(base, declaration.receipt, &destinations, &physical_inputs)?;
     Ok((
         ActionSubmission {
-            link_resolver: None,
+            dependency_resolver: None,
             spec,
             mode: ActionMode::Reuse,
             inputs,

@@ -234,6 +234,7 @@ pub struct ParsedArguments {
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 #[derive(Debug, Clone, Default)]
 struct RustDelivery {
+    dep_info: Option<PathBuf>,
     discovery: Vec<u8>,
     success: Vec<u8>,
 }
@@ -243,6 +244,12 @@ struct RustDelivery {
 pub struct RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     incremental: bool,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    result_policy: super::packaging::RustResultPolicy,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    standalone_source_projection: bool,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    projected_dependency_dirs: BTreeSet<PathBuf>,
     stdin: Option<Arc<[u8]>>,
     exact_outputs: bool,
     /// The path to the rustc executable, not the rustup proxy.
@@ -1432,6 +1439,8 @@ fn native_normalizes_cwd(arguments: &[Argument<ArgData>]) -> bool {
 }
 
 const NATIVE_REMAPPED_CWD: &str = "/sccache/cwd";
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+const STANDALONE_SOURCE_ROOT: &str = "/__sccache/native/rust-source";
 
 // Coverage filenames are report identities, not merely reproducibility
 // metadata. Unlike ordinary codegen they must retain the source namespace.
@@ -1864,7 +1873,13 @@ fn omit_dep_info_target(arguments: &[Argument<ArgData>]) -> bool {
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 impl RustDelivery {
     fn new(parsed: &ParsedArguments, outputs: &[String], artifacts: bool) -> Result<Self> {
-        let mut delivery = Self::default();
+        let mut delivery = Self {
+            dep_info: parsed
+                .dep_info
+                .as_ref()
+                .map(|name| parsed.output_dir.join(name)),
+            ..Self::default()
+        };
         if !artifacts {
             return Ok(delivery);
         }
@@ -3961,11 +3976,12 @@ where
         if needs_native_libraries && !discover_native_libraries {
             // Older stable compilers cannot report expanded native link directives.
             // Do not admit a result under an incomplete archive identity.
-            anyhow::ensure!(
-                !native_discovery,
-                "native Rust archive discovery requires unstable compiler options"
-            );
-            eligibility.reject("native Rust archive discovery requires unstable compiler options");
+            // Native execution can discover this closure from actual rustc
+            // archive selection, even when expansion is unavailable.
+            if !native_discovery {
+                eligibility
+                    .reject("native Rust archive discovery requires unstable compiler options");
+            }
         }
         let link_names = (binary_dependencies
             && self.parsed_args.emit.contains("link")
@@ -5338,11 +5354,69 @@ where
                 true,
             )
         });
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let standalone_source_projection = native_discovery
+            && canonical_paths.is_none()
+            && self
+                .parsed_args
+                .emit
+                .iter()
+                .any(|kind| !matches!(kind.as_str(), "metadata" | "dep-info"))
+            && !opaque
+            && !custom_backend
+            && !is_clippy_driver(&self.executable)
+            && self.stdin.is_none()
+            && !self.parsed_args.exact_outputs
+            && self.parsed_args.link_mode == RustLinkMode::None
+            && !native_coverage_enabled(&arguments)
+            && native_normalizes_cwd(&arguments)
+            && !operands::requires_physical_layout(&arguments)
+            && operands::standalone_source_projection(
+                &cwd,
+                &arguments,
+                source_files.iter().chain(&observed_dirs),
+            );
         Ok(HashResult {
             key,
             compilation: Box::new(RustCompilation {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                standalone_source_projection,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                result_policy: super::packaging::RustResultPolicy::new(
+                    // A no-codegen query cannot prove the external closure
+                    // of assembly or a backend that selects native files.
+                    self.parsed_args
+                        .emit
+                        .iter()
+                        .any(|kind| !matches!(kind.as_str(), "metadata" | "dep-info"))
+                        || opaque
+                        || custom_backend,
+                    !self.parsed_args.exact_outputs,
+                    !needs_native_libraries
+                        && archive_requests.is_empty()
+                        && !custom_backend
+                        && self.parsed_args.link_mode != RustLinkMode::Whole,
+                ),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                projected_dependency_dirs: if binary_dependencies
+                    && !opaque
+                    && !needs_native_libraries
+                    && archive_requests.is_empty()
+                    && !self.parsed_args.exact_outputs
+                    && self.parsed_args.link_mode != RustLinkMode::Whole
+                    && !is_clippy_driver(&self.executable)
+                {
+                    compiler_projected_dependency_dirs(
+                        &self.parsed_args,
+                        &cwd,
+                        &observed_dirs,
+                        &source_files,
+                    )
+                } else {
+                    BTreeSet::new()
+                },
                 stdin: self.stdin.clone(),
                 exact_outputs: self.parsed_args.exact_outputs,
                 executable: self.executable.clone(),
@@ -5474,6 +5548,16 @@ fn exact_rust_scratch_directories<'a>(
 
 impl Compilation for RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_exact_replay(&self) -> Option<(Box<dyn Compilation>, Option<ContentId>)> {
+        if !self.standalone_source_projection {
+            return None;
+        }
+        let mut replay = self.clone();
+        replay.standalone_source_projection = false;
+        Some((Box::new(replay), None))
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_rust_incremental(&self) -> bool {
         self.incremental
     }
@@ -5504,6 +5588,15 @@ impl Compilation for RustCompilation {
         if let Some(canonical) = &self.canonical_paths {
             canonical.add_to_transformer(path_transformer);
         }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if self.standalone_source_projection {
+            path_transformer
+                .add_source_projection_mapping(self.cwd.clone(), STANDALONE_SOURCE_ROOT);
+            let resolved = self.cwd.canonicalize()?;
+            if resolved != self.cwd {
+                path_transformer.add_source_projection_mapping(resolved, STANDALONE_SOURCE_ROOT);
+            }
+        }
         let mut arguments = self.native_arguments(path_transformer)?;
         let env_vars = self.native_environment(path_transformer)?;
         self.append_native_remaps(path_transformer, &mut arguments)?;
@@ -5522,6 +5615,11 @@ impl Compilation for RustCompilation {
                 .as_dist_abs(&self.cwd)
                 .context("Rust compiler cwd has no worker mapping")?,
         })
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_caller_outputs(&self) -> Vec<PathBuf> {
+        self.delivery.dep_info.iter().cloned().collect()
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -5558,17 +5656,13 @@ impl Compilation for RustCompilation {
         self: Box<Self>,
         path_transformer: dist::PathTransformer,
     ) -> Result<NativePackaging> {
-        use super::packaging::RustResultPolicy;
         self.validate_toolchain()?;
-        let policy = if self.exact_outputs {
-            RustResultPolicy::Exact
-        } else {
-            RustResultPolicy::Semantic
-        };
+        let policy = self.result_policy;
         let Self {
             inputs,
             generated_files,
             crate_link_paths,
+            projected_dependency_dirs,
             clippy_policy_dirs,
             observed_dirs,
             sysroot,
@@ -5621,6 +5715,7 @@ impl Compilation for RustCompilation {
             });
         let inputs_packager = RustInputsPackager {
             input_dirs,
+            projected_dependency_dirs,
 
             inputs,
             codegen_only,
@@ -5674,6 +5769,42 @@ impl RustCompilation {
         );
         Ok(())
     }
+}
+
+/// The actual binary-dependency query selects crate inputs before
+/// codegen. Only exclusive typed crate-search directories qualify for
+/// that projection; opaque compiler extensions and any independent
+/// directory consumer retain the ordinary runtime namespace contract.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn compiler_projected_dependency_dirs(
+    parsed: &ParsedArguments,
+    cwd: &Path,
+    observed_dirs: &BTreeSet<PathBuf>,
+    sources: &[PathBuf],
+) -> BTreeSet<PathBuf> {
+    let output = cwd.join(&parsed.output_dir);
+    let independent = parsed
+        .static_link_paths
+        .iter()
+        .chain(observed_dirs)
+        .map(|path| cwd.join(path))
+        .chain([cwd.to_owned(), output])
+        .chain(sources.iter().filter(|path| path.is_dir()).cloned())
+        .filter_map(|path| path.canonicalize().ok())
+        .collect::<BTreeSet<_>>();
+    parsed
+        .arguments
+        .iter()
+        .filter_map(|argument| match argument.get_data() {
+            Some(LinkPath(ArgLinkPath { kind, path }))
+                if matches!(kind.as_str(), "dependency" | "crate") =>
+            {
+                cwd.join(path).canonicalize().ok()
+            }
+            _ => None,
+        })
+        .filter(|path| path.is_dir() && !independent.contains(path))
+        .collect()
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -5739,6 +5870,7 @@ fn rust_input_directories(
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) struct RustInputsPackager {
     input_dirs: Vec<PathBuf>,
+    projected_dependency_dirs: BTreeSet<PathBuf>,
 
     inputs: Vec<PathBuf>,
     codegen_only: std::collections::BTreeSet<PathBuf>,
@@ -5789,6 +5921,7 @@ inputs = ["wayland.xml"]
     assert!(inputs.contains(&protocol));
 
     let packager = RustInputsPackager {
+        projected_dependency_dirs: BTreeSet::new(),
         codegen_only: std::collections::BTreeSet::new(),
         link_metadata: std::collections::BTreeSet::new(),
         link_archives: std::collections::BTreeSet::new(),
@@ -5841,6 +5974,7 @@ fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result
         let mut transformer = dist::PathTransformer::new();
         transformer.add_root_mapping(policy.clone(), "/clippy-config");
         let packager = RustInputsPackager {
+            projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
             link_archives: std::collections::BTreeSet::new(),
@@ -6086,6 +6220,7 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     let mut transformer = dist::PathTransformer::new();
     transformer.add_root_mapping(source, "/work");
     let packager = RustInputsPackager {
+        projected_dependency_dirs: BTreeSet::new(),
         codegen_only: std::collections::BTreeSet::new(),
         link_metadata: std::collections::BTreeSet::new(),
         link_archives: std::collections::BTreeSet::new(),
@@ -6153,6 +6288,7 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         transformer.add_root_mapping(source.clone(), "/build");
         transformer.add_root_mapping(generated, "/intermediate");
         let packager = RustInputsPackager {
+            projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
             link_archives: std::collections::BTreeSet::new(),
@@ -6226,6 +6362,7 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
     let capture = || -> Result<_> {
         let transformer = dist::PathTransformer::new();
         let packager = RustInputsPackager {
+            projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
             link_archives: std::collections::BTreeSet::new(),
@@ -6271,6 +6408,7 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
     let inputs = vec![source.clone(), alias, transitive.clone()];
     let capture = || -> Result<_> {
         let packager = RustInputsPackager {
+            projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
             link_archives: std::collections::BTreeSet::new(),
@@ -6314,6 +6452,7 @@ impl RustInputsPackager {
             generated_files,
             path_transformer,
             input_dirs,
+            projected_dependency_dirs,
             ..
         } = self;
         let mut plan = pkg::CompilerInputs::new(path_transformer);
@@ -6358,6 +6497,9 @@ impl RustInputsPackager {
         }
         for directory in input_dirs {
             plan.directory(&directory)?;
+        }
+        for directory in projected_dependency_dirs {
+            plan.compiler_projected_directory(&directory)?;
         }
         Ok(plan)
     }
@@ -10003,6 +10145,12 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             let compilation = RustCompilation {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: false,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                standalone_source_projection: false,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                projected_dependency_dirs: BTreeSet::new(),
                 stdin: None,
                 exact_outputs: false,
                 #[cfg(feature = "dist-client")]
@@ -10298,6 +10446,12 @@ const _: () = {{
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            standalone_source_projection: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            projected_dependency_dirs: BTreeSet::new(),
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
@@ -10585,6 +10739,12 @@ const _: () = {{
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            standalone_source_projection: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            projected_dependency_dirs: BTreeSet::new(),
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
@@ -10673,6 +10833,12 @@ const _: () = {{
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            standalone_source_projection: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            projected_dependency_dirs: BTreeSet::new(),
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]

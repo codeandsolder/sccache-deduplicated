@@ -62,6 +62,7 @@ fn observed_and_executed_commands_agree_on_native_byte_inputs() -> Result<()> {
         cwd: spec.cwd.clone(),
         environment: spec.environment.clone(),
         responses: BTreeMap::new(),
+        snapshots: BTreeMap::new(),
         existing_paths: BTreeMap::new(),
     };
     let direct = |spec: &CommandSpec| {
@@ -313,5 +314,89 @@ fn compiler_failure_is_distinct_from_sandbox_failure() -> Result<()> {
     ] {
         assert!(verify_status(invalid, failure).is_err());
     }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires installed Bubblewrap, ptrace and enabled Linux user namespaces"]
+fn observes_worker_namespace_lookup_outcomes_and_directory_entries() -> Result<()> {
+    use crate::{
+        discovery::runtime::{filter_file, observe_command},
+        runtime_receipt::{LookupKind, LookupOutcome, RuntimeObservation},
+    };
+    use std::{io::Seek, os::unix::fs::PermissionsExt, process::Stdio};
+    let (root, output, plan) = isolated_fixture()?;
+    let missing_interpreter = root.path().join("workspace/script");
+    fs::write(&missing_interpreter, b"#!/workspace/interpreter\nexit 0\n")?;
+    fs::set_permissions(&missing_interpreter, fs::Permissions::from_mode(0o755))?;
+    let invocation = SandboxInvocation::new(
+        "/bin/sh".into(),
+        vec!["-c".into(), "test -e input && ! test -e missing && ! test -e input/child && /usr/bin/ls -a . >/dev/null && /usr/bin/cat input >/out/result && echo scratch >/tmp/transient && mv /tmp/transient /tmp/renamed && ! /workspace/missing-command && ! /workspace/script".into()],
+        Path::new("/workspace"),
+        [("PATH".into(), "/usr/bin:/bin".into())],
+        0o077,
+    )?;
+    let mut status = tempfile::tempfile()?;
+    let mut command = plan.observation_command(
+        Path::new("/usr/bin/bwrap"),
+        &invocation,
+        status.try_clone()?,
+        filter_file(output.path())?,
+    )?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    let control = control();
+    let session = crate::discovery::runtime::ObservationSession::new(8 << 20)?;
+    let exit = observe_command(command, &session, &mut || control.check())?;
+    let receipt = session.finish()?;
+    status.rewind()?;
+    verify_status(status, exit)?;
+    assert!(exit.success());
+    let lookup = |path: &[u8], expected: Option<i32>| {
+        receipt.observations.iter().any(|entry| matches!(entry, RuntimeObservation::Lookup { path: actual, outcome, .. } if actual.as_bytes() == path && match (outcome, expected) {
+            (LookupOutcome::Success { .. }, None) => true,
+            (LookupOutcome::Error(error), Some(expected)) => *error == expected,
+            _ => false,
+        }))
+    };
+    assert!(lookup(b"/workspace/input", None));
+    assert!(lookup(b"/workspace/missing", Some(libc::ENOENT)));
+    assert!(lookup(b"/workspace/input/child", Some(libc::ENOTDIR)));
+    assert!(lookup(b"/workspace/missing-command", Some(libc::ENOENT)));
+    assert!(receipt.observations.iter().any(|entry| matches!(entry,
+        RuntimeObservation::Lookup { path, kind: LookupKind::Execute { missing_interpreters, .. }, outcome: LookupOutcome::Error(libc::ENOENT), .. }
+        if path.as_bytes() == b"/workspace/script" && missing_interpreters.len() == 1
+            && missing_interpreters[0].as_bytes() == b"/workspace/interpreter"
+    )));
+    assert!(lookup(b"/tmp/transient", None));
+    assert!(receipt.observations.iter().any(|entry| matches!(entry, RuntimeObservation::Directory {path, entries, ..} if path.as_bytes() == b"/workspace" && entries.iter().any(|entry| entry.name == b"input"))));
+    assert!(receipt.observations.iter().any(|entry| matches!(entry, RuntimeObservation::Directory {path, end: true, ..} if path.as_bytes() == b"/workspace")));
+    assert!(receipt.observations.iter().any(|entry| matches!(entry, RuntimeObservation::Executed {path, interpreter: Some(_), ..} if path.as_bytes() == b"/bin/sh")));
+    assert!(receipt.observations.iter().any(|entry| matches!(entry, RuntimeObservation::Executed {path, ..} if path.as_bytes() == b"/usr/bin/cat")));
+    assert!(receipt.observations.iter().any(|entry| matches!(entry, RuntimeObservation::Mutation {path, target: Some(target), outcome: LookupOutcome::Success {..}, ..} if path.as_bytes() == b"/tmp/transient" && target.as_bytes() == b"/tmp/renamed")));
+    assert!(!receipt.observations.iter().any(|entry| {
+        match entry {
+            RuntimeObservation::AnonymousFile { .. } => false,
+            RuntimeObservation::Lookup { path, .. }
+            | RuntimeObservation::Directory { path, .. }
+            | RuntimeObservation::DirectoryExtent { path, .. }
+            | RuntimeObservation::Executed { path, .. }
+            | RuntimeObservation::Mutation { path, .. } => {
+                path.as_bytes()
+                    .starts_with(root.path().as_os_str().as_bytes())
+                    || path
+                        .as_bytes()
+                        .starts_with(output.path().as_os_str().as_bytes())
+            }
+        }
+    }));
+    assert_eq!(fs::read(output.path().join("result"))?, b"original");
     Ok(())
 }

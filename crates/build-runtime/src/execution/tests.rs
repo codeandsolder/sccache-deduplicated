@@ -211,6 +211,7 @@ fn shell_output_fixture(
 ) -> Result<(ExecutionSpec, ExecutionPolicy)> {
     let spec = ExecutionSpec {
         late_link: None,
+        runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
@@ -264,6 +265,70 @@ fn read_shell_output(
         .open_blob(manifest.outputs["object"].test_file_blob().id)?
         .read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
+fn composed_caller_hardlinks_retain_worker_inode_and_write_propagation() -> Result<()> {
+    use crate::{MappedMetadata, MappedTree};
+    let directory = tempfile::tempdir()?;
+    let store = NativeStore::open(&directory.path().join("store"))?;
+    let shell = shell_root(&store)?;
+    let source = directory.path().join("source");
+    let alias = directory.path().join("alias");
+    let independent = directory.path().join("independent");
+    fs::write(&source, b"initial\n")?;
+    fs::hard_link(&source, &alias)?;
+    fs::write(&independent, b"initial\n")?;
+    let capture = |files: &[(&[u8], &Path)]| -> Result<_> {
+        let mut mapping = MappedTree::new(metadata(0o755));
+        for (logical, physical) in files {
+            mapping.add_file(
+                TreePath::new(logical.to_vec())?,
+                physical.to_path_buf(),
+                MappedMetadata::Normalize(metadata(0o755).modified),
+            )?;
+        }
+        mapping.prepare()
+    };
+    let first = capture(&[(b"src/source", &source), (b"src/independent", &independent)])?;
+    let second = capture(&[(b"src/alias", &alias)])?;
+    let first_lease = first.import(&store)?;
+    let second_lease = second.import(&store)?;
+    let mut recipe = TreeRecipe::union(metadata(0o755), [first.id(), second.id()]);
+    recipe.capture_hardlinks([&first, &second])?;
+    recipe.layers.insert(
+        0,
+        crate::TreeLayer {
+            tree: shell,
+            kind: crate::TreeLayerKind::Immutable,
+            source: None,
+            destination: None,
+        },
+    );
+    let (mut spec, policy) = shell_output_fixture(
+        directory.path(),
+        shell,
+        ContentId::of(b"cross-layer inode test"),
+        br#"test source -ef alias || exit 3
+test ! source -ef independent || exit 4
+printf 'changed\n' > source
+IFS= read -r value < alias
+IFS= read -r unchanged < independent
+printf '%s:%s' "$value" "$unchanged" > /out/nested/object"#,
+    )?;
+    spec.root = ExecutionRoot {
+        id: store.lease_recipe(&recipe)?.id(),
+        recipe,
+    };
+    spec.scratch.insert(BuildPath::new(b"/src".to_vec())?);
+    assert_eq!(
+        read_shell_output(&spec, &store, &policy)?,
+        b"changed:initial"
+    );
+    assert_eq!(fs::read(&source)?, b"initial\n");
+    drop((first_lease, second_lease));
+    Ok(())
 }
 
 #[test]
@@ -464,7 +529,10 @@ printf '%s:%s' "$left" "$right" > /out/nested/object"#,
     assert_eq!(read_shell_output(&spec, &store, &policy)?, b"old:old");
     spec.mounts = changed_trees;
     let inputs = acquire_execution_inputs(&spec, &store)?;
-    let build = PreparedBuild::prepare(&spec, &store, directory.path(), &inputs, &mut || Ok(()))?;
+    let build =
+        PreparedBuild::prepare(&spec, &store, directory.path(), &inputs, None, &mut || {
+            Ok(())
+        })?;
     // The short original invocation permits both five-file overlays. The
     // actual linker argv leaves room for only six, not ten. A continuation
     // must keep its live writable mounts while changing immutable views.
@@ -482,13 +550,21 @@ printf '%s:%s:%s:%s:%s' "$left" "$right" "$stable_left" "$stable_right" "$live""
         root.writable_path(Path::new("out/nested"))?.join("live"),
         b"codegen\n",
     )?;
+    let status = tempfile::tempfile_in(directory.path())?;
     let execution = LinkExecution {
+        namespace: link_probe::LinkNamespace::new(&status),
         build: &build,
         store: &store,
         late: std::cell::RefCell::default(),
         policy: &policy,
         deadline: Instant::now() + policy.timeout,
         diagnostic_limit: 1024,
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        observation: None,
     };
     let reply = execution.run(&command, &mut || Ok(()))?;
     assert_eq!(reply.status, LinkExit::Code(0));
@@ -501,7 +577,7 @@ printf '%s:%s:%s:%s:%s' "$left" "$right" "$stable_left" "$stable_right" "$live""
 fn distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let store = NativeStore::open(&temporary.path().join("store"))?;
-    let toolchain = shell_root(&store)?;
+    let toolchain = shell_root_with_tools(&store, &["/bin/sh", "/usr/bin/stat"])?;
     let mut manifest = store
         .lookup_tree(toolchain)?
         .context("test shell tree missing")?
@@ -566,6 +642,44 @@ fn distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays() -> R
             .cloned_files,
         0
     );
+    drop(view);
+
+    verify_observed_mount_identity(&mut spec, &store, &policy)
+}
+
+fn verify_observed_mount_identity(
+    spec: &mut ExecutionSpec,
+    store: &NativeStore,
+    policy: &ExecutionPolicy,
+) -> Result<()> {
+    // A real compiler may compare devices to select an input. Warm and
+    // cold resident views must expose the same mount topology to an observed
+    // action, including its linker continuation.
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    spec.command.arguments[1] = br#"set -e
+source=$(/usr/bin/stat -c %d /src/source)
+header=$(/usr/bin/stat -c %d /src/header-000)
+test -n "$source" && test "$source" = "$header""#
+        .to_vec();
+    let inputs = acquire_execution_inputs(spec, store)?;
+    let build =
+        PreparedBuild::prepare(spec, store, &policy.scratch, &inputs, None, &mut || Ok(()))?;
+    let (continuation, _views) =
+        build.continuation_plan(store, &policy.scratch, &build.invocation, None, &mut || {
+            Ok(())
+        })?;
+    for plan in [&build.plan, &continuation] {
+        let result = run_child(
+            plan,
+            Stdio::null(),
+            &build.invocation,
+            policy,
+            Instant::now() + policy.timeout,
+            &mut || Ok(()),
+            None,
+        )?;
+        assert!(result.status.success(), "observed input devices differ");
+    }
     Ok(())
 }
 
@@ -591,6 +705,7 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
     let platform = ContentId::of(b"test platform");
     let mut spec = ExecutionSpec {
         late_link: None,
+        runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
@@ -820,6 +935,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
     };
     let spec = ExecutionSpec {
         late_link: None,
+        runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
@@ -882,6 +998,7 @@ fn generated_identity_spec() -> Result<ExecutionSpec> {
     use crate::{CompilerResultIdentity, OutputKind};
     Ok(ExecutionSpec {
         late_link: None,
+        runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: Some(CompilerResultIdentity {
@@ -1662,6 +1779,7 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
     let stage = store.publish_tree(tree, staged)?;
     let mut recipe = codegen.root.recipe.clone();
     recipe.layers.push(TreeLayer {
+        kind: crate::TreeLayerKind::Immutable,
         tree: stage,
         source: None,
         destination: Some(TreePath::new(b"out".to_vec())?),
@@ -2472,30 +2590,111 @@ async fn incremental_clippy_replays_only_current_diagnostics() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires Linux Bubblewrap and ldd"]
-#[expect(
-    clippy::too_many_lines,
-    reason = "exercise the complete live compiler and linker lifecycle in one isolated execution"
-)]
-fn live_linker_preserves_codegen_and_post_link_processing() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = NativeStore::open(&dir.path().join("store"))?;
-    let root = shell_root_with_tools(
-        &store,
-        &[
-            "/bin/sh",
-            "/usr/bin/mkdir",
-            "/usr/bin/mkfifo",
-            "/usr/bin/cat",
-        ],
-    )?;
-    let (mut spec, policy) = shell_output_fixture(
-        dir.path(),
-        root,
-        ContentId::of(b"live-link"),
-        br#"set -eu
+fn assert_live_link_probes(
+    execution: &LinkExecution<'_>,
+    check: &mut Checkpoint<'_>,
+) -> Result<()> {
+    use crate::{
+        runtime_receipt::ObservedPath,
+        wire::{LinkProbe, LinkProbeKind, LinkProbeOutcome},
+    };
+    let query = |path: &[u8], kind| -> Result<_> {
+        Ok(LinkProbe {
+            path: ObservedPath::new(path.to_vec())?,
+            kind,
+        })
+    };
+    let mut expected = BTreeMap::new();
+    for (path, resolved, contents) in [
+        (
+            b"/tmp/outer".as_slice(),
+            b"/tmp/outer".as_slice(),
+            b"@\"/tmp/inner with space\"\n".as_slice(),
+        ),
+        (
+            b"/tmp/alias",
+            b"/tmp/inner with space",
+            b"argument with spaces\n",
+        ),
+        (
+            b"/tmp/subdir/../alias",
+            b"/tmp/inner with space",
+            b"argument with spaces\n",
+        ),
+    ] {
+        expected.insert(
+            query(path, LinkProbeKind::Contents)?,
+            LinkProbeOutcome::Present(crate::wire::LinkResponseSnapshot {
+                resolved: BuildPath::new(resolved.to_vec())?,
+                modified_input: false,
+                bytes: Some(contents.to_vec()),
+            }),
+        );
+    }
+    expected.insert(
+        query(b"/tmp/alias", LinkProbeKind::RegularFile)?,
+        LinkProbeOutcome::Present(crate::wire::LinkResponseSnapshot {
+            resolved: BuildPath::new(b"/tmp/inner with space".to_vec())?,
+            modified_input: false,
+            bytes: None,
+        }),
+    );
+    for absent in [b"/tmp/missing".as_slice(), b"/tmp/outside"] {
+        expected.insert(
+            query(absent, LinkProbeKind::Contents)?,
+            LinkProbeOutcome::Missing,
+        );
+    }
+    for shadowed in [
+        b"/tmp/subdir/absent".as_slice(),
+        b"/tmp/generated/not-a-directory",
+    ] {
+        expected.insert(
+            query(shadowed, LinkProbeKind::Contents)?,
+            if execution.build.observed {
+                LinkProbeOutcome::Shadowed
+            } else {
+                LinkProbeOutcome::Missing
+            },
+        );
+    }
+    for kind in [LinkProbeKind::RegularFile, LinkProbeKind::Contents] {
+        expected.insert(
+            query(b"/tmp/not-regular", kind)?,
+            if execution.build.observed {
+                LinkProbeOutcome::Shadowed
+            } else {
+                LinkProbeOutcome::Missing
+            },
+        );
+    }
+    assert_eq!(
+        execution.snapshot_link_paths(&expected.keys().cloned().collect(), check)?,
+        expected
+    );
+    // Each answer fits independently, but the complete metadata batch must
+    // be bounded before it is sent to the origin.
+    let oversized = (0..256)
+        .map(|index| {
+            query(
+                format!("/tmp/absent-{index}").as_bytes(),
+                LinkProbeKind::RegularFile,
+            )
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    assert!(execution.snapshot_link_paths(&oversized, check).is_err());
+    Ok(())
+}
+
+fn live_link_script(after: &[u8]) -> Vec<u8> {
+    let mut script = br#"set -eu
 printf 'codegen\n' > /tmp/generated
+printf '@"/tmp/inner with space"\n' > /tmp/outer
+printf 'argument with spaces\n' > '/tmp/inner with space'
+/usr/bin/ln -s '/tmp/inner with space' /tmp/alias
+/usr/bin/mkdir /tmp/subdir
+/usr/bin/ln -s /etc/passwd /tmp/outside
+/usr/bin/mkfifo /tmp/not-regular
 /usr/bin/mkdir /other/invocation-0
 cd /other/invocation-0
 printf '2\0/tmp/generated\0/out/nested/object\0' > argv
@@ -2513,22 +2712,26 @@ exec 3>&-
 /usr/bin/cat stderr >&2
 test "$kind" = exit
 test "$status" = 0
-test -f /out/nested/late.a
-test ! -e /src/late.a
-printf 'post-link\n' >> /out/nested/object
-"#,
-    )?;
-    let control = BuildPath::new(b"/other".to_vec())?;
-    spec.scratch.insert(control.clone());
-    spec.outputs.insert(
-        "generated".into(),
-        OutputSpec {
-            path: BuildPath::new(b"/out/nested".to_vec())?,
-            required: true,
-            kind: OutputKind::GeneratedFiles,
-        },
-    );
-    let inputs = acquire_execution_inputs(&spec, &store)?;
+"#
+    .to_vec();
+    script.extend_from_slice(after);
+    script
+}
+
+const LIVE_LINK_TOOLS: &[&str] = &[
+    "/bin/sh",
+    "/usr/bin/mkdir",
+    "/usr/bin/mkfifo",
+    "/usr/bin/cat",
+    "/usr/bin/ln",
+    "/usr/bin/rm",
+];
+
+fn live_link_extension(
+    store: &NativeStore,
+    root: crate::TreeId,
+    inputs: &[Arc<TreeLease>],
+) -> Result<(ExecutionRoot, Vec<Arc<TreeLease>>)> {
     let immutable = store.stage(&b"immutable\n"[..])?;
     let writable = store.stage(&b"writable\n"[..])?;
     let mut entries = BTreeMap::new();
@@ -2553,18 +2756,51 @@ printf 'post-link\n' >> /out/nested/object
         vec![immutable, writable],
     )?;
     let late_lease = Arc::new(store.lookup_tree(late)?.context("missing late tree")?);
-    let mut extended_inputs = inputs.clone();
+    let mut extended_inputs = inputs.to_vec();
     extended_inputs.push(late_lease);
     let recipe = TreeRecipe::union(metadata(0o755), [root, late]);
     let extended_root = ExecutionRoot {
         id: store.lease_recipe(&recipe)?.id(),
         recipe,
     };
+    Ok((extended_root, extended_inputs))
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
+fn live_linker_preserves_codegen_and_post_link_processing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let root = shell_root_with_tools(&store, LIVE_LINK_TOOLS)?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        root,
+        ContentId::of(b"live-link"),
+        &live_link_script(
+            br"test -f /out/nested/late.a
+test ! -e /src/late.a
+printf 'post-link\n' >> /out/nested/object
+",
+        ),
+    )?;
+    let control = BuildPath::new(b"/other".to_vec())?;
+    spec.scratch.insert(control.clone());
+    spec.outputs.insert(
+        "generated".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/nested".to_vec())?,
+            required: true,
+            kind: OutputKind::GeneratedFiles,
+        },
+    );
+    let inputs = acquire_execution_inputs(&spec, &store)?;
+    let (extended_root, extended_inputs) = live_link_extension(&store, root, &inputs)?;
     let mut count = 0;
     let mut resolve = |request: &LinkRequest,
                        execution: &LinkExecution<'_>,
                        check: &mut Checkpoint<'_>| {
         count += 1;
+        assert_live_link_probes(execution, check)?;
         assert_eq!(
             request.arguments,
             [b"/tmp/generated".to_vec(), b"/out/nested/object".to_vec()]
@@ -2622,6 +2858,842 @@ printf 'post-link\n' >> /out/nested/object
             .open_blob(diagnostic.context("missing linker diagnostic")?.id)?
             .read_to_end(&mut actual)?;
         assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn live_link_mutable_inputs(store: &NativeStore, root: crate::TreeId) -> Result<ExecutionRoot> {
+    let blob = store.stage(&b"old.o\n"[..])?;
+    let mut entries = BTreeMap::new();
+    let original = TreePath::new(b"out/nested/replace.rsp".to_vec())?;
+    for name in [
+        original.clone(),
+        TreePath::new(b"out/nested/unchanged.rsp".to_vec())?,
+        TreePath::new(b"out/nested/deleted.rsp".to_vec())?,
+    ] {
+        add_parents(&mut entries, name.as_bytes())?;
+        entries.insert(
+            name,
+            TreeEntry::File {
+                blob: blob.reference(),
+                metadata: metadata(0o644),
+            },
+        );
+    }
+    entries.insert(
+        TreePath::new(b"out/nested/replace_alias.rsp".to_vec())?,
+        TreeEntry::Hardlink(original),
+    );
+    let tree = store.publish_tree(
+        &TreeManifest {
+            root: metadata(0o755),
+            entries,
+        },
+        vec![blob],
+    )?;
+    let recipe = TreeRecipe::union(metadata(0o755), [root, tree]);
+    Ok(ExecutionRoot {
+        id: store.lease_recipe(&recipe)?.id(),
+        recipe,
+    })
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn assert_modified_link_probes(
+    execution: &LinkExecution<'_>,
+    check: &mut Checkpoint<'_>,
+) -> Result<()> {
+    use crate::{
+        runtime_receipt::ObservedPath,
+        wire::{LinkProbe, LinkProbeKind, LinkProbeOutcome},
+    };
+    let mut probes = BTreeSet::new();
+    let mut expected = BTreeMap::new();
+    for (name, modified, contents) in [
+        ("replace.rsp", true, b"new.o\n"),
+        ("replace_alias.rsp", true, b"new.o\n"),
+        ("unchanged.rsp", false, b"old.o\n"),
+    ] {
+        let path = ObservedPath::new(format!("/out/nested/{name}").into_bytes())?;
+        for kind in [LinkProbeKind::RegularFile, LinkProbeKind::Contents] {
+            let probe = LinkProbe {
+                path: path.clone(),
+                kind,
+            };
+            probes.insert(probe.clone());
+            expected.insert(
+                probe,
+                (
+                    modified,
+                    (kind == LinkProbeKind::Contents).then(|| contents.to_vec()),
+                ),
+            );
+        }
+    }
+    for kind in [LinkProbeKind::RegularFile, LinkProbeKind::Contents] {
+        probes.insert(LinkProbe {
+            path: ObservedPath::new(b"/out/nested/deleted.rsp".to_vec())?,
+            kind,
+        });
+    }
+    let snapshots = execution.snapshot_link_paths(&probes, check)?;
+    assert_eq!(snapshots.len(), expected.len() + 2);
+    for kind in [LinkProbeKind::RegularFile, LinkProbeKind::Contents] {
+        assert_eq!(
+            snapshots[&LinkProbe {
+                path: ObservedPath::new(b"/out/nested/deleted.rsp".to_vec())?,
+                kind,
+            }],
+            LinkProbeOutcome::Shadowed
+        );
+    }
+    for (probe, (modified, bytes)) in expected {
+        let snapshot = snapshots[&probe]
+            .present()
+            .context("missing admitted linker operand")?;
+        assert_eq!(snapshot.modified_input, modified, "{probe:?}");
+        assert_eq!(snapshot.bytes, bytes, "{probe:?}");
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
+fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let root = shell_root_with_tools(&store, LIVE_LINK_TOOLS)?;
+    let mut script = b"set -eu\nprintf 'new.o\\n' > /out/nested/replace.rsp\n/usr/bin/rm /out/nested/deleted.rsp\n".to_vec();
+    script.extend(live_link_script(
+        b"printf 'post-link\n' >> /out/nested/object\n",
+    ));
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        root,
+        ContentId::of(b"observed live link"),
+        &script,
+    )?;
+    spec.root = live_link_mutable_inputs(&store, root)?;
+    let control = BuildPath::new(b"/other".to_vec())?;
+    spec.scratch.insert(control.clone());
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    spec.late_link = Some(crate::wire::LinkContinuation {
+        control: control.clone(),
+        relay_arguments: spec.command.arguments.clone(),
+        max_requests: 1,
+    });
+    let inputs = acquire_execution_inputs(&spec, &store)?;
+    let mut count = 0;
+    let mut approved = false;
+    let execution = execute_observed(
+        &spec, &store, &policy, &inputs, || Ok(()), |_| {},
+        ObservationAttempt {
+            early: None,
+            approve_early: None,
+            metadata_limit: 8 << 20,
+            incremental_seed: None,
+            linker: Some(&mut LiveLinker {
+                control, metadata_limit: 4096, max_requests: 1,
+                resolve: &mut |request, execution, check| {
+                    count += 1;
+                    assert_live_link_probes(execution, check)?;
+                    assert_modified_link_probes(execution, check)?;
+                    execution.run(&CommandSpec {
+                        executable: BuildPath::new(b"/bin/sh".to_vec())?,
+                        arguments: vec![b"-c".to_vec(), b"/usr/bin/cat /tmp/alias > /out/nested/object; printf 'linked'; printf 'diagnostic' >&2".to_vec()],
+                        cwd: request.cwd.clone(),
+                        environment: request.environment.clone(),
+                        stdin: None, umask: 0o022,
+                    }, check)
+                },
+            }),
+            approve: &mut |status, receipt, _| {
+                ensure!(status.success(), "observed linker fixture failed");
+                receipt.validate()?;
+                assert!(receipt.observations.iter().any(|entry| matches!(
+                    entry,
+                    crate::runtime_receipt::RuntimeObservation::Lookup { path, outcome: crate::runtime_receipt::LookupOutcome::Success { .. }, .. }
+                    if path.as_bytes() == b"/tmp/alias"
+                )));
+                approved = true;
+                Ok(Some(ContentId::of(b"observed linker guard")))
+            },
+        },
+    )?.context("observed linker attempt not approved")?;
+    assert_eq!(count, 1);
+    assert!(approved);
+    let result = execution
+        .successful_result()
+        .context("missing observed linker output")?;
+    let mut bytes = Vec::new();
+    execution
+        .open_blob(result.outputs["object"].test_file_blob().id)?
+        .read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"argument with spaces\npost-link\n");
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
+fn observed_early_artifact_precedes_final_validation() -> Result<()> {
+    use crate::runtime_receipt::{LookupOutcome, RuntimeObservation};
+    use std::cell::{Cell, RefCell};
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let root = shell_root(&store)?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(), root, ContentId::of(b"observed early metadata"),
+        br#"set -eu
+test ! -f /src/missing
+printf 'metadata' > /out/nested/metadata.rmeta
+printf '%s\n' '{"$message_type":"artifact","emit":"metadata","artifact":"/out/nested/metadata.rmeta"}' >&2
+printf 'object' > /out/nested/object"#,
+    )?;
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    spec.outputs.insert(
+        "metadata".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/nested/metadata.rmeta".to_vec())?,
+            required: true,
+            kind: crate::OutputKind::File,
+        },
+    );
+    spec.early_outputs.insert("metadata".into());
+    let inputs = acquire_execution_inputs(&spec, &store)?;
+    for approved in [false, true] {
+        let proof = RefCell::new(None);
+        let delivered = Cell::new(false);
+        let result = execute_observed(
+            &spec, &store, &policy, &inputs, || Ok(()), |_| {},
+            ObservationAttempt {
+                incremental_seed: None,
+                metadata_limit: 8 << 20,
+                linker: None,
+                early: Some(EarlyArtifactObserver {
+                    outputs: &spec.early_outputs,
+                    ready: &mut |artifact| {
+                        assert!(approved);
+                        assert!(proof.borrow().is_some());
+                        assert_eq!(artifact.name, "metadata");
+                        delivered.set(true);
+                        Ok(())
+                    },
+                }),
+                approve_early: Some(&mut |artifact, receipt, _| {
+                    receipt.validate()?;
+                    assert!(receipt.observations.iter().any(|entry| matches!(
+                        entry, RuntimeObservation::Lookup { path, outcome: LookupOutcome::Error(libc::ENOENT), .. }
+                        if path.as_bytes() == b"/src/missing"
+                    )));
+                    assert_eq!(artifact.receipt()?.blob.id, ContentId::of(b"metadata"));
+                    assert!(proof.replace(Some(receipt)).is_none());
+                    Ok(approved)
+                }),
+                approve: &mut |status, receipt, _| {
+                    ensure!(status.success(), "observed early fixture failed");
+                    assert_eq!(delivered.get(), approved);
+                    let prefix = proof.borrow();
+                    let prefix = prefix.as_ref().context("missing early proof")?;
+                    let mut observations = receipt.observations.iter();
+                    assert!(prefix.observations.iter().all(|entry| observations.any(|actual| actual == entry)));
+                    Ok(Some(ContentId::of(b"final guard")))
+                },
+            },
+        )?.context("missing approved execution")?;
+        let manifest = result.successful_result().context("missing result")?;
+        assert_eq!(
+            manifest.outputs["metadata"].test_file_blob().id,
+            ContentId::of(b"metadata")
+        );
+        assert_eq!(
+            manifest.outputs["object"].test_file_blob().id,
+            ContentId::of(b"object")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct RuntimeFixtureCaller(bool);
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl crate::runtime_receipt::validation::CallerNamespace for RuntimeFixtureCaller {
+    fn discover(
+        &mut self,
+        path: &BuildPath,
+    ) -> Result<crate::runtime_receipt::validation::CallerEntry> {
+        use crate::runtime_receipt::{overlay::PathKind, validation::CallerEntry};
+        Ok(if self.0 && path.as_bytes() == b"/src/selected" {
+            CallerEntry::Present(PathKind::File)
+        } else {
+            CallerEntry::Absent
+        })
+    }
+
+    fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
+fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
+    use crate::runtime_receipt::{
+        namespace::ManifestNamespace,
+        validation::{Validation, reconcile},
+    };
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let id = shell_root(&store)?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        id,
+        ContentId::of(b"runtime retry"),
+        br#"if test -f selected; then IFS= read -r value < selected; else value=missing; fi; printf '%s' "$value" > /out/nested/object"#,
+    )?;
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    for attempt in 0..2 {
+        let leases = acquire_execution_inputs(&spec, &store)?;
+        let root = store.resident_recipe(
+            &spec.root,
+            &leases
+                .iter()
+                .map(|lease| (lease.id(), Arc::clone(lease)))
+                .collect(),
+            &mut || Ok(()),
+        )?;
+        let ns = ManifestNamespace::new(root.manifest(), BTreeMap::new())?;
+        let mut caller = RuntimeFixtureCaller(attempt == 0);
+        let mut decision = None;
+        let result = execute_observed(
+            &spec,
+            &store,
+            &policy,
+            &leases,
+            || Ok(()),
+            |_| {},
+            ObservationAttempt {
+                early: None,
+                approve_early: None,
+                incremental_seed: None,
+                metadata_limit: 8 << 20,
+                linker: None,
+                approve: &mut |status, receipt, _| {
+                    ensure!(status.success(), "observed fixture failed");
+                    // Report exact observations on validation failure.
+                    let validated = reconcile(
+                        &ns,
+                        &mut caller,
+                        &receipt,
+                        &std::collections::BTreeSet::new(),
+                        &std::collections::BTreeSet::new(),
+                    )
+                    .with_context(|| format!("actual receipt: {receipt:?}"))?;
+                    decision = Some(validated);
+                    Ok(matches!(validated, Validation::Verified(_))
+                        .then_some(ContentId::of(b"test guard")))
+                },
+            },
+        )?;
+        if attempt == 0 {
+            assert_eq!(decision, Some(Validation::Retry));
+            assert!(result.is_none(), "discarded attempt exposed outputs");
+            let mut manifest = root.manifest().clone();
+            let blob = store.stage(&b"selected\n"[..])?;
+            manifest.entries.insert(
+                TreePath::new(b"src/selected".to_vec())?,
+                TreeEntry::File {
+                    blob: blob.reference(),
+                    metadata: metadata(0o644),
+                },
+            );
+            let extended = store.publish_tree(&manifest, vec![blob])?;
+            spec.root = ExecutionRoot {
+                id: extended,
+                recipe: TreeRecipe::union(metadata(0o755), [extended]),
+            };
+        } else {
+            assert!(matches!(decision, Some(Validation::Verified(_))));
+            let result = result.context("approved attempt lost result")?;
+            let manifest = result
+                .successful_result()
+                .context("missing approved output")?;
+            let mut bytes = Vec::new();
+            result
+                .open_blob(manifest.outputs["object"].test_file_blob().id)?
+                .read_to_end(&mut bytes)?;
+            assert_eq!(bytes, b"selected");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
+fn concurrent_namespace_operations_preserve_observation_order() -> Result<()> {
+    use crate::runtime_receipt::{
+        namespace::ManifestNamespace,
+        validation::{Validation, reconcile},
+    };
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let id = shell_root_with_tools(
+        &store,
+        &[
+            "/bin/sh",
+            "/usr/bin/mv",
+            "/usr/bin/mkdir",
+            "/usr/bin/mkfifo",
+        ],
+    )?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        id,
+        ContentId::of(b"concurrent runtime namespace"),
+        br#"set -eu
+/usr/bin/mkdir /tmp/race
+printf 'payload' > /tmp/race/a
+(
+    i=0
+    while [ "$i" -lt 40 ]; do
+        /usr/bin/mv /tmp/race/a /tmp/race/b
+        /usr/bin/mv /tmp/race/b /tmp/race/a
+        i=$((i + 1))
+    done
+) &
+renamer=$!
+(
+    i=0
+    while [ "$i" -lt 5000 ]; do
+        test -f /tmp/race/a || :
+        test -f /tmp/race/b || :
+        i=$((i + 1))
+    done
+) &
+reader=$!
+wait "$renamer"
+wait "$reader"
+/usr/bin/mkfifo /tmp/race/pipe
+(IFS= read -r value < /tmp/race/pipe; test "$value" = "complete") &
+consumer=$!
+exec 4>/tmp/race/pipe
+/usr/bin/mv /tmp/race/pipe /tmp/race/renamed-pipe
+printf 'complete\n' >&4
+exec 4>&-
+wait "$consumer"
+printf 'complete' > /out/nested/object"#,
+    )?;
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    let leases = acquire_execution_inputs(&spec, &store)?;
+    let root = store.lookup_tree(id)?.context("missing initial tree")?;
+    let ns = ManifestNamespace::new(root.manifest(), BTreeMap::new())?;
+    let result = execute_observed(
+        &spec,
+        &store,
+        &policy,
+        &leases,
+        || Ok(()),
+        |_| {},
+        ObservationAttempt {
+            early: None,
+            approve_early: None,
+            incremental_seed: None,
+            metadata_limit: 64 << 20,
+            linker: None,
+            approve: &mut |status, receipt, _| {
+                ensure!(status.success(), "concurrent namespace fixture failed");
+                assert!(matches!(
+                    reconcile(
+                        &ns,
+                        &mut RuntimeFixtureCaller(false),
+                        &receipt,
+                        &BTreeSet::new(),
+                        &BTreeSet::new()
+                    )?,
+                    Validation::Verified(_)
+                ));
+                Ok(Some(ContentId::of(b"test guard")))
+            },
+        },
+    )?;
+    assert!(
+        result
+            .context("missing result")?
+            .successful_result()
+            .is_some()
+    );
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn descriptor_fixture(dir: &Path) -> Result<PathBuf> {
+    let source = dir.join("descriptor.c");
+    let helper = dir.join("descriptor");
+    fs::write(
+        &source,
+        include_bytes!("../../tests/fixtures/descriptor_alias.c"),
+    )?;
+    let build = Command::new("/usr/bin/gcc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&helper)
+        .output()?;
+    ensure!(
+        build.status.success(),
+        "descriptor fixture compiler: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    Ok(helper)
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn descriptor_input_manifest(
+    store: &NativeStore,
+    base: crate::TreeId,
+    helper: &Path,
+    cross_mount_hardlink: bool,
+) -> Result<(TreeManifest, crate::TreeId)> {
+    let mut manifest = store
+        .lookup_tree(base)?
+        .context("missing base")?
+        .manifest()
+        .clone();
+    let executable = manifest
+        .entries
+        .get(&TreePath::new(helper.as_os_str().as_bytes()[1..].to_vec())?)
+        .context("missing caller executable fixture")?
+        .clone();
+    manifest
+        .entries
+        .insert(TreePath::new(b"tmp/caller-helper".to_vec())?, executable);
+    let input = store.stage(&b"original"[..])?;
+    manifest.entries.insert(
+        TreePath::new(b"tmp/caller-input".to_vec())?,
+        TreeEntry::File {
+            blob: input.reference(),
+            metadata: metadata(0o644),
+        },
+    );
+    manifest.entries.insert(
+        TreePath::new(b"extent-fixture".to_vec())?,
+        TreeEntry::Directory(metadata(0o755)),
+    );
+    for name in [b"extent-fixture/a".as_slice(), b"extent-fixture/z"] {
+        manifest.entries.insert(
+            TreePath::new(name.to_vec())?,
+            TreeEntry::File {
+                blob: input.reference(),
+                metadata: metadata(0o644),
+            },
+        );
+    }
+    if cross_mount_hardlink {
+        manifest.entries.insert(
+            TreePath::new(b"tmp/caller-input".to_vec())?,
+            TreeEntry::Hardlink(TreePath::new(b"extent-fixture/a".to_vec())?),
+        );
+    }
+    let root = store.publish_tree(&manifest, vec![input])?;
+    Ok((manifest, root))
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux Bubblewrap, ptrace, GCC and ldd"]
+fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let helper = descriptor_fixture(dir.path())?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let helper_name = helper.to_str().context("fixture path is not UTF-8")?;
+    let base = shell_root_with_tools(&store, &[helper_name, "/bin/sh"])?;
+    for cross_mount_hardlink in [false, true] {
+        let (manifest, root) =
+            descriptor_input_manifest(&store, base, &helper, cross_mount_hardlink)?;
+        verify_descriptor_fixture(dir.path(), &helper, &store, &manifest, root)
+            .with_context(|| format!("cross-mount hardlink: {cross_mount_hardlink}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn verify_descriptor_fixture(
+    dir: &Path,
+    helper: &Path,
+    store: &NativeStore,
+    manifest: &TreeManifest,
+    root: crate::TreeId,
+) -> Result<()> {
+    use crate::runtime_receipt::{
+        namespace::ManifestNamespace,
+        validation::{CallerEntry, CallerNamespace, Validation, reconcile},
+    };
+    #[derive(Default)]
+    struct Caller {
+        used: BTreeSet<BuildPath>,
+    }
+    impl CallerNamespace for Caller {
+        fn used(&mut self, path: &BuildPath, content: bool) {
+            if content {
+                self.used.insert(path.clone());
+            }
+        }
+        fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+            ensure!(
+                !path.within(b"/proc") && !path.within(b"/dev"),
+                "kernel descriptor consulted caller"
+            );
+            Ok(CallerEntry::Absent)
+        }
+        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
+            Ok(Vec::new())
+        }
+    }
+    let (mut spec, policy) =
+        shell_output_fixture(dir, root, ContentId::of(b"descriptor provenance"), b"")?;
+    spec.command.executable = BuildPath::new(helper.as_os_str().as_bytes().to_vec())?;
+    spec.command.arguments.clear();
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    let leases = acquire_execution_inputs(&spec, store)?;
+    let ns = ManifestNamespace::new(manifest, BTreeMap::new())?.with_execution_layout(&spec)?;
+    let result = execute_observed(
+        &spec,
+        store,
+        &policy,
+        &leases,
+        || Ok(()),
+        |_| {},
+        ObservationAttempt {
+            early: None,
+            approve_early: None,
+            incremental_seed: None,
+            metadata_limit: 8 << 20,
+            linker: None,
+            approve: &mut |status, receipt, _| {
+                ensure!(
+                    status.success(),
+                    "descriptor and mount fixture failed: {status}"
+                );
+                assert!(receipt.observes_mount_crossing());
+                let mut caller = Caller::default();
+                let validation = reconcile(
+                    &ns,
+                    &mut caller,
+                    &receipt,
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                )?;
+                assert!(matches!(validation, Validation::Verified(_)));
+                assert!(
+                    caller
+                        .used
+                        .contains(&BuildPath::new(b"/tmp/caller-input".to_vec())?)
+                );
+                assert!(
+                    caller
+                        .used
+                        .contains(&BuildPath::new(b"/tmp/caller-helper".to_vec())?)
+                );
+                Ok(Some(ContentId::of(b"verified descriptor fixture")))
+            },
+        },
+    )?
+    .context("missing approved descriptor result")?;
+    let output = result
+        .successful_result()
+        .context("missing descriptor output")?;
+    let mut bytes = Vec::new();
+    result
+        .open_blob(output.outputs["object"].test_file_blob().id)?
+        .read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"verified");
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise a complete observed attempt and retry with kernel aliases"
+)]
+fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() -> Result<()> {
+    use crate::runtime_receipt::{
+        RuntimeObservation,
+        namespace::ManifestNamespace,
+        overlay::PathKind,
+        validation::{CallerEntry, CallerNamespace, Validation, reconcile},
+    };
+    struct Caller {
+        missing: bool,
+    }
+    impl CallerNamespace for Caller {
+        fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+            ensure!(
+                !path.within(b"/proc") && !path.within(b"/dev"),
+                "kernel name consulted caller"
+            );
+            Ok(if self.missing && path.as_bytes() == b"/src/selected" {
+                CallerEntry::Present(PathKind::File)
+            } else {
+                CallerEntry::Absent
+            })
+        }
+        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let root = shell_root_with_tools(
+        &store,
+        &["/bin/sh", "/usr/bin/readlink", "/usr/bin/ls", "/usr/bin/mv"],
+    )?;
+    let mut manifest = store
+        .lookup_tree(root)?
+        .context("missing initial tree")?
+        .manifest()
+        .clone();
+    manifest.entries.insert(
+        TreePath::new(b"src/alias".to_vec())?,
+        TreeEntry::Symlink {
+            target: b"/proc/self/cwd/selected".to_vec(),
+            modified: metadata(0o755).modified,
+        },
+    );
+    let root = store.publish_tree(&manifest, Vec::new())?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        root,
+        ContentId::of(b"process alias"),
+        br#"printf 'anonymous-stream\n' | { /usr/bin/readlink /proc/self/fd/0 >/dev/null; IFS= read -r stream </dev/stdin; test "$stream" = anonymous-stream; } || exit 7; test "$(/usr/bin/readlink /proc/self/exe)" = /usr/bin/readlink || exit 4; IFS= read -r mapping < /proc/self/maps || exit 5; /usr/bin/ls -1 /proc/self/fd >/dev/null || exit 6; if test -f alias; then IFS= read -r value < alias; else value=missing; fi; printf '%s' "$value" > /tmp/alias-output; /usr/bin/mv /proc/self/root/tmp/alias-output /proc/self/root/out/nested/object"#,
+    )?;
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    for missing in [true, false] {
+        let leases = acquire_execution_inputs(&spec, &store)?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let mut caller = Caller { missing };
+        let result = execute_observed(
+            &spec,
+            &store,
+            &policy,
+            &leases,
+            || Ok(()),
+            |_| {},
+            ObservationAttempt {
+                early: None,
+                approve_early: None,
+                incremental_seed: None,
+                metadata_limit: 8 << 20,
+                linker: None,
+                approve: &mut |status, receipt, _| {
+                    ensure!(status.success(), "process alias fixture failed");
+                    assert!(receipt.observations.iter().any(|observation| matches!(observation,
+                        RuntimeObservation::Lookup { path, kernel_entries, .. }
+                        if path.as_bytes() == b"/src/alias" &&
+                            kernel_entries.iter().any(|(path, entry)| path.as_bytes().ends_with(b"/cwd") && matches!(entry, PathKind::MagicLink(_)))
+                    )));
+                    assert!(receipt.observations.iter().any(|observation| matches!(observation,
+                        RuntimeObservation::Directory { path, kernel_entries, .. }
+                        if path.as_bytes().starts_with(b"/proc/") && path.as_bytes().ends_with(b"/fd") && !kernel_entries.is_empty()
+                    )));
+                    assert!(receipt.observations.iter().any(|observation| matches!(observation,
+                        RuntimeObservation::Lookup { path, kernel_entries, .. }
+                        if path.as_bytes() == b"/dev/stdin" && kernel_entries.values().any(|entry| matches!(entry, PathKind::AnonymousLink(_)))
+                    )));
+                    let decision = reconcile(
+                        &ns,
+                        &mut caller,
+                        &receipt,
+                        &std::collections::BTreeSet::new(),
+                        &std::collections::BTreeSet::new(),
+                    )?;
+                    assert_eq!(decision == Validation::Retry, missing);
+                    Ok((!missing).then_some(ContentId::of(b"test guard")))
+                },
+            },
+        )?;
+        if missing {
+            assert!(result.is_none());
+            let blob = store.stage(&b"alias-selected\n"[..])?;
+            manifest.entries.insert(
+                TreePath::new(b"src/selected".to_vec())?,
+                TreeEntry::File {
+                    blob: blob.reference(),
+                    metadata: metadata(0o644),
+                },
+            );
+            let extended = store.publish_tree(&manifest, vec![blob])?;
+            spec.root = ExecutionRoot {
+                id: extended,
+                recipe: TreeRecipe::union(metadata(0o755), [extended]),
+            };
+        } else {
+            let result = result.context("missing verified result")?;
+            let manifest = result.successful_result().context("unsuccessful result")?;
+            let mut bytes = Vec::new();
+            result
+                .open_blob(manifest.outputs["object"].test_file_blob().id)?
+                .read_to_end(&mut bytes)?;
+            assert_eq!(bytes, b"alias-selected");
+        }
     }
     Ok(())
 }

@@ -270,8 +270,8 @@ impl NativeSessions {
                 // Owner discovery already verified the full immutable
                 // manifest and its closure. Only the request's contract and
                 // session resource limits remain to be checked here.
-                if request.late_link.is_some() {
-                    crate::wire::LinkDiscovery::reference(lease.manifest())?;
+                if request.discovers_dependencies() {
+                    crate::wire::DependencyDiscovery::reference(lease.manifest())?;
                 } else {
                     request.validate_output_contract(lease.manifest())?;
                 }
@@ -506,10 +506,9 @@ fn pending_action(
     prepared_placement: Option<PlacementInputs>,
 ) -> Phase {
     Phase::Pending(Box::new(PendingAction {
-        link: request
-            .late_link
-            .as_ref()
-            .map(|_| super::link::LinkState::default()),
+        dependency: request
+            .discovers_dependencies()
+            .then(|| super::dependency::DependencyState::new(&request)),
         recompute,
         request,
         permit,

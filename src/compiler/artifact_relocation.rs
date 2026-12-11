@@ -3,12 +3,22 @@
 mod elf;
 pub mod gcov;
 
+/// A failure of a qualified coordinate or companion relocation requires
+/// re-executing the same remote compiler invocation in its physical namespace.
 #[derive(Debug)]
-pub struct RelocationFailure;
+pub enum RelocationFailure {
+    Companion,
+    SourceProjection,
+}
 
 impl std::fmt::Display for RelocationFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("compiler companion delivery relocation failed")
+        formatter.write_str(match self {
+            Self::Companion => "compiler companion delivery relocation failed",
+            Self::SourceProjection => {
+                "source projection does not preserve runtime pathname traversal"
+            }
+        })
     }
 }
 

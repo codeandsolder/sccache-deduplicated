@@ -198,11 +198,11 @@ impl NativeProgress {
     }
 }
 
-pub type OriginLinkResolver = Box<
+pub type OriginDependencyResolver = Box<
     dyn FnMut(
-            &crate::build_runtime::wire::LinkDemand,
+            &crate::build_runtime::wire::DependencyDemand,
         ) -> Result<(
-            crate::build_runtime::wire::LinkResolution,
+            crate::build_runtime::wire::DependencyResolution,
             Vec<PreparedTree>,
         )> + Send,
 >;
@@ -230,10 +230,10 @@ fn report_waiting_producer(
 }
 
 pub(super) trait InputProvider {
-    fn resolve_link(
+    fn resolve_dependency(
         &mut self,
-        _demand: &crate::build_runtime::wire::LinkDemand,
-    ) -> Result<crate::build_runtime::wire::LinkResolution> {
+        _demand: &crate::build_runtime::wire::DependencyDemand,
+    ) -> Result<crate::build_runtime::wire::DependencyResolution> {
         bail!("native action has no origin linker resolver")
     }
 
@@ -260,7 +260,7 @@ pub(super) trait InputProvider {
 pub(super) struct LocalInputs<'a> {
     sources: InputSources,
     early: Option<EarlyLocal<'a>>,
-    link_resolver: Option<OriginLinkResolver>,
+    dependency_resolver: Option<OriginDependencyResolver>,
 }
 
 struct EarlyLocal<'a> {
@@ -278,12 +278,15 @@ impl<'a> LocalInputs<'a> {
         Ok(Self {
             sources: InputSources::new(inputs, &spec.input_trees())?,
             early: None,
-            link_resolver: None,
+            dependency_resolver: None,
         })
     }
 
-    pub(super) fn with_link_resolver(mut self, resolver: Option<OriginLinkResolver>) -> Self {
-        self.link_resolver = resolver;
+    pub(super) fn with_dependency_resolver(
+        mut self,
+        resolver: Option<OriginDependencyResolver>,
+    ) -> Self {
+        self.dependency_resolver = resolver;
         self
     }
 
@@ -324,12 +327,12 @@ impl<'a> LocalInputs<'a> {
 }
 
 impl InputProvider for LocalInputs<'_> {
-    fn resolve_link(
+    fn resolve_dependency(
         &mut self,
-        demand: &crate::build_runtime::wire::LinkDemand,
-    ) -> Result<crate::build_runtime::wire::LinkResolution> {
+        demand: &crate::build_runtime::wire::DependencyDemand,
+    ) -> Result<crate::build_runtime::wire::DependencyResolution> {
         let (resolution, trees) = self
-            .link_resolver
+            .dependency_resolver
             .as_mut()
             .context("missing origin linker resolver")?(demand)?;
         for tree in trees {
@@ -813,7 +816,7 @@ impl NativeCacheClient {
         destinations: &BTreeMap<String, PathBuf>,
         policy: &NativeBuildPolicy,
         retention: (&super::result_session::Registry, u32),
-        delivery: (BTreeSet<Ticket>, Option<OriginLinkResolver>),
+        delivery: (BTreeSet<Ticket>, Option<OriginDependencyResolver>),
     ) -> Result<NativeBuildResult> {
         self.run_action_inner(
             spec,
@@ -832,7 +835,7 @@ impl NativeCacheClient {
         destinations: &BTreeMap<String, PathBuf>,
         selection: ActionSelection<'_>,
         retention: Option<(&super::result_session::Registry, u32)>,
-        delivery: (BTreeSet<Ticket>, Option<OriginLinkResolver>),
+        delivery: (BTreeSet<Ticket>, Option<OriginDependencyResolver>),
     ) -> Result<NativeBuildResult> {
         let client = if self.action.is_some() {
             self.clone()
@@ -850,7 +853,7 @@ impl NativeCacheClient {
         destinations: &BTreeMap<String, PathBuf>,
         selection: ActionSelection<'_>,
         retention: Option<(&super::result_session::Registry, u32)>,
-        (mut retained, resolver): (BTreeSet<Ticket>, Option<OriginLinkResolver>),
+        (mut retained, resolver): (BTreeSet<Ticket>, Option<OriginDependencyResolver>),
     ) -> Result<NativeBuildResult> {
         self.check_action()?;
         let policy = selection.build;
@@ -858,7 +861,7 @@ impl NativeCacheClient {
         let destinations = verify_destinations(spec, destinations)?;
         let destinations =
             super::intermediate::Destinations::new(spec, destinations, policy.artifact_delivery())?;
-        let mut inputs = LocalInputs::new(spec, inputs)?.with_link_resolver(resolver);
+        let mut inputs = LocalInputs::new(spec, inputs)?.with_dependency_resolver(resolver);
         retained.extend(destinations.sessions());
         let groups = super::result_session::resolve_groups(retained, retention)?;
         let action = self
@@ -889,7 +892,7 @@ impl NativeCacheClient {
                     )?;
                     if source == NativeBuildSource::Hit
                         && selection.expected.is_none()
-                        && spec.late_link.is_none()
+                        && !spec.discovers_dependencies()
                     {
                         let _interval = TraceInterval::new(IntervalKind::ResultComparison);
                         if let Some(replacement) = delivery.consider_recompute(
@@ -964,7 +967,7 @@ impl NativeCacheClient {
         self.acquire_action_checked(spec, inputs, ActionSelection::ordinary(policy), selected)
     }
 
-    fn replay_link_discovery(
+    fn replay_dependency_discovery(
         &self,
         (reservation, ticket, trace, resumed): (
             &mut super::admission::Reservation<'_>,
@@ -976,13 +979,12 @@ impl NativeCacheClient {
         manifest: &ResultManifest,
         inputs: &mut impl InputProvider,
         renewal_interval: Duration,
-    ) -> Result<()> {
-        use crate::build_runtime::wire::{LinkDemand, LinkDiscovery};
-        let config = spec
-            .late_link
-            .as_ref()
-            .context("missing link continuation")?;
-        let blob = LinkDiscovery::reference(manifest)?;
+    ) -> Result<bool> {
+        use crate::build_runtime::wire::{
+            DependencyDecision, DependencyDemand, DependencyDiscovery,
+        };
+        let limits = spec.dependency_limits()?;
+        let blob = DependencyDiscovery::reference(manifest)?;
         ensure!(
             blob.size <= self.metadata_limit,
             "link discovery exceeds metadata limit"
@@ -991,7 +993,7 @@ impl NativeCacheClient {
             reservation,
             ticket,
             trace,
-            &BTreeSet::from([crate::build_runtime::wire::LINK_DISCOVERY_OUTPUT.to_owned()]),
+            &BTreeSet::from([crate::build_runtime::wire::DEPENDENCY_DISCOVERY_OUTPUT.to_owned()]),
             resumed,
             inputs,
         )?;
@@ -1009,19 +1011,50 @@ impl NativeCacheClient {
         file.rewind()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let discovery = LinkDiscovery::decode(&bytes, config.max_requests)?;
+        let discovery = DependencyDiscovery::decode(&bytes, limits)?;
         drop(delivery);
-        for (sequence, request) in discovery.requests.into_iter().enumerate() {
-            let demand = LinkDemand {
-                sequence: u32::try_from(sequence)?,
-                request,
-            };
-            let resolution = inputs.resolve_link(&demand)?;
-            resolution.validate(&demand, &spec.root)?;
-            spec.root = resolution.root;
+        match discovery {
+            DependencyDiscovery::Runtime(replay) => {
+                let demand = DependencyDemand {
+                    sequence: 0,
+                    request: crate::build_runtime::wire::DependencyRequest::Replay(replay),
+                };
+                let resolution = inputs.resolve_dependency(&demand)?;
+                let DependencyDecision::Verified { evidence, .. } = resolution.decision else {
+                    return Ok(false);
+                };
+                spec.root = resolution.root;
+                spec.resolve_dependencies(Some(evidence))?;
+            }
+            DependencyDiscovery::Link(links) => {
+                let attempt_root = spec.root.id;
+                for (sequence, request) in links.into_iter().enumerate() {
+                    let demand = DependencyDemand {
+                        sequence: u32::try_from(sequence)?,
+                        request: crate::build_runtime::wire::DependencyRequest::Link(Box::new(
+                            request,
+                        )),
+                    };
+                    let resolution = match inputs.resolve_dependency(&demand) {
+                        Ok(resolution) => resolution,
+                        Err(error) => {
+                            debug!("dependency receipt cannot be replayed: {error:#}");
+                            return Ok(false);
+                        }
+                    };
+                    if !matches!(resolution.decision, DependencyDecision::Link(_)) {
+                        return Ok(false);
+                    }
+                    if let Err(error) = resolution.validate(&demand, &spec.root, attempt_root) {
+                        debug!("dependency receipt cannot be replayed: {error:#}");
+                        return Ok(false);
+                    }
+                    spec.root = resolution.root;
+                }
+                spec.resolve_dependencies(None)?;
+            }
         }
-        spec.late_link = None;
-        Ok(())
+        Ok(true)
     }
 
     #[expect(
@@ -1058,14 +1091,17 @@ impl NativeCacheClient {
                 && std::mem::replace(&mut waiting, ProducerWait::Idle) != ProducerWait::Idle;
             match admission {
                 NativeAdmission::Hit { ticket, manifest } => {
-                    if spec.late_link.is_some() {
-                        self.replay_link_discovery(
+                    if spec.discovers_dependencies() {
+                        if !self.replay_dependency_discovery(
                             (&mut reservation, ticket, trace, resumed),
                             &mut spec,
                             &manifest,
                             inputs,
                             policy.renewal_interval,
-                        )?;
+                        )? {
+                            spec = initial.clone();
+                            mode = ActionMode::Refresh;
+                        }
                         input_trees = spec.input_trees();
                         declared.clear();
                         reservation = super::admission::Reservation::open(self, self.timeout)?;
@@ -1135,7 +1171,7 @@ impl NativeCacheClient {
                         resumed,
                         inputs,
                     )?;
-                    if initial.late_link.is_some() && spec.late_link.is_none() {
+                    if initial.discovers_dependencies() && !spec.discovers_dependencies() {
                         // Discovery only predicts the closure. A miss can
                         // change the linker's behavior (including retries).
                         // Re-enter the actual continuation, not a direct
@@ -1349,24 +1385,9 @@ impl NativeCacheClient {
                 .observe_worker(&allocation, deadline, max_result_bytes, Some(ticket))
                 .await
         });
-        let supply = self.supply_until_ready(ticket, input_trees, inputs, start, policy, &finished);
-        // A cancelled caller must not resume observation or wait for a
-        // worker result. Dropping the observer aborts its asynchronous task;
-        // the owning Pin releases the ticket exactly once.
-        self.check_action()?;
-        // An origin request may race a terminal result from another provider.
-        let terminal = supply.is_err()
-            && (worker.is_finished()
-                || matches!(
-                    self.preview_status(ticket),
-                    Ok(NativeStatus::Negotiated(_) | NativeStatus::Ready(_) | NativeStatus::Failed)
-                ));
-        if !terminal {
-            supply?;
-        }
-        // Start watches only once input demands are serviced. Each requested
-        // output is independently authorized under the exact destination mount.
-        // The synchronous input provider remains the sole IPC stream owner.
+        // A runtime action may issue dependency demands after emitting
+        // metadata. Retain independently approved outputs while continuing
+        // to service those demands on the same origin IPC stream.
         let mut early = inputs
             .early_groups()
             .into_iter()
@@ -1381,6 +1402,28 @@ impl NativeCacheClient {
                     .await
             })
             .collect::<FuturesUnordered<_>>();
+        let supply = self.supply_until_ready(
+            ticket,
+            input_trees,
+            inputs,
+            (start, policy),
+            &finished,
+            &mut early,
+        );
+        // A cancelled caller must not resume observation or wait for a
+        // worker result. Dropping the observer aborts its asynchronous task;
+        // the owning Pin releases the ticket exactly once.
+        self.check_action()?;
+        // An origin request may race a terminal result from another provider.
+        let terminal = supply.is_err()
+            && (worker.is_finished()
+                || matches!(
+                    self.preview_status(ticket),
+                    Ok(NativeStatus::Negotiated(_) | NativeStatus::Ready(_) | NativeStatus::Failed)
+                ));
+        if !terminal {
+            supply?;
+        }
         loop {
             let ready = runtime.block_on(self.action_wait(async {
                 tokio::select! {
@@ -1393,13 +1436,7 @@ impl NativeCacheClient {
             }))?;
             match ready {
                 std::ops::ControlFlow::Break(result) => return Ok(result),
-                std::ops::ControlFlow::Continue(Some(Ok(Some(receipt)))) => {
-                    inputs.early_artifact(receipt)?;
-                }
-                std::ops::ControlFlow::Continue(Some(Err(error))) => {
-                    debug!("early output unavailable: {error:#}");
-                }
-                std::ops::ControlFlow::Continue(_) => {}
+                std::ops::ControlFlow::Continue(receipt) => deliver_early(inputs, receipt)?,
             }
         }
     }
@@ -1448,25 +1485,36 @@ impl NativeCacheClient {
         ticket: Ticket,
         input_trees: &BTreeSet<TreeId>,
         inputs: &mut impl InputProvider,
-        start: Instant,
-        policy: &NativeBuildPolicy,
+        (start, policy): (Instant, &NativeBuildPolicy),
         finished: &tokio_util::sync::CancellationToken,
+        early: &mut (impl futures::Stream<Item = Result<Option<EarlyArtifactReceipt>>> + Unpin),
     ) -> Result<()> {
         let runtime = crate::http_client::io_runtime()?;
-        let mut input_trees = input_trees.clone();
+        let initial_inputs = input_trees;
+        let mut input_trees = initial_inputs.clone();
         let mut recovery = InputRecovery::default();
+        let mut early_done = false;
         while !finished.is_cancelled() {
             self.check_action()?;
             let deadline = super::transport::RequestDeadline::new(
                 policy.timeout.saturating_sub(start.elapsed()),
             )?;
-            let result = runtime.block_on(self.action_wait(async {
+            let event = runtime.block_on(self.action_wait(async {
                 tokio::select! {
                     biased;
-                    () = finished.cancelled() => Ok(None),
-                    result = self.watch_input(ticket, deadline) => result.map(Some),
+                    () = finished.cancelled() => Ok(std::ops::ControlFlow::Break(None)),
+                    result = self.watch_input(ticket, deadline) => result.map(|poll| std::ops::ControlFlow::Break(Some(poll))),
+                    receipt = early.next(), if !early_done => Ok(std::ops::ControlFlow::Continue(receipt)),
                 }
             }))?;
+            let result = match event {
+                std::ops::ControlFlow::Break(result) => result,
+                std::ops::ControlFlow::Continue(receipt) => {
+                    early_done = receipt.is_none();
+                    deliver_early(inputs, receipt)?;
+                    continue;
+                }
+            };
             match result {
                 None => break,
                 Some(InputPoll::Complete) => {
@@ -1476,19 +1524,16 @@ impl NativeCacheClient {
                 Some(InputPoll::Waiting) => {
                     bail!("mesh input observation returned a nonterminal wait")
                 }
-                Some(InputPoll::Link(demand)) => {
+                Some(InputPoll::Dependency(demand)) => {
                     recovery.clear();
-                    let resolution = inputs.resolve_link(&demand)?;
-                    let added = resolution
-                        .root
-                        .recipe
-                        .layers
+                    let resolution = inputs.resolve_dependency(&demand)?;
+                    let active = initial_inputs
                         .iter()
-                        .map(|layer| layer.tree)
-                        .filter(|id| !input_trees.contains(id))
+                        .copied()
+                        .chain(resolution.root.recipe.layers.iter().map(|layer| layer.tree))
                         .collect::<BTreeSet<_>>();
                     let mut manifests = BTreeMap::new();
-                    for id in &added {
+                    for id in active.difference(&input_trees) {
                         let manifest = inputs.manifest(*id)?;
                         ensure!(
                             manifest.id()? == *id,
@@ -1496,13 +1541,13 @@ impl NativeCacheClient {
                         );
                         manifests.insert(*id, manifest);
                     }
-                    let supply = crate::build_runtime::wire::LinkSupply {
+                    let supply = crate::build_runtime::wire::DependencySupply {
                         sequence: demand.sequence,
                         resolution,
                         manifests,
                     };
-                    self.replay_control::<_, ()>("link_supply", &(ticket, supply))?;
-                    input_trees.extend(added);
+                    self.replay_control::<_, ()>("dependency_supply", &(ticket, supply))?;
+                    input_trees = active;
                 }
                 Some(InputPoll::Demand {
                     input: demand,
@@ -1588,6 +1633,18 @@ impl NativeCacheClient {
             Err(error) => InputFailure::classify(error),
         }
     }
+}
+
+fn deliver_early(
+    inputs: &mut impl InputProvider,
+    receipt: Option<Result<Option<EarlyArtifactReceipt>>>,
+) -> Result<()> {
+    match receipt {
+        Some(Ok(Some(receipt))) => inputs.early_artifact(receipt)?,
+        Some(Err(error)) => debug!("early output unavailable: {error:#}"),
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(super) fn validate_policy(policy: &NativeBuildPolicy) -> Result<()> {
@@ -1873,9 +1930,9 @@ impl NativeCacheClient {
             ticket,
             &BTreeSet::from([tree]),
             &mut Source(&mut open),
-            Instant::now(),
-            &policy,
+            (Instant::now(), &policy),
             &tokio_util::sync::CancellationToken::new(),
+            &mut futures::stream::empty(),
         )
     }
 }
@@ -2040,6 +2097,7 @@ mod result_tests {
         let intermediate = intermediate.prepare()?;
         let spec = ExecutionSpec {
             late_link: None,
+            runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,

@@ -1,7 +1,7 @@
 //! Read-only virtual trees backed directly by independently compressed CAS objects.
 //! A Bubblewrap worker receives a normal filesystem without persistent expanded copies.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
@@ -66,31 +66,46 @@ struct OpenHandles {
 
 struct VirtualFs {
     lease: Arc<TreeLease>,
-    nodes: Vec<Node>,
+    nodes: HashMap<INodeNo, Node>,
     handles: Mutex<OpenHandles>,
     uid: u32,
     gid: u32,
 }
 
+/// Inodes are logical names in this immutable filesystem, not ordinals
+/// in a particular admitted tree. Hardlink members use the canonical
+/// target's number. Unrelated closure expansion cannot renumber them.
+fn inode_for_path(path: &[u8]) -> INodeNo {
+    if path.is_empty() {
+        return INodeNo::ROOT;
+    }
+    let mut digest = blake3::Hasher::new_derive_key("sccache native tree inode v1");
+    digest.update(path);
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&digest.finalize().as_bytes()[..8]);
+    // FUSE reserves zero and one (the latter identifies the root).
+    INodeNo(u64::from_le_bytes(bytes).max(2))
+}
+
 impl VirtualFs {
     fn new(lease: Arc<TreeLease>, check: &mut crate::Checkpoint<'_>) -> Result<Self> {
         let root = lease.manifest().root;
-        let mut nodes = vec![Node {
-            kind: Kind::Directory(Vec::new()),
-            metadata: root,
-            parent: INodeNo::ROOT,
-            nlink: 2,
-        }];
-        let mut paths = BTreeMap::from([(Vec::new(), INodeNo::ROOT)]);
+        let mut nodes = HashMap::from([(
+            INodeNo::ROOT,
+            Node {
+                kind: Kind::Directory(Vec::new()),
+                metadata: root,
+                parent: INodeNo::ROOT,
+                nlink: 2,
+            },
+        )]);
         for (path, entry) in &lease.manifest().entries {
             check()?;
             if matches!(entry, TreeEntry::Hardlink(_)) {
                 continue;
             }
             let (parent_path, name) = path.parent_and_name();
-            let parent = *paths
-                .get(parent_path)
-                .context("missing FUSE parent directory")?;
+            let parent = inode_for_path(parent_path);
             let (kind, metadata) = match entry {
                 TreeEntry::Directory(meta) => (Kind::Directory(Vec::new()), *meta),
                 TreeEntry::File { blob, metadata } => (Kind::File(*blob), *metadata),
@@ -103,15 +118,25 @@ impl VirtualFs {
                 ),
                 TreeEntry::Hardlink(_) => unreachable!("hardlinks handled in second pass"),
             };
-            let ino = INodeNo(u64::try_from(nodes.len())? + 1);
+            let ino = inode_for_path(path.as_bytes());
             let is_dir = matches!(&kind, Kind::Directory(_));
-            nodes.push(Node {
-                kind,
-                metadata,
-                parent,
-                nlink: if is_dir { 2 } else { 1 },
-            });
-            let parent_node = &mut nodes[usize::try_from(parent.0 - 1)?];
+            ensure!(
+                nodes
+                    .insert(
+                        ino,
+                        Node {
+                            kind,
+                            metadata,
+                            parent,
+                            nlink: if is_dir { 2 } else { 1 },
+                        }
+                    )
+                    .is_none(),
+                "virtual inode identity collision at {path:?}"
+            );
+            let parent_node = nodes
+                .get_mut(&parent)
+                .context("missing FUSE parent directory")?;
             let Kind::Directory(children) = &mut parent_node.kind else {
                 anyhow::bail!("FUSE parent is not a directory");
             };
@@ -122,7 +147,6 @@ impl VirtualFs {
                     .checked_add(1)
                     .context("FUSE directory link count overflow")?;
             }
-            paths.insert(path.as_bytes().to_vec(), ino);
         }
         for (path, entry) in &lease.manifest().entries {
             check()?;
@@ -130,25 +154,23 @@ impl VirtualFs {
                 continue;
             };
             let (parent_path, name) = path.parent_and_name();
-            let parent = *paths
-                .get(parent_path)
-                .context("missing FUSE hardlink parent")?;
-            let ino = *paths
-                .get(target.as_bytes())
+            let parent = inode_for_path(parent_path);
+            let ino = inode_for_path(target.as_bytes());
+            let target = nodes
+                .get_mut(&ino)
                 .context("missing FUSE hardlink target")?;
             ensure!(
-                matches!(
-                    nodes[usize::try_from(ino.0 - 1)?].kind,
-                    Kind::File(_) | Kind::Symlink(_)
-                ),
+                matches!(target.kind, Kind::File(_) | Kind::Symlink(_)),
                 "hardlink target must be a regular file or symlink"
             );
-            let target = &mut nodes[usize::try_from(ino.0 - 1)?];
             target.nlink = target
                 .nlink
                 .checked_add(1)
                 .context("FUSE file link count overflow")?;
-            let Kind::Directory(children) = &mut nodes[usize::try_from(parent.0 - 1)?].kind else {
+            let parent_node = nodes
+                .get_mut(&parent)
+                .context("missing FUSE hardlink parent")?;
+            let Kind::Directory(children) = &mut parent_node.kind else {
                 anyhow::bail!("FUSE hardlink parent is not a directory");
             };
             children.push((OsStr::from_bytes(name).to_owned(), ino));
@@ -166,11 +188,14 @@ impl VirtualFs {
         })
     }
 
-    fn sort_children(nodes: &mut [Node], check: &mut crate::Checkpoint<'_>) -> Result<()> {
+    fn sort_children(
+        nodes: &mut HashMap<INodeNo, Node>,
+        check: &mut crate::Checkpoint<'_>,
+    ) -> Result<()> {
         // The namespace is immutable after construction. A sorted array
         // preserves byte-name order for lookup and makes continuation cookies
         // direct indices instead of walking the preceding tree entries.
-        for node in nodes {
+        for node in nodes.values_mut() {
             check()?;
             if let Kind::Directory(children) = &mut node.kind {
                 children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -184,7 +209,7 @@ impl VirtualFs {
     }
 
     fn node(&self, ino: INodeNo) -> Option<&Node> {
-        self.nodes.get(usize::try_from(ino.0.checked_sub(1)?).ok()?)
+        self.nodes.get(&ino)
     }
 
     fn attr(&self, ino: INodeNo) -> Result<FileAttr> {
@@ -555,6 +580,18 @@ impl MountedTree {
             .map_or_else(|| self.view.root(), MaterializedTree::root)
     }
 
+    /// Cross-binding hardlink groups require one physical view, including
+    /// its read-only regions. Their directory records are not the canonical
+    /// stream supplied by the immutable CAS filesystem.
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) const fn has_physical_root(&self) -> bool {
+        self.private_tree.is_some()
+    }
+
     pub(crate) fn manifest(&self) -> &TreeManifest {
         self.overlays
             .as_ref()
@@ -711,27 +748,29 @@ fn copy_directory(
         let meta = fs::symlink_metadata(&src_path)?;
         if meta.is_dir() {
             copy_directory(&src_path, &dst_path, links, check)?;
-        } else if meta.is_symlink() {
+            continue;
+        }
+        let identity = (meta.dev(), meta.ino());
+        if let Some(previous) = links.get(&identity) {
+            fs::hard_link(previous, &dst_path)?;
+            continue;
+        }
+        if meta.is_symlink() {
             symlink(fs::read_link(&src_path)?, &dst_path)?;
             copy_time(&dst_path, &meta)?;
         } else if meta.is_file() {
-            let identity = (meta.dev(), meta.ino());
-            if let Some(previous) = links.get(&identity) {
-                fs::hard_link(previous, &dst_path)?;
-            } else {
-                let source = File::open(&src_path)?;
-                let mut target = File::create(&dst_path)?;
-                io::copy(
-                    &mut crate::checkpoint::CheckedReader::new(source, check),
-                    &mut target,
-                )?;
-                links.insert(identity, dst_path.clone());
-                fs::set_permissions(&dst_path, fs::Permissions::from_mode(meta.mode() & 0o777))?;
-                copy_time(&dst_path, &meta)?;
-            }
+            let source = File::open(&src_path)?;
+            let mut target = File::create(&dst_path)?;
+            io::copy(
+                &mut crate::checkpoint::CheckedReader::new(source, check),
+                &mut target,
+            )?;
+            fs::set_permissions(&dst_path, fs::Permissions::from_mode(meta.mode() & 0o777))?;
+            copy_time(&dst_path, &meta)?;
         } else {
             anyhow::bail!("unsupported entry in writable overlay");
         }
+        links.insert(identity, dst_path);
     }
     fs::set_permissions(dst, fs::Permissions::from_mode(src_meta.mode() & 0o777))?;
     copy_time(dst, &src_meta)?;
@@ -1152,6 +1191,60 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_tree_expansion_preserves_inode_identity_and_directory_records() -> Result<()> {
+        use std::os::unix::fs::DirEntryExt as _;
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("input");
+        fs::create_dir_all(source.join("z-dir"))?;
+        fs::write(source.join("z-dir/original"), b"source")?;
+        fs::hard_link(source.join("z-dir/original"), source.join("z-dir/alias"))?;
+        fs::write(source.join("z-dir/independent"), b"source")?;
+        symlink("original", source.join("z-dir/symlink"))?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let before = store.capture_tree(&source)?.mount_readonly(temp.path())?;
+        // Insert unrelated objects whose names sort before all of the
+        // original entries, and modify the content of the original inode.
+        fs::create_dir(source.join("a-directory"))?;
+        fs::write(source.join("a-directory/member"), b"unrelated")?;
+        fs::write(source.join("z-dir/original"), b"changed")?;
+        let after = store.capture_tree(&source)?.mount_readonly(temp.path())?;
+        let identities = |view: &MountedTree| -> Result<_> {
+            let directory = view.root().join("z-dir");
+            let mut numbers = BTreeMap::new();
+            for entry in fs::read_dir(&directory)? {
+                let entry = entry?;
+                let metadata = fs::symlink_metadata(entry.path())?;
+                assert_eq!(entry.ino(), metadata.ino());
+                let statx = rustix::fs::statx(
+                    CWD,
+                    entry.path(),
+                    AtFlags::SYMLINK_NOFOLLOW,
+                    rustix::fs::StatxFlags::BASIC_STATS,
+                )?;
+                assert_eq!(statx.stx_ino, metadata.ino());
+                numbers.insert(entry.file_name(), metadata.ino());
+            }
+            assert_eq!(
+                numbers[OsStr::new("alias")],
+                numbers[OsStr::new("original")]
+            );
+            assert_ne!(
+                numbers[OsStr::new("independent")],
+                numbers[OsStr::new("original")]
+            );
+            assert_ne!(
+                numbers[OsStr::new("symlink")],
+                numbers[OsStr::new("original")]
+            );
+            Ok((fs::metadata(directory)?.ino(), numbers))
+        };
+        assert_eq!(identities(&before)?, identities(&after)?);
+        assert_eq!(fs::read(before.root().join("z-dir/original"))?, b"source");
+        assert_eq!(fs::read(after.root().join("z-dir/original"))?, b"changed");
+        Ok(())
+    }
+
+    #[test]
     fn mounted_tree_exposes_decoded_data_hardlinks_symlinks_and_writable_scratch() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("input");
@@ -1218,6 +1311,32 @@ mod tests {
         assert_eq!(fs::read(root.join("out/original"))?, b"untouched");
         drop(mounted);
         assert!(!root.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn writable_tree_preserves_symlink_inode_groups() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("input");
+        fs::create_dir_all(input.join("src/nested"))?;
+        let source = input.join("src");
+        symlink("target", source.join("alias"))?;
+        fs::hard_link(source.join("alias"), source.join("nested/alias"))?;
+        symlink("target", source.join("independent"))?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let lease = store.capture_tree(&input)?;
+        let mut mounted = lease.mount_readonly(temp.path())?;
+        mounted.mark_writable(Path::new("src"), &mut || Ok(()))?;
+        let scratch = mounted.writable_path(Path::new("src"))?;
+        let first = fs::symlink_metadata(scratch.join("alias"))?;
+        let second = fs::symlink_metadata(scratch.join("nested/alias"))?;
+        let independent = fs::symlink_metadata(scratch.join("independent"))?;
+        assert_eq!(first.ino(), second.ino());
+        assert_eq!(first.nlink(), 2);
+        assert_ne!(first.ino(), independent.ino());
+        fs::remove_file(scratch.join("nested/alias"))?;
+        assert_eq!(fs::symlink_metadata(scratch.join("alias"))?.nlink(), 1);
+        assert_eq!(fs::symlink_metadata(source.join("alias"))?.nlink(), 2);
         Ok(())
     }
 
@@ -1486,6 +1605,12 @@ mod tests {
         fs::create_dir_all(input.join("bin"))?;
         fs::write(input.join("bin/tool"), b"immutable compiler binary")?;
         fs::write(input.join("out/source"), b"unmodified")?;
+        let member = input.join("out/member");
+        fs::write(&member, b"")?;
+        fs::set_permissions(
+            &member,
+            fs::Permissions::from_mode(TreeMetadata::MEMBERSHIP_FILE.mode),
+        )?;
         fs::hard_link(input.join("out/source"), input.join("out/alias"))?;
         symlink("../bin/tool", input.join("out/tool-link"))?;
         let store = NativeStore::open(&temp.path().join("store"))?;
@@ -1515,6 +1640,11 @@ mod tests {
         let first_out = first.writable_path(Path::new("out"))?.to_owned();
         let second_out = second.writable_path(Path::new("out"))?.to_owned();
         assert_ne!(first_out, second_out);
+        assert_eq!(fs::read(first_out.join("member"))?, b"");
+        assert_eq!(
+            fs::metadata(first_out.join("member"))?.mode() & 0o777,
+            TreeMetadata::MEMBERSHIP_FILE.mode
+        );
         assert_ne!(
             fs::metadata(root.join("out/source"))?.ino(),
             fs::metadata(first_out.join("source"))?.ino()

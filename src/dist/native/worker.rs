@@ -12,6 +12,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use tokio_util::sync::CancellationToken;
 
+mod dependency;
+
 use super::{LeaseCheck, NativeCacheClient, PackageDiscoverRequest, PackagePinRequest, ingress};
 use crate::build_runtime::{
     ArchiveLength, BlobRef, CapturedExecution, ExecutionPhase, ExecutionPolicy, ExecutionSpec,
@@ -757,12 +759,15 @@ impl NativeCacheClient {
         .await
     }
 
-    async fn publish_link_discovery(
+    async fn publish_dependency_discovery(
         &self,
         store: &NativeStore,
         ticket: Ticket,
         initial: &ActionRequest,
-        link: Option<&(ActionRequest, crate::build_runtime::wire::LinkDiscovery)>,
+        link: Option<&(
+            ActionRequest,
+            crate::build_runtime::wire::DependencyDiscovery,
+        )>,
         deadline: Instant,
         check: &LeaseCheck<'_>,
     ) -> Result<(
@@ -791,7 +796,7 @@ impl NativeCacheClient {
         super::retry_publication(deadline, || async {
             check()?;
             self.control_with_timeout_async::<_, ()>(
-                "link_begin",
+                "dependency_begin",
                 &(ticket, &receipt),
                 self.timeout,
             )
@@ -799,64 +804,6 @@ impl NativeCacheClient {
         })
         .await?;
         Ok((request.action_fingerprint()?, Some(lease)))
-    }
-
-    async fn stage_link_resolution(
-        &self,
-        request: (Ticket, &crate::build_runtime::wire::LinkDemand),
-        store: &NativeStore,
-        delivery: WorkerDelivery<'_>,
-        (deadline, check): (Instant, &LeaseCheck<'_>),
-        (root, leases): (
-            &crate::build_runtime::ExecutionRoot,
-            &mut Vec<Arc<TreeLease>>,
-        ),
-    ) -> Result<crate::build_runtime::wire::LinkResolution> {
-        use crate::build_runtime::wire::LinkResolution;
-
-        // Register the (potentially large) linker declaration once.
-        // Retry only transport failures; then wait on its exact sequence.
-        super::retry_staging_control((deadline, check), self.timeout, |timeout| async move {
-            self.control_with_timeout_async::<_, Option<LinkResolution>>(
-                "link_request",
-                &request,
-                timeout,
-            )
-            .await
-            .map(|_| ())
-        })
-        .await?;
-        let (ticket, demand) = request;
-        let resolution = self.await_link(ticket, demand.sequence, deadline).await?;
-        resolution.validate(demand, root)?;
-        let existing = leases
-            .iter()
-            .map(|lease| lease.id())
-            .collect::<std::collections::BTreeSet<_>>();
-        let added = resolution
-            .root
-            .recipe
-            .layers
-            .iter()
-            .map(|layer| layer.tree)
-            .filter(|id| !existing.contains(id))
-            .collect::<std::collections::BTreeSet<_>>();
-        for id in added {
-            let (lease, hit) = self
-                .acquire_worker_input(
-                    ticket,
-                    (id, None),
-                    store,
-                    delivery,
-                    (deadline, check),
-                    &mut |_| {},
-                )
-                .await?;
-            trace_tree_access(id, &lease, hit)?;
-            leases.push(lease);
-        }
-        self.announce_worker_inputs(ticket, deadline, check).await?;
-        Ok(resolution)
     }
 
     async fn publish_execution(
@@ -895,7 +842,7 @@ impl NativeCacheClient {
                 prepared.request.validate_result(&manifest)?;
                 let mut captured = captured;
                 let (fingerprint, discovery_lease) = self
-                    .publish_link_discovery(
+                    .publish_dependency_discovery(
                         context.store,
                         ticket,
                         &prepared.request,
@@ -1032,7 +979,10 @@ fn service_nanoseconds(duration: Duration) -> Option<u64> {
 }
 
 struct MeasuredExecution {
-    link: Option<(ActionRequest, crate::build_runtime::wire::LinkDiscovery)>,
+    link: Option<(
+        ActionRequest,
+        crate::build_runtime::wire::DependencyDiscovery,
+    )>,
     captured: CapturedExecution,
     duration: Duration,
 }
@@ -1047,67 +997,15 @@ fn compile(
     continuation: (&WorkerLease, WorkerDelivery<'_>),
 ) -> Result<MeasuredExecution> {
     let _permit = queue.map(|queue| queue.acquire(check)).transpose()?;
-    // Only actual captured output bytes enter managed CAS admission.
-    let budget = Some(context.store.reserve_staging(0)?);
     let started = Instant::now();
-    let (captured, link) = if let Some(config) = &context.spec.late_link {
-        let (lease, delivery) = continuation;
-        let client = &lease.client;
-        let spec = context.spec;
-        let mut requests = Vec::new();
-        let mut leases = inputs.to_vec();
-        let deadline = started
-            .checked_add(context.policy.timeout)
-            .context("link deadline overflow")?;
-        let mut root = spec.root.clone();
-        let captured = crate::build_runtime::execute_with_linker(
-            spec,
-            context.store,
-            context.policy,
-            inputs,
-            budget,
-            check,
-            observer,
-            &mut crate::build_runtime::LiveLinker {
-                control: config.control.clone(),
-                metadata_limit: client.metadata_limit,
-                max_requests: usize::try_from(config.max_requests)?,
-                resolve: &mut |request, execution, checkpoint| {
-                    let demand = crate::build_runtime::wire::LinkDemand {
-                        sequence: u32::try_from(requests.len())?,
-                        request: request.clone(),
-                    };
-                    let resolution = crate::http_client::io_runtime()?.block_on(
-                        super::wait_for_worker_phase(
-                            (deadline, check),
-                            "late link resolution",
-                            lease.interrupted(),
-                            Box::pin(client.stage_link_resolution(
-                                (context.ticket, &demand),
-                                context.store,
-                                delivery,
-                                (deadline, check),
-                                (&root, &mut leases),
-                            )),
-                        ),
-                    )?;
-                    root = resolution.root.clone();
-                    requests.push(demand.request);
-                    execution.run_extended(&resolution.command, &root, &leases, checkpoint)
-                },
-            },
-        )?;
-        let mut final_spec = context.spec.clone();
-        final_spec.root = root;
-        final_spec.late_link = None;
-        (
-            captured,
-            Some((
-                final_spec.action_request()?,
-                crate::build_runtime::wire::LinkDiscovery { requests },
-            )),
-        )
+    let (captured, link) = if context.spec.discovers_dependencies() {
+        let (captured, discovery) =
+            dependency::DependencyExecution::new(context, continuation, inputs, check, started)?
+                .execute(observer)?;
+        (captured, Some(discovery))
     } else {
+        // Only actual captured output bytes enter managed CAS admission.
+        let budget = Some(context.store.reserve_staging(0)?);
         (
             execute(
                 context.spec,
@@ -1218,18 +1116,7 @@ impl WorkerLease {
         &self,
         artifact: crate::build_runtime::EarlyArtifact,
     ) -> Result<tokio_util::task::AbortOnDropHandle<()>> {
-        let crate::build_runtime::Artifact::File {
-            blob,
-            mode: Some(mode),
-        } = artifact.artifact
-        else {
-            anyhow::bail!("invalid early file artifact");
-        };
-        let receipt = crate::build_runtime::wire::EarlyArtifactReceipt {
-            name: artifact.name,
-            blob,
-            mode,
-        };
+        let receipt = artifact.receipt()?;
         let client = self.client.clone();
         let ticket = self.ticket;
         let runtime = crate::http_client::io_runtime()?;

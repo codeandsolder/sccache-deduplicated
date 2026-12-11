@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub(in crate::compiler) struct ExecutionProjection {
     kind: CCompilerKind,
+    language: crate::compiler::Language,
     maps: Vec<PrefixMap>,
     verified_tree: Option<TreeId>,
     explicit_prefix_maps: bool,
@@ -25,10 +26,79 @@ impl ExecutionProjection {
     pub(in crate::compiler) fn new(paths: &NativeSourcePaths) -> Self {
         Self {
             kind: paths.kind,
+            language: paths.language,
             maps: paths.maps.clone(),
             verified_tree: None,
             explicit_prefix_maps: paths.explicit_prefix_maps,
         }
+    }
+
+    /// Rebase the execution root to include all source-observed parent
+    /// traversals. Debug prefix maps remain the caller's original maps;
+    /// their source operands are lowered through this separate geometry.
+    pub(in crate::compiler) fn with_relative_geometry(
+        mut self,
+        cwd: &Path,
+        input: &Path,
+        observations: &super::super::discovery::DiscoveryPaths,
+        preprocessed: &[u8],
+    ) -> Option<Self> {
+        let marker_parents = PreprocessedAnalysis::new(preprocessed, None, true).relative_parents;
+        let parents =
+            NativeSourcePaths::relative_parent_count(cwd, input, observations, marker_parents);
+        if parents == 0 {
+            return Some(self);
+        }
+        let root = cwd.ancestors().nth(parents)?;
+        if !super::project_coordinate(root) || root.components().count() <= 2 {
+            return None;
+        }
+        // A pre-existing enclosing source mapping can already represent
+        // the complete geometry. Otherwise establish one virtual root.
+        let logical_root = self
+            .maps
+            .iter()
+            .rev()
+            .find_map(|map| {
+                root.strip_prefix(&map.physical)
+                    .ok()
+                    .map(|suffix| Path::new(&map.canonical).join(suffix))
+            })
+            .unwrap_or_else(|| PathBuf::from("/__sccache/native/relative-tree"));
+        let resolved = root.canonicalize().ok();
+        for alias in std::iter::once(root).chain(resolved.as_deref()) {
+            let from = alias.to_str()?;
+            for map in &mut self.maps {
+                if let Ok(suffix) = Path::new(&map.physical).strip_prefix(alias) {
+                    logical_root
+                        .join(suffix)
+                        .to_str()?
+                        .trim_end_matches('/')
+                        .clone_into(&mut map.canonical);
+                }
+            }
+            if !self.maps.iter().any(|map| map.physical == from) {
+                self.maps.push(PrefixMap {
+                    physical: from.to_owned(),
+                    canonical: logical_root.to_str()?.to_owned(),
+                });
+            }
+        }
+        self.maps.sort_by_key(|map| map.physical.len());
+        Some(self)
+    }
+
+    pub(in crate::compiler) fn expected_preprocessing(&self, bytes: &[u8]) -> Vec<u8> {
+        let paths = NativeSourcePaths {
+            kind: self.kind,
+            language: self.language,
+            maps: self.maps.clone(),
+            debug_only: true,
+            explicit_prefix_maps: self.explicit_prefix_maps,
+        };
+        PreprocessedAnalysis::new(bytes, Some(&paths), true)
+            .key_bytes
+            .into_owned()
     }
 
     pub(in crate::compiler) const fn verified_tree(&self) -> Option<TreeId> {
@@ -37,7 +107,7 @@ impl ExecutionProjection {
 
     pub(in crate::compiler) fn configure(&self, transformer: &mut PathTransformer) {
         for map in &self.maps {
-            transformer.add_root_mapping(PathBuf::from(&map.physical), &map.canonical);
+            transformer.add_source_projection_mapping(PathBuf::from(&map.physical), &map.canonical);
         }
     }
 
@@ -296,7 +366,6 @@ impl ExecutionProjection {
         preparation: &super::super::native::NativePreparation,
     ) -> Result<Self> {
         use crate::build_runtime::sandbox::SandboxInvocation;
-        use std::os::unix::fs::MetadataExt as _;
         let capture = || {
             preparation.prepare_mapping(
                 self.source_inputs(paths, additional)?
@@ -306,37 +375,15 @@ impl ExecutionProjection {
         let before = capture()?;
         let mut inputs = self.source_inputs(paths, additional)?;
         inputs.directory(physical_cwd)?;
-        let mut aliases = BTreeMap::new();
-        for path in paths
-            .files
-            .iter()
-            .chain(additional)
-            .chain(&paths.executed_files)
-            .chain(&paths.interpreter_files)
-        {
-            let logical = self.path(path).context("unrepresentable input path")?;
-            let metadata = std::fs::metadata(path)?;
-            let mapped = logical != path.to_str().context("non-UTF8 input path")?;
-            let resolved = path.canonicalize()?;
-            // Mapped inputs use a flat placement. Reject inode splitting
-            // across aliases (including hardlinks and aliases crossing a
-            // mapped boundary), not just duplicated canonical filenames.
-            let placement = if mapped {
-                PathBuf::from(&logical)
-            } else {
-                resolved
-            };
-            if let Some((previous, previous_mapped)) = aliases.insert(
-                (metadata.dev(), metadata.ino()),
-                (placement.clone(), mapped),
-            ) {
-                ensure!(
-                    !(mapped || previous_mapped) || previous == placement,
-                    "mapped alias would change source file identity"
-                );
-            }
-            inputs.file(path, None)?;
-        }
+        verify_file_placements(
+            &mut inputs,
+            paths
+                .files
+                .iter()
+                .chain(additional)
+                .chain(&paths.executed_files)
+                .chain(&paths.interpreter_files),
+        )?;
         let mut arguments = Vec::new();
         for argument in ArgsIter::new(
             command.arguments.iter().map(OsString::from),
@@ -377,6 +424,36 @@ impl ExecutionProjection {
         self.verified_tree = Some(after.id());
         Ok(self)
     }
+}
+
+/// Qualify inode equivalence against actual normalized input placements.
+/// Two spellings containing parent traversals can name the same worker
+/// inode. Conversely distinct flattened placements of one caller inode
+/// would split its observable identity and cannot be qualified.
+fn verify_file_placements<'a>(
+    inputs: &mut CompilerInputs,
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut aliases = BTreeMap::new();
+    for path in paths {
+        let metadata = std::fs::metadata(path)?;
+        let resolved = path.canonicalize()?;
+        let placement = PathBuf::from(inputs.observed_file_placement(path)?);
+        let mapped = placement != resolved;
+        if let Some((previous, previous_mapped)) = aliases.insert(
+            (metadata.dev(), metadata.ino()),
+            (placement.clone(), mapped),
+        ) {
+            ensure!(
+                !(mapped || previous_mapped) || previous == placement,
+                "mapped alias would change source file identity: {} vs {}",
+                previous.display(),
+                placement.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -420,18 +497,85 @@ fn possible_names(name: &[u8], maps: &[(&[u8], &[u8])]) -> std::collections::BTr
     results
 }
 
-pub(in crate::compiler) fn expected_preprocessing(
-    bytes: &[u8],
-    paths: &NativeSourcePaths,
-) -> Vec<u8> {
-    PreprocessedAnalysis::new(bytes, Some(paths), true)
-        .key_bytes
-        .into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_source_projection_preserves_sibling_geometry() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let mut commands = Vec::new();
+        for checkout in [root.join("first"), root.join("second/deep")] {
+            let cwd = checkout.join("pkg/build");
+            std::fs::create_dir_all(&cwd)?;
+            std::fs::create_dir_all(checkout.join("pkg/src"))?;
+            std::fs::create_dir_all(checkout.join("include"))?;
+            let physical = cwd.to_str().context("cwd")?.to_owned();
+            let paths = NativeSourcePaths {
+                kind: CCompilerKind::Gcc,
+                language: crate::compiler::Language::C,
+                maps: vec![PrefixMap {
+                    physical: physical.clone(),
+                    canonical: "/__sccache/native/build".into(),
+                }],
+                debug_only: true,
+                explicit_prefix_maps: false,
+            };
+            let markers = format!(
+                "# 1 \"{physical}//\"\n# 1 \"../src/probe.c\"\n# 1 \"../../include/dep.h\" 1\n"
+            );
+            let projection = ExecutionProjection::new(&paths)
+                .with_relative_geometry(
+                    &cwd,
+                    Path::new("../src/probe.c"),
+                    &super::super::super::discovery::DiscoveryPaths::default(),
+                    markers.as_bytes(),
+                )
+                .context("missing relative projection")?;
+            let mut transformer = PathTransformer::new();
+            projection.configure(&mut transformer);
+            let worker = transformer.as_dist_abs(&cwd).context("worker cwd")?;
+            let source = transformer
+                .as_dist_abs(&checkout.join("pkg/src/probe.c"))
+                .context("worker source")?;
+            let header = transformer
+                .as_dist_abs(&checkout.join("include/dep.h"))
+                .context("worker header")?;
+            assert_eq!(source, "/__sccache/native/relative-tree/pkg/src/probe.c");
+            assert_eq!(header, "/__sccache/native/relative-tree/include/dep.h");
+            assert_eq!(worker, "/__sccache/native/relative-tree/pkg/build");
+            let args = projection.arguments(&[format!("-fdebug-prefix-map={physical}=/debug")])?;
+            assert_eq!(args, [format!("-fdebug-prefix-map={worker}=/debug")]);
+            commands.push((
+                worker,
+                projection.expected_preprocessing(markers.as_bytes()),
+            ));
+        }
+        assert_eq!(commands[0], commands[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn projection_qualifies_equivalent_parent_traversals_not_split_inodes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        std::fs::create_dir(root.join("build"))?;
+        std::fs::create_dir(root.join("src"))?;
+        std::fs::write(root.join("src/probe.c"), b"int probe;")?;
+        let inputs = || {
+            let mut transformer = PathTransformer::new();
+            transformer.add_source_projection_mapping(root.clone(), "/project");
+            CompilerInputs::new(transformer)
+        };
+        let direct = root.join("src/probe.c");
+        let lexical = root.join("build/../src/probe.c");
+        let alias = root.join("src/alias.c");
+        verify_file_placements(&mut inputs(), [&direct, &lexical])?;
+        std::fs::hard_link(&direct, &alias)?;
+        assert!(verify_file_placements(&mut inputs(), [&direct, &alias]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn projected_maps_preserve_frontend_filename_contracts_with_equals() -> Result<()> {

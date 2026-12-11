@@ -254,6 +254,7 @@ pub struct CompilerResultIdentity {
 /// #     let id = root.id()?;
 /// #     Ok(ExecutionSpec {
 /// #         late_link: None,
+/// #         runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
 /// #         rust_argument_offset: None,
 /// #         early_outputs: std::collections::BTreeSet::new(),
 /// #         compiler_result: None,
@@ -290,6 +291,7 @@ pub struct CompilerResultIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
     pub late_link: Option<crate::wire::LinkContinuation>,
+    pub runtime_dependencies: crate::wire::RuntimeDependencies,
     /// Offset of the logical Rust argv in the command (including wrapped compilers).
     pub rust_argument_offset: Option<usize>,
     /// Required immutable file outputs eligible for verified early delivery.
@@ -309,6 +311,43 @@ pub struct ExecutionSpec {
 }
 
 impl ExecutionSpec {
+    #[must_use = "discovery actions require origin continuation"]
+    pub const fn discovers_dependencies(&self) -> bool {
+        self.late_link.is_some() || self.runtime_dependencies.observes()
+    }
+
+    /// # Errors
+    /// Invalid discovery request limits.
+    pub fn dependency_limits(&self) -> Result<crate::wire::DependencyLimits> {
+        crate::wire::DependencyLimits::new(
+            self.late_link.as_ref(),
+            self.runtime_dependencies,
+            self.rust_incremental_enabled(),
+            self.early_outputs.len(),
+        )
+    }
+
+    /// Complete dependency discovery for a cache lookup or publication key.
+    ///
+    /// # Errors
+    /// Missing discovery configuration or runtime approval.
+    pub fn resolve_dependencies(&mut self, evidence: Option<ContentId>) -> Result<()> {
+        ensure!(
+            self.discovers_dependencies(),
+            "not a dependency discovery action"
+        );
+        ensure!(
+            self.runtime_dependencies.observes() == evidence.is_some(),
+            "missing or unexpected runtime approval"
+        );
+        self.late_link = None;
+        self.runtime_dependencies = evidence
+            .map_or(crate::wire::RuntimeDependencies::Static, |evidence| {
+                crate::wire::RuntimeDependencies::Verified { evidence }
+            });
+        self.validate()
+    }
+
     pub(crate) fn rust_response_offset(&self) -> Option<usize> {
         self.rust_argument_offset.filter(|&offset| {
             self.command
@@ -362,37 +401,13 @@ impl ExecutionSpec {
                 "linker relay requires declared private scratch and exact action identity"
             );
         }
-        for target in self.mounts.keys() {
-            target.validate()?;
-            ensure!(
-                target.0 != b"/"
-                    && ![b"/proc".as_slice(), b"/dev", b"/tmp"]
-                        .iter()
-                        .any(|reserved| target.within(reserved)),
-                "reserved build mount"
-            );
-            ensure!(
-                !self
-                    .mounts
-                    .keys()
-                    .any(|other| other != target && target.within(other.as_bytes())),
-                "overlapping build mounts"
-            );
-        }
-        for path in &self.scratch {
-            path.validate()?;
-            ensure!(
-                path.as_bytes() != b"/"
-                    && ![b"/proc".as_slice(), b"/dev"]
-                        .iter().any(|reserved| path.within(reserved))
-                    && !self.mounts.keys().any(|mount| path.within(mount.as_bytes()) || mount.within(path.as_bytes())),
-                "scratch directory conflicts with reserved or mounted path"
-            );
-        }
-        ensure!(
-            self.scratch.is_empty() || self.compiler_result.is_none(),
-            "private scratch requires exact action identity"
-        );
+        self.dependency_limits()?;
+        self.runtime_dependencies.validate_contract(
+            self.compiler_result.is_some(),
+            self.late_link.is_some(),
+            &self.root,
+        )?;
+        self.validate_mounts_and_scratch()?;
         let mut paths = BTreeMap::new();
         for (name, output) in &self.outputs {
             ensure!(
@@ -437,6 +452,43 @@ impl ExecutionSpec {
         );
         self.rust_incremental_family()?;
         self.validate_working_inputs()
+    }
+
+    fn validate_mounts_and_scratch(&self) -> Result<()> {
+        for target in self.mounts.keys() {
+            target.validate()?;
+            ensure!(
+                target.0 != b"/"
+                    && ![b"/proc".as_slice(), b"/dev", b"/tmp"]
+                        .iter()
+                        .any(|reserved| target.within(reserved)),
+                "reserved build mount"
+            );
+            ensure!(
+                !self
+                    .mounts
+                    .keys()
+                    .any(|other| other != target && target.within(other.as_bytes())),
+                "overlapping build mounts"
+            );
+        }
+        for path in &self.scratch {
+            path.validate()?;
+            ensure!(
+                path.as_bytes() != b"/"
+                    && ![b"/proc".as_slice(), b"/dev"]
+                        .iter().any(|reserved| path.within(reserved))
+                    && !self.mounts.keys().any(|mount| path.within(mount.as_bytes()) || mount.within(path.as_bytes())),
+                "scratch directory conflicts with reserved or mounted path"
+            );
+        }
+        ensure!(
+            self.scratch.is_empty()
+                || self.compiler_result.is_none()
+                || self.runtime_dependencies != crate::wire::RuntimeDependencies::Static,
+            "private scratch requires exact or runtime-verified action identity"
+        );
+        Ok(())
     }
 
     fn validate_working_inputs(&self) -> Result<()> {
@@ -571,6 +623,53 @@ impl ExecutionSpec {
         components
     }
 
+    fn result_fingerprint(
+        &self,
+        components: &BTreeMap<String, ContentId>,
+        incremental_mode: Option<ContentId>,
+        output_identity: BTreeMap<String, ContentId>,
+    ) -> Option<ActionFingerprint> {
+        self.compiler_result.map(|identity| {
+            let mut result_components =
+                BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
+            if let Some(mode) = incremental_mode {
+                result_components.insert("compiler/incremental-mode".into(), mode);
+            }
+            if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
+                // Runtime observations are scoped to this execution platform
+                // and all independently mounted immutable namespaces.
+                result_components.insert("platform".into(), self.platform);
+                result_components.extend(
+                    components
+                        .iter()
+                        .filter(|(name, _)| name.starts_with("mount/"))
+                        .map(|(name, digest)| (name.clone(), *digest)),
+                );
+            }
+            if let Some(scratch) = components.get("output/private-scratch") {
+                result_components.insert("output/private-scratch".into(), *scratch);
+            }
+            if let Some(stdin) = components.get("command/stdin") {
+                result_components.insert("command/stdin".into(), *stdin);
+            }
+            result_components.extend(output_identity);
+            // A generated tree is not an independent relocatable file:
+            // rustc's rlink contains logical paths to its generated objects.
+            for (name, output) in &self.outputs {
+                if output.kind == OutputKind::GeneratedTree {
+                    result_components.insert(
+                        format!("output/path/{name}"),
+                        ContentId::of(output.path.as_bytes()),
+                    );
+                }
+            }
+            ActionFingerprint {
+                schema: "native-compiler-result-v3".into(),
+                components: result_components,
+            }
+        })
+    }
+
     /// Derive both exact execution and reusable result identity from the declaration.
     ///
     /// # Errors
@@ -630,38 +729,16 @@ impl ExecutionSpec {
         }
         let output_identity = self.generated_output_identity();
         components.extend(output_identity.iter().map(|(name, id)| (name.clone(), *id)));
-        let result_fingerprint = self.compiler_result.map(|identity| {
-            let mut result_components =
-                BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
-            if let Some(mode) = incremental_mode {
-                result_components.insert("compiler/incremental-mode".into(), mode);
-            }
-            if let Some(stdin) = components.get("command/stdin") {
-                result_components.insert("command/stdin".into(), *stdin);
-            }
-            result_components.extend(output_identity);
-            // A generated tree is not an independent relocatable file:
-            // rustc's rlink contains logical paths to its generated objects.
-            for (name, output) in &self.outputs {
-                if output.kind == OutputKind::GeneratedTree {
-                    result_components.insert(
-                        format!("output/path/{name}"),
-                        ContentId::of(output.path.as_bytes()),
-                    );
-                }
-            }
-            ActionFingerprint {
-                schema: "native-compiler-result-v2".into(),
-                components: result_components,
-            }
-        });
+        let result_fingerprint =
+            self.result_fingerprint(&components, incremental_mode, output_identity);
         Ok(ActionRequest {
             late_link: self.late_link.clone(),
+            runtime_dependencies: self.runtime_dependencies,
             incremental: self.rust_incremental_identity()?,
             early_outputs: self.early_outputs.clone(),
             result_fingerprint,
             fingerprint: ActionFingerprint {
-                schema: "native-linux-bwrap-v4".into(),
+                schema: "native-linux-bwrap-v5".into(),
                 components,
             },
             root: self.root.clone(),
@@ -681,6 +758,7 @@ mod tests {
     fn spec() -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
             late_link: None,
+            runtime_dependencies: crate::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
@@ -791,6 +869,29 @@ mod tests {
         action.root.recipe.layers[0].tree = TreeId([8; 32]);
         assert_eq!(action.rust_incremental_family()?, Some(family));
         assert_ne!(action.rust_incremental_identity()?, before_toolchain_update);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_sessions_require_the_same_dependency_contract() -> Result<()> {
+        use crate::wire::RuntimeDependencies;
+        let mut action = spec()?;
+        action.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;
+        action
+            .command
+            .arguments
+            .insert(0, crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec());
+        let ordinary = action
+            .rust_incremental_identity()?
+            .context("static session")?;
+        action.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 2 };
+        let observed = action
+            .rust_incremental_identity()?
+            .context("observed session")?;
+        assert_eq!(ordinary.family(), observed.family());
+        assert_ne!(ordinary, observed);
+        action.resolve_dependencies(Some(ContentId::of(b"verified closure")))?;
+        assert_eq!(action.rust_incremental_identity()?, Some(observed));
         Ok(())
     }
 
@@ -1234,6 +1335,7 @@ mod tests {
         assert_ne!(first, key(&changed)?);
         changed = original.clone();
         changed.root.recipe.layers.push(crate::TreeLayer {
+            kind: crate::TreeLayerKind::Immutable,
             tree: TreeId([4; 32]),
             source: None,
             destination: Some(TreePath::new(b"layer".to_vec())?),
@@ -1269,6 +1371,61 @@ mod tests {
             .mounts
             .insert(BuildPath::new(b"/other".to_vec())?, TreeId([2; 32]));
         assert_ne!(first, key(&changed)?);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_observed_result_identity_is_independent_of_unconsumed_root_bytes() -> Result<()> {
+        use crate::wire::RuntimeDependencies;
+        let mut initial = spec()?;
+        initial.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 16 };
+        let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
+        let mut second = initial.clone();
+        second.root.id = TreeId([9; 32]);
+        second.root.recipe.layers[0].tree = TreeId([12; 32]);
+        assert_ne!(key(&initial)?, key(&second)?);
+        let evidence = ContentId::of(b"same verified namespace");
+        initial.resolve_dependencies(Some(evidence))?;
+        second.resolve_dependencies(Some(evidence))?;
+        assert_eq!(key(&initial)?, key(&second)?);
+        second.command.arguments.push(b"different".to_vec());
+        assert_ne!(key(&initial)?, key(&second)?);
+        second = initial.clone();
+        second.runtime_dependencies = RuntimeDependencies::Verified {
+            evidence: ContentId::of(b"changed namespace"),
+        };
+        assert_ne!(key(&initial)?, key(&second)?);
+        Ok(())
+    }
+
+    #[test]
+    fn observed_semantic_identity_requires_matching_execution_context_and_evidence() -> Result<()> {
+        use crate::wire::RuntimeDependencies;
+        let mut original = spec()?;
+        original.compiler_result = Some(CompilerResultIdentity {
+            semantic: ContentId::of(b"selected inputs"),
+        });
+        original.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 16 };
+        let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
+        let initial = key(&original)?;
+        let mut changed = original.clone();
+        changed.root.id = TreeId([9; 32]);
+        changed.root.recipe.layers[0].tree = TreeId([12; 32]);
+        assert_eq!(initial, key(&changed)?);
+        changed.command.arguments.push(b"different".to_vec());
+        assert_ne!(initial, key(&changed)?);
+        changed = original.clone();
+        changed
+            .command
+            .environment
+            .insert(b"LANG".to_vec(), b"C".to_vec());
+        assert_ne!(initial, key(&changed)?);
+        let mut first = original.clone();
+        first.resolve_dependencies(Some(ContentId::of(b"observed dependencies")))?;
+        let mut second = original;
+        second.resolve_dependencies(Some(ContentId::of(b"changed dependencies")))?;
+        assert_ne!(initial, key(&first)?);
+        assert_ne!(key(&first)?, key(&second)?);
         Ok(())
     }
 

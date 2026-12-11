@@ -6,7 +6,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs::File,
+    fs::{self, File},
     io::{Read, Seek, SeekFrom},
     os::{
         fd::AsRawFd,
@@ -19,6 +19,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+
 use rustix::{
     event::{PollFd, PollFlags, poll},
     fs::{Mode, OFlags, ResolveFlags, Stat, openat2},
@@ -39,11 +40,13 @@ use crate::{
 
 mod cgroup;
 mod late_inputs;
+mod link_probe;
 mod link_relay;
 mod response;
 mod rust_link;
 pub use cgroup::CompilerCgroup;
 pub use link_relay::{LinkExit, LinkReply, LinkRequest};
+pub use response::runtime_response_tree;
 mod early;
 pub use early::{EarlyArtifact, EarlyArtifactObserver};
 use early::{EarlyCapture, MetadataEvents};
@@ -105,6 +108,33 @@ impl CapturedExecution {
             .is_some_and(|workspace| workspace.seeded)
     }
 
+    /// Attach the complete approved dependency discovery to the retained work products.
+    /// A warm attempt may carry forward its revalidated cold proof only after approval.
+    ///
+    /// # Errors
+    /// The observed compiler did not supply the approved discovery.
+    pub fn qualify_incremental(
+        &mut self,
+        discovery: &crate::wire::DependencyDiscovery,
+    ) -> Result<()> {
+        let Some(workspace) = &mut self.incremental else {
+            return Ok(());
+        };
+        let Some(guard) = workspace.guard else {
+            return Ok(());
+        };
+        let crate::wire::DependencyDiscovery::Runtime(replay) = discovery else {
+            anyhow::bail!("missing runtime discovery for incremental work products");
+        };
+        let proof = crate::wire::IncrementalProof {
+            guard,
+            replay: (**replay).clone(),
+        };
+        proof.validate()?;
+        workspace.proof = Some(proof);
+        Ok(())
+    }
+
     /// Retain the successful compiler's advisory session in the ordinary CAS.
     /// Call after committing the exact result; this is never part of its identity.
     ///
@@ -131,6 +161,19 @@ impl CapturedExecution {
                 last_space: None,
                 progress: &mut progress,
             };
+            ensure!(
+                workspace.guard == workspace.proof.as_ref().map(|proof| proof.guard),
+                "incremental retention lacks its approved dependency proof"
+            );
+            if let Some(proof) = workspace.proof {
+                // The proof belongs to the CAS session, never to rustc.
+                let path = workspace.tree.root().join(INCREMENTAL_PROOF_FILE);
+                let mut file = fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(path)?;
+                sccache_binary_codec::encoding().encode_into(&mut file, &proof)?;
+            }
             let lease =
                 store.capture_tree_checked(workspace.tree.root(), &mut || control.check())?;
             // The capture checked its deadline immediately before publishing.
@@ -472,20 +515,123 @@ impl GeneratedBaseline {
     }
 }
 
+// The proof travels with the CAS tree, including cross-worker seed
+// replication. It is never mounted into rustc's private directory.
+const INCREMENTAL_PROOF_FILE: &str = ".sccache-runtime-proof-v2";
+
+/// Exact pinned CAS session offered for origin preflight. The origin may
+/// authorize this proof, not another head published while it was resolving.
+pub struct ObservedIncrementalSeed {
+    lease: TreeLease,
+    identity: crate::incremental::IncrementalIdentity,
+    proof: crate::wire::IncrementalProof,
+}
+
+impl ObservedIncrementalSeed {
+    /// Acquire a candidate without restoring or executing any work product.
+    ///
+    /// # Errors
+    /// Invalid retained proof or failure to acquire its exact CAS lease.
+    pub fn select(
+        spec: &ExecutionSpec,
+        store: &NativeStore,
+        metadata_limit: u64,
+    ) -> Result<Option<Self>> {
+        ensure!(
+            spec.runtime_dependencies.observes(),
+            "observed seed requires runtime discovery"
+        );
+        let Some(identity) = spec.rust_incremental_identity()? else {
+            return Ok(None);
+        };
+        let Some(lease) = store.incremental_seed(identity)? else {
+            return Ok(None);
+        };
+        let Some(entry) = lease
+            .manifest()
+            .entries
+            .get(INCREMENTAL_PROOF_FILE.as_bytes())
+        else {
+            return Ok(None);
+        };
+        let TreeEntry::File { blob, .. } = entry else {
+            anyhow::bail!("invalid retained incremental proof");
+        };
+        ensure!(
+            blob.size <= metadata_limit,
+            "retained incremental proof exceeds metadata limit"
+        );
+        let mut bytes = Vec::new();
+        lease
+            .open_blob(blob.id)?
+            .take(blob.size.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        blob.verify(BlobRef {
+            id: ContentId::of(&bytes),
+            size: u64::try_from(bytes.len())?,
+        })?;
+        let proof: crate::wire::IncrementalProof =
+            sccache_binary_codec::decode(&bytes, metadata_limit)?;
+        proof.validate()?;
+        Ok(Some(Self {
+            lease,
+            identity,
+            proof,
+        }))
+    }
+
+    /// The prior approved closure which must be revalidated by the origin.
+    #[must_use = "the proof must be revalidated by the origin"]
+    pub const fn proof(&self) -> &crate::wire::IncrementalProof {
+        &self.proof
+    }
+}
+
 struct IncrementalWorkspace {
     tree: crate::MaterializedTree,
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    initial_manifest: TreeManifest,
     _directory: tempfile::TempDir,
     identity: crate::incremental::IncrementalIdentity,
     generation: u64,
     seeded: bool,
+    guard: Option<ContentId>,
+    proof: Option<crate::wire::IncrementalProof>,
 }
 
 impl IncrementalWorkspace {
+    fn local_seed(
+        spec: &ExecutionSpec,
+        store: &NativeStore,
+        identity: crate::incremental::IncrementalIdentity,
+    ) -> Option<TreeLease> {
+        if spec.runtime_dependencies.observes() {
+            return None;
+        }
+        match store.incremental_seed(identity) {
+            Ok(seed) => seed.filter(|seed| {
+                !seed
+                    .manifest()
+                    .entries
+                    .contains_key(INCREMENTAL_PROOF_FILE.as_bytes())
+            }),
+            Err(error) => {
+                log::warn!("incremental candidate lookup failed: {error:#}");
+                None
+            }
+        }
+    }
+
     fn prepare(
         spec: &ExecutionSpec,
         store: &NativeStore,
         scratch: &Path,
         root: &TreeLease,
+        approved_seed: Option<&ObservedIncrementalSeed>,
         check: &mut Checkpoint<'_>,
     ) -> Result<Option<Self>> {
         let Some(identity) = spec.rust_incremental_identity()? else {
@@ -502,12 +648,15 @@ impl IncrementalWorkspace {
         let directory = tempfile::Builder::new()
             .prefix("build-mutable-rust-incremental-")
             .tempdir_in(scratch)?;
-        let seed = match store.incremental_seed(identity) {
-            Ok(seed) => seed,
-            Err(error) => {
-                log::warn!("incremental candidate lookup failed: {error:#}");
-                None
-            }
+        let local_seed = Self::local_seed(spec, store, identity);
+        let (seed, guard) = if let Some(candidate) = approved_seed {
+            ensure!(
+                spec.runtime_dependencies.observes() && candidate.identity == identity,
+                "approved incremental seed belongs to another compiler session"
+            );
+            (Some(&candidate.lease), Some(candidate.proof.guard))
+        } else {
+            (local_seed.as_ref(), None)
         };
         let restored = seed
             .as_ref()
@@ -532,13 +681,48 @@ impl IncrementalWorkspace {
                 )?
             }
         };
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let mut initial_manifest = if seeded {
+            seed.as_ref()
+                .context("missing restored incremental seed")?
+                .manifest()
+                .clone()
+        } else {
+            TreeManifest {
+                root: crate::TreeMetadata::COMPILER_DIRECTORY,
+                entries: BTreeMap::new(),
+            }
+        };
         tree.mark_writable(Path::new(""));
+        if seeded && guard.is_some() {
+            fs::remove_file(tree.root().join(INCREMENTAL_PROOF_FILE))?;
+            #[cfg(all(
+                feature = "normalized-discovery",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            initial_manifest
+                .entries
+                .remove(INCREMENTAL_PROOF_FILE.as_bytes());
+        }
         Ok(Some(Self {
             tree,
+            #[cfg(all(
+                feature = "normalized-discovery",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            initial_manifest,
             _directory: directory,
             identity,
             generation,
             seeded,
+            guard: if seeded { guard } else { None },
+            proof: None,
         }))
     }
 }
@@ -552,6 +736,7 @@ struct PreparedBuild {
     root: Arc<TreeLease>,
     writable: BTreeSet<BuildPath>,
     incremental: Option<IncrementalWorkspace>,
+    observed: bool,
 }
 
 fn host_path(bytes: &[u8]) -> &Path {
@@ -590,66 +775,19 @@ fn require_directory(tree: &TreeLease, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn output_parent(path: &BuildPath) -> Result<BuildPath> {
-    let parent = host_path(path.as_bytes())
-        .parent()
-        .context("output parent missing")?;
-    BuildPath::new(parent.as_os_str().as_bytes().to_vec())
-}
-
 fn writable_locations(
     spec: &ExecutionSpec,
     leases: &BTreeMap<BuildPath, Arc<TreeLease>>,
 ) -> Result<BTreeSet<BuildPath>> {
-    let tmp = BuildPath::new(b"/tmp".to_vec())?;
-    let mut writable = BTreeSet::from([tmp]);
-    for path in &spec.scratch {
-        let (mount, tree) = backing(leases, path)?;
-        require_directory(tree, relative(path, mount)?)?;
-        writable.insert(path.clone());
-    }
-    for output in spec.outputs.values() {
-        let (mount, tree) = backing(leases, &output.path)?;
-        let path = relative(&output.path, mount)?;
-        if path.as_os_str().is_empty() {
-            ensure!(
-                output.kind.is_tree(),
-                "file output cannot replace a mount root"
-            );
-            writable.insert(output.path.clone());
-            continue;
-        }
-        let parent = path
-            .parent()
-            .context("output cannot replace a mount root")?;
-        require_directory(tree, parent)?;
-        let key = TreePath::new(path.as_os_str().as_bytes().to_vec())?;
-        if let Some(entry) = tree.manifest().entries.get(&key) {
-            if output.kind.is_tree() {
-                require_directory(tree, path)?;
-                writable.insert(output.path.clone());
-                continue;
-            }
-            ensure!(
-                spec.compiler_result.is_none()
-                    && output.kind == OutputKind::File
-                    && matches!(entry, TreeEntry::File { .. }),
-                "existing file output is not a regular replacement input"
-            );
-        }
-        writable.insert(output_parent(&output.path)?);
-    }
-    // Remove redundant nested bindings only within the same backing tree.
-    let mut result = BTreeSet::new();
-    for path in &writable {
-        let (mount, _) = backing(leases, path)?;
-        if !result.iter().any(|parent: &BuildPath| {
-            path.within(parent.as_bytes()) && parent.within(mount.as_bytes())
-        }) {
-            result.insert(path.clone());
-        }
-    }
-    Ok(result)
+    let root = BuildPath::new(b"/".to_vec())?;
+    let manifest = leases.get(&root).context("missing native root")?.manifest();
+    let mounts = leases
+        .iter()
+        .filter(|(path, _)| **path != root)
+        .map(|(path, lease)| (path.clone(), lease.manifest()))
+        .collect();
+    crate::runtime_receipt::namespace::ManifestNamespace::new(manifest, mounts)?
+        .writable_locations(spec)
 }
 
 fn capture_locations(
@@ -923,6 +1061,7 @@ impl PreparedBuild {
         store: &NativeStore,
         scratch: &Path,
         inputs: &[Arc<TreeLease>],
+        approved_seed: Option<&ObservedIncrementalSeed>,
         check: &mut Checkpoint<'_>,
     ) -> Result<Self> {
         check()?;
@@ -955,27 +1094,25 @@ impl PreparedBuild {
         ]) {
             require_directory(&root, host_path(&path[1..]))?;
         }
-        let incremental = IncrementalWorkspace::prepare(spec, store, scratch, &root, check)?;
+        let incremental =
+            IncrementalWorkspace::prepare(spec, store, scratch, &root, approved_seed, check)?;
         // The relay is a worker-side implementation detail. Derive the
         // incremental family from the original logical command, then lower
         // the actual relay argv using the same response-file machinery.
-        let mut physical_spec;
-        let invocation_spec = if let Some(link) = &spec.late_link {
-            physical_spec = spec.clone();
-            physical_spec
-                .command
-                .arguments
-                .clone_from(&link.relay_arguments);
-            &physical_spec
-        } else {
-            spec
-        };
-        let (physical_root, invocation) = response::lower(invocation_spec, store, &root, check)?;
+        let (physical_root, invocation) = response::lower(spec, store, &root, check)?;
         leases.insert(root_point.clone(), physical_root);
         let writable = writable_locations(spec, &leases)?;
         // Reuse immutable compressed FUSE views. Only output parents
         // normally need private scratch.
-        let capacity = overlay_capacity(&invocation, &leases, &writable, incremental.is_some());
+        // An optional bind overlay changes observable mount boundaries and
+        // inode/device relations. These must not depend on resident CAS views
+        // when an execution receipt is replayed against the immutable root.
+        let observed = spec.runtime_dependencies.observes();
+        let capacity = if observed {
+            0
+        } else {
+            overlay_capacity(&invocation, &leases, &writable, incremental.is_some())
+        };
         let mut views =
             mount_input_views(spec, store, scratch, leases, &writable, capacity, check)?;
         for path in &writable {
@@ -1008,8 +1145,24 @@ impl PreparedBuild {
             root,
             writable,
             incremental,
+            observed,
         })
     }
+}
+
+fn drain_link_requests(
+    relay: &mut link_relay::LinkRelay,
+    progress: &mut Checkpoint<'_>,
+    resolve: &mut dyn FnMut(&LinkRequest, &mut Checkpoint<'_>) -> Result<LinkReply>,
+    reply: &mut dyn FnMut(link_relay::PendingLink, &LinkReply) -> Result<()>,
+) -> Result<()> {
+    while let Some(pending) = relay.next()? {
+        progress()?;
+        let result = resolve(&pending.request, progress)?;
+        progress()?;
+        reply(pending, &result)?;
+    }
+    Ok(())
 }
 
 impl RunningChild {
@@ -1044,7 +1197,7 @@ impl RunningChild {
         // remainder of a 50 ms polling interval.
         let pidfd = pidfd_open(Pid::from_child(&self.0), PidfdFlags::empty())?;
         if let Some((events, capture)) = &mut early {
-            events.drain(stderr, capture, progress)?;
+            events.drain(stderr, capture, progress, &mut |_, _| Ok(true))?;
         }
         loop {
             if let Some(status) = self.0.try_wait()? {
@@ -1053,12 +1206,9 @@ impl RunningChild {
             ensure!(Instant::now() < deadline, "native execution timed out");
             progress()?;
             if let Some(relay) = relay.as_deref_mut() {
-                while let Some(pending) = relay.next()? {
-                    progress()?;
-                    let reply = resolve(&pending.request, progress)?;
-                    progress()?;
-                    pending.reply(&reply)?;
-                }
+                drain_link_requests(relay, progress, resolve, &mut |pending, result| {
+                    pending.reply(result, &mut |_, _| Ok(()))
+                })?;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "native execution timed out");
@@ -1081,7 +1231,7 @@ impl RunningChild {
             let result = poll(&mut fds[..count], Some(&interval));
             let changed = early.is_some() && !fds[1].revents().is_empty();
             if changed && let Some((events, capture)) = &mut early {
-                events.drain(stderr, capture, progress)?;
+                events.drain(stderr, capture, progress, &mut |_, _| Ok(true))?;
             }
             match result {
                 Ok(_) | Err(Errno::INTR) => {}
@@ -1169,43 +1319,79 @@ struct ProcessResult {
     stderr: File,
 }
 
-struct ChildExecution {
-    child: RunningChild,
+struct ChildLaunch {
+    command: std::process::Command,
+    files: ChildFiles,
+}
+
+struct ChildFiles {
     stdout: File,
     stderr: File,
     sandbox_status: File,
 }
 
-impl ChildExecution {
-    fn start(
+impl ChildLaunch {
+    fn new(
         plan: &SandboxPlan,
         stdin: Stdio,
         invocation: &SandboxInvocation,
         policy: &ExecutionPolicy,
         check: &mut Checkpoint<'_>,
+        observe: bool,
     ) -> Result<Self> {
-        let stdout = tempfile::tempfile_in(&policy.scratch)?;
-        let stderr = tempfile::tempfile_in(&policy.scratch)?;
-        let sandbox_status = tempfile::tempfile_in(&policy.scratch)?;
+        let files = ChildFiles {
+            stdout: tempfile::tempfile_in(&policy.scratch)?,
+            stderr: tempfile::tempfile_in(&policy.scratch)?,
+            sandbox_status: tempfile::tempfile_in(&policy.scratch)?,
+        };
         check()?;
-        let mut command =
-            plan.command(&policy.bubblewrap, invocation, sandbox_status.try_clone()?)?;
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let mut command = if observe {
+            plan.observation_command(
+                &policy.bubblewrap,
+                invocation,
+                files.sandbox_status.try_clone()?,
+                crate::discovery::runtime::filter_file(&policy.scratch)?,
+            )?
+        } else {
+            plan.command(
+                &policy.bubblewrap,
+                invocation,
+                files.sandbox_status.try_clone()?,
+            )?
+        };
+        #[cfg(not(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let mut command = {
+            ensure!(
+                !observe,
+                "runtime dependency observation is unsupported on this worker ABI"
+            );
+            plan.command(
+                &policy.bubblewrap,
+                invocation,
+                files.sandbox_status.try_clone()?,
+            )?
+        };
         command
             .stdin(stdin)
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?);
+            .stdout(files.stdout.try_clone()?)
+            .stderr(files.stderr.try_clone()?);
         if let Some(cgroup) = &policy.compiler_cgroup {
             cgroup.attach(&mut command)?;
         }
-        let child = RunningChild(command.spawn()?);
-        Ok(Self {
-            child,
-            stdout,
-            stderr,
-            sandbox_status,
-        })
+        Ok(Self { command, files })
     }
+}
 
+impl ChildFiles {
     fn finish(mut self, status: ExitStatus, check: &mut Checkpoint<'_>) -> Result<ProcessResult> {
         self.sandbox_status.rewind()?;
         if let Err(error) = crate::sandbox::verify_status(self.sandbox_status, status) {
@@ -1228,6 +1414,28 @@ impl ChildExecution {
     }
 }
 
+struct ChildExecution {
+    child: RunningChild,
+    files: ChildFiles,
+}
+
+impl ChildExecution {
+    fn start(
+        plan: &SandboxPlan,
+        stdin: Stdio,
+        invocation: &SandboxInvocation,
+        policy: &ExecutionPolicy,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<Self> {
+        let ChildLaunch { mut command, files } =
+            ChildLaunch::new(plan, stdin, invocation, policy, check, false)?;
+        Ok(Self {
+            child: RunningChild(command.spawn()?),
+            files,
+        })
+    }
+}
+
 fn run_child(
     plan: &SandboxPlan,
     stdin: Stdio,
@@ -1240,19 +1448,26 @@ fn run_child(
     let mut execution = ChildExecution::start(plan, stdin, invocation, policy, check)?;
     let status = execution
         .child
-        .wait(deadline, &execution.stderr, early, check)?;
-    execution.finish(status, check)
+        .wait(deadline, &execution.files.stderr, early, check)?;
+    execution.files.finish(status, check)
 }
 
 /// Execute the real linker with the compiler's live writable mounts.
 /// The worker, not the compiler or origin, controls the sandbox and deadline.
 pub struct LinkExecution<'a> {
+    namespace: link_probe::LinkNamespace<'a>,
     build: &'a PreparedBuild,
     store: &'a NativeStore,
     late: std::cell::RefCell<late_inputs::LateInputs>,
     policy: &'a ExecutionPolicy,
     deadline: Instant,
     diagnostic_limit: u64,
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    observation: Option<&'a crate::discovery::runtime::ObservationSession>,
 }
 
 impl LinkExecution<'_> {
@@ -1260,6 +1475,83 @@ impl LinkExecution<'_> {
     #[must_use = "the resolver needs the live compiler namespace"]
     pub const fn plan(&self) -> &SandboxPlan {
         &self.build.plan
+    }
+
+    /// Inspect independent operands in the actual paused compiler namespace
+    /// under a single pathname-operation permit and aggregate metadata budget.
+    ///
+    /// # Errors
+    /// Invalid response, sandbox, budget, cancellation or deadline failure.
+    pub fn snapshot_link_paths(
+        &self,
+        probes: &BTreeSet<crate::wire::LinkProbe>,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<BTreeMap<crate::wire::LinkProbe, crate::wire::LinkProbeOutcome>> {
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let _permit = self
+            .observation
+            .map(crate::discovery::runtime::ObservationSession::path_permit)
+            .transpose()?;
+        ensure!(!probes.is_empty(), "empty linker probe batch");
+        // Measure the actual representation, including map/variant overhead,
+        // instead of assuming a particular codec's integer or option widths.
+        let header = sccache_binary_codec::encoding().encoded_size(&crate::wire::LinkResponse {
+            invocation: ContentId([0; 32]),
+            snapshots: BTreeMap::new(),
+        })?;
+        let absent = sccache_binary_codec::encoding()
+            .encoded_size(&crate::wire::LinkProbeOutcome::Missing)?;
+        let mut remaining = self
+            .diagnostic_limit
+            .checked_sub(header)
+            .context("linker probe budget too small")?;
+        let mut snapshots = BTreeMap::new();
+        for probe in probes {
+            check()?;
+            let overhead = sccache_binary_codec::encoding()
+                .encoded_size(&(probe, crate::wire::LinkProbeOutcome::Missing))?;
+            remaining = remaining
+                .checked_sub(overhead)
+                .context("linker probe batch exceeds metadata limit")?;
+            let snapshot = self
+                .namespace
+                .snapshot(probe, self.build, remaining, check)?;
+            let bytes = sccache_binary_codec::encoding()
+                .encoded_size(&snapshot)?
+                .checked_sub(absent)
+                .context("invalid snapshot size")?;
+            remaining = remaining
+                .checked_sub(bytes)
+                .context("linker probe batch exceeds metadata limit")?;
+            snapshots.insert(probe.clone(), snapshot);
+        }
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(session) = self.observation {
+            use crate::wire::LinkProbeOutcome;
+            let missing = snapshots
+                .iter()
+                .filter(|(_, outcome)| **outcome == LinkProbeOutcome::Missing)
+                .map(|(probe, _)| probe.path.clone())
+                .collect::<BTreeSet<_>>();
+            if !missing.is_empty() {
+                let namespace = self.build.live_manifest_namespace()?;
+                let shadowed = session.shadowed_link_operands(&namespace, &missing)?;
+                for (probe, outcome) in &mut snapshots {
+                    if *outcome == LinkProbeOutcome::Missing && shadowed.contains(&probe.path) {
+                        *outcome = LinkProbeOutcome::Shadowed;
+                    }
+                }
+            }
+        }
+        Ok(snapshots)
     }
 
     /// Run a resolved linker in the original prepared namespace. The
@@ -1297,6 +1589,38 @@ impl LinkExecution<'_> {
         self.run_continuation(command, Some(lease), check)
     }
 
+    fn run_process(
+        &self,
+        plan: &SandboxPlan,
+        invocation: &SandboxInvocation,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<ProcessResult> {
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(session) = self.observation {
+            return run_observed_process(
+                plan,
+                Stdio::null(),
+                invocation,
+                self.policy,
+                session,
+                check,
+            );
+        }
+        run_child(
+            plan,
+            Stdio::null(),
+            invocation,
+            self.policy,
+            self.deadline,
+            check,
+            None,
+        )
+    }
+
     fn run_continuation(
         &self,
         command: &crate::CommandSpec,
@@ -1315,15 +1639,7 @@ impl LinkExecution<'_> {
             extended_root,
             check,
         )?;
-        let mut result = run_child(
-            &plan,
-            Stdio::null(),
-            &invocation,
-            self.policy,
-            self.deadline,
-            check,
-            None,
-        )?;
+        let mut result = self.run_process(&plan, &invocation, check)?;
         let mut remaining = self.diagnostic_limit;
         let mut read = |file: &mut File| -> Result<Vec<u8>> {
             file.rewind()?;
@@ -1366,6 +1682,15 @@ pub struct LiveLinker<'a> {
     pub resolve: &'a mut LinkResolver<'a>,
 }
 
+fn prepare_link_relay(
+    build: &PreparedBuild,
+    linker: &LiveLinker<'_>,
+) -> Result<link_relay::LinkRelay> {
+    let (point, view) = backing(&build.views, &linker.control)?;
+    let directory = view.writable_path(relative(&linker.control, point)?)?;
+    link_relay::LinkRelay::new(directory, linker.metadata_limit, linker.max_requests)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "live execution retains its verified CAS store"
@@ -1381,35 +1706,36 @@ fn run_live_child(
     linker: &mut LiveLinker<'_>,
     early: Option<&mut EarlyCapture<'_, '_>>,
 ) -> Result<ProcessResult> {
-    // The control directory must be an explicitly writable private mount.
-    // The compiler never receives an executor-owned host path.
-    let (point, view) = backing(&build.views, &linker.control)?;
-    let directory = view.writable_path(relative(&linker.control, point)?)?;
-    let mut relay =
-        link_relay::LinkRelay::new(directory, linker.metadata_limit, linker.max_requests)?;
+    let mut relay = prepare_link_relay(build, linker)?;
     let mut execution = ChildExecution::start(&build.plan, stdin, invocation, policy, check)?;
     let context = LinkExecution {
+        namespace: link_probe::LinkNamespace::new(&execution.files.sandbox_status),
         build,
         store,
         late: std::cell::RefCell::new(late_inputs::LateInputs::default()),
         policy,
         deadline,
         diagnostic_limit: linker.metadata_limit,
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        observation: None,
     };
     let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
         (linker.resolve)(request, &context, check)
     };
     let status = execution.child.wait_with(
         deadline,
-        &execution.stderr,
+        &execution.files.stderr,
         early,
         check,
         Some(&mut relay),
         &mut resolve,
     )?;
-    let result = execution.finish(status, check)?;
     context.late.into_inner().finish(check)?;
-    Ok(result)
+    execution.files.finish(status, check)
 }
 
 /// Execution callbacks. Early observation is explicit and requires the
@@ -1448,8 +1774,9 @@ pub fn execute(
         budget,
         &mut progress,
         observer,
-        None,
-    )
+        ExecutionMode::Plain,
+    )?
+    .context("ordinary execution cannot request dependency retry")
 }
 
 /// Run one live compiler with an explicit linker continuation resolver.
@@ -1486,13 +1813,273 @@ pub fn execute_with_linker(
         budget,
         &mut progress,
         observer,
-        Some(linker),
+        ExecutionMode::Link(linker),
+    )?
+    .context("link-only execution cannot request dependency retry")
+}
+
+enum ExecutionMode<'a, 'b> {
+    Plain,
+    Link(&'a mut LiveLinker<'b>),
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    Observed(ObservationAttempt<'a, 'b>),
+}
+
+/// Approval callback for a completed execution attempt.
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub type RuntimeApproval<'a> = dyn FnMut(
+        ExitStatus,
+        crate::runtime_receipt::RuntimeReceipt,
+        &mut Checkpoint<'_>,
+    ) -> Result<Option<ContentId>>
+    + 'a;
+
+/// Origin approval for one exact early artifact and its completed observation prefix.
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub type RuntimeEarlyApproval<'a> = dyn FnMut(
+        &EarlyArtifact,
+        crate::runtime_receipt::RuntimeReceipt,
+        &mut Checkpoint<'_>,
+    ) -> Result<bool>
+    + 'a;
+
+/// The receipt callback owns origin validation and returns whether this
+/// exact attempt may proceed to capture. False discards its private outputs.
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub struct ObservationAttempt<'a, 'b> {
+    pub metadata_limit: u64,
+    pub incremental_seed: Option<&'a ObservedIncrementalSeed>,
+    pub linker: Option<&'a mut LiveLinker<'b>>,
+    pub approve: &'a mut RuntimeApproval<'a>,
+    pub early: Option<EarlyArtifactObserver<'a>>,
+    pub approve_early: Option<&'a mut RuntimeEarlyApproval<'a>>,
+}
+
+/// Run a provisional observed attempt and capture only approved outputs.
+///
+/// All compiler and live linker processes contribute to one receipt. A
+/// retry discards the entire private build before any output is staged.
+///
+/// # Errors
+/// Invalid specification, execution, observation or origin validation failure.
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn execute_observed(
+    spec: &ExecutionSpec,
+    store: &NativeStore,
+    policy: &ExecutionPolicy,
+    inputs: &[Arc<TreeLease>],
+    mut progress: impl FnMut() -> Result<()>,
+    phase: impl FnMut(ExecutionPhase),
+    mut attempt: ObservationAttempt<'_, '_>,
+) -> Result<Option<CapturedExecution>> {
+    ensure!(
+        spec.runtime_dependencies.observes(),
+        "missing runtime observation policy"
+    );
+    ensure!(
+        spec.late_link.is_some() == attempt.linker.is_some(),
+        "inconsistent linker observation policy"
+    );
+    if let Some(linker) = &attempt.linker {
+        ensure!(
+            spec.scratch.contains(&linker.control),
+            "linker control directory is not declared scratch"
+        );
+    }
+    ensure!(
+        attempt.early.is_some() == attempt.approve_early.is_some(),
+        "early metadata requires origin prefix approval"
+    );
+    let budget = Some(store.reserve_staging(0)?);
+    let early = attempt.early.take();
+    execute_inner(
+        spec,
+        store,
+        policy,
+        inputs,
+        budget,
+        &mut progress,
+        ExecutionObserver { phase, early },
+        ExecutionMode::Observed(attempt),
     )
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn run_observed_process(
+    plan: &SandboxPlan,
+    stdin: Stdio,
+    invocation: &SandboxInvocation,
+    policy: &ExecutionPolicy,
+    session: &crate::discovery::runtime::ObservationSession,
+    check: &mut Checkpoint<'_>,
+) -> Result<ProcessResult> {
+    let ChildLaunch { command, files } =
+        ChildLaunch::new(plan, stdin, invocation, policy, check, true)?;
+    let status = crate::discovery::runtime::observe_command(command, session, check)?;
+    files.finish(status, check)
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn observe_with_early(
+    command: std::process::Command,
+    stderr: &File,
+    session: &crate::discovery::runtime::ObservationSession,
+    guard: Option<ContentId>,
+    early: Option<(&mut EarlyCapture<'_, '_>, &mut RuntimeEarlyApproval<'_>)>,
+    check: &mut Checkpoint<'_>,
+) -> Result<ExitStatus> {
+    let mut early = early
+        .map(|(capture, approve)| -> Result<_> {
+            Ok((MetadataEvents::new(stderr)?, capture, approve))
+        })
+        .transpose()?;
+    crate::discovery::runtime::observe_command(command, session, &mut || {
+        check()?;
+        if let Some((events, capture, approve)) = &mut early {
+            events.drain(stderr, capture, check, &mut |artifact, check| {
+                let Some(mut receipt) = session.prefix()? else {
+                    return Ok(false);
+                };
+                receipt.incremental_guard = guard;
+                approve(artifact, receipt, check)
+            })?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn run_observed_attempt(
+    build: &PreparedBuild,
+    store: &NativeStore,
+    stdin: Stdio,
+    (policy, deadline): (&ExecutionPolicy, Instant),
+    attempt: ObservationAttempt<'_, '_>,
+    early: Option<&mut EarlyCapture<'_, '_>>,
+    check: &mut Checkpoint<'_>,
+) -> Result<Option<(ProcessResult, ContentId)>> {
+    let mut private_mounts = BTreeMap::new();
+    if let Some(incremental) = &build.incremental {
+        private_mounts.insert(
+            BuildPath::new(crate::RUST_INCREMENTAL_DIRECTORY.as_bytes().to_vec())?,
+            incremental.initial_manifest.clone(),
+        );
+    }
+    // A cross-binding hardlink group materializes its entire backing
+    // view. Canonicalize directory streams even in the read-only region
+    // of that physical tree, not just in declared writable locations.
+    let mut physical_directories = build.writable.clone();
+    physical_directories.extend(
+        build
+            .views
+            .iter()
+            .filter(|(_, view)| view.has_physical_root())
+            .map(|(point, _)| point.clone()),
+    );
+    // Reserve room for the guard in addition to the traced evidence.
+    let session = crate::discovery::runtime::ObservationSession::with_private_mounts(
+        attempt
+            .metadata_limit
+            .checked_sub(33)
+            .context("runtime receipt limit too small")?,
+        private_mounts,
+        Some(physical_directories),
+    )?;
+    let guard = build
+        .incremental
+        .as_ref()
+        .and_then(|workspace| workspace.guard);
+    let early = early.zip(attempt.approve_early);
+    let result = if let Some(linker) = attempt.linker {
+        let mut relay = prepare_link_relay(build, linker)?;
+        let control = linker.control.clone();
+        session.created_node(
+            &BuildPath::new([control.as_bytes(), b"/requests"].concat())?,
+            libc::S_IFIFO,
+        )?;
+        let ChildLaunch { command, files } =
+            ChildLaunch::new(&build.plan, stdin, &build.invocation, policy, check, true)?;
+        let context = LinkExecution {
+            namespace: link_probe::LinkNamespace::new(&files.sandbox_status),
+            build,
+            store,
+            policy,
+            deadline,
+            late: std::cell::RefCell::new(late_inputs::LateInputs::default()),
+            diagnostic_limit: linker.metadata_limit,
+            observation: Some(&session),
+        };
+        let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
+            (linker.resolve)(request, &context, check)
+        };
+        let status =
+            observe_with_early(command, &files.stderr, &session, guard, early, &mut || {
+                check()?;
+                drain_link_requests(&mut relay, check, &mut resolve, &mut |pending, result| {
+                    let permit = session.path_permit()?;
+                    pending.reply(result, &mut |index, name| {
+                        let suffix = format!("/invocation-{index}/{name}");
+                        session.created_node(
+                            &BuildPath::new([control.as_bytes(), suffix.as_bytes()].concat())?,
+                            libc::S_IFREG,
+                        )
+                    })?;
+                    drop(permit);
+                    Ok(())
+                })
+            })?;
+        context.late.into_inner().finish(check)?;
+        files.finish(status, check)?
+    } else {
+        let ChildLaunch { command, files } =
+            ChildLaunch::new(&build.plan, stdin, &build.invocation, policy, check, true)?;
+        let status = observe_with_early(command, &files.stderr, &session, guard, early, check)?;
+        files.finish(status, check)?
+    };
+    let mut receipt = session.finish()?;
+    receipt.incremental_guard = guard;
+    Ok((attempt.approve)(result.status, receipt, check)?.map(|guard| (result, guard)))
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "live linker control is independent of normal execution policy"
+    reason = "one execution lifecycle owns preparation, process, capture, and timing"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one execution lifecycle owns preparation, process, capture, and timing"
 )]
 fn execute_inner(
     spec: &ExecutionSpec,
@@ -1502,12 +2089,37 @@ fn execute_inner(
     budget: Option<StageBudget>,
     progress: &mut dyn FnMut() -> Result<()>,
     observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
-    linker: Option<&mut LiveLinker<'_>>,
-) -> Result<CapturedExecution> {
+    mode: ExecutionMode<'_, '_>,
+) -> Result<Option<CapturedExecution>> {
     let ExecutionObserver { mut phase, early } = observer;
     let started = Instant::now();
     phase(ExecutionPhase::Preparation);
     spec.validate()?;
+    ensure!(
+        !matches!(
+            spec.runtime_dependencies,
+            crate::wire::RuntimeDependencies::Verified { .. }
+        ),
+        "verified runtime lookup is not executable"
+    );
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    ensure!(
+        spec.runtime_dependencies.observes() == matches!(&mode, ExecutionMode::Observed(_)),
+        "execution does not match runtime observation policy"
+    );
+    #[cfg(not(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    ensure!(
+        !spec.runtime_dependencies.observes(),
+        "runtime observation unsupported on worker ABI"
+    );
     ensure!(
         budget
             .as_ref()
@@ -1533,7 +2145,23 @@ fn execute_inner(
     };
     let mut check = || control.check();
     check()?;
-    let mut build = PreparedBuild::prepare(spec, store, &policy.scratch, inputs, &mut check)?;
+    let approved_seed = match &mode {
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        ExecutionMode::Observed(attempt) => attempt.incremental_seed,
+        _ => None,
+    };
+    let mut build = PreparedBuild::prepare(
+        spec,
+        store,
+        &policy.scratch,
+        inputs,
+        approved_seed,
+        &mut check,
+    )?;
     check()?;
     let mut early = early
         .filter(|observer| !observer.outputs.is_empty())
@@ -1551,8 +2179,8 @@ fn execute_inner(
     let running = Instant::now();
     phase(ExecutionPhase::Process);
     let stdin = std::mem::replace(&mut build.stdin, Stdio::null());
-    let process_result = match linker {
-        Some(linker) => run_live_child(
+    let process_result = match mode {
+        ExecutionMode::Link(linker) => run_live_child(
             &build,
             store,
             stdin,
@@ -1563,7 +2191,7 @@ fn execute_inner(
             linker,
             early.as_mut(),
         )?,
-        None => run_child(
+        ExecutionMode::Plain => run_child(
             &build.plan,
             stdin,
             &build.invocation,
@@ -1572,6 +2200,29 @@ fn execute_inner(
             &mut check,
             early.as_mut(),
         )?,
+        #[cfg(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        ExecutionMode::Observed(attempt) => {
+            let Some((result, guard)) = run_observed_attempt(
+                &build,
+                store,
+                stdin,
+                (policy, deadline),
+                attempt,
+                early.as_mut(),
+                &mut check,
+            )?
+            else {
+                return Ok(None);
+            };
+            if let Some(workspace) = &mut build.incremental {
+                workspace.guard = Some(guard);
+            }
+            result
+        }
     };
     let process = running.elapsed();
     phase(ExecutionPhase::Capture);
@@ -1597,7 +2248,7 @@ fn execute_inner(
     if result.status.success() {
         result.incremental = build.incremental;
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 fn record_timings(

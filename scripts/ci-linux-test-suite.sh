@@ -44,6 +44,17 @@ case "$tier" in
       compiler::native::tests::native_relative_link_namespace_is_relocatable
       compiler::native_query::tests::queries_without_memo_preserve_status_and_enforce_admitted_output_limit
       execution::tests::live_linker_preserves_codegen_and_post_link_processing
+      execution::tests::observed_linker_probes_share_live_compiler_namespace
+      execution::tests::observed_retry_captures_only_the_approved_attempt
+      execution::tests::observed_early_artifact_precedes_final_validation
+      execution::tests::composed_caller_hardlinks_retain_worker_inode_and_write_propagation
+      execution::tests::concurrent_namespace_operations_preserve_observation_order
+      execution::tests::process_aliases_resolve_through_caller_symlinks_without_importing_procfs
+      execution::tests::descriptor_aliases_preserve_unnamed_and_unlinked_inodes
+      execution::tests::distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays
+      compiler::native::tests::native_substituted_assembler_observation_replays_and_invalidates
+      compiler::native::tests::native_runtime_incremental_external_input_mutation
+      compiler::native::tests::native_runtime_incremental_dual_role_input_mutation
       execution::tests::incremental_split_link_capture_has_identical_complete_results
       execution::tests::incremental_split_link_capture_preserves_explicit_auxiliary_outputs
       execution::tests::split_link_capture_preserves_colliding_immutable_input
@@ -71,24 +82,30 @@ case "$tier" in
       intermediate_fs::tests::mounted_spool_eviction_preserves_live_mmap_after_file_close
       sandbox::tests::discovery_executes_without_procfs_and_denies_nested_namespaces
       sandbox::tests::executes_isolated_process_with_readonly_inputs_and_private_outputs
+      sandbox::tests::observes_worker_namespace_lookup_outcomes_and_directory_entries
     )
     printf -v smoke_filter 'test(=%s) | ' "${smoke_cases[@]}"
     smoke_filter=${smoke_filter% | }
     ignored=default
     ;;
   focused)
-    binary="${2:?integration test target required}"
+    binary="${2:?test target required}"
     filter="${3:?Nextest filter expression required}"
-    [[ "$binary" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ && -f "tests/$binary.rs" ]] || {
-      echo "Unknown integration test target: $binary" >&2; exit 2;
-    }
-    [[ "$binary" != dashboard_browser ]] || {
-      echo 'Dashboard browser qualification requires the verified production bundle; use the release workflow.' >&2; exit 2;
-    }
-    # Compile only the selected integration binary and its actual application
+    if [[ "$binary" == lib ]]; then
+      selection=(--lib)
+    else
+      [[ "$binary" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ && -f "tests/$binary.rs" ]] || {
+        echo "Unknown test target: $binary" >&2; exit 2;
+      }
+      [[ "$binary" != dashboard_browser ]] || {
+        echo 'Dashboard browser qualification requires the verified production bundle; use the release workflow.' >&2; exit 2;
+      }
+      selection=(--test "$binary")
+    fi
+    # Compile only the selected test target and its actual application
     # subject. A manual selection never changes the ordinary PR/release gates.
     compile_inventory --locked -p sccache --target x86_64-unknown-linux-gnu \
-      --no-default-features --features dist-tests --cargo-profile ci --test "$binary"
+      --no-default-features --features dist-tests --cargo-profile ci "${selection[@]}"
     run_inventory --run-ignored all --success-output immediate -E "$filter"
     exit
     ;;
@@ -101,7 +118,7 @@ case "$tier" in
     ;;
   release-core|release-final)
     : "${2:?release test archive required}"
-    filter='not test(/_benchmark$|(^|::)benchmark_/) & not test(=dashboard_fixture_process) & not test(=native_final_binary_smoke)'
+    filter='not test(/_benchmark$|(^|::)benchmark_/) & not test(=dashboard_fixture_process) & not test(=native_final_binary_smoke) & not test(=native_recorded_compiler_invocation)'
     if [[ $tier == release-core ]]; then
       filter+=' & not binary(=dashboard_browser)'
     else

@@ -25,9 +25,11 @@ const RESOLUTION: ResolveFlags = ResolveFlags::BENEATH
 
 pub use crate::wire::LinkRequest;
 
-/// Actual linker exit status and diagnostics, not a synthetic success.
-/// The compiler remains responsible for its own final status and output
-/// handling (including post-link processing).
+/// Linker exit status and diagnostics, or a provisional attempt restart.
+///
+/// The compiler remains responsible for its final status and output
+/// handling (including post-link processing). A restart cannot publish
+/// the current attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkReply {
     pub status: LinkExit,
@@ -36,10 +38,13 @@ pub struct LinkReply {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Portable status returned by the real linker process.
+/// Portable linker continuation result.
 pub enum LinkExit {
     Code(u8),
     Signal(u8),
+    /// Runtime discovery expanded the root. Do not execute a linker in
+    /// the old namespace; end the provisional compiler attempt instead.
+    Restart,
 }
 
 fn fields(bytes: &[u8]) -> Result<Vec<&[u8]>> {
@@ -152,6 +157,7 @@ impl LinkRequest {
             cwd,
             environment,
             responses,
+            snapshots: BTreeMap::new(),
             existing_paths,
         };
         request.validate()?;
@@ -228,6 +234,7 @@ impl LinkRelay {
                 return Ok(Some(PendingLink {
                     directory,
                     request,
+                    index,
                     limit: self.limit,
                 }));
             }
@@ -247,11 +254,16 @@ impl LinkRelay {
 pub struct PendingLink {
     directory: File,
     pub(crate) request: LinkRequest,
+    index: u64,
     limit: u64,
 }
 
 impl PendingLink {
-    pub(crate) fn reply(self, result: &LinkReply) -> Result<()> {
+    pub(crate) fn reply(
+        self,
+        result: &LinkReply,
+        created: &mut dyn FnMut(u64, &str) -> Result<()>,
+    ) -> Result<()> {
         let length = result
             .stdout
             .len()
@@ -270,6 +282,7 @@ impl PendingLink {
                 RESOLUTION,
             )?);
             file.write_all(bytes)?;
+            created(self.index, name)?;
         }
         // The relay opens its private FIFO RDWR before notifying us; this
         // open must never block if the compiler has already exited.
@@ -287,6 +300,7 @@ impl PendingLink {
         match result.status {
             LinkExit::Code(code) => writeln!(fifo, "exit {code}")?,
             LinkExit::Signal(signal) => writeln!(fifo, "signal {signal}")?,
+            LinkExit::Restart => writeln!(fifo, "restart")?,
         }
         Ok(())
     }
@@ -339,11 +353,21 @@ mod tests {
             pending.request.existing_paths[b"/tmp/generated.o".as_slice()].as_bytes(),
             b"/tmp/generated.o"
         );
-        pending.reply(&LinkReply {
-            status: LinkExit::Code(17),
-            stdout: b"link output".to_vec(),
-            stderr: b"link error".to_vec(),
-        })?;
+        let mut recorded = Vec::new();
+        pending.reply(
+            &LinkReply {
+                status: LinkExit::Code(17),
+                stdout: b"link output".to_vec(),
+                stderr: b"link error".to_vec(),
+            },
+            &mut |index, name| {
+                assert_eq!(index, 0);
+                assert!(directory.join(name).is_file());
+                recorded.push(name.to_owned());
+                Ok(())
+            },
+        )?;
+        assert_eq!(recorded, ["stdout", "stderr"]);
         let mut status = [0; 8];
         response.read_exact(&mut status)?;
         assert_eq!(&status, b"exit 17\n");

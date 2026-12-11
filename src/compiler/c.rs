@@ -1131,6 +1131,7 @@ enum CSourceInput {
     File {
         path: PathBuf,
         bytes: Vec<u8>,
+        projection: Option<super::canonical_native::ExecutionProjection>,
     },
     Stdin(Arc<[u8]>),
     CanonicalAssembly(Vec<u8>),
@@ -1142,6 +1143,7 @@ impl CSourceInput {
         replay: Option<SourceReplay>,
         assembly: Option<Vec<u8>>,
         preprocessed: Vec<u8>,
+        preprocessed_projection: Option<super::canonical_native::ExecutionProjection>,
         cwd: &Path,
         input: &Path,
     ) -> Self {
@@ -1158,13 +1160,14 @@ impl CSourceInput {
             (None, None) => Self::File {
                 path: cwd.join(input),
                 bytes: preprocessed,
+                projection: preprocessed_projection,
             },
         }
     }
 
     const fn projection(&self) -> Option<&super::canonical_native::ExecutionProjection> {
         match self {
-            Self::Replay { projection, .. } => projection.as_ref(),
+            Self::Replay { projection, .. } | Self::File { projection, .. } => projection.as_ref(),
             _ => None,
         }
     }
@@ -2268,6 +2271,64 @@ where
             // semantic coordinates. User extensions and unexpected helpers
             // can observe the entire physical namespace.
             let absolute_identity = opaque || opaque_executable;
+            // The ordinary source compiler consumes the reproducible
+            // clock during preprocessing. Qualify equivalent epochs by
+            // asking that compiler, then execute with the same canonical
+            // representative. Arbitrary helpers and serialized compiler
+            // state retain their exact execution environment.
+            let (output, paths, environment) = if !absolute_identity
+                && known_executables.is_some()
+                && output.status.success()
+                && relocatable_object(&parsed_args)
+                && !super::canonical_native::serialized_compiler_paths(&parsed_args)
+                && !super::canonical_native::observes_invocation(&parsed_args)
+                && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+                && !self.original_arguments.iter().any(|arg| {
+                    let bytes = arg.as_encoded_bytes();
+                    bytes.starts_with(b"-B")
+                        || bytes.starts_with(b"-Xclang")
+                        || bytes.starts_with(b"-Xassembler")
+                        || bytes.starts_with(b"-mllvm")
+                })
+                && !environment.iter().any(|(name, value)| {
+                    !value.is_empty()
+                        && matches!(
+                            name.to_str(),
+                            Some("CCC_OVERRIDE_OPTIONS" | "GCC_EXEC_PREFIX" | "COMPILER_PATH")
+                        )
+                })
+                && validate_automatic_c_toolchain(&self.executable, &environment).is_ok()
+                && super::c_driver_environment::source_epoch_candidates(&environment).is_some()
+            {
+                let executable = self.executable.clone();
+                let args = parsed_args.clone();
+                let directory = cwd.clone();
+                let stdin = self.stdin.clone();
+                super::preparation::blocking(pool, move || {
+                    let environment = super::c_driver_environment::qualify_source_epoch(
+                        environment,
+                        |candidate| {
+                            let (candidate_output, candidate_paths) =
+                                super::gcc::trace_source_preprocessing(
+                                    kind,
+                                    &executable,
+                                    &args,
+                                    &directory,
+                                    candidate,
+                                    stdin.as_deref(),
+                                )?;
+                            Ok(candidate_output.status == output.status
+                                && candidate_output.stdout == output.stdout
+                                && candidate_output.stderr == output.stderr
+                                && candidate_paths == paths)
+                        },
+                    );
+                    (output, paths, environment)
+                })
+                .await?
+            } else {
+                (output, paths, environment)
+            };
             // The original preprocessing and executable closure have already
             // been observed. Canonical macro spelling is used in the replay
             // argv, key, recorded metadata and verbose diagnostics alike.
@@ -2772,10 +2833,12 @@ where
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        // Observe the actual normalized execution namespace, not merely a
+        // hash of normalized source paths. Reuse the same compiler-qualified
+        // projection for ordinary relocatable objects and serialized IR.
         let projection = if (gcov_candidate
             || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args))
-            || (source_projection_required
-                && (relocate_native_object || relocate_split_dwarf)
+            || ((relocate_native_object || (source_projection_required && relocate_split_dwarf))
                 && !super::canonical_native::serialized_compiler_paths(&parsed_args)))
             && self.stdin.is_none()
             && !super::canonical_native::observes_invocation(&parsed_args)
@@ -2786,8 +2849,9 @@ where
             && let Some(paths) = &canonical_native
             && let Some(preparation) = &native
             && let Some((_, observed, false)) = &source_observation
+            && let Some(projection) = super::canonical_native::ExecutionProjection::new(paths)
+                .with_relative_geometry(&cwd, &parsed_args.input, observed, &preprocessor_output)
         {
-            let projection = super::canonical_native::ExecutionProjection::new(paths);
             let mut transformer = dist::PathTransformer::new();
             projection.configure(&mut transformer);
             let candidate = self
@@ -2842,10 +2906,7 @@ where
                         .chain(&parsed_args.extra_dist_files)
                         .cloned()
                         .collect::<Vec<_>>();
-                    let expected = super::canonical_native::expected_preprocessing(
-                        &preprocessor_output,
-                        paths,
-                    );
+                    let expected = projection.expected_preprocessing(&preprocessor_output);
                     match super::preparation::blocking(pool, move || {
                         projection.verify(
                             &observed,
@@ -2860,13 +2921,13 @@ where
                     {
                         Ok(projection) => Some(projection),
                         Err(error) => {
-                            debug!("Canonical IR projection rejected: {error:#}");
+                            debug!("Canonical source projection rejected: {error:#}");
                             None
                         }
                     }
                 }
                 Err(error) => {
-                    debug!("Canonical IR command rejected: {error:#}");
+                    debug!("Canonical source command rejected: {error:#}");
                     None
                 }
             }
@@ -3101,8 +3162,8 @@ where
             && parsed_args.common_args.iter().any(|arg| arg == "-Werror")
             && super::canonical_native::tokenless_translation_unit(&preprocessor_output)
             && let Some(replay) = &source_replay
-            && replay.prefix_maps.is_some()
-            && replay.projection.is_none()
+            && !source_projection_required
+            && (replay.prefix_maps.is_some() || replay.projection.is_some())
             && let Some(arguments) = super::c_reproducibility::empty_translation_unit_arguments(
                 self.compiler.kind(),
                 &parsed_args.common_args,
@@ -3160,6 +3221,63 @@ where
             } else {
                 None
             };
+            // The projected original and the canonical candidate are different
+            // commands. Qualify the candidate in the same execution geometry
+            // before reusing the original tree proof. The physical replay
+            // retains its original arguments and the already qualified tree.
+            let candidate_input = match (candidate_input, &replay.projection) {
+                (Some(input), Some(projection)) => {
+                    let mut transformer = dist::PathTransformer::new();
+                    projection.configure(&mut transformer);
+                    let command = self
+                        .compiler
+                        .generate_native_command(CCompileContext {
+                            path_transformer: &mut transformer,
+                            executable: &self.executable,
+                            parsed_args: &candidate,
+                            cwd: &cwd,
+                            env_vars: &env_vars,
+                            native_resolution: None,
+                            native_source: true,
+                        })
+                        .and_then(|mut command| {
+                            projection.command(&mut command)?;
+                            Ok(command)
+                        });
+                    if let (Ok(command), Some(preparation)) = (command, native.as_ref()) {
+                        let projection = projection.clone();
+                        let expected_tree = projection.verified_tree();
+                        let expected = projection.expected_preprocessing(&input);
+                        let paths = replay.paths.clone();
+                        let additional = candidate
+                            .extra_hash_files
+                            .iter()
+                            .chain(&candidate.extra_dist_files)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        let directory = cwd.clone();
+                        let preparation = preparation.clone();
+                        let verified = super::preparation::blocking(pool, move || {
+                            projection.verify(
+                                &paths,
+                                &additional,
+                                &directory,
+                                &command,
+                                &expected,
+                                &preparation,
+                            )
+                        })
+                        .await?;
+                        match verified {
+                            Ok(proof) if proof.verified_tree() == expected_tree => Some(input),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                (input, _) => input,
+            };
             if let (Some(diagnostics), Some(input)) = (validation, candidate_input) {
                 let canonical_input =
                     PreprocessedAnalysis::new(&input, canonical_native.as_ref(), relative);
@@ -3181,6 +3299,27 @@ where
             (key, None)
         };
 
+        // A preprocessed assembly action still has an execution namespace:
+        // the actual assembler can select additional files at runtime.
+        // Its already admitted source stream does not require another
+        // preprocessing probe, but its relative paths must use the same
+        // canonical execution frame as an original-source replay.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let preprocessed_projection = if can_normalize_assembly
+            && !canonical_section_assembly
+            && !exact_source_coordinates
+            && !super::canonical_native::observes_invocation(&parsed_args)
+            && let Some(paths) = &canonical_native
+        {
+            super::canonical_native::ExecutionProjection::new(paths).with_relative_geometry(
+                &cwd,
+                &parsed_args.input,
+                &super::discovery::DiscoveryPaths::default(),
+                &preprocessor_output,
+            )
+        } else {
+            None
+        };
         // The integrated assembler can checksum its preprocessed input in
         // DWARF. Normalize the actual stream rather than merely its key.
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -3199,6 +3338,7 @@ where
             source_replay,
             canonical_assembly,
             preprocessor_output,
+            preprocessed_projection,
             &cwd,
             &parsed_args.input,
         );
@@ -3671,8 +3811,8 @@ fn contains_inline_assembler_file_directive(bytes: &[u8]) -> bool {
 /// Literal inline assembler files use the same recursive include graph as
 /// standalone assembly. Unsupported nonliteral templates are explicit errors,
 /// never successful cache entries with an incomplete dependency declaration.
-#[cfg(any(test, all(feature = "dist-client", target_os = "linux")))]
-pub(super) fn inline_assembler_file_dependencies(
+#[cfg(test)]
+fn inline_assembler_file_dependencies(
     bytes: &[u8],
     cwd: &Path,
     include_dirs: &[PathBuf],
@@ -3864,7 +4004,7 @@ fn driver_assembler_include_dirs(
 }
 
 /// Extract the actual assembler's search order from its argument tokens.
-/// Used by both the single-object and compound driver planners.
+/// Used by the legacy single-object planner.
 pub(super) fn assembler_stage_include_dirs<'a>(
     mut args: impl Iterator<Item = &'a [u8]>,
     cwd: &Path,
@@ -4087,6 +4227,9 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             *projection = None;
             *prefix_maps = None;
         }
+        if let CSourceInput::File { projection, .. } = &mut replay.source {
+            *projection = None;
+        }
         Some((Box::new(replay), None))
     }
 
@@ -4203,9 +4346,14 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
                 cwd: &self.cwd,
                 env_vars: &self.env_vars,
                 native_resolution: self.native_resolution.as_ref(),
-                native_source: true,
+                native_source: matches!(self.source, CSourceInput::Replay { .. }),
             })?;
-            CPackagingPolicy::ProjectedSourceReplay(Box::new(physical.into_spec()?))
+            let physical = Box::new(physical.into_spec()?);
+            if matches!(self.source, CSourceInput::Replay { .. }) {
+                CPackagingPolicy::ProjectedSourceReplay(physical)
+            } else {
+                CPackagingPolicy::ProjectedPreprocessed(physical)
+            }
         } else if let CSourceInput::Replay { prefix_maps, .. } = &self.source {
             if prefix_maps.is_some() {
                 CPackagingPolicy::SourceReplay
@@ -4222,6 +4370,15 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         } else {
             CPackagingPolicy::Full
         };
+        // A preprocessor proves source dependencies, not all codegen
+        // dependencies. Assembly macros, inline assembly and compiler-
+        // generated directives can select files without a literal .incbin
+        // token. Keep the existing optimized input preparation, but let
+        // the actual worker execution establish its complete closure.
+        let observe = matches!(
+            self.compiler.kind(),
+            CCompilerKind::Gcc | CCompilerKind::Clang
+        ) && !matches!(self.source, CSourceInput::CanonicalAssembly(_));
         let Self {
             parsed_args,
             cwd,
@@ -4260,6 +4417,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             inputs_packager,
             toolchain_packager,
             policy,
+            observe,
         ))
     }
 
@@ -4348,7 +4506,7 @@ impl CInputsPackager {
         let mut source_prefix_maps = None;
         let mut verified_tree = None;
         match source {
-            CSourceInput::File { path, bytes } => {
+            CSourceInput::File { path, bytes, .. } => {
                 if super::discovery::sandbox_null_input(&path)? {
                     ensure!(
                         bytes.is_empty(),
@@ -6028,7 +6186,7 @@ mod test {
     #[test]
     fn native_preprocessed_stdin_retains_one_shared_payload() -> Result<()> {
         let bytes = vec![b'x'; 1024 * 1024];
-        let source = CSourceInput::new(None, None, bytes, Path::new("/work"), Path::new("-"));
+        let source = CSourceInput::new(None, None, bytes, None, Path::new("/work"), Path::new("-"));
         let first = source.stdin().context("missing stdin")?;
         let second = source.stdin().context("missing stdin")?;
         assert!(Arc::ptr_eq(&first, &second));
@@ -6038,6 +6196,7 @@ mod test {
             None,
             Some(b".text\n".to_vec()),
             vec![b'x'; 1024 * 1024],
+            None,
             Path::new("/work"),
             Path::new("-"),
         );
@@ -6060,6 +6219,7 @@ mod test {
             source: CSourceInput::File {
                 path: root.join("empty/deep/../../source.c"),
                 bytes: b"int f(void) { return 42; }".to_vec(),
+                projection: None,
             },
             path_transformer: transformer,
             extra_dist_files: vec![root.join("empty/../data.bin")],

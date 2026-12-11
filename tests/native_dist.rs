@@ -2055,6 +2055,7 @@ impl LocalService {
             .is_test(true)
             .filter_level(log::LevelFilter::Warn)
             .filter_module("sccache::compiler::native", log::LevelFilter::Debug)
+            .filter_module("sccache::compiler::c", log::LevelFilter::Debug)
             .try_init();
         let socket = root.join("client.sock");
         let caller_config = root.join("caller.toml");
@@ -4899,6 +4900,556 @@ fn native_assembler_dependency_contracts() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
+fn native_runtime_opaque_directory_membership() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        fs::create_dir(cwd.join("membership"))?;
+        fs::write(cwd.join("membership/first"), b"original contents")?;
+        fs::write(
+            cwd.join("count_names.rs"),
+            br#"
+extern crate proc_macro;
+#[proc_macro]
+pub fn count_names(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let count = std::fs::read_dir("membership").unwrap().count();
+    format!("{count}usize").parse().unwrap()
+}
+"#,
+        )?;
+        fixture.run(
+            &fixture.rustc,
+            &[
+                "--crate-name",
+                "count_names",
+                "--crate-type=proc-macro",
+                "--edition=2024",
+                "--emit=link",
+                "count_names.rs",
+            ],
+            None,
+        )?;
+        fs::write(
+            cwd.join("consumer.rs"),
+            b"fn main() { println!(\"{}\", count_names::count_names!()); }",
+        )?;
+        let args = [
+            "--crate-name",
+            "consumer",
+            "--edition=2024",
+            "--emit=link",
+            "--extern",
+            "count_names=libcount_names.so",
+            "-o",
+            "consumer",
+            "consumer.rs",
+        ];
+        let compile = |count: &[u8]| -> Result<Vec<(String, String)>> {
+            let result = fixture.run(&fixture.rustc, &args, None)?;
+            let executable = cwd.join("consumer");
+            let output = Command::new(&executable).output()?;
+            assert!(output.status.success());
+            assert_eq!(output.stdout, count);
+            fs::remove_file(executable)?;
+            action_reports(&result)
+        };
+        let first = compile(b"1\n")?;
+        let key = |reports: &[(String, String)]| {
+            reports
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()
+        };
+        let hit = compile(b"1\n")?;
+        assert_eq!(key(&first), key(&hit));
+        assert!(hit.iter().all(|(_, origin)| origin == "hit"));
+        fs::write(cwd.join("membership/first"), b"unconsumed contents changed")?;
+        let unchanged = compile(b"1\n")?;
+        assert_eq!(key(&first), key(&unchanged));
+        assert!(unchanged.iter().all(|(_, origin)| origin == "hit"));
+        fs::write(cwd.join("membership/second"), b"new visible name")?;
+        let changed = compile(b"2\n")?;
+        assert_ne!(key(&first), key(&changed));
+        assert!(changed.iter().any(|(_, origin)| origin == "worker"));
+        let hit = compile(b"2\n")?;
+        assert_eq!(key(&changed), key(&hit));
+        assert!(hit.iter().all(|(_, origin)| origin == "hit"));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
+fn native_runtime_rust_global_assembly_dependency() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("probe.rs"), br#"
+macro_rules! embed {
+    ($name:literal) => {
+        core::arch::global_asm!(concat!(".pushsection .rodata\n.global payload\npayload:\n.incbin \"", $name, "\"\n.popsection"));
+    };
+}
+embed!("payload.bin");
+pub fn value() -> u32 { 42 }
+"#)?;
+        let payload = cwd.join("payload.bin");
+        fs::write(&payload, b"rust-global-asm-original")?;
+        let args = [
+            "--crate-name",
+            "probe",
+            "--crate-type=rlib",
+            "--edition=2024",
+            "--emit=link",
+            "probe.rs",
+        ];
+        let compile = |expected: &[u8], refresh: bool| -> Result<(String, String)> {
+            let output = fixture.run_configured(&fixture.rustc, &args, None, |command| {
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            })?;
+            let artifact = cwd.join("libprobe.rlib");
+            assert!(
+                fs::read(&artifact)?
+                    .windows(expected.len())
+                    .any(|part| part == expected)
+            );
+            fs::remove_file(artifact)?;
+            action_report(&output)
+        };
+        let (key, origin) = compile(b"rust-global-asm-original", false)?;
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            compile(b"rust-global-asm-original", false)?,
+            (key.clone(), "hit".into())
+        );
+        assert_eq!(
+            compile(b"rust-global-asm-original", true)?,
+            (key.clone(), "worker".into())
+        );
+        fs::write(&payload, b"rust-global-asm-modified")?;
+        let (changed, origin) = compile(b"rust-global-asm-modified", false)?;
+        assert_ne!(key, changed);
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            compile(b"rust-global-asm-modified", false)?,
+            (changed, "hit".into())
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_runtime_generated_assembler_directives() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        // The actual directive does not occur in either source file.
+        // The assembler's parameter substitution creates it at codegen time.
+        fs::write(
+            cwd.join("macro.s"),
+            br#"
+.section .rodata
+.macro embed operation
+.\operation "payload.bin"
+.endm
+embed incbin
+"#,
+        )?;
+        fs::write(cwd.join("macro.c"), br#"
+__asm__(".section .rodata\n.macro embed operation\n.\\operation \"payload.bin\"\n.endm\nembed incbin\n.text");
+int value;
+"#)?;
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            for source in ["macro.s", "macro.c"] {
+                let payload = cwd.join("payload.bin");
+                fs::write(&payload, b"generated-original")?;
+                let args = ["-c", source, "-o", "macro.o"];
+                let compile = |expected: &[u8], refresh: bool| -> Result<(String, String)> {
+                    let output = fixture.run_configured(compiler, &args, None, |command| {
+                        if refresh {
+                            command.env("SCCACHE_RECACHE", "1");
+                        }
+                    })?;
+                    let object = cwd.join("macro.o");
+                    assert!(
+                        fs::read(&object)?
+                            .windows(expected.len())
+                            .any(|part| part == expected)
+                    );
+                    fs::remove_file(object)?;
+                    action_report(&output)
+                };
+                let (key, origin) = compile(b"generated-original", false)?;
+                assert_eq!(origin, "worker");
+                assert_eq!(
+                    compile(b"generated-original", false)?,
+                    (key.clone(), "hit".into())
+                );
+                assert_eq!(
+                    compile(b"generated-original", true)?,
+                    (key.clone(), "worker".into())
+                );
+                fs::write(&payload, b"generated-modified")?;
+                let (changed, origin) = compile(b"generated-modified", false)?;
+                assert_ne!(key, changed);
+                assert_eq!(origin, "worker");
+                assert_eq!(
+                    compile(b"generated-modified", false)?,
+                    (changed, "hit".into())
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_runtime_dependency_publication_and_replay() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        let compiler = Path::new("/usr/bin/gcc");
+        fs::create_dir(cwd.join("first"))?;
+        fs::create_dir(cwd.join("second"))?;
+        let source = r#"
+void payload(void) {
+    asm volatile (".pushsection .rodata\n.incbin \"blob%c0.bin\"\n.popsection" : : "i"(7));
+}
+"#;
+        fs::write(cwd.join("input.c"), source)?;
+        let args = ["-c", "input.c", "-o", "input.o", "-Wa,-I,first,-I,second"];
+        let object = cwd.join("input.o");
+        let later = cwd.join("second/blob7.bin");
+        let earlier = cwd.join("first/blob7.bin");
+        let run = |payload: &[u8]| -> Result<(String, String)> {
+            let report = action_report(&fixture.run(compiler, &args, None)?)?;
+            let bytes = fs::read(&object)?;
+            assert!(bytes.windows(payload.len()).any(|part| part == payload));
+            fs::remove_file(&object)?;
+            Ok(report)
+        };
+        fs::write(&later, b"later-original-payload")?;
+        let (initial, origin) = run(b"later-original-payload")?;
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            run(b"later-original-payload")?,
+            (initial.clone(), "hit".into())
+        );
+        fs::write(&later, b"later-changed-payload")?;
+        let (modified, origin) = run(b"later-changed-payload")?;
+        assert_ne!(initial, modified);
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            run(b"later-changed-payload")?,
+            (modified.clone(), "hit".into())
+        );
+
+        // Introducing an earlier search candidate must invalidate the receipt
+        // even though the previously selected file's contents have not changed.
+        fs::write(&earlier, b"earlier-shadowing-payload")?;
+        let (shadowed, origin) = run(b"earlier-shadowing-payload")?;
+        assert_ne!(modified, shadowed);
+        assert_eq!(origin, "worker");
+        assert_eq!(run(b"earlier-shadowing-payload")?, (shadowed, "hit".into()));
+
+        fs::remove_file(earlier)?;
+        fs::remove_file(later)?;
+        let missing = fixture.run_raw(compiler, &args, None, |_| {})?;
+        assert_eq!(
+            missing.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&missing.stderr)
+        );
+        assert!(!object.exists());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_runtime_speculation_does_not_bind_unused_bytes() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        // The provisional empty selector causes the assembler to read the
+        // fallback. The real selector chooses the primary in the final run.
+        fs::create_dir(cwd.join("payloads"))?;
+        fs::write(
+            cwd.join("input.c"),
+            r#"
+void payload(void) {
+    asm volatile (".pushsection .rodata\n"
+                  ".set use_primary,0\n"
+                  ".include \"selector%c0.s\"\n"
+                  ".if use_primary\n"
+                  ".incbin \"payloads/primary.bin\"\n"
+                  ".else\n"
+                  ".incbin \"fallback.bin\"\n"
+                  ".endif\n.popsection" : : "i"(7));
+}
+"#,
+        )?;
+        fs::write(cwd.join("selector7.s"), b".set use_primary,1\n")?;
+        fs::write(cwd.join("payloads/primary.bin"), b"actual-selected-unique")?;
+        let fallback = cwd.join("fallback.bin");
+        fs::write(&fallback, b"speculative-unused-original")?;
+        let args = ["-c", "input.c", "-o", "input.o"];
+        let object = cwd.join("input.o");
+        let run = |force: bool| -> Result<(String, String)> {
+            let output = fixture.run_raw(Path::new("/usr/bin/gcc"), &args, None, |command| {
+                if force {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            })?;
+            let report = action_report(&output)?;
+            let bytes = fs::read(&object)?;
+            assert!(
+                bytes
+                    .windows(b"actual-selected-unique".len())
+                    .any(|part| part == b"actual-selected-unique")
+            );
+            fs::remove_file(&object)?;
+            Ok(report)
+        };
+        let (key, origin) = run(false)?;
+        assert_eq!(origin, "worker");
+        fs::write(&fallback, b"speculative-unused-modified")?;
+        assert_eq!(run(false)?, (key.clone(), "hit".into()));
+        assert_eq!(run(true)?, (key.clone(), "worker".into()));
+        fs::remove_file(&fallback)?;
+        assert_eq!(run(false)?, (key.clone(), "hit".into()));
+        assert_eq!(run(true)?, (key.clone(), "worker".into()));
+
+        // Replacing a retained parent directory with a symlink is a
+        // different namespace even though the selected bytes are identical.
+        fs::rename(cwd.join("payloads"), cwd.join("relocated"))?;
+        std::os::unix::fs::symlink("relocated", cwd.join("payloads"))?;
+        let (relocated, origin) = run(false)?;
+        assert_ne!(relocated, key);
+        assert_eq!(origin, "worker");
+        assert_eq!(run(false)?, (relocated, "hit".into()));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
+fn native_runtime_ir_dependency_publication_and_replay() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        let clang = which::which("clang")?;
+        // LLVM module assembly has no C/C++ source token stream. The
+        // integrated assembler resolves this file only during codegen.
+        fs::write(
+            cwd.join("module.ll"),
+            br#"
+module asm ".pushsection .rodata"
+module asm ".incbin \22payload.bin\22"
+module asm ".popsection"
+define i32 @value() { ret i32 42 }
+"#,
+        )?;
+        let payload = cwd.join("payload.bin");
+        let object = cwd.join("module.o");
+        let args = ["-c", "-x", "ir", "module.ll", "-o", "module.o"];
+        let compile = |bytes: &[u8]| -> Result<(String, String)> {
+            let result = action_report(&fixture.run(&clang, &args, None)?)?;
+            let actual = fs::read(&object)?;
+            assert!(actual.windows(bytes.len()).any(|part| part == bytes));
+            fs::remove_file(&object)?;
+            Ok(result)
+        };
+        fs::write(&payload, b"ir-selected-original")?;
+        let (key, origin) = compile(b"ir-selected-original")?;
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            compile(b"ir-selected-original")?,
+            (key.clone(), "hit".into())
+        );
+        fs::write(&payload, b"ir-selected-modified")?;
+        let (changed, origin) = compile(b"ir-selected-modified")?;
+        assert_ne!(key, changed);
+        assert_eq!(origin, "worker");
+        assert_eq!(compile(b"ir-selected-modified")?, (changed, "hit".into()));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC LTO and native distributed test fleet"]
+fn native_runtime_lto_dependency_publication_and_replay() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        let gcc = Path::new("/usr/bin/gcc");
+        // The nonliteral assembler operand is not consumed during initial
+        // compilation to a slim LTO object. It exists only after LTRANS.
+        fs::write(
+            cwd.join("input.c"),
+            r#"
+int main(void) {
+    asm volatile (".pushsection .rodata\n"
+                  ".incbin \"payload%c0.bin\"\n"
+                  ".popsection" : : "i"(7));
+    return 0;
+}
+"#,
+        )?;
+        let payload = cwd.join("payload7.bin");
+        assert!(!payload.exists());
+        fixture.run(
+            gcc,
+            &[
+                "-O2",
+                "-flto",
+                "-fno-fat-lto-objects",
+                "-c",
+                "input.c",
+                "-o",
+                "input.o",
+            ],
+            None,
+        )?;
+        let args = ["-O2", "-flto", "-fuse-ld=bfd", "input.o", "-o", "linked"];
+        let executable = cwd.join("linked");
+        let run = |expected: &[u8], refresh: bool| -> Result<_> {
+            let output = fixture.run_configured(gcc, &args, None, |command| {
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            })?;
+            let report = action_report(&output)?;
+            let bytes = fs::read(&executable)?;
+            assert!(bytes.windows(expected.len()).any(|part| part == expected));
+            assert!(Command::new(&executable).status()?.success());
+            fs::remove_file(&executable)?;
+            Ok(report)
+        };
+        fs::write(&payload, b"ltrans-selected-original-unique")?;
+        let (key, origin) = run(b"ltrans-selected-original-unique", false)?;
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            run(b"ltrans-selected-original-unique", false)?,
+            (key.clone(), "hit".into())
+        );
+        fs::write(&payload, b"ltrans-selected-modified-unique")?;
+        let (changed, origin) = run(b"ltrans-selected-modified-unique", false)?;
+        assert_ne!(key, changed);
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            run(b"ltrans-selected-modified-unique", false)?,
+            (changed.clone(), "hit".into())
+        );
+        assert_eq!(
+            run(b"ltrans-selected-modified-unique", true)?,
+            (changed.clone(), "worker".into())
+        );
+        fs::remove_file(&payload)?;
+        assert!(!fixture.run_raw(gcc, &args, None, |_| {})?.status.success());
+        fs::write(&payload, b"ltrans-selected-modified-unique")?;
+        assert_eq!(
+            run(b"ltrans-selected-modified-unique", false)?,
+            (changed, "hit".into())
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, stable Kbuild Rust toolchain and native distributed test fleet"]
+fn native_runtime_source_archive_selection_with_stable_rust() -> Result<()> {
+    direct_compiler_fixture(
+        Some(include_str!("fixtures/kbuild-rust-toolchain").trim()),
+        |fixture| {
+            let cwd = fixture.cwd;
+            fs::create_dir(cwd.join("first"))?;
+            fs::write(
+                cwd.join("native.c"),
+                b"int native_value(void) { return 42; }",
+            )?;
+            fixture.run(
+                Path::new("/usr/bin/gcc"),
+                &["-c", "native.c", "-o", "native.o"],
+                None,
+            )?;
+            let bytes = fs::read(cwd.join("native.o"))?;
+            let archive = |path: &Path, member: &str| -> Result<()> {
+                let mut builder = ar::Builder::new(File::create(path)?);
+                builder.append(
+                    &ar::Header::new(member.as_bytes().to_vec(), u64::try_from(bytes.len())?),
+                    bytes.as_slice(),
+                )?;
+                Ok(())
+            };
+            fs::write(
+                cwd.join("probe.rs"),
+                br#"
+macro_rules! native {
+    ($name:literal) => {
+        #[link(name = $name, kind = "static")]
+        unsafe extern "C" { fn native_value() -> i32; }
+    };
+}
+native!("probe");
+pub fn value() -> i32 { unsafe { native_value() } }
+"#,
+            )?;
+            let args = [
+                "--crate-name",
+                "probe",
+                "--crate-type=rlib",
+                "--edition=2024",
+                "--emit=link=probe.rlib",
+                "-Lnative=first",
+                "-Lnative=.",
+                "probe.rs",
+            ];
+            let compile = |member: &[u8], refresh: bool| -> Result<(String, String)> {
+                let output = fixture.run_configured(&fixture.rustc, &args, None, |command| {
+                    command.env_remove("RUSTC_BOOTSTRAP");
+                    if refresh {
+                        command.env("SCCACHE_RECACHE", "1");
+                    }
+                })?;
+                let result = action_report(&output)?;
+                let path = cwd.join("probe.rlib");
+                assert!(archive_has_member(&fs::read(&path)?, member)?);
+                fs::remove_file(path)?;
+                Ok(result)
+            };
+            let later = cwd.join("libprobe.a");
+            let earlier = cwd.join("first/libprobe.a");
+            archive(&later, "original.o")?;
+            let (key, origin) = compile(b"original.o", false)?;
+            assert_eq!(origin, "worker");
+            assert_eq!(compile(b"original.o", false)?, (key.clone(), "hit".into()));
+            archive(&later, "modified.o")?;
+            let (modified, origin) = compile(b"modified.o", false)?;
+            assert_ne!(key, modified);
+            assert_eq!(origin, "worker");
+            archive(&earlier, "shadow.o")?;
+            let (shadowed, origin) = compile(b"shadow.o", false)?;
+            assert_ne!(modified, shadowed);
+            assert_eq!(origin, "worker");
+            assert_eq!(
+                compile(b"shadow.o", false)?,
+                (shadowed.clone(), "hit".into())
+            );
+            // The unselected archive is still enumerated by rustc. Its
+            // bytes are not a dependency, and a fresh execution must not
+            // acquire a new key from randomized temporary output names.
+            archive(&later, "unused-mutated.o")?;
+            assert_eq!(
+                compile(b"shadow.o", false)?,
+                (shadowed.clone(), "hit".into())
+            );
+            assert_eq!(compile(b"shadow.o", true)?, (shadowed, "worker".into()));
+            Ok(())
+        },
+    )
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_driver_wrapper_contracts() -> Result<()> {
     direct_compiler_stages(&[
@@ -5454,6 +6005,249 @@ fn native_linker_plugin_transitive_runtime_closure(
     Ok(())
 }
 
+fn build_bfd_config_child(fixture: &DirectCompilerFixture<'_>, directory: &str) -> Result<()> {
+    let gcc = Path::new("/usr/bin/gcc");
+    let output = format!("sysroot/{directory}/libprobechild.so");
+    fixture.run(
+        gcc,
+        &[
+            "-nostdlib",
+            "-shared",
+            "-fPIC",
+            "child.c",
+            "-Wl,-soname,libprobechild.so",
+            "-o",
+            &output,
+        ],
+        None,
+    )?;
+    Ok(())
+}
+
+fn prepare_bfd_config_fixture(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let gcc = Path::new("/usr/bin/gcc");
+    for directory in [
+        "sysroot/etc/conf.d",
+        "sysroot/usr/etc",
+        "sysroot/selected",
+        "sysroot/alternate",
+    ] {
+        fs::create_dir_all(cwd.join(directory))?;
+    }
+    fs::write(cwd.join("child.c"), b"int probe_child(void){return 1;}\n")?;
+    build_bfd_config_child(fixture, "selected")?;
+    fs::write(cwd.join("child.c"), b"int probe_child(void){return 2;}\n")?;
+    build_bfd_config_child(fixture, "alternate")?;
+    fs::write(
+        cwd.join("parent.c"),
+        b"extern int probe_child(void); int parent(void){return probe_child();}\n",
+    )?;
+    fixture.run(
+        gcc,
+        &[
+            "-nostdlib",
+            "-shared",
+            "-fPIC",
+            "parent.c",
+            "-Lsysroot/selected",
+            "-lprobechild",
+            "-Wl,-soname,libprobeparent.so",
+            "-o",
+            "libprobeparent.so",
+        ],
+        None,
+    )?;
+    fs::write(
+        cwd.join("main.c"),
+        b"extern int parent(void); int _start(void){return parent();}\n",
+    )?;
+    fixture.run(gcc, &["-c", "main.c", "-o", "main.o"], None)?;
+    fs::write(
+        cwd.join("sysroot/etc/ld.so.conf"),
+        b"include conf.d/*.conf\n",
+    )?;
+    Ok(())
+}
+
+/// BFD consults its configured sysroot ld.so.conf search, including
+/// recursive includes. These inputs are absent from linker argv and may
+/// change independently of the DSO that the previous invocation selected.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, GNU ld and native distributed test fleet"]
+fn native_runtime_bfd_sysroot_configuration() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        let gcc = Path::new("/usr/bin/gcc");
+        prepare_bfd_config_fixture(fixture)?;
+        let included = cwd.join("sysroot/etc/conf.d/10-selected.conf");
+        fs::write(&included, b"/selected\n")?;
+        let higher = cwd.join("sysroot/usr/etc/ld.so.conf");
+        let sysroot = format!("--sysroot={}", cwd.join("sysroot").display());
+        let args = [
+            "-nostdlib",
+            "-fno-use-linker-plugin",
+            "-fuse-ld=bfd",
+            &sysroot,
+            "-Wl,--no-allow-shlib-undefined",
+            "-Wl,--no-as-needed",
+            "-Wl,-e,_start",
+            "main.o",
+            "./libprobeparent.so",
+            "-o",
+            "program",
+        ];
+        let compile = || -> Result<((String, String), Vec<u8>)> {
+            let report = action_report(&fixture.run(gcc, &args, None)?)?;
+            let program = cwd.join("program");
+            let bytes = fs::read(&program)?;
+            fs::remove_file(program)?;
+            Ok((report, bytes))
+        };
+        let ((initial, origin), initial_bytes) = compile()?;
+        assert_eq!(origin, "worker");
+        assert_eq!(compile()?, ((initial.clone(), "hit".into()), initial_bytes));
+
+        // The included file, not just the previously selected DSO, is an
+        // input. Changing its search path must invalidate the cached result.
+        fs::write(&included, b"/alternate\n")?;
+        let ((alternate, origin), alternate_bytes) = compile()?;
+        assert_ne!(initial, alternate);
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            compile()?,
+            ((alternate.clone(), "hit".into()), alternate_bytes)
+        );
+
+        // A newly enumerated configuration file is observable even when
+        // its contents do not add another search directory.
+        fs::write(cwd.join("sysroot/etc/conf.d/20-extra.conf"), b"# extra\n")?;
+        let ((enumerated, origin), enumerated_bytes) = compile()?;
+        assert_ne!(alternate, enumerated);
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            compile()?,
+            ((enumerated.clone(), "hit".into()), enumerated_bytes.clone())
+        );
+
+        // GNU ld configured with prefix /usr tries this before /etc. The
+        // higher-priority lookup was absent in every preceding attempt.
+        fs::write(&higher, b"/selected\n")?;
+        let ((shadowed, origin), shadowed_bytes) = compile()?;
+        assert_ne!(enumerated, shadowed);
+        assert_eq!(origin, "worker");
+        assert_eq!(compile()?, ((shadowed, "hit".into()), shadowed_bytes));
+
+        // Prove that the higher-priority configuration actually selects
+        // its DSO: a different library with the same SONAME is insufficient.
+        fs::write(cwd.join("child.c"), b"int unrelated(void){return 0;}\n")?;
+        build_bfd_config_child(fixture, "selected")?;
+        let failure = fixture.run_raw(gcc, &args, None, |_| {})?;
+        assert!(!failure.status.success());
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("probe_child"));
+        assert!(!cwd.join("program").exists());
+        fs::remove_file(higher)?;
+        // An older closure may require discovery again. Its verified identity
+        // and executable must nevertheless be identical, and the next
+        // unchanged invocation must reuse the newly verified result.
+        let ((restored, _), restored_bytes) = compile()?;
+        assert_eq!(restored, enumerated);
+        assert_eq!(restored_bytes, enumerated_bytes);
+        assert_eq!(compile()?, ((enumerated, "hit".into()), enumerated_bytes));
+        Ok(())
+    })
+}
+
+/// A plugin can perform arbitrary runtime loads that do not appear in
+/// `DT_NEEDED`, the linker argv, or a compiler dependency query.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_runtime_deferred_plugin_selection() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        let gcc = Path::new("/usr/bin/gcc");
+        fs::create_dir(cwd.join("first"))?;
+        fs::create_dir(cwd.join("second"))?;
+        fs::write(cwd.join("main.c"), b"int main(void) { return 0; }")?;
+        fs::write(
+            cwd.join("plugin.c"),
+            br#"
+#include <dlfcn.h>
+#include <stdio.h>
+int onload(void *unused) {
+    (void)unused;
+    void *handle = dlopen("libdeferred-probe.so", RTLD_NOW | RTLD_LOCAL);
+    if (!handle) return 1;
+    const char *(*message)(void) = dlsym(handle, "message");
+    if (!message) return 1;
+    puts(message());
+    dlclose(handle);
+    return 0;
+}
+"#,
+        )?;
+        fixture.run(
+            gcc,
+            &[
+                "-shared",
+                "-fPIC",
+                "plugin.c",
+                "-Wl,-rpath,$ORIGIN/first:$ORIGIN/second",
+                "-o",
+                "plugin.so",
+            ],
+            None,
+        )?;
+        let build_library = |directory: &str, marker: &str| -> Result<()> {
+            fs::write(
+                cwd.join("deferred.c"),
+                format!("const char *message(void) {{ return \"{marker}\"; }}"),
+            )?;
+            let output = format!("{directory}/libdeferred-probe.so");
+            fixture.run(
+                gcc,
+                &["-shared", "-fPIC", "deferred.c", "-o", &output],
+                None,
+            )?;
+            Ok(())
+        };
+        let plugin = format!("-Wl,--plugin,{}", cwd.join("plugin.so").display());
+        let args = [
+            "-fno-use-linker-plugin",
+            "-fuse-ld=bfd",
+            &plugin,
+            "main.c",
+            "-o",
+            "program",
+        ];
+        let compile = |marker: &str| -> Result<(String, String)> {
+            let result = fixture.run(gcc, &args, None)?;
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains(marker),
+                "runtime plugin output: {:?}",
+                result.stdout
+            );
+            let report = action_report(&result)?;
+            fs::remove_file(cwd.join("program"))?;
+            Ok(report)
+        };
+        build_library("second", "deferred-original")?;
+        let (key, origin) = compile("deferred-original")?;
+        assert_eq!(origin, "worker");
+        assert_eq!(compile("deferred-original")?, (key.clone(), "hit".into()));
+        build_library("second", "deferred-changed")?;
+        let (changed, origin) = compile("deferred-changed")?;
+        assert_ne!(key, changed);
+        assert_eq!(origin, "worker");
+        build_library("first", "deferred-shadow")?;
+        let (shadowed, origin) = compile("deferred-shadow")?;
+        assert_ne!(changed, shadowed);
+        assert_eq!(origin, "worker");
+        assert_eq!(compile("deferred-shadow")?, (shadowed, "hit".into()));
+        Ok(())
+    })
+}
+
 /// GCC's linker plugin must discover its late compiler subprocesses even
 /// when only the archive contents (not the link flags) request LTO.
 fn gcc_lto_link_and_replay(
@@ -5574,6 +6368,67 @@ fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Res
         "compound",
     )?;
     Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_runtime_lto_generated_assembly_dependency() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        let gcc = Path::new("/usr/bin/gcc");
+        // The source is compiled into IR before the payload exists.
+        // Only LTRANS generates assembly and actually selects the file.
+        fs::write(
+            cwd.join("main.c"),
+            r#"
+int main(void) {
+    asm volatile (".pushsection .rodata\n.incbin \"lto-payload%c0.bin\"\n.popsection" : : "i"(7));
+    return 0;
+}
+"#,
+        )?;
+        fixture.run(
+            gcc,
+            &[
+                "-O2",
+                "-flto",
+                "-fno-fat-lto-objects",
+                "-c",
+                "main.c",
+                "-o",
+                "main.o",
+            ],
+            None,
+        )?;
+        let payload = cwd.join("lto-payload7.bin");
+        let executable = cwd.join("linked");
+        let args = ["-fuse-ld=bfd", "-flto", "main.o", "-o", "linked"];
+        let run = |bytes: &[u8]| -> Result<(String, String)> {
+            let report = action_report(&fixture.run(gcc, &args, None)?)?;
+            let actual = fs::read(&executable)?;
+            assert!(actual.windows(bytes.len()).any(|part| part == bytes));
+            assert!(Command::new(&executable).status()?.success());
+            fs::remove_file(&executable)?;
+            Ok(report)
+        };
+        fs::write(&payload, b"late-lto-selected-original")?;
+        let (key, origin) = run(b"late-lto-selected-original")?;
+        assert_eq!(origin, "worker");
+        assert_eq!(
+            run(b"late-lto-selected-original")?,
+            (key.clone(), "hit".into())
+        );
+        fs::write(&payload, b"late-lto-selected-changed")?;
+        let (changed, origin) = run(b"late-lto-selected-changed")?;
+        assert_ne!(key, changed);
+        assert_eq!(origin, "worker");
+        assert_eq!(run(b"late-lto-selected-changed")?, (changed, "hit".into()));
+        fs::remove_file(payload)?;
+        let failure = fixture.run_raw(gcc, &args, None, |_| {})?;
+        assert!(!failure.status.success());
+        assert!(!executable.exists());
+        Ok(())
+    })
 }
 
 /// The remote-only compiler contract must cover real build-script probes
@@ -6320,8 +7175,11 @@ fn verify_conditional_assembly(fixture: &DirectCompilerFixture<'_>, compiler: &P
         String::from_utf8_lossy(&missing.stderr)
     );
     fs::write(&payload, b"conditional-file-payload")?;
-    let present = action_report(&fixture.run(compiler, &inactive, None)?)?.0;
-    assert_ne!(absent, present);
+    assert_eq!(
+        action_report(&fixture.run(compiler, &inactive, None)?)?,
+        (absent, "hit".into()),
+        "a file in an unexecuted assembler branch is not an input"
+    );
     fs::remove_file(cwd.join("conditional.o"))?;
     fixture.run(compiler, &active, None)?;
     assert!(
@@ -6695,15 +7553,37 @@ fn native_rust_opaque_lease_relocation_contract(fixture: &DirectCompilerFixture<
         fs::write(directory.join("CACHEDIR.TAG"), b"")?;
     }
     build_opaque_lease_dependencies(fixture, &first)?;
-    for name in ["libleaf.rmeta", "libmiddle.rmeta", "libidentity.so"] {
+    // Equivalent leases need the same observable directory membership.
+    // The macro shares rustc's process: an arbitrary extension can consume
+    // names returned by getdents even when it opens none of their files.
+    for name in [
+        "libleaf.rmeta",
+        "libleaf.rlib",
+        "libmiddle.rmeta",
+        "libidentity.so",
+    ] {
         fs::copy(first.join(name), second.join(name))?;
     }
+    fs::write(first.join("unrelated"), b"original")?;
+    fs::write(second.join("unrelated"), b"modified")?;
     let ((first_key, source), first_bytes) = compile_opaque_lease_consumer(fixture, &first)?;
     assert_eq!(source, "worker");
     let ((second_key, source), second_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
     assert_eq!(source, "hit");
     assert_eq!(first_key, second_key);
     assert_eq!(first_bytes, second_bytes);
+
+    // This directory is actually enumerated by a process that includes
+    // arbitrary extension code. A disappeared name invalidates the old
+    // receipt even if this particular extension returns the same tokens.
+    fs::remove_file(second.join("libleaf.rlib"))?;
+    let ((changed_key, origin), unchanged_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
+    assert_eq!(origin, "worker");
+    assert_ne!(first_key, changed_key);
+    assert_eq!(first_bytes, unchanged_bytes);
+    let ((replayed_key, origin), replayed_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
+    assert_eq!((replayed_key, origin), (changed_key, "hit".into()));
+    assert_eq!(first_bytes, replayed_bytes);
     Ok(())
 }
 
@@ -10516,6 +11396,7 @@ fn assembler_fixture_spec(
 ) -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
         late_link: None,
+        runtime_dependencies: sccache::build_runtime::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
@@ -10524,14 +11405,17 @@ fn assembler_fixture_spec(
         platform: ContentId::of(PLATFORM.as_bytes()),
         root: ExecutionRoot::resolve(
             TreeRecipe {
+                hardlinks: std::collections::BTreeSet::new(),
                 directories: root_tree.manifest().root,
                 layers: vec![
                     TreeLayer {
+                        kind: sccache::build_runtime::TreeLayerKind::Immutable,
                         tree: root_tree.id(),
                         source: None,
                         destination: None,
                     },
                     TreeLayer {
+                        kind: sccache::build_runtime::TreeLayerKind::Immutable,
                         tree: source_tree.id(),
                         source: None,
                         destination: Some(TreePath::new(b"src".to_vec())?),

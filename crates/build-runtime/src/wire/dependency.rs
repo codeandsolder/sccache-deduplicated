@@ -1,0 +1,1029 @@
+//! Portable declarations for late-bound native dependency discovery.
+use super::{
+    BTreeMap, BTreeSet, BlobRef, ContentId, Deserialize, EarlyArtifactReceipt, ExecutionRoot,
+    Result, ResultManifest, Serialize, TreeId, TreeManifest, ensure,
+};
+use crate::{
+    Artifact, BuildPath, CommandSpec, TreeEntry, TreePath,
+    runtime_receipt::{ObservedPath, RuntimeReceipt},
+    spec::{validate_arguments, validate_environment_entry},
+};
+use anyhow::Context;
+
+/// Worker execution uses the relay arguments; the ordinary command is the
+/// equivalent direct-link invocation used for the fully resolved action key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkContinuation {
+    pub control: BuildPath,
+    pub relay_arguments: Vec<Vec<u8>>,
+    pub max_requests: u32,
+}
+
+impl LinkContinuation {
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.control.validate()?;
+        ensure!(
+            self.control.as_bytes() != b"/",
+            "invalid linker control path"
+        );
+        ensure!(self.max_requests > 0, "zero linker request limit");
+        ensure!(
+            !self.relay_arguments.is_empty(),
+            "empty linker relay arguments"
+        );
+        validate_arguments(self.relay_arguments.iter().map(Vec::as_slice))?;
+        Ok(())
+    }
+}
+
+/// Byte-preserving observation of the compiler's actual linker invocation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRequest {
+    pub arguments: Vec<Vec<u8>>,
+    pub cwd: BuildPath,
+    pub environment: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub responses: BTreeMap<usize, Vec<u8>>,
+    pub snapshots: BTreeMap<LinkProbe, LinkProbeOutcome>,
+    pub existing_paths: BTreeMap<Vec<u8>, BuildPath>,
+}
+
+/// A query selected by origin-side driver/linker planning. Ordinary
+/// generated operands require identity, not a transfer of their contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum LinkProbeKind {
+    Contents,
+    RegularFile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LinkProbe {
+    pub path: ObservedPath,
+    pub kind: LinkProbeKind,
+}
+
+impl LinkProbe {
+    fn validate(&self) -> Result<()> {
+        self.path.validate()
+    }
+
+    fn validate_snapshot(&self, snapshot: &LinkProbeOutcome) -> Result<()> {
+        self.validate()?;
+        if let LinkProbeOutcome::Present(snapshot) = snapshot {
+            snapshot.resolved.validate()?;
+            ensure!(
+                snapshot.bytes.is_some() == (self.kind == LinkProbeKind::Contents),
+                "linker probe returned unexpected contents"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_consistency(
+        &self,
+        snapshot: &LinkProbeOutcome,
+        prior: &BTreeMap<Self, LinkProbeOutcome>,
+    ) -> Result<()> {
+        let other = Self {
+            path: self.path.clone(),
+            kind: match self.kind {
+                LinkProbeKind::Contents => LinkProbeKind::RegularFile,
+                LinkProbeKind::RegularFile => LinkProbeKind::Contents,
+            },
+        };
+        if let Some(previous) = prior.get(&other) {
+            ensure!(
+                snapshot.identity() == previous.identity(),
+                "linker operand changed between probe kinds"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Actual resolved pathname and optional bytes of a file in the paused
+/// compiler namespace. An absent snapshot is not a caller absence witness:
+/// the origin may still admit a previously unshipped input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkResponseSnapshot {
+    pub resolved: BuildPath,
+    /// The current regular file differs from an admitted object at this
+    /// writable coordinate. Its live contents are worker-generated even
+    /// though the original caller object may still be a dependency.
+    pub modified_input: bool,
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// A missing worker file is not necessarily a missing caller file.
+///
+/// Shadowed names were admitted but are no longer regular files, or
+/// currently resolve to a non-regular object. They must not be reimported
+/// as speculative caller operands during this live invocation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkProbeOutcome {
+    Missing,
+    Shadowed,
+    Present(LinkResponseSnapshot),
+}
+
+impl LinkProbeOutcome {
+    const fn identity(&self) -> (bool, Option<(&BuildPath, bool)>) {
+        match self {
+            Self::Missing => (false, None),
+            Self::Shadowed => (true, None),
+            Self::Present(file) => (false, Some((&file.resolved, file.modified_input))),
+        }
+    }
+
+    /// The actual regular operand, if present.
+    #[must_use = "the returned snapshot identifies the actual regular operand"]
+    pub const fn present(&self) -> Option<&LinkResponseSnapshot> {
+        match self {
+            Self::Present(file) => Some(file),
+            Self::Missing | Self::Shadowed => None,
+        }
+    }
+}
+
+/// One answer batch to the exact origin-selected linker probes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkResponse {
+    pub invocation: ContentId,
+    pub snapshots: BTreeMap<LinkProbe, LinkProbeOutcome>,
+}
+
+impl LinkResponse {
+    fn validate(&self) -> Result<()> {
+        ensure!(!self.snapshots.is_empty(), "empty linker response batch");
+        for (probe, snapshot) in &self.snapshots {
+            probe.validate_snapshot(snapshot)?;
+            probe.validate_consistency(snapshot, &self.snapshots)?;
+        }
+        Ok(())
+    }
+
+    /// Check that the response answers exactly the current challenge.
+    #[must_use = "continuation responses must answer the exact pending probe set"]
+    pub fn answers(&self, probes: &BTreeSet<LinkProbe>) -> bool {
+        probes.iter().eq(self.snapshots.keys())
+    }
+}
+
+fn invocation_id(cwd: &BuildPath, arguments: &[Vec<u8>]) -> Result<ContentId> {
+    Ok(ContentId(crate::identity::typed_digest(
+        b"native-link-invocation-v1\0",
+        &(cwd, arguments),
+    )?))
+}
+
+impl LinkRequest {
+    /// Identify the invocation independently of the response-file rounds.
+    ///
+    /// # Errors
+    /// The invocation cannot be serialized.
+    pub fn invocation_id(&self) -> Result<ContentId> {
+        invocation_id(&self.cwd, &self.arguments)
+    }
+
+    /// Retain a complete probe batch without replacing earlier observations.
+    ///
+    /// # Errors
+    /// An answer belongs to another invocation, repeats a probe, or conflicts
+    /// with a previously observed resolution.
+    pub fn append_response(&mut self, response: LinkResponse) -> Result<()> {
+        response.validate()?;
+        ensure!(
+            response.invocation == self.invocation_id()?,
+            "response belongs to another linker invocation"
+        );
+        ensure!(
+            response
+                .snapshots
+                .keys()
+                .all(|probe| !self.snapshots.contains_key(probe)),
+            "repeated linker response snapshot"
+        );
+        for (probe, snapshot) in &response.snapshots {
+            probe.validate_consistency(snapshot, &self.snapshots)?;
+        }
+        self.snapshots.extend(response.snapshots);
+        Ok(())
+    }
+
+    /// Validate metadata received from an authenticated worker.
+    /// # Errors
+    /// Malformed path, argument, environment or response-file index.
+    pub fn validate(&self) -> Result<()> {
+        self.cwd.validate()?;
+        validate_arguments(self.arguments.iter().map(Vec::as_slice))?;
+        for (name, value) in &self.environment {
+            validate_environment_entry(name, value)?;
+        }
+        ensure!(
+            self.responses.keys().all(|&index| self
+                .arguments
+                .get(index)
+                .is_some_and(|arg| arg.starts_with(b"@"))),
+            "invalid linker response-file index"
+        );
+        for (probe, snapshot) in &self.snapshots {
+            probe.validate_snapshot(snapshot)?;
+            probe.validate_consistency(snapshot, &self.snapshots)?;
+        }
+        for (path, resolved) in &self.existing_paths {
+            ensure!(
+                !path.is_empty() && !path.contains(&0),
+                "invalid observed linker path"
+            );
+            resolved.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Runtime dependency discovery is a distinct cache contract.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RuntimeDependencies {
+    #[default]
+    Static,
+    Observe {
+        max_attempts: u32,
+    },
+    /// A replayed or origin-approved receipt, never an executable policy.
+    Verified {
+        evidence: ContentId,
+    },
+}
+
+impl RuntimeDependencies {
+    pub(crate) fn validate(self) -> Result<()> {
+        if let Self::Observe { max_attempts } = self {
+            ensure!(max_attempts > 0, "zero runtime observation attempts");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_contract(
+        self,
+        semantic_identity: bool,
+        link_continuation: bool,
+        root: &ExecutionRoot,
+    ) -> Result<()> {
+        self.validate()?;
+        ensure!(
+            self != Self::Static
+                || !root
+                    .recipe
+                    .layers
+                    .iter()
+                    .any(|layer| layer.kind.is_runtime()),
+            "static action contains runtime-discovered layers"
+        );
+        if self != Self::Static {
+            ensure!(
+                !(semantic_identity && link_continuation),
+                "runtime discovery requires exact live-link identity"
+            );
+            ensure!(
+                !matches!(self, Self::Verified { .. }) || !link_continuation,
+                "verified runtime lookup cannot contain an executable relay"
+            );
+        }
+        Ok(())
+    }
+
+    #[must_use = "observed actions require the discovery lifecycle"]
+    pub const fn observes(self) -> bool {
+        matches!(self, Self::Observe { .. })
+    }
+}
+
+/// Separate request limits for each execution attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DependencyLimits {
+    pub links_per_attempt: u32,
+    pub runtime_attempts: u32,
+    pub early_per_attempt: u32,
+    pub incremental_preflight: bool,
+}
+
+impl DependencyLimits {
+    /// Derive the request budget from the immutable execution declaration.
+    ///
+    /// # Errors
+    /// Invalid or overflowing request limits.
+    pub fn new(
+        link: Option<&LinkContinuation>,
+        runtime: RuntimeDependencies,
+        incremental: bool,
+        early_outputs: usize,
+    ) -> Result<Self> {
+        runtime.validate()?;
+        let limits = Self {
+            incremental_preflight: incremental && runtime.observes(),
+            early_per_attempt: if runtime.observes() {
+                u32::try_from(early_outputs)?
+            } else {
+                0
+            },
+            links_per_attempt: link.map_or(0, |link| link.max_requests),
+            runtime_attempts: match runtime {
+                RuntimeDependencies::Observe { max_attempts } => max_attempts,
+                _ => 0,
+            },
+        };
+        limits.max_initial_requests()?;
+        Ok(limits)
+    }
+
+    /// Maximum number of invocations and attempt-ending requests.
+    /// Response-file rounds consume the independent aggregate metadata budget.
+    ///
+    /// # Errors
+    /// Overflow in the declared limits.
+    fn max_initial_requests(self) -> Result<u32> {
+        if self.runtime_attempts == 0 {
+            Ok(self.links_per_attempt)
+        } else {
+            self.links_per_attempt
+                .checked_add(self.early_per_attempt)
+                .and_then(|per_attempt| per_attempt.checked_add(1))
+                .and_then(|per_attempt| per_attempt.checked_mul(self.runtime_attempts))
+                .and_then(|requests| requests.checked_add(u32::from(self.incremental_preflight)))
+                .ok_or_else(|| anyhow::anyhow!("dependency request budget overflow"))
+        }
+    }
+}
+
+/// Incremental validation of the accepted request prefix. Retaining all
+/// request bytes is necessary for publication, but rescanning them on every
+/// operand would make linker continuations quadratic in the closure size.
+#[cfg(all(unix, feature = "store"))]
+#[derive(Clone, Copy, Default)]
+pub struct DependencySequence {
+    attempts: u32,
+    links: u32,
+    early: u32,
+    seed_guard: Option<ContentId>,
+    pub(crate) active_link: Option<ContentId>,
+}
+
+#[cfg(all(unix, feature = "store"))]
+impl DependencySequence {
+    pub(crate) fn advance(
+        mut self,
+        limits: DependencyLimits,
+        index: usize,
+        request: &DependencyRequest,
+    ) -> Result<Self> {
+        ensure!(
+            limits.runtime_attempts == 0 || self.attempts < limits.runtime_attempts,
+            "runtime observation attempt limit exceeded"
+        );
+        match request {
+            DependencyRequest::Incremental(proof) => {
+                ensure!(
+                    limits.incremental_preflight && index == 0,
+                    "incremental preflight must precede all observed requests"
+                );
+                self.seed_guard = Some(proof.guard);
+            }
+            DependencyRequest::Link(request) => {
+                ensure!(
+                    request.snapshots.is_empty(),
+                    "initial linker invocation contains unrequested snapshots"
+                );
+                ensure!(
+                    self.links < limits.links_per_attempt,
+                    "linker request limit exceeded"
+                );
+                self.active_link = Some(request.invocation_id()?);
+                self.links += 1;
+            }
+            DependencyRequest::LinkResponse(response) => {
+                ensure!(
+                    self.active_link == Some(response.invocation),
+                    "response outside active linker invocation"
+                );
+            }
+            DependencyRequest::EarlyArtifact(prefix) => {
+                ensure!(
+                    self.early < limits.early_per_attempt
+                        && prefix
+                            .receipt
+                            .incremental_guard
+                            .is_none_or(|guard| Some(guard) == self.seed_guard),
+                    "unexpected early artifact observation"
+                );
+                self.early += 1;
+            }
+            DependencyRequest::Runtime(receipt) => {
+                self.active_link = None;
+                ensure!(
+                    receipt.incremental_guard.is_none()
+                        || receipt.incremental_guard == self.seed_guard,
+                    "runtime receipt refers to a seed that was not offered"
+                );
+                ensure!(
+                    self.attempts < limits.runtime_attempts,
+                    "unexpected runtime receipt"
+                );
+                self.attempts += 1;
+                self.links = 0;
+                self.early = 0;
+            }
+            DependencyRequest::Replay(_) => anyhow::bail!("origin replay is not a worker request"),
+        }
+        Ok(self)
+    }
+}
+
+/// Runtime evidence for one exact immutable metadata artifact.
+///
+/// Approval is independent of final publication authorization and cannot
+/// change the executing attempt's namespace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlyArtifactProof {
+    pub artifact: EarlyArtifactReceipt,
+    pub receipt: RuntimeReceipt,
+}
+
+impl EarlyArtifactProof {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.artifact.name.is_empty()
+                && !self.artifact.name.contains('\0')
+                && self.artifact.mode <= 0o777,
+            "invalid early artifact declaration"
+        );
+        self.receipt.validate()
+    }
+}
+
+/// One observed dependency demand from the assigned worker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DependencyRequest {
+    /// Ask the origin to validate a retained session's earlier approved closure
+    /// before the worker restores its work products.
+    Incremental(Box<IncrementalProof>),
+    Link(Box<LinkRequest>),
+    LinkResponse(Box<LinkResponse>),
+    Runtime(Box<RuntimeReceipt>),
+    EarlyArtifact(Box<EarlyArtifactProof>),
+    /// Cache lookup only; never accepted from an executing worker.
+    Replay(Box<RuntimeReplay>),
+}
+
+impl DependencyRequest {
+    /// Return the identity of the active linker invocation, if any.
+    ///
+    /// # Errors
+    /// The invocation cannot be serialized.
+    pub fn link_invocation(&self) -> Result<Option<ContentId>> {
+        match self {
+            Self::Link(request) => Ok(Some(request.invocation_id()?)),
+            Self::LinkResponse(response) => Ok(Some(response.invocation)),
+            _ => Ok(None),
+        }
+    }
+
+    /// # Errors
+    /// Malformed linker request or runtime observation.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Incremental(proof) => proof.validate(),
+            Self::Link(request) => request.validate(),
+            Self::LinkResponse(response) => response.validate(),
+            Self::Runtime(receipt) => receipt.validate(),
+            Self::EarlyArtifact(prefix) => prefix.validate(),
+            Self::Replay(_) => anyhow::bail!("origin replay is not a worker request"),
+        }
+    }
+}
+
+/// Sequence numbers make worker requests and origin responses replayable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyDemand {
+    pub sequence: u32,
+    pub request: DependencyRequest,
+}
+
+/// The origin either resolves a linker invocation, requests a fresh execution
+/// with an expanded root, or approves the completed runtime receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DependencyDecision {
+    /// Preflight only. The restored caller closure may be used for a cold
+    /// attempt too, but this decision never approves any compiler output.
+    Incremental {
+        reuse: bool,
+    },
+    Link(Box<CommandSpec>),
+    /// Request independent operands selected by the real linker dialect.
+    LinkSnapshot(BTreeSet<LinkProbe>),
+    /// An independent prefix approval, never final action approval.
+    EarlyArtifact {
+        approved: bool,
+    },
+    Retry,
+    /// The observed compiler reused an incremental session whose prior
+    /// external dependency proof no longer matches this execution.
+    RetryCold,
+    Verified {
+        evidence: ContentId,
+        incremental_guard: ContentId,
+    },
+}
+
+/// Root recipe with the origin's authenticated decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyResolution {
+    pub root: ExecutionRoot,
+    pub decision: DependencyDecision,
+}
+
+impl DependencyResolution {
+    fn preserves_immutable_inputs(&self, previous: &ExecutionRoot) -> bool {
+        self.root
+            .recipe
+            .layers
+            .iter()
+            .filter(|layer| !layer.kind.is_runtime())
+            .eq(previous
+                .recipe
+                .layers
+                .iter()
+                .filter(|layer| !layer.kind.is_runtime()))
+    }
+
+    /// Validate a live extension or a whole-attempt runtime refinement.
+    ///
+    /// # Errors
+    /// Changed previous recipe, unsupported placement, mismatched decision,
+    /// or an invalid linker command.
+    pub fn validate(
+        &self,
+        demand: &DependencyDemand,
+        previous: &ExecutionRoot,
+        attempt_root: TreeId,
+    ) -> Result<()> {
+        self.root.recipe.validate()?;
+        ensure!(
+            self.root.recipe.directories == previous.recipe.directories,
+            "dependency root changes directory metadata"
+        );
+        match (&demand.request, &self.decision) {
+            (DependencyRequest::Incremental(_), DependencyDecision::Incremental { .. }) => {
+                ensure!(
+                    demand.sequence == 0
+                        && previous.id == attempt_root
+                        && self.preserves_immutable_inputs(previous),
+                    "incremental preflight replaces a non-runtime input"
+                );
+            }
+            (
+                DependencyRequest::Link(_) | DependencyRequest::LinkResponse(_),
+                DependencyDecision::LinkSnapshot(probes),
+            ) => {
+                ensure!(!probes.is_empty(), "empty linker probe batch");
+                for probe in probes {
+                    probe.validate()?;
+                }
+                ensure!(
+                    &self.root == previous,
+                    "response snapshot changes immutable root"
+                );
+            }
+            (
+                DependencyRequest::Link(_) | DependencyRequest::LinkResponse(_),
+                DependencyDecision::Link(command),
+            ) => {
+                ensure!(
+                    self.root.recipe.layers.starts_with(&previous.recipe.layers)
+                        && self.root.recipe.hardlinks == previous.recipe.hardlinks,
+                    "live linker cannot replace admitted layers or inode equivalences"
+                );
+                for layer in &self.root.recipe.layers[previous.recipe.layers.len()..] {
+                    ensure!(
+                        !layer.kind.is_membership()
+                            && layer.source.is_none()
+                            && layer.destination.is_none(),
+                        "late linker input is not a root extension"
+                    );
+                }
+                command.validate()?;
+                ensure!(
+                    command.stdin.is_none()
+                        && Some(invocation_id(&command.cwd, &command.arguments)?)
+                            == demand.request.link_invocation()?,
+                    "resolved linker differs from observed invocation"
+                );
+            }
+            (
+                DependencyRequest::EarlyArtifact(_),
+                DependencyDecision::EarlyArtifact { approved },
+            ) => {
+                ensure!(
+                    &self.root == previous && (!approved || previous.id == attempt_root),
+                    "early approval requires an unchanged attempt namespace"
+                );
+            }
+            (DependencyRequest::Runtime(_), DependencyDecision::Retry) => {
+                ensure!(
+                    self.preserves_immutable_inputs(previous),
+                    "runtime retry replaces a non-runtime input"
+                );
+                ensure!(
+                    self.root.id != attempt_root,
+                    "runtime retry must change the attempt's immutable input closure"
+                );
+            }
+            (DependencyRequest::Runtime(receipt), DependencyDecision::RetryCold) => {
+                ensure!(
+                    receipt.incremental_guard.is_some()
+                        && &self.root == previous
+                        && self.root.id == attempt_root,
+                    "cold retry requires a restored session and an unchanged attempt root"
+                );
+            }
+            (
+                DependencyRequest::Runtime(receipt),
+                DependencyDecision::Verified {
+                    incremental_guard, ..
+                },
+            ) => {
+                ensure!(
+                    &self.root == previous && self.root.id == attempt_root,
+                    "runtime approval requires one unchanged immutable attempt root"
+                );
+                ensure!(
+                    receipt
+                        .incremental_guard
+                        .is_none_or(|guard| guard == *incremental_guard),
+                    "runtime approval cannot change a restored incremental proof"
+                );
+            }
+            _ => anyhow::bail!("dependency decision does not match the observed request"),
+        }
+        Ok(())
+    }
+}
+
+/// A discovery receipt contains only the observed invocations, never final
+/// executable bytes. Re-resolve against the current origin before looking
+/// up the complete action identity.
+pub const DEPENDENCY_DISCOVERY_OUTPUT: &str = "dependency-discovery";
+
+/// The retained runtime input coordinates from the approved execution.
+///
+/// Paths, not content digests or caller inode numbers, are replayed against
+/// the current origin. Directory topology is retained explicitly.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeSeed {
+    pub directories: BTreeSet<TreePath>,
+    pub content: BTreeSet<TreePath>,
+    pub membership: BTreeSet<TreePath>,
+}
+
+impl RuntimeSeed {
+    fn from_root<'a>(
+        root: &ExecutionRoot,
+        mut manifest: impl FnMut(TreeId) -> Result<&'a TreeManifest>,
+    ) -> Result<Self> {
+        let mut seed = Self::default();
+        for layer in &root.recipe.layers {
+            if !layer.kind.is_runtime() {
+                continue;
+            }
+            for (path, entry) in &manifest(layer.tree)?.entries {
+                if matches!(entry, TreeEntry::Directory(_)) {
+                    seed.directories.insert(path.clone());
+                } else if layer.kind.is_membership() && matches!(entry, TreeEntry::File { .. }) {
+                    seed.membership.insert(path.clone());
+                } else {
+                    seed.content.insert(path.clone());
+                }
+            }
+        }
+        seed.membership.retain(|path| !seed.content.contains(path));
+        Ok(seed)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.content.is_disjoint(&self.membership)
+                && self.directories.is_disjoint(&self.content)
+                && self.directories.is_disjoint(&self.membership),
+            "overlapping runtime seed entries"
+        );
+        Ok(())
+    }
+}
+
+/// Only the approved attempt is used for runtime replay.
+///
+/// Only the linker invocations in that attempt establish preflight
+/// dependencies and coordinate mappings. Earlier attempts are discarded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeReplay {
+    pub links: Vec<LinkRequest>,
+    pub seed: RuntimeSeed,
+    pub receipt: RuntimeReceipt,
+}
+
+impl RuntimeReplay {
+    fn validate(&self) -> Result<()> {
+        self.seed.validate()?;
+        self.receipt.validate()?;
+        for link in &self.links {
+            link.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Origin-approved dependency proof retained with a compiler session.
+///
+/// The receipt is re-resolved against the new caller, never trusted merely
+/// because it accompanied a local or replicated CAS tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncrementalProof {
+    pub guard: ContentId,
+    pub replay: RuntimeReplay,
+}
+
+impl IncrementalProof {
+    /// # Errors
+    /// Invalid retained observation or inconsistent seed proof.
+    pub fn validate(&self) -> Result<()> {
+        self.replay.validate()?;
+        ensure!(
+            self.replay.receipt.incremental_guard.is_none(),
+            "retained incremental proof must describe a complete cold observation"
+        );
+        ensure!(
+            self.replay
+                .receipt
+                .private_mounts
+                .keys()
+                .any(|path| path.as_bytes() == crate::RUST_INCREMENTAL_DIRECTORY.as_bytes()),
+            "retained incremental proof lacks its compiler session mount"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DependencyDiscovery {
+    Link(Vec<LinkRequest>),
+    Runtime(Box<RuntimeReplay>),
+}
+
+impl DependencyDiscovery {
+    /// Build the same discovery artifact at worker and scheduler from the
+    /// authenticated final root and actual requests.
+    /// # Errors
+    /// Missing manifest, invalid request or absent final observation.
+    pub fn from_execution<'a>(
+        requests: impl IntoIterator<Item = DependencyRequest>,
+        root: &ExecutionRoot,
+        manifest: impl FnMut(TreeId) -> Result<&'a TreeManifest>,
+    ) -> Result<Self> {
+        let mut links = Vec::new();
+        let mut receipt = None;
+        let mut incremental = None;
+        for request in requests {
+            match request {
+                DependencyRequest::Incremental(proof) => {
+                    ensure!(
+                        incremental.replace(proof).is_none(),
+                        "multiple incremental preflights"
+                    );
+                }
+                DependencyRequest::Link(link) => {
+                    if receipt.take().is_some() {
+                        links.clear();
+                    }
+                    links.push(*link);
+                }
+                DependencyRequest::LinkResponse(response) => {
+                    ensure!(
+                        receipt.is_none(),
+                        "response after completed runtime observation"
+                    );
+                    links
+                        .last_mut()
+                        .context("response without linker invocation")?
+                        .append_response(*response)?;
+                }
+                DependencyRequest::EarlyArtifact(_) => {}
+                DependencyRequest::Runtime(observation) => {
+                    if receipt.replace(observation).is_some() {
+                        links.clear();
+                    }
+                }
+                DependencyRequest::Replay(_) => {
+                    anyhow::bail!("origin replay is not an execution receipt")
+                }
+            }
+        }
+        let discovery = if let Some(receipt) = receipt {
+            if let Some(guard) = receipt.incremental_guard {
+                let proof = incremental.context("warm observation has no preflight proof")?;
+                ensure!(
+                    proof.guard == guard,
+                    "warm observation changed its approved proof"
+                );
+                proof.validate()?;
+                // The origin approved the union of cold and warm dependencies
+                // under the same complete action identity. Keep the complete
+                // cold replay, not an incomplete warm trace or a chain of seeds.
+                return Ok(Self::Runtime(Box::new(proof.replay)));
+            }
+            Self::Runtime(Box::new(RuntimeReplay {
+                links,
+                seed: RuntimeSeed::from_root(root, manifest)?,
+                receipt: *receipt,
+            }))
+        } else {
+            Self::Link(links)
+        };
+        discovery.validate()?;
+        Ok(discovery)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let links = match self {
+            Self::Link(links) => {
+                ensure!(!links.is_empty(), "empty linker discovery");
+                links
+            }
+            Self::Runtime(replay) => return replay.validate(),
+        };
+        for link in links {
+            link.validate()?;
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Invalid or empty discovery.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        Ok(sccache_binary_codec::encoding().encode(self)?)
+    }
+
+    /// # Errors
+    /// Malformed, empty or oversized discovery.
+    pub fn decode(bytes: &[u8], limits: DependencyLimits) -> Result<Self> {
+        let discovery: Self = sccache_binary_codec::decode(bytes, u64::try_from(bytes.len())?)?;
+        discovery.validate()?;
+        match &discovery {
+            Self::Link(links) => ensure!(
+                limits.runtime_attempts == 0
+                    && u32::try_from(links.len())? <= limits.links_per_attempt,
+                "unexpected linker discovery"
+            ),
+            Self::Runtime(replay) => ensure!(
+                limits.runtime_attempts > 0
+                    && u32::try_from(replay.links.len())? <= limits.links_per_attempt,
+                "unexpected runtime discovery"
+            ),
+        }
+        Ok(discovery)
+    }
+
+    /// # Errors
+    /// Invalid or unencodable discovery metadata.
+    pub fn manifest(&self) -> Result<ResultManifest> {
+        let bytes = self.encode()?;
+        Ok(ResultManifest {
+            outputs: BTreeMap::from([(
+                DEPENDENCY_DISCOVERY_OUTPUT.into(),
+                Artifact::File {
+                    blob: BlobRef {
+                        id: ContentId::of(&bytes),
+                        size: u64::try_from(bytes.len())?,
+                    },
+                    mode: None,
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        })
+    }
+
+    /// # Errors
+    /// A receipt other than the one independent discovery artifact.
+    pub fn reference(manifest: &ResultManifest) -> Result<BlobRef> {
+        ensure!(
+            manifest.stdout.is_none() && manifest.stderr.is_none() && manifest.outputs.len() == 1,
+            "invalid linker discovery receipt"
+        );
+        let Some(Artifact::File { blob, mode: None }) =
+            manifest.outputs.get(DEPENDENCY_DISCOVERY_OUTPUT)
+        else {
+            anyhow::bail!("missing linker discovery artifact");
+        };
+        ensure!(blob.size > 0, "empty dependency discovery artifact");
+        Ok(*blob)
+    }
+}
+
+/// Authenticated origin response with manifests for the new inputs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencySupply {
+    pub sequence: u32,
+    pub resolution: DependencyResolution,
+    pub manifests: BTreeMap<TreeId, TreeManifest>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linker_probe_kinds_agree_on_presence_and_resolution() -> Result<()> {
+        let mut request = LinkRequest {
+            arguments: vec![b"@generated.rsp".to_vec()],
+            cwd: BuildPath::new(b"/work".to_vec())?,
+            environment: BTreeMap::new(),
+            responses: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
+            existing_paths: BTreeMap::new(),
+        };
+        let path = ObservedPath::new(b"/work/generated.rsp".to_vec())?;
+        let regular = LinkProbe {
+            path: path.clone(),
+            kind: LinkProbeKind::RegularFile,
+        };
+        let contents = LinkProbe {
+            path,
+            kind: LinkProbeKind::Contents,
+        };
+        let resolved = BuildPath::new(b"/tmp/generated.rsp".to_vec())?;
+        let invocation = request.invocation_id()?;
+        request.append_response(LinkResponse {
+            invocation,
+            snapshots: BTreeMap::from([(
+                regular.clone(),
+                LinkProbeOutcome::Present(LinkResponseSnapshot {
+                    resolved: resolved.clone(),
+                    modified_input: false,
+                    bytes: None,
+                }),
+            )]),
+        })?;
+        let wrong = LinkProbeOutcome::Present(LinkResponseSnapshot {
+            resolved: BuildPath::new(b"/tmp/replaced.rsp".to_vec())?,
+            modified_input: false,
+            bytes: Some(b"new.o".to_vec()),
+        });
+        let correct = LinkProbeOutcome::Present(LinkResponseSnapshot {
+            resolved,
+            modified_input: false,
+            bytes: Some(b"generated.o".to_vec()),
+        });
+        let mut wrong_provenance = correct.clone();
+        if let LinkProbeOutcome::Present(file) = &mut wrong_provenance {
+            file.modified_input = true;
+        }
+        for conflicting in [
+            LinkProbeOutcome::Missing,
+            LinkProbeOutcome::Shadowed,
+            wrong,
+            wrong_provenance,
+        ] {
+            let previous = request.clone();
+            assert!(
+                request
+                    .append_response(LinkResponse {
+                        invocation,
+                        snapshots: BTreeMap::from([(contents.clone(), conflicting)]),
+                    })
+                    .is_err()
+            );
+            assert_eq!(
+                request, previous,
+                "rejected snapshot changed the active request"
+            );
+        }
+        request.append_response(LinkResponse {
+            invocation,
+            snapshots: BTreeMap::from([(contents.clone(), correct.clone())]),
+        })?;
+        request.validate()?;
+
+        let contradictory = LinkResponse {
+            invocation,
+            snapshots: BTreeMap::from([
+                (regular.clone(), LinkProbeOutcome::Missing),
+                (contents, correct),
+            ]),
+        };
+        assert!(contradictory.validate().is_err());
+        request
+            .snapshots
+            .insert(regular, LinkProbeOutcome::Shadowed);
+        assert!(request.validate().is_err());
+        Ok(())
+    }
+}

@@ -67,6 +67,8 @@ pub enum DiscoveryMode {
 #[cfg(all(target_os = "linux", feature = "normalized-discovery"))]
 pub mod executable;
 
+pub mod runtime_receipt;
+
 pub mod analytics;
 pub use analytics::{
     AdmissionStats, ManifestStatus, ResultCatalogStats, SessionStatus, TicketStatus,
@@ -118,7 +120,7 @@ pub mod rust_response;
 mod spec;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use recipe::{PreparedComposition, PreparedPathLookup};
-pub use recipe::{TreeLayer, TreeRecipe};
+pub use recipe::{TreeLayer, TreeLayerKind, TreeRecipe};
 pub use spec::{
     BuildPath, CommandInput, CommandSpec, CompilerResultIdentity, ExecutionRoot, ExecutionSpec,
     OutputSpec,
@@ -223,11 +225,21 @@ pub use checkpoint::Checkpoint;
 mod execution;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub mod sandbox;
+#[cfg(all(
+    target_os = "linux",
+    feature = "store",
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use execution::{ObservationAttempt, execute_observed};
+
 #[cfg(all(target_os = "linux", feature = "store"))]
 pub use execution::{
     CapturedExecution, CompilerCgroup, EarlyArtifact, EarlyArtifactObserver, ExecutionObserver,
     ExecutionPhase, ExecutionPolicy, ExecutionTimings, LinkExecution, LinkExit, LinkReply,
-    LinkRequest, LiveLinker, acquire_execution_inputs, execute, execute_with_linker,
+    LinkRequest, LiveLinker, ObservedIncrementalSeed, acquire_execution_inputs, execute,
+    execute_with_linker, runtime_response_tree,
 };
 
 #[cfg(all(target_os = "linux", feature = "store"))]

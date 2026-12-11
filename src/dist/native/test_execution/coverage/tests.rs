@@ -27,6 +27,7 @@ fn case(name: &str) -> Result<TestCase> {
     let spec = ProfileMode::Exit.configure(
         ExecutionSpec {
             late_link: None,
+            runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,

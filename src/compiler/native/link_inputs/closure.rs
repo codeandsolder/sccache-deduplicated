@@ -145,8 +145,17 @@ pub(super) struct BfdOutputFormat {
     pub endian: OutputEndian,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum MissingInputPolicy {
+    #[default]
+    Strict,
+    Observed,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct LinkerSearch {
+    /// A complete worker receipt, not planning, authorizes actual lookup outcomes.
+    pub missing: MissingInputPolicy,
     pub default_paths: Vec<PathBuf>,
     pub default_sysroot: Option<PathBuf>,
     pub output_format: Option<BfdOutputFormat>,
@@ -1164,6 +1173,15 @@ struct NeededResolution {
     selected: Option<PathBuf>,
 }
 
+/// The caller can supply a file only if no actual worker mutation
+/// prevents that pathname from naming it during the live invocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinkFileState {
+    Caller,
+    Generated,
+    Shadowed,
+}
+
 // Preserve the recursive linker's depth-first ordering without putting an
 // untrusted number of archives, scripts or search continuations on the Rust
 // call stack. Search candidates are frozen when that search begins.
@@ -1259,7 +1277,7 @@ enum SearchOrigin {
 struct Resolver<'a> {
     cwd: &'a Path,
     physical: &'a dyn Fn(&Path) -> Result<PathBuf>,
-    virtual_file: &'a dyn Fn(&Path) -> bool,
+    file_state: &'a dyn Fn(&Path) -> Result<LinkFileState>,
     search: Vec<PathBuf>,
     // BFD's DT_NEEDED fallback visits non-command-line entries only.
     // Keep this order independently of deduplication for ordinary -l.
@@ -1312,7 +1330,14 @@ impl LinkClosure {
             configuration,
             response_files.into_keys().collect(),
             physical,
-            virtual_file,
+            &|path| {
+                Ok(if virtual_file(path) {
+                    LinkFileState::Generated
+                } else {
+                    LinkFileState::Caller
+                })
+            },
+            &|path, budget| budget.read(&physical(path)?),
         )
     }
 
@@ -1325,7 +1350,8 @@ impl LinkClosure {
         configuration: LinkerSearch,
         response_paths: BTreeSet<PathBuf>,
         physical: &dyn Fn(&Path) -> Result<PathBuf>,
-        virtual_file: &dyn Fn(&Path) -> bool,
+        file_state: &dyn Fn(&Path) -> Result<LinkFileState>,
+        read_contents: &dyn Fn(&Path, &mut ResponseBudget) -> Result<Vec<u8>>,
     ) -> Result<Self> {
         ensure!(cwd.is_absolute(), "linker cwd must be absolute");
         let mut closure = if configuration.coff {
@@ -1335,7 +1361,8 @@ impl LinkClosure {
                 &configuration,
                 response_paths,
                 physical,
-                virtual_file,
+                file_state,
+                read_contents,
             )
         } else {
             Self::discover_elf(
@@ -1344,7 +1371,7 @@ impl LinkClosure {
                 configuration,
                 response_paths,
                 physical,
-                virtual_file,
+                file_state,
             )
         }?;
         closure.remove_unreachable_optional_outputs(physical)?;
@@ -1410,7 +1437,7 @@ impl LinkClosure {
         configuration: LinkerSearch,
         response_files: BTreeSet<PathBuf>,
         physical: &dyn Fn(&Path) -> Result<PathBuf>,
-        virtual_file: &dyn Fn(&Path) -> bool,
+        file_state: &dyn Fn(&Path) -> Result<LinkFileState>,
     ) -> Result<Self> {
         let information = if configuration.bfd {
             InformationOptions::Bfd
@@ -1467,7 +1494,7 @@ impl LinkClosure {
         let mut resolver = Resolver {
             cwd,
             physical,
-            virtual_file,
+            file_state,
             search: Vec::new(),
             implicit_search: Vec::new(),
             standard_libraries: true,
@@ -1489,6 +1516,19 @@ impl LinkClosure {
             rpath_link,
             configuration,
         };
+        // The first pathname candidate of each explicit file is independent.
+        // Leave fallback directories and transitive script/archive selection
+        // to the ordered resolver below.
+        preflight_paths(
+            cwd,
+            operands.iter().filter_map(|operand| match operand {
+                Operand::File(path, _) | Operand::Script(path, _) | Operand::OpaqueFile(path) => {
+                    Some(path.as_path())
+                }
+                _ => None,
+            }),
+            file_state,
+        )?;
         resolver.resolve_operands(operands, default_paths, response_files)?;
         resolver.transitive_shared_libraries()?;
         if explicit_input_format {
@@ -1496,6 +1536,16 @@ impl LinkClosure {
         }
         Ok(resolver.closure)
     }
+}
+
+fn preflight_paths<'a>(
+    cwd: &Path,
+    paths: impl IntoIterator<Item = &'a Path>,
+    file_state: &dyn Fn(&Path) -> Result<LinkFileState>,
+) -> Result<()> {
+    super::super::link_capture::collect_probes(paths, |path| {
+        file_state(&cwd.join(path)).map(|_| ())
+    })
 }
 
 impl Resolver<'_> {
@@ -1556,15 +1606,17 @@ impl Resolver<'_> {
             Operand::File(path, mode) => self.file(&path, None, mode, false)?,
             Operand::Script(path, mode) => self.file(&path, None, mode, true)?,
             Operand::OpaqueFile(path) => {
-                let path = self.find(&path, None)?;
-                self.record_opaque(&path)?;
+                if let Some(path) = self.find(&path, None)? {
+                    self.record_opaque(&path)?;
+                }
             }
             Operand::Plugin(plugin) => self.closure.plugins.push(plugin),
             Operand::SymbolsOrDirectory(path, mode) => {
                 if !(self.physical)(&self.cwd.join(&path))?.is_dir() {
                     self.file(&path, None, mode, false)?;
-                    let path = self.find(&path, None)?;
-                    self.record_opaque(&path)?;
+                    if let Some(path) = self.find(&path, None)? {
+                        self.record_opaque(&path)?;
+                    }
                 }
             }
             Operand::Library(name, mode) => self.traverse(Visit::Library { name, mode })?,
@@ -1580,9 +1632,21 @@ impl Resolver<'_> {
         // explicit object or archive rather than the worker architecture.
         if self.configuration.bfd {
             for operand in operands {
-                if let Operand::File(path, _) = operand
-                    && let Ok(path) = self.find(path, None)
-                    && !(self.virtual_file)(&path)
+                let Operand::File(path, _) = operand else {
+                    continue;
+                };
+                let path = match self.find(path, None) {
+                    Ok(Some(path)) => path,
+                    Err(error)
+                        if error
+                            .downcast_ref::<super::super::link_capture::NeedLinkProbe>()
+                            .is_some() =>
+                    {
+                        return Err(error);
+                    }
+                    Ok(None) | Err(_) => continue,
+                };
+                if (self.file_state)(&path)? == LinkFileState::Caller
                     && let Some(identity) = Identity::read(&(self.physical)(&path)?)?
                 {
                     self.target = Some(identity);
@@ -1627,8 +1691,10 @@ impl Resolver<'_> {
     }
 
     fn exists(&self, path: &Path) -> Result<bool> {
-        if (self.virtual_file)(path) {
-            return Ok(true);
+        match (self.file_state)(path)? {
+            LinkFileState::Generated => return Ok(true),
+            LinkFileState::Shadowed => return Ok(false),
+            LinkFileState::Caller => {}
         }
         match fs::metadata((self.physical)(path)?) {
             Ok(metadata) => Ok(metadata.is_file()),
@@ -1644,43 +1710,46 @@ impl Resolver<'_> {
         }
     }
 
-    fn find(&self, path: &Path, script: Option<&Path>) -> Result<PathBuf> {
+    fn find(&self, path: &Path, script: Option<&Path>) -> Result<Option<PathBuf>> {
         if path.is_absolute() {
             if let (Some(script), Some(root)) = (script, &self.sysroot)
                 && script.starts_with(root)
             {
-                return Ok(root.join(path.strip_prefix("/")?));
+                return Ok(Some(root.join(path.strip_prefix("/")?)));
             }
-            return Ok(path.to_owned());
+            return Ok(Some(path.to_owned()));
         }
         // GNU ld resolves INPUT and INCLUDE relative to cwd, then search
         // directories; the path of a thin archive member is handled separately.
         let local = self.cwd.join(path);
         if self.exists(&local)? {
-            return Ok(local);
+            return Ok(Some(local));
         }
         for directory in &self.search {
             let candidate = directory.join(path);
             if self.exists(&candidate)? {
-                return Ok(candidate);
+                return Ok(Some(candidate));
             }
+        }
+        if self.configuration.missing == MissingInputPolicy::Observed {
+            return Ok(None);
         }
         bail!("linker input {} not found", path.display())
     }
 
-    fn find_bfd_script(&self, path: &Path) -> Result<PathBuf> {
+    fn find_bfd_script(&self, path: &Path) -> Result<Option<PathBuf>> {
         // Command scripts use literal lookup before library search, unlike
         // absolute INPUT paths in a sysrooted script. BFD concatenates
         // search directories even when the requested name starts with /.
         let local = self.cwd.join(path);
         if self.exists(&local)? {
-            return Ok(local);
+            return Ok(Some(local));
         }
         let suffix = path.strip_prefix("/").unwrap_or(path);
         for directory in &self.search {
             let candidate = directory.join(suffix);
             if self.exists(&candidate)? {
-                return Ok(candidate);
+                return Ok(Some(candidate));
             }
         }
         if let Some(query) = &self.configuration.script_directory
@@ -1688,14 +1757,17 @@ impl Resolver<'_> {
         {
             let candidate = directory.join(suffix);
             if self.exists(&candidate)? {
-                return Ok(candidate);
+                return Ok(Some(candidate));
             }
+        }
+        if self.configuration.missing == MissingInputPolicy::Observed {
+            return Ok(None);
         }
         bail!("linker script {} not found", path.display())
     }
 
     fn compatibility(&mut self, candidate: &Path) -> Result<Compatibility> {
-        if !self.configuration.bfd || (self.virtual_file)(candidate) {
+        if !self.configuration.bfd || (self.file_state)(candidate)? != LinkFileState::Caller {
             return Ok(Compatibility::Match);
         }
         let physical = (self.physical)(candidate)?;
@@ -1771,7 +1843,7 @@ impl Resolver<'_> {
         script: Option<&Path>,
         mode: LibraryMode,
         force_script: bool,
-    ) -> Result<Visit> {
+    ) -> Result<Option<Visit>> {
         // BFD searches bare INPUT/GROUP names like libraries, skipping
         // incompatible search candidates. INCLUDE does not use this rule.
         if script.is_some()
@@ -1786,22 +1858,24 @@ impl Resolver<'_> {
                 .map(|directory| directory.join(&path))
                 .collect::<Vec<_>>()
                 .into_iter();
-            return Ok(Visit::Search {
+            return Ok(Some(Visit::Search {
                 name: path.into_os_string(),
                 candidates,
                 mode,
-            });
+            }));
         }
-        let path = if force_script && self.configuration.bfd {
+        let Some(path) = (if force_script && self.configuration.bfd {
             self.find_bfd_script(&path)?
         } else {
             self.find(&path, script)?
+        }) else {
+            return Ok(None);
         };
-        Ok(Visit::Selected {
+        Ok(Some(Visit::Selected {
             path,
             mode,
             force_script,
-        })
+        }))
     }
 
     fn search_visit(
@@ -1839,6 +1913,9 @@ impl Resolver<'_> {
                     return Ok(());
                 }
             }
+        }
+        if self.configuration.missing == MissingInputPolicy::Observed {
+            return Ok(());
         }
         bail!(
             "linker input {} not found for target",
@@ -1880,12 +1957,11 @@ impl Resolver<'_> {
                     mode,
                     force_script,
                 } => {
-                    traversal.pending.push(self.resolve_visit(
-                        path,
-                        script.as_deref(),
-                        mode,
-                        force_script,
-                    )?);
+                    if let Some(selected) =
+                        self.resolve_visit(path, script.as_deref(), mode, force_script)?
+                    {
+                        traversal.pending.push(selected);
+                    }
                 }
                 Visit::Selected {
                     path,
@@ -1964,7 +2040,7 @@ impl Resolver<'_> {
                         continue;
                     }
                     candidates.push(path.clone());
-                    if (self.virtual_file)(&path) {
+                    if (self.file_state)(&path)? == LinkFileState::Generated {
                         candidate = Some(path);
                         break;
                     }
@@ -2055,21 +2131,24 @@ impl Resolver<'_> {
         search
     }
 
-    fn record(&mut self, path: &Path) -> Result<()> {
-        if !(self.virtual_file)(path) {
+    fn record(&mut self, path: &Path) -> Result<bool> {
+        if (self.file_state)(path)? != LinkFileState::Caller {
+            return Ok(false);
+        }
+        if !self.exists(path)? {
             ensure!(
-                self.exists(path)?,
+                self.configuration.missing == MissingInputPolicy::Observed,
                 "missing linker input {}",
                 path.display()
             );
-            self.closure.files.insert(path.to_owned());
+            return Ok(false);
         }
-        Ok(())
+        self.closure.files.insert(path.to_owned());
+        Ok(true)
     }
 
     fn record_opaque(&mut self, path: &Path) -> Result<()> {
-        self.record(path)?;
-        if !(self.virtual_file)(path) {
+        if self.record(path)? {
             self.closure.opaque_files.insert(path.to_owned());
         }
         Ok(())
@@ -2097,7 +2176,7 @@ impl Resolver<'_> {
         force_script: bool,
         traversal: &mut Traversal,
     ) -> Result<()> {
-        if (self.virtual_file)(&path) {
+        if (self.file_state)(&path)? != LinkFileState::Caller {
             return Ok(());
         }
         let physical = (self.physical)(&path)?;
@@ -2105,7 +2184,9 @@ impl Resolver<'_> {
             // -R can specify a runtime directory rather than an input file.
             return Ok(());
         }
-        self.record(&path)?;
+        if !self.record(&path)? {
+            return Ok(());
+        }
         let visit = FileVisit {
             path: path.clone(),
             mode,
@@ -2762,6 +2843,223 @@ mod tests {
         ])?;
         assert!(explicit.files.contains(&root.join("libwanted.a")));
         assert!(!explicit.files.contains(&root.join("libwanted.so")));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_linkers_batch_initial_candidates_without_speculative_search() -> Result<()> {
+        use super::super::super::link_capture::NeedLinkProbe;
+        use crate::build_runtime::{
+            runtime_receipt::ObservedPath,
+            wire::{LinkProbe, LinkProbeKind},
+        };
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for coff in [false, true] {
+            let arguments = if coff {
+                words(&[
+                    "/out:result.exe",
+                    "/libpath:fallback",
+                    "one.obj",
+                    "two.obj",
+                    "one.obj",
+                ])
+            } else {
+                words(&[
+                    "-o",
+                    "result",
+                    "-Lfallback",
+                    "one.obj",
+                    "two.obj",
+                    "one.obj",
+                ])
+            };
+            let expected = ["one.obj", "two.obj"]
+                .into_iter()
+                .map(|name| {
+                    Ok(LinkProbe {
+                        path: ObservedPath::new(root.join(name).as_os_str().as_bytes().to_vec())?,
+                        kind: LinkProbeKind::RegularFile,
+                    })
+                })
+                .collect::<Result<BTreeSet<_>>>()?;
+            let error = LinkClosure::discover_prepared(
+                arguments.clone(),
+                root,
+                LinkerSearch {
+                    coff,
+                    ..Default::default()
+                },
+                BTreeSet::new(),
+                &|path| Ok(path.to_owned()),
+                &|path| {
+                    Err(NeedLinkProbe(BTreeSet::from([LinkProbe {
+                        path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
+                        kind: LinkProbeKind::RegularFile,
+                    }]))
+                    .into())
+                },
+                &|path, budget| budget.read(path),
+            )
+            .expect_err("unobserved linker operands");
+            assert_eq!(
+                error
+                    .downcast_ref::<NeedLinkProbe>()
+                    .context("missing batch")?
+                    .0,
+                expected
+            );
+            let closure = LinkClosure::discover_prepared(
+                arguments,
+                root,
+                LinkerSearch {
+                    coff,
+                    ..Default::default()
+                },
+                BTreeSet::new(),
+                &|path| Ok(path.to_owned()),
+                &|path| {
+                    assert!(path == root.join("one.obj") || path == root.join("two.obj"));
+                    Ok(LinkFileState::Generated)
+                },
+                &|path, budget| budget.read(path),
+            )?;
+            assert!(closure.files.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn observed_missing_inputs_preserve_other_selected_operands() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("selected.o"), b"!<arch>\n")?;
+        for coff in [false, true] {
+            let arguments = if coff {
+                vec!["/out:image.exe", "absent.obj", "selected.o", "missing.lib"]
+            } else {
+                vec!["-o", "image", "absent.o", "selected.o", "-lmissing"]
+            }
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+            let discover = |observed| {
+                LinkClosure::discover(
+                    &arguments,
+                    root,
+                    LinkerSearch {
+                        missing: if observed {
+                            MissingInputPolicy::Observed
+                        } else {
+                            MissingInputPolicy::Strict
+                        },
+                        coff,
+                        ..Default::default()
+                    },
+                    &|path| Ok(path.to_owned()),
+                    &|_| false,
+                )
+            };
+            assert!(discover(false).is_err());
+            let closure = discover(true)?;
+            assert_eq!(closure.files, BTreeSet::from([root.join("selected.o")]));
+            assert!(closure.outputs.contains_key(&root.join(if coff {
+                "image.exe"
+            } else {
+                "image"
+            })));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shadowed_caller_candidate_does_not_override_later_library() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for name in ["first", "second"] {
+            fs::create_dir(root.join(name))?;
+            for library in ["libchosen.a", "chosen.lib"] {
+                fs::write(root.join(name).join(library), b"!<arch>\n")?;
+            }
+        }
+        for coff in [false, true] {
+            let arguments = if coff {
+                words(&[
+                    "/out:result.exe",
+                    "/libpath:first",
+                    "/libpath:second",
+                    "chosen.lib",
+                ])
+            } else {
+                words(&["-o", "result", "-Lfirst", "-Lsecond", "-lchosen"])
+            };
+            let closure = LinkClosure::discover_prepared(
+                arguments,
+                root,
+                LinkerSearch {
+                    coff,
+                    ..Default::default()
+                },
+                BTreeSet::new(),
+                &|path| Ok(path.to_owned()),
+                &|path| {
+                    Ok(if path.starts_with(root.join("first")) {
+                        LinkFileState::Shadowed
+                    } else {
+                        LinkFileState::Caller
+                    })
+                },
+                &|path, budget| budget.read(path),
+            )?;
+            let library = if coff { "chosen.lib" } else { "libchosen.a" };
+            assert_eq!(
+                closure.files,
+                BTreeSet::from([root.join("second").join(library)])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_coff_definition_controls_outputs_without_origin_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let definition = root.join("generated.def");
+        let object = root.join("unit.obj");
+        let bytes = b"LIBRARY generated.dll\nEXPORTS\nentry\n";
+        let closure = LinkClosure::discover_prepared(
+            words(&["/dll", "/noimplib", "/def:generated.def", "unit.obj"]),
+            root,
+            LinkerSearch {
+                coff: true,
+                ..Default::default()
+            },
+            BTreeSet::new(),
+            &|path| Ok(path.to_owned()),
+            &|path| {
+                Ok(if path == definition || path == object {
+                    LinkFileState::Generated
+                } else {
+                    LinkFileState::Caller
+                })
+            },
+            &|path, budget| {
+                assert_eq!(path, definition);
+                budget.charge(u64::try_from(bytes.len())?)?;
+                Ok(bytes.to_vec())
+            },
+        )?;
+        assert_eq!(
+            closure.outputs,
+            BTreeMap::from([(root.join("generated.dll"), OutputPresence::Required)])
+        );
+        assert_eq!(
+            closure.snapshots.get(&definition).map(Vec::as_slice),
+            Some(bytes.as_slice())
+        );
+        assert!(closure.files.is_empty());
+        assert!(!definition.exists());
         Ok(())
     }
 
@@ -3673,7 +3971,8 @@ mod tests {
             LinkerSearch::default(),
             snapshot.into_keys().collect(),
             &|path| Ok(path.to_owned()),
-            &|_| false,
+            &|_| Ok(LinkFileState::Caller),
+            &|path, budget| budget.read(path),
         )?;
         assert_eq!(
             closure.outputs,

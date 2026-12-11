@@ -691,12 +691,248 @@ fn expand_capture(
                 .get(logical)
                 .or_else(|| response_data.get(resolved))
             {
+                if capture.use_captured_response(logical) {
+                    Ok(closure::ResponseSource::Captured(bytes))
+                } else {
+                    Ok(closure::ResponseSource::File(input.physical(logical)?))
+                }
+            } else if let Some(bytes) = capture.contents_snapshot(logical)? {
                 Ok(closure::ResponseSource::Captured(bytes))
             } else {
                 Ok(closure::ResponseSource::File(input.physical(logical)?))
             }
         },
     )
+}
+
+#[cfg(test)]
+fn captured_generated_responses(
+    request: &crate::build_runtime::wire::LinkRequest,
+) -> Result<CapturedInvocation> {
+    let mut capture = CapturedInvocation::from_request(request)?;
+    // These paths are created in the worker's private namespace.
+    capture
+        .live
+        .as_mut()
+        .context("missing live capture")?
+        .generated
+        .extend([
+            PathBuf::from("/captured/outer"),
+            PathBuf::from("/captured/inner with space"),
+            PathBuf::from("/captured/third"),
+        ]);
+    Ok(capture)
+}
+
+#[test]
+fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result<()> {
+    use crate::build_runtime::{
+        BuildPath,
+        runtime_receipt::ObservedPath,
+        wire::{
+            LinkProbe, LinkProbeKind, LinkProbeOutcome, LinkRequest, LinkResponse,
+            LinkResponseSnapshot,
+        },
+    };
+    use crate::compiler::native::link_capture::NeedLinkProbe;
+    let transformer = crate::dist::PathTransformer::new();
+    let input = LinkInputs::new(
+        "/bin/false".into(),
+        "/captured".into(),
+        Vec::new(),
+        &transformer,
+    );
+    let mut request = LinkRequest {
+        arguments: vec![b"@outer".to_vec()],
+        cwd: BuildPath::new(b"/captured".to_vec())?,
+        environment: BTreeMap::new(),
+        responses: BTreeMap::new(),
+        snapshots: BTreeMap::new(),
+        existing_paths: BTreeMap::new(),
+    };
+    let syntax = linker_response_syntax(b"LLD 23.1.5 (compatible with GNU linkers)", false, &[])?;
+    let expand = |request: &LinkRequest| {
+        let capture = captured_generated_responses(request)?;
+        expand_capture(&input, &capture, syntax, &mut ResponseBudget::default())
+    };
+    let invocation = request.invocation_id()?;
+    for (name, resolved, contents) in [
+        (
+            "outer",
+            "/tmp/generated-outer",
+            br#"@"inner with space""#.as_slice(),
+        ),
+        (
+            "inner with space",
+            "/tmp/generated-inner",
+            br#""-Lpath with space" @third"#,
+        ),
+        ("third", "/tmp/generated-third", b"-lselected"),
+    ] {
+        let error = expand(&request).err().context("missing snapshot demand")?;
+        let need = error
+            .downcast_ref::<NeedLinkProbe>()
+            .context("wrong error for missing snapshot")?;
+        let probe = LinkProbe {
+            path: ObservedPath::new(format!("/captured/{name}").into_bytes())?,
+            kind: LinkProbeKind::Contents,
+        };
+        assert_eq!(need.0, BTreeSet::from([probe.clone()]));
+        request.append_response(LinkResponse {
+            invocation,
+            snapshots: BTreeMap::from([(
+                probe,
+                LinkProbeOutcome::Present(LinkResponseSnapshot {
+                    resolved: BuildPath::new(resolved.as_bytes().to_vec())?,
+                    modified_input: false,
+                    bytes: Some(contents.to_vec()),
+                }),
+            )]),
+        })?;
+    }
+    let (arguments, snapshots) = expand(&request)?;
+    assert_eq!(arguments, ["-Lpath with space", "-lselected"]);
+    assert_eq!(snapshots.len(), 3);
+    let capture = CapturedInvocation::from_request(&request)?;
+    assert_eq!(
+        capture.existing_paths[Path::new("/captured/third")],
+        Path::new("/tmp/generated-third")
+    );
+    // A response passed from the driver to the linker is queried in the
+    // second dialect expansion, not in an independent token scanner.
+    let mut snapshots = snapshots;
+    let error = prepare_linker_responses(
+        &input,
+        &capture,
+        b"LLD 23.1.5 (compatible with GNU linkers)",
+        false,
+        vec!["@forwarded".into()],
+        &mut snapshots,
+        &mut ResponseBudget::default(),
+    )
+    .err()
+    .context("missing forwarded snapshot demand")?;
+    assert_eq!(
+        error
+            .downcast_ref::<NeedLinkProbe>()
+            .context("wrong forwarded error")?
+            .0,
+        BTreeSet::from([LinkProbe {
+            path: ObservedPath::new(b"/captured/forwarded".to_vec())?,
+            kind: LinkProbeKind::Contents
+        }])
+    );
+    Ok(())
+}
+
+#[test]
+fn driver_preflights_independent_generated_operands_in_one_batch() -> Result<()> {
+    use crate::build_runtime::{
+        runtime_receipt::ObservedPath,
+        wire::{LinkProbe, LinkProbeKind},
+    };
+    use crate::compiler::native::link_capture::NeedLinkProbe;
+    let cwd = PathBuf::from("/captured");
+    let transformer = crate::dist::PathTransformer::new();
+    let input = LinkInputs::new(
+        PathBuf::from("/bin/false"),
+        cwd.clone(),
+        Vec::new(),
+        &transformer,
+    );
+    let args = ["a.o", "b.o", "a.o", "c.o"].map(OsString::from);
+    let generated = BTreeSet::new();
+    let probe = |path: &Path| -> Result<()> {
+        Err(NeedLinkProbe(BTreeSet::from([LinkProbe {
+            path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
+            kind: LinkProbeKind::RegularFile,
+        }]))
+        .into())
+    };
+    let mut operands = DriverProbeOperands::default();
+    let error = operands
+        .prepare(
+            &input,
+            &args,
+            DriverMode::CapturedLink {
+                generated: &generated,
+                logical_cwd: &cwd,
+                probe: &probe,
+            },
+        )
+        .expect_err("missing worker identities");
+    let pending = &error
+        .downcast_ref::<NeedLinkProbe>()
+        .context("wrong preflight error")?
+        .0;
+    assert_eq!(pending.len(), 3);
+    let generated = pending
+        .iter()
+        .map(|probe| PathBuf::from(OsStr::from_bytes(probe.path.as_bytes())))
+        .collect();
+    let result = operands.prepare(
+        &input,
+        &args,
+        DriverMode::CapturedLink {
+            generated: &generated,
+            logical_cwd: &cwd,
+            probe: &probe,
+        },
+    )?;
+    assert_eq!(result.len(), args.len());
+    for (placeholder, original) in result.iter().zip(&args) {
+        assert!(Path::new(placeholder).is_file());
+        assert_eq!(
+            operands.logical(&input, Path::new(placeholder))?,
+            cwd.join(original)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_caller_response_is_read_from_current_origin() -> Result<()> {
+    use crate::build_runtime::{
+        BuildPath,
+        runtime_receipt::ObservedPath,
+        wire::{LinkProbe, LinkProbeKind, LinkProbeOutcome, LinkRequest, LinkResponseSnapshot},
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("caller.rsp");
+    let transformer = crate::dist::PathTransformer::new();
+    let input = LinkInputs::new(
+        PathBuf::from("/bin/false"),
+        dir.path().to_owned(),
+        Vec::new(),
+        &transformer,
+    );
+    let request = LinkRequest {
+        arguments: vec![b"@caller.rsp".to_vec()],
+        cwd: BuildPath::new(dir.path().as_os_str().as_bytes().to_vec())?,
+        environment: BTreeMap::new(),
+        responses: BTreeMap::new(),
+        snapshots: BTreeMap::from([(
+            LinkProbe {
+                path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
+                kind: LinkProbeKind::Contents,
+            },
+            LinkProbeOutcome::Present(LinkResponseSnapshot {
+                resolved: BuildPath::new(path.as_os_str().as_bytes().to_vec())?,
+                modified_input: false,
+                bytes: Some(b"-lold".to_vec()),
+            }),
+        )]),
+        existing_paths: BTreeMap::new(),
+    };
+    let capture = CapturedInvocation::from_request(&request)?;
+    let syntax = linker_response_syntax(b"LLD 23.1.5 (compatible with GNU linkers)", false, &[])?;
+    for library in ["-lfirst", "-lsecond"] {
+        std::fs::write(&path, library)?;
+        let (arguments, _) =
+            expand_capture(&input, &capture, syntax, &mut ResponseBudget::default())?;
+        assert_eq!(arguments, [library]);
+    }
+    Ok(())
 }
 
 struct ResolvedDriver {
@@ -846,6 +1082,7 @@ enum DriverMode<'a> {
     CapturedLink {
         generated: &'a BTreeSet<PathBuf>,
         logical_cwd: &'a Path,
+        probe: &'a dyn Fn(&Path) -> Result<()>,
     },
     Direct {
         stdin: Option<&'a [u8]>,
@@ -868,16 +1105,36 @@ impl DriverProbeOperands {
         args: &[OsString],
         mode: DriverMode<'_>,
     ) -> Result<Vec<OsString>> {
+        // A compiler driver may receive hundreds of generated objects.
+        // Discover all independent operand identities before invoking it;
+        // never launch its print-only query once per individual operand.
+        if let DriverMode::CapturedLink {
+            generated,
+            logical_cwd,
+            probe,
+        } = mode
+        {
+            super::super::link_capture::collect_probes(
+                args.iter()
+                    .filter(|arg| !arg.as_bytes().starts_with(b"-"))
+                    .map(|arg| logical_cwd.join(arg))
+                    .filter(|path| !generated.contains(path)),
+                |path| probe(&path),
+            )?;
+        }
         args.iter()
             .map(|arg| {
                 if let DriverMode::CapturedLink {
                     generated,
                     logical_cwd,
+                    ..
                 } = mode
                     && !arg.as_bytes().starts_with(b"-")
-                    && generated.contains(&logical_cwd.join(arg))
                 {
-                    return self.placeholder(logical_cwd.join(arg));
+                    let path = logical_cwd.join(arg);
+                    if generated.contains(&path) {
+                        return self.placeholder(path);
+                    }
                 }
                 translate_argument(arg, &|path| input.physical(path))
             })
@@ -1127,6 +1384,7 @@ impl DriverPlan {
             DriverMode::CapturedLink {
                 generated,
                 logical_cwd: &capture.cwd,
+                probe: &|path| capture.ensure_file_known(path),
             },
         )
     }
@@ -1287,6 +1545,11 @@ fn linker_search(
         ))
     });
     Ok(closure::LinkerSearch {
+        missing: if capture.observes_runtime() {
+            closure::MissingInputPolicy::Observed
+        } else {
+            closure::MissingInputPolicy::Strict
+        },
         default_paths: defaults.paths,
         default_sysroot: defaults.sysroot,
         output_format: defaults.format,
@@ -1382,6 +1645,8 @@ fn prepare_linker_responses(
                         .map(Vec::as_slice)
                 })
             {
+                Ok(closure::ResponseSource::Captured(bytes))
+            } else if let Some(bytes) = capture.contents_snapshot(logical)? {
                 Ok(closure::ResponseSource::Captured(bytes))
             } else {
                 Ok(closure::ResponseSource::File(input.physical(logical)?))
@@ -1721,6 +1986,7 @@ mod tests {
                 ),
             ]),
             responses: BTreeMap::from([(2, b"/lldignoreenv '/out:original name.exe'".to_vec())]),
+            live: None,
             existing_paths: BTreeMap::new(),
         };
         std::fs::write(cwd.join("ambient options.rsp"), b"'/libpath:ambient libs'")?;
@@ -1826,6 +2092,7 @@ mod tests {
             DriverMode::CapturedLink {
                 generated: &generated,
                 logical_cwd: &cwd,
+                probe: &|_| Ok(()),
             },
         )?;
         assert!(plan.linker.is_some());
@@ -1847,7 +2114,8 @@ mod tests {
                 args,
                 DriverMode::CapturedLink {
                     generated: &BTreeSet::new(),
-                    logical_cwd: &cwd
+                    logical_cwd: &cwd,
+                    probe: &|_| Ok(()),
                 },
             )
             .is_err()

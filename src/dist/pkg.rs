@@ -35,6 +35,7 @@ pub(crate) use inputs::{CompilerInputs, InputRole};
 pub struct NativeToolchain {
     pub mapping: crate::build_runtime::MappedTree,
     pub search: Option<NativeSearchEnvironment>,
+    pub(crate) coordinates: super::PathLayout,
 }
 
 #[cfg(target_os = "linux")]
@@ -58,6 +59,7 @@ pub struct NativeInputPlan {
     pub source_prefix_maps: Option<SourcePrefixMaps>,
     /// The compiler qualified exactly this source tree in its projected namespace.
     pub verified_tree: Option<crate::build_runtime::TreeId>,
+    pub compiler_projected_dirs: std::collections::BTreeSet<crate::build_runtime::BuildPath>,
 }
 
 #[cfg(all(
@@ -244,9 +246,11 @@ mod toolchain_imp {
         /// Returns an error if the mapped inventory cannot be constructed.
         pub fn into_native_toolchain(mut self) -> Result<super::NativeToolchain> {
             let search = self.native_search.take();
+            let coordinates = self.roots.runtime_layout()?;
             Ok(super::NativeToolchain {
                 mapping: self.into_native_mapping()?,
                 search,
+                coordinates,
             })
         }
 
@@ -1016,6 +1020,17 @@ impl ToolchainRoots {
         self.mappings.is_empty()
     }
 
+    fn runtime_layout(&self) -> Result<super::PathLayout> {
+        let mut transformer = super::PathTransformer::new();
+        for (physical, logical) in self.mappings.iter() {
+            transformer.add_root_mapping(
+                physical.clone(),
+                logical.to_str().context("non-UTF8 toolchain root")?,
+            );
+        }
+        Ok(transformer.into_layout())
+    }
+
     fn validate_aliases(&self) -> Result<()> {
         for (alias, expected) in self.aliases.iter() {
             anyhow::ensure!(
@@ -1194,15 +1209,17 @@ impl PhysicalInputLayout {
         for (link, target) in &self.links {
             if let Some(roots) = roots {
                 if let Some((from, to)) = roots.relocate_link(link, target)? {
-                    mapping.add_symlink(
+                    mapping.add_observed_symlink(
                         relative(&from)?,
+                        link,
                         to.as_os_str().as_bytes().to_vec(),
                         TreeMetadata::COMPILER_DIRECTORY.modified,
                     )?;
                 }
             } else {
-                mapping.add_symlink(
+                mapping.add_observed_symlink(
                     relative(link)?,
+                    link,
                     target.as_os_str().as_bytes().to_vec(),
                     TreeMetadata::COMPILER_DIRECTORY.modified,
                 )?;

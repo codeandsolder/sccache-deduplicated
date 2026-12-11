@@ -27,6 +27,14 @@ pub struct FileVersion {
     uid: i128,
 }
 
+impl FileVersion {
+    /// Local device and inode identity, not a content or cache identity.
+    #[must_use = "inode provenance must be compared independently of content identity"]
+    pub const fn inode_identity(self) -> (i128, i128) {
+        (self.device, self.inode)
+    }
+}
+
 // libc and rustix can use distinct native layouts and integer types. Both
 // expose the same stat fields; one mapping prevents their semantics drifting.
 #[cfg(target_os = "linux")]

@@ -98,6 +98,13 @@ rg -Fqx -- 'test(=test_sccache_command)' "$scratch/run"
 [[ $(rg -c -- '^--list-type$' "$scratch/compile") == 1 ]]
 [[ -z "$(find "$scratch/target" -mindepth 1 -print -quit)" ]]
 rm "$scratch/compile" "$scratch/run"
+bash scripts/ci-linux-test-suite.sh focused lib 'test(=compiler::native::tests::native_runtime_incremental_external_input_mutation)'
+rg -qx -- '--lib' "$scratch/compile"
+if rg -qx -- '--workspace|--test|--bins|--tests' "$scratch/compile"; then exit 1; fi
+rg -Fqx -- 'test(=compiler::native::tests::native_runtime_incremental_external_input_mutation)' "$scratch/run"
+[[ $(rg -c -- '^--list-type$' "$scratch/compile") == 1 ]]
+[[ -z "$(find "$scratch/target" -mindepth 1 -print -quit)" ]]
+rm "$scratch/compile" "$scratch/run"
 for invalid in '../system' dashboard_browser; do
   if bash scripts/ci-linux-test-suite.sh focused "$invalid" 'all()'; then exit 1; fi
   [[ ! -e "$scratch/compile" && ! -e "$scratch/run" ]]

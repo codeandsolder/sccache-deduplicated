@@ -209,6 +209,7 @@ mod tests {
         let input = expected_tree.id()?;
         let spec = ExecutionSpec {
             late_link: None,
+            runtime_dependencies: crate::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,

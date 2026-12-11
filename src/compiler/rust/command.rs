@@ -35,6 +35,10 @@ impl RustCompilation {
             && native_normalizes_cwd(&self.arguments)
             && !native_coverage_enabled(&self.arguments))
         .then(|| {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            if self.standalone_source_projection {
+                return native_cwd_remap(Path::new(super::STANDALONE_SOURCE_ROOT));
+            }
             let cwd = self
                 .canonical_paths
                 .as_ref()
@@ -113,6 +117,16 @@ impl RustCompilation {
         if !whole_link && !self.env_dep_names.contains(OsStr::new("PATH")) {
             self.select_worker_search_path(transformer, &mut environment)?;
         }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if self.result_policy.observes_runtime()
+            && !self.env_dep_names.contains(OsStr::new("TMPDIR"))
+        {
+            for (name, value) in &mut environment {
+                if name == "TMPDIR" && value == "/tmp" {
+                    crate::compiler::native::runtime_dependencies::TEMP_DIRECTORY.clone_into(value);
+                }
+            }
+        }
         Ok(environment)
     }
 
@@ -132,6 +146,7 @@ impl RustCompilation {
                         .context("OUT_DIR has no worker mapping")?;
                     anyhow::ensure!(
                         mapped == *value
+                            || self.standalone_projection_enabled()
                             || !self
                                 .inputs
                                 .iter()
@@ -196,6 +211,17 @@ impl RustCompilation {
         Ok(())
     }
 
+    const fn standalone_projection_enabled(&self) -> bool {
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        {
+            self.standalone_source_projection
+        }
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
     pub(super) fn append_native_remaps(
         &self,
         transformer: &PathTransformer,
@@ -205,6 +231,10 @@ impl RustCompilation {
         // drive mappings. Canonical roots must not be remapped to caller paths.
         let mut remapped = HashSet::new();
         for (local, logical) in transformer.path_mappings() {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            if self.standalone_source_projection && logical == super::STANDALONE_SOURCE_ROOT {
+                continue;
+            }
             if self
                 .canonical_paths
                 .as_ref()
