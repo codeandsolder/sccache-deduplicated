@@ -444,3 +444,87 @@ async fn lifecycle_rpc_survives_saturated_subscription_capacity() -> Result<()> 
     assert!(!link.closed());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn logical_mutation_survives_loss_of_original_authenticated_path() -> Result<()> {
+    use crate::mesh::{Lane, ReliablePolicy};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let directory = tempfile::tempdir()?;
+    let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Node)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Node)?;
+    let primary = Endpoint::start(&b).await?;
+    let secondary = Endpoint::start_at(&b, "127.0.0.2:0").await?;
+    let a_mesh = a.mesh()?;
+    let b_mesh = b.mesh()?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (entered, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    let _operation = b_mesh.register_reliable(
+        19,
+        ReliablePolicy {
+            lane: Lane::Ordinary,
+            timeout: Duration::from_secs(10),
+            max_request: 16,
+            max_reply: 16,
+        },
+        {
+            let count = Arc::clone(&count);
+            let release = Arc::clone(&release);
+            move |peer, body| {
+                let count = Arc::clone(&count);
+                let release = Arc::clone(&release);
+                let entered = entered.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    entered.send(peer.local_path.local)?;
+                    release.notified().await;
+                    Ok(body)
+                }
+            }
+        },
+    )?;
+    let first = ClusterHttpClient::new(&a, b.id()?, Role::Node, primary.address)?
+        .mesh_link()
+        .await?;
+    let second = ClusterHttpClient::new(&a, b.id()?, Role::Node, secondary.address)?
+        .mesh_link()
+        .await?;
+    let peer = b.id()?;
+    let call = tokio::spawn({
+        let mesh = Arc::clone(&a_mesh);
+        async move {
+            mesh.call_reliable(
+                peer,
+                Role::Node,
+                Lane::Ordinary,
+                19,
+                vec![42],
+                Duration::from_secs(10),
+            )
+            .await
+        }
+    });
+    let accepted = tokio::time::timeout(Duration::from_secs(5), paths.recv())
+        .await?
+        .context("mutation was not accepted")?;
+    let (failed, surviving, _endpoint) = if accepted == primary.address.ip() {
+        drop(primary);
+        (first, second, secondary)
+    } else {
+        assert_eq!(accepted, secondary.address.ip());
+        drop(secondary);
+        (second, first, primary)
+    };
+    tokio::time::timeout(Duration::from_secs(5), failed.disconnected()).await?;
+    assert!(!surviving.closed());
+    release.notify_one();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), call).await???,
+        [42]
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    Ok(())
+}
