@@ -82,6 +82,9 @@ impl<T: CallerNamespace + ?Sized> CallerNamespace for &mut T {
     fn used(&mut self, path: &BuildPath, content: bool) {
         (**self).used(path, content);
     }
+    fn used_compiler_source(&mut self, path: &BuildPath, analyzed: bool) {
+        (**self).used_compiler_source(path, analyzed);
+    }
     fn used_metadata(&mut self, path: &BuildPath) {
         (**self).used_metadata(path);
     }
