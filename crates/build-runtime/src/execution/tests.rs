@@ -2496,8 +2496,8 @@ async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
 // reuse, rather than merely showing that a seed was mounted. The diagnostic
 // flags are qualification-only; they never alter a production command.
 #[tokio::test]
-#[ignore = "requires installed pinned source provenance driver, Linux Bubblewrap and ldd"]
-async fn provenance_driver_reuses_unchanged_codegen_units_after_edit() -> Result<()> {
+#[ignore = "requires nightly Rust, Linux Bubblewrap and ldd"]
+async fn incremental_rustc_reuses_unchanged_codegen_units_after_edit() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(&temp.path().join("store"))?;
     let source = temp.path().join("source");
@@ -2513,7 +2513,7 @@ async fn provenance_driver_reuses_unchanged_codegen_units_after_edit() -> Result
     let (mut spec, policy) = incremental_rustc_fixture(
         temp.path(),
         &store,
-        "sccache-rustc-provenance",
+        "rustc",
         &[
             "--crate-name=provenance_cgu",
             "-Ccodegen-units=16",
