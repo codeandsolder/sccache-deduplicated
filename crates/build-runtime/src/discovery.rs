@@ -69,8 +69,9 @@ pub struct DiscoveryPaths {
     pub probe_witness: Option<ProbeWitness>,
 }
 
-/// The kernel-installed invocation at a successful exec event. For a
-/// shebang executable, argv describes the installed interpreter, not the
+/// The kernel-installed invocation at a successful exec event.
+///
+/// For a shebang executable, argv describes the installed interpreter, not the
 /// pre-exec script arguments. Both the invoked name and image are retained.
 ///
 /// The launcher may have performed work before this boundary. Capturing it
@@ -101,7 +102,7 @@ impl ExecBoundary {
         // Linux bounds execve's total argument and environment storage.
         // Also bound the procfs reads independently of the tracee's limits.
         const MAX_BYTES: u64 = 8 * 1024 * 1024;
-        fn entries(bytes: Vec<u8>) -> Result<Vec<OsString>> {
+        fn entries(bytes: &[u8]) -> Result<Vec<OsString>> {
             if bytes.is_empty() {
                 return Ok(Vec::new());
             }
@@ -116,14 +117,14 @@ impl ExecBoundary {
         let remaining = MAX_BYTES - argv.len() as u64;
         let environment =
             sccache_bounded_io::read(fs::File::open(proc.join("environ"))?, remaining)?;
-        let argv = entries(argv)?;
+        let argv = entries(&argv)?;
         ensure!(!argv.is_empty(), "missing installed exec argv");
         Ok(Self {
             invoked,
             image,
             cwd,
             argv,
-            environment: entries(environment)?,
+            environment: entries(&environment)?,
         })
     }
 }
