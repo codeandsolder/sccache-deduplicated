@@ -1539,7 +1539,11 @@ impl LinkExecution<'_> {
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        if let Some(session) = self.observation {
+        // Static executions trace metadata but do not perform caller
+        // dependency discovery. Their missing-probe contract is unchanged.
+        if self.build.observed
+            && let Some(session) = self.observation
+        {
             use crate::wire::LinkProbeOutcome;
             let missing = snapshots
                 .iter()
