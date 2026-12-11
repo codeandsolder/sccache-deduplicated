@@ -1385,24 +1385,9 @@ impl NativeCacheClient {
                 .observe_worker(&allocation, deadline, max_result_bytes, Some(ticket))
                 .await
         });
-        let supply = self.supply_until_ready(ticket, input_trees, inputs, start, policy, &finished);
-        // A cancelled caller must not resume observation or wait for a
-        // worker result. Dropping the observer aborts its asynchronous task;
-        // the owning Pin releases the ticket exactly once.
-        self.check_action()?;
-        // An origin request may race a terminal result from another provider.
-        let terminal = supply.is_err()
-            && (worker.is_finished()
-                || matches!(
-                    self.preview_status(ticket),
-                    Ok(NativeStatus::Negotiated(_) | NativeStatus::Ready(_) | NativeStatus::Failed)
-                ));
-        if !terminal {
-            supply?;
-        }
-        // Start watches only once input demands are serviced. Each requested
-        // output is independently authorized under the exact destination mount.
-        // The synchronous input provider remains the sole IPC stream owner.
+        // A runtime action may issue dependency demands after emitting
+        // metadata. Retain independently approved outputs while continuing
+        // to service those demands on the same origin IPC stream.
         let mut early = inputs
             .early_groups()
             .into_iter()
@@ -1417,6 +1402,28 @@ impl NativeCacheClient {
                     .await
             })
             .collect::<FuturesUnordered<_>>();
+        let supply = self.supply_until_ready(
+            ticket,
+            input_trees,
+            inputs,
+            (start, policy),
+            &finished,
+            &mut early,
+        );
+        // A cancelled caller must not resume observation or wait for a
+        // worker result. Dropping the observer aborts its asynchronous task;
+        // the owning Pin releases the ticket exactly once.
+        self.check_action()?;
+        // An origin request may race a terminal result from another provider.
+        let terminal = supply.is_err()
+            && (worker.is_finished()
+                || matches!(
+                    self.preview_status(ticket),
+                    Ok(NativeStatus::Negotiated(_) | NativeStatus::Ready(_) | NativeStatus::Failed)
+                ));
+        if !terminal {
+            supply?;
+        }
         loop {
             let ready = runtime.block_on(self.action_wait(async {
                 tokio::select! {
@@ -1429,13 +1436,7 @@ impl NativeCacheClient {
             }))?;
             match ready {
                 std::ops::ControlFlow::Break(result) => return Ok(result),
-                std::ops::ControlFlow::Continue(Some(Ok(Some(receipt)))) => {
-                    inputs.early_artifact(receipt)?;
-                }
-                std::ops::ControlFlow::Continue(Some(Err(error))) => {
-                    debug!("early output unavailable: {error:#}");
-                }
-                std::ops::ControlFlow::Continue(_) => {}
+                std::ops::ControlFlow::Continue(receipt) => deliver_early(inputs, receipt)?,
             }
         }
     }
@@ -1484,26 +1485,36 @@ impl NativeCacheClient {
         ticket: Ticket,
         input_trees: &BTreeSet<TreeId>,
         inputs: &mut impl InputProvider,
-        start: Instant,
-        policy: &NativeBuildPolicy,
+        (start, policy): (Instant, &NativeBuildPolicy),
         finished: &tokio_util::sync::CancellationToken,
+        early: &mut (impl futures::Stream<Item = Result<Option<EarlyArtifactReceipt>>> + Unpin),
     ) -> Result<()> {
         let runtime = crate::http_client::io_runtime()?;
         let initial_inputs = input_trees;
         let mut input_trees = initial_inputs.clone();
         let mut recovery = InputRecovery::default();
+        let mut early_done = false;
         while !finished.is_cancelled() {
             self.check_action()?;
             let deadline = super::transport::RequestDeadline::new(
                 policy.timeout.saturating_sub(start.elapsed()),
             )?;
-            let result = runtime.block_on(self.action_wait(async {
+            let event = runtime.block_on(self.action_wait(async {
                 tokio::select! {
                     biased;
-                    () = finished.cancelled() => Ok(None),
-                    result = self.watch_input(ticket, deadline) => result.map(Some),
+                    () = finished.cancelled() => Ok(std::ops::ControlFlow::Break(None)),
+                    result = self.watch_input(ticket, deadline) => result.map(|poll| std::ops::ControlFlow::Break(Some(poll))),
+                    receipt = early.next(), if !early_done => Ok(std::ops::ControlFlow::Continue(receipt)),
                 }
             }))?;
+            let result = match event {
+                std::ops::ControlFlow::Break(result) => result,
+                std::ops::ControlFlow::Continue(receipt) => {
+                    early_done = receipt.is_none();
+                    deliver_early(inputs, receipt)?;
+                    continue;
+                }
+            };
             match result {
                 None => break,
                 Some(InputPoll::Complete) => {
@@ -1622,6 +1633,18 @@ impl NativeCacheClient {
             Err(error) => InputFailure::classify(error),
         }
     }
+}
+
+fn deliver_early(
+    inputs: &mut impl InputProvider,
+    receipt: Option<Result<Option<EarlyArtifactReceipt>>>,
+) -> Result<()> {
+    match receipt {
+        Some(Ok(Some(receipt))) => inputs.early_artifact(receipt)?,
+        Some(Err(error)) => debug!("early output unavailable: {error:#}"),
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(super) fn validate_policy(policy: &NativeBuildPolicy) -> Result<()> {
@@ -1907,9 +1930,9 @@ impl NativeCacheClient {
             ticket,
             &BTreeSet::from([tree]),
             &mut Source(&mut open),
-            Instant::now(),
-            &policy,
+            (Instant::now(), &policy),
             &tokio_util::sync::CancellationToken::new(),
+            &mut futures::stream::empty(),
         )
     }
 }

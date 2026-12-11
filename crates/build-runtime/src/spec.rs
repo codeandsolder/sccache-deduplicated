@@ -323,6 +323,7 @@ impl ExecutionSpec {
             self.late_link.as_ref(),
             self.runtime_dependencies,
             self.rust_incremental_enabled(),
+            self.early_outputs.len(),
         )
     }
 
@@ -403,7 +404,6 @@ impl ExecutionSpec {
         self.dependency_limits()?;
         self.runtime_dependencies.validate_contract(
             self.compiler_result.is_some(),
-            !self.early_outputs.is_empty(),
             self.late_link.is_some(),
             &self.root,
         )?;

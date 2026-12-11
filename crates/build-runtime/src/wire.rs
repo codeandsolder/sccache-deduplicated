@@ -18,9 +18,10 @@ mod dependency;
 pub(crate) use dependency::DependencySequence;
 pub use dependency::{
     DEPENDENCY_DISCOVERY_OUTPUT, DependencyDecision, DependencyDemand, DependencyDiscovery,
-    DependencyLimits, DependencyRequest, DependencyResolution, DependencySupply, IncrementalProof,
-    LinkContinuation, LinkProbe, LinkProbeKind, LinkProbeOutcome, LinkRequest, LinkResponse,
-    LinkResponseSnapshot, RuntimeDependencies, RuntimeReplay, RuntimeSeed,
+    DependencyLimits, DependencyRequest, DependencyResolution, DependencySupply,
+    EarlyArtifactProof, IncrementalProof, LinkContinuation, LinkProbe, LinkProbeKind,
+    LinkProbeOutcome, LinkRequest, LinkResponse, LinkResponseSnapshot, RuntimeDependencies,
+    RuntimeReplay, RuntimeSeed,
 };
 
 /// Correlation only; never included in an action fingerprint or execution spec.
@@ -407,7 +408,6 @@ impl ActionRequest {
         }
         self.runtime_dependencies.validate_contract(
             self.result_fingerprint.is_some(),
-            !self.early_outputs.is_empty(),
             self.late_link.is_some(),
             &self.root,
         )?;
@@ -491,6 +491,7 @@ impl ActionRequest {
             self.late_link.as_ref(),
             self.runtime_dependencies,
             self.incremental.is_some(),
+            self.early_outputs.len(),
         )
     }
 

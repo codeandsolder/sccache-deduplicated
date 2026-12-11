@@ -54,6 +54,14 @@ fn accept(
         action.request.early_outputs.contains(&receipt.name) && receipt.mode <= 0o777,
         "early artifact is not a declared required file"
     );
+    ensure!(
+        !action.request.runtime_dependencies.observes()
+            || action
+                .dependency
+                .as_ref()
+                .is_some_and(|dependency| dependency.early_approved(receipt)),
+        "early artifact has no origin-approved runtime proof"
+    );
     if let Some((previous, lease)) = action.early.receipts.get(&receipt.name) {
         ensure!(
             previous == receipt && lease.valid(),

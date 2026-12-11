@@ -1,7 +1,7 @@
 //! Portable declarations for late-bound native dependency discovery.
 use super::{
-    BTreeMap, BTreeSet, BlobRef, ContentId, Deserialize, ExecutionRoot, Result, ResultManifest,
-    Serialize, TreeId, TreeManifest, ensure,
+    BTreeMap, BTreeSet, BlobRef, ContentId, Deserialize, EarlyArtifactReceipt, ExecutionRoot,
+    Result, ResultManifest, Serialize, TreeId, TreeManifest, ensure,
 };
 use crate::{
     Artifact, BuildPath, CommandSpec, TreeEntry, TreePath,
@@ -266,7 +266,6 @@ impl RuntimeDependencies {
     pub(crate) fn validate_contract(
         self,
         semantic_identity: bool,
-        early_outputs: bool,
         link_continuation: bool,
         root: &ExecutionRoot,
     ) -> Result<()> {
@@ -282,8 +281,8 @@ impl RuntimeDependencies {
         );
         if self != Self::Static {
             ensure!(
-                !(early_outputs || semantic_identity && link_continuation),
-                "runtime discovery requires deferred outputs and exact live-link identity"
+                !(semantic_identity && link_continuation),
+                "runtime discovery requires exact live-link identity"
             );
             ensure!(
                 !matches!(self, Self::Verified { .. }) || !link_continuation,
@@ -304,6 +303,7 @@ impl RuntimeDependencies {
 pub struct DependencyLimits {
     pub links_per_attempt: u32,
     pub runtime_attempts: u32,
+    pub early_per_attempt: u32,
     pub incremental_preflight: bool,
 }
 
@@ -316,10 +316,16 @@ impl DependencyLimits {
         link: Option<&LinkContinuation>,
         runtime: RuntimeDependencies,
         incremental: bool,
+        early_outputs: usize,
     ) -> Result<Self> {
         runtime.validate()?;
         let limits = Self {
             incremental_preflight: incremental && runtime.observes(),
+            early_per_attempt: if runtime.observes() {
+                u32::try_from(early_outputs)?
+            } else {
+                0
+            },
             links_per_attempt: link.map_or(0, |link| link.max_requests),
             runtime_attempts: match runtime {
                 RuntimeDependencies::Observe { max_attempts } => max_attempts,
@@ -340,7 +346,8 @@ impl DependencyLimits {
             Ok(self.links_per_attempt)
         } else {
             self.links_per_attempt
-                .checked_add(1)
+                .checked_add(self.early_per_attempt)
+                .and_then(|per_attempt| per_attempt.checked_add(1))
                 .and_then(|per_attempt| per_attempt.checked_mul(self.runtime_attempts))
                 .and_then(|requests| requests.checked_add(u32::from(self.incremental_preflight)))
                 .ok_or_else(|| anyhow::anyhow!("dependency request budget overflow"))
@@ -356,6 +363,7 @@ impl DependencyLimits {
 pub struct DependencySequence {
     attempts: u32,
     links: u32,
+    early: u32,
     seed_guard: Option<ContentId>,
     pub(crate) active_link: Option<ContentId>,
 }
@@ -398,6 +406,17 @@ impl DependencySequence {
                     "response outside active linker invocation"
                 );
             }
+            DependencyRequest::EarlyArtifact(prefix) => {
+                ensure!(
+                    self.early < limits.early_per_attempt
+                        && prefix
+                            .receipt
+                            .incremental_guard
+                            .is_none_or(|guard| Some(guard) == self.seed_guard),
+                    "unexpected early artifact observation"
+                );
+                self.early += 1;
+            }
             DependencyRequest::Runtime(receipt) => {
                 self.active_link = None;
                 ensure!(
@@ -411,10 +430,32 @@ impl DependencySequence {
                 );
                 self.attempts += 1;
                 self.links = 0;
+                self.early = 0;
             }
             DependencyRequest::Replay(_) => anyhow::bail!("origin replay is not a worker request"),
         }
         Ok(self)
+    }
+}
+
+/// A completed observation prefix associated with the exact immutable
+/// metadata bytes emitted by a live compiler. Approval is not final result
+/// authorization and cannot change the executing attempt's namespace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlyArtifactProof {
+    pub artifact: EarlyArtifactReceipt,
+    pub receipt: RuntimeReceipt,
+}
+
+impl EarlyArtifactProof {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.artifact.name.is_empty()
+                && !self.artifact.name.contains('\0')
+                && self.artifact.mode <= 0o777,
+            "invalid early artifact declaration"
+        );
+        self.receipt.validate()
     }
 }
 
@@ -427,6 +468,7 @@ pub enum DependencyRequest {
     Link(Box<LinkRequest>),
     LinkResponse(Box<LinkResponse>),
     Runtime(Box<RuntimeReceipt>),
+    EarlyArtifact(Box<EarlyArtifactProof>),
     /// Cache lookup only; never accepted from an executing worker.
     Replay(Box<RuntimeReplay>),
 }
@@ -452,6 +494,7 @@ impl DependencyRequest {
             Self::Link(request) => request.validate(),
             Self::LinkResponse(response) => response.validate(),
             Self::Runtime(receipt) => receipt.validate(),
+            Self::EarlyArtifact(prefix) => prefix.validate(),
             Self::Replay(_) => anyhow::bail!("origin replay is not a worker request"),
         }
     }
@@ -476,6 +519,10 @@ pub enum DependencyDecision {
     Link(Box<CommandSpec>),
     /// Request independent operands selected by the real linker dialect.
     LinkSnapshot(BTreeSet<LinkProbe>),
+    /// An independent prefix approval, never final action approval.
+    EarlyArtifact {
+        approved: bool,
+    },
     Retry,
     /// The observed compiler reused an incremental session whose prior
     /// external dependency proof no longer matches this execution.
@@ -568,6 +615,15 @@ impl DependencyResolution {
                         && Some(invocation_id(&command.cwd, &command.arguments)?)
                             == demand.request.link_invocation()?,
                     "resolved linker differs from observed invocation"
+                );
+            }
+            (
+                DependencyRequest::EarlyArtifact(_),
+                DependencyDecision::EarlyArtifact { approved },
+            ) => {
+                ensure!(
+                    &self.root == previous && (!approved || previous.id == attempt_root),
+                    "early approval requires an unchanged attempt namespace"
                 );
             }
             (DependencyRequest::Runtime(_), DependencyDecision::Retry) => {
@@ -758,6 +814,7 @@ impl DependencyDiscovery {
                         .context("response without linker invocation")?
                         .append_response(*response)?;
                 }
+                DependencyRequest::EarlyArtifact(_) => {}
                 DependencyRequest::Runtime(observation) => {
                     if receipt.replace(observation).is_some() {
                         links.clear();

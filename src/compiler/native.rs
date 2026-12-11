@@ -941,6 +941,19 @@ impl NativeCompilerClient {
                             request.append_response((**response).clone())?;
                             current.resolve_live_link_round(&native, request, scope, &mut pending_link)?
                         }
+                        DependencyRequest::EarlyArtifact(prefix) => {
+                            if current.spec.root.id != attempt_root {
+                                DependencyDecision::EarlyArtifact { approved: false }
+                            } else {
+                                match runtime_dependencies::resolve_early(&mut current, &prefix.receipt) {
+                                    Ok(decision) => decision,
+                                    Err(error) => {
+                                        debug!("early metadata proof not yet complete: {error:#}");
+                                        DependencyDecision::EarlyArtifact { approved: false }
+                                    }
+                                }
+                            }
+                        }
                         DependencyRequest::Runtime(receipt) => {
                             let decision = if current.spec.root.id == attempt_root {
                                 runtime_dependencies::resolve(&mut current, Some(&native), receipt)?
@@ -1661,8 +1674,7 @@ impl CompilerPlan {
     // Keep early eligibility outside the semantic result key, and do not
     // change user-visible diagnostics or exact-output compiler actions.
     fn enable_early_metadata(&mut self) -> Result<()> {
-        if self.spec.runtime_dependencies.observes()
-            || self.spec.rust_argument_offset.is_none()
+        if self.spec.rust_argument_offset.is_none()
             || !self.spec.outputs.values().any(|output| {
                 output.required
                     && output.kind == OutputKind::File
@@ -3431,6 +3443,8 @@ mod tests {
                 || Ok(()),
                 |_| {},
                 ObservationAttempt {
+                    early: None,
+                    approve_early: None,
                     incremental_seed: seed.as_ref().filter(|_| reuse_incremental),
                     metadata_limit: 64 * 1024 * 1024,
                     linker: None,

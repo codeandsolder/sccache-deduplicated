@@ -1048,10 +1048,43 @@ fn authorized_private_mounts(spec: &ExecutionSpec) -> Result<BTreeSet<BuildPath>
     Ok(private_mounts)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValidationScope {
+    Complete,
+    Early,
+}
+
+impl ValidationScope {
+    fn unverified(self, complete: DependencyDecision) -> DependencyDecision {
+        match self {
+            Self::Complete => complete,
+            Self::Early => DependencyDecision::EarlyArtifact { approved: false },
+        }
+    }
+}
+
 pub(super) fn resolve(
     plan: &mut CompilerPlan,
     native: Option<&NativePreparation>,
     receipt: &RuntimeReceipt,
+) -> Result<DependencyDecision> {
+    resolve_attempt(plan, native, receipt, ValidationScope::Complete)
+}
+
+/// A prefix can authorize exact metadata bytes, but cannot refine or extend
+/// a running attempt's immutable namespace. Final validation remains required.
+pub(super) fn resolve_early(
+    plan: &mut CompilerPlan,
+    receipt: &RuntimeReceipt,
+) -> Result<DependencyDecision> {
+    resolve_attempt(plan, None, receipt, ValidationScope::Early)
+}
+
+fn resolve_attempt(
+    plan: &mut CompilerPlan,
+    native: Option<&NativePreparation>,
+    receipt: &RuntimeReceipt,
+    scope: ValidationScope,
 ) -> Result<DependencyDecision> {
     let (mut root, members, response_entries) = receipt_namespace(plan)?;
     let namespace = manifest_namespace(plan, &root)?.with_execution_layout(&plan.spec)?;
@@ -1077,7 +1110,7 @@ pub(super) fn resolve(
             &private_mounts,
             &members,
         ) {
-            return Ok(DependencyDecision::RetryCold);
+            return Ok(scope.unverified(DependencyDecision::RetryCold));
         }
         Some(prior)
     } else {
@@ -1094,6 +1127,11 @@ pub(super) fn resolve(
     capture.log(validation);
     if let Validation::Verified(_) = validation {
         capture.recheck()?;
+        // A cold compiler has no reused work products to qualify.
+        // Its completed namespace observations suffice for this artifact.
+        if scope == ValidationScope::Early && retained.is_none() {
+            return Ok(DependencyDecision::EarlyArtifact { approved: true });
+        }
         let negative = absence_identity(&capture.negative)?;
         let mut used_content = std::mem::take(&mut capture.used_content);
         let used_metadata = std::mem::take(&mut capture.used_metadata);
@@ -1125,7 +1163,7 @@ pub(super) fn resolve(
                 used_content.insert(BuildPath::new([b"/", path.as_bytes()].concat())?);
             }
         }
-        if refine(plan, &root, used_content, used_topology)? {
+        if scope == ValidationScope::Complete && refine(plan, &root, used_content, used_topology)? {
             return Ok(DependencyDecision::Retry);
         }
         let incremental_guard = if plan.spec.rust_incremental_family()?.is_some() {
@@ -1141,12 +1179,18 @@ pub(super) fn resolve(
                 "retained incremental external dependency proof changed; retrying cold: {:?} -> {incremental_guard:?}",
                 receipt.incremental_guard
             );
-            return Ok(DependencyDecision::RetryCold);
+            return Ok(scope.unverified(DependencyDecision::RetryCold));
         }
-        return Ok(DependencyDecision::Verified {
-            evidence,
-            incremental_guard,
+        return Ok(match scope {
+            ValidationScope::Complete => DependencyDecision::Verified {
+                evidence,
+                incremental_guard,
+            },
+            ValidationScope::Early => DependencyDecision::EarlyArtifact { approved: true },
         });
+    }
+    if scope == ValidationScope::Early {
+        return Ok(DependencyDecision::EarlyArtifact { approved: false });
     }
     let (members, tree) = capture.prepare_trees(native)?;
     extend_discovered_inputs(plan, members, tree)

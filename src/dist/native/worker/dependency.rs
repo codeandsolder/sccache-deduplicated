@@ -28,6 +28,7 @@ pub(super) struct DependencyExecution<'a> {
     leases: Vec<Arc<TreeLease>>,
     requests: Vec<DependencyRequest>,
     reuse_incremental: bool,
+    early_request_bytes: u64,
 }
 
 impl<'a> DependencyExecution<'a> {
@@ -52,6 +53,7 @@ impl<'a> DependencyExecution<'a> {
             leases: inputs.to_vec(),
             requests: Vec::new(),
             reuse_incremental: true,
+            early_request_bytes: 0,
         })
     }
 
@@ -83,7 +85,10 @@ impl<'a> DependencyExecution<'a> {
     async fn request(&mut self, demand: &DependencyDemand) -> Result<DependencyResolution> {
         let resolution = self.wait_resolution(demand).await?;
         resolution.validate(demand, &self.root, self.attempt_root)?;
-        if !matches!(resolution.decision, DependencyDecision::LinkSnapshot(_)) {
+        if !matches!(
+            resolution.decision,
+            DependencyDecision::LinkSnapshot(_) | DependencyDecision::EarlyArtifact { .. }
+        ) {
             self.stage_extension(&resolution.root).await?;
         }
         Ok(resolution)
@@ -149,6 +154,39 @@ impl<'a> DependencyExecution<'a> {
         // obsolete speculative tree remains pinned by continuation state.
         self.leases.retain(|lease| active.contains(&lease.id()));
         Ok(())
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn approve_early(
+        &mut self,
+        artifact: &crate::build_runtime::EarlyArtifact,
+        receipt: crate::build_runtime::runtime_receipt::RuntimeReceipt,
+    ) -> Result<bool> {
+        use bincode::Options as _;
+        let request = DependencyRequest::EarlyArtifact(Box::new(
+            crate::build_runtime::wire::EarlyArtifactProof {
+                artifact: artifact.receipt()?,
+                receipt,
+            },
+        ));
+        let size = sccache_binary_codec::encoding().serialized_size(&request)?;
+        let Some(total) = self.early_request_bytes.checked_add(size) else {
+            return Ok(false);
+        };
+        if !total
+            .checked_add(8)
+            .is_some_and(|bytes| bytes <= self.client.metadata_limit)
+        {
+            return Ok(false);
+        }
+        let DependencyDecision::EarlyArtifact { approved } = self.resolve(request)? else {
+            anyhow::bail!("early artifact proof received a different dependency decision");
+        };
+        self.early_request_bytes = total;
+        Ok(approved)
     }
 
     fn link(
@@ -264,11 +302,10 @@ impl<'a> DependencyExecution<'a> {
         observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
         max_attempts: u32,
     ) -> Result<(CapturedExecution, CompletedDiscovery)> {
-        let ExecutionObserver { mut phase, early } = observer;
-        ensure!(
-            early.is_none(),
-            "unapproved runtime execution cannot deliver early artifacts"
-        );
+        let ExecutionObserver {
+            mut phase,
+            mut early,
+        } = observer;
         let mut spec = self.context.spec.clone();
         let seed = match crate::build_runtime::ObservedIncrementalSeed::select(
             &spec,
@@ -293,7 +330,15 @@ impl<'a> DependencyExecution<'a> {
         for _ in 0..max_attempts {
             spec.root = self.root.clone();
             let authorized = seed.as_ref().filter(|_| self.reuse_incremental);
-            let (captured, evidence) = self.observed_attempt(&spec, authorized, &mut phase)?;
+            let early =
+                early
+                    .as_mut()
+                    .map(|observer| crate::build_runtime::EarlyArtifactObserver {
+                        outputs: observer.outputs,
+                        ready: &mut *observer.ready,
+                    });
+            let (captured, evidence) =
+                self.observed_attempt(&spec, authorized, &mut phase, early)?;
             if let Some(mut captured) = captured {
                 let completed =
                     self.complete(Some(evidence.context("missing runtime approval")?))?;
@@ -315,6 +360,7 @@ impl<'a> DependencyExecution<'a> {
         spec: &ExecutionSpec,
         incremental_seed: Option<&crate::build_runtime::ObservedIncrementalSeed>,
         phase: impl FnMut(ExecutionPhase),
+        early: Option<crate::build_runtime::EarlyArtifactObserver<'_>>,
     ) -> Result<(
         Option<CapturedExecution>,
         Option<crate::build_runtime::ContentId>,
@@ -371,13 +417,21 @@ impl<'a> DependencyExecution<'a> {
                         evidence.set(Some(id));
                         Ok(Some(incremental_guard))
                     }
-                    DependencyDecision::Incremental { .. }
+                    DependencyDecision::EarlyArtifact { .. }
+                    | DependencyDecision::Incremental { .. }
                     | DependencyDecision::Link(_)
                     | DependencyDecision::LinkSnapshot(_) => {
                         anyhow::bail!("runtime receipt received a linker decision")
                     }
                 }
             };
+        let mut approve_early = |artifact: &crate::build_runtime::EarlyArtifact,
+                                 receipt: RuntimeReceipt,
+                                 checkpoint: &mut Checkpoint<'_>| {
+            checkpoint()?;
+            state.borrow_mut().approve_early(artifact, receipt)
+        };
+        let approve_early = early.is_some().then_some(&mut approve_early as &mut _);
         let captured = execute_observed(
             spec,
             context.store,
@@ -393,6 +447,8 @@ impl<'a> DependencyExecution<'a> {
             },
             phase,
             ObservationAttempt {
+                early,
+                approve_early,
                 incremental_seed,
                 metadata_limit,
                 linker: linker.as_mut(),

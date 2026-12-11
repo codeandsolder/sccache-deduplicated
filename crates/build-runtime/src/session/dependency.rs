@@ -6,7 +6,8 @@ use crate::{
     ContentId, TreeId,
     wire::{
         DependencyDecision, DependencyDemand, DependencyDiscovery, DependencyRequest,
-        DependencyResolution, DependencySequence, DependencySupply, LinkProbe,
+        DependencyResolution, DependencySequence, DependencySupply, EarlyArtifactReceipt,
+        LinkProbe,
     },
 };
 use bincode::Options as _;
@@ -17,8 +18,11 @@ pub(super) struct DependencyState {
     requests: Vec<(DependencyDemand, Option<DependencyResolution>)>,
     sequence: DependencySequence,
     answered_probes: std::collections::BTreeSet<LinkProbe>,
+    early_attempt_names: std::collections::BTreeMap<String, usize>,
+    early_approvals: std::collections::BTreeMap<String, EarlyArtifactReceipt>,
     pub(super) discovery: Option<ResultManifest>,
     request_bytes: u64,
+    early_request_bytes: u64,
 }
 
 impl DependencyState {
@@ -29,8 +33,11 @@ impl DependencyState {
             requests: Vec::new(),
             sequence: DependencySequence::default(),
             answered_probes: std::collections::BTreeSet::new(),
+            early_attempt_names: std::collections::BTreeMap::new(),
+            early_approvals: std::collections::BTreeMap::new(),
             discovery: None,
             request_bytes: 0,
+            early_request_bytes: 0,
         }
     }
 
@@ -78,6 +85,35 @@ impl DependencyState {
             return None;
         }
         Some(proof.guard)
+    }
+
+    fn validate_early_prefixes(
+        &self,
+        receipt: &crate::runtime_receipt::RuntimeReceipt,
+    ) -> Result<()> {
+        for &index in self.early_attempt_names.values() {
+            let (demand, _) = &self.requests[index];
+            let DependencyRequest::EarlyArtifact(prefix) = &demand.request else {
+                bail!("invalid early observation index");
+            };
+            ensure!(
+                receipt.private_mounts == prefix.receipt.private_mounts
+                    && receipt.incremental_guard == prefix.receipt.incremental_guard,
+                "runtime receipt changed its early observation namespace"
+            );
+            let mut observed = receipt.observations.iter();
+            for entry in &prefix.receipt.observations {
+                ensure!(
+                    observed.any(|candidate| candidate == entry),
+                    "runtime receipt does not extend its early observation prefix"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn early_approved(&self, receipt: &EarlyArtifactReceipt) -> bool {
+        self.early_approvals.get(&receipt.name) == Some(receipt)
     }
 
     pub(super) fn evidence(&self) -> Option<ContentId> {
@@ -146,17 +182,37 @@ impl NativeSessions {
             "invalid dependency continuation sequence"
         );
         if let DependencyRequest::Runtime(receipt) = &demand.request {
+            link.validate_early_prefixes(receipt)?;
             ensure!(
                 receipt.incremental_guard.is_none()
                     || receipt.incremental_guard == link.authorized_incremental_guard(),
                 "runtime receipt uses an unapproved retained session"
             );
         }
+        if let DependencyRequest::EarlyArtifact(prefix) = &demand.request {
+            ensure!(
+                action.request.runtime_dependencies.observes()
+                    && action.request.early_outputs.contains(&prefix.artifact.name)
+                    && prefix.artifact.blob.size <= self.limits.max_result_bytes
+                    && !link.early_attempt_names.contains_key(&prefix.artifact.name),
+                "unexpected early artifact proof"
+            );
+            ensure!(
+                prefix.receipt.incremental_guard.is_none()
+                    || prefix.receipt.incremental_guard == link.authorized_incremental_guard(),
+                "early receipt uses an unapproved retained session"
+            );
+        }
         link.validate_link_round(&demand.request)?;
         let next_sequence = link.sequence.advance(limits, sequence, &demand.request)?;
         let size = sccache_binary_codec::encoding().serialized_size(&demand.request)?;
         let preflight = matches!(&demand.request, DependencyRequest::Incremental(_));
-        let request_bytes = if preflight {
+        let early = matches!(&demand.request, DependencyRequest::EarlyArtifact(_));
+        let request_bytes = if early {
+            link.early_request_bytes
+                .checked_add(size)
+                .context("early proof metadata overflow")?
+        } else if preflight {
             size
         } else {
             link.request_bytes
@@ -171,8 +227,14 @@ impl NativeSessions {
             "dependency discovery metadata limit exceeded"
         );
         match &demand.request {
-            DependencyRequest::Link(_) | DependencyRequest::Runtime(_) => {
+            DependencyRequest::Link(_) => link.answered_probes.clear(),
+            DependencyRequest::Runtime(_) => {
                 link.answered_probes.clear();
+                link.early_attempt_names.clear();
+            }
+            DependencyRequest::EarlyArtifact(prefix) => {
+                link.early_attempt_names
+                    .insert(prefix.artifact.name.clone(), sequence);
             }
             DependencyRequest::LinkResponse(response) => link
                 .answered_probes
@@ -181,7 +243,9 @@ impl NativeSessions {
         }
         link.sequence = next_sequence;
         link.requests.push((demand, None));
-        if !preflight {
+        if early {
+            link.early_request_bytes = request_bytes;
+        } else if !preflight {
             link.request_bytes = request_bytes;
         }
         state.changes.send_replace(());
@@ -279,6 +343,22 @@ impl NativeSessions {
                 supply.manifests.is_empty(),
                 "snapshot round supplied unexpected manifests"
             );
+            *previous = Some(supply.resolution);
+            state.changes.send_replace(());
+            return Ok(());
+        }
+        if let DependencyDecision::EarlyArtifact { approved } = supply.resolution.decision {
+            ensure!(
+                supply.manifests.is_empty(),
+                "early proof cannot supply manifests"
+            );
+            let DependencyRequest::EarlyArtifact(prefix) = &demand.request else {
+                bail!("early approval without an early proof");
+            };
+            if approved {
+                link.early_approvals
+                    .insert(prefix.artifact.name.clone(), prefix.artifact.clone());
+            }
             *previous = Some(supply.resolution);
             state.changes.send_replace(());
             return Ok(());

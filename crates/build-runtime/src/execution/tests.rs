@@ -3002,6 +3002,8 @@ fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
     let execution = execute_observed(
         &spec, &store, &policy, &inputs, || Ok(()), |_| {},
         ObservationAttempt {
+            early: None,
+            approve_early: None,
             metadata_limit: 8 << 20,
             incremental_seed: None,
             linker: Some(&mut LiveLinker {
@@ -3042,6 +3044,91 @@ fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
         .open_blob(result.outputs["object"].test_file_blob().id)?
         .read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"argument with spaces\npost-link\n");
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
+fn observed_early_artifact_precedes_final_validation() -> Result<()> {
+    use crate::runtime_receipt::{LookupOutcome, RuntimeObservation};
+    use std::cell::{Cell, RefCell};
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let root = shell_root(&store)?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(), root, ContentId::of(b"observed early metadata"),
+        br#"set -eu
+test ! -f /src/missing
+printf 'metadata' > /out/nested/metadata.rmeta
+printf '%s\n' '{"$message_type":"artifact","emit":"metadata","artifact":"/out/nested/metadata.rmeta"}' >&2
+printf 'object' > /out/nested/object"#,
+    )?;
+    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+    spec.outputs.insert(
+        "metadata".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/nested/metadata.rmeta".to_vec())?,
+            required: true,
+            kind: crate::OutputKind::File,
+        },
+    );
+    spec.early_outputs.insert("metadata".into());
+    let inputs = acquire_execution_inputs(&spec, &store)?;
+    for approved in [false, true] {
+        let proof = RefCell::new(None);
+        let delivered = Cell::new(false);
+        let result = execute_observed(
+            &spec, &store, &policy, &inputs, || Ok(()), |_| {},
+            ObservationAttempt {
+                incremental_seed: None,
+                metadata_limit: 8 << 20,
+                linker: None,
+                early: Some(EarlyArtifactObserver {
+                    outputs: &spec.early_outputs,
+                    ready: &mut |artifact| {
+                        assert!(approved);
+                        assert!(proof.borrow().is_some());
+                        assert_eq!(artifact.name, "metadata");
+                        delivered.set(true);
+                        Ok(())
+                    },
+                }),
+                approve_early: Some(&mut |artifact, receipt, _| {
+                    receipt.validate()?;
+                    assert!(receipt.observations.iter().any(|entry| matches!(
+                        entry, RuntimeObservation::Lookup { path, outcome: LookupOutcome::Error(libc::ENOENT), .. }
+                        if path.as_bytes() == b"/src/missing"
+                    )));
+                    assert_eq!(artifact.receipt()?.blob.id, ContentId::of(b"metadata"));
+                    assert!(proof.replace(Some(receipt)).is_none());
+                    Ok(approved)
+                }),
+                approve: &mut |status, receipt, _| {
+                    ensure!(status.success(), "observed early fixture failed");
+                    assert_eq!(delivered.get(), approved);
+                    let prefix = proof.borrow();
+                    let prefix = prefix.as_ref().context("missing early proof")?;
+                    let mut observations = receipt.observations.iter();
+                    assert!(prefix.observations.iter().all(|entry| observations.any(|actual| actual == entry)));
+                    Ok(Some(ContentId::of(b"final guard")))
+                },
+            },
+        )?.context("missing approved execution")?;
+        let manifest = result.successful_result().context("missing result")?;
+        assert_eq!(
+            manifest.outputs["metadata"].test_file_blob().id,
+            ContentId::of(b"metadata")
+        );
+        assert_eq!(
+            manifest.outputs["object"].test_file_blob().id,
+            ContentId::of(b"object")
+        );
+    }
     Ok(())
 }
 
@@ -3103,6 +3190,8 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
             || Ok(()),
             |_| {},
             ObservationAttempt {
+                early: None,
+                approve_early: None,
                 incremental_seed: None,
                 metadata_limit: 8 << 20,
                 linker: None,
@@ -3237,6 +3326,8 @@ printf 'complete' > /out/nested/object"#,
         || Ok(()),
         |_| {},
         ObservationAttempt {
+            early: None,
+            approve_early: None,
             incremental_seed: None,
             metadata_limit: 64 << 20,
             linker: None,
@@ -3387,6 +3478,8 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
         || Ok(()),
         |_| {},
         ObservationAttempt {
+            early: None,
+            approve_early: None,
             incremental_seed: None,
             metadata_limit: 8 << 20,
             linker: None,
@@ -3502,6 +3595,8 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
             || Ok(()),
             |_| {},
             ObservationAttempt {
+                early: None,
+                approve_early: None,
                 incremental_seed: None,
                 metadata_limit: 8 << 20,
                 linker: None,

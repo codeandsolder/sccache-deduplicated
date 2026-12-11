@@ -4135,6 +4135,141 @@ async fn early_artifact_is_retained_before_terminal_success_and_cannot_change() 
 }
 
 #[tokio::test]
+async fn observed_early_artifacts_require_their_exact_runtime_prefix() -> Result<()> {
+    use crate::{
+        runtime_receipt::{ObservedPath, RuntimeObservation, RuntimeReceipt},
+        wire::{
+            DependencyDecision, DependencyDemand, DependencyRequest, DependencyResolution,
+            DependencySupply, EarlyArtifactProof, EarlyArtifactReceipt, RuntimeDependencies,
+        },
+    };
+    let temp = tempfile::tempdir()?;
+    let service = service(temp.path())?;
+    let owner = test_peer(3);
+    let group = service.open_retention(owner)?;
+    let mut request = request()?;
+    request.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 2 };
+    request.early_outputs.insert("obj".into());
+    let receipt = EarlyArtifactReceipt {
+        name: "obj".into(),
+        blob: manifest(b"metadata").outputs["obj"].test_file_blob(),
+        mode: 0o644,
+    };
+    let observed = |name: &[u8]| -> Result<RuntimeObservation> {
+        let path = ObservedPath::new(name.to_vec())?;
+        Ok(RuntimeObservation::Executed {
+            path: path.clone(),
+            image: path.clone(),
+            chain: vec![path],
+            interpreter: None,
+        })
+    };
+    let prefix = RuntimeReceipt {
+        observations: vec![observed(b"/rustc")?],
+        private_mounts: BTreeMap::new(),
+        incremental_guard: None,
+    };
+    for approved in [false, true] {
+        let NativeAdmission::Compile { ticket } = service.admit(
+            None,
+            request.clone(),
+            Publisher::Client,
+            ActionMode::Refresh,
+            BTreeMap::new(),
+        )?
+        else {
+            bail!("expected compilation");
+        };
+        let publisher = delegate_input(&service, ticket, &request, owner, 43)?;
+        service.inputs_staged(ticket, publisher)?;
+        let demand = DependencyDemand {
+            sequence: 0,
+            request: DependencyRequest::EarlyArtifact(Box::new(EarlyArtifactProof {
+                artifact: receipt.clone(),
+                receipt: prefix.clone(),
+            })),
+        };
+        service.dependency_request(ticket, publisher, demand.clone())?;
+        assert!(
+            service
+                .publish_early_artifact(ticket, publisher, receipt.clone())
+                .await
+                .is_err()
+        );
+        service.dependency_supply(
+            ticket,
+            owner,
+            DependencySupply {
+                sequence: 0,
+                resolution: DependencyResolution {
+                    root: request.root.clone(),
+                    decision: DependencyDecision::EarlyArtifact { approved },
+                },
+                manifests: BTreeMap::new(),
+            },
+        )?;
+        if approved {
+            let mut wrong = receipt.clone();
+            wrong.mode = 0o600;
+            assert!(
+                service
+                    .publish_early_artifact(ticket, publisher, wrong)
+                    .await
+                    .is_err()
+            );
+            let lease = publish_test_early_artifact(&service, ticket, publisher, &receipt).await?;
+            let retained = tokio::time::timeout(
+                Duration::from_secs(5),
+                service.retain_next_early_artifact(
+                    group,
+                    ticket,
+                    owner,
+                    BTreeSet::from(["obj".into()]),
+                ),
+            )
+            .await??;
+            assert_eq!(retained, Some(receipt.clone()));
+            drop(lease);
+        } else {
+            assert!(
+                service
+                    .publish_early_artifact(ticket, publisher, receipt.clone())
+                    .await
+                    .is_err()
+            );
+        }
+        let mut final_receipt = prefix.clone();
+        final_receipt.observations = vec![observed(b"/different")?];
+        assert!(
+            service
+                .dependency_request(
+                    ticket,
+                    publisher,
+                    DependencyDemand {
+                        sequence: 1,
+                        request: DependencyRequest::Runtime(Box::new(final_receipt)),
+                    }
+                )
+                .is_err()
+        );
+        let mut final_receipt = prefix.clone();
+        final_receipt.observations.push(observed(b"/cc")?);
+        service.dependency_request(
+            ticket,
+            publisher,
+            DependencyDemand {
+                sequence: 1,
+                request: DependencyRequest::Runtime(Box::new(final_receipt)),
+            },
+        )?;
+        service.fail(ticket, publisher)?;
+        service.close(ticket, Publisher::Client)?;
+    }
+    service.close_retention(group, owner)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn early_wait_finishes_without_notification_on_terminal_transition() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let service = service(temp.path())?;

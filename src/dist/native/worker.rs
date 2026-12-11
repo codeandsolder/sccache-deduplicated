@@ -1116,18 +1116,7 @@ impl WorkerLease {
         &self,
         artifact: crate::build_runtime::EarlyArtifact,
     ) -> Result<tokio_util::task::AbortOnDropHandle<()>> {
-        let crate::build_runtime::Artifact::File {
-            blob,
-            mode: Some(mode),
-        } = artifact.artifact
-        else {
-            anyhow::bail!("invalid early file artifact");
-        };
-        let receipt = crate::build_runtime::wire::EarlyArtifactReceipt {
-            name: artifact.name,
-            blob,
-            mode,
-        };
+        let receipt = artifact.receipt()?;
         let client = self.client.clone();
         let ticket = self.ticket;
         let runtime = crate::http_client::io_runtime()?;

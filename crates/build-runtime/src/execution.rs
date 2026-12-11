@@ -1197,7 +1197,7 @@ impl RunningChild {
         // remainder of a 50 ms polling interval.
         let pidfd = pidfd_open(Pid::from_child(&self.0), PidfdFlags::empty())?;
         if let Some((events, capture)) = &mut early {
-            events.drain(stderr, capture, progress)?;
+            events.drain(stderr, capture, progress, &mut |_, _| Ok(true))?;
         }
         loop {
             if let Some(status) = self.0.try_wait()? {
@@ -1231,7 +1231,7 @@ impl RunningChild {
             let result = poll(&mut fds[..count], Some(&interval));
             let changed = early.is_some() && !fds[1].revents().is_empty();
             if changed && let Some((events, capture)) = &mut early {
-                events.drain(stderr, capture, progress)?;
+                events.drain(stderr, capture, progress, &mut |_, _| Ok(true))?;
             }
             match result {
                 Ok(_) | Err(Errno::INTR) => {}
@@ -1843,6 +1843,19 @@ pub type RuntimeApproval<'a> = dyn FnMut(
     ) -> Result<Option<ContentId>>
     + 'a;
 
+/// Origin approval for one exact early artifact and its completed observation prefix.
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub type RuntimeEarlyApproval<'a> = dyn FnMut(
+        &EarlyArtifact,
+        crate::runtime_receipt::RuntimeReceipt,
+        &mut Checkpoint<'_>,
+    ) -> Result<bool>
+    + 'a;
+
 /// The receipt callback owns origin validation and returns whether this
 /// exact attempt may proceed to capture. False discards its private outputs.
 #[cfg(all(
@@ -1855,6 +1868,8 @@ pub struct ObservationAttempt<'a, 'b> {
     pub incremental_seed: Option<&'a ObservedIncrementalSeed>,
     pub linker: Option<&'a mut LiveLinker<'b>>,
     pub approve: &'a mut RuntimeApproval<'a>,
+    pub early: Option<EarlyArtifactObserver<'a>>,
+    pub approve_early: Option<&'a mut RuntimeEarlyApproval<'a>>,
 }
 
 /// Run a provisional observed attempt and capture only approved outputs.
@@ -1876,7 +1891,7 @@ pub fn execute_observed(
     inputs: &[Arc<TreeLease>],
     mut progress: impl FnMut() -> Result<()>,
     phase: impl FnMut(ExecutionPhase),
-    attempt: ObservationAttempt<'_, '_>,
+    mut attempt: ObservationAttempt<'_, '_>,
 ) -> Result<Option<CapturedExecution>> {
     ensure!(
         spec.runtime_dependencies.observes(),
@@ -1892,7 +1907,12 @@ pub fn execute_observed(
             "linker control directory is not declared scratch"
         );
     }
+    ensure!(
+        attempt.early.is_some() == attempt.approve_early.is_some(),
+        "early metadata requires origin prefix approval"
+    );
     let budget = Some(store.reserve_staging(0)?);
+    let early = attempt.early.take();
     execute_inner(
         spec,
         store,
@@ -1900,7 +1920,7 @@ pub fn execute_observed(
         inputs,
         budget,
         &mut progress,
-        ExecutionObserver { phase, early: None },
+        ExecutionObserver { phase, early },
         ExecutionMode::Observed(attempt),
     )
 }
@@ -1929,6 +1949,37 @@ fn run_observed_process(
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+fn observe_with_early(
+    command: std::process::Command,
+    stderr: &File,
+    session: &crate::discovery::runtime::ObservationSession,
+    guard: Option<ContentId>,
+    early: Option<(&mut EarlyCapture<'_, '_>, &mut RuntimeEarlyApproval<'_>)>,
+    check: &mut Checkpoint<'_>,
+) -> Result<ExitStatus> {
+    let mut early = early
+        .map(|(capture, approve)| -> Result<_> {
+            Ok((MetadataEvents::new(stderr)?, capture, approve))
+        })
+        .transpose()?;
+    crate::discovery::runtime::observe_command(command, session, &mut || {
+        check()?;
+        if let Some((events, capture, approve)) = &mut early {
+            events.drain(stderr, capture, check, &mut |artifact, check| {
+                let mut receipt = session.prefix()?;
+                receipt.incremental_guard = guard;
+                approve(artifact, receipt, check)
+            })?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn run_observed_attempt(
     build: &PreparedBuild,
     store: &NativeStore,
@@ -1936,6 +1987,7 @@ fn run_observed_attempt(
     policy: &ExecutionPolicy,
     deadline: Instant,
     attempt: ObservationAttempt<'_, '_>,
+    early: Option<&mut EarlyCapture<'_, '_>>,
     check: &mut Checkpoint<'_>,
 ) -> Result<Option<(ProcessResult, ContentId)>> {
     let mut private_mounts = BTreeMap::new();
@@ -1954,6 +2006,11 @@ fn run_observed_attempt(
         private_mounts,
         Some(build.writable.clone()),
     )?;
+    let guard = build
+        .incremental
+        .as_ref()
+        .and_then(|workspace| workspace.guard);
+    let early = early.zip(attempt.approve_early);
     let result = if let Some(linker) = attempt.linker {
         let mut relay = prepare_link_relay(build, linker)?;
         let control = linker.control.clone();
@@ -1976,38 +2033,32 @@ fn run_observed_attempt(
         let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
             (linker.resolve)(request, &context, check)
         };
-        let status = crate::discovery::runtime::observe_command(command, &session, &mut || {
-            check()?;
-            drain_link_requests(&mut relay, check, &mut resolve, &mut |pending, result| {
-                let permit = session.path_permit()?;
-                pending.reply(result, &mut |index, name| {
-                    let suffix = format!("/invocation-{index}/{name}");
-                    session.created_node(
-                        &BuildPath::new([control.as_bytes(), suffix.as_bytes()].concat())?,
-                        libc::S_IFREG,
-                    )
-                })?;
-                drop(permit);
-                Ok(())
-            })
-        })?;
+        let status =
+            observe_with_early(command, &files.stderr, &session, guard, early, &mut || {
+                check()?;
+                drain_link_requests(&mut relay, check, &mut resolve, &mut |pending, result| {
+                    let permit = session.path_permit()?;
+                    pending.reply(result, &mut |index, name| {
+                        let suffix = format!("/invocation-{index}/{name}");
+                        session.created_node(
+                            &BuildPath::new([control.as_bytes(), suffix.as_bytes()].concat())?,
+                            libc::S_IFREG,
+                        )
+                    })?;
+                    drop(permit);
+                    Ok(())
+                })
+            })?;
         context.late.into_inner().finish(check)?;
         files.finish(status, check)?
     } else {
-        run_observed_process(
-            &build.plan,
-            stdin,
-            &build.invocation,
-            policy,
-            &session,
-            check,
-        )?
+        let ChildLaunch { command, files } =
+            ChildLaunch::new(&build.plan, stdin, &build.invocation, policy, check, true)?;
+        let status = observe_with_early(command, &files.stderr, &session, guard, early, check)?;
+        files.finish(status, check)?
     };
     let mut receipt = session.finish()?;
-    receipt.incremental_guard = build
-        .incremental
-        .as_ref()
-        .and_then(|workspace| workspace.guard);
+    receipt.incremental_guard = guard;
     Ok((attempt.approve)(result.status, receipt, check)?.map(|guard| (result, guard)))
 }
 
@@ -2144,12 +2195,16 @@ fn execute_inner(
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         ExecutionMode::Observed(attempt) => {
-            ensure!(
-                early.is_none(),
-                "unvalidated execution cannot publish early artifacts"
-            );
-            let Some((result, guard)) =
-                run_observed_attempt(&build, store, stdin, policy, deadline, attempt, &mut check)?
+            let Some((result, guard)) = run_observed_attempt(
+                &build,
+                store,
+                stdin,
+                policy,
+                deadline,
+                attempt,
+                early.as_mut(),
+                &mut check,
+            )?
             else {
                 return Ok(None);
             };
