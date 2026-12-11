@@ -5461,6 +5461,14 @@ fn native_driver_wrapper_contracts() -> Result<()> {
             "transparent script selection and object reuse",
             native_transparent_script_driver,
         ),
+        (
+            "nonterminal script retains exact driver execution",
+            native_nonterminal_script_driver,
+        ),
+        (
+            "external cross-compiler launcher qualification",
+            native_external_script_driver,
+        ),
     ])
 }
 
@@ -7910,6 +7918,80 @@ exec /usr/bin/gcc "-DWRAPPER_SELECTED=$WRAPPER_VALUE" "-DASSEMBLER_SELECTED=$AS"
         );
         assert_eq!(fs::read(cwd.join(output))?, null_bytes);
     }
+    Ok(())
+}
+
+/// A launcher that retains post-exec work must not be reduced to the child
+/// compiler. The exact action keeps output coordinates in its identity.
+fn native_nonterminal_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let cwd = fixture.cwd;
+    let driver = cwd.join("nonterminal-gcc");
+    fs::write(
+        &driver,
+        b"#!/bin/sh\n/usr/bin/gcc \"$@\"\nstatus=$?\nexit \"$status\"\n",
+    )?;
+    fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
+    fs::write(cwd.join("opaque.c"), b"int opaque(void) { return 73; }\n")?;
+    let compile = |output| fixture.run(&driver, &["-c", "opaque.c", "-o", output], None);
+    let (first, _) = action_report(&compile("opaque-first.o")?)?;
+    let bytes = fs::read(cwd.join("opaque-first.o"))?;
+    let (second, _) = action_report(&compile("opaque-second.o")?)?;
+    assert_ne!(first, second);
+    assert_eq!(fs::read(cwd.join("opaque-second.o"))?, bytes);
+    fs::remove_file(cwd.join("opaque-first.o"))?;
+    assert_eq!(
+        action_report(&compile("opaque-first.o")?)?,
+        (first, "hit".into())
+    );
+    assert_eq!(fs::read(cwd.join("opaque-first.o"))?, bytes);
+    Ok(())
+}
+
+/// Optional qualification of an installed cross-compiler wrapper on a host
+/// with its SDK. Ordinary CI always runs the portable synthetic contract.
+fn native_external_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let Some(driver) = std::env::var_os("SCCACHE_TEST_CROSS_GCC_WRAPPER") else {
+        return Ok(());
+    };
+    let driver = PathBuf::from(driver);
+    let staging = std::env::var_os("STAGING_DIR");
+    let probe = |output| {
+        fixture.run_configured(
+            &driver,
+            &[
+                "-Werror",
+                "-fstack-protector-strong",
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                output,
+            ],
+            None,
+            |command| {
+                if let Some(staging) = &staging {
+                    command.env("STAGING_DIR", staging);
+                }
+            },
+        )
+    };
+    let (key, _) = action_report(&probe("external-first")?)?;
+    let bytes = fs::read(fixture.cwd.join("external-first"))?;
+    for output in [
+        "external-second",
+        "external-third",
+        "external-fourth",
+        "external-fifth",
+    ] {
+        assert_eq!(action_report(&probe(output)?)?, (key.clone(), "hit".into()));
+        assert_eq!(fs::read(fixture.cwd.join(output))?, bytes);
+    }
+    eprintln!(
+        "external wrapper produced one action key: {key}, {} bytes",
+        bytes.len()
+    );
     Ok(())
 }
 
