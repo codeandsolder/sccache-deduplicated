@@ -123,7 +123,7 @@ pub use recipe::{PreparedComposition, PreparedPathLookup};
 pub use recipe::{TreeLayer, TreeLayerKind, TreeRecipe};
 pub use spec::{
     BuildPath, CommandInput, CommandSpec, CompilerResultIdentity, ExecutionRoot, ExecutionSpec,
-    OutputSpec,
+    OutputSpec, SourceDriver,
 };
 mod tree;
 pub mod wire;

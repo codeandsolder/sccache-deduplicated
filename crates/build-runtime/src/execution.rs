@@ -737,6 +737,7 @@ struct PreparedBuild {
     writable: BTreeSet<BuildPath>,
     incremental: Option<IncrementalWorkspace>,
     observed: bool,
+    source_driver: Option<BuildPath>,
 }
 
 fn host_path(bytes: &[u8]) -> &Path {
@@ -1113,6 +1114,27 @@ impl PreparedBuild {
         } else {
             overlay_capacity(&invocation, &leases, &writable, incremental.is_some())
         };
+        let source_driver = spec.source_driver.as_ref().map(|driver| {
+            let (point, lease) = backing(&leases, &driver.path)?;
+            let relative = relative(&driver.path, point)?.as_os_str().as_bytes();
+            ensure!(
+                matches!(lease.manifest().entries.get(relative), Some(TreeEntry::File { blob, .. }) if blob.id == driver.content),
+                "source driver does not identify an admitted regular file"
+            );
+            ensure!(!writable.iter().any(|root| driver.path.within(root.as_bytes())), "source driver is writable");
+            // Hardlinks could expose the admitted inode through a writable
+            // alias, despite the driver itself residing outside a bind.
+            for (path, entry) in &lease.manifest().entries {
+                if matches!(entry, TreeEntry::Hardlink(target) if target.as_bytes() == relative) {
+                    let mut absolute = point.as_bytes().to_vec();
+                    if absolute != b"/" { absolute.push(b'/'); }
+                    absolute.extend_from_slice(path.as_bytes());
+                    let alias = BuildPath::new(absolute)?;
+                    ensure!(!writable.iter().any(|root| alias.within(root.as_bytes())), "source driver has writable alias");
+                }
+            }
+            Ok(driver.path.clone())
+        }).transpose()?;
         let mut views =
             mount_input_views(spec, store, scratch, leases, &writable, capacity, check)?;
         for path in &writable {
@@ -1146,6 +1168,7 @@ impl PreparedBuild {
             writable,
             incremental,
             observed,
+            source_driver,
         })
     }
 }
@@ -2017,6 +2040,9 @@ fn run_observed_attempt(
         private_mounts,
         Some(physical_directories),
     )?;
+    if let Some(driver) = &build.source_driver {
+        session.authorize_source_driver(driver.clone())?;
+    }
     let guard = build
         .incremental
         .as_ref()

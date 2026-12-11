@@ -6,6 +6,7 @@
 
 mod directory;
 mod exec;
+mod source;
 
 use super::{
     DiscoveryMode, Observations, Operation, PathArgument, Pending, QueryMonitor, SyscallArguments,
@@ -205,6 +206,7 @@ impl DirectoryCall {
         };
         let observation = if result < 0 {
             RuntimeObservation::Lookup {
+                source_access: None,
                 path,
                 kind: LookupKind::Enumerate,
                 outcome: LookupOutcome::Error(i32::try_from(-result)?),
@@ -235,6 +237,7 @@ pub(super) struct Call {
     descriptor_only: bool,
     blocking: Option<BlockedOpen>,
     exec: Option<Result<exec::Selection>>,
+    source_access: Option<crate::runtime_receipt::source_protocol::SourceAccess>,
 }
 
 fn path_bytes(path: &Path) -> Result<ObservedPath> {
@@ -837,6 +840,11 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
     } else {
         None
     };
+    let source_access = if let (Ok(Some(path)), CallKind::Lookup(kind)) = (&path, &kind) {
+        receipt.source_access(pid, path, kind)?
+    } else {
+        None
+    };
     Ok(Pending {
         runtime: Some(Call {
             kind,
@@ -844,6 +852,7 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
             descriptor_only,
             blocking: None,
             exec,
+            source_access,
         }),
         operation,
         path,
@@ -1086,6 +1095,7 @@ pub struct ObservationSession {
 
 struct ReceiptData {
     observations: Vec<Option<RuntimeObservation>>,
+    source: source::SourceScopes,
     private_mounts: std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
     remaining: u64,
     descriptors: BTreeMap<(u64, u64), u64>,
@@ -1120,6 +1130,7 @@ impl ObservationSession {
             gate: Arc::default(),
             shared: Arc::new(Mutex::new(ReceiptData {
                 observations: Vec::new(),
+                source: source::SourceScopes::default(),
                 private_mounts,
                 descriptors: BTreeMap::new(),
                 next_descriptor: 0,
@@ -1131,6 +1142,14 @@ impl ObservationSession {
                     .context("runtime receipt limit too small")?,
             })),
         })
+    }
+
+    pub(crate) fn authorize_source_driver(&self, path: BuildPath) -> Result<()> {
+        self.shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?
+            .source
+            .authorize(path)
     }
 
     pub(crate) fn path_permit(&self) -> Result<PathPermit> {
@@ -1230,6 +1249,47 @@ impl Receipt {
             compiler_exec: false,
             interrupted: false,
         }
+    }
+
+    pub(super) fn source_marker(&self, pid: Pid, ip: u64, args: [u64; 6]) -> Result<()> {
+        // Do not touch tracee memory for an unqualified image.
+        let data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
+        if !data.source.qualified(pid, ip)? {
+            return Ok(());
+        }
+        let length = usize::try_from(args[3])?;
+        ensure!(length <= 4096, "oversized compiler source operand");
+        drop(data);
+        let path = self.read_tracee(pid, usize::try_from(args[2])?, length)?;
+        let mut data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
+        data.source.marker(pid, args[1], &path)
+    }
+
+    fn source_access(
+        &self,
+        pid: Pid,
+        path: &Path,
+        kind: &LookupKind,
+    ) -> Result<Option<crate::runtime_receipt::source_protocol::SourceAccess>> {
+        let data = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
+        Ok(data.source.access(pid, path, kind))
+    }
+
+    pub(super) fn source_task_ended(&self, pid: Pid) -> Result<()> {
+        self.shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?
+            .source
+            .task_ended(pid)
     }
 
     pub(super) fn path_permit(&self) -> Result<PathPermit> {
@@ -1557,6 +1617,7 @@ impl Receipt {
                 self.record_at(
                     slot,
                     RuntimeObservation::Lookup {
+                        source_access: call.source_access,
                         path,
                         kind,
                         outcome,

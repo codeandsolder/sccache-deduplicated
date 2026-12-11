@@ -256,6 +256,7 @@ pub struct CompilerResultIdentity {
 /// #         late_link: None,
 /// #         runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
 /// #         rust_argument_offset: None,
+/// #         source_driver: None,
 /// #         early_outputs: std::collections::BTreeSet::new(),
 /// #         compiler_result: None,
 /// #         working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
@@ -294,6 +295,7 @@ pub struct ExecutionSpec {
     pub runtime_dependencies: crate::wire::RuntimeDependencies,
     /// Offset of the logical Rust argv in the command (including wrapped compilers).
     pub rust_argument_offset: Option<usize>,
+    pub source_driver: Option<SourceDriver>,
     /// Required immutable file outputs eligible for verified early delivery.
     pub early_outputs: BTreeSet<String>,
     pub compiler_result: Option<CompilerResultIdentity>,
@@ -308,6 +310,13 @@ pub struct ExecutionSpec {
     pub mounts: BTreeMap<BuildPath, TreeId>,
     pub command: CommandSpec,
     pub outputs: BTreeMap<String, OutputSpec>,
+}
+
+/// Explicit authority for source-access markers from a verified compiler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDriver {
+    pub path: BuildPath,
+    pub content: ContentId,
 }
 
 impl ExecutionSpec {
@@ -362,6 +371,12 @@ impl ExecutionSpec {
     fn action_input_components(&self) -> Result<BTreeMap<String, ContentId>> {
         let mut components = self.command.input_components()?;
         components.insert("platform".into(), self.platform);
+        if let Some(driver) = &self.source_driver {
+            components.insert(
+                "compiler/source-driver".into(),
+                ContentId(typed_digest(b"native-source-driver-v1\0", driver)?),
+            );
+        }
         if let Some(offset) = self.rust_response_offset() {
             components.insert(
                 "command/rust-argument-offset".into(),
@@ -377,6 +392,15 @@ impl ExecutionSpec {
     /// Returns an error for invalid topology or process/output declarations.
     pub fn validate(&self) -> Result<()> {
         self.command.validate()?;
+        if let Some(driver) = &self.source_driver {
+            driver.path.validate()?;
+            ensure!(
+                driver.path.as_bytes() != b"/"
+                    && self.rust_argument_offset.is_some()
+                    && self.runtime_dependencies != crate::wire::RuntimeDependencies::Static,
+                "source driver requires observed Rust execution"
+            );
+        }
         if let Some(offset) = self.rust_argument_offset {
             ensure!(
                 offset <= self.command.arguments.len(),
@@ -649,6 +673,9 @@ impl ExecutionSpec {
             if let Some(scratch) = components.get("output/private-scratch") {
                 result_components.insert("output/private-scratch".into(), *scratch);
             }
+            if let Some(driver) = components.get("compiler/source-driver") {
+                result_components.insert("compiler/source-driver".into(), *driver);
+            }
             if let Some(stdin) = components.get("command/stdin") {
                 result_components.insert("command/stdin".into(), *stdin);
             }
@@ -760,6 +787,7 @@ mod tests {
             late_link: None,
             runtime_dependencies: crate::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
+            source_driver: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),

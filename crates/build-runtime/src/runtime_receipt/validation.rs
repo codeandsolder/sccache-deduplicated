@@ -777,6 +777,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
                 kind,
                 outcome,
                 kernel_entries,
+                ..
             } => {
                 self.install_kernel_entries(kernel_entries)?;
                 let result = self.lookup_observation(path, kind, outcome);
@@ -1227,6 +1228,7 @@ mod tests {
 
     fn open(path: &[u8], flags: i32, outcome: LookupOutcome) -> Result<RuntimeObservation> {
         Ok(RuntimeObservation::Lookup {
+            source_access: None,
             path: operand(path)?,
             kind: LookupKind::Open {
                 flags: u64::try_from(flags)?,
@@ -1989,6 +1991,7 @@ mod tests {
         let mut caller = Caller::default();
         let executable_link = |opened, target: &[u8]| -> Result<RuntimeObservation> {
             Ok(RuntimeObservation::Lookup {
+                source_access: None,
                 path: operand(b"/proc/123/exe")?,
                 kind: LookupKind::Readlink { capacity: 64 },
                 outcome: LookupOutcome::Success {
@@ -2043,6 +2046,7 @@ mod tests {
         let mut caller = Caller::default();
         let exec = |chain| {
             receipt(vec![RuntimeObservation::Lookup {
+                source_access: None,
                 path: operand(b"/cc")?,
                 kind: LookupKind::Execute {
                     flags: 0,

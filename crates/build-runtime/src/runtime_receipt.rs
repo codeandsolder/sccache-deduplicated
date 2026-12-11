@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) mod kernel;
 pub mod namespace;
 pub mod overlay;
+pub mod source_protocol;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub mod validation;
 
@@ -26,6 +27,25 @@ impl ObservedPath {
             "invalid observed absolute path"
         );
         Ok(())
+    }
+}
+
+impl Serialize for source_protocol::SourceAccess {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_u64(*self as u64)
+    }
+}
+
+impl<'de> Deserialize<'de> for source_protocol::SourceAccess {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let value = u64::deserialize(deserializer)?;
+        Self::decode(value)
+            .ok_or_else(|| serde::de::Error::custom("invalid compiler source access"))
     }
 }
 
@@ -121,6 +141,9 @@ pub enum RuntimeObservation {
     Lookup {
         path: ObservedPath,
         kind: LookupKind,
+        /// Qualified compiler loader scope for this exact operand. This is
+        /// not permission to disregard independent opaque accesses.
+        source_access: Option<source_protocol::SourceAccess>,
         outcome: LookupOutcome,
         kernel_entries: std::collections::BTreeMap<crate::BuildPath, overlay::PathKind>,
     },
@@ -244,10 +267,22 @@ impl RuntimeReceipt {
                 }
                 RuntimeObservation::Lookup {
                     kind,
+                    source_access,
                     outcome,
                     kernel_entries,
                     ..
                 } => {
+                    if source_access.is_some() {
+                        ensure!(
+                            matches!(
+                                kind,
+                                LookupKind::Open { .. }
+                                    | LookupKind::Metadata { .. }
+                                    | LookupKind::Access { .. }
+                            ),
+                            "source access must describe a loader lookup"
+                        );
+                    }
                     validate_kernel_entries(kernel_entries, &descriptors)?;
                     outcome.validate_lookup(kind)?;
                     if let LookupOutcome::Success {
