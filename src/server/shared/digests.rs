@@ -506,6 +506,9 @@ impl MemoTransport {
         // No stream or store lock is held while validating or running the
         // compiler. Other queries and descriptor requests can interleave.
         let (result, update) = work(offer.candidate.as_deref().map(AsRef::as_ref))?;
+        if pending.ticket.is_none() {
+            update.validate(false)?;
+        }
         pending.complete(update);
         Ok(result)
     }

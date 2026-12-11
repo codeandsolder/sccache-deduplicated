@@ -209,7 +209,7 @@ pub enum Update {
 }
 
 impl Update {
-    fn validate(&self, has_candidate: bool) -> Result<()> {
+    pub(super) fn validate(&self, has_candidate: bool) -> Result<()> {
         match self {
             Self::Keep => ensure!(has_candidate, "cannot retain an absent probe record"),
             Self::Discard => {}
@@ -229,8 +229,8 @@ struct Index {
 
 impl Index {
     // The index owns one reference. An additional reference means a
-    // producer or waiter is using this slot: its record must stay charged
-    // even while it has been moved out of the slot into the producer lease.
+    // producer or validator is using this slot; retired snapshots remain
+    // independently charged until their last lease releases them.
     fn evict_idle(&mut self) -> bool {
         let victim = self
             .slots
@@ -297,6 +297,13 @@ impl ProbeStore {
             .map_err(|_| anyhow::anyhow!("probe index poisoned"))
     }
 
+    #[cfg(any(
+        test,
+        all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     fn unretained<T>(work: impl FnOnce(Option<&[u8]>) -> Result<(T, Update)>) -> Result<T> {
         let (result, update) = work(None)?;
         update.validate(false)?;
@@ -331,6 +338,13 @@ impl ProbeStore {
 
     /// Share retained observations and coalesce cold misses. The index and
     /// slot mutexes are never held across filesystem or IPC operations.
+    #[cfg(any(
+        test,
+        all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     pub(crate) fn transact<T>(
         &self,
         scope: ContentId,
