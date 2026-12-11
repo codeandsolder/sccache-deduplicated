@@ -17,7 +17,7 @@ use crate::{
     BlobRef, BuildPath, Checkpoint, ContentId, TreeEntry,
     checkpoint::CheckedReader,
     source::{descriptor_path, hash_file, open_pinned_data, unchanged},
-    wire::{LinkProbe, LinkProbeKind, LinkResponseSnapshot},
+    wire::{LinkProbe, LinkProbeKind, LinkProbeOutcome, LinkResponseSnapshot},
 };
 
 /// Only the already-admitted contents of a writable pathname can be
@@ -30,6 +30,41 @@ enum Baseline {
 }
 
 impl super::PreparedBuild {
+    fn missing_link_operand(
+        &self,
+        path: &crate::runtime_receipt::ObservedPath,
+    ) -> Result<LinkProbeOutcome> {
+        use crate::runtime_receipt::namespace::{
+            ManifestNamespace, ManifestObject, NamespaceLookup,
+        };
+        if !self.observed {
+            return Ok(LinkProbeOutcome::Missing);
+        }
+        let root = self
+            .views
+            .get(&BuildPath::new(b"/".to_vec())?)
+            .context("missing live namespace root")?;
+        let mounts = self
+            .views
+            .iter()
+            .filter(|(point, _)| point.as_bytes() != b"/")
+            .map(|(point, view)| (point.clone(), view.manifest()))
+            .collect();
+        let namespace = ManifestNamespace::new(root.manifest(), mounts)?;
+        let admitted = matches!(
+            namespace.resolve(path, true)?,
+            NamespaceLookup::Present {
+                object: ManifestObject::Entry(TreeEntry::File { .. }),
+                ..
+            }
+        );
+        Ok(if admitted {
+            LinkProbeOutcome::Shadowed
+        } else {
+            LinkProbeOutcome::Missing
+        })
+    }
+
     fn link_operand_baseline(&self, path: &BuildPath) -> Result<Baseline> {
         if !self.observed {
             return Ok(Baseline::Untracked);
@@ -152,21 +187,20 @@ impl<'a> LinkNamespace<'a> {
         build: &super::PreparedBuild,
         limit: u64,
         check: &mut Checkpoint<'_>,
-    ) -> Result<Option<LinkResponseSnapshot>> {
+    ) -> Result<LinkProbeOutcome> {
         check()?;
         let root = self.root()?;
         let path = Path::new(std::ffi::OsStr::from_bytes(probe.path.as_bytes()));
         let Some(pinned) = pin(root, path, check)? else {
-            return Ok(None);
+            return build.missing_link_operand(&probe.path);
         };
         let before = fstat(&pinned)?;
         if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
-            ensure!(
-                probe.kind != LinkProbeKind::Contents,
-                "linker metadata is not a regular file: {}",
-                path.display()
-            );
-            return Ok(None);
+            return Ok(if build.observed {
+                LinkProbeOutcome::Shadowed
+            } else {
+                LinkProbeOutcome::Missing
+            });
         }
         let resolved = BuildPath::new(
             fs::read_link(descriptor_path(&pinned))?
@@ -210,7 +244,7 @@ impl<'a> LinkNamespace<'a> {
                 == resolved.as_bytes(),
             "linker operand resolution changed"
         );
-        Ok(Some(LinkResponseSnapshot {
+        Ok(LinkProbeOutcome::Present(LinkResponseSnapshot {
             resolved,
             modified_input,
             bytes,

@@ -1486,7 +1486,7 @@ impl LinkExecution<'_> {
         &self,
         probes: &BTreeSet<crate::wire::LinkProbe>,
         check: &mut Checkpoint<'_>,
-    ) -> Result<BTreeMap<crate::wire::LinkProbe, Option<crate::wire::LinkResponseSnapshot>>> {
+    ) -> Result<BTreeMap<crate::wire::LinkProbe, crate::wire::LinkProbeOutcome>> {
         #[cfg(all(
             feature = "normalized-discovery",
             target_env = "gnu",
@@ -1505,7 +1505,7 @@ impl LinkExecution<'_> {
                 snapshots: BTreeMap::new(),
             })?;
         let absent = sccache_binary_codec::encoding()
-            .serialized_size(&Option::<crate::wire::LinkResponseSnapshot>::None)?;
+            .serialized_size(&crate::wire::LinkProbeOutcome::Missing)?;
         let mut remaining = self
             .diagnostic_limit
             .checked_sub(header)
@@ -1514,7 +1514,7 @@ impl LinkExecution<'_> {
         for probe in probes {
             check()?;
             let overhead = sccache_binary_codec::encoding()
-                .serialized_size(&(probe, Option::<crate::wire::LinkResponseSnapshot>::None))?;
+                .serialized_size(&(probe, crate::wire::LinkProbeOutcome::Missing))?;
             remaining = remaining
                 .checked_sub(overhead)
                 .context("linker probe batch exceeds metadata limit")?;

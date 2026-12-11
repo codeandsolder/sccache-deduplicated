@@ -2596,7 +2596,7 @@ fn assert_live_link_probes(
 ) -> Result<()> {
     use crate::{
         runtime_receipt::ObservedPath,
-        wire::{LinkProbe, LinkProbeKind},
+        wire::{LinkProbe, LinkProbeKind, LinkProbeOutcome},
     };
     let query = |path: &[u8], kind| -> Result<_> {
         Ok(LinkProbe {
@@ -2624,7 +2624,7 @@ fn assert_live_link_probes(
     ] {
         expected.insert(
             query(path, LinkProbeKind::Contents)?,
-            Some(crate::wire::LinkResponseSnapshot {
+            LinkProbeOutcome::Present(crate::wire::LinkResponseSnapshot {
                 resolved: BuildPath::new(resolved.to_vec())?,
                 modified_input: false,
                 bytes: Some(contents.to_vec()),
@@ -2633,7 +2633,7 @@ fn assert_live_link_probes(
     }
     expected.insert(
         query(b"/tmp/alias", LinkProbeKind::RegularFile)?,
-        Some(crate::wire::LinkResponseSnapshot {
+        LinkProbeOutcome::Present(crate::wire::LinkResponseSnapshot {
             resolved: BuildPath::new(b"/tmp/inner with space".to_vec())?,
             modified_input: false,
             bytes: None,
@@ -2644,23 +2644,24 @@ fn assert_live_link_probes(
         b"/tmp/outside",
         b"/tmp/generated/not-a-directory",
     ] {
-        expected.insert(query(absent, LinkProbeKind::Contents)?, None);
+        expected.insert(
+            query(absent, LinkProbeKind::Contents)?,
+            LinkProbeOutcome::Missing,
+        );
     }
-    expected.insert(
-        query(b"/tmp/not-regular", LinkProbeKind::RegularFile)?,
-        None,
-    );
+    for kind in [LinkProbeKind::RegularFile, LinkProbeKind::Contents] {
+        expected.insert(
+            query(b"/tmp/not-regular", kind)?,
+            if execution.build.observed {
+                LinkProbeOutcome::Shadowed
+            } else {
+                LinkProbeOutcome::Missing
+            },
+        );
+    }
     assert_eq!(
         execution.snapshot_link_paths(&expected.keys().cloned().collect(), check)?,
         expected
-    );
-    assert!(
-        execution
-            .snapshot_link_paths(
-                &BTreeSet::from([query(b"/tmp/not-regular", LinkProbeKind::Contents)?]),
-                check,
-            )
-            .is_err()
     );
     // Each answer fits independently, but the complete metadata batch must
     // be bounded before it is sent to the origin.
@@ -2714,6 +2715,7 @@ const LIVE_LINK_TOOLS: &[&str] = &[
     "/usr/bin/mkfifo",
     "/usr/bin/cat",
     "/usr/bin/ln",
+    "/usr/bin/rm",
 ];
 
 fn live_link_extension(
@@ -2863,6 +2865,7 @@ fn live_link_mutable_inputs(store: &NativeStore, root: crate::TreeId) -> Result<
     for name in [
         original.clone(),
         TreePath::new(b"out/nested/unchanged.rsp".to_vec())?,
+        TreePath::new(b"out/nested/deleted.rsp".to_vec())?,
     ] {
         add_parents(&mut entries, name.as_bytes())?;
         entries.insert(
@@ -2902,7 +2905,7 @@ fn assert_modified_link_probes(
 ) -> Result<()> {
     use crate::{
         runtime_receipt::ObservedPath,
-        wire::{LinkProbe, LinkProbeKind},
+        wire::{LinkProbe, LinkProbeKind, LinkProbeOutcome},
     };
     let mut probes = BTreeSet::new();
     let mut expected = BTreeMap::new();
@@ -2927,11 +2930,26 @@ fn assert_modified_link_probes(
             );
         }
     }
+    for kind in [LinkProbeKind::RegularFile, LinkProbeKind::Contents] {
+        probes.insert(LinkProbe {
+            path: ObservedPath::new(b"/out/nested/deleted.rsp".to_vec())?,
+            kind,
+        });
+    }
     let snapshots = execution.snapshot_link_paths(&probes, check)?;
-    assert_eq!(snapshots.len(), expected.len());
+    assert_eq!(snapshots.len(), expected.len() + 2);
+    for kind in [LinkProbeKind::RegularFile, LinkProbeKind::Contents] {
+        assert_eq!(
+            snapshots[&LinkProbe {
+                path: ObservedPath::new(b"/out/nested/deleted.rsp".to_vec())?,
+                kind,
+            }],
+            LinkProbeOutcome::Shadowed
+        );
+    }
     for (probe, (modified, bytes)) in expected {
         let snapshot = snapshots[&probe]
-            .as_ref()
+            .present()
             .context("missing admitted linker operand")?;
         assert_eq!(snapshot.modified_input, modified, "{probe:?}");
         assert_eq!(snapshot.bytes, bytes, "{probe:?}");
@@ -2950,7 +2968,7 @@ fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;
     let root = shell_root_with_tools(&store, LIVE_LINK_TOOLS)?;
-    let mut script = b"set -eu\nprintf 'new.o\\n' > /out/nested/replace.rsp\n".to_vec();
+    let mut script = b"set -eu\nprintf 'new.o\\n' > /out/nested/replace.rsp\n/usr/bin/rm /out/nested/deleted.rsp\n".to_vec();
     script.extend(live_link_script(
         b"printf 'post-link\n' >> /out/nested/object\n",
     ));

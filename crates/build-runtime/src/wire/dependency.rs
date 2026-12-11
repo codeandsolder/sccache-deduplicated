@@ -44,7 +44,7 @@ pub struct LinkRequest {
     pub cwd: BuildPath,
     pub environment: BTreeMap<Vec<u8>, Vec<u8>>,
     pub responses: BTreeMap<usize, Vec<u8>>,
-    pub snapshots: BTreeMap<LinkProbe, Option<LinkResponseSnapshot>>,
+    pub snapshots: BTreeMap<LinkProbe, LinkProbeOutcome>,
     pub existing_paths: BTreeMap<Vec<u8>, BuildPath>,
 }
 
@@ -67,9 +67,9 @@ impl LinkProbe {
         self.path.validate()
     }
 
-    fn validate_snapshot(&self, snapshot: Option<&LinkResponseSnapshot>) -> Result<()> {
+    fn validate_snapshot(&self, snapshot: &LinkProbeOutcome) -> Result<()> {
         self.validate()?;
-        if let Some(snapshot) = snapshot {
+        if let LinkProbeOutcome::Present(snapshot) = snapshot {
             snapshot.resolved.validate()?;
             ensure!(
                 snapshot.bytes.is_some() == (self.kind == LinkProbeKind::Contents),
@@ -81,8 +81,8 @@ impl LinkProbe {
 
     fn validate_consistency(
         &self,
-        snapshot: Option<&LinkResponseSnapshot>,
-        prior: &BTreeMap<Self, Option<LinkResponseSnapshot>>,
+        snapshot: &LinkProbeOutcome,
+        prior: &BTreeMap<Self, LinkProbeOutcome>,
     ) -> Result<()> {
         let other = Self {
             path: self.path.clone(),
@@ -93,10 +93,7 @@ impl LinkProbe {
         };
         if let Some(previous) = prior.get(&other) {
             ensure!(
-                snapshot.map(|file| (&file.resolved, file.modified_input))
-                    == previous
-                        .as_ref()
-                        .map(|file| (&file.resolved, file.modified_input)),
+                snapshot.identity() == previous.identity(),
                 "linker operand changed between probe kinds"
             );
         }
@@ -117,19 +114,49 @@ pub struct LinkResponseSnapshot {
     pub bytes: Option<Vec<u8>>,
 }
 
+/// A missing worker file is not necessarily a missing caller file.
+/// Shadowed names were admitted but are no longer regular files, or
+/// currently resolve to a non-regular object. They must not be reimported
+/// as speculative caller operands during this live invocation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkProbeOutcome {
+    Missing,
+    Shadowed,
+    Present(LinkResponseSnapshot),
+}
+
+impl LinkProbeOutcome {
+    fn identity(&self) -> (bool, Option<(&BuildPath, bool)>) {
+        match self {
+            Self::Missing => (false, None),
+            Self::Shadowed => (true, None),
+            Self::Present(file) => (false, Some((&file.resolved, file.modified_input))),
+        }
+    }
+
+    /// The actual regular operand, if present.
+    #[must_use]
+    pub const fn present(&self) -> Option<&LinkResponseSnapshot> {
+        match self {
+            Self::Present(file) => Some(file),
+            Self::Missing | Self::Shadowed => None,
+        }
+    }
+}
+
 /// One answer batch to the exact origin-selected linker probes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkResponse {
     pub invocation: ContentId,
-    pub snapshots: BTreeMap<LinkProbe, Option<LinkResponseSnapshot>>,
+    pub snapshots: BTreeMap<LinkProbe, LinkProbeOutcome>,
 }
 
 impl LinkResponse {
     fn validate(&self) -> Result<()> {
         ensure!(!self.snapshots.is_empty(), "empty linker response batch");
         for (probe, snapshot) in &self.snapshots {
-            probe.validate_snapshot(snapshot.as_ref())?;
-            probe.validate_consistency(snapshot.as_ref(), &self.snapshots)?;
+            probe.validate_snapshot(snapshot)?;
+            probe.validate_consistency(snapshot, &self.snapshots)?;
         }
         Ok(())
     }
@@ -176,7 +203,7 @@ impl LinkRequest {
             "repeated linker response snapshot"
         );
         for (probe, snapshot) in &response.snapshots {
-            probe.validate_consistency(snapshot.as_ref(), &self.snapshots)?;
+            probe.validate_consistency(snapshot, &self.snapshots)?;
         }
         self.snapshots.extend(response.snapshots);
         Ok(())
@@ -199,8 +226,8 @@ impl LinkRequest {
             "invalid linker response-file index"
         );
         for (probe, snapshot) in &self.snapshots {
-            probe.validate_snapshot(snapshot.as_ref())?;
-            probe.validate_consistency(snapshot.as_ref(), &self.snapshots)?;
+            probe.validate_snapshot(snapshot)?;
+            probe.validate_consistency(snapshot, &self.snapshots)?;
         }
         for (path, resolved) in &self.existing_paths {
             ensure!(
@@ -880,28 +907,33 @@ mod tests {
             invocation,
             snapshots: BTreeMap::from([(
                 regular.clone(),
-                Some(LinkResponseSnapshot {
+                LinkProbeOutcome::Present(LinkResponseSnapshot {
                     resolved: resolved.clone(),
                     modified_input: false,
                     bytes: None,
                 }),
             )]),
         })?;
-        let wrong = Some(LinkResponseSnapshot {
+        let wrong = LinkProbeOutcome::Present(LinkResponseSnapshot {
             resolved: BuildPath::new(b"/tmp/replaced.rsp".to_vec())?,
             modified_input: false,
             bytes: Some(b"new.o".to_vec()),
         });
-        let correct = Some(LinkResponseSnapshot {
+        let correct = LinkProbeOutcome::Present(LinkResponseSnapshot {
             resolved,
             modified_input: false,
             bytes: Some(b"generated.o".to_vec()),
         });
-        let wrong_provenance = correct.clone().map(|mut snapshot| {
-            snapshot.modified_input = true;
-            snapshot
-        });
-        for conflicting in [None, wrong, wrong_provenance] {
+        let mut wrong_provenance = correct.clone();
+        if let LinkProbeOutcome::Present(file) = &mut wrong_provenance {
+            file.modified_input = true;
+        }
+        for conflicting in [
+            LinkProbeOutcome::Missing,
+            LinkProbeOutcome::Shadowed,
+            wrong,
+            wrong_provenance,
+        ] {
             let previous = request.clone();
             assert!(
                 request
@@ -924,10 +956,15 @@ mod tests {
 
         let contradictory = LinkResponse {
             invocation,
-            snapshots: BTreeMap::from([(regular.clone(), None), (contents, correct)]),
+            snapshots: BTreeMap::from([
+                (regular.clone(), LinkProbeOutcome::Missing),
+                (contents, correct),
+            ]),
         };
         assert!(contradictory.validate().is_err());
-        request.snapshots.insert(regular, None);
+        request
+            .snapshots
+            .insert(regular, LinkProbeOutcome::Shadowed);
         assert!(request.validate().is_err());
         Ok(())
     }

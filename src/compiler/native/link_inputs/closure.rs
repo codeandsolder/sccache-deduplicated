@@ -1050,10 +1050,19 @@ struct NeededResolution {
     selected: Option<PathBuf>,
 }
 
+/// The caller can supply a file only if no actual worker mutation
+/// prevents that pathname from naming it during the live invocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinkFileState {
+    Caller,
+    Generated,
+    Shadowed,
+}
+
 struct Resolver<'a> {
     cwd: &'a Path,
     physical: &'a dyn Fn(&Path) -> Result<PathBuf>,
-    virtual_file: &'a dyn Fn(&Path) -> Result<bool>,
+    file_state: &'a dyn Fn(&Path) -> Result<LinkFileState>,
     search: Vec<PathBuf>,
     sysroot: Option<PathBuf>,
     closure: LinkClosure,
@@ -1102,7 +1111,13 @@ impl LinkClosure {
             configuration,
             response_files.into_keys().collect(),
             physical,
-            &|path| Ok(virtual_file(path)),
+            &|path| {
+                Ok(if virtual_file(path) {
+                    LinkFileState::Generated
+                } else {
+                    LinkFileState::Caller
+                })
+            },
             &|path, budget| budget.read(&physical(path)?),
         )
     }
@@ -1116,7 +1131,7 @@ impl LinkClosure {
         configuration: LinkerSearch,
         response_paths: BTreeSet<PathBuf>,
         physical: &dyn Fn(&Path) -> Result<PathBuf>,
-        virtual_file: &dyn Fn(&Path) -> Result<bool>,
+        file_state: &dyn Fn(&Path) -> Result<LinkFileState>,
         read_contents: &dyn Fn(&Path, &mut ResponseBudget) -> Result<Vec<u8>>,
     ) -> Result<Self> {
         ensure!(cwd.is_absolute(), "linker cwd must be absolute");
@@ -1127,7 +1142,7 @@ impl LinkClosure {
                 &configuration,
                 response_paths,
                 physical,
-                virtual_file,
+                file_state,
                 read_contents,
             )
         } else {
@@ -1137,7 +1152,7 @@ impl LinkClosure {
                 configuration,
                 response_paths,
                 physical,
-                virtual_file,
+                file_state,
             )
         }?;
         closure.remove_unreachable_optional_outputs(physical)?;
@@ -1203,7 +1218,7 @@ impl LinkClosure {
         configuration: LinkerSearch,
         response_files: BTreeSet<PathBuf>,
         physical: &dyn Fn(&Path) -> Result<PathBuf>,
-        virtual_file: &dyn Fn(&Path) -> Result<bool>,
+        file_state: &dyn Fn(&Path) -> Result<LinkFileState>,
     ) -> Result<Self> {
         let mut command = CommandInputs::parse(expanded, configuration.information)?;
         command.reproduce = command
@@ -1249,7 +1264,7 @@ impl LinkClosure {
         let mut resolver = Resolver {
             cwd,
             physical,
-            virtual_file,
+            file_state,
             search: Vec::new(),
             sysroot,
             closure: Self {
@@ -1283,7 +1298,7 @@ impl LinkClosure {
                 }
                 _ => None,
             }),
-            virtual_file,
+            file_state,
         )?;
         resolver.infer_target(&operands)?;
         for response in response_files {
@@ -1301,10 +1316,10 @@ impl LinkClosure {
 fn preflight_paths<'a>(
     cwd: &Path,
     paths: impl IntoIterator<Item = &'a Path>,
-    virtual_file: &dyn Fn(&Path) -> Result<bool>,
+    file_state: &dyn Fn(&Path) -> Result<LinkFileState>,
 ) -> Result<()> {
     super::super::link_capture::collect_probes(paths, |path| {
-        virtual_file(&cwd.join(path)).map(|_| ())
+        file_state(&cwd.join(path)).map(|_| ())
     })
 }
 
@@ -1353,7 +1368,7 @@ impl Resolver<'_> {
                     }
                     Err(_) => continue,
                 };
-                if !(self.virtual_file)(&path)?
+                if (self.file_state)(&path)? == LinkFileState::Caller
                     && let Some(identity) = Identity::read(&(self.physical)(&path)?)?
                 {
                     self.target = Some(identity);
@@ -1392,8 +1407,10 @@ impl Resolver<'_> {
     }
 
     fn exists(&self, path: &Path) -> Result<bool> {
-        if (self.virtual_file)(path)? {
-            return Ok(true);
+        match (self.file_state)(path)? {
+            LinkFileState::Generated => return Ok(true),
+            LinkFileState::Shadowed => return Ok(false),
+            LinkFileState::Caller => {}
         }
         match fs::metadata((self.physical)(path)?) {
             Ok(metadata) => Ok(metadata.is_file()),
@@ -1434,7 +1451,7 @@ impl Resolver<'_> {
     }
 
     fn skip_incompatible(&mut self, candidate: &Path, mode: LibraryMode) -> Result<bool> {
-        if !self.bfd || (self.virtual_file)(candidate)? {
+        if !self.bfd || (self.file_state)(candidate)? != LinkFileState::Caller {
             return Ok(false);
         }
         let physical = (self.physical)(candidate)?;
@@ -1563,7 +1580,7 @@ impl Resolver<'_> {
                         continue;
                     }
                     candidates.push(path.clone());
-                    if (self.virtual_file)(&path)? {
+                    if (self.file_state)(&path)? == LinkFileState::Generated {
                         candidate = Some(path);
                         break;
                     }
@@ -1603,7 +1620,7 @@ impl Resolver<'_> {
     }
 
     fn record(&mut self, path: &Path) -> Result<()> {
-        if !(self.virtual_file)(path)? {
+        if (self.file_state)(path)? == LinkFileState::Caller {
             ensure!(
                 self.exists(path)?,
                 "missing linker input {}",
@@ -1616,7 +1633,7 @@ impl Resolver<'_> {
 
     fn record_opaque(&mut self, path: &Path) -> Result<()> {
         self.record(path)?;
-        if !(self.virtual_file)(path)? {
+        if (self.file_state)(path)? == LinkFileState::Caller {
             self.closure.opaque_files.insert(path.to_owned());
         }
         Ok(())
@@ -1633,7 +1650,7 @@ impl Resolver<'_> {
             Some(script) if !force_script => self.script_file(path, script, mode)?,
             _ => self.find(path, script)?,
         };
-        if (self.virtual_file)(&path)? {
+        if (self.file_state)(&path)? != LinkFileState::Caller {
             return Ok(());
         }
         let physical = (self.physical)(&path)?;
@@ -2008,11 +2025,59 @@ mod tests {
                 &|path| Ok(path.to_owned()),
                 &|path| {
                     assert!(path == root.join("one.obj") || path == root.join("two.obj"));
-                    Ok(true)
+                    Ok(LinkFileState::Generated)
                 },
                 &|path, budget| budget.read(path),
             )?;
             assert!(closure.files.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shadowed_caller_candidate_does_not_override_later_library() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for name in ["first", "second"] {
+            fs::create_dir(root.join(name))?;
+            for library in ["libchosen.a", "chosen.lib"] {
+                fs::write(root.join(name).join(library), b"!<arch>\n")?;
+            }
+        }
+        for coff in [false, true] {
+            let arguments = if coff {
+                words(&[
+                    "/out:result.exe",
+                    "/libpath:first",
+                    "/libpath:second",
+                    "chosen.lib",
+                ])
+            } else {
+                words(&["-o", "result", "-Lfirst", "-Lsecond", "-lchosen"])
+            };
+            let closure = LinkClosure::discover_prepared(
+                arguments,
+                root,
+                LinkerSearch {
+                    coff,
+                    ..Default::default()
+                },
+                BTreeSet::new(),
+                &|path| Ok(path.to_owned()),
+                &|path| {
+                    Ok(if path.starts_with(root.join("first")) {
+                        LinkFileState::Shadowed
+                    } else {
+                        LinkFileState::Caller
+                    })
+                },
+                &|path, budget| budget.read(path),
+            )?;
+            let library = if coff { "chosen.lib" } else { "libchosen.a" };
+            assert_eq!(
+                closure.files,
+                BTreeSet::from([root.join("second").join(library)])
+            );
         }
         Ok(())
     }
@@ -2033,7 +2098,13 @@ mod tests {
             },
             BTreeSet::new(),
             &|path| Ok(path.to_owned()),
-            &|path| Ok(path == definition || path == object),
+            &|path| {
+                Ok(if path == definition || path == object {
+                    LinkFileState::Generated
+                } else {
+                    LinkFileState::Caller
+                })
+            },
             &|path, budget| {
                 assert_eq!(path, definition);
                 budget.charge(u64::try_from(bytes.len())?)?;
@@ -2790,7 +2861,7 @@ mod tests {
             LinkerSearch::default(),
             snapshot.into_keys().collect(),
             &|path| Ok(path.to_owned()),
-            &|_| Ok(false),
+            &|_| Ok(LinkFileState::Caller),
             &|path, budget| budget.read(path),
         )?;
         assert_eq!(

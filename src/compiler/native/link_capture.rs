@@ -19,7 +19,7 @@ use crate::{
             ObservedPath,
             namespace::{ManifestNamespace, NamespaceLookup},
         },
-        wire::{LinkProbe, LinkProbeKind},
+        wire::{LinkProbe, LinkProbeKind, LinkProbeOutcome},
     },
     dist::pkg,
 };
@@ -177,6 +177,7 @@ pub(super) struct CapturedInvocation {
 pub(super) struct LiveLinkSnapshots {
     responses: BTreeMap<PathBuf, Option<Vec<u8>>>,
     probed: BTreeSet<PathBuf>,
+    shadowed: BTreeSet<PathBuf>,
     modified_inputs: BTreeSet<PathBuf>,
     pub(super) generated: BTreeSet<PathBuf>,
     scope: Option<Arc<LinkProbeScope>>,
@@ -564,7 +565,7 @@ impl CapturedInvocation {
         let mut live = LiveLinkSnapshots::default();
         for (probe, snapshot) in &request.snapshots {
             let path = PathBuf::from(OsStr::from_bytes(probe.path.as_bytes()));
-            if let Some(snapshot) = snapshot {
+            if let LinkProbeOutcome::Present(snapshot) = snapshot {
                 let target = PathBuf::from(OsStr::from_bytes(snapshot.resolved.as_bytes()));
                 if snapshot.modified_input {
                     live.modified_inputs.insert(target.clone());
@@ -576,11 +577,14 @@ impl CapturedInvocation {
                     );
                 }
             }
+            if *snapshot == LinkProbeOutcome::Shadowed {
+                live.shadowed.insert(path.clone());
+            }
             if probe.kind == LinkProbeKind::Contents {
                 live.responses.insert(
                     path.clone(),
                     snapshot
-                        .as_ref()
+                        .present()
                         .and_then(|snapshot| snapshot.bytes.clone()),
                 );
             }
@@ -639,11 +643,22 @@ impl CapturedInvocation {
         let Some(live) = &self.live else {
             return Ok(None);
         };
+        ensure!(
+            !live.shadowed.contains(path),
+            "linker metadata is shadowed in the live worker namespace: {}",
+            path.display()
+        );
         match live.responses.get(path) {
             Some(snapshot) if self.use_captured_response(path) => Ok(snapshot.as_deref()),
             Some(_) => Ok(None),
             None => Err(need_probe(path, LinkProbeKind::Contents)?.into()),
         }
+    }
+
+    pub(super) fn shadowed(&self, path: &Path) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.shadowed.contains(path))
     }
 
     pub(super) fn ensure_file_known(&self, path: &Path) -> Result<()> {
@@ -835,7 +850,7 @@ mod tests {
             invocation: request.invocation_id()?,
             snapshots: BTreeMap::from([(
                 probe,
-                Some(LinkResponseSnapshot {
+                LinkProbeOutcome::Present(LinkResponseSnapshot {
                     resolved: BuildPath::new(b"/tmp/libgenerated.a".to_vec())?,
                     modified_input: false,
                     bytes: None,

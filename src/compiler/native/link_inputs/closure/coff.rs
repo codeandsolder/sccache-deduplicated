@@ -680,7 +680,7 @@ fn boolean_flag(name: &[u8]) -> bool {
 struct Resolver<'a> {
     cwd: &'a Path,
     physical: &'a dyn Fn(&Path) -> Result<PathBuf>,
-    virtual_file: &'a dyn Fn(&Path) -> Result<bool>,
+    file_state: &'a dyn Fn(&Path) -> Result<super::LinkFileState>,
     search: Vec<PathBuf>,
     excluded: BTreeSet<Vec<u8>>,
     flags: BTreeSet<Flag>,
@@ -702,8 +702,10 @@ enum RecordedInput {
 impl Resolver<'_> {
     fn exists(&self, path: &Path) -> Result<bool> {
         let path = self.cwd.join(path);
-        if (self.virtual_file)(&path)? {
-            return Ok(true);
+        match (self.file_state)(&path)? {
+            super::LinkFileState::Generated => return Ok(true),
+            super::LinkFileState::Shadowed => return Ok(false),
+            super::LinkFileState::Caller => {}
         }
         match (self.physical)(&path)?.metadata() {
             Ok(metadata) => Ok(metadata.is_file()),
@@ -770,7 +772,11 @@ impl Resolver<'_> {
     fn record(&mut self, path: &Path, required: bool) -> Result<RecordedInput> {
         self.closure.paths.observe(self.cwd, path);
         let resolved = self.cwd.join(path);
-        if (self.virtual_file)(&resolved)? {
+        let state = (self.file_state)(&resolved)?;
+        if state == super::LinkFileState::Shadowed {
+            return Ok(RecordedInput::Absent);
+        }
+        if state == super::LinkFileState::Generated {
             self.closure.paths.opaque = true;
             self.possible_exports = true;
             return Ok(RecordedInput::Virtual);
@@ -848,7 +854,7 @@ pub(super) fn discover(
     configuration: &LinkerSearch,
     response_files: BTreeSet<PathBuf>,
     physical: &dyn Fn(&Path) -> Result<PathBuf>,
-    virtual_file: &dyn Fn(&Path) -> Result<bool>,
+    file_state: &dyn Fn(&Path) -> Result<super::LinkFileState>,
     read_contents: &dyn Fn(&Path, &mut ResponseBudget) -> Result<Vec<u8>>,
 ) -> Result<LinkClosure> {
     let mut plan = CoffInputs::parse(words)?;
@@ -864,12 +870,12 @@ pub(super) fn discover(
             .iter()
             .chain(&plan.files)
             .map(PathBuf::as_path),
-        virtual_file,
+        file_state,
     )?;
     let mut resolver = Resolver {
         cwd,
         physical,
-        virtual_file,
+        file_state,
         search,
         excluded: BTreeSet::new(),
         flags: plan.flags.clone(),

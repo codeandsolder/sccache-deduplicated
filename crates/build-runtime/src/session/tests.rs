@@ -4605,8 +4605,8 @@ fn dependency_publication(observed: bool) -> Result<()> {
         BuildPath, CommandSpec,
         wire::{
             DependencyDemand, DependencyDiscovery, DependencyResolution, DependencySupply,
-            LinkContinuation, LinkProbe, LinkProbeKind, LinkRequest, LinkResponse,
-            LinkResponseSnapshot,
+            LinkContinuation, LinkProbe, LinkProbeKind, LinkProbeOutcome, LinkRequest,
+            LinkResponse, LinkResponseSnapshot,
         },
     };
     let dir = tempfile::tempdir()?;
@@ -4696,12 +4696,12 @@ fn dependency_publication(observed: bool) -> Result<()> {
         service.dependency_request(ticket, worker, demand.clone())?,
         Some(snapshot_decision.clone())
     );
-    let response = Some(LinkResponseSnapshot {
+    let response = LinkProbeOutcome::Present(LinkResponseSnapshot {
         resolved: BuildPath::new(b"/tmp/nested.rsp".to_vec())?,
         modified_input: false,
         bytes: Some(b"-lselected".to_vec()),
     });
-    let object = Some(LinkResponseSnapshot {
+    let object = LinkProbeOutcome::Present(LinkResponseSnapshot {
         resolved: BuildPath::new(b"/tmp/generated.o".to_vec())?,
         modified_input: false,
         bytes: None,
@@ -4735,7 +4735,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
                 worker,
                 next(BTreeMap::from([
                     (response_probe.clone(), response.clone()),
-                    (unexpected.clone(), None),
+                    (unexpected.clone(), LinkProbeOutcome::Missing),
                 ]))
             )
             .is_err()
@@ -4748,7 +4748,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
                 next(BTreeMap::from([
                     (response_probe.clone(), response.clone()),
                     (object_probe.clone(), object.clone()),
-                    (unexpected, None),
+                    (unexpected, LinkProbeOutcome::Missing),
                 ]))
             )
             .is_err()

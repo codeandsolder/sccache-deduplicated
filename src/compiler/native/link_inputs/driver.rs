@@ -562,7 +562,10 @@ fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result
     use crate::build_runtime::{
         BuildPath,
         runtime_receipt::ObservedPath,
-        wire::{LinkProbe, LinkProbeKind, LinkRequest, LinkResponse, LinkResponseSnapshot},
+        wire::{
+            LinkProbe, LinkProbeKind, LinkProbeOutcome, LinkRequest, LinkResponse,
+            LinkResponseSnapshot,
+        },
     };
     use crate::compiler::native::link_capture::NeedLinkProbe;
     let cwd = PathBuf::from("/captured");
@@ -592,80 +595,41 @@ fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result
             ]);
         expand_capture(&input, &capture, syntax, &mut ResponseBudget::default())
     };
-    let err = expand(&request).err().context("missing snapshot demand")?;
-    let need = err
-        .downcast_ref::<NeedLinkProbe>()
-        .context("wrong error for missing snapshot")?;
-    assert_eq!(
-        need.0
-            .first()
-            .context("missing outer probe")?
-            .path
-            .as_bytes(),
-        b"/captured/outer"
-    );
     let invocation = request.invocation_id()?;
-    request.append_response(LinkResponse {
-        invocation,
-        snapshots: BTreeMap::from([(
-            need.0.first().context("missing probe")?.clone(),
-            Some(LinkResponseSnapshot {
-                resolved: BuildPath::new(b"/tmp/generated-outer".to_vec())?,
-                modified_input: false,
-                bytes: Some(br#"@"inner with space""#.to_vec()),
-            }),
-        )]),
-    })?;
-    let err = expand(&request)
-        .err()
-        .context("missing inner snapshot demand")?;
-    let need = err
-        .downcast_ref::<NeedLinkProbe>()
-        .context("wrong inner error")?;
-    assert_eq!(
-        need.0
-            .first()
-            .context("missing inner probe")?
-            .path
-            .as_bytes(),
-        b"/captured/inner with space"
-    );
-    request.append_response(LinkResponse {
-        invocation,
-        snapshots: BTreeMap::from([(
-            need.0.first().context("missing probe")?.clone(),
-            Some(LinkResponseSnapshot {
-                resolved: BuildPath::new(b"/tmp/generated-inner".to_vec())?,
-                modified_input: false,
-                bytes: Some(br#""-Lpath with space" @third"#.to_vec()),
-            }),
-        )]),
-    })?;
-    let err = expand(&request)
-        .err()
-        .context("missing recursive snapshot demand")?;
-    let need = err
-        .downcast_ref::<NeedLinkProbe>()
-        .context("wrong recursive error")?;
-    assert_eq!(
-        need.0
-            .first()
-            .context("missing third probe")?
-            .path
-            .as_bytes(),
-        b"/captured/third"
-    );
-    request.append_response(LinkResponse {
-        invocation,
-        snapshots: BTreeMap::from([(
-            need.0.first().context("missing probe")?.clone(),
-            Some(LinkResponseSnapshot {
-                resolved: BuildPath::new(b"/tmp/generated-third".to_vec())?,
-                modified_input: false,
-                bytes: Some(b"-lselected".to_vec()),
-            }),
-        )]),
-    })?;
+    for (name, resolved, contents) in [
+        (
+            "outer",
+            "/tmp/generated-outer",
+            br#"@"inner with space""#.as_slice(),
+        ),
+        (
+            "inner with space",
+            "/tmp/generated-inner",
+            br#""-Lpath with space" @third"#,
+        ),
+        ("third", "/tmp/generated-third", b"-lselected"),
+    ] {
+        let error = expand(&request).err().context("missing snapshot demand")?;
+        let need = error
+            .downcast_ref::<NeedLinkProbe>()
+            .context("wrong error for missing snapshot")?;
+        let probe = LinkProbe {
+            path: ObservedPath::new(format!("/captured/{name}").into_bytes())?,
+            kind: LinkProbeKind::Contents,
+        };
+        assert_eq!(need.0, BTreeSet::from([probe.clone()]));
+        request.append_response(LinkResponse {
+            invocation,
+            snapshots: BTreeMap::from([(
+                probe,
+                LinkProbeOutcome::Present(LinkResponseSnapshot {
+                    resolved: BuildPath::new(resolved.as_bytes().to_vec())?,
+                    modified_input: false,
+                    bytes: Some(contents.to_vec()),
+                }),
+            )]),
+        })?;
+    }
     let (arguments, snapshots) = expand(&request)?;
     assert_eq!(arguments, ["-Lpath with space", "-lselected"]);
     assert_eq!(snapshots.len(), 3);
@@ -771,7 +735,7 @@ fn retained_caller_response_is_read_from_current_origin() -> Result<()> {
     use crate::build_runtime::{
         BuildPath,
         runtime_receipt::ObservedPath,
-        wire::{LinkProbe, LinkProbeKind, LinkRequest, LinkResponseSnapshot},
+        wire::{LinkProbe, LinkProbeKind, LinkProbeOutcome, LinkRequest, LinkResponseSnapshot},
     };
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("caller.rsp");
@@ -792,7 +756,7 @@ fn retained_caller_response_is_read_from_current_origin() -> Result<()> {
                 path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
                 kind: LinkProbeKind::Contents,
             },
-            Some(LinkResponseSnapshot {
+            LinkProbeOutcome::Present(LinkResponseSnapshot {
                 resolved: BuildPath::new(path.as_os_str().as_bytes().to_vec())?,
                 modified_input: false,
                 bytes: Some(b"-lold".to_vec()),

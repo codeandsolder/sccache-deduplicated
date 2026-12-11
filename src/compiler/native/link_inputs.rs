@@ -1005,10 +1005,14 @@ impl LinkInputs {
                 &|path| self.physical(path),
                 &|path| {
                     if generated(path) {
-                        return Ok(true);
+                        return Ok(closure::LinkFileState::Generated);
                     }
                     capture.ensure_file_known(path)?;
-                    Ok(false)
+                    Ok(if capture.shadowed(path) {
+                        closure::LinkFileState::Shadowed
+                    } else {
+                        closure::LinkFileState::Caller
+                    })
                 },
                 &|path, budget| {
                     if let Some(bytes) = capture.contents_snapshot(path)? {
