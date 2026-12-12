@@ -318,9 +318,17 @@ impl ExecutionProjection {
             }
             macro_matches && debug_matches
         };
+        // The second GCC preamble marker is a debug working-directory
+        // coordinate, not a filename that a frontend builtin can return.
+        // A later genuine #line with identical bytes remains a source name.
+        let cwd_marker = (self.kind == CCompilerKind::Gcc)
+            .then(|| gcc_working_directory_marker(original, physical_cwd))
+            .flatten();
         let mut matches = check(physical_cwd.as_os_str().as_encoded_bytes(), false);
         rewrite_linemarkers(original, |name| {
-            matches &= MarkerName::parse(name).is_some_and(|marker| check(&marker.decoded, true));
+            let builtin = !cwd_marker.is_some_and(|marker| std::ptr::eq(marker, name));
+            matches &=
+                MarkerName::parse(name).is_some_and(|marker| check(&marker.decoded, builtin));
             None
         });
         matches
@@ -648,6 +656,43 @@ mod tests {
                 Path::new(source),
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn gcc_working_directory_is_not_a_builtin_source_filename() -> Result<()> {
+        let cwd = Path::new("/physical/build");
+        let paths = NativeSourcePaths {
+            kind: CCompilerKind::Gcc,
+            language: crate::compiler::Language::C,
+            debug_only: true,
+            explicit_prefix_maps: false,
+            maps: vec![
+                PrefixMap {
+                    physical: "/physical/build".into(),
+                    canonical: "/canonical/build".into(),
+                },
+                PrefixMap {
+                    physical: "/physical/source".into(),
+                    canonical: "/canonical/source".into(),
+                },
+            ],
+        };
+        let projection = ExecutionProjection::new(&paths);
+        let args = [
+            "-fmacro-prefix-map=/physical/source/=",
+            "-fdebug-prefix-map=/physical/build=/canonical/build",
+            "-fdebug-prefix-map=/physical/source=/canonical/source",
+        ];
+        let original = args.map(OsString::from);
+        let projected = projection.arguments(&args.map(str::to_owned))?;
+        let ordinary = b"# 0 \"/physical/source/native.c\"\n# 1 \"/physical/build//\"\n# 1 \"/physical/source/native.c\"\nconst char *name = __builtin_FILE();\n";
+        assert!(projection.filename_contracts_match(ordinary, &original, &projected, cwd));
+        let mut explicit_line = ordinary.to_vec();
+        explicit_line.extend_from_slice(
+            b"# 1 \"/physical/build//\"\nconst char *other = __builtin_FILE();\n",
+        );
+        assert!(!projection.filename_contracts_match(&explicit_line, &original, &projected, cwd));
         Ok(())
     }
 

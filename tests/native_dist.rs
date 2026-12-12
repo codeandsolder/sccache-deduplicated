@@ -693,13 +693,7 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         .status()?;
     drop(filesystem);
     if !distributed.success() {
-        for process in fleet.worker.iter().chain(std::iter::once(&fleet.scheduler)) {
-            eprintln!(
-                "{}:\n{}",
-                process.log.display(),
-                fs::read_to_string(&process.log)?
-            );
-        }
+        report_fleet_logs(&fleet)?;
     }
     ensure!(
         distributed.success(),
@@ -721,6 +715,17 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         scheduler.entries > 0 && worker.actions > 0,
         "no remote native action persisted"
     );
+    Ok(())
+}
+
+fn report_fleet_logs(fleet: &Fleet) -> Result<()> {
+    for process in fleet.worker.iter().chain(std::iter::once(&fleet.scheduler)) {
+        eprintln!(
+            "{}:\n{}",
+            process.log.display(),
+            fs::read_to_string(&process.log)?
+        );
+    }
     Ok(())
 }
 
@@ -3665,19 +3670,7 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     eprintln!("namespace compiler elapsed {:.2?}", start.elapsed());
     report_compiler_phases(&output);
     if !output.status.success() {
-        eprintln!("Direct compiler action identities: {direct_reports:?}");
-        let log = fs::read_to_string(root.join("node.log"))?;
-        for line in log
-            .lines()
-            .filter(|line| {
-                line.contains("Verified native action")
-                    || line.contains("TRACE native_command_arguments")
-                    || line.contains("runtime closure keyed negative witnesses")
-            })
-            .take(24)
-        {
-            eprintln!("direct probe: {line}");
-        }
+        report_namespace_replay_failure(&root, &format!("{direct_reports:?}"))?;
     }
     ensure!(
         output.status.success(),
@@ -3717,6 +3710,23 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     service.stop()?;
     let (scheduler, worker) = fleet.finish()?;
     assert_eq!(scheduler.entries, worker.actions);
+    Ok(())
+}
+
+fn report_namespace_replay_failure(root: &Path, direct_reports: &str) -> Result<()> {
+    eprintln!("Direct compiler action identities: {direct_reports}");
+    let log = fs::read_to_string(root.join("node.log"))?;
+    for line in log
+        .lines()
+        .filter(|line| {
+            line.contains("Verified native action")
+                || line.contains("TRACE native_command_arguments")
+                || line.contains("runtime closure keyed negative witnesses")
+        })
+        .take(24)
+    {
+        eprintln!("direct probe: {line}");
+    }
     Ok(())
 }
 
