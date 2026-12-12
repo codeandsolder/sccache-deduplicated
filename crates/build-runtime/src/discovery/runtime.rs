@@ -71,6 +71,8 @@ fn openat2(
 pub(super) fn additional_syscalls() -> Vec<libc::c_long> {
     let mut calls = vec![
         libc::SYS_execve,
+        // Group exit can kill another thread at its syscall-exit stop.
+        libc::SYS_exit_group,
         libc::SYS_getdents64,
         libc::SYS_lseek,
         libc::SYS_memfd_create,
@@ -254,6 +256,7 @@ impl DirectoryCall {
 }
 
 pub(super) struct Call {
+    number: libc::c_long,
     kind: CallKind,
     kernel_entries: Result<BTreeMap<BuildPath, PathKind>>,
     descriptor_only: bool,
@@ -925,6 +928,7 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
     };
     Ok(Pending {
         runtime: Some(Call {
+            number,
             kind,
             kernel_entries,
             descriptor_only,
@@ -1370,7 +1374,7 @@ pub(super) struct Receipt {
     shared: Arc<Mutex<ReceiptData>>,
     gate: Arc<PathGate>,
     compiler_exec: bool,
-    interrupted: bool,
+    interrupted: Option<String>,
 }
 
 impl Receipt {
@@ -1379,7 +1383,7 @@ impl Receipt {
             shared: Arc::clone(&session.shared),
             gate: Arc::clone(&session.gate),
             compiler_exec: false,
-            interrupted: false,
+            interrupted: None,
         }
     }
 
@@ -1510,9 +1514,15 @@ impl Receipt {
         Ok(())
     }
 
-    pub(super) const fn interrupted(&mut self, pending: &Pending) {
-        if pending.runtime.is_some() {
-            self.interrupted = true;
+    pub(super) fn interrupted(&mut self, pending: &Pending) {
+        if let Some(call) = &pending.runtime {
+            self.interrupted.get_or_insert_with(|| {
+                format!(
+                    "syscall {} ({:?})",
+                    call.number,
+                    pending.path.as_ref().ok().and_then(Option::as_deref)
+                )
+            });
         }
     }
 
@@ -1521,10 +1531,9 @@ impl Receipt {
             self.compiler_exec,
             "runtime observation did not reach compiler exec"
         );
-        ensure!(
-            !self.interrupted,
-            "runtime observation lost syscall outcome"
-        );
+        if let Some(interruption) = self.interrupted {
+            anyhow::bail!("runtime observation lost syscall outcome: {interruption}");
+        }
         Ok(())
     }
 

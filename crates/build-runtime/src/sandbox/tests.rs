@@ -442,3 +442,109 @@ fn observes_worker_namespace_lookup_outcomes_and_directory_entries() -> Result<(
     assert_eq!(fs::read(output.path().join("result"))?, b"original");
     Ok(())
 }
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires installed Bubblewrap, ptrace and enabled Linux user namespaces"]
+fn runtime_group_exit_preserves_completed_path_observations() -> Result<()> {
+    use crate::{
+        discovery::runtime::{ObservationSession, filter_file, observe_command},
+        runtime_receipt::{LookupKind, LookupOutcome, RuntimeObservation},
+    };
+    use std::{io::Seek, process::Stdio};
+    let (root, output, plan) = isolated_fixture()?;
+    let source = root.path().join("workspace/group-exit.c");
+    let executable = root.path().join("workspace/group-exit");
+    fs::write(
+        &source,
+        r#"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sched.h>
+#include <sys/stat.h>
+static atomic_int ready, finish;
+static void *worker(void *terminate) {
+    int fd = open("/workspace/input", O_RDONLY);
+    char bytes[8];
+    if (fd < 0 || read(fd, bytes, sizeof bytes) != 8 || close(fd)) _exit(22);
+    atomic_fetch_add(&ready, 1);
+    for (;;) {
+        if (terminate && atomic_load(&finish)) _exit(0);
+        struct stat st;
+        if (stat("/workspace/input", &st) || st.st_size != 8) _exit(23);
+        int file = open("/workspace/input", O_RDONLY);
+        if (file < 0 || close(file)) _exit(24);
+    }
+}
+int main(int argc, char **argv) {
+    (void)argv;
+    pthread_t threads[8];
+    for (int i = 0; i < 8; ++i)
+        if (pthread_create(&threads[i], 0, worker, (i == 0 && argc > 1) ? (void *)1 : 0)) return 21;
+    while (atomic_load(&ready) != 8) sched_yield();
+    int out = open("/out/result", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (out < 0 || write(out, "complete", 8) != 8 || close(out)) return 25;
+    atomic_store(&finish, 1);
+    if (argc == 1) _exit(0);
+    for (;;) sched_yield();
+}
+"#,
+    )?;
+    let compiled = Command::new("gcc")
+        .args(["-O2", "-pthread"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .output()?;
+    ensure!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    for iteration in 0..12 {
+        let invocation = SandboxInvocation::new(
+            "/workspace/group-exit".into(),
+            if iteration % 2 == 0 {
+                Vec::new()
+            } else {
+                vec!["thread".into()]
+            },
+            Path::new("/workspace"),
+            [],
+            0o077,
+        )?;
+        let mut status = tempfile::tempfile()?;
+        let mut command = plan.observation_command(
+            Path::new("/usr/bin/bwrap"),
+            &invocation,
+            status.try_clone()?,
+            filter_file(output.path())?,
+        )?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        let control = control();
+        let session = ObservationSession::new(8 << 20)?;
+        let exit = observe_command(command, &session, &mut || control.check())?;
+        let receipt = session.finish()?;
+        status.rewind()?;
+        verify_status(status, exit)?;
+        assert!(exit.success());
+        assert_eq!(fs::read(output.path().join("result"))?, b"complete");
+        fs::remove_file(output.path().join("result"))?;
+        for expected in [b"/workspace/input".as_slice(), b"/out/result".as_slice()] {
+            assert!(receipt.observations.iter().any(|entry| matches!(entry,
+                RuntimeObservation::Lookup { path, kind: LookupKind::Open { .. }, outcome: LookupOutcome::Success { .. }, .. }
+                if path.as_bytes() == expected
+            )));
+        }
+    }
+    Ok(())
+}

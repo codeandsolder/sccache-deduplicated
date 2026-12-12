@@ -89,6 +89,7 @@ case "$tier" in
       sandbox::tests::executes_isolated_process_with_readonly_inputs_and_private_outputs
       sandbox::tests::executes_explicit_process_name_without_changing_executable
       sandbox::tests::observes_worker_namespace_lookup_outcomes_and_directory_entries
+      sandbox::tests::runtime_group_exit_preserves_completed_path_observations
     )
     printf -v smoke_filter 'test(=%s) | ' "${smoke_cases[@]}"
     smoke_filter=${smoke_filter% | }
