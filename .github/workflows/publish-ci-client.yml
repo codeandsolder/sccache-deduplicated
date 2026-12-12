@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: CI-verified main commit/ref to publish
+        description: Exact main-history commit/ref to qualify and publish
         required: true
         default: main
         type: string
@@ -24,26 +24,26 @@ permissions:
   contents: read
 
 jobs:
-  required-gates:
+  prepare:
     runs-on: ubuntu-26.04
-    timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_PUBLISH_GATE_TIMEOUT_MINUTES || '5') }}
+    timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_PUBLISH_PREPARE_TIMEOUT_MINUTES || '5') }}
     outputs:
-      ready: ${{ steps.gates.outputs.ready }}
-      sha: ${{ steps.gates.outputs.sha }}
+      ready: ${{ steps.source.outputs.ready }}
+      sha: ${{ steps.source.outputs.sha }}
       artifact_run: ${{ steps.artifacts.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check required workflow gates
-        id: gates
+      - name: Resolve immutable release source
+        id: source
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REF: ${{ inputs.ref }}
         run: |
-          contrib/codeandsolder/release-promotion gates ${{ inputs.qualification_only && '--qualification-only' || '' }}
+          contrib/codeandsolder/release-promotion prepare ${{ inputs.qualification_only && '--qualification-only' || '' }}
 
       - name: Validate reusable exact-source build artifacts
         id: artifacts
@@ -51,7 +51,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RESUME_RUN: ${{ inputs.resume_run }}
-          SOURCE_SHA: ${{ steps.gates.outputs.sha }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
           set -euo pipefail
           if [[ -z "$RESUME_RUN" ]]; then
@@ -65,7 +65,7 @@ jobs:
               '.workflow_id == $workflow and .head_repository.full_name == $repo and .event == "workflow_dispatch" and .status == "completed"' >/dev/null
           jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RESUME_RUN/jobs?per_page=100")"
           assets="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RESUME_RUN/artifacts?per_page=100")"
-          for job in required-gates test-build build dashboard-assets; do
+          for job in prepare test-build build dashboard-assets; do
             jq -e --arg job "$job" '[.jobs[]|select(.name == $job and .conclusion == "success")]|length == 1' <<<"$jobs" >/dev/null
           done
           for name in release-tests native-sccache dashboard-assets; do
@@ -75,41 +75,41 @@ jobs:
 
   release-platform-validation:
     name: Full release host and Windows validation
-    needs: required-gates
-    if: needs.required-gates.outputs.ready == 'true'
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true'
     uses: ./.github/workflows/release-platform-validation.yml
     with:
-      ref: ${{ needs.required-gates.outputs.sha }}
+      ref: ${{ needs.prepare.outputs.sha }}
 
   release-tests:
     name: Full release integration tests
-    needs: [required-gates, test-build]
-    if: ${{ !cancelled() && needs.required-gates.result == 'success' && (needs.test-build.result == 'success' || (inputs.resume_run != '' && needs.test-build.result == 'skipped')) }}
+    needs: [prepare, test-build]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.test-build.result == 'success' || (inputs.resume_run != '' && needs.test-build.result == 'skipped')) }}
     permissions:
       contents: read
       actions: read
     uses: ./.github/workflows/linux-tests.yml
     with:
       tier: release-core
-      ref: ${{ needs.required-gates.outputs.sha }}
-      artifact_run: ${{ needs.required-gates.outputs.artifact_run }}
+      ref: ${{ needs.prepare.outputs.sha }}
+      artifact_run: ${{ needs.prepare.outputs.artifact_run }}
 
   release-final-tests:
     name: Embedded dashboard and final executable smoke
-    needs: [required-gates, test-build, package]
-    if: ${{ !cancelled() && needs.required-gates.result == 'success' && needs.package.result == 'success' && (needs.test-build.result == 'success' || (inputs.resume_run != '' && needs.test-build.result == 'skipped')) }}
+    needs: [prepare, test-build, package]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.package.result == 'success' && (needs.test-build.result == 'success' || (inputs.resume_run != '' && needs.test-build.result == 'skipped')) }}
     permissions:
       contents: read
       actions: read
     uses: ./.github/workflows/linux-tests.yml
     with:
       tier: release-final
-      ref: ${{ needs.required-gates.outputs.sha }}
-      artifact_run: ${{ needs.required-gates.outputs.artifact_run }}
+      ref: ${{ needs.prepare.outputs.sha }}
+      artifact_run: ${{ needs.prepare.outputs.artifact_run }}
 
   test-build:
-    needs: required-gates
-    if: needs.required-gates.outputs.ready == 'true' && inputs.resume_run == ''
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true' && inputs.resume_run == ''
     # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_PUBLISH_BUILD_TIMEOUT_MINUTES || '90') }}
@@ -119,7 +119,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.required-gates.outputs.sha }}
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
 
       - name: Resolve source revision
@@ -128,7 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
-          [[ "$sha" == "${{ needs.required-gates.outputs.sha }}" ]]
+          [[ "$sha" == "${{ needs.prepare.outputs.sha }}" ]]
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "source SHA: $sha"
 
@@ -192,7 +192,7 @@ jobs:
       - name: Preserve optimized test inventory
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-tests-${{ needs.required-gates.outputs.sha }}
+          name: release-tests-${{ needs.prepare.outputs.sha }}
           path: ${{ runner.temp }}/release-tests.tar.zst
           if-no-files-found: error
           overwrite: true
@@ -204,8 +204,8 @@ jobs:
         uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@340cae526de957da45896ceb09e7478efe50720a # ci-release
 
   build:
-    needs: required-gates
-    if: needs.required-gates.outputs.ready == 'true' && inputs.resume_run == ''
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true' && inputs.resume_run == ''
     # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -215,7 +215,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.required-gates.outputs.sha }}
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
 
       - name: Resolve source revision
@@ -224,7 +224,7 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
-          [[ "$sha" == "${{ needs.required-gates.outputs.sha }}" ]]
+          [[ "$sha" == "${{ needs.prepare.outputs.sha }}" ]]
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "source SHA: $sha"
 
@@ -315,7 +315,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-sccache-${{ needs.required-gates.outputs.sha }}
+          name: native-sccache-${{ needs.prepare.outputs.sha }}
           path: dist/
           if-no-files-found: error
           overwrite: true
@@ -323,8 +323,8 @@ jobs:
           retention-days: 2
 
   dashboard-assets:
-    needs: required-gates
-    if: needs.required-gates.outputs.ready == 'true' && inputs.resume_run == ''
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true' && inputs.resume_run == ''
     # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -334,7 +334,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.required-gates.outputs.sha }}
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
 
       - name: Resolve source revision
@@ -343,7 +343,7 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
-          [[ "$sha" == "${{ needs.required-gates.outputs.sha }}" ]]
+          [[ "$sha" == "${{ needs.prepare.outputs.sha }}" ]]
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "source SHA: $sha"
 
@@ -407,7 +407,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dashboard-assets-${{ needs.required-gates.outputs.sha }}
+          name: dashboard-assets-${{ needs.prepare.outputs.sha }}
           path: ${{ runner.temp }}/cargo-target/scheduler-dashboard/pkg/
           if-no-files-found: error
           overwrite: true
@@ -415,14 +415,14 @@ jobs:
           retention-days: 2
 
   package:
-    needs: [required-gates, build, dashboard-assets]
-    if: ${{ !cancelled() && needs.required-gates.result == 'success' && (inputs.resume_run != '' || (needs.build.result == 'success' && needs.dashboard-assets.result == 'success')) }}
+    needs: [prepare, build, dashboard-assets]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (inputs.resume_run != '' || (needs.build.result == 'success' && needs.dashboard-assets.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.required-gates.outputs.sha }}
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
       - uses: ./.github/actions/rust-toolchain
         id: rust
@@ -433,15 +433,15 @@ jobs:
           transfer-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: native-sccache-${{ needs.required-gates.outputs.sha }}
+          name: native-sccache-${{ needs.prepare.outputs.sha }}
           github-token: ${{ github.token }}
-          run-id: ${{ needs.required-gates.outputs.artifact_run }}
+          run-id: ${{ needs.prepare.outputs.artifact_run }}
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: dashboard-assets-${{ needs.required-gates.outputs.sha }}
+          name: dashboard-assets-${{ needs.prepare.outputs.sha }}
           github-token: ${{ github.token }}
-          run-id: ${{ needs.required-gates.outputs.artifact_run }}
+          run-id: ${{ needs.prepare.outputs.artifact_run }}
           path: ${{ runner.temp }}/dashboard/pkg
       - name: Assemble matching release bundle
         shell: bash
@@ -469,7 +469,7 @@ jobs:
       - name: Preserve verified build bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: verified-sccache-${{ needs.required-gates.outputs.sha }}
+          name: verified-sccache-${{ needs.prepare.outputs.sha }}
           path: |
             dist/sccache-linux-x86_64-v2
             dist/SHA256SUMS
@@ -479,9 +479,27 @@ jobs:
           compression-level: 0
           retention-days: 2
 
+  required-gates:
+    name: Exact main CI gate
+    needs: [prepare, release-platform-validation, release-tests, release-final-tests, package]
+    runs-on: ubuntu-26.04
+    timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_PUBLISH_GATE_TIMEOUT_MINUTES || '30') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require exact routine push CI before completing qualification
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REF: ${{ needs.prepare.outputs.sha }}
+        run: |
+          contrib/codeandsolder/release-promotion gates --wait ${{ inputs.qualification_only && '--qualification-only' || '' }}
+
   publish:
-    needs: [required-gates, release-platform-validation, release-tests, release-final-tests, package]
-    if: ${{ !cancelled() && !inputs.qualification_only && needs.required-gates.outputs.ready == 'true' && needs.release-platform-validation.result == 'success' && needs.release-tests.result == 'success' && needs.release-final-tests.result == 'success' && needs.package.result == 'success' }}
+    needs: [prepare, required-gates, release-platform-validation, release-tests, release-final-tests, package]
+    if: ${{ !cancelled() && !inputs.qualification_only && needs.required-gates.result == 'success' && needs.prepare.outputs.ready == 'true' && needs.release-platform-validation.result == 'success' && needs.release-tests.result == 'success' && needs.release-final-tests.result == 'success' && needs.package.result == 'success' }}
     # Share the previous workflow-wide lock during migration. Only publication
     # is serialized; completed candidates retain their place in the queue.
     concurrency:
@@ -489,6 +507,7 @@ jobs:
       queue: max
     permissions:
       contents: write
+      actions: read
     runs-on: ubuntu-26.04
     timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_PUBLISH_RELEASE_TIMEOUT_MINUTES || '10') }}
     steps:
@@ -501,7 +520,7 @@ jobs:
       - name: Download verified build bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: verified-sccache-${{ needs.required-gates.outputs.sha }}
+          name: verified-sccache-${{ needs.prepare.outputs.sha }}
           path: dist
 
       - name: Verify transferred release bundle
@@ -515,6 +534,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: sccache-ci-${{ needs.required-gates.outputs.sha }}
+          RELEASE_TAG: sccache-ci-${{ needs.prepare.outputs.sha }}
         run: |
-          contrib/codeandsolder/release-promotion publish "${{ needs.required-gates.outputs.sha }}" dist
+          contrib/codeandsolder/release-promotion publish "${{ needs.prepare.outputs.sha }}" dist

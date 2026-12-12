@@ -33,46 +33,68 @@ release_target() {
   fi
 }
 
-case "${1:?expected gates or publish}" in
-  gates)
+validate_main_source() {
+  local sha="$1" latest="$2"
+  if [[ "$sha" != "$latest" ]] &&
+    [[ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$latest" --jq .status)" != ahead ]]; then
+    echo "Ref $sha is not an ancestor of main $latest" >&2
+    return 1
+  fi
+}
+
+# 0 = all green, 1 = a completed gate failed, 2 = still incomplete.
+main_gate_status() {
+  local sha="$1" workflow conclusion pending=false failed=false
+  for workflow in ci.yml rust-skills2-strict.yml clone-regression.yml; do
+    conclusion="$(
+      gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$sha&event=push&branch=main&per_page=20" |
+        jq -r --arg sha "$sha" '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main")] | sort_by(.run_number) | last | .conclusion // ""'
+    )" || return 1
+    echo "$workflow: ${conclusion:-not completed}"
+    case "$conclusion" in
+      success) ;;
+      '') pending=true ;;
+      *) failed=true ;;
+    esac
+  done
+  [[ "$failed" == false ]] || return 1
+  [[ "$pending" == false ]] || return 2
+}
+
+case "${1:?expected prepare, gates or publish}" in
+  prepare|gates)
+    operation="$1"
     shift
     qualification_only=false
-    if [[ ${1:-} == --qualification-only ]]; then
-      qualification_only=true
+    wait_for_gates=false
+    while (( $# )); do
+      case "$1" in
+        --qualification-only) qualification_only=true ;;
+        --wait) [[ "$operation" == gates ]] || exit 2; wait_for_gates=true ;;
+        *) echo "Unexpected release $operation argument: $1" >&2; exit 2 ;;
+      esac
       shift
-    fi
-    [[ $# == 0 ]] || { echo 'Unexpected release gate arguments' >&2; exit 2; }
-    # An explicit release request may select an exact, previously
-    # verified main ancestor even while development continues.
-    # Branch-only CI or a divergent commit cannot qualify.
+    done
+    # Admission establishes immutable source identity and main ancestry.
+    # Routine CI is independent of release compilation and execution.
     sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_REF" --jq '.sha')"
     latest="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')"
-    if [[ "$sha" != "$latest" ]] &&
-      [[ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$latest" --jq .status)" != ahead ]]; then
-      echo "Ref $RELEASE_REF resolves to $sha, not an ancestor of main $latest" >&2
-      exit 1
-    fi
+    validate_main_source "$sha" "$latest"
     echo "sha=$sha" >> "$GITHUB_OUTPUT"
-    ready=true
-    for workflow in ci.yml rust-skills2-strict.yml clone-regression.yml; do
-      conclusion="$(
-        gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$sha&event=push&branch=main&per_page=20" |
-          jq -r --arg sha "$sha" '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main")] | sort_by(.run_number) | last | .conclusion // ""'
-      )"
-      echo "$workflow: ${conclusion:-not completed}"
-      if [[ "$conclusion" != "success" ]]; then
-        ready=false
-      fi
-    done
-    if [[ "$ready" != true ]]; then
-      echo "ready=false" >> "$GITHUB_OUTPUT"
-      echo "::error::The exact main-history revision has not passed every fleet release gate."
-      exit 1
-    fi
-    # Qualification does not create a tag or publish a bundle. Keep every
-    # exact-main CI gate, but do not require publication-specific tag rights.
     if [[ "$qualification_only" == false ]]; then
       release_target "$sha" "$latest"
+    fi
+    if [[ "$operation" == gates ]]; then
+      while :; do
+        if main_gate_status "$sha"; then break; else status=$?; fi
+        if [[ "$status" == 2 && "$wait_for_gates" == true ]]; then
+          sleep 20
+          continue
+        fi
+        echo "ready=false" >> "$GITHUB_OUTPUT"
+        echo "::error::The exact main-history revision has not passed every fleet release gate."
+        exit 1
+      done
     fi
     echo "ready=true" >> "$GITHUB_OUTPUT"
     ;;
@@ -98,6 +120,9 @@ case "${1:?expected gates or publish}" in
       echo "Publishing verified historical main bundle; automatic promotion remains unchanged."
     fi
     release_target "$sha" "$latest"
+    # Recheck after the serialized publication queue, in case routine CI
+    # was rerun after qualification completed. Never publish stale success.
+    main_gate_status "$sha" || { echo "::error::Exact main CI is not green at publication." >&2; exit 1; }
     if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
       echo "Release $RELEASE_TAG already exists; immutable release is already published."
       exit 0

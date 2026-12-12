@@ -12,7 +12,7 @@ allowlist of real compiler, process-discovery, sandbox, FUSE and authenticated
 worker-execution contracts also runs from the same routine test binaries. Full distributed compiler, browser and
 expensive integration tests run during explicit release qualification. Neither
 gate collects coverage.
-Publish an exact CI-verified main revision using the repository's workflow:
+Qualify and publish an exact main revision using the repository's workflow:
 
 ```sh
 gh workflow run publish-ci-client.yml \
@@ -20,10 +20,13 @@ gh workflow run publish-ci-client.yml \
   --ref main -f ref=main
 ```
 
-The workflow verifies the required routine push gates for the selected
-immutable main revision, then runs the full host and Windows validation
-against that exact source SHA without path filtering. Publication requires
-those jobs to pass, including when reusing release build artifacts. The
+The workflow resolves an immutable main-history revision and immediately
+starts release compilation and full host and Windows validation against
+that exact source SHA, independently of routine push CI. Once release
+qualification completes, the exact main push gates must all be green;
+unfinished gates are awaited, and failed gates prevent publication. The
+publisher rechecks the latest exact-SHA CI results after its publication
+queue. This also applies when reusing release build artifacts. The
 selected source must contain the release validation scripts.
 Three independent Ubuntu 24.04 jobs compile the optimized test archive,
 link the native executable with final-target fat LTO, and compile the browser
@@ -112,8 +115,7 @@ currently running checks for that SHA to finish. Reruns preserve the original
 source and push event. On revisions containing the release-rerun concurrency
 policy, they occupy a separate bounded lane, so new main pushes do not
 replace their pending slot. Qualify one explicit release candidate at a
-time; do not rerun every superseded commit. After all three gates pass,
-dispatch publication with `-f ref=FULL_SHA`. The usual exact-SHA ancestry,
+time; do not rerun every superseded commit. Dispatch publication with `-f ref=FULL_SHA` while those gates run. The usual exact-SHA ancestry,
 CI and full release qualification checks still apply. If main advances
 during qualification, publication produces the existing explicit-tag
 historical release rather than promoting it automatically.

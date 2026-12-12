@@ -236,6 +236,7 @@ if rg -q '^  (workflow_run|push|pull_request|schedule|repository_dispatch):' "$p
 fi
 # Workflow entrypoints are an integration boundary. Their behavior is
 # exercised below and by the native ABI fixture, independently of YAML layout.
+rg -q '^[[:space:]]*contrib/codeandsolder/release-promotion[[:space:]]+prepare([[:space:]]|$)' "$publisher"
 rg -q '^[[:space:]]*contrib/codeandsolder/release-promotion[[:space:]]+gates([[:space:]]|$)' "$publisher"
 rg -q '^[[:space:]]*contrib/codeandsolder/release-promotion[[:space:]]+publish[[:space:]]' "$publisher"
 rg -q '^[[:space:]]*bash[[:space:]]+contrib/codeandsolder/verify-release-native-abi\.sh([[:space:]]|$)' "$publisher"
@@ -266,6 +267,9 @@ case "$*" in
             branch=${TEST_GATE_BRANCH:-main}
             sha=${TEST_GATE_SHA:-$TEST_RELEASE_SHA}
             result=${TEST_GATE_RESULT-success}
+            if [[ -n "${TEST_GATE_COMPLETION:-}" && -e "$TEST_GATE_COMPLETION" ]]; then
+                result=success
+            fi
         fi
         # API order is not guaranteed. An older success must not hide a
         # failed or unfinished newest run of the selected revision.
@@ -286,6 +290,15 @@ export GITHUB_OUTPUT="$root/gate-output" TEST_RELEASE_ARGS="$root/release-args"
 export TEST_RELEASE_SHA="$new_sha" TEST_MAIN_SHA="$new_sha" TEST_RELATION=identical
 export TEST_GATE_LOG="$root/gate-log" RELEASE_TAG="sccache-ci-$new_sha"
 export TEST_TAG_SHA='' TEST_SOURCE_TREE=workflow-tree TEST_MAIN_TREE=workflow-tree
+# Starting release work must not require successful routine CI or query it.
+: > "$TEST_GATE_LOG"
+TEST_BAD_GATE=ci.yml TEST_GATE_RESULT='' contrib/codeandsolder/release-promotion prepare
+rg -Fxq "sha=$new_sha" "$GITHUB_OUTPUT"
+rg -Fxq 'ready=true' "$GITHUB_OUTPUT"
+[[ ! -s "$TEST_GATE_LOG" ]]
+if TEST_MAIN_SHA="$old_sha" TEST_RELATION=diverged contrib/codeandsolder/release-promotion prepare; then
+    echo 'Divergent release source admitted' >&2; exit 1
+fi
 contrib/codeandsolder/release-promotion gates
 rg -Fxq "sha=$new_sha" "$GITHUB_OUTPUT"
 rg -Fxq 'ready=true' "$GITHUB_OUTPUT"
@@ -363,8 +376,34 @@ for workflow in ci.yml rust-skills2-strict.yml clone-regression.yml; do
             TEST_GATE_RESULT="$gate_result" contrib/codeandsolder/release-promotion gates; then
             echo "$workflow accepted $failure evidence" >&2; exit 1
         fi
+        rm -f "$TEST_RELEASE_ARGS"
+        if TEST_BAD_GATE="$workflow" TEST_GATE_BRANCH="$gate_branch" TEST_GATE_SHA="$gate_sha" \
+            TEST_GATE_RESULT="$gate_result" contrib/codeandsolder/release-promotion publish "$new_sha" "$release"; then
+            echo "$workflow allowed publication with $failure evidence" >&2; exit 1
+        fi
+        [[ ! -e "$TEST_RELEASE_ARGS" ]]
         rg -Fxq 'ready=false' "$GITHUB_OUTPUT"
         if rg -Fxq 'ready=true' "$GITHUB_OUTPUT"; then exit 1; fi
     done
 done
+# An in-flight routine check should not require redispatching release CI.
+# Simulate completion during the final gate's wait, without sleeping in tests.
+cat > "$root/bin/sleep" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+[[ -n "${TEST_GATE_COMPLETION:-}" && ! -e "$TEST_GATE_COMPLETION" ]]
+touch "$TEST_GATE_COMPLETION"
+MOCK
+chmod +x "$root/bin/sleep"
+: > "$GITHUB_OUTPUT"
+TEST_BAD_GATE=ci.yml TEST_GATE_RESULT='' TEST_GATE_COMPLETION="$root/gate-completed" \
+    contrib/codeandsolder/release-promotion gates --wait
+[[ -e "$root/gate-completed" ]]
+rg -Fxq 'ready=true' "$GITHUB_OUTPUT"
+# Completed failures must not wait or permit publication.
+if TEST_BAD_GATE=ci.yml TEST_GATE_RESULT=failure TEST_GATE_COMPLETION="$root/failed-gate-wait" \
+    contrib/codeandsolder/release-promotion gates --wait; then
+    echo 'Failed main gate accepted after waiting' >&2; exit 1
+fi
+[[ ! -e "$root/failed-gate-wait" ]]
 echo 'Release updater and publisher contract checks passed'
