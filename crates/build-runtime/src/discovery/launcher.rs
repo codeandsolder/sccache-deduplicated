@@ -635,6 +635,31 @@ fn private_clone3(pid: Pid, address: u64, size: u64) -> Result<bool> {
         && private_clone(flags | signal))
 }
 
+/// Rust's standard-library startup checks the existence of stdio with a
+/// zero-event poll. This consumes no bytes and has no external effect.
+/// Readiness waits on probe-owned descriptors are also private observations.
+fn private_poll(state: &ProcessState, pid: Pid, address: u64, count: u64) -> Result<bool> {
+    if count > 1024 {
+        return Ok(false);
+    }
+    let address = usize::try_from(address)?;
+    for index in 0..usize::try_from(count)? {
+        let at = address
+            .checked_add(index * 8)
+            .context("pollfd address overflow")?;
+        let bytes = super::read_bytes::<8>(pid, at)?;
+        let fd = i32::from_ne_bytes(bytes[..4].try_into()?);
+        let events = i16::from_ne_bytes(bytes[4..6].try_into()?);
+        if fd >= 0
+            && !(events == 0 && (0..=2).contains(&fd))
+            && !state.descriptor_access(pid, fd, false)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Only private descriptor effects and read-only observations are admitted.
 /// Unknown syscalls stop the probe before entry, rather than fabricating a
 /// failed operation that could cause the launcher to choose a different path.
@@ -648,7 +673,12 @@ pub(super) fn permit_syscall(
         return Ok(false);
     };
     let fd = descriptor(args[0]);
+    #[cfg(target_arch = "x86_64")]
+    if number == libc::SYS_poll {
+        return private_poll(state, pid, args[0], args[1]);
+    }
     match number {
+        libc::SYS_ppoll => private_poll(state, pid, args[0], args[1]),
         libc::SYS_clone => Ok(private_clone(args[0])),
         libc::SYS_clone3 => private_clone3(pid, args[0], args[1]),
         libc::SYS_read
