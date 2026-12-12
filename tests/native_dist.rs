@@ -5722,6 +5722,10 @@ fn native_staged_linker_runtime() -> Result<()> {
             native_gcc_lto_subprocess_closure,
         ),
         (
+            "Clang compound LTO thread retirement",
+            native_clang_lto_compound_link,
+        ),
+        (
             "Rust SDK driver search environment",
             native_rust_sdk_driver_search_environment,
         ),
@@ -6384,23 +6388,22 @@ int onload(void *unused) {
     })
 }
 
-/// GCC's linker plugin must discover its late compiler subprocesses even
-/// when only the archive contents (not the link flags) request LTO.
-fn gcc_lto_link_and_replay(
+/// An LTO link must deliver executable bytes that can be replayed unchanged.
+fn lto_link_and_replay(
     fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
     args: &[&str],
     executable: &str,
 ) -> Result<()> {
-    let gcc = Path::new("/usr/bin/gcc");
     let cwd = fixture.cwd;
     let path = cwd.join(executable);
-    let (key, origin) = action_report(&fixture.run(gcc, args, None)?)?;
+    let (key, origin) = action_report(&fixture.run(compiler, args, None)?)?;
     assert_eq!(origin, "worker");
     assert!(Command::new(&path).status()?.success());
     let bytes = fs::read(&path)?;
     fs::remove_file(&path)?;
     assert_eq!(
-        action_report(&fixture.run(gcc, args, None)?)?,
+        action_report(&fixture.run(compiler, args, None)?)?,
         (key, "hit".into())
     );
     assert_eq!(fs::read(&path)?, bytes);
@@ -6408,6 +6411,37 @@ fn gcc_lto_link_and_replay(
     Ok(())
 }
 
+fn native_clang_lto_compound_link(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let clang = Path::new("/usr/bin/clang");
+    fs::write(fixture.cwd.join("dep.c"), b"int dep(void){return 73;}\n")?;
+    fs::write(
+        fixture.cwd.join("main.c"),
+        b"extern int dep(void); int main(void){return dep()!=73;}\n",
+    )?;
+    fixture.run(
+        clang,
+        &["-O2", "-g", "-flto", "-c", "dep.c", "-o", "clang-dep.o"],
+        None,
+    )?;
+    lto_link_and_replay(
+        fixture,
+        clang,
+        &[
+            "-O2",
+            "-g",
+            "-flto",
+            "-fuse-ld=lld",
+            "main.c",
+            "clang-dep.o",
+            "-o",
+            "clang-program",
+        ],
+        "clang-program",
+    )
+}
+
+/// GCC's linker plugin must discover its late compiler subprocesses even
+/// when only the archive contents (not the link flags) request LTO.
 fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let gcc = Path::new("/usr/bin/gcc");
     let cwd = fixture.cwd;
@@ -6431,8 +6465,9 @@ fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Res
             None,
         )?;
     }
-    gcc_lto_link_and_replay(
+    lto_link_and_replay(
         fixture,
+        gcc,
         &[
             "-fuse-ld=bfd",
             "-flto=auto",
@@ -6458,8 +6493,9 @@ fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Res
                 .success(),
             "create GCC LTO archive"
         );
-        gcc_lto_link_and_replay(
+        lto_link_and_replay(
             fixture,
+            gcc,
             &["-fuse-ld=bfd", "native-main.o", archive, "-o", executable],
             executable,
         )?;
@@ -6478,7 +6514,7 @@ fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Res
         "-o",
         "selected-assembler",
     ];
-    gcc_lto_link_and_replay(fixture, &args, "selected-assembler")?;
+    lto_link_and_replay(fixture, gcc, &args, "selected-assembler")?;
     fs::remove_file(cwd.join("selected-assembler"))?;
     fs::remove_file(cwd.join("helpers/as"))?;
     std::os::unix::fs::symlink("/usr/bin/false", cwd.join("helpers/as"))?;
@@ -6490,8 +6526,9 @@ fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Res
     assert!(!cwd.join("selected-assembler").exists());
 
     // Source-to-executable jobs generate the IR inside the action.
-    gcc_lto_link_and_replay(
+    lto_link_and_replay(
         fixture,
+        gcc,
         &[
             "-fuse-ld=bfd",
             "-O2",

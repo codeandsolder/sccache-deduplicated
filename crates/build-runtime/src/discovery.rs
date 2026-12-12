@@ -1443,14 +1443,47 @@ impl<'a> Tracees<'a> {
     ) -> Result<()> {
         self.monitor.check()?;
         let permit = receipt.path_permit()?;
-        let mut pending = runtime::pending(receipt, pid, number, args)?;
-        if receipt.release_for_blocking_open(pid, &mut pending)? {
+        if number == libc::SYS_exit_group.cast_unsigned() {
+            // A group exit never returns to userspace. Keep the same permit
+            // as pathname syscalls until the initiating task is reaped, so
+            // a sibling cannot lose an already executed syscall's exit stop.
+            self.runtime_queue.active = Some((pid, permit));
+            return self.resume_runtime_entry(pid, false);
+        }
+        let prepared = runtime::pending(receipt, pid, number, args).and_then(|mut pending| {
+            let blocking = receipt.release_for_blocking_open(pid, &mut pending)?;
+            Ok((pending, blocking))
+        });
+        let (pending, blocking) = match prepared {
+            Ok(prepared) => prepared,
+            Err(_) if ptrace::getevent(pid) == Err(Errno::ESRCH) => {
+                // The task died while still held at the entry stop, possibly
+                // while waiting for the pathname gate. There is no syscall
+                // outcome to observe: seccomp skips execution on fatal signal.
+                self.awaiting_exit.insert(pid);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if blocking {
             drop(permit);
         } else {
             self.runtime_queue.active = Some((pid, permit));
         }
         self.pending.insert(pid, pending);
-        self.resume(pid, None, true)
+        self.resume_runtime_entry(pid, true)
+    }
+
+    #[cfg(feature = "mapping")]
+    fn resume_runtime_entry(&mut self, pid: Pid, syscall: bool) -> Result<()> {
+        self.resume(pid, None, syscall)?;
+        if self.awaiting_exit.contains(&pid) {
+            // ESRCH at the initial seccomp resume is different from losing
+            // a syscall-exit stop. No tracee has executed this entry.
+            self.pending.remove(&pid);
+            self.runtime_queue.remove(pid);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "mapping")]
@@ -1647,6 +1680,14 @@ impl<'a> Tracees<'a> {
             "tracee {pid} reported exec after a failed resume"
         );
         if old != pid {
+            // The former leader may still own an admitted blocking open.
+            // Replacing its TID does not establish that syscall's outcome.
+            #[cfg(feature = "mapping")]
+            if observations.runtime.is_some()
+                && let Some(displaced) = self.pending.remove(&pid)
+            {
+                observations.interrupted(displaced);
+            }
             self.remove(old);
             self.remove(pid);
         }
@@ -2559,7 +2600,7 @@ fn trace(
     // lost nonleader-exec event may leave a formerly valid numeric TID
     // in the map; it is no longer a live process or cancellation target.
     for pid in std::mem::take(&mut tracees.live) {
-        tracees.remove(pid);
+        tracee_exited(pid, observations, tracees)?;
     }
     tracees.completed = true;
     Ok(status)
