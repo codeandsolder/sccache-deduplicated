@@ -2967,7 +2967,11 @@ fn result_epoch_retires_aliases_and_receipts_but_preserves_shared_cas() -> Resul
         &tree
     );
     let mut bytes = Vec::new();
-    store.open_blob(shared_ref.id)?.read_to_end(&mut bytes)?;
+    store
+        .lookup_tree(tree_id)?
+        .context("input tree removed")?
+        .open_blob(shared_ref.id)?
+        .read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"shared with a toolchain tree");
     // Republish using the retained bytes without restaging them.
     let fresh = action("fresh");
@@ -3022,7 +3026,7 @@ fn separate_index_survives_reopen_and_rejects_wrong_content_root() -> Result<()>
     let root = dir.path().join("content");
     let index = dir.path().join("metadata");
     let other_index = dir.path().join("other-index");
-    let store = NativeStore::open_inner(&root, &index, None)?;
+    let store = NativeStore::open_inner(&root, &index, None, crate::RESULT_EPOCH)?;
     let blob = store.stage(&b"quota-isolated index"[..])?;
     let manifest = result(blob.reference());
     let key = store
@@ -3033,11 +3037,19 @@ fn separate_index_survives_reopen_and_rejects_wrong_content_root() -> Result<()>
             ActionMode::Reuse,
         )?
         .action;
-    assert!(NativeStore::open_inner(&root, &other_index, None).is_err());
+    assert!(NativeStore::open_inner(&root, &other_index, None, crate::RESULT_EPOCH).is_err());
     drop(store);
-    assert!(NativeStore::open_inner(&dir.path().join("wrong-root"), &index, None).is_err());
+    assert!(
+        NativeStore::open_inner(
+            &dir.path().join("wrong-root"),
+            &index,
+            None,
+            crate::RESULT_EPOCH
+        )
+        .is_err()
+    );
     assert!(NativeStore::open(&root).is_err());
-    let store = NativeStore::open_inner(&root, &index, None)?;
+    let store = NativeStore::open_inner(&root, &index, None, crate::RESULT_EPOCH)?;
     assert_eq!(
         store.lookup(key)?.context("missing result")?.manifest(),
         &manifest
@@ -3092,9 +3104,9 @@ fn external_index_requires_explicit_offline_migration() -> Result<()> {
         )?
         .action;
     drop(store);
-    assert!(NativeStore::open_inner(&root, &index, None).is_err());
+    assert!(NativeStore::open_inner(&root, &index, None, crate::RESULT_EPOCH).is_err());
     fs::rename(root.join("index.redb"), index.join("index.redb"))?;
-    let store = NativeStore::open_inner(&root, &index, None)?;
+    let store = NativeStore::open_inner(&root, &index, None, crate::RESULT_EPOCH)?;
     assert_eq!(
         store
             .lookup(key)?

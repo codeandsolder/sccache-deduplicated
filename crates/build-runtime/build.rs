@@ -30,9 +30,9 @@ fn main() -> io::Result<()> {
     let generated = format!(
         "/// Durable action/result namespace generation, independent of CAS representation.\n\
          pub const RESULT_EPOCH: u64 = {epoch}u64;\n\
-         pub(super) const EXECUTION_SCHEMA: &str = \"{execution}\";\n\
-         pub(super) const COMPILER_SCHEMA: &str = \"{compiler}\";\n\
-         pub(super) const KEY_DOMAIN: &[u8] = b\"{domain}\\0\";\n"
+         pub const EXECUTION_SCHEMA: &str = \"{execution}\";\n\
+         pub const COMPILER_SCHEMA: &str = \"{compiler}\";\n\
+         pub const KEY_DOMAIN: &[u8] = b\"{domain}\\0\";\n"
     );
     let out = PathBuf::from(
         std::env::var_os("OUT_DIR")
