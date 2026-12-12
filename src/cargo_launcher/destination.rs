@@ -267,10 +267,10 @@ fn build_arguments(root: &Path, args: &mut Vec<OsString>) -> Result<(OsString, b
         args.push("--no-run".into());
     }
     args.insert(0, format!("+{}", selection.to_string_lossy()).into());
-    args.extend([
-        "--target-dir".into(),
-        root.join("target").into_os_string(),
-        "--config".into(),
+    let end = args.len();
+    super::runtime_profile::insert_config(
+        args,
+        end,
         format!(
             "build.build-dir={}",
             toml::Value::String(
@@ -281,6 +281,11 @@ fn build_arguments(root: &Path, args: &mut Vec<OsString>) -> Result<(OsString, b
             )
         )
         .into(),
+        super::runtime_profile::ConfigPriority::Override,
+    );
+    args.extend([
+        "--target-dir".into(),
+        root.join("target").into_os_string(),
         "--message-format=json-render-diagnostics".into(),
     ]);
     Ok((selection, test, cwd))
@@ -845,6 +850,52 @@ mod tests {
         assert!(test);
         assert!(args.contains(&OsString::from("--no-run")));
         assert!(args.contains(&OsString::from("/destination/target")));
+        Ok(())
+    }
+
+    #[test]
+    fn destination_preserves_effective_compiler_configuration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let pin: toml::Value = toml::from_str(include_str!("../../rust-toolchain.toml"))?;
+        let channel = pin["toolchain"]["channel"]
+            .as_str()
+            .context("missing toolchain")?;
+        let config_file = root.join("caller.toml");
+        fs::write(&config_file, "[build]\nrustflags=['--cfg=destination']\n")?;
+        let mut args = vec![
+            format!("+{channel}").into(),
+            "--config".into(),
+            config_file.into_os_string(),
+            "--config=build.build-dir='/caller'".into(),
+            "build".into(),
+        ];
+        build_arguments(&root, &mut args)?;
+        // Observe the actual Cargo configuration, without invoking a compiler.
+        let command = super::super::command_index(&args).context("missing build command")?;
+        // Remove the destination-only output selectors, retaining the CLI
+        // configuration on both sides of the command as Cargo sees it.
+        args.truncate(args.len() - 3);
+        args.splice(command..=command, ["config", "get"].map(OsString::from));
+        args.extend(["-Zunstable-options", "--format=json-value", "build"].map(OsString::from));
+        let output = cargo_command(args, None)?.current_dir(&root).output()?;
+        ensure!(
+            output.status.success(),
+            "Cargo config: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let config: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert!(
+            config["rustflags"]
+                .as_array()
+                .context("missing configured rustflags")?
+                .iter()
+                .any(|flag| flag == "--cfg=destination")
+        );
+        assert_eq!(
+            config["build-dir"],
+            root.join("build").to_str().context("build path")?
+        );
         Ok(())
     }
 

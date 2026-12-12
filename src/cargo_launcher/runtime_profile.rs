@@ -221,13 +221,15 @@ struct Selectors {
     no_run: bool,
     reused_binaries: Option<PathBuf>,
     cargo_metadata: Option<PathBuf>,
-    cli_config: bool,
+    outer_config: Vec<OsString>,
+    inner_config: Vec<OsString>,
     end: usize,
 }
 
 impl Selectors {
     fn scan(args: &[OsString]) -> Option<Self> {
         let mut selected = Self::default();
+        let command = command_index(args);
         let mut remaining = args.iter().enumerate().peekable();
         if remaining
             .peek()
@@ -273,8 +275,11 @@ impl Selectors {
                     SelectorValue::ReuseBuild => selected.reused_binaries = Some(value.into()),
                     SelectorValue::CargoMetadata => selected.cargo_metadata = Some(value.into()),
                     SelectorValue::Config => {
-                        selected.cli_config = true;
-                        push_selector(&mut selected.common, "--config", value, inline.is_some());
+                        if command.is_some_and(|command| index > command) {
+                            selected.inner_config.push(value.to_owned());
+                        } else {
+                            selected.outer_config.push(value.to_owned());
+                        }
                     }
                     SelectorValue::Unstable => {
                         push_selector(&mut selected.common, "-Z", value, inline.is_some());
@@ -295,7 +300,20 @@ impl Selectors {
         Some(selected)
     }
 
-    fn queries(&self) -> (Vec<OsString>, Vec<OsString>) {
+    fn cli_config(&self) -> bool {
+        !self.outer_config.is_empty() || !self.inner_config.is_empty()
+    }
+
+    fn config_values(&self, command: &OsStr) -> impl Iterator<Item = &OsString> {
+        let outer = if builtin_config_scope(command) && !self.inner_config.is_empty() {
+            &[][..]
+        } else {
+            &self.outer_config
+        };
+        outer.iter().chain(&self.inner_config)
+    }
+
+    fn queries(&self, command: &OsStr) -> (Vec<OsString>, Vec<OsString>) {
         let mut prefix = self.toolchain.iter().cloned().collect::<Vec<_>>();
         for directory in &self.directories {
             prefix.extend(["-C".into(), directory.clone()]);
@@ -305,12 +323,91 @@ impl Selectors {
             push_selector(&mut args, "--manifest-path", path.as_os_str(), true);
             args
         });
-        queries(prefix, &self.common, manifest)
+        let mut common = self.common.clone();
+        for value in self.config_values(command) {
+            common.extend(["--config".into(), value.clone()]);
+        }
+        queries(prefix, &common, manifest)
     }
 
     fn directory(&self) -> Result<PathBuf> {
         resolve_project_directory(&self.directories, self.manifest.as_deref())
     }
+}
+
+// Clap's global `--config` is an append option within one command scope,
+// but the subcommand's values replace the entire outer list when present.
+// External subcommands own the forwarding grammar of their own options.
+fn builtin_config_scope(command: &OsStr) -> bool {
+    matches!(
+        command.to_str(),
+        Some(
+            "build"
+                | "b"
+                | "check"
+                | "c"
+                | "test"
+                | "t"
+                | "bench"
+                | "doc"
+                | "rustdoc"
+                | "rustc"
+                | "fix"
+                | "clean"
+                | "metadata"
+                | "run"
+                | "r"
+                | "config"
+        )
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfigPriority {
+    Default,
+    Override,
+}
+
+/// Insert a launcher configuration in Cargo's effective option scope.
+/// Defaults precede caller values; mandatory output selections follow them.
+pub(super) fn insert_config(
+    args: &mut Vec<OsString>,
+    end: usize,
+    config: OsString,
+    priority: ConfigPriority,
+) {
+    let default = priority == ConfigPriority::Default;
+    let command = command_index(args);
+    let mut index = if default { 0 } else { end };
+    if let Some(command) = command.filter(|&command| builtin_config_scope(&args[command]))
+        && let Some(selected) = Selectors::scan(&args[..end])
+    {
+        if !selected.inner_config.is_empty() {
+            if default {
+                index = command + 1;
+            }
+        } else if !default && !selected.outer_config.is_empty() {
+            index = command;
+        }
+    }
+    if default
+        && index == 0
+        && args
+            .first()
+            .is_some_and(|arg| arg.as_bytes().starts_with(b"+"))
+    {
+        index = 1;
+    }
+    args.splice(index..index, ["--config".into(), config]);
+}
+
+pub(super) fn config_argument_end(args: &[OsString]) -> Result<usize> {
+    if let Some(command) = command_index(args)
+        && matches!(args[command].to_str(), Some("run" | "r"))
+    {
+        return run::argument_end(args, command);
+    }
+    Ok(Selectors::scan(args).map_or(args.len(), |selected| selected.end))
 }
 
 pub(super) struct DirectoryQueries {
@@ -394,13 +491,14 @@ pub(super) fn directory_queries(args: &[OsString]) -> Result<Option<DirectoryQue
         }
         _ => return Ok(None),
     }
-    let (metadata, config) = selected.queries();
+    let (metadata, config) = selected.queries(&args[command]);
+    let cli_config = selected.cli_config();
     Ok(Some(DirectoryQueries {
         metadata,
         config,
         target_dir: selected.target_dir,
         end: selected.end,
-        cli_config: selected.cli_config,
+        cli_config,
         dry_run: selected.inspection == Inspection::DryRun,
     }))
 }
@@ -487,13 +585,14 @@ impl ExecutionTarget {
 }
 
 fn discovery_args(args: &[OsString]) -> Option<Discovery> {
-    let command = args.get(command_index(args)?)?.to_str()?;
+    let command = args.get(command_index(args)?)?;
+    let name = command.to_str()?;
     let selected = Selectors::scan(args)?;
     if selected.inspection == Inspection::Informational {
         return None;
     }
     if !matches!(
-        command,
+        name,
         "build"
             | "b"
             | "check"
@@ -514,7 +613,7 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
         .cloned()
         .collect();
     graph.extend(["-Zunstable-options".into(), "--unit-graph".into()]);
-    let (metadata, config) = selected.queries();
+    let (metadata, config) = selected.queries(command);
     Some(Discovery {
         graph,
         metadata,
@@ -714,6 +813,65 @@ pub(super) fn run(args: &[OsString]) -> Result<i32> {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn launcher_config_preserves_stock_cargo_option_scopes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let external = root.join("explicit config.toml");
+        fs::write(&external, "[build]\nrustflags=['--cfg=file']\n")?;
+        let query = |args: Vec<OsString>| -> Result<serde_json::Value> {
+            let mut command = cargo_command(args, None)?;
+            let output = command.current_dir(&root).output()?;
+            ensure!(
+                output.status.success(),
+                "Cargo config: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(serde_json::from_slice(&output.stdout)?)
+        };
+        for (outer, inner) in [(true, false), (false, true), (true, true), (false, false)] {
+            let mut args = vec![test_support::repository_toolchain()?];
+            if outer {
+                args.extend([
+                    "--config".into(),
+                    external.clone().into_os_string(),
+                    "--config=build.rustflags=['--cfg=outer']".into(),
+                ]);
+            }
+            args.push("config".into());
+            if inner {
+                args.extend([
+                    "--config".into(),
+                    "build.rustflags=['--cfg=inner']".into(),
+                    "--config=target.'cfg(unix)'.rustflags=['--cfg=target']".into(),
+                ]);
+            }
+            args.extend(["get", "-Zunstable-options", "--format=json-value"].map(OsString::from));
+            let original = query(args.clone())?;
+            for priority in [ConfigPriority::Default, ConfigPriority::Override] {
+                let mut adjusted = args.clone();
+                let end = adjusted.len();
+                insert_config(
+                    &mut adjusted,
+                    end,
+                    "build.build-dir='/managed'".into(),
+                    priority,
+                );
+                let actual = query(adjusted)?;
+                assert_eq!(actual["build"]["rustflags"], original["build"]["rustflags"]);
+                assert_eq!(actual["target"], original["target"]);
+                assert_eq!(actual["build"]["build-dir"], "/managed");
+            }
+            // Graph/profile queries relocate selectors to one command scope.
+            let selected = Selectors::scan(&args).context("config selectors")?;
+            let (_, config) = selected.queries(OsStr::new("config"));
+            let actual = query(config)?;
+            assert_eq!(actual["build"]["rustflags"], original["build"]["rustflags"]);
+            assert_eq!(actual["target"], original["target"]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn exact_graph_excludes_inactive_dependencies() -> Result<()> {

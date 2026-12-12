@@ -66,6 +66,8 @@ fn main() {
         assert!(!Path::new("/dev/dri").is_dir() || std::fs::read_dir("/dev/dri").unwrap()
             .all(|entry| !entry.unwrap().file_name().to_string_lossy().starts_with("renderD")));
         println!("software-only host");
+    } else if args.first().is_some_and(|arg| arg == "flags") {
+        println!("explicit flag: {}", cfg!(destination_explicit_flag));
     } else if args.first().is_some_and(|arg| arg == "exit") {
         println!("stdout: {}", args[1]);
         eprintln!("stderr: {}", args[2]);
@@ -134,11 +136,15 @@ run_bundle="$scratch/native run bundle"
     cd "$scratch"
     "$here/run" --image "$image" --project-dir "$project" --host-toolchain \
         --destination-artifacts "$run_bundle" --offline --report-actions -- \
-        cargo "+$toolchain" -Zunstable-options -C "$project" --color never b --locked --bin destination-probe
+        cargo "+$toolchain" -Zunstable-options -C "$project" --color never \
+        --config 'build.rustflags=["--cfg=destination_explicit_flag","--check-cfg=cfg(destination_explicit_flag)"]' \
+        b --locked --bin destination-probe
 ) > "$root/materialize-run.log" 2>&1
 run_index=$(sccache --cargo-destination-list "$run_bundle" | jq -er '.artifacts | to_entries | map(select(.value.name == "destination-probe" and (.value.test | not))) | if length == 1 then .[0].key else error("missing run executable") end')
 sccache --cargo-destination-exec "$run_bundle" "$run_index" "${mode[@]}" -- "run argument" > "$root/native-run.log" 2>&1
 rg -Fxq 'child: run argument' "$root/native-run.log"
+sccache --cargo-destination-exec "$run_bundle" "$run_index" "${mode[@]}" -- flags > "$root/native-flags.log" 2>&1
+rg -Fxq 'explicit flag: true' "$root/native-flags.log"
 rc=0
 sccache --cargo-destination-exec "$run_bundle" "$run_index" "${mode[@]}" -- exit "stdout" "stderr" > "$root/default-cwd.log" 2>&1 || rc=$?
 [[ $rc == 37 ]]

@@ -355,7 +355,11 @@ impl Drop for ProcessLease {
 
 impl ScratchLease {
     #[cfg(any(feature = "dist-client", test))]
-    fn configure_build_directory(&self, command: &mut Command) -> Result<()> {
+    fn configure_build_directory(
+        &self,
+        command: &mut Command,
+        args: &mut Vec<OsString>,
+    ) -> Result<()> {
         let intermediates = self.process.path.join("intermediates");
         match self.layout {
             ScratchLayout::Unique => {
@@ -377,10 +381,13 @@ impl ScratchLease {
                 let primary = primary
                     .to_str()
                     .context("non-Unicode primary Cargo directory")?;
-                command.arg("--config").arg(format!(
-                    "build.build-dir={}",
-                    toml::Value::String(primary.into())
-                ));
+                let end = runtime_profile::config_argument_end(args)?;
+                runtime_profile::insert_config(
+                    args,
+                    end,
+                    format!("build.build-dir={}", toml::Value::String(primary.into())).into(),
+                    runtime_profile::ConfigPriority::Default,
+                );
             }
         }
         Ok(())
@@ -453,7 +460,7 @@ fn cargo_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Res
     command.arg("run").arg(toolchain).arg(path);
     #[cfg(any(feature = "dist-client", test))]
     if let Some(scratch) = scratch {
-        scratch.configure_build_directory(&mut command)?;
+        scratch.configure_build_directory(&mut command, &mut args)?;
     }
     #[cfg(not(any(feature = "dist-client", test)))]
     let _ = scratch;
@@ -836,7 +843,8 @@ mod tests {
         assert_eq!(a.process.path.file_name(), Some(OsStr::new(PRIMARY_LEASE)));
         assert!(ScratchLease::create(first.path(), ScratchLayout::RuntimePrimary).is_err());
         let mut command = Command::new("cargo");
-        a.configure_build_directory(&mut command)?;
+        let mut args = Vec::new();
+        a.configure_build_directory(&mut command, &mut args)?;
         assert_eq!(
             command.get_envs().find_map(|(name, value)| {
                 (name == "CARGO_BUILD_BUILD_DIR").then_some(value).flatten()
@@ -859,16 +867,14 @@ mod tests {
                     .into()
             )
         );
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            [OsStr::new("--config"), OsStr::new(&config)]
-        );
+        assert_eq!(args, [OsString::from("--config"), OsString::from(config)]);
         // An independent launcher remains unique even while the primary
         // lease is live. It must not inherit the primary CLI override.
         let nested = ScratchLease::create(first.path(), ScratchLayout::Unique)?;
         let mut command = Command::new("cargo");
-        nested.configure_build_directory(&mut command)?;
-        assert_eq!(command.get_args().count(), 0);
+        let mut args = Vec::new();
+        nested.configure_build_directory(&mut command, &mut args)?;
+        assert!(args.is_empty());
         assert_eq!(
             command.get_envs().find_map(|(name, value)| {
                 (name == "CARGO_BUILD_BUILD_DIR").then_some(value).flatten()
@@ -1030,7 +1036,7 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "read value"]);
         command.stdin(std::process::Stdio::piped());
-        scratch.configure_build_directory(&mut command)?;
+        scratch.configure_build_directory(&mut command, &mut Vec::new())?;
         let mut child = scratch.spawn(command)?;
         drop(scratch);
         assert!(path.exists());
