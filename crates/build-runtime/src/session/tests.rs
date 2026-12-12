@@ -285,13 +285,17 @@ fn test_package_policy() -> Result<crate::PackagePolicy> {
 }
 
 fn service(dir: &std::path::Path) -> Result<TestService> {
+    service_with_owner_budget(dir, 1024 * 1024)
+}
+
+fn service_with_owner_budget(dir: &std::path::Path, budget: usize) -> Result<TestService> {
     let catalog_directory = dir.join("catalog");
     let directory = tempfile::tempdir()?;
     let worker = NativeStore::open(&directory.path().join("worker"))?;
     let ingress = ingress_service(worker.clone())?;
     let transport = Arc::new(TestWorker {
         peer: test_peer(1),
-        leases: crate::OwnerLeases::new(worker.clone(), Duration::from_secs(60), 1024 * 1024)?
+        leases: crate::OwnerLeases::new(worker.clone(), Duration::from_secs(60), budget)?
             .with_package_policy(Some(test_package_policy()?)),
         ingress: Arc::clone(&ingress),
         store: worker.clone(),
@@ -2959,6 +2963,85 @@ fn build_package_retention_pins_verified_index_independently_of_action_slots() -
     assert!(!run(service.retain_package(later, package, owner))?);
     service.close_retention(later, owner)?;
     drop(service);
+    Ok(())
+}
+
+#[test]
+fn retention_recovers_after_worker_owner_capacity_is_released() -> Result<()> {
+    use crate::wire::{OwnerLeaseReply, OwnerLeaseRequest, OwnerObject};
+
+    let dir = tempfile::tempdir()?;
+    let service = service_with_owner_budget(dir.path(), 4096)?;
+    let owner = test_peer(1);
+    let worker = Publisher::Worker {
+        peer: owner,
+        job: 42,
+    };
+    let group = service.open_retention(owner)?;
+    let result = manifest(b"immutable result");
+    let blob = result.outputs["obj"].test_file_blob();
+    let id = result.id()?;
+    let NativeAdmission::Compile { ticket } = service.admit_as(
+        owner,
+        None,
+        request()?,
+        worker,
+        ActionMode::Refresh,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected compilation");
+    };
+    service.begin(ticket, worker, result.clone())?;
+    service.publish_worker(ticket, &result, &[(blob, b"immutable result")])?;
+    service.commit(ticket, worker)?;
+
+    // A competing independent owner occupies the remaining worker budget.
+    let competing = Ticket(rand::random());
+    assert!(matches!(
+        service
+            .transport
+            .leases
+            .handle(OwnerLeaseRequest::Acquire {
+                group: competing,
+                create: true,
+                object: OwnerObject::Result {
+                    id,
+                    manifest: Arc::new(result.clone())
+                },
+            })?,
+        OwnerLeaseReply::Acquired(_)
+    ));
+    let error = service
+        .retain_result(group, ticket, id, owner)
+        .expect_err("capacity pressure");
+    assert!(error.is::<NativeServiceBusy>(), "{error:#}");
+    assert!(error.is::<crate::OwnerLeaseError>());
+    assert!(service.retained_sources(group, owner, &[blob]).is_err());
+    assert_eq!(service.status(ticket)?, NativeStatus::Ready(result));
+
+    assert_eq!(
+        service
+            .transport
+            .leases
+            .handle(OwnerLeaseRequest::Release { group: competing })?,
+        OwnerLeaseReply::Released
+    );
+    service.retain_result(group, ticket, id, owner)?;
+    service.close(ticket, Publisher::Client)?;
+    assert_eq!(
+        service.retained_sources(group, owner, &[blob])?,
+        vec![owner]
+    );
+    let (file, encoding) = service
+        .worker
+        .open_available_physical(blob)?
+        .context("retained result missing")?;
+    let mut reader = crate::BlobReader::open(file, encoding)?;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"immutable result");
+    service.close_retention(group, owner)?;
     Ok(())
 }
 
