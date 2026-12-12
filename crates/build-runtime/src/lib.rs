@@ -87,6 +87,8 @@ pub use plan::{
 };
 mod blob_digest;
 mod identity;
+/// Durable action/result namespace generation, independent of CAS representation.
+pub const RESULT_EPOCH: u64 = include!(concat!(env!("OUT_DIR"), "/result-epoch.rs"));
 pub use blob_digest::copy_verified;
 mod incremental;
 pub use incremental::{

@@ -52,6 +52,33 @@ reject "$metadata" validate-source "$root/bad"
 cp "$root/base" "$root/bad"
 printf 'rollout_epoch=25\n' >> "$root/bad"
 reject "$metadata" validate-source "$root/bad"
+# Result identity retirement has its own generation and requires a host
+# coordination declaration, but not a CAS replacement or wire change.
+cp "$root/base" "$root/result"
+printf 'result_epoch=1\n' >> "$root/result"
+reject "$metadata" source-transition "$root/base" "$root/result"
+sed -i 's/^migration_requirements=legacy-25$/migration_requirements=legacy-25,host-result-epoch-one/' "$root/result"
+"$metadata" source-transition "$root/base" "$root/result"
+"$metadata" source-transition "$root/result" "$root/result"
+cp "$root/result" "$root/result-two"
+sed -i 's/result_epoch=1/result_epoch=2/' "$root/result-two"
+reject "$metadata" source-transition "$root/result" "$root/result-two"
+sed -i 's/host-result-epoch-one$/host-result-epoch-one,host-result-epoch-two/' "$root/result-two"
+"$metadata" source-transition "$root/result" "$root/result-two"
+reject "$metadata" source-transition "$root/result-two" "$root/result"
+cp "$root/result-two" "$root/bad"
+sed -i 's/result_epoch=2/result_epoch=1/' "$root/bad"
+reject "$metadata" source-transition "$root/result" "$root/bad"
+cp "$root/result" "$root/bad"
+printf 'result_epoch=2\n' >> "$root/bad"
+reject "$metadata" validate-source "$root/bad"
+receipt "$root/base" 22 7
+reject transition "$root/result" ''
+[[ $(transition "$root/result" 22:22) == '7 8 22:17:legacy-25 22:17:legacy-25,host-result-epoch-one' ]]
+receipt "$root/result" 22 8
+reject transition "$root/result-two" ''
+[[ $(transition "$root/result-two" 22:22) == '8 9 22:17:legacy-25,host-result-epoch-one 22:17:legacy-25,host-result-epoch-one,host-result-epoch-two' ]]
+reject transition "$root/base" 22:22
 # Multiple source requirements consume exactly one deployment generation.
 receipt "$root/base" 22 7
 cp "$root/receipt.json" "$root/preimage"

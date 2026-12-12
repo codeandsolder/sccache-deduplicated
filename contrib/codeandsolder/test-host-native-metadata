@@ -21,6 +21,7 @@ dashboard_generation=sccache-dashboard-generation-v1:000000000000000000000000000
 dist_protocol=3
 migration_requirements=legacy-4
 cache_epoch=2
+result_epoch=1
 tls_backend=boringssl-static
 capabilities=peer,dashboard-embedded-v1,direct-metrics
 EOF

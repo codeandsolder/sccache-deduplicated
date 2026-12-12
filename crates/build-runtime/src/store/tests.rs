@@ -2895,6 +2895,92 @@ fn epoch_change_clears_live_cache_evicted_receipts_and_duplicate_counters() -> R
 }
 
 #[test]
+fn result_epoch_retires_aliases_and_receipts_but_preserves_shared_cas() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("content");
+    let index = dir.path().join("index");
+    let policy = SpacePolicy {
+        min_available_bytes: 1,
+        target_available_bytes: 1,
+        max_resident_bytes: Some(1 << 20),
+        target_resident_bytes: Some(1 << 20),
+        max_evictions_per_pass: 8,
+        gc_batch: 16,
+    };
+    let open = |epoch| NativeStore::open_inner(&root, &index, Some((policy, 18)), epoch);
+    let store = open(1)?;
+    store.enable_result_history(4096)?;
+    let shared = store.stage(&b"shared with a toolchain tree"[..])?;
+    let shared_ref = shared.reference();
+    let shared_path = store.inner.encoded_blob_path(shared_ref.id);
+    let tree = NativeStore::blob_retention_manifest(shared_ref)?;
+    let tree_id = store.publish_tree(&tree, vec![shared])?;
+    let a = action("a");
+    let alias = action("alias");
+    let exclusive = action("exclusive");
+    let shared_result = result(shared_ref);
+    store.publish(&a, &shared_result, vec![], ActionMode::Reuse)?;
+    store.publish(&alias, &shared_result, vec![], ActionMode::Reuse)?;
+    store.evict(alias.key()?)?;
+    let output = store.stage(&b"only an obsolete result owns this"[..])?;
+    let output_path = store.inner.encoded_blob_path(output.reference().id);
+    let output_manifest = result(output.reference());
+    store.publish(
+        &exclusive,
+        &output_manifest,
+        vec![output],
+        ActionMode::Reuse,
+    )?;
+    assert!(store.lookup(a.key()?)?.is_some());
+    assert!(store.result_receipt(alias.key()?)?.is_some());
+    assert!(store.lookup(exclusive.key()?)?.is_some());
+    assert_eq!(store.duplicate_misses()?.total.new_keys, 3);
+    assert!(open(2).is_err(), "live store must exclude epoch migration");
+    drop(store);
+
+    let store = open(1)?;
+    assert!(store.lookup(a.key()?)?.is_some());
+    assert!(store.result_receipt(alias.key()?)?.is_some());
+    drop(store);
+
+    let store = open(2)?;
+    assert!(store.lookup(a.key()?)?.is_none());
+    assert!(store.result_receipt(alias.key()?)?.is_none());
+    assert!(store.result_receipt(exclusive.key()?)?.is_none());
+    assert_eq!(
+        store.duplicate_misses()?,
+        crate::analytics::DuplicateMisses::default()
+    );
+    let stats = store.stats()?;
+    assert_eq!(
+        (stats.actions, stats.results, stats.trees, stats.blobs),
+        (0, 0, 1, 1)
+    );
+    assert_eq!(stats.logical_bytes, shared_ref.size);
+    assert!(shared_path.exists());
+    assert!(!output_path.exists());
+    assert_eq!(
+        store
+            .lookup_tree(tree_id)?
+            .context("input tree removed")?
+            .manifest(),
+        &tree
+    );
+    let mut bytes = Vec::new();
+    store.open_blob(shared_ref.id)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"shared with a toolchain tree");
+    // Republish using the retained bytes without restaging them.
+    let fresh = action("fresh");
+    store.publish(&fresh, &shared_result, vec![], ActionMode::Reuse)?;
+    drop(store);
+    let store = open(2)?;
+    assert!(store.lookup(fresh.key()?)?.is_some());
+    assert_eq!(store.duplicate_misses()?.total.new_keys, 1);
+    assert!(store.lookup_tree(tree_id)?.is_some());
+    Ok(())
+}
+
+#[test]
 fn unmanaged_store_rejects_previous_codec_and_reopens_current_metadata() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("content");

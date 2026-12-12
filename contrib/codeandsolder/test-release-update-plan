@@ -226,6 +226,7 @@ protocol="$(dirname -- "$updater")/release-protocol.env"
 rg -xq 'dist_protocol=[1-9][0-9]*' "$protocol"
 "$(dirname -- "$updater")/host-native-metadata" source-contract "$(dirname -- "$protocol")" >/dev/null
 rg -xq 'cache_epoch=[1-9][0-9]*' "$protocol"
+rg -xq 'result_epoch=[1-9][0-9]*' "$protocol"
 rg -Fxq 'glibc_abi_max=2.39' "$protocol"
 # Development pushes still run CI, but only an explicit operator action may
 # publish a new fleet release. A manual run must recheck all exact-main push gates.

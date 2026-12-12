@@ -107,24 +107,40 @@ text-digest grammar (C 21, Rust 29). No old-key lookup or alternate encoding
 is supported. A coordinated rollout is necessary for consistent action
 identity; raw CAS blob identity and representation are unchanged.
 
-## Persistent cache epoch and rollout lifetime
+## Persistent cache, result identity, and rollout epochs
 
-The scheduler metadata catalog and independent peer CAS stores use the cache
-epoch compiled from the release manifest. This is independent of the rollout
-epoch, which gates coordinated upgrades of wire-incompatible releases. A
-wire-only upgrade does not invalidate stored content. The same cache epoch preserves scheduler
-action receipts and statistics, and peer blobs and tree/package indexes.
-Any different epoch (including a downgrade), or an existing unmarked store,
-invalidates the entire cache index in a durable transaction under the exclusive
-store lock. Startup completes orphan blob removal before accepting requests.
+Three independent release identities govern durable state:
+
+- `cache_epoch` describes physical CAS and persistent index compatibility.
+  A different value (including a downgrade), or unmarked physical store,
+  clears the entire cache index in a durable transaction under the exclusive
+  store lock. Startup completes orphan blob removal before accepting requests.
+- `result_epoch` describes action/result lookup compatibility. A change retires
+  scheduler receipts, worker result aliases and manifests, evicted receipts,
+  and duplicate-result statistics. The worker releases exactly the retired
+  result roots through the existing CAS reverse-reference accounting. Input
+  trees, toolchain/package indexes, incremental seed trees and all blobs still
+  owned by those roots survive. Blobs owned only by retired results are removed
+  by normal startup recovery. The result epoch and reference removal commit in
+  the same database transaction. A restart in the same epoch retains new
+  results. There is no old-key lookup. When adopting the first versioned epoch,
+  previously unversioned receipts cannot be classified reliably, so all of them
+  are retired, even if some were recently produced with the new key scheme.
+- The deployment rollout epoch gates coordinated activation. Advance the
+  result epoch and add an immutable `host-result-*` migration declaration
+  when changing the global result identity contract; this requires the same
+  all-origin stop and start barrier as wire changes. A same-wire transition
+  is sufficient when the wire identity and physical cache epoch are unchanged.
+  Physical cache replacement requires its own separate approval.
+
 Interrupted cleanup resumes on the next open. The root binding is retained;
 an index associated with a different content directory is rejected rather
-than cleared. Cache epoch transitions require a coordinated fleet restart. The independent
-metadata encoding revision is checked even when an unmanaged store is opened
-or a caller supplies its own cache epoch. Offline index audits refuse
-an unmarked or incompatible metadata encoding without modifying the index.
-For rollback or historical analysis, retain a consistent offline snapshot
-before the first start of the new cache generation.
+than cleared. The independent metadata encoding revision is checked even when
+an unmanaged store is opened or a caller supplies its own cache epoch. Offline
+index audits refuse incompatible metadata encoding without modifying the index.
+For historical analysis, retain a consistent offline snapshot before the first
+start of a new epoch. An aborted release can lose obsolete result mappings, but
+not still-referenced immutable content.
 
 Typed metadata uses postcard's compact, little-endian/varint Serde format.
 The shared codec checks exact frame size, bounds collection traversal,
