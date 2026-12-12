@@ -1172,7 +1172,7 @@ dependencies = [
 [[package]]
 name = "fuser"
 version = "0.19.0"
-source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Ffuser-nix#3d926798193136bc111ddcaab7defd830cb0fde6"
+source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Ffuser-nix#da4c375b939544790bc3d9766430312d9ddc0660"
 dependencies = [
  "bitflags",
  "libc",

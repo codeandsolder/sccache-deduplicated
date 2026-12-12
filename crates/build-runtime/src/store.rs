@@ -162,16 +162,14 @@ fn detach_orphan_fuse_mounts(directory: &Path) -> Result<()> {
     }
     stale.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     for mountpoint in stale {
-        let output = Command::new("fusermount3")
-            .args(["-u", "-z"])
-            .arg(&mountpoint)
-            .output()
-            .with_context(|| {
-                format!(
-                    "invoke fusermount3 to release orphaned native CAS mount {}",
-                    mountpoint.display()
-                )
-            })?;
+        let mut command = Command::new("fusermount3");
+        command.args(["-u", "-z"]).arg(&mountpoint);
+        let output = crate::process_spawn::output(command).with_context(|| {
+            format!(
+                "invoke fusermount3 to release orphaned native CAS mount {}",
+                mountpoint.display()
+            )
+        })?;
         ensure!(
             output.status.success(),
             "could not unmount abandoned native CAS FUSE view {}: {}",
