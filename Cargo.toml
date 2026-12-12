@@ -243,4 +243,4 @@ unnecessary_semicolon = "warn"
 [patch.crates-io]
 zlib-rs = { git = "https://github.com/codeandsolder/zlib-rs-fast", rev = "98f76b3a242099f2229b048360eeb4707246a68f" }
 opentelemetry-proto = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/otlp-wire" }
-fuser = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/fuser-nix" }
+fuser = { git = "https://github.com/codeandsolder/cargo-patches.git", rev = "bf0f12d2e34aa004f285d84df48d312001765d5c" }
