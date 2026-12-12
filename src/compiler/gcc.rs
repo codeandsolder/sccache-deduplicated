@@ -1342,6 +1342,7 @@ where
             arguments.extend(["--".into(), input]);
         }
         Some(crate::compiler::NativeCommand {
+            argv0: super::invocation_argv0(executable.as_os_str()),
             executable: path_transformer.as_dist(executable)?,
             arguments,
             env_vars: dist::osstring_tuples_to_strings(env_vars)?,

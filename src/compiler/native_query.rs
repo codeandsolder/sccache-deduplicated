@@ -46,7 +46,7 @@ pub(super) fn run_sync(
             ));
         }
     }
-    let mut command = Command::new(executable);
+    let mut command = crate::compiler::process_command(executable);
     command
         .current_dir(cwd)
         .env_clear()

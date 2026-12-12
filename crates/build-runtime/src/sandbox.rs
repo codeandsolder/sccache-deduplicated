@@ -408,6 +408,9 @@ fn append_sandbox_arguments(
     for (name, value) in &invocation.environment {
         command.arg("--setenv").arg(name).arg(value);
     }
+    if let Some(argv0) = &invocation.argv0 {
+        command.arg("--argv0").arg(argv0);
+    }
     command
         .arg("--")
         .arg(&invocation.executable)
@@ -494,6 +497,7 @@ fn canonical_source(source: &Path) -> Result<PathBuf> {
 pub struct SandboxInvocation {
     umask: u32,
     executable: OsString,
+    argv0: Option<OsString>,
     arguments: Vec<OsString>,
     cwd: SandboxPath,
     environment: BTreeMap<OsString, OsString>,
@@ -529,10 +533,21 @@ impl SandboxInvocation {
         Ok(Self {
             umask,
             executable,
+            argv0: None,
             arguments,
             cwd: SandboxPath::new(cwd)?,
             environment: explicit,
         })
+    }
+
+    /// Set an explicit argv[0], including non-UTF-8 or empty names.
+    ///
+    /// # Errors
+    /// Returns an error if the process name contains NUL.
+    pub fn with_argv0(mut self, argv0: Option<OsString>) -> Result<Self> {
+        validate_arguments(argv0.iter().map(|name| name.as_bytes()))?;
+        self.argv0 = argv0;
+        Ok(self)
     }
 
     /// Construct the actual invocation from the portable action declaration.
@@ -544,6 +559,10 @@ impl SandboxInvocation {
         Ok(Self {
             umask: spec.umask,
             executable: OsStr::from_bytes(spec.executable.as_bytes()).to_os_string(),
+            argv0: spec
+                .argv0
+                .as_ref()
+                .map(|name| OsStr::from_bytes(name).to_os_string()),
             arguments: spec
                 .arguments
                 .iter()
@@ -569,6 +588,7 @@ impl SandboxInvocation {
     /// Returns an error for invalid or unencodable process inputs.
     pub fn input_components(&self) -> Result<BTreeMap<String, ContentId>> {
         CommandSpec {
+            argv0: self.argv0.as_ref().map(|name| name.as_bytes().to_vec()),
             umask: self.umask,
             stdin: None,
             executable: BuildPath::new(self.executable.as_bytes().to_vec())?,

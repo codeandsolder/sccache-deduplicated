@@ -11692,6 +11692,7 @@ fn assembler_fixture_spec(
         )?,
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            argv0: None,
             umask: 0o022,
             stdin: None,
             executable: BuildPath::new(b"/usr/bin/as".to_vec())?,
@@ -13513,6 +13514,7 @@ fn exact_script_spec(
 ) -> Result<ExecutionSpec> {
     let mut spec = assembler_fixture_spec(root, source)?;
     spec.command = CommandSpec {
+        argv0: None,
         umask: 0o027,
         stdin: None,
         executable: BuildPath::new(b"/usr/bin/sh".to_vec())?,

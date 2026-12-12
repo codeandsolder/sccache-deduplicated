@@ -165,7 +165,7 @@ pub struct TestAttempt {
 /// #     platform: ContentId::of(b"example-runtime-v1"),
 /// #     root: ExecutionRoot::resolve(TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [source_id]),
 /// #         &BTreeMap::from([(source_id, &source)]))?, mounts: BTreeMap::new(),
-/// #     command: CommandSpec { umask: 0o022, stdin: None,
+/// #     command: CommandSpec { argv0: None, umask: 0o022, stdin: None,
 /// #         executable: BuildPath::new(b"/test".to_vec())?, arguments: vec![],
 /// #         cwd: BuildPath::new(b"/".to_vec())?, environment: BTreeMap::new() },
 /// #     outputs: BTreeMap::new(),

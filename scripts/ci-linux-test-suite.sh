@@ -86,6 +86,7 @@ case "$tier" in
       intermediate_fs::tests::mounted_spool_eviction_preserves_live_mmap_after_file_close
       sandbox::tests::discovery_executes_without_procfs_and_denies_nested_namespaces
       sandbox::tests::executes_isolated_process_with_readonly_inputs_and_private_outputs
+      sandbox::tests::executes_explicit_process_name_without_changing_executable
       sandbox::tests::observes_worker_namespace_lookup_outcomes_and_directory_entries
     )
     printf -v smoke_filter 'test(=%s) | ' "${smoke_cases[@]}"

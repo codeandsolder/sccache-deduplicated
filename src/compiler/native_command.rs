@@ -8,6 +8,7 @@ use std::fmt;
 /// this command or its execution identity.
 pub struct NativeCommand {
     pub executable: String,
+    pub argv0: Option<std::ffi::OsString>,
     pub arguments: Vec<String>,
     pub env_vars: Vec<(String, String)>,
     pub cwd: String,
@@ -56,7 +57,9 @@ impl NativeCommand {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub(super) fn into_spec(self) -> Result<crate::build_runtime::CommandSpec> {
         use crate::build_runtime::{BuildPath, CommandSpec};
+        use std::os::unix::ffi::OsStringExt as _;
         Ok(CommandSpec {
+            argv0: self.argv0.map(std::ffi::OsString::into_vec),
             umask: 0o022,
             stdin: None,
             executable: BuildPath::new(self.executable.into_bytes())?,
@@ -77,6 +80,7 @@ mod tests {
     #[test]
     fn compile_command_debug_redacts_arguments_and_environment_values() {
         let command = NativeCommand {
+            argv0: None,
             executable: "rustc".to_owned(),
             arguments: vec!["--cfg=api_key=argument-secret".to_owned()],
             env_vars: vec![("PRIVATE_TOKEN".to_owned(), "environment-secret".to_owned())],
@@ -96,6 +100,7 @@ mod tests {
     #[test]
     fn observed_environment_must_survive_native_planning() -> Result<()> {
         let mut command = NativeCommand {
+            argv0: None,
             executable: "/automatic/rustc".into(),
             arguments: vec![],
             env_vars: vec![
@@ -136,6 +141,7 @@ mod tests {
     #[test]
     fn native_command_has_a_single_worker_permission_and_environment_contract() -> Result<()> {
         let spec = NativeCommand {
+            argv0: None,
             executable: "/tool/rustc".into(),
             arguments: vec!["input.rs".into()],
             env_vars: vec![

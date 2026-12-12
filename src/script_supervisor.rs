@@ -308,6 +308,7 @@ mod tests {
     #[test]
     fn producer_seals_exact_command_without_helper_environment() -> Result<()> {
         let spec = CommandSpec {
+            argv0: None,
             umask: 0o027,
             executable: BuildPath::new(b"/bin/sh".to_vec())?,
             stdin: None,

@@ -41,6 +41,7 @@ fn case(name: &str) -> Result<TestCase> {
             },
             mounts: BTreeMap::new(),
             command: CommandSpec {
+                argv0: None,
                 umask: 0o022,
                 stdin: None,
                 executable: BuildPath::new(b"/test/harness".to_vec())?,

@@ -87,6 +87,8 @@ pub fn validate_umask(umask: u32) -> Result<()> {
 pub struct CommandSpec {
     pub umask: u32,
     pub executable: BuildPath,
+    /// Explicit process name, independently of the executable coordinate.
+    pub argv0: Option<Vec<u8>>,
     pub stdin: Option<CommandInput>,
     pub arguments: Vec<Vec<u8>>,
     pub cwd: BuildPath,
@@ -103,7 +105,7 @@ impl CommandSpec {
         self.executable.validate()?;
         self.cwd.validate()?;
         ensure!(self.executable.0 != b"/", "root is not an executable");
-        validate_arguments(self.arguments.iter().map(Vec::as_slice))?;
+        validate_arguments(self.argv0.iter().chain(&self.arguments).map(Vec::as_slice))?;
         for (name, value) in &self.environment {
             validate_environment_entry(name, value)?;
         }
@@ -131,6 +133,9 @@ impl CommandSpec {
                 ContentId::of(&self.umask.to_le_bytes()),
             ),
         ]);
+        if let Some(argv0) = &self.argv0 {
+            components.insert("command/argv0".into(), ContentId::of(argv0));
+        }
         if let Some(stdin) = self.stdin {
             components.insert(
                 "command/stdin".into(),
@@ -267,6 +272,7 @@ pub struct CompilerResultIdentity {
 /// #         )?,
 /// #         mounts: BTreeMap::new(),
 /// #         command: CommandSpec {
+/// #             argv0: None,
 /// #             umask: 0o022, stdin: None, executable: BuildPath::new(b"/compiler".to_vec())?,
 /// #             arguments: vec![], cwd: BuildPath::new(b"/".to_vec())?, environment: BTreeMap::new(),
 /// #         },
@@ -688,6 +694,9 @@ impl ExecutionSpec {
                         .map(|(name, digest)| (name.clone(), *digest)),
                 );
             }
+            if let Some(argv0) = components.get("command/argv0") {
+                result_components.insert("command/argv0".into(), *argv0);
+            }
             if let Some(scratch) = components.get("output/private-scratch") {
                 result_components.insert("output/private-scratch".into(), *scratch);
             }
@@ -826,6 +835,7 @@ mod tests {
             },
             mounts: BTreeMap::from([(BuildPath::new(b"/src".to_vec())?, TreeId([2; 32]))]),
             command: CommandSpec {
+                argv0: None,
                 umask: 0o022,
                 stdin: None,
                 executable: BuildPath::new(b"/bin/tool".to_vec())?,

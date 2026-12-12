@@ -1456,6 +1456,7 @@ fn generate_native_command(context: CCompileContext<'_>) -> Result<crate::compil
         );
 
         Some(crate::compiler::NativeCommand {
+            argv0: None,
             executable: path_transformer.as_dist(executable)?,
             arguments,
             env_vars: dist::osstring_tuples_to_strings(

@@ -33,6 +33,7 @@ fn spec(name: &str, input: &[u8]) -> Result<ExecutionSpec> {
         },
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            argv0: None,
             umask: 0o022,
             stdin: None,
             executable: BuildPath::new(b"/test/integration".to_vec())?,

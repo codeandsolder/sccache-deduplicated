@@ -223,7 +223,16 @@ impl DeferredToolchain {
                 };
                 let selected = (!opaque && toolchain.supports_stage_planning()).then_some(physical);
                 let (builder, additional_code) = toolchain.package_builder(scope, selected)?;
-                let package = builder.into_native_toolchain()?;
+                let mut package = builder.into_native_toolchain()?;
+                // A driver can resolve a non-default argv[0] through PATH
+                // to find its installation and helper executables. Its
+                // original search geometry is part of that invocation.
+                // The verified loader closure is still independently usable.
+                if command.argv0.is_some()
+                    && let Some(search) = &mut package.search
+                {
+                    search.path = None;
+                }
                 anyhow::ensure!(
                     !preprocessed || package.search.is_some(),
                     "C toolchain did not establish its execution environment"
@@ -329,6 +338,7 @@ mod tests {
         assert!(inputs.link_metadata.is_empty());
         assert!(inputs.source_prefix_maps.is_none());
         let command = crate::compiler::NativeCommand {
+            argv0: None,
             executable: "/tools/driver".into(),
             arguments: Vec::new(),
             env_vars: Vec::new(),
