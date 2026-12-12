@@ -1471,10 +1471,10 @@ impl ChildExecution {
         policy: &ExecutionPolicy,
         check: &mut Checkpoint<'_>,
     ) -> Result<Self> {
-        let ChildLaunch { mut command, files } =
+        let ChildLaunch { command, files } =
             ChildLaunch::new(plan, stdin, invocation, policy, check, false)?;
         Ok(Self {
-            child: RunningChild(crate::process_spawn::launch(|| command.spawn())?),
+            child: RunningChild(crate::process_spawn::spawn(command)?),
             files,
         })
     }

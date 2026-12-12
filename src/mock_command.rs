@@ -296,13 +296,16 @@ impl RunCommand for AsyncCommand {
         let mut activity = crate::server::activity::ChildActivity::waiting();
         let token = self.jobserver.acquire().await?;
         let mut inner = tokio::process::Command::from(inner);
-        let child = sccache_build::process_spawn::launch(|| inner.kill_on_drop(true).spawn())
-            .with_context(|| {
-                format!(
-                    "failed to spawn {}",
-                    crate::util::debug_display(inner.as_std().get_program())
-                )
-            })?;
+        let child = sccache_build::process_spawn::launch(|guard| {
+            guard.prepare(inner.as_std_mut());
+            inner.kill_on_drop(true).spawn()
+        })
+        .with_context(|| {
+            format!(
+                "failed to spawn {}",
+                crate::util::debug_display(inner.as_std().get_program())
+            )
+        })?;
 
         activity.started();
         Ok(Child {

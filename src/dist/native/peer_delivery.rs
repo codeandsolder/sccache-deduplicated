@@ -2,6 +2,7 @@
 //! peer transport serves committed results and worker input closures.
 use anyhow::{Context, Result};
 
+use sccache_build::process_spawn::ProtectedFile;
 use sccache_cluster_identity::Role;
 use std::{
     collections::BTreeMap,
@@ -562,12 +563,14 @@ impl NativeCacheClient {
         ticket: Ticket,
         blob: BlobRef,
         file: std::fs::File,
-    ) -> Result<std::fs::File> {
+    ) -> Result<ProtectedFile> {
         let file = crate::http_client::io_runtime()?.block_on(self.download_owner_file(
             OwnerRead::Result,
             ticket,
             blob,
-            Some(std::sync::Arc::new(file)),
+            Some(Arc::new(ProtectedFile::open(|| {
+                Ok::<_, std::io::Error>(file)
+            })?)),
             Instant::now() + self.timeout,
             None,
         ))?;
@@ -1036,7 +1039,7 @@ impl<'a> ResultDelivery<'a> {
 
     pub(super) fn download_batch(
         &mut self,
-        files: &[(BlobRef, std::fs::File)],
+        files: &[(BlobRef, ProtectedFile)],
         check: &super::LeaseCheck<'_>,
     ) -> Result<()> {
         use super::client::{RESULT_BATCH_WIDTH, valid_result_batch};
@@ -1142,8 +1145,8 @@ async fn verify_file(
     reader: MeasuredReader<AsyncResponseReader>,
     encoding: BlobEncoding,
     blob: BlobRef,
-    destination: Option<std::sync::Arc<std::fs::File>>,
-) -> Result<(DecodeTiming, std::sync::Arc<std::fs::File>)> {
+    destination: Option<Arc<ProtectedFile>>,
+) -> Result<(DecodeTiming, Arc<ProtectedFile>)> {
     // Bridge only the existing synchronous CAS decoder/write sink. Buffer
     // small frame-header reads rather than crossing the runtime for each one.
     let reader =
@@ -1157,7 +1160,9 @@ async fn verify_file(
         let cpu = thread_cpu_ns();
         let file = match destination {
             Some(file) => file,
-            None => std::sync::Arc::new(tempfile::tempfile().context(BlobDestinationError)?),
+            None => std::sync::Arc::new(
+                ProtectedFile::open(tempfile::tempfile).context(BlobDestinationError)?,
+            ),
         };
         verify_into(reader, encoding, blob, &file)?;
         Ok((
@@ -1178,8 +1183,8 @@ async fn verify_file(
 fn local_verified_content(
     content: crate::dist::WorkerBlobSource,
     blob: BlobRef,
-    destination: Option<std::sync::Arc<std::fs::File>>,
-) -> Result<std::sync::Arc<std::fs::File>> {
+    destination: Option<Arc<ProtectedFile>>,
+) -> Result<Arc<ProtectedFile>> {
     use crate::dist::WorkerBlobSource;
     use rustix::fs::{OFlags, fcntl_getfl};
     use std::{io::Seek, sync::Arc};
@@ -1192,13 +1197,15 @@ fn local_verified_content(
             file.rewind()?;
             super::copy_verified(&mut file, blob, std::io::sink())?;
             file.rewind()?;
-            return Ok(Arc::new(file));
+            return Ok(Arc::new(ProtectedFile::open(|| {
+                Ok::<_, std::io::Error>(file)
+            })?));
         }
         content => content,
     };
     let file = match destination {
         Some(file) => file,
-        None => Arc::new(tempfile::tempfile().context(BlobDestinationError)?),
+        None => Arc::new(ProtectedFile::open(tempfile::tempfile).context(BlobDestinationError)?),
     };
     match content {
         WorkerBlobSource::Physical(reader, encoding) => verify_into(reader, encoding, blob, &file)?,
@@ -1222,8 +1229,8 @@ impl OwnerRead {
     }
 }
 
-type VerifiedFile = (DecodeTiming, Arc<File>);
-type RetainedSlot = tokio::sync::Mutex<Option<Arc<File>>>;
+type VerifiedFile = (DecodeTiming, Arc<ProtectedFile>);
+type RetainedSlot = tokio::sync::Mutex<Option<Arc<ProtectedFile>>>;
 
 /// Only in-flight transfers and active readers share a verified descriptor.
 /// No second persistent client CAS and no cached failure.
@@ -1235,7 +1242,7 @@ pub(super) struct RetainedReads {
 #[derive(Default)]
 struct RetainedEntry {
     pending: Weak<RetainedSlot>,
-    verified: Weak<File>,
+    verified: Weak<ProtectedFile>,
 }
 
 struct RetainedRead {
@@ -1322,11 +1329,11 @@ fn retained_reader(file: &File) -> Result<File> {
 /// bytes. The shared backing file remains pinned only for active consumers.
 pub struct RetainedFile {
     reader: File,
-    verified: Arc<File>,
+    verified: Arc<ProtectedFile>,
 }
 
 impl RetainedFile {
-    fn new(verified: Arc<File>) -> Result<Self> {
+    fn new(verified: Arc<ProtectedFile>) -> Result<Self> {
         Ok(Self {
             reader: retained_reader(&verified)?,
             verified,
@@ -1341,7 +1348,7 @@ impl RetainedFile {
     }
 
     #[cfg(feature = "dist-client")]
-    pub(crate) fn into_parts(self) -> (File, Arc<File>) {
+    pub(crate) fn into_parts(self) -> (File, Arc<ProtectedFile>) {
         (self.reader, self.verified)
     }
 }
@@ -1384,8 +1391,8 @@ impl NativeCacheClient {
         &self,
         plan: &BlobSourcePlan,
         deadline: Instant,
-        destination: Option<std::sync::Arc<std::fs::File>>,
-    ) -> Result<Option<(DecodeTiming, std::sync::Arc<std::fs::File>)>> {
+        destination: Option<Arc<ProtectedFile>>,
+    ) -> Result<Option<(DecodeTiming, Arc<ProtectedFile>)>> {
         use crate::build_runtime::wire::BlobRecipient;
         self.check_action()?;
         let Some(source) = plan
@@ -1407,7 +1414,7 @@ impl NativeCacheClient {
         let blob = plan.blob;
         let queued = Instant::now();
         let result = tokio::task::spawn_blocking(
-            move || -> Result<Option<(DecodeTiming, std::sync::Arc<std::fs::File>)>> {
+            move || -> Result<Option<(DecodeTiming, Arc<ProtectedFile>)>> {
                 if Instant::now() >= deadline {
                     return Ok(None);
                 }
@@ -1448,9 +1455,9 @@ impl NativeCacheClient {
         &self,
         plan: &BlobSourcePlan,
         deadline: Instant,
-        destination: Option<std::sync::Arc<std::fs::File>>,
+        destination: Option<Arc<ProtectedFile>>,
         stats: Option<&mut PeerDownloadStats>,
-    ) -> Result<Option<(DecodeTiming, std::sync::Arc<std::fs::File>)>> {
+    ) -> Result<Option<(DecodeTiming, Arc<ProtectedFile>)>> {
         #[cfg(all(feature = "dist-client", feature = "dist-server"))]
         if let Some((timing, file)) = self
             .try_local_content(plan, deadline, destination.clone())
@@ -1474,10 +1481,10 @@ impl NativeCacheClient {
         operation: OwnerRead,
         ticket: Ticket,
         blob: BlobRef,
-        destination: Option<std::sync::Arc<std::fs::File>>,
+        destination: Option<Arc<ProtectedFile>>,
         deadline: Instant,
         mut stats: Option<&mut BlobDeliveryStats>,
-    ) -> Result<std::sync::Arc<std::fs::File>> {
+    ) -> Result<Arc<ProtectedFile>> {
         let mut delay = Duration::from_millis(10);
         loop {
             self.check_action()?;
@@ -1567,7 +1574,7 @@ async fn download_file(
     blob: BlobRef,
     plan: Option<&BlobSourcePlan>,
     publication: &tokio::sync::Mutex<Option<Instant>>,
-    destination: std::sync::Arc<std::fs::File>,
+    destination: Arc<ProtectedFile>,
     stats: &mut BlobDeliveryStats,
 ) -> Result<()> {
     let deadline = Instant::now() + client.timeout;
@@ -1616,7 +1623,7 @@ mod tests {
 
     fn retained_fixture(bytes: &[u8]) -> Result<VerifiedFile> {
         use std::io::Write;
-        let mut file = tempfile::tempfile()?;
+        let mut file = ProtectedFile::open(tempfile::tempfile)?;
         file.write_all(bytes)?;
         Ok((DecodeTiming::default(), Arc::new(file)))
     }
@@ -1934,7 +1941,7 @@ mod tests {
         address: std::net::SocketAddr,
     ) -> Result<()> {
         let read_only = tempfile::NamedTempFile::new()?;
-        let read_only = std::sync::Arc::new(std::fs::File::open(read_only.path())?);
+        let read_only = Arc::new(ProtectedFile::open(|| File::open(read_only.path()))?);
         let original = read_only
             .set_len(0)
             .err()

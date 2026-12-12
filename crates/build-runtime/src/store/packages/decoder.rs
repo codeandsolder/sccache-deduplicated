@@ -272,7 +272,7 @@ fn decode_isolated(
         .stdin(Stdio::from(reader))
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    let mut child = crate::process_spawn::launch(|| command.spawn())?;
+    let mut child = crate::process_spawn::spawn(command)?;
     let mut output = child
         .stdout
         .take()

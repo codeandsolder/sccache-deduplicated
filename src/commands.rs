@@ -1116,7 +1116,7 @@ impl<'a> CompileSession<'a> {
                 .wait()
                 .context("wait for leased local build action")
         } else {
-            sccache_build::process_spawn::launch(|| command.spawn())?
+            sccache_build::process_spawn::spawn(command)?
                 .wait()
                 .context("execute local build action")
         }

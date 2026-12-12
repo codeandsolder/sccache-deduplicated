@@ -2794,10 +2794,13 @@ fn query_on_tracer(
             command.get_program().to_string_lossy()
         );
     }
-    let listener_transport = configure_tracer(&mut command, mode)?;
     control.check()?;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = crate::process_spawn::launch(|| command.spawn())?;
+    let (mut child, listener_transport) = crate::process_spawn::launch(|guard| -> Result<_> {
+        guard.prepare(&mut command);
+        let listener = configure_tracer(&mut command, mode)?;
+        Ok((command.spawn()?, listener))
+    })?;
     let root = Pid::from_raw(i32::try_from(child.id())?);
     #[cfg(feature = "mapping")]
     if mode.selects() {

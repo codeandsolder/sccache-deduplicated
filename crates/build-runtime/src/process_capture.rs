@@ -181,7 +181,7 @@ pub fn capture_command(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = RunningChild(crate::process_spawn::launch(|| command.spawn())?);
+    let mut child = RunningChild(crate::process_spawn::spawn(command)?);
     drop(child.0.stdin.take());
     let pidfd = pidfd_open(Pid::from_child(&child.0), PidfdFlags::empty())?;
     let stdout = child.0.stdout.take().context("missing discovery stdout")?;

@@ -57,7 +57,6 @@ impl MaterializedTree {
     /// # Errors
     /// Returns an error if the destination exists or the rename fails.
     pub fn publish(mut self, destination: &Path) -> Result<()> {
-        crate::process_spawn::settle()?;
         rustix::fs::renameat_with(
             CWD,
             &self.root,

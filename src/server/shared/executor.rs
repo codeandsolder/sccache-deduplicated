@@ -302,9 +302,12 @@ async fn compile(
                 .kill_on_drop(true)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            let output = sccache_build::process_spawn::launch(|| command.spawn())?
-                .wait_with_output()
-                .await?;
+            let output = sccache_build::process_spawn::launch(|guard| {
+                guard.prepare(command.as_std_mut());
+                command.spawn()
+            })?
+            .wait_with_output()
+            .await?;
             Ok(CompileFinished {
                 retcode: output.status.code(),
                 signal: output.status.signal(),

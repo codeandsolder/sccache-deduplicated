@@ -9,6 +9,7 @@ use crate::build_runtime::{
 };
 use crate::server::activity::{IntervalKind, TraceInterval};
 use anyhow::{Context, Result, bail, ensure};
+use sccache_build::process_spawn::ProtectedFile;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -44,7 +45,7 @@ enum FileTarget {
 }
 
 impl FileTarget {
-    fn open(&self, plan: &ResultPlan<'_>, create: bool) -> Result<fs::File> {
+    fn open(&self, plan: &ResultPlan<'_>, create: bool) -> Result<ProtectedFile> {
         match self {
             Self::Output(index) => plan
                 .outputs
@@ -58,11 +59,13 @@ impl FileTarget {
                 .and_then(Option::as_ref)
                 .context("missing diagnostic target")?
                 .try_clone()?),
-            Self::New(path) => Ok(fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(create)
-                .open(path)?),
+            Self::New(path) => Ok(ProtectedFile::open(|| {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(create)
+                    .open(path)
+            })?),
         }
     }
 }
@@ -80,7 +83,7 @@ enum PendingOutput<'a> {
 }
 
 impl PendingOutput<'_> {
-    fn file(&self) -> Result<fs::File> {
+    fn file(&self) -> Result<ProtectedFile> {
         match self {
             Self::File(file, _) | Self::Append(file, _) => file.open(),
             Self::Tree(_) => bail!("a tree cannot be opened as an output file"),
@@ -124,7 +127,7 @@ impl ArtifactDelivery<'_> {
 
 /// A result owns only private staging until every requested byte is verified.
 struct ResultPlan<'a> {
-    diagnostics: [Option<fs::File>; 2],
+    diagnostics: [Option<ProtectedFile>; 2],
     directories: StageDirectories,
     outputs: Vec<(PendingOutput<'a>, PathBuf)>,
     pending: Vec<PendingBlob>,
@@ -163,7 +166,7 @@ impl<'a> ResultPlan<'a> {
                     existing: None,
                     target: FileTarget::Diagnostic(index),
                 });
-                plan.diagnostics[index] = Some(tempfile::tempfile()?);
+                plan.diagnostics[index] = Some(ProtectedFile::open(tempfile::tempfile)?);
             }
         }
         for (name, artifact) in &manifest.outputs {
@@ -245,7 +248,7 @@ impl<'a> ResultPlan<'a> {
         Ok(())
     }
 
-    fn staged_bytes(&self, path: &Path) -> Result<(fs::File, Vec<u8>)> {
+    fn staged_bytes(&self, path: &Path) -> Result<(ProtectedFile, Vec<u8>)> {
         let (output, _) = self
             .outputs
             .iter()
@@ -294,7 +297,7 @@ impl<'a> ResultPlan<'a> {
             None => Ok(()),
         }
         .context(crate::compiler::artifact_relocation::RelocationFailure::Companion)?;
-        let diagnostic = |file: Option<fs::File>| -> Result<Vec<u8>> {
+        let diagnostic = |file: Option<ProtectedFile>| -> Result<Vec<u8>> {
             let mut bytes = Vec::new();
             if let Some(mut file) = file {
                 file.rewind()?;
@@ -315,7 +318,7 @@ impl<'a> ResultPlan<'a> {
     }
 }
 
-fn replace_staged_bytes(file: &mut fs::File, bytes: &[u8]) -> Result<()> {
+fn replace_staged_bytes(file: &mut ProtectedFile, bytes: &[u8]) -> Result<()> {
     file.rewind()?;
     file.write_all(bytes)?;
     file.set_len(u64::try_from(bytes.len())?)?;
@@ -340,7 +343,7 @@ fn existing_source(path: &Path, blob: BlobRef) -> Option<OpenedBlob> {
 fn stage_local_candidate(
     source: OpenedBlob,
     blob: BlobRef,
-    destination: &mut fs::File,
+    mut destination: &fs::File,
 ) -> Result<()> {
     reset_file(destination)?;
     match source {
@@ -440,12 +443,12 @@ impl MissingContent {
             .chain(inputs.matching_sources(blob));
         let mut targets = files.into_iter();
         let primary = targets.next().context("empty content group")?;
-        let mut file = primary.open(plan, true)?;
+        let file = primary.open(plan, true)?;
         let aliases: Vec<_> = targets.collect();
         for candidate in sources {
-            match stage_local_candidate(candidate, blob, &mut file) {
+            match stage_local_candidate(candidate, blob, &file) {
                 Ok(()) => {
-                    copy_aliases(&mut file, &aliases, plan)?;
+                    copy_aliases(&file, &aliases, plan)?;
                     return Ok(None);
                 }
                 Err(error) if error.is::<BlobDestinationError>() => return Err(error),
@@ -461,7 +464,7 @@ impl MissingContent {
     }
 }
 
-fn copy_aliases(file: &mut fs::File, aliases: &[FileTarget], plan: &ResultPlan<'_>) -> Result<()> {
+fn copy_aliases(mut file: &fs::File, aliases: &[FileTarget], plan: &ResultPlan<'_>) -> Result<()> {
     let size = file.metadata()?.len();
     for alias in aliases {
         let mut destination = alias.open(plan, true)?;
@@ -469,7 +472,7 @@ fn copy_aliases(file: &mut fs::File, aliases: &[FileTarget], plan: &ResultPlan<'
             reset_file(&destination)?;
             file.rewind()?;
             ensure!(
-                io::copy(file, &mut destination)? == size,
+                io::copy(&mut file, &mut destination)? == size,
                 "incomplete result alias copy"
             );
         }
@@ -496,7 +499,7 @@ impl PreparedResult<'_> {
 
     pub(in crate::dist::native) fn download(
         self,
-        mut download: impl FnMut(&mut [(BlobRef, fs::File)]) -> Result<()>,
+        mut download: impl FnMut(&mut [(BlobRef, ProtectedFile)]) -> Result<()>,
     ) -> Result<StagedResult> {
         let _interval = TraceInterval::new(IntervalKind::ResultDownload);
         let Self { plan, missing } = self;
@@ -518,8 +521,8 @@ impl PreparedResult<'_> {
                 contents.push(item);
             }
             download(&mut files)?;
-            for ((_, mut file), content) in files.into_iter().zip(contents) {
-                copy_aliases(&mut file, &content.aliases, &plan)?;
+            for ((_, file), content) in files.into_iter().zip(contents) {
+                copy_aliases(&file, &content.aliases, &plan)?;
             }
         }
         plan.finish()
@@ -596,7 +599,7 @@ pub(in crate::dist::native) fn fetch_result(
     inputs: &LocalInputs<'_>,
     max_result_bytes: u64,
     delivery_umask: Option<u32>,
-    download: impl FnMut(&mut [(BlobRef, fs::File)]) -> Result<()>,
+    download: impl FnMut(&mut [(BlobRef, ProtectedFile)]) -> Result<()>,
 ) -> Result<StagedResult> {
     let (prepared, _) = prepare_result(
         spec,
@@ -623,11 +626,11 @@ mod tests {
             id: ContentId::of(b"expected"),
             size: 8,
         };
-        let mut staged = NamedTempFile::new_in(dir.path())?;
+        let staged = NamedTempFile::new_in(dir.path())?;
         stage_local_candidate(
             OpenedBlob::File(fs::File::open(&source)?),
             blob,
-            staged.as_file_mut(),
+            staged.as_file(),
         )?;
         fs::write(&source, b"wrong!!!")?;
         assert_eq!(fs::read(staged.path())?, b"expected");
@@ -635,14 +638,14 @@ mod tests {
             stage_local_candidate(
                 OpenedBlob::File(fs::File::open(&source)?),
                 blob,
-                staged.as_file_mut(),
+                staged.as_file(),
             )
             .is_err()
         );
         stage_local_candidate(
             OpenedBlob::Reader(Box::new(std::io::Cursor::new(b"expected"))),
             blob,
-            staged.as_file_mut(),
+            staged.as_file(),
         )?;
         assert_eq!(fs::read(staged.path())?, b"expected");
         Ok(())
@@ -654,7 +657,7 @@ mod tests {
         let source = dir.path().join("primary");
         let alias = dir.path().join("alias");
         fs::write(&source, b"verified output")?;
-        let mut file = fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&source)?;
@@ -665,7 +668,7 @@ mod tests {
             pending: Vec::new(),
             relocation: None,
         };
-        copy_aliases(&mut file, &[FileTarget::New(alias.clone())], &plan)?;
+        copy_aliases(&file, &[FileTarget::New(alias.clone())], &plan)?;
         assert_eq!(fs::read(&alias)?, b"verified output");
         fs::write(&source, b"replaced")?;
         assert_eq!(fs::read(&alias)?, b"verified output");

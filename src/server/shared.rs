@@ -496,19 +496,20 @@ fn spawn_executor<const N: usize>(
     if let Some(filter) = std::env::var_os(crate::LOGGING_ENV) {
         command.env(crate::LOGGING_ENV, filter);
     }
-    // SAFETY: the closure runs after fork in the child, using only dup2
-    // on live descriptors with disjoint source and destination numbers.
-    unsafe {
-        command.pre_exec(move || {
-            for (source, target) in &descriptors {
-                if libc::dup2(source.as_raw_fd(), *target) < 0 {
-                    return Err(io::Error::last_os_error());
+    Ok(sccache_build::process_spawn::launch(|guard| {
+        guard.prepare(&mut command);
+        // SAFETY: the closure runs after fork in the child, using only dup2
+        // on live descriptors with disjoint source and destination numbers.
+        unsafe {
+            command.pre_exec(move || {
+                for (source, target) in &descriptors {
+                    if libc::dup2(source.as_raw_fd(), *target) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
-            }
-            Ok(())
-        });
-    }
-    Ok(sccache_build::process_spawn::launch(|| {
+                Ok(())
+            });
+        }
         tokio::process::Command::from(command)
             .kill_on_drop(true)
             .spawn()

@@ -293,8 +293,8 @@ fn supervise(parent: Pid, timeout: Duration, spec: &sccache_build::CommandSpec) 
             Ok(())
         });
     }
-    let child = sccache_build::process_spawn::launch(|| command.spawn())
-        .context("spawn supervised build script")?;
+    let child =
+        sccache_build::process_spawn::spawn(command).context("spawn supervised build script")?;
     let root = Pid::from_raw(i32::try_from(child.id())?);
     // The supervisor's waitpid loop owns every child event, including root.
     drop(child);

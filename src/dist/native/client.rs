@@ -389,16 +389,19 @@ impl StagedOutput {
                 options
                     .append(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-                let mut destination = match options.clone().create_new(true).mode(mode).open(path) {
-                    Ok(file) => {
-                        file.set_permissions(fs::Permissions::from_mode(mode))?;
-                        file
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        options.open(path)?
-                    }
-                    Err(error) => return Err(error.into()),
-                };
+                let mut destination =
+                    sccache_build::process_spawn::ProtectedFile::open(|| -> Result<_> {
+                        match options.clone().create_new(true).mode(mode).open(path) {
+                            Ok(file) => {
+                                file.set_permissions(fs::Permissions::from_mode(mode))?;
+                                Ok(file)
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                                Ok(options.open(path)?)
+                            }
+                            Err(error) => Err(error.into()),
+                        }
+                    })?;
                 ensure!(
                     destination.metadata()?.is_file(),
                     "append output destination is not a regular file"
@@ -449,7 +452,8 @@ pub(super) enum Outcome<'a> {
 /// Reset an exclusively owned private staging descriptor after a failed transfer.
 pub(super) use super::reset_file;
 
-pub(super) type BlobDownload<'a> = dyn FnMut(&mut [(BlobRef, fs::File)]) -> Result<()> + 'a;
+pub(super) type BlobDownload<'a> =
+    dyn FnMut(&mut [(BlobRef, sccache_build::process_spawn::ProtectedFile)]) -> Result<()> + 'a;
 
 type ResultPlans = (Instant, BTreeMap<ContentId, BlobSourcePlan>);
 

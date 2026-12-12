@@ -18,7 +18,7 @@ impl FuseSession {
     ) -> io::Result<Self> {
         let (reader, writer) = io::pipe()?;
         let session =
-            crate::process_spawn::launch(|| fuser::Session::new(filesystem, mountpoint, config))?;
+            crate::process_spawn::launch(|_| fuser::Session::new(filesystem, mountpoint, config))?;
         let thread = thread::Builder::new()
             .name("sccache-fuse".into())
             .spawn(move || session.run_until(reader.into()))?;

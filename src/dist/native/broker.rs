@@ -13,6 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
+use sccache_build::process_spawn::ProtectedFile;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -392,9 +393,6 @@ fn serve_result_bytes(
                         );
                     }
                     drop(files);
-                    // A concurrent child launch can temporarily inherit our
-                    // CLOEXEC copies. Acknowledge only after those copies close.
-                    sccache_build::process_spawn::settle()?;
                     send(stream, &Event::DescriptorsReady(token), limit)?;
                 } else {
                     // Private userspace mounts must be written by their
@@ -403,7 +401,7 @@ fn serve_result_bytes(
                     // result transport.
                     let mut files = requested
                         .into_iter()
-                        .map(|blob| Ok((blob, tempfile::tempfile()?)))
+                        .map(|blob| Ok((blob, ProtectedFile::open(tempfile::tempfile)?)))
                         .collect::<Result<Vec<_>>>()?;
                     download(&mut files)?;
                     let mut writer = BufWriter::with_capacity(stream.chunk_bytes(), &mut *stream);
@@ -687,7 +685,7 @@ fn download_result_bytes(
 
 fn download_result_run(
     stream: &mut pipe::CallerStream<'_>,
-    files: &mut [(BlobRef, std::fs::File)],
+    files: &mut [(BlobRef, ProtectedFile)],
     direct: bool,
     limit: u64,
 ) -> Result<()> {
@@ -914,7 +912,7 @@ mod tests {
         );
         request(&mut exchange, &InputSource::Stream, limit).await?;
         exchange.write(input.to_vec()).await?;
-        let mut direct_file = tempfile::tempfile()?;
+        let mut direct_file = ProtectedFile::open(tempfile::tempfile)?;
         let token = caller.send(&[(direct, direct_file.try_clone()?)])?;
         request(
             &mut exchange,
@@ -957,7 +955,7 @@ mod tests {
             id: ContentId::of(&payload),
             size: u64::try_from(payload.len())?,
         };
-        let mut files = [(blob, tempfile::tempfile()?)];
+        let mut files = [(blob, ProtectedFile::open(tempfile::tempfile)?)];
         let token = caller.send(&files)?;
         let declared = BTreeMap::from([(blob.id, blob.size)]);
         let expected = payload.clone();
@@ -1008,7 +1006,7 @@ mod tests {
                 size: 4,
             };
             let output = tempfile::NamedTempFile::new()?;
-            let token = caller.send(&[(blob, output.reopen()?)])?;
+            let token = caller.send(&[(blob, ProtectedFile::open(|| output.reopen())?)])?;
             let declared = if corrupt {
                 BTreeMap::from([(blob.id, blob.size)])
             } else {

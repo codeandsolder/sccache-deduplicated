@@ -1533,7 +1533,11 @@ impl NativeCacheClient {
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
-    fn download_owner(&self, ticket: Ticket, blob: BlobRef) -> Result<File> {
+    fn download_owner(
+        &self,
+        ticket: Ticket,
+        blob: BlobRef,
+    ) -> Result<sccache_build::process_spawn::ProtectedFile> {
         let file = crate::http_client::io_runtime()?.block_on(self.download_owner_file(
             peer_delivery::OwnerRead::Result,
             ticket,

@@ -3,6 +3,7 @@
 //! private directory inode. Other users cannot replace files inside it.
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{CWD, Mode, OFlags, open, openat, renameat};
+use sccache_build::process_spawn::ProtectedFile;
 use std::{
     collections::BTreeMap,
     fs::{self, File, Metadata},
@@ -97,16 +98,23 @@ impl Drop for Directory {
 pub struct StageDirectories(BTreeMap<PathBuf, (Arc<Directory>, u64)>);
 
 impl StageDirectories {
-    pub(super) fn create(&mut self, parent: &Path) -> Result<(StagedFile, File)> {
+    pub(super) fn create(&mut self, parent: &Path) -> Result<(StagedFile, ProtectedFile)> {
         self.create_with_access(parent, OFlags::RDWR)
     }
 
     /// A retained result needs metadata publication, never a data writer.
-    pub(super) fn create_reference(&mut self, parent: &Path) -> Result<(StagedFile, File)> {
+    pub(super) fn create_reference(
+        &mut self,
+        parent: &Path,
+    ) -> Result<(StagedFile, ProtectedFile)> {
         self.create_with_access(parent, OFlags::RDONLY)
     }
 
-    fn create_with_access(&mut self, parent: &Path, access: OFlags) -> Result<(StagedFile, File)> {
+    fn create_with_access(
+        &mut self,
+        parent: &Path,
+        access: OFlags,
+    ) -> Result<(StagedFile, ProtectedFile)> {
         let (directory, next) = match self.0.entry(parent.to_owned()) {
             std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
             std::collections::btree_map::Entry::Vacant(slot) => {
@@ -118,12 +126,14 @@ impl StageDirectories {
             .checked_add(1)
             .context("result staging file count overflow")?;
         let root = directory.open()?;
-        let file = File::from(openat(
-            &root,
-            name.as_str(),
-            access | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?);
+        let file = ProtectedFile::open(|| -> Result<File> {
+            Ok(File::from(openat(
+                &root,
+                name.as_str(),
+                access | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?))
+        })?;
         let inode = Inode::of(&file.metadata()?);
         Ok((
             StagedFile {
@@ -154,14 +164,16 @@ impl StagedFile {
         Ok(())
     }
 
-    pub(super) fn open(&self) -> Result<File> {
+    pub(super) fn open(&self) -> Result<ProtectedFile> {
         let root = self.directory.open()?;
-        let file = File::from(openat(
-            &root,
-            self.name.as_str(),
-            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
+        let file = ProtectedFile::open(|| -> Result<File> {
+            Ok(File::from(openat(
+                &root,
+                self.name.as_str(),
+                OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?))
+        })?;
         self.verify(&file)?;
         Ok(file)
     }
@@ -177,9 +189,6 @@ impl StagedFile {
             Mode::empty(),
         )?);
         self.verify(&file)?;
-        if file.metadata()?.mode() & 0o111 != 0 {
-            sccache_build::process_spawn::settle()?;
-        }
         renameat(&root, self.name.as_str(), CWD, destination)?;
         Ok(())
     }
@@ -191,71 +200,54 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn executable_publication_waits_for_inherited_writers() -> Result<()> {
+    fn executable_publication_excludes_writers_from_unrelated_children() -> Result<()> {
         use std::{
-            io::{Read, pipe},
             os::{fd::AsRawFd, unix::process::CommandExt},
-            process::Command,
-            sync::mpsc,
-            thread,
-            time::Duration,
+            process::{Command, Stdio},
         };
-
         let temp = tempfile::tempdir()?;
         let mut directories = StageDirectories::default();
         let (staged, mut writer) = directories.create(temp.path())?;
+        let duplicate = writer.try_clone()?;
         writer.write_all(b"#!/bin/sh\nexit 0\n")?;
         writer.set_permissions(fs::Permissions::from_mode(0o700))?;
-        let private = staged.directory.path()?.join(&staged.name);
+        let inherited = [writer.as_raw_fd(), duplicate.as_raw_fd()];
+        let mut command = Command::new("/bin/cat");
+        command.stdin(Stdio::piped()).stdout(Stdio::null());
+        let mut child = sccache_build::process_spawn::launch(|guard| {
+            guard.prepare(&mut command);
+            // SAFETY: query only the child's descriptor table before exec,
+            // using async-signal-safe fcntl. The writer copies must already
+            // have been closed by the production launch hook.
+            unsafe {
+                command.pre_exec(move || {
+                    for fd in inherited {
+                        if libc::fcntl(fd, libc::F_GETFD) != -1 {
+                            return Err(std::io::Error::from_raw_os_error(libc::ETXTBSY));
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            command.spawn()
+        })?;
+        drop(writer);
+        drop(duplicate);
         let destination = temp.path().join("executable");
-        let (mut ready, notify) = pipe()?;
-        let (release, mut proceed) = pipe()?;
-        let mut command = Command::new("/bin/true");
-        // SAFETY: the child owns the inherited pipe descriptors until exec;
-        // only async-signal-safe read/write syscalls run after fork. The
-        // parent explicitly releases the handshake even on test failure.
-        unsafe {
-            command.pre_exec(move || {
-                let mut byte = 0u8;
-                if libc::write(notify.as_raw_fd(), (&raw const byte).cast(), 1) != 1
-                    || libc::read(release.as_raw_fd(), (&raw mut byte).cast(), 1) != 1
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        thread::scope(|scope| -> Result<()> {
-            let child = scope.spawn(move || -> Result<()> {
-                let mut child = sccache_build::process_spawn::launch(|| command.spawn())?;
-                ensure!(child.wait()?.success(), "unrelated child failed");
-                Ok(())
-            });
-            ready.read_exact(&mut [0])?;
-            drop(writer);
-            let busy = Command::new(&private).status();
-            let (send, receive) = mpsc::channel();
-            let published = scope.spawn(|| {
-                let result = staged.persist(&destination);
-                let _ = send.send(result);
-            });
-            let early = receive.recv_timeout(Duration::from_millis(100));
-            proceed.write_all(&[1])?;
-            child.join().expect("spawn thread panicked")?;
-            published.join().expect("publication thread panicked");
-            assert_eq!(
-                busy.expect_err("inherited writer must prevent exec")
-                    .raw_os_error(),
-                Some(libc::ETXTBSY)
+        let result = staged.persist(&destination).and_then(|()| {
+            ensure!(
+                Command::new(&destination).status()?.success(),
+                "published executable failed"
             );
-            assert!(
-                matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
-                "published before inherited writer closed"
+            ensure!(
+                child.try_wait()?.is_none(),
+                "unrelated child must still be running"
             );
-            receive.recv()??;
-            assert!(Command::new(&destination).status()?.success());
             Ok(())
-        })
+        });
+        drop(child.stdin.take());
+        ensure!(child.wait()?.success(), "unrelated child failed");
+        result
     }
 
     #[test]

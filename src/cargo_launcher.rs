@@ -328,8 +328,8 @@ impl ProcessLease {
                 Ok(())
             });
         }
-        let child = sccache_build::process_spawn::launch(|| command.spawn())
-            .context("spawn leased build action")?;
+        let child =
+            sccache_build::process_spawn::spawn(command).context("spawn leased build action")?;
         self.inherited.store(true, Ordering::Relaxed);
         Ok(child)
     }
