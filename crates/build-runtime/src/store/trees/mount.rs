@@ -1284,7 +1284,7 @@ mod tests {
         let retained = retain(&root)?;
         drop(mounted);
         let (done, completion) = std::sync::mpsc::channel();
-        let evictor = store.clone();
+        let evictor = store;
         let worker = std::thread::spawn(move || {
             let _ = done.send(evictor.evict_tree(id));
         });

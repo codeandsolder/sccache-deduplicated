@@ -5,7 +5,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-pub(crate) struct FuseSession {
+pub struct FuseSession {
     shutdown: Option<io::PipeWriter>,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
