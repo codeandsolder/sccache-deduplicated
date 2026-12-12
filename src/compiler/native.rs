@@ -4124,7 +4124,12 @@ mod tests {
     ) -> Result<CompilerPlan> {
         let target = root.join("target");
         let profile = target.join("debug");
-        let out = profile.join("build/boringssl-0123456789abcdef/out");
+        let package = if alternate {
+            "another-package-fedcba9876543210"
+        } else {
+            "boringssl-0123456789abcdef"
+        };
+        let out = profile.join("build").join(package).join("out");
         let cwd = out.join("native-cxx/build");
         for directory in [&cwd, &profile.join("deps"), &profile.join("bin")] {
             std::fs::create_dir_all(directory)?;
@@ -4411,6 +4416,10 @@ mod tests {
         let fingerprint = first.spec.action_request()?.action_fingerprint()?;
         let other = second.spec.action_request()?.action_fingerprint()?;
         if fingerprint != other {
+            eprintln!(
+                "first command: {:?}\nsecond command: {:?}",
+                first.spec.command, second.spec.command
+            );
             let first_tree = first.spec.root.recipe.compose_prepared(&first.inputs)?;
             let second_tree = second.spec.root.recipe.compose_prepared(&second.inputs)?;
             for path in first_tree.entries.keys().chain(
