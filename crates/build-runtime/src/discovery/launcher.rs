@@ -492,7 +492,7 @@ fn file_open(pid: Pid, call: &libc::seccomp_data) -> Result<(OpenOutcome, bool)>
 }
 
 /// These procfs seq-files are side-effect-free read-only observations used
-/// by ordinary dynamically linked helpers (SELinux and systemd in
+/// by ordinary dynamically linked helpers (`SELinux` and systemd in
 /// particular). Resolve self against the tracee, never the broker. Other
 /// procfs files, magic links, and relative-root openat2 requests remain
 /// outside this contract.
@@ -679,6 +679,7 @@ pub(super) fn permit_syscall(
     }
     match number {
         libc::SYS_ppoll => private_poll(state, pid, args[0], args[1]),
+        libc::SYS_sched_getaffinity => Ok(args[0] == 0 || descriptor(args[0]) == pid.as_raw()),
         libc::SYS_clone => Ok(private_clone(args[0])),
         libc::SYS_clone3 => private_clone3(pid, args[0], args[1]),
         libc::SYS_read

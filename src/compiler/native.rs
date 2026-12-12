@@ -4482,6 +4482,8 @@ mod tests {
         let creator = ProcessCommandCreator::new(&Client::new_num(1));
         let config = config()?;
         let digests = SourceDigestCache::default();
+        let cargo = temp.path().join("independent-registry-root");
+        std::fs::create_dir_all(cargo.join("registry/src"))?;
         let plan = |package: &str| -> Result<_> {
             let target = temp.path().join(package).join("target");
             let out = target.join("debug/build").join(package).join("out");
@@ -4493,6 +4495,11 @@ mod tests {
             let environment = vec![
                 ("PATH".into(), "/usr/bin:/bin".into()),
                 ("LANG".into(), "C".into()),
+                ("CARGO_HOME".into(), cargo.as_os_str().to_owned()),
+                (
+                    "CARGO_MANIFEST_DIR".into(),
+                    temp.path().join(package).into_os_string(),
+                ),
                 ("OUT_DIR".into(), out.into_os_string()),
                 (
                     "SCCACHE_CANONICAL_TARGET_ROOT".into(),
@@ -4533,7 +4540,7 @@ mod tests {
             )
         };
         let first = plan("pkg-first")?;
-        let second = plan("pkg-second")?;
+        let second = plan("pkg-second-with-a-much-longer-physical-directory-name")?;
         assert_eq!(
             first.spec.command, second.spec.command,
             "relocated native commands differ"

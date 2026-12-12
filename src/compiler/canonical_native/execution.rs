@@ -156,6 +156,7 @@ impl ExecutionProjection {
 
     fn arguments(&self, arguments: &[String]) -> Result<Vec<String>> {
         let mut result = Vec::new();
+        let mut identities = Vec::new();
         for argument in ArgsIter::new(
             arguments.iter().map(OsString::from),
             (gcc::ARGS, clang::ARGS),
@@ -188,14 +189,33 @@ impl ExecutionProjection {
                     "source layout overlaps compiler search roots"
                 );
             }
-            if tokens.len() == 1
+            if !matches!(argument, crate::compiler::args::Argument::Raw(_))
+                && tokens.len() == 1
                 && let Some(mapped) = self.prefix_option(&tokens[0])
             {
-                result.push(mapped);
+                // Physical prefix lengths determine the original precedence,
+                // but consecutive identity substitutions in the realized
+                // namespace have no relative precedence. Canonicalize just
+                // that run; never move across a non-identity substitution
+                // or any other argument, including a forwarded operand.
+                let identity = mapped.split_once('=').is_some_and(|(_, operands)| {
+                    prefix_map_text(self.kind, operands).is_some_and(|(from, to)| from == to)
+                });
+                if identity {
+                    identities.push(mapped);
+                } else {
+                    identities.sort_unstable();
+                    result.append(&mut identities);
+                    result.push(mapped);
+                }
                 continue;
             }
+            identities.sort_unstable();
+            result.append(&mut identities);
             result.extend(tokens);
         }
+        identities.sort_unstable();
+        result.append(&mut identities);
         Ok(result)
     }
 
@@ -616,6 +636,55 @@ mod tests {
                 &wrong,
                 Path::new(source),
             ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn projected_identity_maps_have_stable_order_without_crossing_real_substitutions() -> Result<()>
+    {
+        for kind in [CCompilerKind::Gcc, CCompilerKind::Clang] {
+            let paths = NativeSourcePaths {
+                kind,
+                language: crate::compiler::Language::C,
+                debug_only: false,
+                explicit_prefix_maps: false,
+                maps: vec![
+                    PrefixMap {
+                        physical: "/short".into(),
+                        canonical: "/source".into(),
+                    },
+                    PrefixMap {
+                        physical: "/very/long/physical/root".into(),
+                        canonical: "/registry".into(),
+                    },
+                ],
+            };
+            let projection = ExecutionProjection::new(&paths);
+            let source = "-ffile-prefix-map=/short=/source".to_owned();
+            let registry = "-ffile-prefix-map=/very/long/physical/root=/registry".to_owned();
+            let substitution = "-ffile-prefix-map=/short=/other".to_owned();
+            let first = projection.arguments(&[source.clone(), registry.clone()])?;
+            assert_eq!(
+                first,
+                projection.arguments(&[registry.clone(), source.clone()])?
+            );
+            assert_eq!(
+                projection.arguments(&[source.clone(), substitution.clone(), registry.clone()])?,
+                [
+                    "-ffile-prefix-map=/source=/source",
+                    "-ffile-prefix-map=/source=/other",
+                    "-ffile-prefix-map=/registry=/registry"
+                ]
+            );
+            assert_ne!(
+                projection.arguments(&[source.clone(), substitution.clone(), registry.clone()])?,
+                projection.arguments(&[substitution, source.clone(), registry])?
+            );
+            assert_eq!(
+                projection.arguments(&["--".into(), source.clone()])?,
+                ["--".to_owned(), source]
+            );
         }
         Ok(())
     }

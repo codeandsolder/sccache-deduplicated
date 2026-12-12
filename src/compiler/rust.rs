@@ -10407,6 +10407,45 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn native_manifest_coordinates_follow_unobserved_source_projection() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (mut compilation, _) = cached_clippy_fixture(temp.path())?;
+        compilation.canonical_paths = None;
+        let manifest = compilation.cwd.join("Cargo.toml");
+        compilation.env_vars.extend([
+            (
+                "CARGO_MANIFEST_DIR".into(),
+                compilation.cwd.as_os_str().to_owned(),
+            ),
+            (
+                "CARGO_MANIFEST_PATH".into(),
+                manifest.as_os_str().to_owned(),
+            ),
+        ]);
+        let mut transformer = dist::PathTransformer::new();
+        transformer.add_root_mapping(compilation.cwd.clone(), "/project");
+        let environment = compilation
+            .native_environment(&mut transformer)?
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(environment["CARGO_MANIFEST_DIR"], "/project");
+        assert_eq!(environment["CARGO_MANIFEST_PATH"], "/project/Cargo.toml");
+        compilation
+            .env_dep_names
+            .insert("CARGO_MANIFEST_PATH".into());
+        let environment = compilation
+            .native_environment(&mut transformer)?
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            OsStr::new(&environment["CARGO_MANIFEST_PATH"]),
+            manifest.as_os_str()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn relocated_rust_arguments_preserve_literal_cfg_and_remap_destinations() -> Result<()> {
         let rustc = std::env::var_os("RUSTC")
             .or_else(|| option_env!("RUSTC").map(OsString::from))

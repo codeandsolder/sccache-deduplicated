@@ -187,10 +187,10 @@ impl RustCompilation {
                             .context("Cargo executable has no worker mapping")?;
                     }
                 }
-                "CARGO_MANIFEST_DIR" => {
+                "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH" => {
                     *value = transformer
                         .as_dist(Path::new(value))
-                        .context("CARGO_MANIFEST_DIR has no worker mapping")?;
+                        .with_context(|| format!("{name} has no worker mapping"))?;
                 }
                 // Unix physical layouts preserve spelling and topology.
                 #[cfg(not(unix))]

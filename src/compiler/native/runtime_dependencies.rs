@@ -156,6 +156,69 @@ impl Coordinates<'_> {
         vec![logical.to_owned()]
     }
 
+    fn candidate(&self, path: &BuildPath, candidates: Vec<PathBuf>) -> Result<Candidate> {
+        let mut found = None;
+        for physical in candidates {
+            let metadata = match fs::symlink_metadata(&physical) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("runtime caller path {}", physical.display()));
+                }
+            };
+            if kernel_managed(&physical)
+                .with_context(|| format!("classify runtime caller path {}", physical.display()))?
+            {
+                continue;
+            }
+            let kind = if metadata.is_dir() {
+                PathKind::Directory
+            } else if metadata.is_file() {
+                PathKind::File
+            } else if metadata.is_symlink() {
+                let target = fs::read_link(&physical)?;
+                let target = if target.is_absolute() {
+                    self.logical(&target)?
+                } else {
+                    target
+                };
+                PathKind::Symlink(target.as_os_str().as_bytes().to_vec())
+            } else {
+                anyhow::bail!(
+                    "runtime caller input is not a regular file, directory or symlink: {}",
+                    physical.display()
+                );
+            };
+            let version = FileVersion::from(&metadata);
+            if let Some(Candidate::Present {
+                version: previous,
+                kind: previous_kind,
+                ..
+            }) = &found
+            {
+                // Relocated aliases of the same inode are harmless. Distinct
+                // physical trees must not silently shadow one another.
+                ensure!(
+                    *previous == version && *previous_kind == kind,
+                    "ambiguous caller placement for {path:?}"
+                );
+            } else {
+                found = Some(Candidate::Present {
+                    physical,
+                    kind,
+                    version,
+                });
+            }
+        }
+        // These filesystems are deliberately not imported into the worker.
+        // Unlike the separately declared private /proc and /dev mounts,
+        // a missing lookup here is a real absence in the realized action.
+        // Bind that absence equally whether the caller exposes a kernel
+        // object or lacks the path; a later ordinary file must invalidate it.
+        Ok(found.unwrap_or(Candidate::Absent))
+    }
+
     fn moved_literal(&self, logical: &Path) -> bool {
         self.0
             .iter()
@@ -460,67 +523,7 @@ impl<'a> Capture<'a> {
             }
             return Ok(Candidate::Private);
         }
-        let mut found = None;
-        let mut kernel_resource = false;
-        for physical in candidates {
-            let metadata = match fs::symlink_metadata(&physical) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("runtime caller path {}", physical.display()));
-                }
-            };
-            if kernel_managed(&physical)
-                .with_context(|| format!("classify runtime caller path {}", physical.display()))?
-            {
-                kernel_resource = true;
-                continue;
-            }
-            let kind = if metadata.is_dir() {
-                PathKind::Directory
-            } else if metadata.is_file() {
-                PathKind::File
-            } else if metadata.is_symlink() {
-                let target = fs::read_link(&physical)?;
-                let target = if target.is_absolute() {
-                    self.coordinates.logical(&target)?
-                } else {
-                    target
-                };
-                PathKind::Symlink(target.as_os_str().as_bytes().to_vec())
-            } else {
-                anyhow::bail!(
-                    "runtime caller input is not a regular file, directory or symlink: {}",
-                    physical.display()
-                );
-            };
-            let version = FileVersion::from(&metadata);
-            if let Some(Candidate::Present {
-                version: previous,
-                kind: previous_kind,
-                ..
-            }) = &found
-            {
-                // Relocated aliases of the same inode are harmless. Distinct
-                // physical trees must not silently shadow one another.
-                ensure!(
-                    *previous == version && *previous_kind == kind,
-                    "ambiguous caller placement for {path:?}"
-                );
-            } else {
-                found = Some(Candidate::Present {
-                    physical,
-                    kind,
-                    version,
-                });
-            }
-        }
-        Ok(found.unwrap_or(if kernel_resource {
-            Candidate::Private
-        } else {
-            Candidate::Absent
-        }))
+        self.coordinates.candidate(path, candidates)
     }
 
     fn names(&self, path: &BuildPath) -> Result<Vec<Vec<u8>>> {
@@ -1702,6 +1705,26 @@ mod tests {
         // The ordinary filesystem owns this link; traversal of its target
         // is separately classified. Do not lose caller alias dependencies.
         assert!(!kernel_managed(&alias)?);
+        let logical = BuildPath::new(b"/external-kernel-view".to_vec())?;
+        let coordinates = Coordinates(&[]);
+        let absent = coordinates.candidate(&logical, vec![directory.path().join("absent")])?;
+        let kernel = coordinates.candidate(&logical, vec![PathBuf::from("/proc")])?;
+        assert_eq!(absent, Candidate::Absent);
+        assert_eq!(kernel, absent);
+        assert!(matches!(
+            coordinates.candidate(&logical, vec![ordinary])?,
+            Candidate::Present {
+                kind: PathKind::File,
+                ..
+            }
+        ));
+        assert!(matches!(
+            coordinates.candidate(&logical, vec![alias])?,
+            Candidate::Present {
+                kind: PathKind::Symlink(_),
+                ..
+            }
+        ));
         Ok(())
     }
 }
