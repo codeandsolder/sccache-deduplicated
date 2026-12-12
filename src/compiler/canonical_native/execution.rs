@@ -44,10 +44,12 @@ impl ExecutionProjection {
         input: &Path,
         observations: &super::super::discovery::DiscoveryPaths,
         preprocessed: &[u8],
+        relative_output: Option<&Path>,
     ) -> Option<Self> {
         let marker_parents = PreprocessedAnalysis::new(preprocessed, None, true).relative_parents;
         let parents =
-            NativeSourcePaths::relative_parent_count(cwd, input, observations, marker_parents);
+            NativeSourcePaths::relative_parent_count(cwd, input, observations, marker_parents)
+                .max(relative_output.map_or(0, super::parent_depth));
         if parents == 0 {
             return Some(self);
         }
@@ -88,6 +90,33 @@ impl ExecutionProjection {
         }
         self.maps.sort_by_key(|map| map.physical.len());
         Some(self)
+    }
+
+    /// Relative split DWARF companions encode their actual output spelling.
+    /// Keep that spelling while proving that the projected cwd and output
+    /// parent describe the same placement. Parent traversals extend the
+    /// projection; physical aliases cannot silently change its geometry.
+    pub(in crate::compiler) fn verify_relative_output(
+        &self,
+        cwd: &Path,
+        output: &Path,
+        logical_cwd: &str,
+    ) -> Result<()> {
+        use super::super::canonical_paths::{lexical_path, physical_operand};
+        ensure!(output.is_relative(), "output must be relative");
+        let parent = output.parent().context("missing output parent")?;
+        let physical =
+            physical_operand(cwd, parent).context("output parent traversal crosses a symlink")?;
+        let mut transformer = PathTransformer::new();
+        self.configure(&mut transformer);
+        let mut inputs = CompilerInputs::new(transformer);
+        let placed = inputs.directory(&physical)?;
+        let expected = lexical_path(&Path::new(logical_cwd).join(parent));
+        ensure!(
+            Path::new(&placed) == expected,
+            "relative output geometry differs in projected namespace"
+        );
+        Ok(())
     }
 
     pub(in crate::compiler) fn expected_preprocessing(&self, bytes: &[u8]) -> Vec<u8> {
@@ -598,6 +627,7 @@ mod tests {
                     Path::new("../src/probe.c"),
                     &super::super::super::discovery::DiscoveryPaths::default(),
                     markers.as_bytes(),
+                    None,
                 )
                 .context("missing relative projection")?;
             let mut transformer = PathTransformer::new();

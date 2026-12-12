@@ -939,12 +939,11 @@ pub(super) fn relocatable_gcov(
     })
 }
 
-pub(super) fn relocatable_split_dwarf(args: &ParsedArguments) -> bool {
+pub(super) fn projectable_split_dwarf(args: &ParsedArguments) -> bool {
     let (Some(object), Some(dwo)) = (args.outputs.get("obj"), args.outputs.get("dwo")) else {
         return false;
     };
-    if !object.path.is_absolute()
-        || dwo.path != object.path.with_extension("dwo")
+    if dwo.path != object.path.with_extension("dwo")
         || serialized_compiler_paths(args)
         || observes_invocation(args)
     {

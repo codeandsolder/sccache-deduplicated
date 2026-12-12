@@ -2748,12 +2748,17 @@ where
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
             && relocatable_object(&parsed_args);
-        let relocate_split_dwarf = native_identity
+        let project_split_dwarf = native_identity
             && matches!(
                 self.compiler.kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
-            && super::canonical_native::relocatable_split_dwarf(&parsed_args);
+            && super::canonical_native::projectable_split_dwarf(&parsed_args);
+        let relocate_split_dwarf =
+            project_split_dwarf && parsed_args.outputs["obj"].path.is_absolute();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let relative_split_output = (project_split_dwarf && !relocate_split_dwarf)
+            .then(|| parsed_args.outputs["obj"].path.as_path());
         // Both GCC and Clang can replay the already preprocessed assembly
         // stream in a qualified source coordinate system. Explicit assembler
         // outputs or extensions that observe physical arguments stay literal.
@@ -2856,7 +2861,7 @@ where
         // projection for ordinary relocatable objects and serialized IR.
         let projection = if (gcov_candidate
             || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args))
-            || ((relocate_native_object || relocate_split_dwarf)
+            || ((relocate_native_object || project_split_dwarf)
                 && !super::canonical_native::serialized_compiler_paths(&parsed_args)))
             && self.stdin.is_none()
             && !super::canonical_native::observes_invocation(&parsed_args)
@@ -2868,8 +2873,13 @@ where
             && let Some(preparation) = &native
             && let Some((_, observed, false)) = &source_observation
             && let Some(projection) = super::canonical_native::ExecutionProjection::new(paths)
-                .with_relative_geometry(&cwd, &parsed_args.input, observed, &preprocessor_output)
-        {
+                .with_relative_geometry(
+                    &cwd,
+                    &parsed_args.input,
+                    observed,
+                    &preprocessor_output,
+                    relative_split_output,
+                ) {
             let mut transformer = dist::PathTransformer::new();
             projection.configure(&mut transformer);
             let candidate = self
@@ -2891,6 +2901,9 @@ where
                         );
                     }
                     projection.command(&mut command)?;
+                    if let Some(output) = relative_split_output {
+                        projection.verify_relative_output(&cwd, output, &command.cwd)?;
+                    }
                     anyhow::ensure!(
                         command.executable == self.executable.to_string_lossy(),
                         "source projection overlaps compiler executable"
@@ -3334,6 +3347,7 @@ where
                 &parsed_args.input,
                 &super::discovery::DiscoveryPaths::default(),
                 &preprocessor_output,
+                None,
             )
         } else {
             None
