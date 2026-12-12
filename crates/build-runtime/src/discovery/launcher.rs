@@ -173,7 +173,8 @@ impl PinnedRead {
             "launcher attempted to open a non-regular filesystem object"
         );
         // procfs/sysfs and other kernel pseudo-files can implement arbitrary
-        // behavior behind a regular-file mode. Admit ordinary storage only.
+        // behavior behind a regular-file mode. Admit ordinary storage and
+        // only explicitly modeled procfs observation records.
         let fs_type = fstatfs(&self.inode)?.f_type;
         let procfd = PathBuf::from(format!("/proc/self/fd/{}", self.inode.as_raw_fd()));
         let admitted_proc = fs_type == 0x9fa0
@@ -629,7 +630,7 @@ fn private_clone3(pid: Pid, address: u64, size: u64) -> Result<bool> {
         _ => false,
     };
     Ok(extra_clear
-        && flags & 0xff == 0
+        && flags.trailing_zeros() >= 8
         && signal == libc::SIGCHLD as u64
         && private_clone(flags | signal))
 }

@@ -2399,6 +2399,26 @@ fn tracee_exited(
     Ok(())
 }
 
+fn tracee_forked(
+    pid: Pid,
+    observations: &mut Observations<'_>,
+    tracees: &mut Tracees<'_>,
+) -> Result<()> {
+    observations.descriptor_origins.disable();
+    if let Some(child) = tracees.event(pid)? {
+        if tracees.insert(child)? {
+            tracees.newborn.insert(child);
+        }
+        ensure!(
+            observations.mode != DiscoveryMode::GuardedSelectExecutable
+                || tracees.live.len() <= 256,
+            "guarded launcher process limit exceeded"
+        );
+        tracees.resume_mode(pid, None, observations.resume_mode())?;
+    }
+    Ok(())
+}
+
 fn trace(
     root: Pid,
     observations: &mut Observations<'_>,
@@ -2434,18 +2454,7 @@ fn trace(
                 _,
                 libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK,
             ) => {
-                observations.descriptor_origins.disable();
-                if let Some(child) = tracees.event(pid)? {
-                    if tracees.insert(child)? {
-                        tracees.newborn.insert(child);
-                    }
-                    ensure!(
-                        observations.mode != DiscoveryMode::GuardedSelectExecutable
-                            || tracees.live.len() <= 256,
-                        "guarded launcher process limit exceeded"
-                    );
-                    tracees.resume_mode(pid, None, observations.resume_mode())?;
-                }
+                tracee_forked(pid, observations, tracees)?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) => {
                 observations.descriptor_origins.opened.clear();

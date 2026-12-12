@@ -59,7 +59,7 @@ impl RestrictedProbeInputs {
         use crate::build_runtime::{FileVersion, TreeMetadata, try_reflink};
         use std::{
             io::Write as _,
-            os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+            os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
         };
         let metadata = fs::metadata(source)?;
         let normalized = TreeMetadata::compiler_file(metadata.mode());
@@ -80,7 +80,10 @@ impl RestrictedProbeInputs {
             file.set_permissions(std::fs::Permissions::from_mode(normalized.mode))?;
             return Ok(true);
         }
-        let input = std::fs::File::open(source)?;
+        let input = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(source)?;
         let version = FileVersion::from(&metadata);
         anyhow::ensure!(
             FileVersion::from(&input.metadata()?) == version,
