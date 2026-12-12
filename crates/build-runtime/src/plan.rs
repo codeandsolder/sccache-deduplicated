@@ -420,6 +420,7 @@ mod tests {
             stderr: path(b"/lease/script/stderr")?,
         };
         let command = CommandSpec {
+            argv0: None,
             umask: 0o027,
             stdin: None,
             executable: path(b"/lease/build-script")?,
@@ -496,6 +497,7 @@ mod tests {
             required_outputs: vec![path(b"/output")?],
             action: PlanAction::Compile {
                 command: CommandSpec {
+                    argv0: None,
                     umask: 0o022,
                     stdin: None,
                     executable: path(b"/tool/rustc")?,

@@ -303,6 +303,7 @@ impl CapturedInputs {
     ) -> Result<crate::build_runtime::CommandSpec> {
         use std::os::unix::ffi::OsStrExt;
         Ok(crate::build_runtime::CommandSpec {
+            argv0: None,
             executable: self.executable.clone(),
             arguments: capture
                 .arguments
@@ -1061,7 +1062,7 @@ impl LinkInputs {
         let Ok(environment) = driver::environment(self, capture) else {
             return false;
         };
-        let Ok(output) = std::process::Command::new(&self.compiler)
+        let Ok(output) = crate::compiler::process_command(&self.compiler)
             .current_dir(cwd)
             .env_clear()
             .envs(environment)

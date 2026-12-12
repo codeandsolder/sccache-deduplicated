@@ -20,6 +20,7 @@ pub(in crate::compiler) struct ExecutionProjection {
     maps: Vec<PrefixMap>,
     verified_tree: Option<TreeId>,
     explicit_prefix_maps: bool,
+    generated_file_maps: bool,
 }
 
 impl ExecutionProjection {
@@ -30,6 +31,7 @@ impl ExecutionProjection {
             maps: paths.maps.clone(),
             verified_tree: None,
             explicit_prefix_maps: paths.explicit_prefix_maps,
+            generated_file_maps: !paths.debug_only,
         }
     }
 
@@ -42,10 +44,12 @@ impl ExecutionProjection {
         input: &Path,
         observations: &super::super::discovery::DiscoveryPaths,
         preprocessed: &[u8],
+        relative_output: Option<&Path>,
     ) -> Option<Self> {
         let marker_parents = PreprocessedAnalysis::new(preprocessed, None, true).relative_parents;
         let parents =
-            NativeSourcePaths::relative_parent_count(cwd, input, observations, marker_parents);
+            NativeSourcePaths::relative_parent_count(cwd, input, observations, marker_parents)
+                .max(relative_output.map_or(0, super::parent_depth));
         if parents == 0 {
             return Some(self);
         }
@@ -86,6 +90,33 @@ impl ExecutionProjection {
         }
         self.maps.sort_by_key(|map| map.physical.len());
         Some(self)
+    }
+
+    /// Relative split DWARF companions encode their actual output spelling.
+    /// Keep that spelling while proving that the projected cwd and output
+    /// parent describe the same placement. Parent traversals extend the
+    /// projection; physical aliases cannot silently change its geometry.
+    pub(in crate::compiler) fn verify_relative_output(
+        &self,
+        cwd: &Path,
+        output: &Path,
+        logical_cwd: &str,
+    ) -> Result<()> {
+        use super::super::canonical_paths::{lexical_path, physical_operand};
+        ensure!(output.is_relative(), "output must be relative");
+        let parent = output.parent().context("missing output parent")?;
+        let physical =
+            physical_operand(cwd, parent).context("output parent traversal crosses a symlink")?;
+        let mut transformer = PathTransformer::new();
+        self.configure(&mut transformer);
+        let mut inputs = CompilerInputs::new(transformer);
+        let placed = inputs.directory(&physical)?;
+        let expected = lexical_path(&Path::new(logical_cwd).join(parent));
+        ensure!(
+            Path::new(&placed) == expected,
+            "relative output geometry differs in projected namespace"
+        );
+        Ok(())
     }
 
     pub(in crate::compiler) fn expected_preprocessing(&self, bytes: &[u8]) -> Vec<u8> {
@@ -156,6 +187,7 @@ impl ExecutionProjection {
 
     fn arguments(&self, arguments: &[String]) -> Result<Vec<String>> {
         let mut result = Vec::new();
+        let mut identities = Vec::new();
         for argument in ArgsIter::new(
             arguments.iter().map(OsString::from),
             (gcc::ARGS, clang::ARGS),
@@ -188,14 +220,33 @@ impl ExecutionProjection {
                     "source layout overlaps compiler search roots"
                 );
             }
-            if tokens.len() == 1
+            if !matches!(argument, crate::compiler::args::Argument::Raw(_))
+                && tokens.len() == 1
                 && let Some(mapped) = self.prefix_option(&tokens[0])
             {
-                result.push(mapped);
+                // Physical prefix lengths determine the original precedence,
+                // but consecutive identity substitutions in the realized
+                // namespace have no relative precedence. Canonicalize just
+                // that run; never move across a non-identity substitution
+                // or any other argument, including a forwarded operand.
+                let identity = mapped.split_once('=').is_some_and(|(_, operands)| {
+                    prefix_map_text(self.kind, operands).is_some_and(|(from, to)| from == to)
+                });
+                if identity {
+                    identities.push(mapped);
+                } else {
+                    identities.sort_unstable();
+                    result.append(&mut identities);
+                    result.push(mapped);
+                }
                 continue;
             }
+            identities.sort_unstable();
+            result.append(&mut identities);
             result.extend(tokens);
         }
+        identities.sort_unstable();
+        result.append(&mut identities);
         Ok(result)
     }
 
@@ -274,9 +325,17 @@ impl ExecutionProjection {
             });
             let mapped = mapped.as_deref().unwrap_or(name);
             let macro_matches = !builtin || !observes_builtin || {
-                let lhs = possible_names(name, &macro_before);
-                let rhs = possible_names(mapped, &macro_after);
-                lhs.len() == 1 && lhs == rhs
+                if self.generated_file_maps {
+                    // Cargo's homogeneous -ffile-prefix-map policy has
+                    // known compiler precedence. Shadowed parent maps
+                    // do not contribute additional filename values.
+                    generated_filename(self.kind, name, &macro_before)
+                        == generated_filename(self.kind, mapped, &macro_after)
+                } else {
+                    let lhs = possible_names(name, &macro_before);
+                    let rhs = possible_names(mapped, &macro_after);
+                    lhs.len() == 1 && lhs == rhs
+                }
             };
             let debug_matches = !self.explicit_prefix_maps || {
                 let lhs = matching_names(name, &debug_before);
@@ -285,11 +344,30 @@ impl ExecutionProjection {
                 // execution path; an explicit substitution must survive.
                 lhs == rhs && lhs.len() <= 1
             };
+            if !macro_matches || !debug_matches {
+                log::debug!(
+                    "Source filename projection mismatch: {:?} -> {:?}; macro {:?} -> {:?}; debug {:?} -> {:?}",
+                    String::from_utf8_lossy(name),
+                    String::from_utf8_lossy(mapped),
+                    possible_names(name, &macro_before),
+                    possible_names(mapped, &macro_after),
+                    matching_names(name, &debug_before),
+                    matching_names(mapped, &debug_after)
+                );
+            }
             macro_matches && debug_matches
         };
+        // The second GCC preamble marker is a debug working-directory
+        // coordinate, not a filename that a frontend builtin can return.
+        // A later genuine #line with identical bytes remains a source name.
+        let cwd_marker = (self.kind == CCompilerKind::Gcc)
+            .then(|| gcc_working_directory_marker(original, physical_cwd))
+            .flatten();
         let mut matches = check(physical_cwd.as_os_str().as_encoded_bytes(), false);
         rewrite_linemarkers(original, |name| {
-            matches &= MarkerName::parse(name).is_some_and(|marker| check(&marker.decoded, true));
+            let builtin = !cwd_marker.is_some_and(|marker| std::ptr::eq(marker, name));
+            matches &=
+                MarkerName::parse(name).is_some_and(|marker| check(&marker.decoded, builtin));
             None
         });
         matches
@@ -407,7 +485,8 @@ impl ExecutionProjection {
                 .iter()
                 .map(|(name, value)| (name.into(), value.into())),
             0o022,
-        )?;
+        )?
+        .with_argv0(command.argv0.clone())?;
         let output = super::super::preparation::with_discovery_control(|control| {
             inputs.projected_discovery(&invocation, control)
         })
@@ -480,6 +559,23 @@ fn prefix_maps<'a>(
     .collect()
 }
 
+/// GCC's file-prefix maps are last-match wins. Clang chooses the longest
+/// matching prefix, keeping the first entry for a duplicate prefix. Apply
+/// this only to our homogeneous generated file-map policy, not arbitrary
+/// mixed caller macro/file/debug options.
+fn generated_filename(kind: CCompilerKind, name: &[u8], maps: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let matches = maps.iter().rev().filter_map(|(from, to)| {
+        name.strip_prefix(*from)
+            .map(|suffix| (from.len(), *to, suffix))
+    });
+    let selected = match kind {
+        CCompilerKind::Gcc => matches.into_iter().next(),
+        CCompilerKind::Clang => matches.max_by_key(|(length, _, _)| *length),
+        _ => None,
+    };
+    selected.map_or_else(|| name.to_vec(), |(_, to, suffix)| [to, suffix].concat())
+}
+
 fn matching_names(name: &[u8], maps: &[(&[u8], &[u8])]) -> std::collections::BTreeSet<Vec<u8>> {
     maps.iter()
         .filter_map(|(from, to)| {
@@ -531,6 +627,7 @@ mod tests {
                     Path::new("../src/probe.c"),
                     &super::super::super::discovery::DiscoveryPaths::default(),
                     markers.as_bytes(),
+                    None,
                 )
                 .context("missing relative projection")?;
             let mut transformer = PathTransformer::new();
@@ -615,6 +712,143 @@ mod tests {
                 &wrong,
                 Path::new(source),
             ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_nested_file_maps_preserve_the_effective_filename() -> Result<()> {
+        for kind in [CCompilerKind::Gcc, CCompilerKind::Clang] {
+            let paths = NativeSourcePaths {
+                kind,
+                language: crate::compiler::Language::C,
+                debug_only: false,
+                explicit_prefix_maps: false,
+                maps: vec![
+                    PrefixMap {
+                        physical: "/physical/target".into(),
+                        canonical: "/canonical/target".into(),
+                    },
+                    PrefixMap {
+                        physical: "/physical/target/out".into(),
+                        canonical: "/canonical/out".into(),
+                    },
+                    PrefixMap {
+                        physical: "/physical/target/out/probe".into(),
+                        canonical: "/canonical/probe".into(),
+                    },
+                ],
+            };
+            let projection = ExecutionProjection::new(&paths);
+            let original = paths.compiler_options().collect::<Vec<_>>();
+            let projected = projection.arguments(
+                &original
+                    .iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
+            )?;
+            let marker = b"# 1 \"/physical/target/out/probe/source.c\"\nconst char *name = __builtin_FILE();\n";
+            assert!(projection.filename_contracts_match(
+                marker,
+                &original,
+                &projected,
+                Path::new("/physical/target/out/probe")
+            ));
+            let mut wrong = projected;
+            wrong.retain(|arg| !arg.starts_with("-ffile-prefix-map=/canonical/probe="));
+            wrong.push("-ffile-prefix-map=/canonical/probe=/wrong".into());
+            assert!(!projection.filename_contracts_match(
+                marker,
+                &original,
+                &wrong,
+                Path::new("/physical/target/out/probe")
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gcc_working_directory_is_not_a_builtin_source_filename() -> Result<()> {
+        let cwd = Path::new("/physical/build");
+        let paths = NativeSourcePaths {
+            kind: CCompilerKind::Gcc,
+            language: crate::compiler::Language::C,
+            debug_only: true,
+            explicit_prefix_maps: false,
+            maps: vec![
+                PrefixMap {
+                    physical: "/physical/build".into(),
+                    canonical: "/canonical/build".into(),
+                },
+                PrefixMap {
+                    physical: "/physical/source".into(),
+                    canonical: "/canonical/source".into(),
+                },
+            ],
+        };
+        let projection = ExecutionProjection::new(&paths);
+        let args = [
+            "-fmacro-prefix-map=/physical/source/=",
+            "-fdebug-prefix-map=/physical/build=/canonical/build",
+            "-fdebug-prefix-map=/physical/source=/canonical/source",
+        ];
+        let original = args.map(OsString::from);
+        let projected = projection.arguments(&args.map(str::to_owned))?;
+        let ordinary = b"# 0 \"/physical/source/native.c\"\n# 1 \"/physical/build//\"\n# 1 \"/physical/source/native.c\"\nconst char *name = __builtin_FILE();\n";
+        assert!(projection.filename_contracts_match(ordinary, &original, &projected, cwd));
+        let mut explicit_line = ordinary.to_vec();
+        explicit_line.extend_from_slice(
+            b"# 1 \"/physical/build//\"\nconst char *other = __builtin_FILE();\n",
+        );
+        assert!(!projection.filename_contracts_match(&explicit_line, &original, &projected, cwd));
+        Ok(())
+    }
+
+    #[test]
+    fn projected_identity_maps_have_stable_order_without_crossing_real_substitutions() -> Result<()>
+    {
+        for kind in [CCompilerKind::Gcc, CCompilerKind::Clang] {
+            let paths = NativeSourcePaths {
+                kind,
+                language: crate::compiler::Language::C,
+                debug_only: false,
+                explicit_prefix_maps: false,
+                maps: vec![
+                    PrefixMap {
+                        physical: "/short".into(),
+                        canonical: "/source".into(),
+                    },
+                    PrefixMap {
+                        physical: "/very/long/physical/root".into(),
+                        canonical: "/registry".into(),
+                    },
+                ],
+            };
+            let projection = ExecutionProjection::new(&paths);
+            let source = "-ffile-prefix-map=/short=/source".to_owned();
+            let registry = "-ffile-prefix-map=/very/long/physical/root=/registry".to_owned();
+            let substitution = "-ffile-prefix-map=/short=/other".to_owned();
+            let first = projection.arguments(&[source.clone(), registry.clone()])?;
+            assert_eq!(
+                first,
+                projection.arguments(&[registry.clone(), source.clone()])?
+            );
+            assert_eq!(
+                projection.arguments(&[source.clone(), substitution.clone(), registry.clone()])?,
+                [
+                    "-ffile-prefix-map=/source=/source",
+                    "-ffile-prefix-map=/source=/other",
+                    "-ffile-prefix-map=/registry=/registry"
+                ]
+            );
+            assert_ne!(
+                projection.arguments(&[source.clone(), substitution.clone(), registry.clone()])?,
+                projection.arguments(&[substitution, source.clone(), registry])?
+            );
+            assert_eq!(
+                projection.arguments(&["--".into(), source.clone()])?,
+                ["--".to_owned(), source]
+            );
         }
         Ok(())
     }

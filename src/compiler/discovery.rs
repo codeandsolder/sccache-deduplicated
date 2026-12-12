@@ -4,7 +4,7 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 use crate::build_runtime::DiscoveryMode;
@@ -115,7 +115,7 @@ impl DiscoveryPaths {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         {
-            let mut command = Command::new(executable);
+            let mut command = crate::compiler::process_command(executable);
             command
                 .current_dir(cwd)
                 .env_clear()

@@ -330,6 +330,7 @@ pub fn generate_native_command(
         arguments.extend(dist::osstrings_to_strings(&parsed_args.unhashed_args)?);
         arguments.extend(output_style.dist_args(path_transformer, &parsed_args.input, out_file)?);
         Some(crate::compiler::NativeCommand {
+            argv0: None,
             executable: path_transformer.as_dist(&executable.canonicalize().ok()?)?,
             arguments,
             env_vars: dist::osstring_tuples_to_strings(env_vars)?,

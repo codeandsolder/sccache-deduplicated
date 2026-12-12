@@ -1049,12 +1049,7 @@ impl NativeCompilerClient {
         });
         let resolved = Arc::new(std::sync::Mutex::new(None));
         let dependency_resolver = self.dependency_resolver(&plan, &resolved);
-        let (fingerprint, key) = crate::server::activity::record_action_fingerprint(&plan.spec)?;
-        debug!(
-            "native action {key:?}: components={:?}; input trees={:?}",
-            fingerprint.components,
-            plan.inputs.iter().map(PreparedTree::id).collect::<Vec<_>>()
-        );
+        let key = record_native_command(&plan)?;
         let provenance_directory = self.provenance_directory.clone();
         let provenance_limit = self.policy.max_metadata_bytes;
         let provenance_plan = provenance_directory.as_ref().map(|_| plan.clone());
@@ -1140,6 +1135,18 @@ impl NativeCompilerClient {
         .await?;
         Ok((result, key))
     }
+}
+
+fn record_native_command(plan: &CompilerPlan) -> Result<crate::build_runtime::ActionKey> {
+    let (fingerprint, key) = crate::server::activity::record_action_fingerprint(&plan.spec)?;
+    debug!(
+        "native action {key:?}: components={:?}; input trees={:?}",
+        fingerprint.components,
+        plan.inputs.iter().map(PreparedTree::id).collect::<Vec<_>>()
+    );
+    let command = &plan.spec.command;
+    trace!(target: "native_command_arguments", "Native action {key:?}: cwd={:?} argv={:?}", command.cwd, command.arguments.iter().map(|arg| String::from_utf8_lossy(arg)).collect::<Vec<_>>());
+    Ok(key)
 }
 
 async fn record_completed_provenance(
@@ -3321,7 +3328,15 @@ pub(super) async fn compile(
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
     let mut reports = Vec::new();
     let mut result = if let Some(RustLinkExecution::Split(link)) = split {
-        execute_split_link(&invocation, plan, *link, mode, pool, &mut reports).await?
+        Box::pin(execute_split_link(
+            &invocation,
+            plan,
+            *link,
+            mode,
+            pool,
+            &mut reports,
+        ))
+        .await?
     } else {
         if let Some(RustLinkExecution::Whole(inputs)) = split {
             plan = prepare_whole_link(&invocation, plan, inputs, pool).await?;
@@ -4124,7 +4139,12 @@ mod tests {
     ) -> Result<CompilerPlan> {
         let target = root.join("target");
         let profile = target.join("debug");
-        let out = profile.join("build/boringssl-0123456789abcdef/out");
+        let package = if alternate {
+            "another-package-fedcba9876543210"
+        } else {
+            "boringssl-0123456789abcdef"
+        };
+        let out = profile.join("build").join(package).join("out");
         let cwd = out.join("native-cxx/build");
         for directory in [&cwd, &profile.join("deps"), &profile.join("bin")] {
             std::fs::create_dir_all(directory)?;
@@ -4411,6 +4431,10 @@ mod tests {
         let fingerprint = first.spec.action_request()?.action_fingerprint()?;
         let other = second.spec.action_request()?.action_fingerprint()?;
         if fingerprint != other {
+            eprintln!(
+                "first command: {:?}\nsecond command: {:?}",
+                first.spec.command, second.spec.command
+            );
             let first_tree = first.spec.root.recipe.compose_prepared(&first.inputs)?;
             let second_tree = second.spec.root.recipe.compose_prepared(&second.inputs)?;
             for path in first_tree.entries.keys().chain(
@@ -4460,6 +4484,121 @@ mod tests {
             "independent sandbox executions differed"
         );
         assert_eq!(store.duplicate_misses()?.total.identical_outputs, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GCC and Linux Bubblewrap"]
+    fn native_cargo_marked_target_relocation() -> Result<()> {
+        verify_native_cargo_marked_target_relocation(
+            "gcc",
+            "native.cc",
+            b"extern const char *const path = __FILE__;\n",
+            true,
+        )
+    }
+
+    #[test]
+    #[ignore = "requires Clang and Linux Bubblewrap"]
+    fn native_cargo_clang_assembly_target_relocation() -> Result<()> {
+        for debug in [false, true] {
+            verify_native_cargo_marked_target_relocation(
+                "clang",
+                "native.S",
+                b".section .rodata\n.ascii __FILE__\n",
+                debug,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn verify_native_cargo_marked_target_relocation(
+        compiler: &str,
+        filename: &str,
+        contents: &[u8],
+        debug: bool,
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let rt = tokio::runtime::Runtime::new()?;
+        let compiler = which::which_in(compiler, Some("/usr/bin:/bin"), temp.path())?;
+        let creator = ProcessCommandCreator::new(&Client::new_num(1));
+        let config = config()?;
+        let digests = SourceDigestCache::default();
+        let cargo = temp.path().join("independent-registry-root");
+        std::fs::create_dir_all(cargo.join("registry/src"))?;
+        let plan = |package: &str| -> Result<_> {
+            let target = temp.path().join(package).join("target");
+            let out = target.join("debug/build").join(package).join("out");
+            let cwd = out.join("build");
+            std::fs::create_dir_all(&cwd)?;
+            std::fs::write(target.join("CACHEDIR.TAG"), b"")?;
+            let source = out.join(filename);
+            std::fs::write(&source, contents)?;
+            let environment = vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("LANG".into(), "C".into()),
+                ("CARGO_HOME".into(), cargo.as_os_str().to_owned()),
+                (
+                    "CARGO_MANIFEST_DIR".into(),
+                    temp.path().join(package).into_os_string(),
+                ),
+                ("OUT_DIR".into(), out.into_os_string()),
+                (
+                    "SCCACHE_CANONICAL_TARGET_ROOT".into(),
+                    target.into_os_string(),
+                ),
+            ];
+            let mut args = vec![
+                "-c".into(),
+                "-MD".into(),
+                "-MF".into(),
+                "native.d".into(),
+                source.into_os_string(),
+                "-o".into(),
+                "native.o".into(),
+            ];
+            if debug {
+                args.push("-g".into());
+            }
+            let hash =
+                hash_test_invocation(&rt, &creator, &compiler, &cwd, &args, &environment, &config)?;
+            let compilation = hash.compilation;
+            let mut transformer = dist::PathTransformer::new();
+            let mut remote = compilation.generate_native_command(&mut transformer)?;
+            let (outputs, layout, packagers) = prepare_dispatch(
+                compilation,
+                &mut remote,
+                transformer,
+                &cwd,
+                &mut None,
+                &config.compiler_aliases,
+            )?;
+            CompilerPlan::prepare(
+                remote,
+                &cwd,
+                (outputs, Vec::new()),
+                layout,
+                packagers,
+                (ContentId::of(b"test"), &hash.key),
+                (&digests, None),
+            )
+        };
+        let first = plan("pkg-first")?;
+        let second = plan("pkg-second-with-a-much-longer-physical-directory-name")?;
+        assert_eq!(
+            first.spec.command, second.spec.command,
+            "relocated native commands differ"
+        );
+        let store = NativeStore::open(&temp.path().join("cas"))?;
+        let (first_result, first_key, _) = execute_cxx_cargo_plan(&first, &store, temp.path())?;
+        let (second_result, second_key, _) = execute_cxx_cargo_plan(&second, &store, temp.path())?;
+        assert_eq!(
+            first_key,
+            second_key,
+            "different components: {:?}",
+            first_key.differing_components(&second_key)
+        );
+        assert_eq!(first_result, second_result);
         Ok(())
     }
 

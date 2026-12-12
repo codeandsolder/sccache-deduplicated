@@ -131,6 +131,9 @@ fn render_diagnostics(bytes: &[u8]) -> Result<()> {
 pub fn local_command(command: &CommandSpec, inherit_stdin: bool) -> Command {
     use std::os::unix::process::CommandExt as _;
     let mut process = Command::new(command.executable.as_path());
+    if let Some(argv0) = &command.argv0 {
+        process.arg0(OsStr::from_bytes(argv0));
+    }
     process
         .args(command.arguments.iter().map(|arg| OsStr::from_bytes(arg)))
         .current_dir(command.cwd.as_path())
@@ -398,6 +401,7 @@ mod tests {
             stderr: path("stderr")?,
         };
         let command = CommandSpec {
+            argv0: None,
             umask: 0o022,
             stdin: None,
             executable: sccache_build::BuildPath::new(b"/bin/sh".to_vec())?,

@@ -1836,6 +1836,38 @@ fn normalize_native_delivery_arguments(arguments: &mut Vec<Argument<ArgData>>) -
     artifacts
 }
 
+/// Lower the same independent fields used for semantic identity into the
+/// actual worker invocation. Preserve typed operands outside those fields.
+fn normalize_native_execution_arguments(arguments: &mut Vec<Argument<ArgData>>) -> Result<()> {
+    if arguments.iter().any(|arg| arg.flag_or_raw() == "--") {
+        return Ok(());
+    }
+    let mut fields = Vec::new();
+    arguments.retain(|argument| {
+        if matches!(argument, Argument::Raw(_)) {
+            return true;
+        }
+        let flag = argument.flag_or_raw();
+        let value = match argument {
+            Argument::WithValue(_, value, _) => Some(value.clone().into_arg_os_string()),
+            _ => None,
+        };
+        if super::rust_key_arguments::execution_field(flag, value.as_deref()) {
+            fields.push((flag.to_owned(), value));
+            false
+        } else {
+            true
+        }
+    });
+    let lowered = super::rust_key_arguments::normalize(&fields, None)
+        .into_iter()
+        .flat_map(|(flag, value)| std::iter::once(flag).chain(value));
+    for arg in ArgsIter::new(lowered, ARGS) {
+        arguments.push(arg?.normalize(NormalizedDisposition::Separated));
+    }
+    Ok(())
+}
+
 /// Keep typed scheduling operands distinct from similarly spelled raw
 /// filenames and values of other options. The actual dependency pass has
 /// validated these flags before the result key is constructed.
@@ -4773,6 +4805,7 @@ where
             && super::rust_key_arguments::parallel_frontend_qualified(&self.version);
         if normalize_jobs {
             effective_arguments.retain(|argument| !execution_parallelism_argument(argument));
+            normalize_native_execution_arguments(&mut effective_arguments)?;
         }
         let hash_os_string_arguments = effective_arguments
             .iter()
@@ -5638,6 +5671,7 @@ impl Compilation for RustCompilation {
                 .context("missing Rust compiler executable name")?,
         );
         Ok(crate::compiler::NativeCommand {
+            argv0: None,
             executable: path_transformer
                 .as_dist(&sysroot_executable)
                 .context("Rust compiler executable has no worker mapping")?,
@@ -10401,6 +10435,45 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     .any(|(key, actual)| key == name && OsStr::new(actual) == value)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn native_manifest_coordinates_follow_unobserved_source_projection() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (mut compilation, _) = cached_clippy_fixture(temp.path())?;
+        compilation.canonical_paths = None;
+        let manifest = compilation.cwd.join("Cargo.toml");
+        compilation.env_vars.extend([
+            (
+                "CARGO_MANIFEST_DIR".into(),
+                compilation.cwd.as_os_str().to_owned(),
+            ),
+            (
+                "CARGO_MANIFEST_PATH".into(),
+                manifest.as_os_str().to_owned(),
+            ),
+        ]);
+        let mut transformer = dist::PathTransformer::new();
+        transformer.add_root_mapping(compilation.cwd.clone(), "/project");
+        let environment = compilation
+            .native_environment(&mut transformer)?
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(environment["CARGO_MANIFEST_DIR"], "/project");
+        assert_eq!(environment["CARGO_MANIFEST_PATH"], "/project/Cargo.toml");
+        compilation
+            .env_dep_names
+            .insert("CARGO_MANIFEST_PATH".into());
+        let environment = compilation
+            .native_environment(&mut transformer)?
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            OsStr::new(&environment["CARGO_MANIFEST_PATH"]),
+            manifest.as_os_str()
+        );
         Ok(())
     }
 

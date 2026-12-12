@@ -28,6 +28,7 @@ mod executable;
 
 fn spec(root: &Path, body: &str) -> Result<CommandSpec> {
     Ok(CommandSpec {
+        argv0: None,
         umask: 0o077,
         executable: BuildPath::new(b"/bin/sh".to_vec())?,
         stdin: None,

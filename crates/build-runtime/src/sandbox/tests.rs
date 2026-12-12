@@ -50,6 +50,7 @@ fn environment_hashing_preserves_bytes_and_empty_values() -> Result<()> {
 fn observed_and_executed_commands_agree_on_native_byte_inputs() -> Result<()> {
     use crate::LinkRequest;
     let valid = CommandSpec {
+        argv0: None,
         umask: 0o022,
         executable: BuildPath::new(b"/bin/tool".to_vec())?,
         cwd: BuildPath::new(b"/src".to_vec())?,
@@ -216,6 +217,43 @@ fn isolated_fixture() -> Result<(tempfile::TempDir, tempfile::TempDir, SandboxPl
     )?;
     plan.tmpfs(SandboxPath::new(Path::new("/tmp"))?)?;
     Ok((root, output, plan))
+}
+
+#[test]
+#[ignore = "requires installed Bubblewrap and enabled Linux user namespaces"]
+fn executes_explicit_process_name_without_changing_executable() -> Result<()> {
+    use std::io::Seek as _;
+    let (_root, _output, plan) = isolated_fixture()?;
+    let mut command = CommandSpec {
+        argv0: None,
+        umask: 0o022,
+        executable: BuildPath::new(b"/bin/sh".to_vec())?,
+        arguments: vec![b"-c".to_vec(), b"printf '%s' \"$0\"".to_vec()],
+        cwd: BuildPath::new(b"/workspace".to_vec())?,
+        environment: BTreeMap::new(),
+        stdin: None,
+    };
+    let original = command.input_components()?;
+    let name = vec![b'c', b'c', 0xff];
+    command.argv0 = Some(name.clone());
+    let invocation = SandboxInvocation::from_spec(&command)?;
+    assert_ne!(command.input_components()?, original);
+    assert_eq!(invocation.input_components()?, command.input_components()?);
+    let mut status = tempfile::tempfile()?;
+    let result = plan
+        .command(
+            Path::new("/usr/bin/bwrap"),
+            &invocation,
+            status.try_clone()?,
+        )?
+        .output()?;
+    status.rewind()?;
+    verify_status(status, result.status)?;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, name);
+    command.argv0 = Some(vec![0]);
+    assert!(SandboxInvocation::from_spec(&command).is_err());
+    Ok(())
 }
 
 #[test]

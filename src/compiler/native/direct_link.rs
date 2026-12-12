@@ -298,6 +298,7 @@ impl Compilation for LinkCompilation {
             paths.add_root_mapping(root.clone(), super::link_inputs::relocation::LOGICAL_ROOT);
         }
         Ok(crate::compiler::NativeCommand {
+            argv0: crate::compiler::invocation_argv0(self.executable.as_os_str()),
             executable: paths
                 .as_dist_abs(&self.executable)
                 .context("link driver path")?,

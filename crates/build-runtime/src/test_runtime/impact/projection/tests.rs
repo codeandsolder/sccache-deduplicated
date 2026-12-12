@@ -70,6 +70,7 @@ fn add(
         },
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            argv0: None,
             executable: absolute("/rustc")?,
             cwd: absolute("/build")?,
             umask: 0o022,
@@ -396,6 +397,7 @@ fn runtime_spec(root: &TreeManifest) -> Result<ExecutionSpec> {
         },
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            argv0: None,
             executable: absolute("/bin/test")?,
             cwd: absolute("/")?,
             umask: 0o022,

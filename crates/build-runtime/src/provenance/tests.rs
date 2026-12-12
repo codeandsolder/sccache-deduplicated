@@ -44,6 +44,7 @@ fn spec(tree: &TreeManifest, identity: &[u8]) -> Result<ExecutionSpec> {
         },
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            argv0: None,
             executable: BuildPath::new(b"/rustc".to_vec())?,
             cwd: BuildPath::new(b"/".to_vec())?,
             umask: 0o022,

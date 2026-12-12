@@ -712,7 +712,7 @@ pub(super) fn lower_direct_native_target(
         return Ok(parsed.original);
     }
     let dry_run = |args: &[OsString]| {
-        process::Command::new(executable)
+        crate::compiler::process_command(executable)
             .arg("-###")
             .args(args)
             .current_dir(cwd)
@@ -910,7 +910,7 @@ fn direct_native_target_preserves_caller_macros() -> Result<()> {
         )?;
         assert!(!lowered.iter().any(|arg| is_native_codegen_arg(arg)));
         let query = |arguments: &[OsString]| -> Result<Vec<u8>> {
-            let output = process::Command::new(compiler)
+            let output = crate::compiler::process_command(compiler)
                 .current_dir(directory.path())
                 .env_clear()
                 .envs(environment.iter().cloned())
@@ -952,7 +952,7 @@ fn direct_native_target_preserves_actual_assembler_state() -> Result<()> {
     if !compiler.is_file() {
         return Ok(());
     }
-    let help = process::Command::new(compiler)
+    let help = crate::compiler::process_command(compiler)
         .arg("--help-hidden")
         .output()?;
     if !String::from_utf8_lossy(&help.stdout).contains("-Xclangas") {
@@ -2748,19 +2748,26 @@ where
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
             && relocatable_object(&parsed_args);
-        let relocate_split_dwarf = native_identity
+        let project_split_dwarf = native_identity
             && matches!(
                 self.compiler.kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
-            && super::canonical_native::relocatable_split_dwarf(&parsed_args);
-        // A GNU assembly file containing only line markers and section
-        // switches has no instructions or data to describe in DWARF.
-        // Normalize both the semantic input AND the worker's actual input,
-        // not arbitrary source names on nonempty assembly or C/C++ inputs.
-        let can_normalize_assembly = native_identity
+            && super::canonical_native::projectable_split_dwarf(&parsed_args);
+        let relocate_split_dwarf =
+            project_split_dwarf && parsed_args.outputs["obj"].path.is_absolute();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let relative_split_output = (project_split_dwarf && !relocate_split_dwarf)
+            .then(|| parsed_args.outputs["obj"].path.as_path());
+        // Both GCC and Clang can replay the already preprocessed assembly
+        // stream in a qualified source coordinate system. Explicit assembler
+        // outputs or extensions that observe physical arguments stay literal.
+        let can_project_assembly = native_identity
             && !native_source
-            && self.compiler.kind() == CCompilerKind::Gcc
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
             && parsed_args.language == Language::AssemblerToPreprocess
             && relocate_native_object
             && parsed_args.extra_hash_files.is_empty()
@@ -2774,7 +2781,10 @@ where
                             .any(|flag| flag.starts_with(b"-a") || flag.starts_with(b"--listing"))
                     })
             });
-        let canonical_assembly = can_normalize_assembly
+        // The GNU section-only normalization is a separate optimization:
+        // no instructions or data remain to describe in DWARF.
+        let canonical_assembly = (can_project_assembly
+            && self.compiler.kind() == CCompilerKind::Gcc)
             .then(|| super::canonical_native::canonical_section_only_assembly(&preprocessor_output))
             .flatten();
         let canonical_section_assembly = canonical_assembly.is_some();
@@ -2851,7 +2861,7 @@ where
         // projection for ordinary relocatable objects and serialized IR.
         let projection = if (gcov_candidate
             || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args))
-            || ((relocate_native_object || relocate_split_dwarf)
+            || ((relocate_native_object || project_split_dwarf)
                 && !super::canonical_native::serialized_compiler_paths(&parsed_args)))
             && self.stdin.is_none()
             && !super::canonical_native::observes_invocation(&parsed_args)
@@ -2863,8 +2873,13 @@ where
             && let Some(preparation) = &native
             && let Some((_, observed, false)) = &source_observation
             && let Some(projection) = super::canonical_native::ExecutionProjection::new(paths)
-                .with_relative_geometry(&cwd, &parsed_args.input, observed, &preprocessor_output)
-        {
+                .with_relative_geometry(
+                    &cwd,
+                    &parsed_args.input,
+                    observed,
+                    &preprocessor_output,
+                    relative_split_output,
+                ) {
             let mut transformer = dist::PathTransformer::new();
             projection.configure(&mut transformer);
             let candidate = self
@@ -2886,6 +2901,9 @@ where
                         );
                     }
                     projection.command(&mut command)?;
+                    if let Some(output) = relative_split_output {
+                        projection.verify_relative_output(&cwd, output, &command.cwd)?;
+                    }
                     anyhow::ensure!(
                         command.executable == self.executable.to_string_lossy(),
                         "source projection overlaps compiler executable"
@@ -3318,7 +3336,7 @@ where
         // preprocessing probe, but its relative paths must use the same
         // canonical execution frame as an original-source replay.
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let preprocessed_projection = if can_normalize_assembly
+        let preprocessed_projection = if can_project_assembly
             && !canonical_section_assembly
             && !exact_source_coordinates
             && !super::canonical_native::observes_invocation(&parsed_args)
@@ -3329,6 +3347,7 @@ where
                 &parsed_args.input,
                 &super::discovery::DiscoveryPaths::default(),
                 &preprocessor_output,
+                None,
             )
         } else {
             None
@@ -5161,6 +5180,7 @@ mod reachable_stage_tests {
         extra: &[&str],
     ) -> Result<CommandSpec> {
         crate::compiler::NativeCommand {
+            argv0: None,
             executable: packager
                 .executable
                 .to_str()
@@ -5334,6 +5354,7 @@ mod reachable_stage_tests {
             b"#include <limits.h>\nint answer = CHAR_BIT;\n",
         )?;
         let command = crate::compiler::NativeCommand {
+            argv0: None,
             executable: packager
                 .executable
                 .to_str()

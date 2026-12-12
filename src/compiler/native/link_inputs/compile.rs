@@ -92,10 +92,6 @@ fn preprocesses(program: &Path, args: &[OsString]) -> bool {
 }
 
 fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
-    if assembler_information_stage(program, args) {
-        // GNU assembler information queries exit before opening an object.
-        return Ok(Vec::new());
-    }
     let mut outputs = Vec::new();
     let mut dependency = None;
     let mut args = args.iter();
@@ -510,6 +506,54 @@ fn strip_arguments(
 }
 
 impl CompileGraph {
+    fn stage_output_contracts(
+        &mut self,
+        stages: &[(PathBuf, Vec<OsString>)],
+        cwd: &Path,
+        private: &Path,
+    ) -> Result<()> {
+        let mut information_outputs = BTreeSet::new();
+        for (program, args) in stages {
+            self.auxiliary
+                .merge(super::auxiliary::stage_outputs(program, args)?);
+            self.tools.insert(program.clone());
+            for path in output_paths(program, args)? {
+                let path = cwd.join(path);
+                if assembler_information_stage(program, args) {
+                    // The declared destination remains a private output even
+                    // when the assembler exits without producing it. Do not
+                    // treat it as a generated input for a later stage.
+                    if !path.starts_with(private) {
+                        information_outputs.insert(path);
+                    }
+                } else {
+                    if !path.starts_with(private) {
+                        self.outputs.insert(path.clone());
+                    }
+                    self.generated.insert(path);
+                }
+            }
+        }
+        // Normalize auxiliary declarations against the physical cwd.
+        for (path, file) in std::mem::take(&mut self.auxiliary.files) {
+            let path = cwd.join(path);
+            if !path.starts_with(private) {
+                self.auxiliary.declare(path, file);
+            }
+        }
+        self.auxiliary.generated_dirs = std::mem::take(&mut self.auxiliary.generated_dirs)
+            .into_iter()
+            .map(|path| cwd.join(path))
+            .filter(|path| !path.starts_with(private))
+            .map(|path| path.canonicalize())
+            .collect::<std::io::Result<_>>()?;
+        self.generated.extend(self.auxiliary.files.keys().cloned());
+        for path in information_outputs {
+            self.auxiliary.file(path, false);
+        }
+        Ok(())
+    }
+
     pub(super) fn discover(
         driver: &Path,
         stages: &[(PathBuf, Vec<OsString>)],
@@ -526,36 +570,7 @@ impl CompileGraph {
             auxiliary: super::auxiliary::driver_outputs(arguments)?,
             ..Self::default()
         };
-        for (program, args) in stages {
-            graph
-                .auxiliary
-                .merge(super::auxiliary::stage_outputs(program, args)?);
-            graph.tools.insert(program.clone());
-            for path in output_paths(program, args)? {
-                let path = cwd.join(path);
-                if !path.starts_with(private) {
-                    graph.outputs.insert(path.clone());
-                }
-                graph.generated.insert(path);
-            }
-        }
-        // Normalize auxiliary declarations against the same physical cwd as
-        // all other driver edges. Private discovery outputs are not results.
-        for (path, file) in std::mem::take(&mut graph.auxiliary.files) {
-            let path = cwd.join(path);
-            if !path.starts_with(private) {
-                graph.auxiliary.declare(path, file);
-            }
-        }
-        graph.auxiliary.generated_dirs = std::mem::take(&mut graph.auxiliary.generated_dirs)
-            .into_iter()
-            .map(|path| cwd.join(path))
-            .filter(|path| !path.starts_with(private))
-            .map(|path| path.canonicalize())
-            .collect::<std::io::Result<_>>()?;
-        graph
-            .generated
-            .extend(graph.auxiliary.files.keys().cloned());
+        graph.stage_output_contracts(stages, cwd, private)?;
         // GCC and Clang resolve header search and conditional preprocessing
         // themselves, including system headers and forced includes.
         let gcc = stages.iter().any(|(program, _)| gcc_frontend(program));
@@ -1019,18 +1034,29 @@ mod tests {
     }
 
     #[test]
-    fn assembler_version_declares_no_object_but_normal_verbose_assembly_does() -> Result<()> {
+    fn assembler_version_has_optional_output_and_normal_verbose_assembly_requires_it() -> Result<()>
+    {
         for program in ["as", "aarch64-openwrt-linux-musl-as"] {
-            let args = ["--version", "-o", "probe.o", "probe.s"].map(OsString::from);
-            assert_eq!(
-                output_paths(Path::new(program), &args)?,
-                [] as [std::path::PathBuf; 0]
-            );
-            let args = ["-v", "-o", "probe.o", "probe.s"].map(OsString::from);
-            assert_eq!(
-                output_paths(Path::new(program), &args)?,
-                [PathBuf::from("probe.o")]
-            );
+            let cwd = Path::new("/work");
+            let output = cwd.join("probe.o");
+            for (flag, optional) in [("--version", true), ("-v", false)] {
+                let args = [flag, "-o", "probe.o", "probe.s"]
+                    .map(OsString::from)
+                    .to_vec();
+                let mut graph = CompileGraph::default();
+                graph.stage_output_contracts(
+                    &[(program.into(), args)],
+                    cwd,
+                    Path::new("/private"),
+                )?;
+                if optional {
+                    assert!(!graph.auxiliary.files[&output].required);
+                    assert!(!graph.generated.contains(&output));
+                } else {
+                    assert!(graph.outputs.contains(&output));
+                    assert!(graph.generated.contains(&output));
+                }
+            }
         }
         let args = ["-o", "--version", "probe.s"].map(OsString::from);
         assert_eq!(

@@ -4469,6 +4469,15 @@ fn verify_coff_reproduction(fixture: &mut WarmDistFixture) -> anyhow::Result<()>
     Ok(())
 }
 
+#[test]
+#[serial]
+fn test_system_native_split_dwarf_companions() -> anyhow::Result<()> {
+    run_warm_regressions(&[(
+        "relocatable split DWARF companions",
+        verify_native_split_dwarf_companions,
+    )])
+}
+
 fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     for name in ["gcc", "clang"] {

@@ -101,7 +101,7 @@ impl Process {
             .env(
                 "SCCACHE_LOG",
                 if role == "node" {
-                    "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_placement_replay=trace,native_body_transfer=trace"
+                    "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_command_arguments=trace,native_placement_replay=trace,native_body_transfer=trace"
                 } else {
                     "info,native_placement_replay=trace,native_body_transfer=trace"
                 },
@@ -692,6 +692,9 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         .arg(&worker_path)
         .status()?;
     drop(filesystem);
+    if !distributed.success() {
+        report_fleet_logs(&fleet)?;
+    }
     ensure!(
         distributed.success(),
         "shared native daemon regression failed: {distributed}"
@@ -712,6 +715,17 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         scheduler.entries > 0 && worker.actions > 0,
         "no remote native action persisted"
     );
+    Ok(())
+}
+
+fn report_fleet_logs(fleet: &Fleet) -> Result<()> {
+    for process in fleet.worker.iter().chain(std::iter::once(&fleet.scheduler)) {
+        eprintln!(
+            "{}:\n{}",
+            process.log.display(),
+            fs::read_to_string(&process.log)?
+        );
+    }
     Ok(())
 }
 
@@ -2150,7 +2164,10 @@ impl LocalService {
             .env("SCCACHE_CONF", &self.caller_config)
             .env("SCCACHE_CACHED_CONF", &self.cached_config)
             .env("SCCACHE_NO_AUTO_START_SERVER", "1")
-            .env("SCCACHE_LOG", "sccache=debug");
+            .env(
+                "SCCACHE_LOG",
+                "sccache=debug,native_command_arguments=trace",
+            );
         // Keep the explicitly isolated test environment, but let an
         // instrumented client (including one launched through bwrap) write
         // coverage into this test's profile bundle.
@@ -2853,6 +2870,25 @@ fn run_rust_argument_audit(
     ])?;
     assert_eq!(source, "worker");
     assert_ne!(key, changed_policy);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and Rust toolchain"]
+fn native_rust_argument_contract() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("native-args-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service = LocalService::start(&root, &fleet)?;
+    let directory = root.join("direct");
+    fs::create_dir_all(directory.join("build"))?;
+    let config = root.join("direct.toml");
+    fs::write(&config, "client_side_mode = false\n")?;
+    run_rust_argument_audit(&service, &directory, &compiler()?, &config)?;
+    service.stop()?;
+    fleet.finish()?;
     Ok(())
 }
 
@@ -3611,6 +3647,7 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         "direct native compiler path failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let direct_reports = action_reports(&output)?;
     let counters = service.stats()?;
     assert!(counters.dist_compiles.values().sum::<usize>() > 0);
     assert!(counters.forced_recaches > 0);
@@ -3632,6 +3669,9 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     let output = namespace_compilers(&service, &private, &visible, &rustc, false)?;
     eprintln!("namespace compiler elapsed {:.2?}", start.elapsed());
     report_compiler_phases(&output);
+    if !output.status.success() {
+        report_namespace_replay_failure(&root, &format!("{direct_reports:?}"))?;
+    }
     ensure!(
         output.status.success(),
         "native namespace compiler path failed: {}",
@@ -3670,6 +3710,23 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     service.stop()?;
     let (scheduler, worker) = fleet.finish()?;
     assert_eq!(scheduler.entries, worker.actions);
+    Ok(())
+}
+
+fn report_namespace_replay_failure(root: &Path, direct_reports: &str) -> Result<()> {
+    eprintln!("Direct compiler action identities: {direct_reports}");
+    let log = fs::read_to_string(root.join("node.log"))?;
+    for line in log
+        .lines()
+        .filter(|line| {
+            line.contains("Verified native action")
+                || line.contains("TRACE native_command_arguments")
+                || line.contains("runtime closure keyed negative witnesses")
+        })
+        .take(24)
+    {
+        eprintln!("direct probe: {line}");
+    }
     Ok(())
 }
 
@@ -11692,6 +11749,7 @@ fn assembler_fixture_spec(
         )?,
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            argv0: None,
             umask: 0o022,
             stdin: None,
             executable: BuildPath::new(b"/usr/bin/as".to_vec())?,
@@ -13513,6 +13571,7 @@ fn exact_script_spec(
 ) -> Result<ExecutionSpec> {
     let mut spec = assembler_fixture_spec(root, source)?;
     spec.command = CommandSpec {
+        argv0: None,
         umask: 0o027,
         stdin: None,
         executable: BuildPath::new(b"/usr/bin/sh".to_vec())?,

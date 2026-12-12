@@ -1781,9 +1781,11 @@ where
             "guarded launcher selected compiler {}",
             driver.invoked.display()
         );
-        let compiler = self
-            .compiler_info_resolved(driver.invoked.clone(), &cwd, &arguments, &environment)
-            .await?;
+        let compiler = crate::compiler::wrapper::scope(
+            Some(driver.clone()),
+            self.compiler_info_resolved(driver.invoked.clone(), &cwd, &arguments, &environment),
+        )
+        .await?;
         driver.verify_live()?;
         activity::phase(Phase::ParseArguments);
         let CompilerArguments::Ok(hasher) =
@@ -2053,7 +2055,9 @@ where
         let me = self.clone();
 
         util::spawn_on(&self.rt, activity::inherit(async move {
-            let result = std::panic::AssertUnwindSafe(hasher.get_cached_or_compile(
+            #[cfg(all(feature = "dist-client", target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            let selected = selected_driver.clone();
+            let compile = hasher.get_cached_or_compile(
                 CacheCompileContext {
                     service: &me,
                     creator: me.creator.clone(),
@@ -2066,7 +2070,10 @@ where
                     #[cfg(all(feature = "dist-client", target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
                     selected_driver,
                 },
-            ))
+            );
+            #[cfg(all(feature = "dist-client", target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            let compile = crate::compiler::wrapper::scope(selected, compile);
+            let result = std::panic::AssertUnwindSafe(compile)
                 .catch_unwind()
                 .await
                 .map_err(|e| {

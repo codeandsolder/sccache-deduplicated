@@ -151,6 +151,11 @@ where
     let cancellation = CancellationToken::new();
     let guard = cancellation.clone().drop_guard();
     let work = crate::server::activity::inherit_blocking(work);
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let work = super::wrapper::inherit_blocking(work);
     let result = AbortOnDropHandle::new(pool.spawn_blocking(move || {
         ADMISSION.sync_scope(admission, || CANCELLATION.sync_scope(cancellation, work))
     }))

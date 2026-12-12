@@ -92,6 +92,7 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
             },
             mounts: BTreeMap::new(),
             command: CommandSpec {
+                argv0: None,
                 umask: 0o022,
                 stdin: None,
                 executable: BuildPath::new(b"/bin/tool".to_vec())?,

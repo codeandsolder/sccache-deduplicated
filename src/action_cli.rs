@@ -33,6 +33,7 @@ struct Declaration {
     reproducible: bool,
     platform_contract: String,
     executable: String,
+    argv0: Option<String>,
     arguments: Vec<String>,
     cwd: String,
     environment: BTreeMap<String, String>,
@@ -248,6 +249,7 @@ fn prepare(
         root: ExecutionRoot::resolve_prepared(recipe, &inputs)?,
         mounts,
         command: CommandSpec {
+            argv0: declaration.argv0.map(String::into_bytes),
             executable: sandbox_path(declaration.executable)?,
             arguments: declaration
                 .arguments

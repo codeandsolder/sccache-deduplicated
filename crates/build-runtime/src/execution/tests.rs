@@ -225,6 +225,7 @@ fn shell_output_fixture(
         },
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            argv0: None,
             umask: 0o022,
             stdin: None,
             executable: BuildPath::new(b"/bin/sh".to_vec())?,
@@ -721,6 +722,7 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
         platform, root: ExecutionRoot { id: root, recipe: TreeRecipe::union(metadata(0o755), [root]) },
         mounts: BTreeMap::from([(BuildPath::new(b"/src".to_vec())?, src)]),
         command: CommandSpec {
+            argv0: None,
             umask: 0o022,
             stdin: None,
             executable: BuildPath::new(b"/bin/sh".to_vec())?,
@@ -956,6 +958,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         },
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            argv0: None,
             umask: 0o022,
             stdin: None,
             executable: BuildPath::new(b"/bin/sh".to_vec())?,
@@ -1022,6 +1025,7 @@ fn generated_identity_spec() -> Result<ExecutionSpec> {
         },
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            argv0: None,
             umask: 0o022,
             stdin: None,
             executable: BuildPath::new(b"/bin/tool".to_vec())?,
@@ -2906,6 +2910,7 @@ printf 'post-link\n' >> /out/nested/object
             [b"/tmp/generated".to_vec(), b"/out/nested/object".to_vec()]
         );
         execution.run_extended(&CommandSpec {
+            argv0: None,
             executable: BuildPath::new(b"/bin/sh".to_vec())?,
             arguments: vec![b"-c".to_vec(), b"/usr/bin/cat /tmp/generated /src/late.a /out/nested/late.a > /out/nested/object; printf 'linked'; printf 'diagnostic' >&2".to_vec()],
             cwd: request.cwd.clone(),
@@ -3113,6 +3118,7 @@ fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
                     assert_live_link_probes(execution, check)?;
                     assert_modified_link_probes(execution, check)?;
                     execution.run(&CommandSpec {
+            argv0: None,
                         executable: BuildPath::new(b"/bin/sh".to_vec())?,
                         arguments: vec![b"-c".to_vec(), b"/usr/bin/cat /tmp/alias > /out/nested/object; printf 'linked'; printf 'diagnostic' >&2".to_vec()],
                         cwd: request.cwd.clone(),

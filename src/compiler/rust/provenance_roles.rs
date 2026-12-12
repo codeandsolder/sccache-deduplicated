@@ -98,6 +98,7 @@ mod tests {
             },
             mounts: BTreeMap::new(),
             command: CommandSpec {
+                argv0: None,
                 executable: BuildPath::new(b"/rust/bin/rustc".to_vec())?,
                 cwd: BuildPath::new(b"/build".to_vec())?,
                 umask: 0o022,

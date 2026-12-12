@@ -31,6 +31,7 @@ fn spec(args: &[&str]) -> anyhow::Result<ExecutionSpec> {
         },
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            argv0: None,
             umask: 0o022,
             stdin: None,
             executable: BuildPath::new(b"/toolchain/bin/rustc".to_vec())?,

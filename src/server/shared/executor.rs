@@ -344,6 +344,7 @@ pub(super) fn run() -> Result<()> {
     drop(pid_namespace);
     assume(&credentials, &mount, &root, &supervisor)?;
     drop(supervisor);
+    crate::init_logging();
     crate::util::initialize_shared_umask(credentials.umask)?;
     drop(mount);
     drop(root);
