@@ -3042,6 +3042,7 @@ fn retention_recovers_after_worker_owner_capacity_is_released() -> Result<()> {
     reader.read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"immutable result");
     service.close_retention(group, owner)?;
+    drop(service);
     Ok(())
 }
 
