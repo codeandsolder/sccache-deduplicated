@@ -26,6 +26,18 @@ else
 fi
 "$policy" source-contract "$repository/$metadata" > "$scratch/candidate"
 "$policy" source-transition "$scratch/previous" "$scratch/candidate"
+# All declared global action/result key schemas feed the actual Rust key
+# implementation. A changed declaration must retire the old result namespace.
+identity_declarations() {
+    { rg '^result_identity_[a-z_]+=' "$1" || [[ $? == 1 ]]; } | LC_ALL=C sort
+}
+old_protocol="$scratch/old/release-protocol.env"
+new_protocol="$repository/$metadata/release-protocol.env"
+if [[ $(identity_declarations "$old_protocol") != "$(identity_declarations "$new_protocol")" ]] &&
+   [[ $(rg '^result_epoch=' "$old_protocol" || true) == "$(rg '^result_epoch=' "$new_protocol" || true)" ]]; then
+    echo '::error::Global result identity declaration changed without advancing result_epoch.' >&2
+    exit 1
+fi
 shopt -s nullglob
 for directory in migrations schema-reviews; do
     for previous in "$scratch/old/$directory/"*.md; do

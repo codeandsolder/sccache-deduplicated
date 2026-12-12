@@ -104,6 +104,14 @@ pub(super) fn initialize(write: &WriteTransaction, live_actions: bool) -> Result
     Ok(())
 }
 
+pub(super) fn reset(write: &WriteTransaction) -> Result<()> {
+    write.delete_table(ACTION_DIGESTS)?;
+    write.delete_multimap_table(OUTPUT_ACTIONS)?;
+    write.delete_multimap_table(RESULT_ACTIONS)?;
+    write.delete_table(STATE)?;
+    initialize(write, false)
+}
+
 pub(super) fn forget(write: &WriteTransaction, action: ActionKey) -> Result<()> {
     let digests = {
         let mut actions = write.open_table(ACTION_DIGESTS)?;

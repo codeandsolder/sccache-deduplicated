@@ -5,6 +5,9 @@
 #[path = "build_support/product_revision.rs"]
 mod product_revision;
 
+#[path = "build_support/release_contract.rs"]
+mod release_contract;
+
 use product_revision::{revision, watch};
 use std::{fs, io, path::PathBuf};
 
@@ -20,12 +23,7 @@ fn main() -> io::Result<()> {
     let protocol = root.join("contrib/codeandsolder/release-protocol.env");
     watch(&protocol);
     let config = fs::read_to_string(protocol)?;
-    let epoch = config
-        .lines()
-        .find_map(|line| line.strip_prefix("cache_epoch="))
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|epoch| *epoch != 0)
-        .ok_or_else(|| io::Error::other("invalid persistent cache epoch"))?;
+    let epoch = release_contract::epoch(&config, "cache_epoch")?;
     fs::write(output.join("cache-epoch.rs"), format!("{epoch}u64"))?;
     let revision = revision(&root)?;
     fs::write(output.join("source-revision"), &revision)?;

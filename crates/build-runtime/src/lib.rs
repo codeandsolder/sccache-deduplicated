@@ -87,7 +87,12 @@ pub use plan::{
 };
 mod blob_digest;
 mod identity;
+mod result_identity {
+    include!(concat!(env!("OUT_DIR"), "/result-identity.rs"));
+}
 pub use blob_digest::copy_verified;
+/// Durable action/result namespace generation, independent of CAS representation.
+pub use result_identity::RESULT_EPOCH;
 mod incremental;
 pub use incremental::{
     IncrementalHead, IncrementalIdentity, IncrementalPredecessor, IncrementalSupersession,

@@ -106,6 +106,15 @@ pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn reset(write: &WriteTransaction) -> Result<()> {
+    write.open_table(MANIFESTS)?.retain(|_, _| false)?;
+    write.open_table(AGE)?.retain(|_, _| false)?;
+    let mut state = write.open_table(STATE)?;
+    state.insert(BYTES, 0)?;
+    state.insert(NEXT, 0)?;
+    Ok(())
+}
+
 pub(super) fn configured_limit(db: &redb::Database) -> Result<u64> {
     let read = db.begin_read()?;
     let state = read.open_table(STATE)?;
@@ -374,6 +383,10 @@ impl ResultCatalog {
     /// # Errors
     /// Invalid bounds, inaccessible directory, or database failure.
     pub fn open(directory: &Path, epoch: u64, limit: u64) -> Result<Self> {
+        Self::open_inner(directory, epoch, crate::RESULT_EPOCH, limit)
+    }
+
+    fn open_inner(directory: &Path, epoch: u64, result_epoch: u64, limit: u64) -> Result<Self> {
         const RESULT_CATALOG_PAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
         ensure!(epoch > 0 && limit > 0, "invalid result catalog bounds");
         let directory = NativeStore::owned_directory(directory)?;
@@ -392,6 +405,7 @@ impl ResultCatalog {
         initialize(&write)?;
         duplicate_results::initialize(&write, false)?;
         incremental::initialize(&write)?;
+        NativeStore::initialize_result_epoch(&write, result_epoch, |_| Ok(()))?;
         trim(&write, limit, None, None)?;
         write.open_table(STATE)?.insert(LIMIT, limit)?;
         write.commit()?;
@@ -756,6 +770,52 @@ mod tests {
         let catalog = ResultCatalog::open(dir.path(), 12, 4096)?;
         assert_eq!(catalog.stats()?.entries, 0);
         assert_eq!(catalog.duplicate_misses()?, DuplicateMisses::default());
+        Ok(())
+    }
+
+    #[test]
+    fn result_epoch_retires_scheduler_receipts_without_resetting_cas_epoch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = |epoch| ResultCatalog::open_inner(dir.path(), 18, epoch, 4096);
+        let first = action("old first");
+        let second = action("old second");
+        let manifest = VerifiedOwnerManifest::new(result(b"identical bytes"))?;
+        let catalog = open(1)?;
+        catalog.publish(&first, &manifest, peer(1), None, ActionMode::Reuse)?;
+        catalog.publish(&second, &manifest, peer(2), None, ActionMode::Reuse)?;
+        assert_eq!(catalog.duplicate_misses()?.total.identical_results, 1);
+        drop(catalog);
+        let catalog = open(1)?;
+        assert!(catalog.lookup(first.key()?)?.is_some());
+        drop(catalog);
+        let catalog = open(2)?;
+        assert!(catalog.lookup(first.key()?)?.is_none());
+        assert!(catalog.lookup(second.key()?)?.is_none());
+        assert_eq!(catalog.stats()?.entries, 0);
+        assert_eq!(
+            catalog.duplicate_misses()?,
+            crate::analytics::DuplicateMisses::default()
+        );
+        catalog.publish(&first, &manifest, peer(1), None, ActionMode::Reuse)?;
+        drop(catalog);
+        let catalog = open(2)?;
+        assert_eq!(
+            catalog
+                .lookup(first.key()?)?
+                .context("fresh receipt missing")?
+                .result(),
+            manifest.id()
+        );
+        assert_eq!(catalog.duplicate_misses()?.total.new_keys, 1);
+        let write = catalog.db.begin_write()?;
+        write
+            .open_table(super::super::STORE_EPOCH)?
+            .remove(super::super::RESULT_EPOCH_KEY)?;
+        write.commit()?;
+        drop(catalog);
+        let catalog = open(2)?;
+        assert!(catalog.lookup(first.key()?)?.is_none());
+        assert_eq!(catalog.stats()?.entries, 0);
         Ok(())
     }
 

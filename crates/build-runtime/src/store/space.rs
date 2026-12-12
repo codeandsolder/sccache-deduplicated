@@ -240,7 +240,8 @@ impl NativeStore {
     }
 
     /// Open a store with a managed resident budget and filesystem admission.
-    /// A different release epoch invalidates all prior cached data and counters.
+    /// A different CAS epoch invalidates all prior cached data; a result identity
+    /// epoch change retires only result lookup state and unreferenced output blobs.
     ///
     /// # Errors
     /// Returns an error for invalid policy or storage initialization failure.
@@ -251,7 +252,12 @@ impl NativeStore {
         policy: SpacePolicy,
     ) -> Result<Self> {
         policy.validate()?;
-        Self::open_inner(root, index_directory, Some((policy, epoch)))
+        Self::open_inner(
+            root,
+            index_directory,
+            Some((policy, epoch)),
+            crate::RESULT_EPOCH,
+        )
     }
 
     fn available_bytes(&self) -> Result<u64> {

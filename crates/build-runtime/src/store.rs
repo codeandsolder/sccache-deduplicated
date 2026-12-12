@@ -39,6 +39,8 @@ const STORE_ROOT: TableDefinition<'static, u8, &[u8]> = TableDefinition::new("st
 // Separate local metadata encoding revision: unmanaged stores and callers
 // providing their own cache epoch must also reject the previous index layout.
 const STORE_CODEC_EPOCH: u64 = 1;
+// Separate durable generation of result lookup state, not the physical CAS.
+const RESULT_EPOCH_KEY: u8 = 2;
 const STORE_EPOCH: TableDefinition<'static, u8, u64> = TableDefinition::new("store_epoch_v1");
 const STORE_PATH_FORMAT: TableDefinition<'static, u8, u8> =
     TableDefinition::new("store_path_format");
@@ -1664,7 +1666,7 @@ impl NativeStore {
     /// Returns an error for filesystem, database or recovery failures, including
     /// when another live process owns this directory.
     pub fn open(root: &Path) -> Result<Self> {
-        Self::open_inner(root, root, None)
+        Self::open_inner(root, root, None, crate::RESULT_EPOCH)
     }
 
     /// Detach abandoned native FUSE views during stopped-store ownership
@@ -1779,6 +1781,7 @@ impl NativeStore {
             let mut state = write.open_table(STORE_EPOCH)?;
             state.insert(0, epoch)?;
             state.insert(1, STORE_CODEC_EPOCH)?;
+            state.remove(RESULT_EPOCH_KEY)?;
         }
         write.commit()?;
         log::info!(
@@ -1823,6 +1826,54 @@ impl NativeStore {
         Ok(())
     }
 
+    // Called with exclusive ownership, before any leases or background tasks
+    // exist. The epoch and every retired reverse reference commit together.
+    fn initialize_result_epoch(
+        write: &WriteTransaction,
+        epoch: u64,
+        retire: impl FnOnce(&WriteTransaction) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(epoch > 0, "invalid result identity epoch");
+        let previous = write
+            .open_table(STORE_EPOCH)?
+            .get(RESULT_EPOCH_KEY)?
+            .map(|value| value.value());
+        if previous == Some(epoch) {
+            return Ok(());
+        }
+        retire(write)?;
+        history::reset(write)?;
+        duplicate_results::reset(write)?;
+        write
+            .open_table(STORE_EPOCH)?
+            .insert(RESULT_EPOCH_KEY, epoch)?;
+        log::info!("native result identity epoch {previous:?} -> {epoch}; retired result indexes");
+        Ok(())
+    }
+
+    fn retire_worker_results(write: &WriteTransaction) -> Result<()> {
+        {
+            let results = write.open_table(RESULTS)?;
+            for entry in results.iter()? {
+                let (id, value) = entry?;
+                let manifest: ResultManifest = encoding().decode(value.value())?;
+                ensure!(
+                    manifest.id()?.0 == *id.value(),
+                    "invalid indexed result manifest"
+                );
+                // Shared input trees and package roots keep their content;
+                // only exclusively result-owned bytes become pending GC.
+                Self::detach_blobs(write, id.value(), manifest.blobs()?)?;
+            }
+        }
+        write.open_table(ACTIONS)?.retain(|_, _| false)?;
+        write.open_table(RESULTS)?.retain(|_, _| false)?;
+        write.delete_multimap_table(RESULT_ACTIONS)?;
+        write.open_multimap_table(RESULT_ACTIONS)?;
+        write.open_table(USAGE)?.retain(|key, _| key[0] != 0)?;
+        Ok(())
+    }
+
     fn initialize_content_directories(root: &Path) -> Result<()> {
         for name in ["staging", "blobs", "mounts"] {
             let path = root.join(name);
@@ -1849,6 +1900,7 @@ impl NativeStore {
         root: &Path,
         index_directory: &Path,
         managed: Option<(SpacePolicy, u64)>,
+        result_epoch: u64,
     ) -> Result<Self> {
         let root = Self::owned_directory(root)?;
         let root_lock = RootLock::acquire(&root)?;
@@ -1887,6 +1939,9 @@ impl NativeStore {
         // Validate the physical directories before changing durable cache state.
         Self::initialize_epoch(&db, managed.map(|(_, epoch)| epoch))?;
         Self::initialize_index(&db)?;
+        let write = db.begin_write()?;
+        Self::initialize_result_epoch(&write, result_epoch, Self::retire_worker_results)?;
+        write.commit()?;
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
         let allocation_policy = allocation::AllocationPolicy::new(&root.join("staging"))?;

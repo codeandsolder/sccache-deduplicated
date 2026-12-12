@@ -21,6 +21,7 @@ dashboard_generation=sccache-dashboard-generation-v1:000000000000000000000000000
 dist_protocol=3
 migration_requirements=legacy-4
 cache_epoch=2
+result_epoch=1
 tls_backend=boringssl-static
 capabilities=peer,dashboard-embedded-v1,direct-metrics
 EOF
@@ -80,6 +81,10 @@ cp "$work/valid-build.txt" "$bundle/build.txt"
 sed -i 's/^cache_epoch=.*/cache_epoch=3/' "$bundle/build.txt"
 refresh_hashes
 reject "different cache epoch"
+cp "$work/valid-build.txt" "$bundle/build.txt"
+sed -i 's/^result_epoch=.*/result_epoch=2/' "$bundle/build.txt"
+refresh_hashes
+reject "different result epoch"
 cp "$work/valid-build.txt" "$bundle/build.txt"
 printf 'source_sha=%s\n' "$source_sha" >> "$bundle/build.txt"
 refresh_hashes
