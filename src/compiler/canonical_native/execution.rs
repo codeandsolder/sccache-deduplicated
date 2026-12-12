@@ -20,6 +20,7 @@ pub(in crate::compiler) struct ExecutionProjection {
     maps: Vec<PrefixMap>,
     verified_tree: Option<TreeId>,
     explicit_prefix_maps: bool,
+    generated_file_maps: bool,
 }
 
 impl ExecutionProjection {
@@ -30,6 +31,7 @@ impl ExecutionProjection {
             maps: paths.maps.clone(),
             verified_tree: None,
             explicit_prefix_maps: paths.explicit_prefix_maps,
+            generated_file_maps: !paths.debug_only,
         }
     }
 
@@ -294,9 +296,17 @@ impl ExecutionProjection {
             });
             let mapped = mapped.as_deref().unwrap_or(name);
             let macro_matches = !builtin || !observes_builtin || {
-                let lhs = possible_names(name, &macro_before);
-                let rhs = possible_names(mapped, &macro_after);
-                lhs.len() == 1 && lhs == rhs
+                if self.generated_file_maps {
+                    // Cargo's homogeneous -ffile-prefix-map policy has
+                    // known compiler precedence. Shadowed parent maps
+                    // do not contribute additional filename values.
+                    generated_filename(self.kind, name, &macro_before)
+                        == generated_filename(self.kind, mapped, &macro_after)
+                } else {
+                    let lhs = possible_names(name, &macro_before);
+                    let rhs = possible_names(mapped, &macro_after);
+                    lhs.len() == 1 && lhs == rhs
+                }
             };
             let debug_matches = !self.explicit_prefix_maps || {
                 let lhs = matching_names(name, &debug_before);
@@ -520,6 +530,23 @@ fn prefix_maps<'a>(
     .collect()
 }
 
+/// GCC's file-prefix maps are last-match wins. Clang chooses the longest
+/// matching prefix, keeping the first entry for a duplicate prefix. Apply
+/// this only to our homogeneous generated file-map policy, not arbitrary
+/// mixed caller macro/file/debug options.
+fn generated_filename(kind: CCompilerKind, name: &[u8], maps: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let matches = maps.iter().rev().filter_map(|(from, to)| {
+        name.strip_prefix(*from)
+            .map(|suffix| (from.len(), *to, suffix))
+    });
+    let selected = match kind {
+        CCompilerKind::Gcc => matches.into_iter().next(),
+        CCompilerKind::Clang => matches.max_by_key(|(length, _, _)| *length),
+        _ => None,
+    };
+    selected.map_or_else(|| name.to_vec(), |(_, to, suffix)| [to, suffix].concat())
+}
+
 fn matching_names(name: &[u8], maps: &[(&[u8], &[u8])]) -> std::collections::BTreeSet<Vec<u8>> {
     maps.iter()
         .filter_map(|(from, to)| {
@@ -654,6 +681,57 @@ mod tests {
                 &args,
                 &wrong,
                 Path::new(source),
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_nested_file_maps_preserve_the_effective_filename() -> Result<()> {
+        for kind in [CCompilerKind::Gcc, CCompilerKind::Clang] {
+            let paths = NativeSourcePaths {
+                kind,
+                language: crate::compiler::Language::C,
+                debug_only: false,
+                explicit_prefix_maps: false,
+                maps: vec![
+                    PrefixMap {
+                        physical: "/physical/target".into(),
+                        canonical: "/canonical/target".into(),
+                    },
+                    PrefixMap {
+                        physical: "/physical/target/out".into(),
+                        canonical: "/canonical/out".into(),
+                    },
+                    PrefixMap {
+                        physical: "/physical/target/out/probe".into(),
+                        canonical: "/canonical/probe".into(),
+                    },
+                ],
+            };
+            let projection = ExecutionProjection::new(&paths);
+            let original = paths.compiler_options().collect::<Vec<_>>();
+            let projected = projection.arguments(
+                &original
+                    .iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
+            )?;
+            let marker = b"# 1 \"/physical/target/out/probe/source.c\"\nconst char *name = __builtin_FILE();\n";
+            assert!(projection.filename_contracts_match(
+                marker,
+                &original,
+                &projected,
+                Path::new("/physical/target/out/probe")
+            ));
+            let mut wrong = projected;
+            wrong.retain(|arg| !arg.starts_with("-ffile-prefix-map=/canonical/probe="));
+            wrong.push("-ffile-prefix-map=/canonical/probe=/wrong".into());
+            assert!(!projection.filename_contracts_match(
+                marker,
+                &original,
+                &wrong,
+                Path::new("/physical/target/out/probe")
             ));
         }
         Ok(())
