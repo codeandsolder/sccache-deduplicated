@@ -238,8 +238,8 @@ impl NamespaceEntry for PathKind {
             Self::Symlink(target)
             | Self::MagicLink(target)
             | Self::AnonymousLink(target)
-            | Self::ExternalFileLink(target) => Some(target),
-            Self::DescriptorLink { target, .. } => Some(target),
+            | Self::ExternalFileLink(target)
+            | Self::DescriptorLink { target, .. } => Some(target),
             _ => None,
         }
     }
