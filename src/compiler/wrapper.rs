@@ -32,10 +32,7 @@ tokio::task_local! {
     static SELECTED: Option<std::sync::Arc<SelectedDriver>>;
 }
 
-pub(crate) async fn scope<F: std::future::Future>(
-    driver: Option<SelectedDriver>,
-    future: F,
-) -> F::Output {
+pub async fn scope<F: std::future::Future>(driver: Option<SelectedDriver>, future: F) -> F::Output {
     SELECTED
         .scope(driver.map(std::sync::Arc::new), future)
         .await
@@ -181,6 +178,26 @@ impl LoweredInvocation {
         let argv0 = arguments
             .next()
             .context("missing selected compiler argv[0]")?;
+        // The kernel accepts redundant separators and dot components in
+        // execve's filename. The worker manifest requires canonical path
+        // components; keep the exact independent argv[0] spelling.
+        let invoked: PathBuf = invoked.components().collect();
+        let invoked = if invoked
+            .components()
+            .any(|part| part == Component::ParentDir)
+        {
+            invoked
+                .parent()
+                .context("missing selected compiler parent")?
+                .canonicalize()?
+                .join(
+                    invoked
+                        .file_name()
+                        .context("missing selected compiler filename")?,
+                )
+        } else {
+            invoked
+        };
         let driver = SelectedDriver {
             invoked,
             argv0,

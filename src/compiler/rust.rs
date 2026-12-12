@@ -1836,6 +1836,38 @@ fn normalize_native_delivery_arguments(arguments: &mut Vec<Argument<ArgData>>) -
     artifacts
 }
 
+/// Lower the same independent fields used for semantic identity into the
+/// actual worker invocation. Preserve typed operands outside those fields.
+fn normalize_native_execution_arguments(arguments: &mut Vec<Argument<ArgData>>) -> Result<()> {
+    if arguments.iter().any(|arg| arg.flag_or_raw() == "--") {
+        return Ok(());
+    }
+    let mut fields = Vec::new();
+    arguments.retain(|argument| {
+        if matches!(argument, Argument::Raw(_)) {
+            return true;
+        }
+        let flag = argument.flag_or_raw();
+        let value = match argument {
+            Argument::WithValue(_, value, _) => Some(value.clone().into_arg_os_string()),
+            _ => None,
+        };
+        if super::rust_key_arguments::execution_field(flag, value.as_deref()) {
+            fields.push((flag.to_owned(), value));
+            false
+        } else {
+            true
+        }
+    });
+    let lowered = super::rust_key_arguments::normalize(&fields, None)
+        .into_iter()
+        .flat_map(|(flag, value)| std::iter::once(flag).chain(value));
+    for arg in ArgsIter::new(lowered, ARGS) {
+        arguments.push(arg?.normalize(NormalizedDisposition::Separated));
+    }
+    Ok(())
+}
+
 /// Keep typed scheduling operands distinct from similarly spelled raw
 /// filenames and values of other options. The actual dependency pass has
 /// validated these flags before the result key is constructed.
@@ -4773,6 +4805,7 @@ where
             && super::rust_key_arguments::parallel_frontend_qualified(&self.version);
         if normalize_jobs {
             effective_arguments.retain(|argument| !execution_parallelism_argument(argument));
+            normalize_native_execution_arguments(&mut effective_arguments)?;
         }
         let hash_os_string_arguments = effective_arguments
             .iter()

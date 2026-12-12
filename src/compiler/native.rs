@@ -1049,13 +1049,7 @@ impl NativeCompilerClient {
         });
         let resolved = Arc::new(std::sync::Mutex::new(None));
         let dependency_resolver = self.dependency_resolver(&plan, &resolved);
-        let (fingerprint, key) = crate::server::activity::record_action_fingerprint(&plan.spec)?;
-        debug!(
-            "native action {key:?}: components={:?}; input trees={:?}",
-            fingerprint.components,
-            plan.inputs.iter().map(PreparedTree::id).collect::<Vec<_>>()
-        );
-        trace!(target: "native_command_arguments", "Native action {key:?}: cwd={:?} argv={:?}", plan.spec.command.cwd, plan.spec.command.arguments.iter().map(|arg| String::from_utf8_lossy(arg)).collect::<Vec<_>>());
+        let key = record_native_command(&plan)?;
         let provenance_directory = self.provenance_directory.clone();
         let provenance_limit = self.policy.max_metadata_bytes;
         let provenance_plan = provenance_directory.as_ref().map(|_| plan.clone());
@@ -1141,6 +1135,18 @@ impl NativeCompilerClient {
         .await?;
         Ok((result, key))
     }
+}
+
+fn record_native_command(plan: &CompilerPlan) -> Result<crate::build_runtime::ActionKey> {
+    let (fingerprint, key) = crate::server::activity::record_action_fingerprint(&plan.spec)?;
+    debug!(
+        "native action {key:?}: components={:?}; input trees={:?}",
+        fingerprint.components,
+        plan.inputs.iter().map(PreparedTree::id).collect::<Vec<_>>()
+    );
+    let command = &plan.spec.command;
+    trace!(target: "native_command_arguments", "Native action {key:?}: cwd={:?} argv={:?}", command.cwd, command.arguments.iter().map(|arg| String::from_utf8_lossy(arg)).collect::<Vec<_>>());
+    Ok(key)
 }
 
 async fn record_completed_provenance(
@@ -3322,7 +3328,15 @@ pub(super) async fn compile(
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
     let mut reports = Vec::new();
     let mut result = if let Some(RustLinkExecution::Split(link)) = split {
-        execute_split_link(&invocation, plan, *link, mode, pool, &mut reports).await?
+        Box::pin(execute_split_link(
+            &invocation,
+            plan,
+            *link,
+            mode,
+            pool,
+            &mut reports,
+        ))
+        .await?
     } else {
         if let Some(RustLinkExecution::Whole(inputs)) = split {
             plan = prepare_whole_link(&invocation, plan, inputs, pool).await?;

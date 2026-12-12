@@ -280,7 +280,7 @@ pub mod artifact_relocation;
 pub use artifact_relocation::gcov::CoverageDelivery;
 
 /// Preserve a guarded compiler's process name through origin discovery.
-pub(crate) fn process_command(executable: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+pub fn process_command(executable: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let executable = executable.as_ref();
     let command = std::process::Command::new(executable);
     #[cfg(all(

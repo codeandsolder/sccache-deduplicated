@@ -1,7 +1,6 @@
-//! Canonical Rust result-key arguments. The compiler's actual argv remains
-//! unchanged: discovery validates it, and both diagnostics and compilation
-//! still see the original options. These reductions follow rustc's parsed
-//! `CodegenOptions` fields, not the surface syntax of its CLI.
+//! Canonical Rust arguments. Discovery validates the original invocation;
+//! qualified native execution also lowers independent fields to the same
+//! representation. Reductions follow rustc's parsed `CodegenOptions` fields.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 
@@ -269,6 +268,20 @@ impl CodegenFields {
     }
 }
 
+/// Only independent, understood fields may be lowered in execution. Keep
+/// path/search operands, unknown options and cross-group ordering intact.
+pub(super) fn execution_field(flag: &OsStr, value: Option<&OsStr>) -> bool {
+    match flag.to_str() {
+        Some("-O" | "-g") => value.is_none(),
+        Some("--cfg" | "--check-cfg" | "--emit") => value.is_some(),
+        Some("-C" | "--codegen") => value.and_then(OsStr::to_str).is_some_and(|value| {
+            let name = value.split_once('=').map_or(value, |(name, _)| name);
+            codegen_field(&name.replace('_', "-")).is_some()
+        }),
+        _ => false,
+    }
+}
+
 /// The early rustc pass validates the original options. The result key keeps
 /// ordered options, independently parsed codegen fields, and set-valued
 /// emission/cfg requests separate. -O/-g are *not* aliases for -C values:
@@ -349,13 +362,17 @@ pub(super) fn normalize(arguments: &[ArgumentPair], target: Option<&OsStr>) -> V
             .and_then(|value| value.as_deref())
             != Some(forced)
     };
-    if short_opt && short_changes_field("opt-level", "3") {
+    let short_opt = short_opt && short_changes_field("opt-level", "3");
+    let short_debug = short_debug && short_changes_field("debuginfo", "full");
+    ordered.extend(fields.into_pairs());
+    // Effective short selectors must follow the raw codegen fields so
+    // this representation is also executable, not just hashable.
+    if short_opt {
         ordered.push(("-O".into(), None));
     }
-    if short_debug && short_changes_field("debuginfo", "full") {
+    if short_debug {
         ordered.push(("-g".into(), None));
     }
-    ordered.extend(fields.into_pairs());
     ordered.extend(cfg.into_iter().map(|value| ("--cfg".into(), value)));
     let check_cfg = super::rust_key_cfg::expectations(&check_cfg).unwrap_or_else(|| {
         log::debug!("Unrecognized rustc check-cfg grammar; retaining original specifications");

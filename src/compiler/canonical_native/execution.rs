@@ -305,6 +305,17 @@ impl ExecutionProjection {
                 // execution path; an explicit substitution must survive.
                 lhs == rhs && lhs.len() <= 1
             };
+            if !macro_matches || !debug_matches {
+                log::debug!(
+                    "Source filename projection mismatch: {:?} -> {:?}; macro {:?} -> {:?}; debug {:?} -> {:?}",
+                    String::from_utf8_lossy(name),
+                    String::from_utf8_lossy(mapped),
+                    possible_names(name, &macro_before),
+                    possible_names(mapped, &macro_after),
+                    matching_names(name, &debug_before),
+                    matching_names(mapped, &debug_after)
+                );
+            }
             macro_matches && debug_matches
         };
         let mut matches = check(physical_cwd.as_os_str().as_encoded_bytes(), false);

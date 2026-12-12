@@ -2868,6 +2868,25 @@ fn run_rust_argument_audit(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap and Rust toolchain"]
+fn native_rust_argument_contract() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("native-args-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service = LocalService::start(&root, &fleet)?;
+    let directory = root.join("direct");
+    fs::create_dir_all(directory.join("build"))?;
+    let config = root.join("direct.toml");
+    fs::write(&config, "client_side_mode = false\n")?;
+    run_rust_argument_audit(&service, &directory, &compiler()?, &config)?;
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
 /// Rustc keys explicit JSON targets by resolved stem and contents, and
 /// searches named custom targets in order without reporting them in dep-info.
 fn run_rust_target_audit(
