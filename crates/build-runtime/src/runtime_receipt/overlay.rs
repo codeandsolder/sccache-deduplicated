@@ -23,6 +23,10 @@ pub enum PathKind {
     MagicLink(Vec<u8>),
     /// A procfs descriptor link to a kernel object with no pathname.
     AnonymousLink(Vec<u8>),
+    /// A descriptor referring to a regular execution resource outside the
+    /// mounted namespace, e.g. the declared stdin blob. The readlink text
+    /// is not a path that can be resolved from the sandbox root.
+    ExternalFileLink(Vec<u8>),
     /// A descriptor magic link to a previously observed open, regardless of
     /// whether that inode still has a directory entry.
     DescriptorLink {
@@ -73,6 +77,12 @@ impl PathKind {
                 );
                 ObservedPath::new(target.clone())?;
             }
+            Self::ExternalFileLink(target) => ensure!(
+                super::kernel::descriptor_link_name(path)
+                    && target.starts_with(b"/")
+                    && !target.contains(&0),
+                "invalid external file descriptor link"
+            ),
             Self::AnonymousLink(target) => ensure!(
                 super::kernel::descriptor_link_name(path)
                     && Self::anonymous_target(target).is_some(),
@@ -225,10 +235,11 @@ impl NamespaceEntry for PathKind {
 
     fn symlink_target(&self) -> Option<&[u8]> {
         match self {
-            Self::Symlink(target) | Self::MagicLink(target) | Self::AnonymousLink(target) => {
-                Some(target)
-            }
-            Self::DescriptorLink { target, .. } => Some(target),
+            Self::Symlink(target)
+            | Self::MagicLink(target)
+            | Self::AnonymousLink(target)
+            | Self::ExternalFileLink(target)
+            | Self::DescriptorLink { target, .. } => Some(target),
             _ => None,
         }
     }
@@ -236,14 +247,17 @@ impl NamespaceEntry for PathKind {
     fn is_magic_link(&self) -> bool {
         matches!(
             self,
-            Self::MagicLink(_) | Self::AnonymousLink(_) | Self::DescriptorLink { .. }
+            Self::MagicLink(_)
+                | Self::AnonymousLink(_)
+                | Self::ExternalFileLink(_)
+                | Self::DescriptorLink { .. }
         )
     }
 
     fn direct_target(&self) -> Option<Self> {
         match self {
             Self::AnonymousLink(target) => Self::anonymous_target(target),
-            Self::DescriptorLink { .. } => Some(Self::File),
+            Self::DescriptorLink { .. } | Self::ExternalFileLink(_) => Some(Self::File),
             _ => None,
         }
     }
@@ -271,14 +285,16 @@ impl NamespaceEntry for RuntimeNode {
             node.descriptor_spelling = Some(target.clone());
             return Some(node);
         }
-        let PathKind::AnonymousLink(target) = &self.kind else {
+        let (PathKind::AnonymousLink(target) | PathKind::ExternalFileLink(target)) = &self.kind
+        else {
             return None;
         };
         Some(Self {
             origin: None,
             kind: self.kind.direct_target()?,
             inode: Inode::KernelDescriptor(target.clone()),
-            descriptor_spelling: None,
+            descriptor_spelling: matches!(self.kind, PathKind::ExternalFileLink(_))
+                .then(|| target.clone()),
         })
     }
 }

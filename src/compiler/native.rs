@@ -1119,7 +1119,15 @@ impl NativeCompilerClient {
             .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))?
             .take();
         let key = resolved.as_ref().map_or(Ok(key), |plan| {
-            plan.spec.action_request()?.action_fingerprint()?.key()
+            let request = plan.spec.action_request()?;
+            let fingerprint = request.action_fingerprint()?;
+            let key = fingerprint.key()?;
+            debug!(
+                "Verified native action {key:?}: result={:?}; command={:?}; scratch={:?}; outputs={:?}; root={:?}",
+                fingerprint.components, plan.spec.command.input_components()?,
+                plan.spec.scratch, plan.spec.outputs, plan.spec.root.id
+            );
+            Ok::<_, anyhow::Error>(key)
         })?;
         let result = record_completed_provenance(
             result,

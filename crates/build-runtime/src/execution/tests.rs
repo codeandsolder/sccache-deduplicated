@@ -342,7 +342,7 @@ fn command_stdin_is_read_from_its_declared_unmounted_tree() -> Result<()> {
         dir.path(),
         root,
         ContentId::of(b"stdin"),
-        br#"test ! -e /stdin; IFS= read -r line; printf '%s' "$line" > /out/nested/object"#,
+        br#"test ! -e /stdin; test -f /dev/stdin; test -r /dev/stdin; IFS= read -r line </dev/stdin; printf '%s' "$line" > /out/nested/object"#,
     )?;
     let bytes = b"immutable input\n";
     let staged = store.stage(&bytes[..])?;

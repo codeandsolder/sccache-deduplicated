@@ -52,13 +52,20 @@ fn openat2(
     mode: Mode,
     resolve: ResolveFlags,
 ) -> rustix::io::Result<std::os::fd::OwnedFd> {
-    for _ in 0..16 {
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    let mut delay = Duration::from_micros(50);
+    loop {
         match kernel_openat2(root, path, flags, mode, resolve) {
-            Err(rustix::io::Errno::AGAIN) => std::thread::yield_now(),
+            Err(rustix::io::Errno::AGAIN) if std::time::Instant::now() < deadline => {
+                // A rename seqlock is global to the kernel, not to this
+                // isolated compiler. Yield-only retries can all happen
+                // during the same unrelated rename operation.
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(5));
+            }
             result => return result,
         }
     }
-    kernel_openat2(root, path, flags, mode, resolve)
 }
 
 pub(super) fn additional_syscalls() -> Vec<libc::c_long> {
@@ -537,6 +544,49 @@ fn process_aliases(pid: Pid) -> Result<(Vec<u8>, Vec<u8>)> {
     ))
 }
 
+/// Distinguish an inherited regular-file descriptor from a pathname in
+/// the admitted root. Procfs readlink text for stdin can name a host CAS
+/// blob that is not mounted in the execution namespace. Never resolve that
+/// text as an ordinary sandbox path, even if an unrelated file has that name.
+fn external_file_link(
+    root: &impl std::os::fd::AsFd,
+    logical: &BuildPath,
+    target: &[u8],
+) -> Result<bool> {
+    if !crate::runtime_receipt::kernel::descriptor_link_name(logical) || !target.starts_with(b"/") {
+        return Ok(false);
+    }
+    let operand = Path::new(std::ffi::OsStr::from_bytes(&logical.as_bytes()[1..]));
+    let stat = match rustix::fs::statat(root, operand, rustix::fs::AtFlags::empty()) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::ACCESS) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+        return Ok(false);
+    }
+    let target = Path::new(std::ffi::OsStr::from_bytes(target));
+    match openat2(
+        root,
+        target,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+    ) {
+        Ok(fd) => {
+            let named = rustix::fs::fstat(&fd)?;
+            Ok((named.st_dev, named.st_ino) != (stat.st_dev, stat.st_ino))
+        }
+        Err(
+            rustix::io::Errno::NOENT
+            | rustix::io::Errno::NOTDIR
+            | rustix::io::Errno::LOOP
+            | rustix::io::Errno::ACCESS,
+        ) => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn topology_entry(
     receipt: &Receipt,
     root: &impl std::os::fd::AsFd,
@@ -580,6 +630,8 @@ fn topology_entry(
                 && let Some(opened) = receipt.descriptor_at(root, logical)?
             {
                 Some(PathKind::DescriptorLink { target, opened })
+            } else if external_file_link(root, logical, &target)? {
+                Some(PathKind::ExternalFileLink(target))
             } else if target.starts_with(b"/") {
                 Some(PathKind::MagicLink(target))
             } else {
