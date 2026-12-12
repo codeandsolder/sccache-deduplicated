@@ -275,4 +275,6 @@ pub use source::try_reflink;
 pub use sccache_peer_identity::PeerId;
 
 #[cfg(all(target_os = "linux", feature = "store"))]
+mod fuse_session;
+#[cfg(all(target_os = "linux", feature = "store"))]
 pub mod intermediate_fs;

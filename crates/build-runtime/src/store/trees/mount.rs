@@ -11,7 +11,6 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
 
@@ -19,8 +18,7 @@ use anyhow::{Context, Result, ensure};
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     IoctlFlags, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyOpen, ReplyStatx, Request, Session, SessionUnmounter,
-    StatxMask,
+    ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyOpen, ReplyStatx, Request, StatxMask,
 };
 use rustix::fs::{AtFlags, CWD, Timestamps, utimensat};
 use rustix::time::Timespec;
@@ -468,9 +466,8 @@ impl Filesystem for VirtualFs {
 
 /// A pinned immutable tree exposed through a cached read-only FUSE mount.
 pub struct ReadOnlyView {
+    _session: crate::fuse_session::FuseSession,
     lease: Arc<TreeLease>,
-    unmount: SessionUnmounter,
-    thread: Option<JoinHandle<io::Result<()>>>,
     _directory: TempDir,
     mountpoint: PathBuf,
 }
@@ -494,13 +491,10 @@ impl ReadOnlyView {
             MountOption::DefaultPermissions,
             MountOption::FSName("sccache-native-cas".into()),
         ];
-        let mut session = Session::new(filesystem, &mountpoint, &config)?;
-        let unmount = session.unmount_callable();
-        let thread = thread::spawn(move || session.run());
+        let session = crate::fuse_session::FuseSession::mount(filesystem, &mountpoint, &config)?;
         Ok(Self {
+            _session: session,
             lease,
-            unmount,
-            thread: Some(thread),
             _directory: directory,
             mountpoint,
         })
@@ -516,21 +510,6 @@ impl ReadOnlyView {
 
     fn root(&self) -> &Path {
         &self.mountpoint
-    }
-}
-
-impl Drop for ReadOnlyView {
-    fn drop(&mut self) {
-        if let Err(error) = self.unmount.unmount() {
-            log::warn!("cannot unmount compressed CAS tree: {error}");
-        }
-        if let Some(thread) = self.thread.take() {
-            match thread.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => log::warn!("compressed CAS FUSE worker failed: {error}"),
-                Err(_) => log::error!("compressed CAS FUSE worker panicked"),
-            }
-        }
     }
 }
 
@@ -1241,6 +1220,35 @@ mod tests {
         assert_eq!(identities(&before)?, identities(&after)?);
         assert_eq!(fs::read(before.root().join("z-dir/original"))?, b"source");
         assert_eq!(fs::read(after.root().join("z-dir/original"))?, b"changed");
+        Ok(())
+    }
+
+    #[test]
+    fn retiring_idle_view_releases_cas_lease_with_external_mount_reference() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("input");
+        fs::create_dir(&input)?;
+        fs::write(input.join("payload"), b"immutable")?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let lease = store.capture_tree(&input)?;
+        let id = lease.id();
+        let mounted = store.mount_tree_protected(0, lease, temp.path(), &[], &mut || Ok(()))?;
+        let root = mounted.root().to_owned();
+        assert_eq!(fs::read(root.join("payload"))?, b"immutable");
+        let retained = File::open(&root)?;
+        drop(mounted);
+        let (done, completion) = std::sync::mpsc::channel();
+        let evictor = store.clone();
+        let worker = std::thread::spawn(move || {
+            let _ = done.send(evictor.evict_tree(id));
+        });
+        let result = completion.recv_timeout(Duration::from_secs(3));
+        // Release the reference before joining even on regression, so the
+        // test itself cannot deadlock when run against the old implementation.
+        drop(retained);
+        worker.join().expect("eviction worker panicked");
+        assert!(matches!(result??, Eviction::Removed { .. }));
+        assert!(!root.exists());
         Ok(())
     }
 
