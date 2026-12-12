@@ -292,14 +292,18 @@ async fn compile(
             let mut child = activity::ChildActivity::waiting();
             let _token = jobserver.acquire().await?;
             child.started();
-            let output = tokio::process::Command::new(&compile.exe)
+            let mut command = tokio::process::Command::new(&compile.exe);
+            command
                 .args(&compile.args)
                 .env_clear()
                 .envs(compile.env_vars)
                 .current_dir(&compile.cwd)
                 .stdin(std::process::Stdio::inherit())
                 .kill_on_drop(true)
-                .output()
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let output = sccache_build::process_spawn::launch(|| command.spawn())?
+                .wait_with_output()
                 .await?;
             Ok(CompileFinished {
                 retcode: output.status.code(),

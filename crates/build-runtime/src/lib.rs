@@ -70,6 +70,7 @@ pub enum DiscoveryMode {
 #[cfg(all(target_os = "linux", feature = "normalized-discovery"))]
 pub mod executable;
 
+pub mod process_spawn;
 pub mod runtime_receipt;
 
 pub mod analytics;

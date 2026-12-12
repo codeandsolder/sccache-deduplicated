@@ -2796,10 +2796,8 @@ fn query_on_tracer(
     }
     let listener_transport = configure_tracer(&mut command, mode)?;
     control.check()?;
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = crate::process_spawn::launch(|| command.spawn())?;
     let root = Pid::from_raw(i32::try_from(child.id())?);
     #[cfg(feature = "mapping")]
     if mode.selects() {

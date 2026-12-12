@@ -392,6 +392,9 @@ fn serve_result_bytes(
                         );
                     }
                     drop(files);
+                    // A concurrent child launch can temporarily inherit our
+                    // CLOEXEC copies. Acknowledge only after those copies close.
+                    sccache_build::process_spawn::settle()?;
                     send(stream, &Event::DescriptorsReady(token), limit)?;
                 } else {
                     // Private userspace mounts must be written by their

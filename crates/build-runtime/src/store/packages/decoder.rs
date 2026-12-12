@@ -261,7 +261,8 @@ fn decode_isolated(
         memory_bytes > 0 && !timeout.is_zero(),
         "invalid package decoder resource limits"
     );
-    let mut child = decoder_command(executable, std::env::var_os("LLVM_PROFILE_FILE"))
+    let mut command = decoder_command(executable, std::env::var_os("LLVM_PROFILE_FILE"));
+    command
         .args(["--peer", "native-decode-package"])
         .args(["--compression", compression.name()])
         .arg("--max-tar-bytes")
@@ -270,8 +271,8 @@ fn decode_isolated(
         .arg(memory_bytes.to_string())
         .stdin(Stdio::from(reader))
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
+        .stderr(Stdio::inherit());
+    let mut child = crate::process_spawn::launch(|| command.spawn())?;
     let mut output = child
         .stdout
         .take()

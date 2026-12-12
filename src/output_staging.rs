@@ -177,6 +177,9 @@ impl StagedFile {
             Mode::empty(),
         )?);
         self.verify(&file)?;
+        if file.metadata()?.mode() & 0o111 != 0 {
+            sccache_build::process_spawn::settle()?;
+        }
         renameat(&root, self.name.as_str(), CWD, destination)?;
         Ok(())
     }
@@ -186,6 +189,74 @@ impl StagedFile {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn executable_publication_waits_for_inherited_writers() -> Result<()> {
+        use std::{
+            io::{Read, pipe},
+            os::{fd::AsRawFd, unix::process::CommandExt},
+            process::Command,
+            sync::mpsc,
+            thread,
+            time::Duration,
+        };
+
+        let temp = tempfile::tempdir()?;
+        let mut directories = StageDirectories::default();
+        let (staged, mut writer) = directories.create(temp.path())?;
+        writer.write_all(b"#!/bin/sh\nexit 0\n")?;
+        writer.set_permissions(fs::Permissions::from_mode(0o700))?;
+        let private = staged.directory.path()?.join(&staged.name);
+        let destination = temp.path().join("executable");
+        let (mut ready, notify) = pipe()?;
+        let (release, mut proceed) = pipe()?;
+        let mut command = Command::new("/bin/true");
+        // SAFETY: the child owns the inherited pipe descriptors until exec;
+        // only async-signal-safe read/write syscalls run after fork. The
+        // parent explicitly releases the handshake even on test failure.
+        unsafe {
+            command.pre_exec(move || {
+                let mut byte = 0u8;
+                if libc::write(notify.as_raw_fd(), (&raw const byte).cast(), 1) != 1
+                    || libc::read(release.as_raw_fd(), (&raw mut byte).cast(), 1) != 1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        thread::scope(|scope| -> Result<()> {
+            let child = scope.spawn(move || -> Result<()> {
+                let mut child = sccache_build::process_spawn::launch(|| command.spawn())?;
+                ensure!(child.wait()?.success(), "unrelated child failed");
+                Ok(())
+            });
+            ready.read_exact(&mut [0])?;
+            drop(writer);
+            let busy = Command::new(&private).status();
+            let (send, receive) = mpsc::channel();
+            let published = scope.spawn(|| {
+                let result = staged.persist(&destination);
+                let _ = send.send(result);
+            });
+            let early = receive.recv_timeout(Duration::from_millis(100));
+            proceed.write_all(&[1])?;
+            child.join().expect("spawn thread panicked")?;
+            published.join().expect("publication thread panicked");
+            assert_eq!(
+                busy.expect_err("inherited writer must prevent exec")
+                    .raw_os_error(),
+                Some(libc::ETXTBSY)
+            );
+            assert!(
+                matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+                "published before inherited writer closed"
+            );
+            receive.recv()??;
+            assert!(Command::new(&destination).status()?.success());
+            Ok(())
+        })
+    }
 
     #[test]
     fn replaced_private_directory_is_never_used_or_removed() -> Result<()> {

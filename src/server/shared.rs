@@ -508,9 +508,11 @@ fn spawn_executor<const N: usize>(
             Ok(())
         });
     }
-    Ok(tokio::process::Command::from(command)
-        .kill_on_drop(true)
-        .spawn()?)
+    Ok(sccache_build::process_spawn::launch(|| {
+        tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()
+    })?)
 }
 
 pub fn run_if_requested() -> Option<Result<()>> {

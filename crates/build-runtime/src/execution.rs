@@ -1474,7 +1474,7 @@ impl ChildExecution {
         let ChildLaunch { mut command, files } =
             ChildLaunch::new(plan, stdin, invocation, policy, check, false)?;
         Ok(Self {
-            child: RunningChild(command.spawn()?),
+            child: RunningChild(crate::process_spawn::launch(|| command.spawn())?),
             files,
         })
     }
