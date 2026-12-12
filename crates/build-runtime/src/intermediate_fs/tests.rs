@@ -308,24 +308,14 @@ fn verify_dangling_symlink_hardlink(mount: &Path) -> Result<()> {
 
 fn mount_fixture(
     session: Ticket,
-) -> Result<(
-    tempfile::TempDir,
-    PathBuf,
-    Arc<Content>,
-    fuser::BackgroundSession,
-)> {
+) -> Result<(tempfile::TempDir, PathBuf, Arc<Content>, FuseSession)> {
     mount_fixture_with_limits(session, None)
 }
 
 fn mount_fixture_with_limits(
     session: Ticket,
     limits: Option<spool::Limits>,
-) -> Result<(
-    tempfile::TempDir,
-    PathBuf,
-    Arc<Content>,
-    fuser::BackgroundSession,
-)> {
+) -> Result<(tempfile::TempDir, PathBuf, Arc<Content>, FuseSession)> {
     let scratch = tempfile::tempdir()?;
     let mount = scratch.path().join("mount");
     let backing = scratch.path().join("backing");

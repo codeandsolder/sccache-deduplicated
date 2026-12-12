@@ -11,7 +11,6 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
 
@@ -19,8 +18,7 @@ use anyhow::{Context, Result, ensure};
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     IoctlFlags, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyOpen, ReplyStatx, Request, Session, SessionUnmounter,
-    StatxMask,
+    ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyOpen, ReplyStatx, Request, StatxMask,
 };
 use rustix::fs::{AtFlags, CWD, Timestamps, utimensat};
 use rustix::time::Timespec;
@@ -468,9 +466,8 @@ impl Filesystem for VirtualFs {
 
 /// A pinned immutable tree exposed through a cached read-only FUSE mount.
 pub struct ReadOnlyView {
+    _session: crate::fuse_session::FuseSession,
     lease: Arc<TreeLease>,
-    unmount: SessionUnmounter,
-    thread: Option<JoinHandle<io::Result<()>>>,
     _directory: TempDir,
     mountpoint: PathBuf,
 }
@@ -494,13 +491,10 @@ impl ReadOnlyView {
             MountOption::DefaultPermissions,
             MountOption::FSName("sccache-native-cas".into()),
         ];
-        let mut session = Session::new(filesystem, &mountpoint, &config)?;
-        let unmount = session.unmount_callable();
-        let thread = thread::spawn(move || session.run());
+        let session = crate::fuse_session::FuseSession::mount(filesystem, &mountpoint, &config)?;
         Ok(Self {
+            _session: session,
             lease,
-            unmount,
-            thread: Some(thread),
             _directory: directory,
             mountpoint,
         })
@@ -516,21 +510,6 @@ impl ReadOnlyView {
 
     fn root(&self) -> &Path {
         &self.mountpoint
-    }
-}
-
-impl Drop for ReadOnlyView {
-    fn drop(&mut self) {
-        if let Err(error) = self.unmount.unmount() {
-            log::warn!("cannot unmount compressed CAS tree: {error}");
-        }
-        if let Some(thread) = self.thread.take() {
-            match thread.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => log::warn!("compressed CAS FUSE worker failed: {error}"),
-                Err(_) => log::error!("compressed CAS FUSE worker panicked"),
-            }
-        }
     }
 }
 
@@ -1241,6 +1220,81 @@ mod tests {
         assert_eq!(identities(&before)?, identities(&after)?);
         assert_eq!(fs::read(before.root().join("z-dir/original"))?, b"source");
         assert_eq!(fs::read(after.root().join("z-dir/original"))?, b"changed");
+        Ok(())
+    }
+
+    #[test]
+    fn retiring_idle_view_releases_cas_lease_with_external_mount_reference() -> Result<()> {
+        verify_retirement_with_external_reference(|root| File::open(root).map_err(Into::into))
+    }
+
+    #[test]
+    #[ignore = "requires real FUSE and unprivileged mount namespaces"]
+    fn retiring_idle_view_releases_cas_lease_with_foreign_mount_namespace() -> Result<()> {
+        use std::{
+            io::BufRead as _,
+            process::{Child, Command, Stdio},
+        };
+        struct Namespace(Child);
+        impl Drop for Namespace {
+            fn drop(&mut self) {
+                // The namespace retains the mount, not an open FUSE file.
+                // EOF terminates the child even if the eviction fails.
+                drop(self.0.stdin.take());
+                let _ = self.0.wait();
+            }
+        }
+        verify_retirement_with_external_reference(|root| {
+            let mut namespace = Namespace(Command::new("unshare")
+                .args(["--user", "--map-root-user", "--mount", "--propagation", "private", "--", "/bin/sh", "-c", "[ \"$(cat \"$1/payload\")\" = immutable ] || exit 1; printf 'ready\\n'; read -r stop || :", "sh"])
+                .arg(root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?);
+            let mut ready = String::new();
+            std::io::BufReader::new(
+                namespace
+                    .0
+                    .stdout
+                    .take()
+                    .context("missing namespace stdout")?,
+            )
+            .read_line(&mut ready)?;
+            ensure!(
+                ready == "ready\n",
+                "foreign mount namespace failed to access retained view"
+            );
+            Ok(namespace)
+        })
+    }
+
+    fn verify_retirement_with_external_reference<T>(
+        retain: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("input");
+        fs::create_dir(&input)?;
+        fs::write(input.join("payload"), b"immutable")?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let lease = store.capture_tree(&input)?;
+        let id = lease.id();
+        let mounted = store.mount_tree_protected(0, lease, temp.path(), &[], &mut || Ok(()))?;
+        let root = mounted.root().to_owned();
+        assert_eq!(fs::read(root.join("payload"))?, b"immutable");
+        let retained = retain(&root)?;
+        drop(mounted);
+        let (done, completion) = std::sync::mpsc::channel();
+        let evictor = store;
+        let worker = std::thread::spawn(move || {
+            let _ = done.send(evictor.evict_tree(id));
+        });
+        let result = completion.recv_timeout(Duration::from_secs(3));
+        // Release the reference before joining even on regression, so the
+        // test itself cannot deadlock when run against the old implementation.
+        drop(retained);
+        worker.join().expect("eviction worker panicked");
+        assert!(matches!(result??, Eviction::Removed { .. }));
+        assert!(!root.exists());
         Ok(())
     }
 

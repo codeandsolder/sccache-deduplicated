@@ -2,12 +2,9 @@
 //!
 //! The backing namespace has ordinary Unix inode semantics; immutable content is a separate lease, not
 //! a sparse file that can accidentally be read as zeroes.
-use crate::{BlobRef, ContentId, wire::Ticket};
+use crate::{BlobRef, ContentId, fuse_session::FuseSession, wire::Ticket};
 use anyhow::{Context, Result, ensure};
-use fuser::{
-    BackgroundSession, Config, Errno, FileAttr, FileHandle, FileType, Generation, INodeNo,
-    MountOption,
-};
+use fuser::{Config, Errno, FileAttr, FileHandle, FileType, Generation, INodeNo, MountOption};
 use rustix::fs::{self as rfs, AtFlags, Mode, OFlags};
 use std::{
     collections::BTreeMap,
@@ -608,7 +605,7 @@ impl IntermediateState {
 
 /// Owns the background filesystem and unmounts it on drop.
 pub struct IntermediateMount {
-    _session: BackgroundSession,
+    _session: FuseSession,
 }
 
 /// Mount a build-scoped intermediate filesystem over a private empty directory.
@@ -640,7 +637,7 @@ fn mount_with_limits(
     session: Ticket,
     content: Arc<dyn IntermediateContent>,
     limits: spool::Limits,
-) -> Result<BackgroundSession> {
+) -> Result<FuseSession> {
     let fd: File = rfs::open(
         backing,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -694,7 +691,7 @@ fn mount_with_limits(
         MountOption::NoAtime,
     ];
     config.n_threads = Some(4);
-    fuser::spawn_mount(fs, mount, &config)
+    FuseSession::mount(fs, mount, &config)
         .with_context(|| format!("mount intermediate filesystem at {}", mount.display()))
 }
 
