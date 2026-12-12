@@ -93,7 +93,7 @@ soft_limit=$((inherited_fd > 1024 ? 1024 : inherited_fd - 1))
     eval 'exec '"$inherited_fd"'>"$root/root-private/inherited-fd"'
     ulimit -Sn "$soft_limit"
     exec env -i PATH=/usr/bin:/bin HOME="$root/root-private" \
-        SCCACHE_LOG=info,sccache::server::shared::digests=debug,sccache::compiler::native=debug \
+        SCCACHE_LOG=info,sccache::server::shared=debug,sccache::compiler::native=debug \
         "$root/sccache" --peer node --config "$root/node.toml"
 ) >"$root/server.log" 2>&1 &
 server_pid=$!
@@ -439,7 +439,7 @@ unshare --mount --propagation private -- bash -eu -c '
     cd "$1/user-private/view"
     exec setpriv --reuid "$2" --regid "$3" --groups "$3" -- \
         env -i PATH=/usr/bin:/bin HOME="$1/user-private" SCCACHE_CONF="$1/client.toml" \
-        SCCACHE_SERVER_UDS="$1/service.sock" SCCACHE_NO_AUTO_START_SERVER=1 \
+        SCCACHE_SERVER_UDS="$1/service.sock" SCCACHE_NO_AUTO_START_SERVER=1 SCCACHE_LOG=sccache::native_action=info \
         "$1/sccache" /usr/bin/gcc -c visible.c -o visible.o
 ' _ "$root" "$uid" "$gid"
 [[ ! -e "$root/user-private/view/visible.o" ]]

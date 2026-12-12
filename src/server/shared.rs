@@ -490,6 +490,12 @@ fn spawn_executor<const N: usize>(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0);
+    // The operator's logging filter is the only inherited environment
+    // setting. The executor initializes it after dropping credentials,
+    // before installing the request's environment.
+    if let Some(filter) = std::env::var_os(crate::LOGGING_ENV) {
+        command.env(crate::LOGGING_ENV, filter);
+    }
     // SAFETY: the closure runs after fork in the child, using only dup2
     // on live descriptors with disjoint source and destination numbers.
     unsafe {

@@ -692,6 +692,15 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         .arg(&worker_path)
         .status()?;
     drop(filesystem);
+    if !distributed.success() {
+        for process in fleet.worker.iter().chain(std::iter::once(&fleet.scheduler)) {
+            eprintln!(
+                "{}:\n{}",
+                process.log.display(),
+                fs::read_to_string(&process.log)?
+            );
+        }
+    }
     ensure!(
         distributed.success(),
         "shared native daemon regression failed: {distributed}"
@@ -3614,6 +3623,7 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         "direct native compiler path failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let direct_reports = action_reports(&output)?;
     let counters = service.stats()?;
     assert!(counters.dist_compiles.values().sum::<usize>() > 0);
     assert!(counters.forced_recaches > 0);
@@ -3635,6 +3645,21 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     let output = namespace_compilers(&service, &private, &visible, &rustc, false)?;
     eprintln!("namespace compiler elapsed {:.2?}", start.elapsed());
     report_compiler_phases(&output);
+    if !output.status.success() {
+        eprintln!("Direct compiler action identities: {direct_reports:?}");
+        let log = fs::read_to_string(root.join("node.log"))?;
+        for line in log
+            .lines()
+            .filter(|line| {
+                line.contains("Verified native action")
+                    || line.contains("TRACE native_command_arguments")
+                    || line.contains("runtime closure keyed negative witnesses")
+            })
+            .take(24)
+        {
+            eprintln!("direct probe: {line}");
+        }
+    }
     ensure!(
         output.status.success(),
         "native namespace compiler path failed: {}",
