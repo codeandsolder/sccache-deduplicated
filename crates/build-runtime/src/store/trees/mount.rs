@@ -1225,6 +1225,52 @@ mod tests {
 
     #[test]
     fn retiring_idle_view_releases_cas_lease_with_external_mount_reference() -> Result<()> {
+        verify_retirement_with_external_reference(|root| File::open(root).map_err(Into::into))
+    }
+
+    #[test]
+    #[ignore = "requires real FUSE and unprivileged mount namespaces"]
+    fn retiring_idle_view_releases_cas_lease_with_foreign_mount_namespace() -> Result<()> {
+        use std::{
+            io::BufRead as _,
+            process::{Child, Command, Stdio},
+        };
+        struct Namespace(Child);
+        impl Drop for Namespace {
+            fn drop(&mut self) {
+                // The namespace retains the mount, not an open FUSE file.
+                // EOF terminates the child even if the eviction fails.
+                drop(self.0.stdin.take());
+                let _ = self.0.wait();
+            }
+        }
+        verify_retirement_with_external_reference(|root| {
+            let mut namespace = Namespace(Command::new("unshare")
+                .args(["--user", "--map-root-user", "--mount", "--propagation", "private", "--", "/bin/sh", "-c", "[ \"$(cat \"$1/payload\")\" = immutable ] || exit 1; printf 'ready\\n'; read -r stop || :", "sh"])
+                .arg(root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?);
+            let mut ready = String::new();
+            std::io::BufReader::new(
+                namespace
+                    .0
+                    .stdout
+                    .take()
+                    .context("missing namespace stdout")?,
+            )
+            .read_line(&mut ready)?;
+            ensure!(
+                ready == "ready\n",
+                "foreign mount namespace failed to access retained view"
+            );
+            Ok(namespace)
+        })
+    }
+
+    fn verify_retirement_with_external_reference<T>(
+        retain: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<()> {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("input");
         fs::create_dir(&input)?;
@@ -1235,7 +1281,7 @@ mod tests {
         let mounted = store.mount_tree_protected(0, lease, temp.path(), &[], &mut || Ok(()))?;
         let root = mounted.root().to_owned();
         assert_eq!(fs::read(root.join("payload"))?, b"immutable");
-        let retained = File::open(&root)?;
+        let retained = retain(&root)?;
         drop(mounted);
         let (done, completion) = std::sync::mpsc::channel();
         let evictor = store.clone();
