@@ -300,7 +300,7 @@ impl Selectors {
         Some(selected)
     }
 
-    fn cli_config(&self) -> bool {
+    const fn cli_config(&self) -> bool {
         !self.outer_config.is_empty() || !self.inner_config.is_empty()
     }
 

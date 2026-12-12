@@ -874,7 +874,7 @@ mod tests {
         let mut command = Command::new("cargo");
         let mut args = Vec::new();
         nested.configure_build_directory(&mut command, &mut args)?;
-        assert!(args.is_empty());
+        assert_eq!(args, [] as [OsString; 0]);
         assert_eq!(
             command.get_envs().find_map(|(name, value)| {
                 (name == "CARGO_BUILD_BUILD_DIR").then_some(value).flatten()
