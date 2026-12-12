@@ -702,10 +702,12 @@ pub(super) fn permit_syscall(
         libc::SYS_mmap => {
             let anonymous = args[3] & libc::MAP_ANONYMOUS as u64 != 0;
             let private = args[3] & libc::MAP_TYPE as u64 == libc::MAP_PRIVATE as u64;
-            Ok(
-                (anonymous || state.descriptor_access(pid, descriptor(args[4]), false)?)
-                    && (private || args[2] & libc::PROT_WRITE as u64 == 0),
-            )
+            // An anonymous mapping is local to this process graph, even
+            // when shared by its private children. File-backed shared
+            // writable mappings could mutate an external inode.
+            Ok(anonymous
+                || (state.descriptor_access(pid, descriptor(args[4]), false)?
+                    && (private || args[2] & libc::PROT_WRITE as u64 == 0)))
         }
         _ => Ok(ordinary_syscall(number, args)),
     }

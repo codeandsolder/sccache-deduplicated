@@ -1575,8 +1575,9 @@ impl<'a> Tracees<'a> {
                         event.nr,
                         event.args,
                     )?,
-                    "unmodeled launcher syscall {}",
-                    event.nr
+                    "unmodeled launcher syscall {} in {pid}: {:#x?}",
+                    event.nr,
+                    event.args
                 );
                 if let Some(operation @ Operation::Execute(_)) =
                     Operation::decode(event.nr, event.args)
@@ -3653,7 +3654,7 @@ exec /bin/sh -c 'printf executed > "$MARKER"' selected "$SELECTED" "$FLAG" "$@"
         "read value; exec /usr/bin/true",
         "exec 9>&2; printf leak >&9; exec /usr/bin/true",
         "exec 9<&0; read value <&9; exec /usr/bin/true",
-        r#"/bin/sh -c 'printf leak >&2'; exec /usr/bin/true"#,
+        "/bin/sh -c 'printf leak >&2'; exec /usr/bin/true",
         r#"/bin/sh -c 'printf modified > "$MARKER"'; exec /usr/bin/true"#,
     ] {
         assert!(run(body, &[]).is_err(), "guard admitted {body}");

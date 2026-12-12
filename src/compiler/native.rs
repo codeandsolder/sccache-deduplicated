@@ -4476,9 +4476,37 @@ mod tests {
     #[test]
     #[ignore = "requires GCC and Linux Bubblewrap"]
     fn native_cargo_marked_target_relocation() -> Result<()> {
+        verify_native_cargo_marked_target_relocation(
+            "gcc",
+            "native.cc",
+            b"extern const char *const path = __FILE__;\n",
+            true,
+        )
+    }
+
+    #[test]
+    #[ignore = "requires Clang and Linux Bubblewrap"]
+    fn native_cargo_clang_assembly_target_relocation() -> Result<()> {
+        for debug in [false, true] {
+            verify_native_cargo_marked_target_relocation(
+                "clang",
+                "native.S",
+                b".section .rodata\n.ascii __FILE__\n",
+                debug,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn verify_native_cargo_marked_target_relocation(
+        compiler: &str,
+        filename: &str,
+        contents: &[u8],
+        debug: bool,
+    ) -> Result<()> {
         let temp = tempfile::tempdir()?;
         let rt = tokio::runtime::Runtime::new()?;
-        let compiler = which::which_in("gcc", Some("/usr/bin:/bin"), temp.path())?;
+        let compiler = which::which_in(compiler, Some("/usr/bin:/bin"), temp.path())?;
         let creator = ProcessCommandCreator::new(&Client::new_num(1));
         let config = config()?;
         let digests = SourceDigestCache::default();
@@ -4490,8 +4518,8 @@ mod tests {
             let cwd = out.join("build");
             std::fs::create_dir_all(&cwd)?;
             std::fs::write(target.join("CACHEDIR.TAG"), b"")?;
-            let source = out.join("native.cc");
-            std::fs::write(&source, b"extern const char *const path = __FILE__;\n")?;
+            let source = out.join(filename);
+            std::fs::write(&source, contents)?;
             let environment = vec![
                 ("PATH".into(), "/usr/bin:/bin".into()),
                 ("LANG".into(), "C".into()),
@@ -4506,7 +4534,7 @@ mod tests {
                     target.into_os_string(),
                 ),
             ];
-            let args = vec![
+            let mut args = vec![
                 "-c".into(),
                 "-MD".into(),
                 "-MF".into(),
@@ -4514,8 +4542,10 @@ mod tests {
                 source.into_os_string(),
                 "-o".into(),
                 "native.o".into(),
-                "-g".into(),
             ];
+            if debug {
+                args.push("-g".into());
+            }
             let hash =
                 hash_test_invocation(&rt, &creator, &compiler, &cwd, &args, &environment, &config)?;
             let compilation = hash.compilation;

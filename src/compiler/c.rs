@@ -2754,13 +2754,15 @@ where
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
             && super::canonical_native::relocatable_split_dwarf(&parsed_args);
-        // A GNU assembly file containing only line markers and section
-        // switches has no instructions or data to describe in DWARF.
-        // Normalize both the semantic input AND the worker's actual input,
-        // not arbitrary source names on nonempty assembly or C/C++ inputs.
-        let can_normalize_assembly = native_identity
+        // Both GCC and Clang can replay the already preprocessed assembly
+        // stream in a qualified source coordinate system. Explicit assembler
+        // outputs or extensions that observe physical arguments stay literal.
+        let can_project_assembly = native_identity
             && !native_source
-            && self.compiler.kind() == CCompilerKind::Gcc
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
             && parsed_args.language == Language::AssemblerToPreprocess
             && relocate_native_object
             && parsed_args.extra_hash_files.is_empty()
@@ -2774,7 +2776,10 @@ where
                             .any(|flag| flag.starts_with(b"-a") || flag.starts_with(b"--listing"))
                     })
             });
-        let canonical_assembly = can_normalize_assembly
+        // The GNU section-only normalization is a separate optimization:
+        // no instructions or data remain to describe in DWARF.
+        let canonical_assembly = (can_project_assembly
+            && self.compiler.kind() == CCompilerKind::Gcc)
             .then(|| super::canonical_native::canonical_section_only_assembly(&preprocessor_output))
             .flatten();
         let canonical_section_assembly = canonical_assembly.is_some();
@@ -3318,7 +3323,7 @@ where
         // preprocessing probe, but its relative paths must use the same
         // canonical execution frame as an original-source replay.
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let preprocessed_projection = if can_normalize_assembly
+        let preprocessed_projection = if can_project_assembly
             && !canonical_section_assembly
             && !exact_source_coordinates
             && !super::canonical_native::observes_invocation(&parsed_args)
