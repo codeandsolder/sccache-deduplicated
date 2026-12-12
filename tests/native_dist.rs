@@ -10842,7 +10842,14 @@ fn native_clippy_workspace_lease_relocation_contract(
     fs::create_dir_all(policy.join("config"))?;
     fs::write(policy.join("config/clippy.toml"), "disallowed-names = []")?;
     build_opaque_lease_dependencies(fixture, &first)?;
-    for name in ["libleaf.rmeta", "libmiddle.rmeta", "libidentity.so"] {
+    // A proc macro can enumerate this lease: keep the complete directory
+    // membership equivalent, including the archive not selected by --extern.
+    for name in [
+        "libleaf.rmeta",
+        "libleaf.rlib",
+        "libmiddle.rmeta",
+        "libidentity.so",
+    ] {
         fs::copy(first.join(name), second.join(name))?;
     }
     prepare_clippy_workspace(fixture, &workspace, &external)?;
