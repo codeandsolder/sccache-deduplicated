@@ -74,6 +74,7 @@ case "$tier" in
       discovery::discovery_deadline_and_combined_capture_budget
       discovery::discovery_drains_both_pipes_and_preserves_exit_status
       discovery::guarded_launcher_preserves_terminal_invocation_and_blocks_effects
+      discovery::guarded_launcher_follows_scripts_and_private_helper_pipelines
       native_driver_wrapper_contracts
       discovery::normalization_only_preserves_writable_and_excluded_metadata
       discovery::successful_exec_observations_retain_aliases_and_actual_images

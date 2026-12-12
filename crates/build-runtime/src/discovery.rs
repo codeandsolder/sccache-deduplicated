@@ -1566,7 +1566,15 @@ impl<'a> Tracees<'a> {
                 // SAFETY: the kernel discriminant identifies the entry member.
                 let event = unsafe { info.u.entry };
                 ensure!(
-                    launcher::permit_syscall(event.nr, event.args),
+                    launcher::permit_syscall(
+                        observations
+                            .launcher_state
+                            .as_ref()
+                            .context("missing initial launcher state")?,
+                        pid,
+                        event.nr,
+                        event.args,
+                    )?,
                     "unmodeled launcher syscall {}",
                     event.nr
                 );
@@ -1593,7 +1601,7 @@ impl<'a> Tracees<'a> {
         self.resume_mode(pid, None, observations.resume_mode())
     }
 
-    fn executed(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
+    fn executed(&mut self, root: Pid, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
         // A killed task cannot execute userspace after an exec stop. If
         // the kernel no longer exposes the former TID, drain through
         // ECHILD rather than guessing which thread disappeared.
@@ -1625,6 +1633,20 @@ impl<'a> Tracees<'a> {
             self.remove(pid);
         }
         self.insert(pid)?;
+        if observations.mode == DiscoveryMode::GuardedSelectExecutable {
+            if pid != root {
+                // A subprocess is a read-only helper, not the selected
+                // compiler. Its entire execution remains under the guard.
+                return self.resume_mode(pid, None, observations.resume_mode());
+            }
+            ensure!(
+                self.live.len() == 1
+                    && fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?
+                        .trim()
+                        .is_empty(),
+                "launcher reached exec with outstanding child processes"
+            );
+        }
         if observations.resume_mode().observes() || observations.mode.selects() {
             observations.executed(pid, pending)?;
         }
@@ -2110,7 +2132,11 @@ impl Observations<'_> {
             invoked
         };
         if self.mode.selects() {
+            let mut boundary = ExecBoundary::capture(pid, invoked, image, cwd)?;
             if self.mode == DiscoveryMode::GuardedSelectExecutable {
+                if launcher::script_transition(pid, &boundary)? {
+                    return Ok(());
+                }
                 let initial = self
                     .launcher_state
                     .as_ref()
@@ -2119,9 +2145,6 @@ impl Observations<'_> {
                     *initial == launcher::ProcessState::capture(pid)?,
                     "launcher changed inherited process state"
                 );
-            }
-            let mut boundary = ExecBoundary::capture(pid, invoked, image, cwd)?;
-            if self.mode == DiscoveryMode::GuardedSelectExecutable {
                 boundary.guarded_image = Some(launcher::installed_image(pid)?);
             }
             self.paths.exec_boundary = Some(boundary);
@@ -2411,21 +2434,22 @@ fn trace(
                 _,
                 libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK,
             ) => {
-                ensure!(
-                    observations.mode != DiscoveryMode::GuardedSelectExecutable,
-                    "guarded launcher created a child"
-                );
                 observations.descriptor_origins.disable();
                 if let Some(child) = tracees.event(pid)? {
                     if tracees.insert(child)? {
                         tracees.newborn.insert(child);
                     }
+                    ensure!(
+                        observations.mode != DiscoveryMode::GuardedSelectExecutable
+                            || tracees.live.len() <= 256,
+                        "guarded launcher process limit exceeded"
+                    );
                     tracees.resume_mode(pid, None, observations.resume_mode())?;
                 }
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) => {
                 observations.descriptor_origins.opened.clear();
-                tracees.executed(pid, observations)?;
+                tracees.executed(root, pid, observations)?;
                 if observations.paths.exec_boundary.is_some() {
                     let terminated = tracees.terminate(Some(root))?;
                     let status = root_status
@@ -2448,11 +2472,16 @@ fn trace(
                 }
             }
             WaitStatus::Stopped(pid, signal) => {
-                ensure!(
-                    observations.mode != DiscoveryMode::GuardedSelectExecutable,
-                    "guarded launcher received signal {signal}"
-                );
                 let newborn = tracees.newborn.remove(&pid) || tracees.insert(pid)?;
+                if observations.mode == DiscoveryMode::GuardedSelectExecutable {
+                    // Only the kernel's child notification (not a user-sent
+                    // signal) and the ptrace newborn stop belong to the probe.
+                    ensure!(
+                        (newborn && signal == Signal::SIGSTOP)
+                            || (signal == Signal::SIGCHLD && ptrace::getsiginfo(pid)?.si_code > 0),
+                        "guarded launcher received signal {signal}"
+                    );
+                }
                 let deliver = if newborn && signal == Signal::SIGSTOP {
                     None
                 } else {
@@ -2705,7 +2734,7 @@ fn query_on_tracer(
                 std::thread::Builder::new()
                     .name("launcher-read-open".into())
                     .spawn_scoped(scope, move || {
-                        let result = launcher::broker(&listener, root, monitor);
+                        let result = launcher::broker(&listener, monitor);
                         if result.is_err() {
                             monitor.stop();
                         }
@@ -3613,11 +3642,73 @@ exec /bin/sh -c 'printf executed > "$MARKER"' selected "$SELECTED" "$FLAG" "$@"
         "trap '' INT; exec /usr/bin/true",
         "umask 077; exec /usr/bin/true",
         "read value; exec /usr/bin/true",
+        "exec 9>&2; printf leak >&9; exec /usr/bin/true",
+        "exec 9<&0; read value <&9; exec /usr/bin/true",
+        r#"/bin/sh -c 'printf leak >&2'; exec /usr/bin/true"#,
+        r#"/bin/sh -c 'printf modified > "$MARKER"'; exec /usr/bin/true"#,
     ] {
         assert!(run(body, &[]).is_err(), "guard admitted {body}");
         assert!(!marker.exists(), "rejected launcher performed a write");
         assert_eq!(fs::read(&input)?, b"private input");
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux ptrace and seccomp user notification"]
+fn guarded_launcher_follows_scripts_and_private_helper_pipelines() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let private = root.join("private");
+    fs::create_dir(&private)?;
+    let outer = root.join("outer");
+    let inner = root.join("inner");
+    fs::write(&outer, "#!/bin/sh\nexec \"$NESTED\" \"$@\"\n")?;
+    fs::write(
+        &inner,
+        r#"#!/bin/sh
+resolved=$(readlink -f "$0")
+base=$(basename "$resolved")
+dir=$(dirname "$resolved")
+IFS=- read -r first second <<EOF
+private-pipe
+EOF
+exec /usr/bin/true "$base" "$dir" "$first" "$second" "$@"
+"#,
+    )?;
+    for path in [&outer, &inner] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    let mut command = Command::new(&outer);
+    command
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("NESTED", &inner)
+        .arg("payload");
+    let (output, observed) = test_query(
+        command,
+        &private,
+        &BTreeSet::new(),
+        None,
+        DiscoveryMode::GuardedSelectExecutable,
+    )?;
+    assert_eq!(output.status.signal(), Some(libc::SIGKILL));
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    let terminal = observed.exec_boundary.context("missing terminal ELF")?;
+    assert_eq!(terminal.invoked, Path::new("/usr/bin/true"));
+    assert_eq!(
+        terminal.argv,
+        vec![
+            OsString::from("/usr/bin/true"),
+            "inner".into(),
+            root.into_os_string(),
+            "private".into(),
+            "pipe".into(),
+            "payload".into()
+        ]
+    );
     Ok(())
 }
 
