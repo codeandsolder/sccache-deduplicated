@@ -112,7 +112,7 @@ impl FixtureOrigin {
             .env("NOTIFY_SOCKET", ready_path)
             .env(
                 "SCCACHE_LOG",
-                "warn,sccache::peer::node=info,sccache::compiler::rust=debug,sccache::compiler::native=debug",
+                "warn,sccache::peer::node=info,sccache::compiler::rust=debug,sccache::compiler::c=debug,sccache::compiler::native=debug,native_command_arguments=trace",
             );
         seed::listener_args(&mut command, std::slice::from_ref(&listener));
         let process =

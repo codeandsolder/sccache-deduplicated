@@ -101,7 +101,7 @@ impl Process {
             .env(
                 "SCCACHE_LOG",
                 if role == "node" {
-                    "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_placement_replay=trace,native_body_transfer=trace"
+                    "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_command_arguments=trace,native_placement_replay=trace,native_body_transfer=trace"
                 } else {
                     "info,native_placement_replay=trace,native_body_transfer=trace"
                 },
@@ -2150,7 +2150,10 @@ impl LocalService {
             .env("SCCACHE_CONF", &self.caller_config)
             .env("SCCACHE_CACHED_CONF", &self.cached_config)
             .env("SCCACHE_NO_AUTO_START_SERVER", "1")
-            .env("SCCACHE_LOG", "sccache=debug");
+            .env(
+                "SCCACHE_LOG",
+                "sccache=debug,native_command_arguments=trace",
+            );
         // Keep the explicitly isolated test environment, but let an
         // instrumented client (including one launched through bwrap) write
         // coverage into this test's profile bundle.

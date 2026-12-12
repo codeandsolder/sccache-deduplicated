@@ -1055,6 +1055,7 @@ impl NativeCompilerClient {
             fingerprint.components,
             plan.inputs.iter().map(PreparedTree::id).collect::<Vec<_>>()
         );
+        trace!(target: "native_command_arguments", "Native action {key:?}: cwd={:?} argv={:?}", plan.spec.command.cwd, plan.spec.command.arguments.iter().map(|arg| String::from_utf8_lossy(arg)).collect::<Vec<_>>());
         let provenance_directory = self.provenance_directory.clone();
         let provenance_limit = self.policy.max_metadata_bytes;
         let provenance_plan = provenance_directory.as_ref().map(|_| plan.clone());
@@ -4469,6 +4470,84 @@ mod tests {
             "independent sandbox executions differed"
         );
         assert_eq!(store.duplicate_misses()?.total.identical_outputs, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GCC and Linux Bubblewrap"]
+    fn native_cargo_marked_target_relocation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let rt = tokio::runtime::Runtime::new()?;
+        let compiler = which::which_in("gcc", Some("/usr/bin:/bin"), temp.path())?;
+        let creator = ProcessCommandCreator::new(&Client::new_num(1));
+        let config = config()?;
+        let digests = SourceDigestCache::default();
+        let plan = |package: &str| -> Result<_> {
+            let target = temp.path().join(package).join("target");
+            let out = target.join("debug/build").join(package).join("out");
+            let cwd = out.join("build");
+            std::fs::create_dir_all(&cwd)?;
+            std::fs::write(target.join("CACHEDIR.TAG"), b"")?;
+            let source = out.join("native.cc");
+            std::fs::write(&source, b"extern const char *const path = __FILE__;\n")?;
+            let environment = vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("LANG".into(), "C".into()),
+                ("OUT_DIR".into(), out.into_os_string()),
+                (
+                    "SCCACHE_CANONICAL_TARGET_ROOT".into(),
+                    target.into_os_string(),
+                ),
+            ];
+            let args = vec![
+                "-c".into(),
+                "-MD".into(),
+                "-MF".into(),
+                "native.d".into(),
+                source.into_os_string(),
+                "-o".into(),
+                "native.o".into(),
+                "-g".into(),
+            ];
+            let hash =
+                hash_test_invocation(&rt, &creator, &compiler, &cwd, &args, &environment, &config)?;
+            let compilation = hash.compilation;
+            let mut transformer = dist::PathTransformer::new();
+            let mut remote = compilation.generate_native_command(&mut transformer)?;
+            let (outputs, layout, packagers) = prepare_dispatch(
+                compilation,
+                &mut remote,
+                transformer,
+                &cwd,
+                &mut None,
+                &config.compiler_aliases,
+            )?;
+            CompilerPlan::prepare(
+                remote,
+                &cwd,
+                (outputs, Vec::new()),
+                layout,
+                packagers,
+                (ContentId::of(b"test"), &hash.key),
+                (&digests, None),
+            )
+        };
+        let first = plan("pkg-first")?;
+        let second = plan("pkg-second")?;
+        assert_eq!(
+            first.spec.command, second.spec.command,
+            "relocated native commands differ"
+        );
+        let store = NativeStore::open(&temp.path().join("cas"))?;
+        let (first_result, first_key, _) = execute_cxx_cargo_plan(&first, &store, temp.path())?;
+        let (second_result, second_key, _) = execute_cxx_cargo_plan(&second, &store, temp.path())?;
+        assert_eq!(
+            first_key,
+            second_key,
+            "different components: {:?}",
+            first_key.differing_components(&second_key)
+        );
+        assert_eq!(first_result, second_result);
         Ok(())
     }
 
