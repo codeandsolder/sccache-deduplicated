@@ -293,13 +293,36 @@ fn parse(args: &[OsString], command: usize) -> Result<RunArgs> {
     let toolchain = args
         .first()
         .filter(|a| a.to_str().is_some_and(|v| v.starts_with('+')));
-    RunArgs::try_parse_from(
+    let mut parsed = RunArgs::try_parse_from(
         args.iter()
             .enumerate()
             .filter(|(i, _)| *i != command && !(*i == 0 && toolchain.is_some()))
             .map(|(_, a)| a.clone()),
     )
-    .context("parse cargo run target selectors")
+    .context("parse cargo run target selectors")?;
+    // The parser sees both scopes as one list; stock Cargo discards outer
+    // values if the run subcommand supplied any of its own.
+    let outer = super::Selectors::scan(&args[..command])
+        .context("missing Cargo global option operand")?
+        .outer_config
+        .len();
+    if parsed.config.len() > outer {
+        parsed.config.drain(..outer);
+    }
+    Ok(parsed)
+}
+
+fn end_of_options(args: &[OsString], parsed: &RunArgs) -> usize {
+    let end = args.len() - parsed.arguments.len();
+    if args.get(end.wrapping_sub(1)).is_some_and(|arg| arg == "--") {
+        end - 1
+    } else {
+        end
+    }
+}
+
+pub(super) fn argument_end(args: &[OsString], command: usize) -> Result<usize> {
+    Ok(end_of_options(args, &parse(args, command)?))
 }
 
 pub(super) fn project_directory(args: &[OsString], command: usize) -> Result<PathBuf> {
@@ -319,10 +342,7 @@ pub(super) fn directory_queries(
         .first()
         .filter(|a| a.to_str().is_some_and(|v| v.starts_with('+')));
     let (metadata, config) = parsed.queries(toolchain);
-    let mut end = args.len() - parsed.arguments.len();
-    if args.get(end.wrapping_sub(1)).is_some_and(|arg| arg == "--") {
-        end -= 1;
-    }
+    let end = end_of_options(args, &parsed);
     Ok(Some(DirectoryQueries {
         metadata,
         config,
@@ -358,12 +378,9 @@ pub(super) fn plan(args: &[OsString], command: usize) -> Result<Option<Discovery
     workspace_request.push("--no-deps".into());
     let workspace: Workspace = json(workspace_request)?;
     let (kind, name) = workspace.select(&parsed)?;
-    let end = args.len() - parsed.arguments.len();
+    let end = end_of_options(args, &parsed);
     ensure!(command < end, "invalid cargo run argument boundary");
     let mut graph = args[..end].to_vec();
-    if graph.last().is_some_and(|a| a == "--") {
-        graph.pop();
-    }
     graph[command] = "build".into();
     if parsed.bin.is_empty() && parsed.example.is_empty() {
         graph.extend([kind.into(), name.into()]);

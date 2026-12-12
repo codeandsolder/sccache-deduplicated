@@ -1,6 +1,10 @@
 //! Scope stock Cargo's mutable freshness state to a workspace and its
 //! effective final publication directory, even under a shared retention root.
-use super::{cargo_command, publication::Operation, runtime_profile::directory_queries};
+use super::{
+    cargo_command,
+    publication::Operation,
+    runtime_profile::{ConfigPriority, directory_queries, insert_config},
+};
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
 use std::{
@@ -132,7 +136,7 @@ impl Retention {
 fn install_scope(args: &mut Vec<OsString>, end: usize, root: &Path) -> Result<PathBuf> {
     let current = root.join(WORKSPACE);
     let config = config_value("build.build-dir", current.as_os_str())?;
-    args.splice(end..end, ["--config".into(), config]);
+    insert_config(args, end, config, ConfigPriority::Override);
     Ok(root.join("nested").join(WORKSPACE))
 }
 
@@ -202,7 +206,7 @@ pub(super) fn prepare(
         Some("clean" | "metadata") | None => None,
         Some(_) => Some(Operation::Build(root)),
     };
-    args.splice(queries.end..queries.end, ["--config".into(), config]);
+    insert_config(args, queries.end, config, ConfigPriority::Override);
     Ok(Retention {
         nested: Some(current.join("nested").join(WORKSPACE)),
         publication,

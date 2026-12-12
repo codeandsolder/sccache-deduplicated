@@ -93,7 +93,7 @@ pub(super) fn plan(args: &[OsString], command: usize) -> Result<Option<Discovery
     }
     selected.anchor_nextest_metadata()?;
     let graph = graph_args(args, command, &selected)?;
-    let (metadata, config) = selected.queries();
+    let (metadata, config) = selected.queries(std::ffi::OsStr::new("nextest"));
     Ok(Some(Discovery {
         graph,
         metadata,
