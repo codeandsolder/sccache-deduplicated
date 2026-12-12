@@ -1731,7 +1731,9 @@ impl Tracees<'_> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for pid in &self.live {
-                if !registered.contains_key(pid) && !self.awaiting_exit.contains(pid) {
+                if !registered.contains_key(pid) && ptrace::getevent(*pid).is_ok() {
+                    // Registration failed while handling an actual stop. Do
+                    // not signal a stale numeric identity after ptrace loses it.
                     let _ = kill(*pid, Signal::SIGKILL);
                 }
             }
@@ -1760,8 +1762,13 @@ impl Tracees<'_> {
                     // The auto-attached child has its own wait event; never
                     // signal an unverified numeric PID from the parent event.
                     if let Some(pid) = status.pid() {
-                        // This PID remains stopped under our ptrace ownership.
-                        let _ = kill(pid, Signal::SIGKILL);
+                        // Stop is set, so a newly registered group handle is
+                        // signalled immediately, even for an unannounced child.
+                        // On genuine registration failure only signal a task
+                        // whose stopped ptrace ownership is still confirmed.
+                        if self.monitor.register(pid).is_err() && ptrace::getevent(pid).is_ok() {
+                            let _ = kill(pid, Signal::SIGKILL);
+                        }
                         let _ = ptrace::cont(pid, Some(Signal::SIGKILL));
                     }
                 }
@@ -2352,9 +2359,13 @@ fn start_trace(
         tracees.remove(pid);
     }
     ensure!(
-        initial == WaitStatus::Stopped(root, Signal::SIGTRAP)
-            && !tracees.awaiting_exit.contains(&root),
+        initial == WaitStatus::Stopped(root, Signal::SIGTRAP),
         "missing discovery initial exec stop"
+    );
+    tracees.insert(root)?;
+    ensure!(
+        !tracees.awaiting_exit.contains(&root),
+        "discovery root exited before registration"
     );
     ptrace::setoptions(
         root,
@@ -2431,6 +2442,43 @@ fn tracee_forked(
     Ok(())
 }
 
+fn tracee_stopped(
+    pid: Pid,
+    signal: Signal,
+    observations: &mut Observations<'_>,
+    tracees: &mut Tracees<'_>,
+) -> Result<()> {
+    let newborn = tracees.insert(pid)?;
+    if newborn {
+        // Child wait delivery need not follow its parent's fork notification.
+        observations.descriptor_origins.disable();
+    }
+    if tracees.awaiting_exit.contains(&pid) {
+        return Ok(());
+    }
+    if observations.mode == DiscoveryMode::GuardedSelectExecutable {
+        ensure!(
+            tracees.live.len() <= 256,
+            "guarded launcher process limit exceeded"
+        );
+        ensure!(
+            (newborn && signal == Signal::SIGSTOP)
+                || (signal == Signal::SIGCHLD && ptrace::getsiginfo(pid)?.si_code > 0),
+            "guarded launcher received signal {signal}"
+        );
+    }
+    let deliver = if newborn && signal == Signal::SIGSTOP {
+        None
+    } else {
+        Some(signal)
+    };
+    if tracees.pending.contains_key(&pid) {
+        tracees.resume(pid, deliver, true)
+    } else {
+        tracees.resume_mode(pid, deliver, observations.resume_mode())
+    }
+}
+
 fn trace(
     root: Pid,
     observations: &mut Observations<'_>,
@@ -2493,34 +2541,7 @@ fn trace(
                 }
             }
             WaitStatus::Stopped(pid, signal) => {
-                let newborn = tracees.insert(pid)?;
-                if tracees.awaiting_exit.contains(&pid) {
-                    observations.invalidate_witness();
-                    continue;
-                }
-                if observations.mode == DiscoveryMode::GuardedSelectExecutable {
-                    ensure!(
-                        tracees.live.len() <= 256,
-                        "guarded launcher process limit exceeded"
-                    );
-                    // Only the kernel's child notification (not a user-sent
-                    // signal) and the ptrace newborn stop belong to the probe.
-                    ensure!(
-                        (newborn && signal == Signal::SIGSTOP)
-                            || (signal == Signal::SIGCHLD && ptrace::getsiginfo(pid)?.si_code > 0),
-                        "guarded launcher received signal {signal}"
-                    );
-                }
-                let deliver = if newborn && signal == Signal::SIGSTOP {
-                    None
-                } else {
-                    Some(signal)
-                };
-                if tracees.pending.contains_key(&pid) {
-                    tracees.resume(pid, deliver, true)?;
-                } else {
-                    tracees.resume_mode(pid, deliver, observations.resume_mode())?;
-                }
+                tracee_stopped(pid, signal, observations, tracees)?;
             }
             status => anyhow::bail!("unexpected discovery wait status: {status:?}"),
         }
@@ -2744,7 +2765,6 @@ fn query_on_tracer(
         log::debug!("Executable selection: spawned {root}");
     }
     let mut tracees = Tracees::new(&monitor);
-    tracees.insert(root)?;
     let listener = listener_transport
         .as_ref()
         .map(launcher::receive_listener)

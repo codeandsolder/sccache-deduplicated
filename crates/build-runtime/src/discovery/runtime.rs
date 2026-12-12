@@ -2124,7 +2124,6 @@ fn observe_on_tracer(
     let child = command.spawn()?;
     let root = Pid::from_raw(i32::try_from(child.id())?);
     let mut tracees = Tracees::new(monitor);
-    tracees.insert(root)?;
     let mut observations = Observations {
         runtime: Some(receipt),
         private: Path::new("/"),
