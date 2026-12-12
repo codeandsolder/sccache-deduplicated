@@ -62,7 +62,7 @@ jobs:
         uses: ./.github/actions/rust-toolchain
         id: rust
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@340cae526de957da45896ceb09e7478efe50720a # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@074ead4725815c592824574365538a03f9e85371 # ci-release
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
       - name: Verify Windows response-file and canonical path contracts
@@ -70,4 +70,4 @@ jobs:
         run: scripts/ci-windows-regression.sh "${{ steps.rust.outputs.name }}"
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@340cae526de957da45896ceb09e7478efe50720a # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@074ead4725815c592824574365538a03f9e85371 # ci-release
