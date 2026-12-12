@@ -2044,7 +2044,7 @@ mod tests {
                 token: token.to_owned(),
             }],
         };
-        let mut destination = Arc::new(tempfile::tempfile()?);
+        let mut destination = Arc::new(ProtectedFile::open(tempfile::tempfile)?);
         for grant in ["physical", "projected"] {
             let mut stats = PeerDownloadStats::default();
             let result = client
@@ -2067,7 +2067,7 @@ mod tests {
         assert!(rates.write_bytes_per_second.is_none());
         assert_local_destination_terminal(&client, plan("physical"), address).await?;
         for grant in ["missing", "corrupt"] {
-            destination = Arc::new(tempfile::tempfile()?);
+            destination = Arc::new(ProtectedFile::open(tempfile::tempfile)?);
             assert!(
                 client
                     .try_local_content(

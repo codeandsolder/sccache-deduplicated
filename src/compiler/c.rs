@@ -461,7 +461,8 @@ fn verify_gcc_frontend_state(
         let query = |flags: &[OsString]| -> Result<Vec<u8>> {
             // -Q is a driver option; cc1 itself prints effective values
             // when not passed -quiet. Help exits before preprocessing/codegen.
-            let output = process::Command::new(frontend)
+            let mut command = process::Command::new(frontend);
+            command
                 .arg("-")
                 .args(flags)
                 .args([
@@ -473,9 +474,8 @@ fn verify_gcc_frontend_state(
                 ])
                 .current_dir(cwd)
                 .env_clear()
-                .envs(environment.iter().cloned())
-                .stdin(process::Stdio::null())
-                .output()?;
+                .envs(environment.iter().cloned());
+            let output = sccache_build::process_spawn::output(command)?;
             ensure!(
                 output.status.success() && !output.stdout.is_empty(),
                 "GCC effective target query failed: {}",
@@ -712,14 +712,14 @@ pub(super) fn lower_direct_native_target(
         return Ok(parsed.original);
     }
     let dry_run = |args: &[OsString]| {
-        crate::compiler::process_command(executable)
+        let mut command = crate::compiler::process_command(executable);
+        command
             .arg("-###")
             .args(args)
             .current_dir(cwd)
             .env_clear()
-            .envs(environment.iter().cloned())
-            .stdin(process::Stdio::null())
-            .output()
+            .envs(environment.iter().cloned());
+        sccache_build::process_spawn::output(command)
     };
     let output = dry_run(&parsed.original)?;
     if !output.status.success() {

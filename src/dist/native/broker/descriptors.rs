@@ -211,6 +211,59 @@ mod tests {
     }
 
     #[test]
+    fn received_result_writers_are_closed_in_children_before_exec() -> Result<()> {
+        use crate::output_staging::StageDirectories;
+        use std::{
+            os::{
+                fd::AsRawFd,
+                unix::{fs::PermissionsExt, process::CommandExt},
+            },
+            process::Command,
+        };
+        let (sender, daemon) = pair()?;
+        let temp = tempfile::tempdir()?;
+        let mut directories = StageDirectories::default();
+        let (stage, writer) = directories.create(temp.path())?;
+        let payload = b"#!/bin/sh\nexit 0\n";
+        let token = sender.send(&[(blob(payload), writer.try_clone()?)])?;
+        let received = daemon.receive(token, vec![blob(payload)])?;
+        let mut decoder = received[0].1.try_clone()?;
+        decoder.write_all(payload)?;
+        decoder.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        let descriptors = [
+            writer.as_raw_fd(),
+            received[0].1.as_raw_fd(),
+            decoder.as_raw_fd(),
+        ];
+        let mut command = Command::new("/bin/true");
+        let status = sccache_build::process_spawn::launch(|guard| {
+            guard.prepare(&mut command);
+            // SAFETY: this callback inspects only the child descriptor table,
+            // using an async-signal-safe syscall before exec.
+            unsafe {
+                command.pre_exec(move || {
+                    for fd in descriptors {
+                        if libc::fcntl(fd, libc::F_GETFD) != -1 {
+                            return Err(std::io::Error::from_raw_os_error(libc::ETXTBSY));
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            command.spawn()
+        })?
+        .wait()?;
+        assert!(status.success());
+        drop(decoder);
+        drop(received);
+        drop(writer);
+        let output = temp.path().join("executable");
+        stage.persist(&output)?;
+        assert!(Command::new(output).status()?.success());
+        Ok(())
+    }
+
+    #[test]
     fn input_descriptor_is_read_only_exact_length_and_at_start() -> Result<()> {
         let (sender, daemon) = pair()?;
         let temp = tempfile::NamedTempFile::new()?;

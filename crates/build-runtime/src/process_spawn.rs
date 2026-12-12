@@ -26,6 +26,15 @@ fn registry() -> io::Result<RwLockWriteGuard<'static, BTreeSet<RawFd>>> {
         .map_err(|_| io::Error::other("publication descriptor registry poisoned"))
 }
 
+fn normalize_descriptor(file: File) -> io::Result<File> {
+    // The child's stdio setup can replace descriptors 0 through 2 before
+    // pre_exec, so never record those numbers as private output descriptors.
+    if file.as_raw_fd() <= 2 {
+        return Ok(File::from(rustix::io::fcntl_dupfd_cloexec(&file, 3)?));
+    }
+    Ok(file)
+}
+
 pub struct LaunchGuard(RwLockReadGuard<'static, BTreeSet<RawFd>>);
 
 impl LaunchGuard {
@@ -70,7 +79,7 @@ impl ProtectedFile {
     /// The acquisition or registry operation failed.
     pub fn open<E: From<io::Error>>(open: impl FnOnce() -> Result<File, E>) -> Result<Self, E> {
         let mut registry = registry()?;
-        let file = open()?;
+        let file = normalize_descriptor(open()?)?;
         registry.insert(file.as_raw_fd());
         drop(registry);
         Ok(Self(ManuallyDrop::new(file)))
@@ -84,7 +93,11 @@ impl ProtectedFile {
         open: impl FnOnce() -> Result<Vec<File>, E>,
     ) -> Result<Vec<Self>, E> {
         let mut registry = registry()?;
-        let files = open()?
+        let opened = open()?
+            .into_iter()
+            .map(normalize_descriptor)
+            .collect::<io::Result<Vec<_>>>()?;
+        let files = opened
             .into_iter()
             .map(|file| {
                 registry.insert(file.as_raw_fd());
@@ -191,4 +204,16 @@ pub fn spawn(mut command: Command) -> io::Result<std::process::Child> {
         guard.prepare(&mut command);
         command.spawn()
     })
+}
+
+/// Capture a command's stdout and stderr with closed stdin.
+/// # Errors
+/// Returns the launch or output collection error.
+pub fn output(mut command: Command) -> io::Result<std::process::Output> {
+    use std::process::Stdio;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn(command)?.wait_with_output()
 }

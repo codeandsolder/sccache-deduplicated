@@ -1006,7 +1006,7 @@ impl NativeCacheClient {
             publication: None,
             plans: None,
         };
-        let mut file = tempfile::tempfile()?;
+        let mut file = sccache_build::process_spawn::ProtectedFile::open(tempfile::tempfile)?;
         delivery.with_download(
             renewal_interval,
             &BTreeMap::from([(blob.id, blob.size)]),
@@ -2060,7 +2060,10 @@ mod result_tests {
         inputs: &LocalInputs<'_>,
         max_result_bytes: u64,
         delivery_umask: Option<u32>,
-        mut download: impl FnMut(BlobRef, &mut fs::File) -> Result<()>,
+        mut download: impl FnMut(
+            BlobRef,
+            &mut sccache_build::process_spawn::ProtectedFile,
+        ) -> Result<()>,
     ) -> Result<StagedResult> {
         super::fetch_result(
             spec,
