@@ -469,11 +469,12 @@ impl NativeSessions {
         // invalidates all of that build's previously retained objects.
         let acquired = acquisition
             .map_err(|error| match error.downcast_ref::<OwnerLeaseError>() {
-                Some(OwnerLeaseError::Capacity) => error.context(NativeServiceBusy),
                 Some(OwnerLeaseError::Expired) if existing_group => {
                     error.context(NativeLeaseRejected::Expired)
                 }
-                Some(OwnerLeaseError::Expired) => error.context(NativeServiceBusy),
+                Some(OwnerLeaseError::Capacity | OwnerLeaseError::Expired) => {
+                    error.context(NativeServiceBusy)
+                }
                 None => error,
             })?
             .context("retained content unavailable on its worker")?;
