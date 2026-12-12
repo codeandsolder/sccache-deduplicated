@@ -2,6 +2,7 @@
 # Run only on a disposable Linux CI runner, through sudo. The managed fleet
 # must not be touched. The JSON file supplies the isolated native fleet.
 set -euo pipefail
+trap 'printf "shared daemon assertion failed at line %s\n" "$LINENO" >&2' ERR
 umask 022
 
 binary=${1:?sccache test binary required}
@@ -92,7 +93,7 @@ soft_limit=$((inherited_fd > 1024 ? 1024 : inherited_fd - 1))
     eval 'exec '"$inherited_fd"'>"$root/root-private/inherited-fd"'
     ulimit -Sn "$soft_limit"
     exec env -i PATH=/usr/bin:/bin HOME="$root/root-private" \
-        SCCACHE_LOG=info,sccache::server::shared::digests=debug \
+        SCCACHE_LOG=info,sccache::server::shared::digests=debug,sccache::compiler::native=debug \
         "$root/sccache" --peer node --config "$root/node.toml"
 ) >"$root/server.log" 2>&1 &
 server_pid=$!
