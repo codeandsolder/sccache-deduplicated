@@ -407,7 +407,8 @@ impl ExecutionProjection {
                 .iter()
                 .map(|(name, value)| (name.into(), value.into())),
             0o022,
-        )?;
+        )?
+        .with_argv0(command.argv0.clone())?;
         let output = super::super::preparation::with_discovery_control(|control| {
             inputs.projected_discovery(&invocation, control)
         })

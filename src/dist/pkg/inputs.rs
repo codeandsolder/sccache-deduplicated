@@ -42,6 +42,84 @@ struct InputFile {
     role: InputRole,
 }
 
+/// A private input may be readable to the requesting process but inaccessible
+/// after Bubblewrap remaps its UID/GID (notably a root request for a user-owned
+/// mode-0600 file). Materialize only such restricted inodes, with the same
+/// permissions as the worker's normalized compiler tree. Retain normal
+/// read-only bindings for publicly accessible toolchain and source files.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct RestrictedProbeInputs {
+    copies: BTreeMap<(u64, u64), (crate::build_runtime::FileVersion, PathBuf)>,
+}
+
+#[cfg(target_os = "linux")]
+impl RestrictedProbeInputs {
+    fn place(&mut self, source: &Path, local: &Path, generated: Option<Vec<u8>>) -> Result<bool> {
+        use crate::build_runtime::{FileVersion, TreeMetadata, try_reflink};
+        use std::{
+            io::Write as _,
+            os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+        };
+        let metadata = fs::metadata(source)?;
+        let normalized = TreeMetadata::compiler_file(metadata.mode());
+        let public = normalized.mode & 0o005;
+        if generated.is_none() && metadata.mode() & public == public {
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(local)?;
+            return Ok(false);
+        }
+        if let Some(bytes) = generated {
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(local)?;
+            file.write_all(&bytes)?;
+            file.set_permissions(std::fs::Permissions::from_mode(normalized.mode))?;
+            return Ok(true);
+        }
+        let input = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(source)?;
+        let version = FileVersion::from(&metadata);
+        anyhow::ensure!(
+            FileVersion::from(&input.metadata()?) == version,
+            "restricted probe input changed before capture"
+        );
+        let identity = (metadata.dev(), metadata.ino());
+        if let Some((previous_version, previous)) = self.copies.get(&identity) {
+            anyhow::ensure!(
+                *previous_version == version,
+                "restricted probe hardlink changed during capture"
+            );
+            fs::hard_link(previous, local)?;
+        } else {
+            let mut output = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(local)?;
+            if !try_reflink(&input, &output)? {
+                output.set_len(0)?;
+                anyhow::ensure!(
+                    std::io::copy(&mut &input, &mut output)? == metadata.len(),
+                    "restricted probe input length changed"
+                );
+            }
+            output.set_permissions(std::fs::Permissions::from_mode(normalized.mode))?;
+            self.copies.insert(identity, (version, local.to_owned()));
+        }
+        anyhow::ensure!(
+            FileVersion::from(&input.metadata()?) == version
+                && FileVersion::from(&fs::metadata(source)?) == version,
+            "restricted probe input changed during capture"
+        );
+        Ok(true)
+    }
+}
+
 pub struct CompilerInputs {
     paths: InputTreePaths,
     files: BTreeMap<String, InputFile>,
@@ -169,6 +247,7 @@ impl CompilerInputs {
             SandboxPath::new(Path::new("/tmp"))?,
             MountAccess::Writable,
         )?;
+        let mut restricted = RestrictedProbeInputs::default();
         for (logical, input) in self.files {
             let source = input.source.resolve()?;
             let path = Path::new(&logical);
@@ -178,14 +257,7 @@ impl CompilerInputs {
                     .parent()
                     .ok_or_else(|| anyhow!("missing probe parent"))?,
             )?;
-            let mut placeholder = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&local)?;
-            if let Some(bytes) = input.generated {
-                use std::io::Write as _;
-                placeholder.write_all(&bytes)?;
-            } else {
+            if !restricted.place(&source, &local, input.generated)? {
                 plan.bind(&source, SandboxPath::new(path)?, MountAccess::ReadOnly)?;
             }
         }
@@ -677,6 +749,32 @@ mod tests {
                 .to_string()
                 .contains("input source changed after discovery")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn projected_private_inputs_have_worker_permissions_and_preserve_aliases() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let source = root.join("private");
+        let alias = root.join("alias");
+        fs::write(&source, b"private source")?;
+        fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600))?;
+        fs::hard_link(&source, &alias)?;
+        let mut inputs = CompilerInputs::new(PathTransformer::new());
+        inputs.file(&source, None)?;
+        inputs.file(&alias, None)?;
+        let probe = root.join("probe");
+        fs::create_dir(&probe)?;
+        let _plan = inputs.discovery_sandbox(&probe)?;
+        let projected = probe.join(source.strip_prefix("/")?);
+        let projected_alias = probe.join(alias.strip_prefix("/")?);
+        assert_eq!(fs::read(&projected)?, b"private source");
+        let metadata = fs::metadata(&projected)?;
+        assert_eq!(metadata.mode() & 0o777, 0o644);
+        assert_eq!(metadata.ino(), fs::metadata(projected_alias)?.ino());
+        assert_eq!(fs::metadata(source)?.mode() & 0o777, 0o600);
         Ok(())
     }
 

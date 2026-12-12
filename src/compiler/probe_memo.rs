@@ -40,6 +40,7 @@ pub(super) enum ProbeInput {
 /// an operand of the compiler-identification contract.
 pub(super) struct Invocation {
     executable: PathBuf,
+    argv0: Option<OsString>,
     cwd: PathBuf,
     environment: BTreeMap<OsString, OsString>,
     arguments: Vec<OsString>,
@@ -73,6 +74,7 @@ impl Invocation {
     ) -> Self {
         Self {
             executable: executable.to_owned(),
+            argv0: super::invocation_argv0(executable.as_os_str()),
             cwd: cwd.to_owned(),
             environment,
             arguments,
@@ -100,9 +102,15 @@ impl Invocation {
             hash.update(&(bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
         }
-        let mut hash = blake3::Hasher::new_derive_key("sccache physical compiler probe v3");
+        let mut hash = blake3::Hasher::new_derive_key("sccache physical compiler probe v4");
         hash.update(&[u8::from(include_cwd)]);
         field(&mut hash, self.executable.as_os_str().as_encoded_bytes());
+        if let Some(argv0) = &self.argv0 {
+            hash.update(&[1]);
+            field(&mut hash, argv0.as_encoded_bytes());
+        } else {
+            hash.update(&[0]);
+        }
         if include_cwd {
             field(&mut hash, self.cwd.as_os_str().as_encoded_bytes());
         }
@@ -157,6 +165,10 @@ impl Invocation {
             .prefix("sccache-probe-")
             .tempdir()?;
         let mut command = Command::new(&self.executable);
+        if let Some(argv0) = &self.argv0 {
+            use std::os::unix::process::CommandExt as _;
+            command.arg0(argv0);
+        }
         command
             .current_dir(&self.cwd)
             .env_clear()

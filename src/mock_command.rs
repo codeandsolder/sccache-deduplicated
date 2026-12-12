@@ -205,7 +205,7 @@ pub struct AsyncCommand {
 impl AsyncCommand {
     pub fn new<S: AsRef<OsStr>>(program: S, jobserver: Client) -> Self {
         Self {
-            inner: Command::new(program),
+            inner: crate::compiler::process_command(program),
             jobserver,
             share_jobserver: false,
             spawned: false,

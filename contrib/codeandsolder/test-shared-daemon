@@ -338,9 +338,10 @@ read -r _ source < <(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$r
 [[ $(stat -c '%u:%g' streamed.o) == "$uid:$gid" ]]
 nm streamed.o | rg -q 'streamed_value$'
 
-# Unlisted script drivers are exact compiler closures, never transparent
-# aliases. Queries must still use the actual credential-dropping frontend;
-# code generation must occur on a worker and delivery as the requesting UID.
+# An unlisted script can select a transparent terminal compiler for one
+# invocation while remaining opaque for another. Version queries must still
+# run under the actual credential-dropping frontend; compile delivery must
+# belong to the requester regardless of the lowering decision.
 cat > compiler-wrapper <<'WRAPPER'
 #!/bin/sh
 if [ "${1:-}" = --version ]; then
@@ -356,6 +357,17 @@ awk -v uid="$uid" -v parent="$server_pid" '
     $1 != uid || $3 != parent { bad=1 }
     END { exit bad || NR == 0 }
 ' ancestry
+user_client "$root/user-private/compiler-wrapper" -c probe.c -o wrapper.o 2>"$root/root-private/wrapper-transparent.log"
+[[ $(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/wrapper-transparent.log") == "$key hit" ]]
+[[ $(stat -c '%u:%g' wrapper.o) == "$uid:$gid" ]]
+[[ $(sha256sum wrapper.o | cut -d' ' -f1) == "$reference" ]]
+rm wrapper.o
+# Retain a parent shell which must observe the compiler's exit status. It
+# cannot be discarded at a child exec boundary. This is an actual opaque
+# invocation, so require a distinct worker action and subsequent exact hit.
+sed -i 's|^exec /usr/bin/gcc |/usr/bin/gcc |' compiler-wrapper
+printf 'exit $?\n' >> compiler-wrapper
+chown "$uid:$gid" compiler-wrapper
 user_client "$root/user-private/compiler-wrapper" -c probe.c -o wrapper.o 2>"$root/root-private/wrapper-first.log"
 read -r wrapper_key wrapper_source < <(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/wrapper-first.log")
 [[ $wrapper_source == worker && $wrapper_key != "$key" ]]

@@ -278,3 +278,46 @@ pub mod artifact_relocation;
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub use artifact_relocation::gcov::CoverageDelivery;
+
+/// Preserve a guarded compiler's process name through origin discovery.
+pub(crate) fn process_command(executable: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let executable = executable.as_ref();
+    let command = std::process::Command::new(executable);
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let command = {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = command;
+        if let Some(argv0) = wrapper::argv0(executable) {
+            command.arg0(argv0);
+        }
+        command
+    };
+    command
+}
+
+fn invocation_argv0(executable: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        wrapper::argv0(executable)
+    }
+    #[cfg(not(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let _ = executable;
+        None
+    }
+}

@@ -74,6 +74,7 @@ case "$tier" in
       discovery::discovery_deadline_and_combined_capture_budget
       discovery::discovery_drains_both_pipes_and_preserves_exit_status
       discovery::guarded_launcher_preserves_terminal_invocation_and_blocks_effects
+      discovery::guarded_launcher_follows_scripts_and_private_helper_pipelines
       native_driver_wrapper_contracts
       discovery::normalization_only_preserves_writable_and_excluded_metadata
       discovery::successful_exec_observations_retain_aliases_and_actual_images
@@ -85,6 +86,7 @@ case "$tier" in
       intermediate_fs::tests::mounted_spool_eviction_preserves_live_mmap_after_file_close
       sandbox::tests::discovery_executes_without_procfs_and_denies_nested_namespaces
       sandbox::tests::executes_isolated_process_with_readonly_inputs_and_private_outputs
+      sandbox::tests::executes_explicit_process_name_without_changing_executable
       sandbox::tests::observes_worker_namespace_lookup_outcomes_and_directory_entries
     )
     printf -v smoke_filter 'test(=%s) | ' "${smoke_cases[@]}"

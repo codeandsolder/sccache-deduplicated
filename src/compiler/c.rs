@@ -712,7 +712,7 @@ pub(super) fn lower_direct_native_target(
         return Ok(parsed.original);
     }
     let dry_run = |args: &[OsString]| {
-        process::Command::new(executable)
+        crate::compiler::process_command(executable)
             .arg("-###")
             .args(args)
             .current_dir(cwd)
@@ -910,7 +910,7 @@ fn direct_native_target_preserves_caller_macros() -> Result<()> {
         )?;
         assert!(!lowered.iter().any(|arg| is_native_codegen_arg(arg)));
         let query = |arguments: &[OsString]| -> Result<Vec<u8>> {
-            let output = process::Command::new(compiler)
+            let output = crate::compiler::process_command(compiler)
                 .current_dir(directory.path())
                 .env_clear()
                 .envs(environment.iter().cloned())
@@ -952,7 +952,7 @@ fn direct_native_target_preserves_actual_assembler_state() -> Result<()> {
     if !compiler.is_file() {
         return Ok(());
     }
-    let help = process::Command::new(compiler)
+    let help = crate::compiler::process_command(compiler)
         .arg("--help-hidden")
         .output()?;
     if !String::from_utf8_lossy(&help.stdout).contains("-Xclangas") {
@@ -5161,6 +5161,7 @@ mod reachable_stage_tests {
         extra: &[&str],
     ) -> Result<CommandSpec> {
         crate::compiler::NativeCommand {
+            argv0: None,
             executable: packager
                 .executable
                 .to_str()
@@ -5334,6 +5335,7 @@ mod reachable_stage_tests {
             b"#include <limits.h>\nint answer = CHAR_BIT;\n",
         )?;
         let command = crate::compiler::NativeCommand {
+            argv0: None,
             executable: packager
                 .executable
                 .to_str()

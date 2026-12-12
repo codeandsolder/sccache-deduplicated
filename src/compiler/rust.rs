@@ -5638,6 +5638,7 @@ impl Compilation for RustCompilation {
                 .context("missing Rust compiler executable name")?,
         );
         Ok(crate::compiler::NativeCommand {
+            argv0: None,
             executable: path_transformer
                 .as_dist(&sysroot_executable)
                 .context("Rust compiler executable has no worker mapping")?,

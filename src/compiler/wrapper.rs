@@ -19,9 +19,43 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct SelectedDriver {
     pub invoked: PathBuf,
+    argv0: OsString,
     image: PathBuf,
     version: FileVersion,
     digest: ContentId,
+}
+
+// The selected invocation is scoped to one admitted compiler request. All
+// origin probes must use the same process spelling as the worker, including
+// blocking preparation. Unrelated helper executables retain their own argv0.
+tokio::task_local! {
+    static SELECTED: Option<std::sync::Arc<SelectedDriver>>;
+}
+
+pub(crate) async fn scope<F: std::future::Future>(
+    driver: Option<SelectedDriver>,
+    future: F,
+) -> F::Output {
+    SELECTED
+        .scope(driver.map(std::sync::Arc::new), future)
+        .await
+}
+
+pub(super) fn inherit_blocking<F: FnOnce() -> R, R>(work: F) -> impl FnOnce() -> R {
+    let selected = SELECTED.try_with(Clone::clone).unwrap_or_default();
+    move || SELECTED.sync_scope(selected, work)
+}
+
+pub(super) fn argv0(executable: &OsStr) -> Option<OsString> {
+    SELECTED
+        .try_with(|driver| {
+            driver.as_ref().and_then(|driver| {
+                (driver.invoked.as_os_str() == executable && driver.argv0 != executable)
+                    .then(|| driver.argv0.clone())
+            })
+        })
+        .ok()
+        .flatten()
 }
 
 impl SelectedDriver {
@@ -144,15 +178,12 @@ impl LoweredInvocation {
         } = boundary;
         let identity = guarded_image.context("missing guarded compiler identity")?;
         let mut arguments = argv.into_iter();
-        // CommandSpec installs the executable pathname as argv[0]. A
-        // different spelling (including an interpreter's argv) is not
-        // representable by that contract.
-        ensure!(
-            arguments.next().as_deref() == Some(invoked.as_os_str()),
-            "selected compiler argv[0] differs from executable"
-        );
+        let argv0 = arguments
+            .next()
+            .context("missing selected compiler argv[0]")?;
         let driver = SelectedDriver {
             invoked,
+            argv0,
             image,
             version: identity.version,
             digest: identity.digest,

@@ -284,6 +284,7 @@ impl<'a> Planner<'a> {
         env: BTreeMap<OsString, OsString>,
     ) -> Result<CommandSpec> {
         Ok(CommandSpec {
+            argv0: None,
             umask: self.options.umask,
             stdin: None,
             executable: path(exe)?,

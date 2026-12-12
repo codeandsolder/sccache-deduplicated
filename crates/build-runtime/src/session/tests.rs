@@ -4677,6 +4677,7 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
             existing_paths: BTreeMap::new(),
         };
         let command = CommandSpec {
+            argv0: None,
             executable: BuildPath::new(b"/cc".to_vec())?,
             arguments: request.arguments.clone(),
             cwd: request.cwd.clone(),
@@ -4969,6 +4970,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
     let resolution = DependencyResolution {
         root: root.clone(),
         decision: DependencyDecision::Link(Box::new(CommandSpec {
+            argv0: None,
             executable: BuildPath::new(b"/cc".to_vec())?,
             arguments: request.arguments,
             cwd: request.cwd,
