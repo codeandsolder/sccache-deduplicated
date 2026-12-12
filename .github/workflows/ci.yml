@@ -23,7 +23,6 @@ jobs:
       dependency: ${{ steps.scope.outputs.dependency }}
       host: ${{ steps.scope.outputs.host }}
       runtime: ${{ steps.scope.outputs.runtime }}
-      windows: ${{ steps.scope.outputs.windows }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -65,7 +64,7 @@ jobs:
             printf '%s\n' "$scope" | tee -a "$GITHUB_OUTPUT"
           else
             echo "::warning::Could not obtain the exact PR merge diff; running full validation"
-            printf '%s\n' dependency=true host=true runtime=true windows=true | tee -a "$GITHUB_OUTPUT"
+            printf '%s\n' dependency=true host=true runtime=true | tee -a "$GITHUB_OUTPUT"
           fi
 
   host_tools:
@@ -135,35 +134,3 @@ jobs:
     uses: ./.github/workflows/linux-tests.yml
     with:
       tier: routine
-
-  windows-rust-response-files:
-    needs: validation-scope
-    if: >-
-      ${{ !cancelled() && (github.event_name == 'workflow_dispatch'
-      || (github.event_name == 'pull_request' && (needs.validation-scope.result != 'success'
-      || needs.validation-scope.outputs.windows == 'true'))) }}
-    name: Windows Rust response-file regression
-    runs-on: windows-2025
-    timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_WINDOWS_TIMEOUT_MINUTES || '20') }}
-    env:
-      SCCACHE_SERVER_PORT: "44226"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-    steps:
-      - name: Clone repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Install pinned Rust
-        uses: ./.github/actions/rust-toolchain
-        id: rust
-      - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@340cae526de957da45896ceb09e7478efe50720a # ci-release
-        with:
-          rust-toolchain: ${{ steps.rust.outputs.name }}
-      - name: Verify Windows response-file and canonical path contracts
-        shell: bash
-        run: scripts/ci-windows-regression.sh "${{ steps.rust.outputs.name }}"
-      - name: Finalize mandatory sccache
-        if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@340cae526de957da45896ceb09e7478efe50720a # ci-release

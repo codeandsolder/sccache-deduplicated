@@ -2,11 +2,12 @@
 
 Ordinary main commits and pull requests run strict lint, duplicate-code checks
 and the uninstrumented routine Linux test gate. Pull requests also run the
-Windows library regression and selected host validation when relevant files
-change; unrelated changes and ordinary main pushes skip these jobs. Host
-validation independently selects dependency identities, managed scripts, and
-runtime-image discovery. Selection uses the complete PR merge diff (including
-deletions and both sides of renames); a selection error runs all checks. A small
+selected host validation when relevant files change; unrelated changes and
+ordinary main pushes skip these jobs. Windows library regression runs only
+as part of explicit release qualification, never in routine CI. Host validation
+independently selects dependency identities, managed scripts, and runtime-image
+discovery. Selection uses the complete PR merge diff (including deletions and
+both sides of renames); a selection error runs all routine host checks. A small
 allowlist of real compiler, process-discovery, sandbox, FUSE and authenticated
 worker-execution contracts also runs from the same routine test binaries. Full distributed compiler, browser and
 expensive integration tests run during explicit release qualification. Neither
