@@ -12,7 +12,7 @@ pub(crate) struct FuseSession {
 
 impl FuseSession {
     pub(crate) fn mount(
-        filesystem: impl fuser::Filesystem + Send + 'static,
+        filesystem: impl fuser::Filesystem + 'static,
         mountpoint: &Path,
         config: &fuser::Config,
     ) -> io::Result<Self> {
