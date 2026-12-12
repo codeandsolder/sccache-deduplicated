@@ -3668,6 +3668,9 @@ fn guarded_launcher_follows_scripts_and_private_helper_pipelines() -> Result<()>
     fs::write(
         &inner,
         r#"#!/bin/sh
+IFS= read -r filesystems < /proc/filesystems
+IFS= read -r maps < /proc/self/maps
+[ -n "$filesystems" ] && [ -n "$maps" ] || exit 1
 resolved=$(readlink -f "$0")
 base=$(basename "$resolved")
 dir=$(dirname "$resolved")

@@ -161,7 +161,7 @@ impl PinnedRead {
         Ok(Self { inode })
     }
 
-    fn reopen(self, flags: OFlags) -> Result<OwnedFd> {
+    fn reopen(self, flags: OFlags, proc_record: Option<&Path>) -> Result<OwnedFd> {
         ensure!(
             read_only_flags(flags),
             "launcher attempted a mutable file open"
@@ -175,26 +175,31 @@ impl PinnedRead {
         // procfs/sysfs and other kernel pseudo-files can implement arbitrary
         // behavior behind a regular-file mode. Admit ordinary storage only.
         let fs_type = fstatfs(&self.inode)?.f_type;
+        let procfd = PathBuf::from(format!("/proc/self/fd/{}", self.inode.as_raw_fd()));
+        let admitted_proc = fs_type == 0x9fa0
+            && proc_record.is_some_and(|expected| {
+                fs::read_link(&procfd).is_ok_and(|actual| actual == expected)
+            });
         ensure!(
-            matches!(
-                fs_type,
-                0xef53
-                    | 0x9123_683e
-                    | 0x2fc1_2fc1
-                    | 0x0102_1994
-                    | 0x794c_7630
-                    | 0x5846_5342
-                    | 0x0102_1997
-                    | 0xf2f5_2010
-                    | 0x3153_464a
-                    | 0x5265_4973
-            ),
+            admitted_proc
+                || matches!(
+                    fs_type,
+                    0xef53
+                        | 0x9123_683e
+                        | 0x2fc1_2fc1
+                        | 0x0102_1994
+                        | 0x794c_7630
+                        | 0x5846_5342
+                        | 0x0102_1997
+                        | 0xf2f5_2010
+                        | 0x3153_464a
+                        | 0x5265_4973
+                ),
             "launcher attempted to open an unmodeled filesystem type {fs_type:#x}"
         );
         if flags.contains(OFlags::PATH) {
             return Ok(self.inode);
         }
-        let procfd = PathBuf::from(format!("/proc/self/fd/{}", self.inode.as_raw_fd()));
         // NOFOLLOW applied to the original name, not the deliberate procfd
         // magic link. A pinned symlink was already rejected above.
         let reopened = open(
@@ -272,7 +277,7 @@ fn interpreter_identity(program: &Path) -> Result<Option<crate::FileVersion>> {
     let mut current = program.to_owned();
     for depth in 0..=4 {
         let pinned = PinnedRead::resolve(&root, &current, OFlags::RDONLY, ResolveFlags::empty())?;
-        let mut file = fs::File::from(pinned.reopen(OFlags::RDONLY)?);
+        let mut file = fs::File::from(pinned.reopen(OFlags::RDONLY, None)?);
         let mut prefix = Vec::new();
         (&mut file).take(256).read_to_end(&mut prefix)?;
         if let Some(interpreter) = crate::executable::shebang_interpreter(&prefix)? {
@@ -485,6 +490,38 @@ fn file_open(pid: Pid, call: &libc::seccomp_data) -> Result<(OpenOutcome, bool)>
     open_path(pid, directory, address, raw_flags, resolve)
 }
 
+/// These procfs seq-files are side-effect-free read-only observations used
+/// by ordinary dynamically linked helpers (SELinux and systemd in
+/// particular). Resolve self against the tracee, never the broker. Other
+/// procfs files, magic links, and relative-root openat2 requests remain
+/// outside this contract.
+fn proc_observation(pid: Pid, path: &Path, resolve: ResolveFlags) -> Option<PathBuf> {
+    if !resolve.is_empty() {
+        return None;
+    }
+    if path == Path::new("/proc/filesystems") {
+        return Some(path.to_owned());
+    }
+    let task = PathBuf::from(format!("/proc/{pid}"));
+    if path == Path::new("/proc/mounts") {
+        return Some(task.join("mounts"));
+    }
+    let thread = task.join("task").join(pid.to_string());
+    for (prefix, target) in [
+        (Path::new("/proc/self"), &task),
+        (Path::new("/proc/thread-self"), &thread),
+        (task.as_path(), &task),
+        (thread.as_path(), &thread),
+    ] {
+        if let Ok(name) = path.strip_prefix(prefix)
+            && matches!(name.to_str(), Some("maps" | "mounts" | "mountinfo"))
+        {
+            return Some(target.join(name));
+        }
+    }
+    None
+}
+
 fn open_path(
     pid: Pid,
     directory: i32,
@@ -504,7 +541,9 @@ fn open_path(
     } else {
         tracee_directory(pid, directory)?
     };
-    let pinned = match PinnedRead::resolve(&dir, &path, flags, resolve) {
+    let proc_record = proc_observation(pid, &path, resolve);
+    let lookup = proc_record.as_deref().unwrap_or(&path);
+    let pinned = match PinnedRead::resolve(&dir, lookup, flags, resolve) {
         Ok(pinned) => pinned,
         Err(error)
             if matches!(
@@ -534,13 +573,13 @@ fn open_path(
     {
         return Ok((OpenOutcome::Error(libc::ENXIO), cloexec));
     }
-    match pinned.reopen(flags) {
+    match pinned.reopen(flags, proc_record.as_deref()) {
         Ok(fd) => Ok((OpenOutcome::Descriptor(fd), cloexec)),
         Err(error) => {
             if let Some(errno) = error.downcast_ref::<rustix::io::Errno>() {
                 return Ok((OpenOutcome::Error(errno.raw_os_error()), cloexec));
             }
-            Err(error)
+            Err(error).with_context(|| format!("launcher read-open {}", path.display()))
         }
     }
 }
@@ -851,7 +890,7 @@ mod tests {
         fs::rename(&file, temp.path().join("previous"))?;
         symlink("/dev/zero", &file)?;
         let mut contents = Vec::new();
-        fs::File::from(pinned.reopen(OFlags::RDONLY)?).read_to_end(&mut contents)?;
+        fs::File::from(pinned.reopen(OFlags::RDONLY, None)?).read_to_end(&mut contents)?;
         assert_eq!(contents, b"original");
         let replacement = PinnedRead::resolve(
             &dir,
@@ -859,7 +898,7 @@ mod tests {
             OFlags::RDONLY,
             ResolveFlags::empty(),
         )?;
-        assert!(replacement.reopen(OFlags::RDONLY).is_err());
+        assert!(replacement.reopen(OFlags::RDONLY, None).is_err());
         Ok(())
     }
 
@@ -877,7 +916,7 @@ mod tests {
         for name in ["tty", "status", "fifo"] {
             let pinned =
                 PinnedRead::resolve(&dir, Path::new(name), OFlags::RDONLY, ResolveFlags::empty())?;
-            assert!(pinned.reopen(OFlags::RDONLY).is_err(), "{name}");
+            assert!(pinned.reopen(OFlags::RDONLY, None).is_err(), "{name}");
         }
         Ok(())
     }
