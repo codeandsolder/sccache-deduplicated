@@ -807,6 +807,15 @@ mod tests {
             manifest.id()
         );
         assert_eq!(catalog.duplicate_misses()?.total.new_keys, 1);
+        let write = catalog.db.begin_write()?;
+        write
+            .open_table(super::super::STORE_EPOCH)?
+            .remove(super::super::RESULT_EPOCH_KEY)?;
+        write.commit()?;
+        drop(catalog);
+        let catalog = open(2)?;
+        assert!(catalog.lookup(first.key()?)?.is_none());
+        assert_eq!(catalog.stats()?.entries, 0);
         Ok(())
     }
 

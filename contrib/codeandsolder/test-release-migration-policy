@@ -140,4 +140,17 @@ reject scripts/ci-release-transition.sh "$base" "$repo"
 git -C "$repo" restore contrib/codeandsolder/migrations/wire-z.md
 printf 'Another host change\n' > "$repo/contrib/codeandsolder/migrations/host-0.md"
 scripts/ci-release-transition.sh "$base" "$repo"
+# A changed key schema declaration without the matching epoch is rejected.
+git -C "$repo" add . && git -C "$repo" commit -qm host-migration
+base=$(git -C "$repo" rev-parse HEAD)
+printf 'result_epoch=1\nresult_identity_execution_schema=native-v5\n' >> "$repo/contrib/codeandsolder/release-protocol.env"
+printf 'Result identity\n' > "$repo/contrib/codeandsolder/migrations/host-result-one.md"
+scripts/ci-release-transition.sh "$base" "$repo"
+git -C "$repo" add . && git -C "$repo" commit -qm result-epoch
+base=$(git -C "$repo" rev-parse HEAD)
+sed -i 's/native-v5/native-v6/' "$repo/contrib/codeandsolder/release-protocol.env"
+reject scripts/ci-release-transition.sh "$base" "$repo"
+sed -i 's/result_epoch=1/result_epoch=2/' "$repo/contrib/codeandsolder/release-protocol.env"
+printf 'Result identity\n' > "$repo/contrib/codeandsolder/migrations/host-result-two.md"
+scripts/ci-release-transition.sh "$base" "$repo"
 echo 'Migration declarations, skipped requirements, exact receipt allocation, legacy import and bootstrap verified'

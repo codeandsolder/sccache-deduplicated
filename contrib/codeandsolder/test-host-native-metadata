@@ -82,6 +82,10 @@ sed -i 's/^cache_epoch=.*/cache_epoch=3/' "$bundle/build.txt"
 refresh_hashes
 reject "different cache epoch"
 cp "$work/valid-build.txt" "$bundle/build.txt"
+sed -i 's/^result_epoch=.*/result_epoch=2/' "$bundle/build.txt"
+refresh_hashes
+reject "different result epoch"
+cp "$work/valid-build.txt" "$bundle/build.txt"
 printf 'source_sha=%s\n' "$source_sha" >> "$bundle/build.txt"
 refresh_hashes
 reject "duplicate manifest field"

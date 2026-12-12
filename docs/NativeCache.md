@@ -128,8 +128,10 @@ Three independent release identities govern durable state:
   are retired, even if some were recently produced with the new key scheme.
 - The deployment rollout epoch gates coordinated activation. Advance the
   result epoch and add an immutable `host-result-*` migration declaration
-  when changing the global result identity contract; this requires the same
-  all-origin stop and start barrier as wire changes. A same-wire transition
+  when changing the global result identity contract. Global fingerprint schema
+  and key domain declarations in `release-protocol.env` are compiled into
+  the identity implementation; CI rejects declaration changes without an epoch
+  advance. An epoch change requires the same all-origin stop and start barrier as wire changes. A same-wire transition
   is sufficient when the wire identity and physical cache epoch are unchanged.
   Physical cache replacement requires its own separate approval.
 

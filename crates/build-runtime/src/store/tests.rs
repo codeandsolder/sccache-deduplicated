@@ -2977,6 +2977,16 @@ fn result_epoch_retires_aliases_and_receipts_but_preserves_shared_cas() -> Resul
     assert!(store.lookup(fresh.key()?)?.is_some());
     assert_eq!(store.duplicate_misses()?.total.new_keys, 1);
     assert!(store.lookup_tree(tree_id)?.is_some());
+    // The existing deployed catalog has no result epoch marker. Exercise
+    // adoption of that actual old index shape without any old-key lookup.
+    let write = store.inner.db.begin_write()?;
+    write.open_table(STORE_EPOCH)?.remove(RESULT_EPOCH_KEY)?;
+    write.commit()?;
+    drop(store);
+    let store = open(2)?;
+    assert!(store.lookup(fresh.key()?)?.is_none());
+    assert!(store.lookup_tree(tree_id)?.is_some());
+    assert_eq!(store.stats()?.logical_bytes, shared_ref.size);
     Ok(())
 }
 

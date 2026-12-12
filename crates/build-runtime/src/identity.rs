@@ -85,7 +85,10 @@ impl ActionFingerprint {
     /// # Errors
     /// Returns an error if the fingerprint cannot be encoded.
     pub fn key(&self) -> Result<ActionKey> {
-        Ok(ActionKey(typed_digest(b"sccache-action-v1\0", self)?))
+        Ok(ActionKey(typed_digest(
+            crate::result_identity::KEY_DOMAIN,
+            self,
+        )?))
     }
 
     /// Report added, removed or changed input components. A schema change must
