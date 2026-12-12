@@ -8078,10 +8078,15 @@ fn native_external_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<
             None,
             |command| {
                 command.env("STAGING_DIR", &staging);
+                command.env(
+                    "SCCACHE_LOG",
+                    "info,sccache::compiler::native=debug,sccache::compiler::c=debug",
+                );
             },
         )
     };
-    let (key, origin) = action_report(&probe("external-first")?)?;
+    let first = probe("external-first")?;
+    let (key, origin) = action_report(&first)?;
     assert_eq!(origin, "worker");
     let bytes = fs::read(fixture.cwd.join("external-first"))?;
     // ELF64, little endian, relocatable AArch64 object, not the host GCC.
@@ -8093,7 +8098,14 @@ fn native_external_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<
         "external-fourth",
         "external-fifth",
     ] {
-        assert_eq!(action_report(&probe(output)?)?, (key.clone(), "hit".into()));
+        let next = probe(output)?;
+        assert_eq!(
+            action_report(&next)?,
+            (key.clone(), "hit".into()),
+            "first: {}\nnext: {}",
+            String::from_utf8_lossy(&first.stderr),
+            String::from_utf8_lossy(&next.stderr)
+        );
         assert_eq!(fs::read(fixture.cwd.join(output))?, bytes);
     }
     eprintln!(
