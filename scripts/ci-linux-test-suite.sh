@@ -81,6 +81,7 @@ case "$tier" in
       dist::http::server::native::tests::native_action_transfers_inputs_executes_and_retains_worker_result
       dist::native::intermediate::tests::generated_result_staging_preserves_lazy_references_and_restrictive_modes
       build_plan::early::tests::leased_artifact_rename_releases_consumer_before_compile_returns
+      store::trees::mount::tests::retiring_idle_view_releases_cas_lease_with_foreign_mount_namespace
       intermediate_fs::tests::leased_registry_projection_is_atomic_lazy_and_private
       intermediate_fs::tests::mounted_reference_can_execute_with_publication_descriptor_still_open
       intermediate_fs::tests::mounted_spool_eviction_preserves_live_mmap_after_file_close
