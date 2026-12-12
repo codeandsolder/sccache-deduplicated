@@ -5,6 +5,18 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+// fuser may spawn a mount helper during teardown. Keep that operation
+// inside the same descriptor gate as mount, even on event-loop failure.
+struct OwnedUnmount(fuser::SessionUnmounter);
+
+impl Drop for OwnedUnmount {
+    fn drop(&mut self) {
+        if let Err(error) = crate::process_spawn::launch(|_| self.0.unmount()) {
+            log::warn!("FUSE unmount failed: {error}");
+        }
+    }
+}
+
 pub struct FuseSession {
     shutdown: Option<io::PipeWriter>,
     thread: Option<JoinHandle<io::Result<()>>>,
@@ -17,11 +29,17 @@ impl FuseSession {
         config: &fuser::Config,
     ) -> io::Result<Self> {
         let (reader, writer) = io::pipe()?;
-        let session =
-            crate::process_spawn::launch(|_| fuser::Session::new(filesystem, mountpoint, config))?;
+        let (session, unmount) = crate::process_spawn::launch(|_| -> io::Result<_> {
+            let mut session = fuser::Session::new(filesystem, mountpoint, config)?;
+            let unmount = OwnedUnmount(session.take_unmounter());
+            Ok((session, unmount))
+        })?;
         let thread = thread::Builder::new()
             .name("sccache-fuse".into())
-            .spawn(move || session.run_until(reader.into()))?;
+            .spawn(move || {
+                let _unmount = unmount;
+                session.run_until(reader.into())
+            })?;
         Ok(Self {
             shutdown: Some(writer),
             thread: Some(thread),
