@@ -52,13 +52,20 @@ fn openat2(
     mode: Mode,
     resolve: ResolveFlags,
 ) -> rustix::io::Result<std::os::fd::OwnedFd> {
-    for _ in 0..16 {
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    let mut delay = Duration::from_micros(50);
+    loop {
         match kernel_openat2(root, path, flags, mode, resolve) {
-            Err(rustix::io::Errno::AGAIN) => std::thread::yield_now(),
+            Err(rustix::io::Errno::AGAIN) if std::time::Instant::now() < deadline => {
+                // A rename seqlock is global to the kernel, not to this
+                // isolated compiler. Yield-only retries can all happen
+                // during the same unrelated rename operation.
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(5));
+            }
             result => return result,
         }
     }
-    kernel_openat2(root, path, flags, mode, resolve)
 }
 
 pub(super) fn additional_syscalls() -> Vec<libc::c_long> {
