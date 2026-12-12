@@ -223,6 +223,7 @@ struct Selectors {
     cargo_metadata: Option<PathBuf>,
     outer_config: Vec<OsString>,
     inner_config: Vec<OsString>,
+    inner_config_span: Option<std::ops::Range<usize>>,
     end: usize,
 }
 
@@ -277,6 +278,10 @@ impl Selectors {
                     SelectorValue::Config => {
                         if command.is_some_and(|command| index > command) {
                             selected.inner_config.push(value.to_owned());
+                            let end = index + if inline.is_some() { 1 } else { 2 };
+                            selected.inner_config_span = Some(
+                                selected.inner_config_span.map_or(index, |span| span.start)..end,
+                            );
                         } else {
                             selected.outer_config.push(value.to_owned());
                         }
@@ -382,10 +387,9 @@ pub(super) fn insert_config(
     if let Some(command) = command.filter(|&command| builtin_config_scope(&args[command]))
         && let Some(selected) = Selectors::scan(&args[..end])
     {
-        if !selected.inner_config.is_empty() {
-            if default {
-                index = command + 1;
-            }
+        if let Some(span) = selected.inner_config_span {
+            // Do not create another option scope after a nested subcommand.
+            index = if default { span.start } else { span.end };
         } else if !default && !selected.outer_config.is_empty() {
             index = command;
         }
