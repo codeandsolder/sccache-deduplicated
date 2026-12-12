@@ -2130,7 +2130,7 @@ fn observe_on_tracer(
     unsafe {
         command.pre_exec(|| ptrace::traceme().map_err(std::io::Error::from));
     }
-    let child = command.spawn()?;
+    let child = crate::process_spawn::spawn(command)?;
     let root = Pid::from_raw(i32::try_from(child.id())?);
     let mut tracees = Tracees::new(monitor);
     let mut observations = Observations {

@@ -3,6 +3,7 @@
 //! private directory inode. Other users cannot replace files inside it.
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{CWD, Mode, OFlags, open, openat, renameat};
+use sccache_build::process_spawn::ProtectedFile;
 use std::{
     collections::BTreeMap,
     fs::{self, File, Metadata},
@@ -97,16 +98,23 @@ impl Drop for Directory {
 pub struct StageDirectories(BTreeMap<PathBuf, (Arc<Directory>, u64)>);
 
 impl StageDirectories {
-    pub(super) fn create(&mut self, parent: &Path) -> Result<(StagedFile, File)> {
+    pub(super) fn create(&mut self, parent: &Path) -> Result<(StagedFile, ProtectedFile)> {
         self.create_with_access(parent, OFlags::RDWR)
     }
 
     /// A retained result needs metadata publication, never a data writer.
-    pub(super) fn create_reference(&mut self, parent: &Path) -> Result<(StagedFile, File)> {
+    pub(super) fn create_reference(
+        &mut self,
+        parent: &Path,
+    ) -> Result<(StagedFile, ProtectedFile)> {
         self.create_with_access(parent, OFlags::RDONLY)
     }
 
-    fn create_with_access(&mut self, parent: &Path, access: OFlags) -> Result<(StagedFile, File)> {
+    fn create_with_access(
+        &mut self,
+        parent: &Path,
+        access: OFlags,
+    ) -> Result<(StagedFile, ProtectedFile)> {
         let (directory, next) = match self.0.entry(parent.to_owned()) {
             std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
             std::collections::btree_map::Entry::Vacant(slot) => {
@@ -118,12 +126,14 @@ impl StageDirectories {
             .checked_add(1)
             .context("result staging file count overflow")?;
         let root = directory.open()?;
-        let file = File::from(openat(
-            &root,
-            name.as_str(),
-            access | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?);
+        let file = ProtectedFile::open(|| -> Result<File> {
+            Ok(File::from(openat(
+                &root,
+                name.as_str(),
+                access | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?))
+        })?;
         let inode = Inode::of(&file.metadata()?);
         Ok((
             StagedFile {
@@ -154,14 +164,16 @@ impl StagedFile {
         Ok(())
     }
 
-    pub(super) fn open(&self) -> Result<File> {
+    pub(super) fn open(&self) -> Result<ProtectedFile> {
         let root = self.directory.open()?;
-        let file = File::from(openat(
-            &root,
-            self.name.as_str(),
-            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
+        let file = ProtectedFile::open(|| -> Result<File> {
+            Ok(File::from(openat(
+                &root,
+                self.name.as_str(),
+                OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?))
+        })?;
         self.verify(&file)?;
         Ok(file)
     }
@@ -186,6 +198,57 @@ impl StagedFile {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn executable_publication_excludes_writers_from_unrelated_children() -> Result<()> {
+        use std::{
+            os::{fd::AsRawFd, unix::process::CommandExt},
+            process::{Command, Stdio},
+        };
+        let temp = tempfile::tempdir()?;
+        let mut directories = StageDirectories::default();
+        let (staged, mut writer) = directories.create(temp.path())?;
+        let duplicate = writer.try_clone()?;
+        writer.write_all(b"#!/bin/sh\nexit 0\n")?;
+        writer.set_permissions(fs::Permissions::from_mode(0o700))?;
+        let inherited = [writer.as_raw_fd(), duplicate.as_raw_fd()];
+        let mut command = Command::new("/bin/cat");
+        command.stdin(Stdio::piped()).stdout(Stdio::null());
+        let mut child = sccache_build::process_spawn::launch(|guard| {
+            guard.prepare(&mut command);
+            // SAFETY: query only the child's descriptor table before exec,
+            // using async-signal-safe fcntl. The writer copies must already
+            // have been closed by the production launch hook.
+            unsafe {
+                command.pre_exec(move || {
+                    for fd in inherited {
+                        if libc::fcntl(fd, libc::F_GETFD) != -1 {
+                            return Err(std::io::Error::from_raw_os_error(libc::ETXTBSY));
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            command.spawn()
+        })?;
+        drop(writer);
+        drop(duplicate);
+        let destination = temp.path().join("executable");
+        let result = staged.persist(&destination).and_then(|()| {
+            ensure!(
+                Command::new(&destination).status()?.success(),
+                "published executable failed"
+            );
+            ensure!(
+                child.try_wait()?.is_none(),
+                "unrelated child must still be running"
+            );
+            Ok(())
+        });
+        drop(child.stdin.take());
+        ensure!(child.wait()?.success(), "unrelated child failed");
+        result
+    }
 
     #[test]
     fn replaced_private_directory_is_never_used_or_removed() -> Result<()> {

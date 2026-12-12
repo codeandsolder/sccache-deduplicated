@@ -112,12 +112,16 @@ struct IntermediateRead {
     remaining: u64,
     // Preserve the shared verified inode through the entire IPC stream.
     // Package manifests use the same chunk transport without a retained pin.
-    _verified: Option<Arc<std::fs::File>>,
+    _verified: Option<Arc<sccache_build::process_spawn::ProtectedFile>>,
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 impl IntermediateRead {
-    fn new(file: std::fs::File, remaining: u64, verified: Option<Arc<std::fs::File>>) -> Self {
+    fn new(
+        file: std::fs::File,
+        remaining: u64,
+        verified: Option<Arc<sccache_build::process_spawn::ProtectedFile>>,
+    ) -> Self {
         Self {
             file: tokio::fs::File::from_std(file),
             remaining,

@@ -389,16 +389,19 @@ impl StagedOutput {
                 options
                     .append(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-                let mut destination = match options.clone().create_new(true).mode(mode).open(path) {
-                    Ok(file) => {
-                        file.set_permissions(fs::Permissions::from_mode(mode))?;
-                        file
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        options.open(path)?
-                    }
-                    Err(error) => return Err(error.into()),
-                };
+                let mut destination =
+                    sccache_build::process_spawn::ProtectedFile::open(|| -> Result<_> {
+                        match options.clone().create_new(true).mode(mode).open(path) {
+                            Ok(file) => {
+                                file.set_permissions(fs::Permissions::from_mode(mode))?;
+                                Ok(file)
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                                Ok(options.open(path)?)
+                            }
+                            Err(error) => Err(error.into()),
+                        }
+                    })?;
                 ensure!(
                     destination.metadata()?.is_file(),
                     "append output destination is not a regular file"
@@ -449,7 +452,8 @@ pub(super) enum Outcome<'a> {
 /// Reset an exclusively owned private staging descriptor after a failed transfer.
 pub(super) use super::reset_file;
 
-pub(super) type BlobDownload<'a> = dyn FnMut(&mut [(BlobRef, fs::File)]) -> Result<()> + 'a;
+pub(super) type BlobDownload<'a> =
+    dyn FnMut(&mut [(BlobRef, sccache_build::process_spawn::ProtectedFile)]) -> Result<()> + 'a;
 
 type ResultPlans = (Instant, BTreeMap<ContentId, BlobSourcePlan>);
 
@@ -1002,7 +1006,7 @@ impl NativeCacheClient {
             publication: None,
             plans: None,
         };
-        let mut file = tempfile::tempfile()?;
+        let mut file = sccache_build::process_spawn::ProtectedFile::open(tempfile::tempfile)?;
         delivery.with_download(
             renewal_interval,
             &BTreeMap::from([(blob.id, blob.size)]),
@@ -2056,7 +2060,10 @@ mod result_tests {
         inputs: &LocalInputs<'_>,
         max_result_bytes: u64,
         delivery_umask: Option<u32>,
-        mut download: impl FnMut(BlobRef, &mut fs::File) -> Result<()>,
+        mut download: impl FnMut(
+            BlobRef,
+            &mut sccache_build::process_spawn::ProtectedFile,
+        ) -> Result<()>,
     ) -> Result<StagedResult> {
         super::fetch_result(
             spec,

@@ -18,6 +18,7 @@ use rustix::{
 };
 
 use crate::build_runtime::BlobRef;
+use sccache_build::process_spawn::ProtectedFile;
 
 /// A descriptor grants access to an open kernel file, not to the
 /// credential-restricted operations of a userspace filesystem. In particular
@@ -42,12 +43,12 @@ impl NativeDescriptors {
     }
 
     /// Enqueue the exact descriptors before sending the corresponding request.
-    pub fn send(&self, files: &[(BlobRef, File)]) -> Result<u64> {
+    pub fn send(&self, files: &[(BlobRef, ProtectedFile)]) -> Result<u64> {
         ensure!(
             !files.is_empty() && files.len() <= super::super::client::RESULT_BATCH_WIDTH,
             "invalid result descriptor count"
         );
-        let descriptors = files.iter().map(|(_, file)| file).collect::<Vec<_>>();
+        let descriptors = files.iter().map(|(_, file)| &**file).collect::<Vec<_>>();
         self.send_files(&descriptors)
     }
 
@@ -117,8 +118,12 @@ impl NativeDescriptors {
 
     /// Accept only the next explicitly requested batch, and only distinct,
     /// empty regular files opened for read/write (not append) by the executor.
-    pub fn receive(&self, token: u64, blobs: Vec<BlobRef>) -> Result<Vec<(BlobRef, File)>> {
-        let files = self.receive_files(token, blobs.len())?;
+    pub fn receive(
+        &self,
+        token: u64,
+        blobs: Vec<BlobRef>,
+    ) -> Result<Vec<(BlobRef, ProtectedFile)>> {
+        let files = ProtectedFile::batch(|| self.receive_files(token, blobs.len()))?;
         let mut inodes = BTreeSet::new();
         for file in &files {
             ensure!(
@@ -172,8 +177,11 @@ mod tests {
         let (sender, daemon) = pair()?;
         let temp = tempfile::tempdir()?;
         let a = tempfile::NamedTempFile::new_in(temp.path())?;
-        let b = tempfile::tempfile()?;
-        let mut files = [(blob(b"first"), a.reopen()?), (blob(b"second"), b)];
+        let b = ProtectedFile::open(tempfile::tempfile)?;
+        let mut files = [
+            (blob(b"first"), ProtectedFile::open(|| a.reopen())?),
+            (blob(b"second"), b),
+        ];
         let token = sender.send(&files)?;
         let mut received = daemon.receive(token, files.iter().map(|(blob, _)| *blob).collect())?;
         for ((expected, file), (actual, received)) in files.iter().zip(&mut received) {
@@ -199,6 +207,59 @@ mod tests {
             assert_eq!(actual, expected);
         }
         assert_eq!(std::fs::read(a.path())?, b"first");
+        Ok(())
+    }
+
+    #[test]
+    fn received_result_writers_are_closed_in_children_before_exec() -> Result<()> {
+        use crate::output_staging::StageDirectories;
+        use std::{
+            os::{
+                fd::AsRawFd,
+                unix::{fs::PermissionsExt, process::CommandExt},
+            },
+            process::Command,
+        };
+        let (sender, daemon) = pair()?;
+        let temp = tempfile::tempdir()?;
+        let mut directories = StageDirectories::default();
+        let (stage, writer) = directories.create(temp.path())?;
+        let payload = b"#!/bin/sh\nexit 0\n";
+        let token = sender.send(&[(blob(payload), writer.try_clone()?)])?;
+        let received = daemon.receive(token, vec![blob(payload)])?;
+        let mut decoder = received[0].1.try_clone()?;
+        decoder.write_all(payload)?;
+        decoder.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        let descriptors = [
+            writer.as_raw_fd(),
+            received[0].1.as_raw_fd(),
+            decoder.as_raw_fd(),
+        ];
+        let mut command = Command::new("/bin/true");
+        let status = sccache_build::process_spawn::launch(|guard| {
+            guard.prepare(&mut command);
+            // SAFETY: this callback inspects only the child descriptor table,
+            // using an async-signal-safe syscall before exec.
+            unsafe {
+                command.pre_exec(move || {
+                    for fd in descriptors {
+                        if libc::fcntl(fd, libc::F_GETFD) != -1 {
+                            return Err(std::io::Error::from_raw_os_error(libc::ETXTBSY));
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            command.spawn()
+        })?
+        .wait()?;
+        assert!(status.success());
+        drop(decoder);
+        drop(received);
+        drop(writer);
+        let output = temp.path().join("executable");
+        stage.persist(&output)?;
+        assert!(Command::new(output).status()?.success());
         Ok(())
     }
 
@@ -231,7 +292,7 @@ mod tests {
         let (sender, daemon) = pair()?;
         let content = blob(b"content");
         assert!(daemon.receive(1, vec![content]).is_err());
-        let file = tempfile::tempfile()?;
+        let file = ProtectedFile::open(tempfile::tempfile)?;
         let token = sender.send(&[(content, file.try_clone()?)])?;
         assert!(daemon.receive(token + 1, vec![content]).is_err());
         let token = sender.send(&[(content, file.try_clone()?)])?;
@@ -239,20 +300,21 @@ mod tests {
         let token = sender.send(&[(content, file.try_clone()?), (content, file.try_clone()?)])?;
         assert!(daemon.receive(token, vec![content, content]).is_err());
         let temp = tempfile::NamedTempFile::new()?;
-        let read_only = File::open(temp.path())?;
+        let read_only = ProtectedFile::open(|| File::open(temp.path()))?;
         let token = sender.send(&[(content, read_only)])?;
         assert!(daemon.receive(token, vec![content]).is_err());
-        let append = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(temp.path())?;
+        let append =
+            ProtectedFile::open(|| OpenOptions::new().read(true).append(true).open(temp.path()))?;
         let token = sender.send(&[(content, append)])?;
         assert!(daemon.receive(token, vec![content]).is_err());
         file.set_len(1)?;
         let token = sender.send(&[(content, file.try_clone()?)])?;
         assert!(daemon.receive(token, vec![content]).is_err());
         let directory = tempfile::tempdir()?;
-        let token = sender.send(&[(content, File::open(directory.path())?)])?;
+        let token = sender.send(&[(
+            content,
+            ProtectedFile::open(|| File::open(directory.path()))?,
+        )])?;
         assert!(daemon.receive(token, vec![content]).is_err());
         assert!(sender.send(&[]).is_err());
         assert!(daemon.receive(99, vec![content]).is_err());

@@ -195,7 +195,9 @@ impl TreeLease {
     ) -> Result<()> {
         check()?;
         let decoded = self.open_decoded(blob.id)?;
-        let mut destination = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let mut destination = crate::process_spawn::ProtectedFile::open(|| {
+            OpenOptions::new().write(true).create_new(true).open(path)
+        })?;
         let cloned = !decoded.is_encoded()
             && crate::try_reflink(decoded.physical_file(), &destination)
                 .context("clone native content into build tree")?;
