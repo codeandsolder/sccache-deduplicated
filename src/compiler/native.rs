@@ -1123,8 +1123,9 @@ impl NativeCompilerClient {
             let fingerprint = request.action_fingerprint()?;
             let key = fingerprint.key()?;
             debug!(
-                "Verified native action {key:?}: result={:?}; declaration={:?}",
-                fingerprint.components, request.fingerprint.components
+                "Verified native action {key:?}: result={:?}; command={:?}; scratch={:?}; outputs={:?}; root={:?}",
+                fingerprint.components, plan.spec.command.input_components()?,
+                plan.spec.scratch, plan.spec.outputs, plan.spec.root.id
             );
             Ok::<_, anyhow::Error>(key)
         })?;
