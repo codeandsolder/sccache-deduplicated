@@ -1143,22 +1143,40 @@ impl QueryMonitor {
         })
     }
 
-    fn register(&self, pid: Pid) -> Result<()> {
+    fn register(&self, pid: Pid) -> Result<bool> {
         // SIGKILL is process-wide. The ptrace-stopped thread pins its
         // thread group while we open a process handle, even if its group
         // leader has already exited. No thread-pidfd ABI is required.
-        let status = fs::read(format!("/proc/{pid}/status"))
-            .with_context(|| format!("register tracee {pid}: read status"))?;
+        let status = match fs::read(format!("/proc/{pid}/status")) {
+            Ok(status) => status,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && ptrace::getevent(pid) == Err(Errno::ESRCH) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("register tracee {pid}: read status"));
+            }
+        };
         let tgid = status
             .split(|&byte| byte == b'\n')
             .find_map(|line| line.strip_prefix(b"Tgid:"))
             .context("missing tracee thread group")?;
         let tgid: i32 = std::str::from_utf8(tgid)?.trim().parse()?;
-        let fd = pidfd_open(
+        let fd = match pidfd_open(
             rustix::process::Pid::from_raw(tgid).context("invalid tracee thread group")?,
             PidfdFlags::empty(),
-        )
-        .with_context(|| format!("register tracee {pid}: open group pidfd {tgid}"))?;
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::SRCH) if ptrace::getevent(pid) == Err(Errno::ESRCH) => {
+                return Ok(false);
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("register tracee {pid}: open group pidfd {tgid}"));
+            }
+        };
         let mut live = self
             .live
             .lock()
@@ -1168,7 +1186,7 @@ impl QueryMonitor {
         }
         live.insert(pid, fd);
         drop(live);
-        Ok(())
+        Ok(true)
     }
 
     fn remove(&self, pid: Pid) {
@@ -1232,7 +1250,6 @@ impl RuntimeQueue {
 struct Tracees<'a> {
     monitor: &'a QueryMonitor,
     live: BTreeSet<Pid>,
-    newborn: BTreeSet<Pid>,
     // A tracee can be killed by a sibling or exit_group even while stopped.
     // ESRCH from resume is not a terminal wait event or permission to forget it.
     awaiting_exit: BTreeSet<Pid>,
@@ -1247,7 +1264,6 @@ impl<'a> Tracees<'a> {
         Self {
             monitor,
             live: BTreeSet::new(),
-            newborn: BTreeSet::new(),
             awaiting_exit: BTreeSet::new(),
             pending: BTreeMap::new(),
             #[cfg(feature = "mapping")]
@@ -1261,7 +1277,9 @@ impl<'a> Tracees<'a> {
 
     fn insert(&mut self, pid: Pid) -> Result<bool> {
         if self.live.insert(pid) {
-            self.monitor.register(pid)?;
+            if !self.monitor.register(pid)? {
+                self.awaiting_exit.insert(pid);
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -1272,7 +1290,6 @@ impl<'a> Tracees<'a> {
         self.live.remove(&pid);
         self.monitor.remove(pid);
         self.pending.remove(&pid);
-        self.newborn.remove(&pid);
         self.awaiting_exit.remove(&pid);
         #[cfg(feature = "mapping")]
         self.runtime_queue.remove(pid);
@@ -1634,6 +1651,15 @@ impl<'a> Tracees<'a> {
             self.remove(pid);
         }
         self.insert(pid)?;
+        if self.awaiting_exit.contains(&pid) {
+            // No instruction of the installed image ran, but an exec whose
+            // receipt cannot be reconstructed must not be reported complete.
+            ensure!(
+                pending.is_none(),
+                "tracee disappeared during executable observation"
+            );
+            return Ok(());
+        }
         if observations.mode == DiscoveryMode::GuardedSelectExecutable {
             if pid != root {
                 // A subprocess is a read-only helper, not the selected
@@ -1705,7 +1731,9 @@ impl Tracees<'_> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for pid in &self.live {
-                if !registered.contains_key(pid) {
+                if !registered.contains_key(pid) && ptrace::getevent(*pid).is_ok() {
+                    // Registration failed while handling an actual stop. Do
+                    // not signal a stale numeric identity after ptrace loses it.
                     let _ = kill(*pid, Signal::SIGKILL);
                 }
             }
@@ -1730,21 +1758,17 @@ impl Tracees<'_> {
                     }
                 }
                 Ok(status) => {
-                    if let WaitStatus::PtraceEvent(
-                        pid,
-                        _,
-                        libc::PTRACE_EVENT_CLONE
-                        | libc::PTRACE_EVENT_FORK
-                        | libc::PTRACE_EVENT_VFORK,
-                    ) = status
-                        && let Ok(child) = ptrace::getevent(pid)
-                        && let Ok(child) = i32::try_from(child)
-                    {
-                        let _ = kill(Pid::from_raw(child), Signal::SIGKILL);
-                    }
+                    // A fork event's child PID may already have been reaped.
+                    // The auto-attached child has its own wait event; never
+                    // signal an unverified numeric PID from the parent event.
                     if let Some(pid) = status.pid() {
-                        // This PID remains stopped under our ptrace ownership.
-                        let _ = kill(pid, Signal::SIGKILL);
+                        // Stop is set, so a newly registered group handle is
+                        // signalled immediately, even for an unannounced child.
+                        // On genuine registration failure only signal a task
+                        // whose stopped ptrace ownership is still confirmed.
+                        if self.monitor.register(pid).is_err() && ptrace::getevent(pid).is_ok() {
+                            let _ = kill(pid, Signal::SIGKILL);
+                        }
                         let _ = ptrace::cont(pid, Some(Signal::SIGKILL));
                     }
                 }
@@ -2338,6 +2362,11 @@ fn start_trace(
         initial == WaitStatus::Stopped(root, Signal::SIGTRAP),
         "missing discovery initial exec stop"
     );
+    tracees.insert(root)?;
+    ensure!(
+        !tracees.awaiting_exit.contains(&root),
+        "discovery root exited before registration"
+    );
     ptrace::setoptions(
         root,
         ptrace::Options::PTRACE_O_EXITKILL
@@ -2406,18 +2435,48 @@ fn tracee_forked(
     tracees: &mut Tracees<'_>,
 ) -> Result<()> {
     observations.descriptor_origins.disable();
-    if let Some(child) = tracees.event(pid)? {
-        if tracees.insert(child)? {
-            tracees.newborn.insert(child);
-        }
+    // Auto-attached children report their own SIGSTOP (or terminal wait).
+    // The parent event may arrive after the child has already been reaped;
+    // its reported numeric PID is not evidence of live ptrace ownership.
+    tracees.resume_mode(pid, None, observations.resume_mode())?;
+    Ok(())
+}
+
+fn tracee_stopped(
+    pid: Pid,
+    signal: Signal,
+    observations: &mut Observations<'_>,
+    tracees: &mut Tracees<'_>,
+) -> Result<()> {
+    let newborn = tracees.insert(pid)?;
+    if newborn {
+        // Child wait delivery need not follow its parent's fork notification.
+        observations.descriptor_origins.disable();
+    }
+    if tracees.awaiting_exit.contains(&pid) {
+        return Ok(());
+    }
+    if observations.mode == DiscoveryMode::GuardedSelectExecutable {
         ensure!(
-            observations.mode != DiscoveryMode::GuardedSelectExecutable
-                || tracees.live.len() <= 256,
+            tracees.live.len() <= 256,
             "guarded launcher process limit exceeded"
         );
-        tracees.resume_mode(pid, None, observations.resume_mode())?;
+        ensure!(
+            (newborn && signal == Signal::SIGSTOP)
+                || (signal == Signal::SIGCHLD && ptrace::getsiginfo(pid)?.si_code > 0),
+            "guarded launcher received signal {signal}"
+        );
     }
-    Ok(())
+    let deliver = if newborn && signal == Signal::SIGSTOP {
+        None
+    } else {
+        Some(signal)
+    };
+    if tracees.pending.contains_key(&pid) {
+        tracees.resume(pid, deliver, true)
+    } else {
+        tracees.resume_mode(pid, deliver, observations.resume_mode())
+    }
 }
 
 fn trace(
@@ -2482,26 +2541,7 @@ fn trace(
                 }
             }
             WaitStatus::Stopped(pid, signal) => {
-                let newborn = tracees.newborn.remove(&pid) || tracees.insert(pid)?;
-                if observations.mode == DiscoveryMode::GuardedSelectExecutable {
-                    // Only the kernel's child notification (not a user-sent
-                    // signal) and the ptrace newborn stop belong to the probe.
-                    ensure!(
-                        (newborn && signal == Signal::SIGSTOP)
-                            || (signal == Signal::SIGCHLD && ptrace::getsiginfo(pid)?.si_code > 0),
-                        "guarded launcher received signal {signal}"
-                    );
-                }
-                let deliver = if newborn && signal == Signal::SIGSTOP {
-                    None
-                } else {
-                    Some(signal)
-                };
-                if tracees.pending.contains_key(&pid) {
-                    tracees.resume(pid, deliver, true)?;
-                } else {
-                    tracees.resume_mode(pid, deliver, observations.resume_mode())?;
-                }
+                tracee_stopped(pid, signal, observations, tracees)?;
             }
             status => anyhow::bail!("unexpected discovery wait status: {status:?}"),
         }
@@ -2725,7 +2765,6 @@ fn query_on_tracer(
         log::debug!("Executable selection: spawned {root}");
     }
     let mut tracees = Tracees::new(&monitor);
-    tracees.insert(root)?;
     let listener = listener_transport
         .as_ref()
         .map(launcher::receive_listener)
@@ -3988,20 +4027,33 @@ fn concurrent_thread_group_exit_preserves_discovery() -> Result<()> {
 #include <fcntl.h>
 #include <unistd.h>
 #include <sched.h>
-static atomic_int ready;
+static atomic_int ready, creating;
 static void *worker(void *arg) {
-    (void)arg;
     int fd = open("/etc/hostname", O_RDONLY);
     if (fd < 0) _exit(22);
     close(fd);
     atomic_fetch_add(&ready, 1);
+    if (arg) {
+        while (!atomic_load(&creating)) sched_yield();
+        _exit(0);
+    }
     for (;;) {
         int fd = open("/etc/hostname", O_RDONLY);
         if (fd >= 0) close(fd);
     }
 }
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argv;
     pthread_t threads[8];
+    if (argc > 1) {
+        // Force exit_group to overlap fresh clone notifications rather than
+        // merely ending already registered threads at syscall stops.
+        if (pthread_create(&threads[0], 0, worker, (void *)1)) return 21;
+        while (!atomic_load(&ready)) sched_yield();
+        atomic_store(&creating, 1);
+        for (int i=1; i<8; ++i) if (pthread_create(&threads[i], 0, worker, 0)) return 21;
+        for (;;) sched_yield();
+    }
     for (int i=0; i<8; ++i) if(pthread_create(&threads[i], 0, worker, 0)) return 21;
     while (atomic_load(&ready) != 8) sched_yield();
     _exit(0);
@@ -4029,6 +4081,9 @@ int main(void) {
         for iteration in 0..256 {
             let mut command = Command::new(&executable);
             command.current_dir(temp.path());
+            if iteration % 2 == 0 {
+                command.arg("exit-during-clone");
+            }
             let (output, paths) = test_query(command, temp.path(), &BTreeSet::new(), None, mode)
                 .with_context(|| format!("group exit iteration {iteration}, mode {mode:?}"))?;
             assert_eq!(
