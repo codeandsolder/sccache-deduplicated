@@ -369,6 +369,86 @@ fn installed_rust_tree_rechecks_freshly_selected_overlap() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn installed_rust_tree_retains_large_inventory_in_managed_cas() -> Result<()> {
+    use crate::build_runtime::{BlobRef, NativeStore};
+    use std::io::Read as _;
+
+    let temp = tempfile::tempdir()?;
+    let fixture = Fixture::new(&temp.path().canonicalize()?.join("fixture"))?;
+    let mut directory = fixture.nested.clone();
+    for letter in ['a', 'b', 'c', 'd'] {
+        directory.push(letter.to_string().repeat(200));
+    }
+    fs::create_dir_all(&directory)?;
+    for index in 0..1024_u32 {
+        fs::write(
+            directory.join(format!("lib{index}.rlib")),
+            index.to_le_bytes(),
+        )?;
+    }
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let probes = Arc::new(ProbeStore::with_store(Some(store.clone())));
+    let scope = ContentId::of(b"large installed inventory");
+    let (writer, writer_thread) = test_transport(scope, Arc::clone(&probes))?;
+    let (reader, reader_thread) = test_transport(scope, probes)?;
+    let writer = ProbeMemo::shared(writer);
+    let reader = ProbeMemo::shared(reader);
+    let packager = fixture.packager(HOST);
+    std::thread::sleep(Duration::from_secs(4));
+
+    let (cold, _) = packager.memo_libraries(
+        RustToolchainScope::Compiler,
+        None,
+        &writer,
+        MappedTree::prepare,
+    )?;
+    drop(writer);
+    writer_thread.join().expect("writer broker panicked")?;
+    let (warm, _) =
+        packager.memo_libraries(RustToolchainScope::Compiler, None, &reader, no_capture)?;
+    assert_eq!(layer_ids(&cold), layer_ids(&warm));
+    assert_eq!(compose(&warm, false)?, *fresh(&packager)?.manifest());
+
+    // Establish the exact retention root of this oversized observation,
+    // then evict it through the ordinary CAS path. A stale inline marker
+    // must not be sufficient to reuse the installation.
+    let key = packager.installed_key(RustToolchainScope::Compiler, None, None)?;
+    let retained = reader.artifact(key, |offer| {
+        let Offer::Retained(Some(candidate)) = offer else {
+            bail!("oversized installed inventory was not retained");
+        };
+        let record = candidate.decode::<Record>(&mut || Ok(()))?;
+        assert!(record.inline().is_none());
+        let mut bytes = Vec::new();
+        probe_artifact::encode(&record)?.read_to_end(&mut bytes)?;
+        let blob = BlobRef {
+            id: ContentId::of(&bytes),
+            size: bytes.len() as u64,
+        };
+        Ok((
+            NativeStore::blob_retention_manifest(blob)?.id()?,
+            ArtifactUpdate::Keep,
+        ))
+    })?;
+    store.evict_tree(retained)?;
+    assert!(store.lookup_tree(retained)?.is_none());
+    let captures = AtomicUsize::new(0);
+    let (recovered, _) =
+        packager.memo_libraries(RustToolchainScope::Compiler, None, &reader, |mapping| {
+            captures.fetch_add(1, Ordering::Relaxed);
+            mapping.prepare()
+        })?;
+    assert_eq!(captures.load(Ordering::Relaxed), 1);
+    assert_eq!(layer_ids(&cold), layer_ids(&recovered));
+    let (warm, _) =
+        packager.memo_libraries(RustToolchainScope::Compiler, None, &reader, no_capture)?;
+    assert_eq!(layer_ids(&recovered), layer_ids(&warm));
+    drop(reader);
+    reader_thread.join().expect("reader broker panicked")?;
+    Ok(())
+}
+
 /// Compare the real shared-memo path against a fresh executor performing
 /// the same installation selection with the existing descriptor digest memo.
 /// The actual installed host/cross libraries, not synthetic bytes, are used.

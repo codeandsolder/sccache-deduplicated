@@ -1406,7 +1406,12 @@ the verified common host library tree and independently selected cross-target
 trees across actions in the same authenticated namespace. They validate
 directory membership, symlinks, negative selection lookups and mature local
 file versions before reuse, avoiding repeated file enumeration, hashing
-and descriptor transport on a hit. Runtime loader selection and explicitly
+and descriptor transport on a hit. The ordinary bounded inline memo handles
+small inventories; larger observations use the same scoped CAS-backed
+artifact transport as compiler preprocessing proofs. Eviction invalidates
+the memo, not the action. Common, target-specific and invocation-specific
+trees retain independent CAS identities through execution-root composition.
+Runtime loader selection and explicitly
 declared inputs remain invocation-specific. A read-only bind or a matching
 installation catalog does not establish immutable installation provenance.
 No action identity or sandbox tree identity changes solely because a catalog
