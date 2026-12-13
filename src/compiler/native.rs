@@ -2147,13 +2147,24 @@ impl CompilerPlan {
         replay: Option<&crate::build_runtime::wire::RuntimeSeed>,
     ) -> Result<BTreeSet<PathBuf>> {
         let mut recipe = self.spec.root.recipe.clone();
-        recipe.layers.retain(|layer| {
-            !layer
-                .destination
-                .as_ref()
-                .is_some_and(|path| self.spec.working_inputs.contains(path))
-        });
+        let mut working_recipe = recipe.clone();
+        (working_recipe.layers, recipe.layers) = std::mem::take(&mut recipe.layers)
+            .into_iter()
+            .partition(|layer| {
+                layer
+                    .destination
+                    .as_ref()
+                    .is_some_and(|path| self.spec.working_inputs.contains(path))
+            });
         let immutable = crate::build_runtime::PreparedPathLookup::new(&recipe, &self.inputs)?;
+        let working = if working_recipe.layers.is_empty() {
+            None
+        } else {
+            Some(crate::build_runtime::PreparedPathLookup::new(
+                &working_recipe,
+                &self.inputs,
+            )?)
+        };
         let mut generated = BTreeSet::new();
         for (operand, resolved) in &invocation.existing_paths {
             let path = BuildPath::new(resolved.as_os_str().as_bytes().to_vec())?;
@@ -2184,18 +2195,15 @@ impl CompilerPlan {
                 // seed was already admitted when the worker observed it.
                 // Requalify it through the current origin linker closure
                 // instead of treating its recorded snapshot as generated.
-                // Private generated trees never acquire caller authority
-                // from a historical seed.
+                // Working input layers overlay ordinary caller directories.
+                // A dependency archive beside generated codegen outputs is
+                // still caller-owned; only actual generated entries lose
+                // the authority of a historical seed.
                 let retained = replay.is_some_and(|seed| {
-                    (seed.content.contains(&relative) || seed.membership.contains(&relative))
-                        && !self.spec.working_inputs.iter().any(|root| {
-                            relative == *root
-                                || relative
-                                    .as_bytes()
-                                    .strip_prefix(root.as_bytes())
-                                    .is_some_and(|suffix| suffix.starts_with(b"/"))
-                        })
-                });
+                    seed.content.contains(&relative) || seed.membership.contains(&relative)
+                }) && !working
+                    .as_ref()
+                    .map_or(Ok(false), |working| working.contains(&relative))?;
                 retained || immutable.contains(&relative)?
             };
             if !admitted {
