@@ -6145,6 +6145,193 @@ fn native_staged_serialized_driver_outputs() -> Result<()> {
 
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_staged_projected_diagnostics() -> Result<()> {
+    direct_compiler_stages_with_inputs(
+        FixtureInputs::DiscoveredOnDemand,
+        &[
+            (
+                "projected source diagnostics",
+                native_projected_source_diagnostics,
+            ),
+            (
+                "projected linker diagnostics",
+                native_projected_linker_diagnostics,
+            ),
+            (
+                "literal default module diagnostics",
+                native_literal_module_diagnostics,
+            ),
+        ],
+    )
+}
+
+fn native_projected_source_diagnostics(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let source = fixture.cwd.join("diagnostic.c");
+    fs::write(
+        &source,
+        "__attribute__((deprecated)) static int old(void){return 42;} int main(void){return old();}\n",
+    )?;
+    let name = source.to_str().context("non-UTF8 fixture source")?;
+    for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+        for linked in [false, true] {
+            let mut args = vec!["-g", "-O2", "-flto", "-Wdeprecated-declarations", name];
+            if linked {
+                if compiler.ends_with("clang") {
+                    args.push("-fuse-ld=lld");
+                }
+                args.extend(["-o", "program"]);
+            } else {
+                args.extend(["-c", "-o", "diagnostic.o"]);
+            }
+            // Both the fresh action and cached replay must deliver caller
+            // diagnostics. The physical result need not have the same key
+            // as its canonical candidate.
+            for _ in 0..2 {
+                let output = fixture.run(compiler, &args, None)?;
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains(name) && stderr.contains("deprecated"),
+                    "{stderr}"
+                );
+                assert!(
+                    !stderr.contains("/__sccache/native/")
+                        && !stderr.contains("/__sccache/link-root"),
+                    "{stderr}"
+                );
+            }
+            if linked {
+                assert_eq!(
+                    Command::new(fixture.cwd.join("program")).status()?.code(),
+                    Some(42)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn native_projected_linker_diagnostics(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/gcc");
+    let cwd = fixture.cwd;
+    fs::write(
+        cwd.join("first.c"),
+        "int common; int main(void){return common;}\n",
+    )?;
+    fs::write(cwd.join("second.c"), "int common;\n")?;
+    for name in ["first", "second"] {
+        fixture.run(
+            compiler,
+            &[
+                "-fcommon",
+                "-c",
+                &format!("{name}.c"),
+                "-o",
+                &format!("{name}.o"),
+            ],
+            None,
+        )?;
+    }
+    let first = cwd.join("first.o");
+    let second = cwd.join("second.o");
+    let first = first.to_str().context("non-UTF8 fixture object")?;
+    let second = second.to_str().context("non-UTF8 fixture object")?;
+    for _ in 0..2 {
+        let output = fixture.run(
+            compiler,
+            &["-Wl,--warn-common", first, second, "-o", "program"],
+            None,
+        )?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("common") && stderr.contains(second),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("/__sccache/link-root"), "{stderr}");
+        assert_eq!(Command::new(cwd.join("program")).status()?.code(), Some(0));
+    }
+    Ok(())
+}
+
+fn native_literal_module_diagnostics(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang++");
+    let root = fixture.cwd;
+    let producer = root.join("producer");
+    let consumer = root.join("consumer/deep");
+    fs::create_dir_all(&producer)?;
+    fs::create_dir_all(&consumer)?;
+    let source = producer.join("math.cppm");
+    fs::write(
+        &source,
+        "export module math; export [[deprecated(\"old\")]] inline int old(){return 42;}\n",
+    )?;
+    fs::write(
+        consumer.join("main.cpp"),
+        "import math; int main(){return old();}\n",
+    )?;
+    fixture.run_configured(
+        compiler,
+        &[
+            "-std=c++20",
+            "-g",
+            "-O2",
+            "-c",
+            "math.cppm",
+            "-fmodule-output=math.pcm",
+            "-o",
+            "math.o",
+        ],
+        None,
+        |command| {
+            command.current_dir(&producer);
+        },
+    )?;
+    fs::copy(producer.join("math.pcm"), consumer.join("math.pcm"))?;
+    let args = [
+        "-std=c++20",
+        "-fmodule-file=math=math.pcm",
+        "-Wdeprecated-declarations",
+        "-c",
+        "main.cpp",
+        "-o",
+        "main.o",
+    ];
+    let actual = fixture.run_configured(compiler, &args, None, |command| {
+        command.current_dir(&consumer);
+    })?;
+    let stderr = String::from_utf8_lossy(&actual.stderr);
+    assert!(
+        stderr.contains(source.to_str().context("non-UTF8 module source")?)
+            && stderr.contains("deprecated"),
+        "{stderr}"
+    );
+    // A real frontend diagnostic may read the original module source.
+    // Compare the managed reader with the unmodified compiler's own
+    // metadata-only action, rather than assuming every Clang ABI rejects.
+    fs::remove_file(&source)?;
+    let expected = Command::new(compiler)
+        .current_dir(&consumer)
+        .args([
+            "-std=c++20",
+            "-fmodule-file=math=math.pcm",
+            "-Wdeprecated-declarations",
+            "-fsyntax-only",
+            "main.cpp",
+        ])
+        .output()?;
+    let actual = fixture.run_raw(compiler, &args, None, |command| {
+        command.current_dir(&consumer);
+    })?;
+    assert_eq!(
+        actual.status.success(),
+        expected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_staged_compound_lto_coordinates() -> Result<()> {
     direct_compiler_stages(&[
         ("GCC compound LTO coordinates", native_gcc_lto_compound_link),
