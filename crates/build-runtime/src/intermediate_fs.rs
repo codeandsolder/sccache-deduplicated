@@ -799,6 +799,27 @@ pub fn intermediate_reference(input: &crate::PinnedInput) -> Result<Option<Inter
     Ok(intermediate_observation(input)?.map(|observed| observed.reference))
 }
 
+/// Check whether the filesystem advertises a retained reference, without
+/// opening data. An advertised reference still requires pinned observation.
+pub(crate) fn reference_candidate(path: &Path, follow_symlinks: bool) -> Result<bool> {
+    let candidate = if follow_symlinks {
+        rfs::getxattr_query(path, REFERENCE_XATTR)
+    } else {
+        rfs::lgetxattr_query(path, REFERENCE_XATTR)
+    };
+    match candidate {
+        Ok(_) => Ok(true),
+        Err(
+            rustix::io::Errno::NODATA
+            | rustix::io::Errno::NOTSUP
+            | rustix::io::Errno::NOSYS
+            | rustix::io::Errno::ACCESS
+            | rustix::io::Errno::PERM,
+        ) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Inspect a selected pathname without opening ordinary file data. Only a
 /// candidate reference needs a pinned descriptor and filesystem-type check.
 /// # Errors
@@ -807,21 +828,8 @@ pub fn intermediate_path_observation(
     path: &Path,
     follow_symlinks: bool,
 ) -> Result<Option<(crate::FileVersion, ReferenceObservation)>> {
-    let candidate = if follow_symlinks {
-        rfs::getxattr_query(path, REFERENCE_XATTR)
-    } else {
-        rfs::lgetxattr_query(path, REFERENCE_XATTR)
-    };
-    match candidate {
-        Ok(_) => {}
-        Err(
-            rustix::io::Errno::NODATA
-            | rustix::io::Errno::NOTSUP
-            | rustix::io::Errno::NOSYS
-            | rustix::io::Errno::ACCESS
-            | rustix::io::Errno::PERM,
-        ) => return Ok(None),
-        Err(error) => return Err(error.into()),
+    if !reference_candidate(path, follow_symlinks)? {
+        return Ok(None);
     }
     let input = crate::PinnedInput::open(path, follow_symlinks)?;
     let version = crate::FileVersion::from(&input.file().metadata()?);

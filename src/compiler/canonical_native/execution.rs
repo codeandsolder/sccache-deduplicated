@@ -873,7 +873,7 @@ impl ProjectedProof<'_> {
             }
         };
         let key = sccache_binary_codec::encoding().digest(
-            b"c-projected-preprocessing-proof-v7",
+            b"c-projected-preprocessing-proof-v8",
             &(
                 before,
                 &identity,

@@ -430,8 +430,7 @@ impl MappedTree {
                     #[cfg(feature = "store")]
                     let retained = cache.is_some()
                         && resolver.is_some()
-                        && crate::intermediate_fs::intermediate_path_observation(&source, false)?
-                            .is_some();
+                        && crate::intermediate_fs::reference_candidate(&source, false)?;
                     #[cfg(not(feature = "store"))]
                     let retained = false;
                     if let Some(cache) = cache

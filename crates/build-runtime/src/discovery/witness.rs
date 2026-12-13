@@ -4,7 +4,7 @@
 //! Mutable observations retain the installed-file race window. A retained
 //! producer attachment instead carries the mount-issued content incarnation,
 //! independently of timestamp age. Consumers authenticate its lease.
-use crate::file_version::{FileObservation, FileVersion, version_is_mature};
+use crate::file_version::{FileObservation, FileVersion};
 use rustix::{
     fs::{Access, AtFlags, CWD, Stat, accessat, lstat, stat},
     io::Errno,
@@ -44,6 +44,12 @@ enum Stamp {
     Absent(i32),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CaptureFailure {
+    Unsettled,
+    Unavailable,
+}
+
 impl Stamp {
     fn version(&self) -> Option<FileVersion> {
         match self {
@@ -52,7 +58,11 @@ impl Stamp {
         }
     }
 
-    fn capture(path: &Path, result: rustix::io::Result<Stat>, follow: bool) -> Option<Self> {
+    fn capture(
+        path: &Path,
+        result: rustix::io::Result<Stat>,
+        follow: bool,
+    ) -> Result<Self, CaptureFailure> {
         match result {
             Ok(stat)
                 if matches!(
@@ -63,11 +73,12 @@ impl Stamp {
                 ) =>
             {
                 FileObservation::capture(path, FileVersion::from(&stat), follow)
-                    .ok()?
+                    .map_err(|_| CaptureFailure::Unsettled)?
                     .map(Self::Present)
+                    .ok_or(CaptureFailure::Unsettled)
             }
-            Err(error @ (Errno::NOENT | Errno::NOTDIR)) => Some(Self::Absent(error.raw_os_error())),
-            _ => None,
+            Err(error @ (Errno::NOENT | Errno::NOTDIR)) => Ok(Self::Absent(error.raw_os_error())),
+            _ => Err(CaptureFailure::Unavailable),
         }
     }
 }
@@ -82,7 +93,7 @@ struct Lookup {
 }
 
 impl Lookup {
-    fn capture(path: &Path) -> Option<Self> {
+    fn capture(path: &Path) -> Result<Self, CaptureFailure> {
         // A final component that is not a symlink has the same
         // followed and unfollowed identity. Use one observation for both
         // instead of resolving the entire pathname twice. This also covers
@@ -97,7 +108,7 @@ impl Lookup {
         } else {
             lexical.clone()
         };
-        Some(Self {
+        Ok(Self {
             followed,
             lexical,
             accesses: BTreeMap::new(),
@@ -109,7 +120,7 @@ impl Lookup {
     }
 
     fn is_current(&self, path: &Path) -> bool {
-        Self::capture(path).is_some_and(|current| self.same_identity(&current))
+        Self::capture(path).is_ok_and(|current| self.same_identity(&current))
             && self.resolved_name.as_ref().is_none_or(|name| {
                 std::fs::canonicalize(path).is_ok_and(|resolved| resolved.as_os_str() == name)
             })
@@ -178,6 +189,14 @@ impl WorkingDirectory {
     }
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+enum WitnessState {
+    #[default]
+    Collecting,
+    Unsettled,
+    Volatile,
+}
+
 /// Physical filesystem evidence of one compiler query.
 ///
 /// A witness is reusable only if every observed path still denotes the same
@@ -192,10 +211,7 @@ pub struct ProbeWitness {
     paths: BTreeMap<OsString, Lookup>,
     proc_descriptor_accesses: BTreeMap<(u32, u32), i32>,
     path_bytes: usize,
-    volatile: bool,
-    // If a fresh mutable dependency prevented capture, a capture hint must
-    // be reconsidered as soon as this path becomes an immutable attachment.
-    unsettled: bool,
+    state: WitnessState,
 }
 
 impl ProbeWitness {
@@ -220,7 +236,7 @@ impl ProbeWitness {
     }
 
     pub(super) fn verify_launch(&mut self, program: &Path, cwd: &Path) {
-        if self.volatile {
+        if !self.viable() {
             return;
         }
         if !self
@@ -297,31 +313,39 @@ impl ProbeWitness {
     /// Transient mutable inputs must not install a capture-only policy.
     #[must_use]
     pub const fn unsettled(&self) -> bool {
-        self.unsettled
+        matches!(self.state, WitnessState::Unsettled)
     }
 
     pub(super) const fn viable(&self) -> bool {
-        !self.volatile
+        matches!(self.state, WitnessState::Collecting)
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.volatile = true;
+        if self.viable() {
+            self.state = WitnessState::Volatile;
+        }
         self.paths.clear();
     }
 
+    fn capture_failed(&mut self, failure: CaptureFailure) {
+        if matches!(failure, CaptureFailure::Unsettled) {
+            self.state = WitnessState::Unsettled;
+        }
+        self.invalidate();
+    }
+
     pub(super) fn observe(&mut self, path: &Path) {
-        if self.volatile {
+        if !self.viable() {
             return;
         }
-        let previous = self.paths.get(path.as_os_str());
-        let Some(observation) = Lookup::capture(path) else {
-            if stat(path).is_ok_and(|stat| !version_is_mature(&stat)) {
-                self.unsettled = true;
+        let observation = match Lookup::capture(path) {
+            Ok(observation) => observation,
+            Err(failure) => {
+                self.capture_failed(failure);
+                return;
             }
-            self.invalidate();
-            return;
         };
-        if let Some(previous) = previous {
+        if let Some(previous) = self.paths.get(path.as_os_str()) {
             if !previous.same_identity(&observation) {
                 self.invalidate();
             }
@@ -340,32 +364,24 @@ impl ProbeWitness {
     }
 
     pub(super) fn verify_open(&mut self, path: &Path, descriptor: &Path) {
-        if self.volatile {
+        if !self.viable() {
             return;
         }
         let Some(lookup) = self.paths.get(path.as_os_str()) else {
             self.invalidate();
             return;
         };
-        let result = stat(descriptor);
-        if result.is_err() {
-            self.invalidate();
-            return;
-        }
-        let expected = if result.as_ref().ok().map(FileVersion::from) == lookup.lexical.version() {
-            &lookup.lexical
-        } else {
-            &lookup.followed
-        };
-        let observed = Stamp::capture(descriptor, result, true);
-        if observed.as_ref() != Some(expected) {
-            self.invalidate();
+        match Stamp::capture(descriptor, stat(descriptor), true) {
+            Ok(observed @ Stamp::Present(_))
+                if observed == lookup.followed || observed == lookup.lexical => {}
+            Err(failure) => self.capture_failed(failure),
+            _ => self.invalidate(),
         }
     }
 
     pub(super) fn verify_descriptor_name(&mut self, path: &Path, descriptor: &Path, name: PathBuf) {
         self.verify_open(path, descriptor);
-        if self.volatile {
+        if !self.viable() {
             return;
         }
         if !name.is_absolute() || std::fs::canonicalize(path).ok().as_ref() != Some(&name) {
@@ -388,7 +404,7 @@ impl ProbeWitness {
     }
 
     pub(super) fn verify_version(&mut self, path: &Path, version: Option<FileVersion>) {
-        if self.volatile {
+        if !self.viable() {
             return;
         }
         let consistent = version.is_some_and(|version| {
@@ -403,7 +419,7 @@ impl ProbeWitness {
     }
 
     pub(super) fn verify_access(&mut self, path: &Path, mode: u64, flags: u64, result: i64) {
-        if self.volatile {
+        if !self.viable() {
             return;
         }
         let key = u32::try_from(mode).ok().zip(u32::try_from(flags).ok());
@@ -438,7 +454,7 @@ impl ProbeWitness {
     /// Procfs self-descriptor directory metadata is intentionally volatile.
     /// The compiler's availability check is nevertheless a real input.
     pub(super) fn verify_proc_descriptor_access(&mut self, mode: u64, flags: u64, result: i64) {
-        if self.volatile {
+        if !self.viable() {
             return;
         }
         let key = u32::try_from(mode).ok().zip(u32::try_from(flags).ok());
@@ -467,7 +483,7 @@ impl ProbeWitness {
     }
 
     pub(super) fn verify_failure(&mut self, path: &Path, result: i64) {
-        if self.volatile {
+        if !self.viable() {
             return;
         }
         let consistent = self.paths.get(path.as_os_str()).is_some_and(|lookup| {
@@ -487,7 +503,7 @@ impl ProbeWitness {
     pub fn validate(&self, control: &crate::QueryControl<'_>) -> anyhow::Result<bool> {
         control.check()?;
         let (max_paths, max_path_bytes) = self.budget.limits();
-        if self.volatile
+        if !self.viable()
             || (self.cwd_sensitive && !self.cwd.as_ref().is_some_and(WorkingDirectory::is_current))
             || self.paths.is_empty()
             || self.proc_descriptor_accesses.len() > 16
@@ -586,7 +602,7 @@ mod tests {
             .iter()
             .map(|path| {
                 Lookup::capture(path)
-                    .ok_or_else(|| anyhow::anyhow!("missing lookup for {}", path.display()))
+                    .map_err(|_| anyhow::anyhow!("missing lookup for {}", path.display()))
             })
             .collect::<Result<Vec<_>>>()?;
         for (path, observation) in paths.iter().zip(&observations) {
@@ -595,11 +611,11 @@ mod tests {
             // unfollowed observations, including failed lookups.
             assert_eq!(
                 Some(&observation.followed),
-                Stamp::capture(path, stat(*path), true).as_ref()
+                Stamp::capture(path, stat(*path), true).as_ref().ok()
             );
             assert_eq!(
                 Some(&observation.lexical),
-                Stamp::capture(path, lstat(*path), false).as_ref()
+                Stamp::capture(path, lstat(*path), false).as_ref().ok()
             );
         }
 
@@ -668,11 +684,13 @@ mod tests {
                 size: 8,
             },
         };
-        fs::File::create(&file)?;
+        let writer = fs::File::create(&file)?;
         let mut unsettled = ProbeWitness::default();
         unsettled.observe(&file);
         assert!(unsettled.unsettled());
         let descriptor = fs::File::open(&file)?;
+        assert!(attach_intermediate(&descriptor, reference).is_err());
+        drop(writer);
         attach_intermediate(&descriptor, reference)?;
         drop(descriptor);
         let control = crate::QueryControl {
