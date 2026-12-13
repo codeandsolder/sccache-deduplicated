@@ -5,6 +5,8 @@
 //! the discovery contract. No caller inode, compiler binary or environment
 //! variable is modified. The same canonical timestamp and executable class
 //! are used by the immutable worker snapshot.
+#[cfg(feature = "mapping")]
+use crate::logical_metadata::{LOGICAL_BLOCK_SIZE, LogicalAllocation};
 use crate::{
     DiscoveryMode, QueryControl, TreeMetadata, TreeTimestamp,
     process_capture::{CaptureState, drain_output},
@@ -861,18 +863,22 @@ fn normalize_logical_stat(
         i64::from(stamp.nanoseconds).to_ne_bytes(),
     );
     let size_offset = offset_of!(libc::stat, st_size);
-    let size = if directory {
-        put(bytes, size_offset, 0_i64.to_ne_bytes());
-        0
+    let allocation = if directory {
+        LogicalAllocation::directory()
     } else {
-        u64::try_from(i64::from_ne_bytes(get(bytes, size_offset)))?
+        LogicalAllocation::file(u64::try_from(i64::from_ne_bytes(get(bytes, size_offset)))?)
     };
     put(
         bytes,
-        offset_of!(libc::stat, st_blocks),
-        i64::try_from(size.div_ceil(512))?.to_ne_bytes(),
+        size_offset,
+        i64::try_from(allocation.size)?.to_ne_bytes(),
     );
-    let block_size: libc::blksize_t = 4096;
+    put(
+        bytes,
+        offset_of!(libc::stat, st_blocks),
+        i64::try_from(allocation.blocks)?.to_ne_bytes(),
+    );
+    let block_size = libc::blksize_t::from(LOGICAL_BLOCK_SIZE);
     put(
         bytes,
         offset_of!(libc::stat, st_blksize),
@@ -919,25 +925,32 @@ fn normalize_logical_statx(bytes: &mut [u8; size_of::<libc::statx>()], mask: u32
         );
     }
     let size_offset = offset_of!(libc::statx, stx_size);
-    if directory && mask & libc::STATX_SIZE != 0 {
-        put(bytes, size_offset, 0_u64.to_ne_bytes());
-    }
-    if mask & libc::STATX_BLOCKS != 0 && (directory || mask & libc::STATX_SIZE != 0) {
-        let size = if directory {
-            0
-        } else {
-            u64::from_ne_bytes(get(bytes, size_offset))
-        };
-        put(
+    let allocation = if directory {
+        Some(LogicalAllocation::directory())
+    } else if mask & libc::STATX_SIZE != 0 {
+        Some(LogicalAllocation::file(u64::from_ne_bytes(get(
             bytes,
-            offset_of!(libc::statx, stx_blocks),
-            size.div_ceil(512).to_ne_bytes(),
-        );
+            size_offset,
+        ))))
+    } else {
+        None
+    };
+    if let Some(allocation) = allocation {
+        if mask & libc::STATX_SIZE != 0 {
+            put(bytes, size_offset, allocation.size.to_ne_bytes());
+        }
+        if mask & libc::STATX_BLOCKS != 0 {
+            put(
+                bytes,
+                offset_of!(libc::statx, stx_blocks),
+                allocation.blocks.to_ne_bytes(),
+            );
+        }
     }
     put(
         bytes,
         offset_of!(libc::statx, stx_blksize),
-        4096_u32.to_ne_bytes(),
+        LOGICAL_BLOCK_SIZE.to_ne_bytes(),
     );
 }
 
@@ -3227,6 +3240,93 @@ fn normalization_preserves_unrelated_native_stat_fields() {
         raw[offset..offset + length].copy_from_slice(&original[offset..offset + length]);
     }
     assert_eq!(raw, original);
+}
+
+#[cfg(feature = "mapping")]
+#[test]
+fn logical_metadata_agrees_across_stat_abis() -> Result<()> {
+    for (directory, physical, expected_size, expected_blocks) in [
+        (false, 0_i64, 0_u64, 0_u64),
+        (false, 1, 1, 1),
+        (false, 512, 512, 1),
+        (false, 513, 513, 2),
+        (true, 8192, 0, 0),
+    ] {
+        let mut stat = [0x5a; size_of::<libc::stat>()];
+        let mut statx = [0x5a; size_of::<libc::statx>()];
+        put(
+            &mut stat,
+            offset_of!(libc::stat, st_size),
+            physical.to_ne_bytes(),
+        );
+        put(
+            &mut statx,
+            offset_of!(libc::statx, stx_size),
+            u64::try_from(physical)?.to_ne_bytes(),
+        );
+        normalize_logical_stat(&mut stat, directory)?;
+        normalize_logical_statx(
+            &mut statx,
+            libc::STATX_BASIC_STATS | libc::STATX_BTIME,
+            directory,
+        );
+        assert_eq!(
+            i64::from_ne_bytes(get(&stat, offset_of!(libc::stat, st_size))),
+            i64::try_from(expected_size)?
+        );
+        assert_eq!(
+            u64::from_ne_bytes(get(&statx, offset_of!(libc::statx, stx_size))),
+            expected_size
+        );
+        assert_eq!(
+            i64::from_ne_bytes(get(&stat, offset_of!(libc::stat, st_blocks))),
+            i64::try_from(expected_blocks)?
+        );
+        assert_eq!(
+            u64::from_ne_bytes(get(&statx, offset_of!(libc::statx, stx_blocks))),
+            expected_blocks
+        );
+        assert_eq!(
+            i64::from_ne_bytes(get(&stat, offset_of!(libc::stat, st_blksize))),
+            4096
+        );
+        assert_eq!(
+            u32::from_ne_bytes(get(&statx, offset_of!(libc::statx, stx_blksize))),
+            4096
+        );
+        assert_eq!(
+            i64::from_ne_bytes(get(&stat, offset_of!(libc::stat, st_ctime))),
+            TreeTimestamp::COMPILER.seconds
+        );
+        assert_eq!(
+            i64::from_ne_bytes(get(&statx, offset_of!(libc::statx, stx_ctime))),
+            TreeTimestamp::COMPILER.seconds
+        );
+        assert_eq!(
+            u32::from_ne_bytes(get(&statx, offset_of!(libc::statx, stx_mask))),
+            libc::STATX_BASIC_STATS
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "mapping")]
+#[test]
+fn logical_statx_respects_missing_size_and_blocks() {
+    let mut raw = [0x5a; size_of::<libc::statx>()];
+    let size = offset_of!(libc::statx, stx_size);
+    let blocks = offset_of!(libc::statx, stx_blocks);
+    let original = raw;
+    normalize_logical_statx(&mut raw, libc::STATX_BLOCKS, false);
+    assert_eq!(get::<8>(&raw, size), get::<8>(&original, size));
+    assert_eq!(get::<8>(&raw, blocks), get::<8>(&original, blocks));
+    normalize_logical_statx(&mut raw, libc::STATX_BLOCKS, true);
+    assert_eq!(get::<8>(&raw, size), get::<8>(&original, size));
+    assert_eq!(u64::from_ne_bytes(get(&raw, blocks)), 0);
+    raw = original;
+    normalize_logical_statx(&mut raw, libc::STATX_SIZE, true);
+    assert_eq!(u64::from_ne_bytes(get(&raw, size)), 0);
+    assert_eq!(get::<8>(&raw, blocks), get::<8>(&original, blocks));
 }
 
 #[test]

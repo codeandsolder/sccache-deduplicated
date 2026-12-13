@@ -1,6 +1,7 @@
 //! Host-wide traffic samples from actual task transfers. Interface counters
 //! are observations, not capacity claims. No packets are generated here.
 use super::Transfer;
+use crate::build_runtime::{ObservedReader, ReadObserver};
 use sccache_peer_identity::NetworkPath;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
@@ -118,69 +119,38 @@ pub(in crate::dist) fn binding(_: std::net::IpAddr) -> Option<Binding> {
     None
 }
 
-/// Account for actual body traffic; small control frames are intentionally
-/// excluded from the managed bulk stream reservations.
-pub(in crate::dist) struct TrackedReader<R> {
-    reader: R,
+/// Account for actual body traffic, excluding small control frames.
+pub(in crate::dist) struct InterfaceTransfer {
     activity: Option<Activity>,
 }
 
-impl<R> TrackedReader<R> {
+impl InterfaceTransfer {
     pub(in crate::dist) fn evidence(&self) -> Option<Evidence> {
         self.activity.as_ref().map(Activity::evidence)
     }
-    pub(in crate::dist) fn new(
+
+    pub(in crate::dist) fn reader<R>(
         reader: R,
         local: Option<IpAddr>,
         transfer: Transfer,
         path: Option<NetworkPath>,
-    ) -> Self {
-        Self {
+    ) -> ObservedReader<R, Self> {
+        ObservedReader::new(
             reader,
-            activity: activity(local, transfer, path),
-        }
+            Self {
+                activity: activity(local, transfer, path),
+            },
+        )
     }
 }
 
-impl<R> TrackedReader<R> {
-    fn record_read(&mut self, count: usize, nonempty: bool) {
+impl ReadObserver for InterfaceTransfer {
+    fn observed(&mut self, count: u64, eof: bool) {
         if let Some(activity) = &mut self.activity {
-            activity.bytes(count as u64);
+            activity.bytes(count);
         }
-        if count == 0 && nonempty {
+        if eof {
             self.activity.take();
-        }
-    }
-}
-
-impl<R: std::io::Read> std::io::Read for TrackedReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let count = self.reader.read(buffer)?;
-        self.record_read(count, !buffer.is_empty());
-        Ok(count)
-    }
-}
-
-#[cfg(any(
-    feature = "dist-server",
-    all(target_os = "linux", feature = "native-store")
-))]
-impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TrackedReader<R> {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buffer: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        use std::{pin::Pin, task::Poll};
-        let this = self.get_mut();
-        let before = buffer.filled().len();
-        let nonempty = buffer.remaining() > 0;
-        match Pin::new(&mut this.reader).poll_read(cx, buffer) {
-            Poll::Ready(Ok(())) => {
-                this.record_read(buffer.filled().len() - before, nonempty);
-                Poll::Ready(Ok(()))
-            }
-            other => other,
         }
     }
 }

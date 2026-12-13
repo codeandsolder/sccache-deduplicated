@@ -19,7 +19,8 @@ use sccache_cluster_identity::{
 
 pub use super::cluster_routes::Route;
 use super::cluster_routes::{
-    ConnectionPath, MeasuredReader, PROBE_PATH, Probe, RouteBook, Transfer, interface,
+    ConnectionPath, MeasuredReader, PROBE_PATH, Probe, RouteBook, RouteMeasurement, Transfer,
+    interface,
 };
 use sccache_peer_identity::RouteSet;
 
@@ -499,7 +500,7 @@ impl ClusterRoutes {
                 .map_err(|error| std::io::Error::other(error.without_uri())),
         );
         let reader = tokio_util::io::StreamReader::new(stream);
-        MeasuredReader::new(
+        RouteMeasurement::reader(
             reader,
             Arc::clone(&self.book),
             peer,

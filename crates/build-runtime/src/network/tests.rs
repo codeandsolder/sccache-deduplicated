@@ -1,4 +1,5 @@
 use super::*;
+use std::io::{self, Read as _};
 
 fn worker(port: u16) -> Peer {
     Peer::Node(crate::PeerId::from_digest(std::array::from_fn(|index| {

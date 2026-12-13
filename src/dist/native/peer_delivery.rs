@@ -712,7 +712,7 @@ impl NativeCacheClient {
             self.check_action()?;
             match received {
                 Ok(Some((mut reader, encoding))) => {
-                    let completion = reader.completion();
+                    let completion = reader.observer_mut().completion();
                     let body_started = Instant::now();
                     let consumed = consume(reader, encoding).await;
                     let elapsed = body_started.elapsed();

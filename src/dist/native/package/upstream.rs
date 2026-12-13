@@ -206,13 +206,13 @@ impl ResolvedPackageOrigin<'_> {
         let reader = StreamReader::new(Box::pin(
             response.bytes_stream().map_err(std::io::Error::other),
         ));
-        let mut input = interface::TrackedReader::new(
+        let mut input = interface::InterfaceTransfer::reader(
             reader,
             local,
             Transfer::DownloadWire(size.unwrap_or(0)),
             path,
         );
-        let evidence = input.evidence();
+        let evidence = input.observer().evidence();
         let (package, downloaded) =
             crate::dist::native::ingress::receive_package(upload, &mut input, Some(meter), length)
                 .await?;
