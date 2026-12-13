@@ -3953,7 +3953,7 @@ fn normalized_stdin_clock_uses_immutable_source_timestamp() -> Result<()> {
     let private = tempfile::tempdir()?;
     let stdin = b"__DATE__ __TIME__ __TIMESTAMP__\n";
     for (compiler, stamp) in [
-        ("/usr/bin/gcc", "Mon Jul 24 03:21:28 2006"),
+        ("/usr/bin/gcc", "Mon Jul 24 01:21:28 2006"),
         ("/usr/bin/clang", "Thu Jan  1 00:00:00 1970"),
     ] {
         if !Path::new(compiler).is_file() {
