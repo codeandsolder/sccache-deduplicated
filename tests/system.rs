@@ -3094,12 +3094,13 @@ fn verify_c_frontend_option_aliases(fixture: &mut WarmDistFixture) -> anyhow::Re
 fn verify_native_relocated_diagnostics(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     let compiler = which("gcc")?;
-    let mut objects = Vec::new();
+    let mut previous = None;
     for (name, client_side, expected_worker) in [
         ("warning-first", false, true),
+        ("warning-first", false, false),
+        ("warning-second", false, true),
         ("warning-second", false, false),
-        ("warning-second", false, false),
-        ("warning-third", true, false),
+        ("warning-third", true, true),
         ("warning-third", true, false),
     ] {
         let cwd = case.root.path().join(name);
@@ -3127,17 +3128,25 @@ fn verify_native_relocated_diagnostics(fixture: &mut WarmDistFixture) -> anyhow:
         );
         let diagnostics = String::from_utf8_lossy(&output.stderr);
         assert!(diagnostics.contains("unused"), "{diagnostics}");
-        // A cached warning can refer to the producer's checkout. It is
-        // still the same warning and must not force another compilation.
-        assert!(diagnostics.contains("warning.c"), "{diagnostics}");
-        objects.push(fs::read(cwd.join("warning.o"))?);
+        // The literal-coordinate result owns both its diagnostics and object.
+        // Another checkout must not replay the first checkout's warning.
+        assert!(
+            diagnostics.contains(input.to_str().unwrap()),
+            "{diagnostics}"
+        );
+        assert!(!diagnostics.contains("/__sccache/"), "{diagnostics}");
+        let object = fs::read(cwd.join("warning.o"))?;
+        if expected_worker {
+            previous = Some((object, output.stderr));
+        } else {
+            assert_eq!(previous.as_ref(), Some(&(object, output.stderr)));
+        }
         get_stats(move |info| {
             assert_eq!(u64::from(expected_worker), info.stats.cache_misses.all());
             assert_eq!(u64::from(!expected_worker), info.stats.cache_hits.all());
             assert_eq!(0, info.stats.dist_errors);
         });
     }
-    assert!(objects.windows(2).all(|pair| pair[0] == pair[1]));
     Ok(())
 }
 
@@ -3348,9 +3357,11 @@ fn verify_native_ir_diagnostics(fixture: &mut WarmDistFixture) -> anyhow::Result
     let case = fixture.case()?;
     for compiler in ["gcc", "clang"] {
         let compiler = which(compiler)?;
+        let mut previous = None;
         for (name, client_side, expected_worker) in [
             ("ir-warning-a", false, true),
-            ("ir-warning-b", true, false),
+            ("ir-warning-a", false, false),
+            ("ir-warning-b", true, true),
             ("ir-warning-b", true, false),
         ] {
             let cwd = case.root.path().join(name);
@@ -3384,8 +3395,18 @@ fn verify_native_ir_diagnostics(fixture: &mut WarmDistFixture) -> anyhow::Result
                 String::from_utf8_lossy(&output.stderr)
             );
             let diagnostics = String::from_utf8_lossy(&output.stderr);
-            assert!(diagnostics.contains("warning.c"), "{diagnostics}");
+            assert!(
+                diagnostics.contains(input.to_str().unwrap()),
+                "{diagnostics}"
+            );
             assert!(diagnostics.contains("unused"), "{diagnostics}");
+            assert!(!diagnostics.contains("/__sccache/"), "{diagnostics}");
+            let object = fs::read(cwd.join("warning.o"))?;
+            if expected_worker {
+                previous = Some((object, output.stderr));
+            } else {
+                assert_eq!(previous.as_ref(), Some(&(object, output.stderr)));
+            }
             get_stats(move |info| {
                 assert_eq!(u64::from(expected_worker), info.stats.cache_misses.all());
                 assert_eq!(u64::from(!expected_worker), info.stats.cache_hits.all());
