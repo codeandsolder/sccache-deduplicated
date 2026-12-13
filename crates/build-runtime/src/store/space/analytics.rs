@@ -125,6 +125,22 @@ fn content_observations(
     })
 }
 
+fn start_distribution(
+    read: &redb::ReadTransaction,
+    demand_generation: u64,
+) -> Result<CacheDistribution> {
+    Ok(CacheDistribution {
+        resident_allocated_bytes: super::super::allocation::totals(read)?.resident()?,
+        demand_generation,
+        demand_epoch_start_ms: read
+            .open_table(super::super::STORE_EPOCH)?
+            .get(super::super::DEMAND_EPOCH_START_KEY)?
+            .context("missing demand observation epoch")?
+            .value(),
+        ..Default::default()
+    })
+}
+
 impl NativeStore {
     /// Summarize live blobs using one index snapshot and current root touches.
     ///
@@ -147,16 +163,7 @@ impl NativeStore {
         let trees = read.open_table(TREES)?;
         let packages = read.open_table(PACKAGES)?;
         let observed = now_ms();
-        let mut report = CacheDistribution {
-            resident_allocated_bytes: super::super::allocation::totals(&read)?.resident()?,
-            demand_generation: self.inner.demand_generation,
-            demand_epoch_start_ms: read
-                .open_table(super::super::STORE_EPOCH)?
-                .get(super::super::DEMAND_EPOCH_START_KEY)?
-                .context("missing demand observation epoch")?
-                .value(),
-            ..Default::default()
-        };
+        let mut report = start_distribution(&read, self.inner.demand_generation)?;
         let mut root_summaries = BTreeMap::<UsageRoot, RootSummary>::new();
         let mut owner_roots = OwnerRoots::default();
         let mut roots = Vec::new();

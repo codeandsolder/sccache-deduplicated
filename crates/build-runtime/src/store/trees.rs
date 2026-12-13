@@ -119,7 +119,7 @@ impl NativeStore {
 
     /// Open an authorized CAS delivery source and observe its actual
     /// content identity independently of root ownership. Call only after
-    /// authorization; speculative checks use open_available_physical.
+    /// authorization; speculative checks use `open_available_physical`.
     /// This records successful source opens, not completed transfers.
     /// # Errors
     /// Inconsistent storage metadata or I/O while opening the content.

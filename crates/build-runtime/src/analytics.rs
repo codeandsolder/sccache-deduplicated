@@ -112,6 +112,7 @@ pub(crate) struct DemandObservation {
 }
 
 #[cfg(feature = "store")]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct BlobDemandObservation {
     pub input: Option<DemandObservation>,
     pub delivery: Option<DemandObservation>,
