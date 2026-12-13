@@ -515,7 +515,7 @@ fn prepare_loader_search_observed(
         }
         let libraries = selection_files(closure)?;
         observe(&probe.loader.executable, &libraries)?;
-        builder.add_resolved_executable(&probe.loader.executable, &libraries)?;
+        builder.add_resolved_executable(&probe.loader.executable, &libraries, cwd)?;
     }
     Ok(libraries)
 }

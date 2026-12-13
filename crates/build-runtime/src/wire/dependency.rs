@@ -364,7 +364,7 @@ impl DependencyLimits {
                 .checked_add(self.early_per_attempt)
                 .and_then(|per_attempt| per_attempt.checked_add(1))
                 .and_then(|per_attempt| per_attempt.checked_mul(self.runtime_attempts))
-                .and_then(|requests| requests.checked_add(u32::from(self.incremental_preflight)))
+                .and_then(|requests| requests.checked_add(1))
                 .ok_or_else(|| anyhow::anyhow!("dependency request budget overflow"))
         }
     }
@@ -396,12 +396,14 @@ impl DependencySequence {
             "runtime observation attempt limit exceeded"
         );
         match request {
-            DependencyRequest::Incremental(proof) => {
+            DependencyRequest::Preflight(proof) => {
                 ensure!(
-                    limits.incremental_preflight && index == 0,
-                    "incremental preflight must precede all observed requests"
+                    limits.runtime_attempts != 0
+                        && index == 0
+                        && (proof.is_none() || limits.incremental_preflight),
+                    "runtime preflight must precede all observed requests"
                 );
-                self.seed_guard = Some(proof.guard);
+                self.seed_guard = proof.as_ref().map(|proof| proof.guard);
             }
             DependencyRequest::Link(request) => {
                 ensure!(
@@ -478,9 +480,9 @@ impl EarlyArtifactProof {
 /// One observed dependency demand from the assigned worker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DependencyRequest {
-    /// Ask the origin to validate a retained session's earlier approved closure
-    /// before the worker restores its work products.
-    Incremental(Box<IncrementalProof>),
+    /// Establish known bootstrap inputs before starting the compiler and,
+    /// when offered, validate the retained session's earlier approved closure.
+    Preflight(Option<Box<IncrementalProof>>),
     Link(Box<LinkRequest>),
     LinkResponse(Box<LinkResponse>),
     Runtime(Box<RuntimeReceipt>),
@@ -506,7 +508,7 @@ impl DependencyRequest {
     /// Malformed linker request or runtime observation.
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Incremental(proof) => proof.validate(),
+            Self::Preflight(proof) => proof.as_ref().map_or(Ok(()), |proof| proof.validate()),
             Self::Link(request) => request.validate(),
             Self::LinkResponse(response) => response.validate(),
             Self::Runtime(receipt) => receipt.validate(),
@@ -529,7 +531,7 @@ pub struct DependencyDemand {
 pub enum DependencyDecision {
     /// Preflight only. The restored caller closure may be used for a cold
     /// attempt too, but this decision never approves any compiler output.
-    Incremental {
+    Preflight {
         reuse: bool,
     },
     Link(Box<CommandSpec>),
@@ -587,12 +589,13 @@ impl DependencyResolution {
             "dependency root changes directory metadata"
         );
         match (&demand.request, &self.decision) {
-            (DependencyRequest::Incremental(_), DependencyDecision::Incremental { .. }) => {
+            (DependencyRequest::Preflight(proof), DependencyDecision::Preflight { reuse }) => {
                 ensure!(
                     demand.sequence == 0
                         && previous.id == attempt_root
-                        && self.preserves_immutable_inputs(previous),
-                    "incremental preflight replaces a non-runtime input"
+                        && self.preserves_immutable_inputs(previous)
+                        && (!reuse || proof.is_some()),
+                    "invalid runtime preflight resolution"
                 );
             }
             (
@@ -806,13 +809,13 @@ impl DependencyDiscovery {
         let mut links = Vec::new();
         let mut receipt = None;
         let mut incremental = None;
+        let mut preflight = false;
         for request in requests {
             match request {
-                DependencyRequest::Incremental(proof) => {
-                    ensure!(
-                        incremental.replace(proof).is_none(),
-                        "multiple incremental preflights"
-                    );
+                DependencyRequest::Preflight(proof) => {
+                    ensure!(!preflight, "multiple runtime preflights");
+                    preflight = true;
+                    incremental = proof;
                 }
                 DependencyRequest::Link(link) => {
                     if receipt.take().is_some() {

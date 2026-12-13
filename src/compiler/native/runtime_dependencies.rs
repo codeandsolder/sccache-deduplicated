@@ -837,6 +837,83 @@ fn refine(
     Ok(true)
 }
 
+/// Prepopulate known loader inputs in the ordinary runtime layer, not
+/// the immutable compiler package. Resolve the real caller topology using
+/// the same path traversal and capture machinery as a missing observation.
+pub(super) fn seed_bootstrap(
+    plan: &mut CompilerPlan,
+    native: Option<&NativePreparation>,
+) -> Result<()> {
+    use crate::build_runtime::runtime_receipt::{
+        ObservedPath,
+        namespace::{NamespaceLookup, ResolutionPolicy, resolve_path_with_parent},
+    };
+    let RuntimeDependencies::Observe { max_attempts } = plan.spec.runtime_dependencies else {
+        anyhow::bail!("runtime bootstrap requires observation");
+    };
+    for path in plan.runtime_bootstrap.clone() {
+        let operand = ObservedPath::new(path.as_os_str().as_bytes().to_vec())?;
+        let prepared = retry_capture(max_attempts, || {
+            let base = crate::build_runtime::PreparedComposition::new(
+                plan.spec.root.recipe.clone(),
+                &plan.inputs,
+            )?;
+            let mut capture = Capture::new(plan);
+            let resolved = resolve_path_with_parent(
+                &operand,
+                ResolutionPolicy::ordinary(true),
+                |path, from| {
+                    if let Some(from) = from {
+                        capture.parent_step(from, path)?;
+                    }
+                    if path.as_bytes() == b"/" {
+                        return Ok(Some(PathKind::Directory));
+                    }
+                    let relative = TreePath::new(path.as_bytes()[1..].to_vec())?;
+                    if let Some(entry) = base.entry(&relative)
+                        && !base.is_membership(&relative)
+                    {
+                        let entry = if let TreeEntry::Hardlink(target) = entry {
+                            base.entry(target)
+                                .context("missing bootstrap hardlink target")?
+                        } else {
+                            entry
+                        };
+                        return Ok(Some(match entry {
+                            TreeEntry::Directory(_) => PathKind::Directory,
+                            TreeEntry::File { .. } => PathKind::File,
+                            TreeEntry::Symlink { target, .. } => PathKind::Symlink(target.clone()),
+                            TreeEntry::Hardlink(_) => anyhow::bail!("nested bootstrap hardlink"),
+                        }));
+                    }
+                    Ok(match capture.discover(path)? {
+                        CallerEntry::Present(kind) => Some(kind),
+                        CallerEntry::Absent | CallerEntry::Private => None,
+                    })
+                },
+            )?;
+            // An absent or non-file loader configuration must not create
+            // speculative parent directories in the worker.
+            if !matches!(
+                resolved,
+                NamespaceLookup::Present {
+                    object: PathKind::File,
+                    ..
+                }
+            ) || capture.content_paths.is_empty()
+            {
+                return Ok(None);
+            }
+            let (_, tree) = capture.prepare_trees(native)?;
+            Ok(Some(tree))
+        })?;
+        if let Some(tree) = prepared {
+            plan.extend_inputs_inner(vec![tree], TreeLayerKind::RuntimeContent, true)?;
+        }
+    }
+    Ok(())
+}
+
 /// Reconstruct only the final attempt's retained caller nodes. No old
 /// provisional lookups or bytes are needed to reproduce a cache identity.
 pub(super) fn restore_seed(

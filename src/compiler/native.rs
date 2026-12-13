@@ -988,8 +988,8 @@ impl NativeCompilerClient {
                     }
                     let count = current.inputs.len();
                     let decision = match &demand.request {
-                        DependencyRequest::Incremental(proof) => {
-                            let decision = current.preflight_incremental(Some(&native), proof);
+                        DependencyRequest::Preflight(proof) => {
+                            let decision = current.preflight_runtime(Some(&native), proof.as_deref())?;
                             attempt_root = current.spec.root.id;
                             decision
                         }
@@ -1358,6 +1358,7 @@ fn opaque_compiler_extension(command: &CommandSpec, inputs: &TreeManifest) -> bo
 
 struct PreparedToolchain {
     tree: PreparedTree,
+    runtime_bootstrap: BTreeSet<PathBuf>,
     additional_identity: Option<ContentId>,
     coordinates: dist::PathLayout,
     source_driver: Option<crate::build_runtime::SourceDriver>,
@@ -1450,6 +1451,7 @@ fn prepare_toolchain(
         tree: prepared,
         additional_identity,
         coordinates: package.coordinates,
+        runtime_bootstrap: package.runtime_bootstrap,
         source_driver,
     })
 }
@@ -1570,6 +1572,7 @@ struct CompilerPlan {
     runtime_link_required: BTreeSet<TreePath>,
     runtime_link_contexts: Vec<ContentId>,
     retained_runtime: Option<Box<runtime_dependencies::RetainedRuntimeProof>>,
+    runtime_bootstrap: BTreeSet<PathBuf>,
     runtime_private_outputs: BTreeSet<BuildPath>,
     runtime_projected_dirs: BTreeSet<BuildPath>,
     runtime_private_roots: BTreeSet<BuildPath>,
@@ -2240,6 +2243,27 @@ impl CompilerPlan {
         Ok(command)
     }
 
+    /// The provisional action remains unchanged for cache lookup and
+    /// producer coalescing. Only an admitted miss establishes bootstrap
+    /// inputs, before the worker executes anything.
+    fn preflight_runtime(
+        &mut self,
+        native: Option<&NativePreparation>,
+        proof: Option<&crate::build_runtime::wire::IncrementalProof>,
+    ) -> Result<crate::build_runtime::wire::DependencyDecision> {
+        use crate::build_runtime::wire::DependencyDecision;
+        if let Some(proof) = proof
+            && matches!(
+                self.preflight_incremental(native, proof),
+                DependencyDecision::Preflight { reuse: true }
+            )
+        {
+            return Ok(DependencyDecision::Preflight { reuse: true });
+        }
+        runtime_dependencies::seed_bootstrap(self, native)?;
+        Ok(DependencyDecision::Preflight { reuse: false })
+    }
+
     /// An earlier session may prepopulate the next attempt's namespace,
     /// but only a proof revalidated against this caller authorizes restore.
     /// Keep a failed speculative replay entirely outside the current plan.
@@ -2283,7 +2307,7 @@ impl CompilerPlan {
                 false
             }
         };
-        DependencyDecision::Incremental { reuse: decision }
+        DependencyDecision::Preflight { reuse: decision }
     }
 
     fn replay_runtime(
@@ -2441,6 +2465,7 @@ impl CompilerPlan {
             tree: toolchain,
             additional_identity,
             coordinates: toolchain_coordinates,
+            runtime_bootstrap,
             source_driver,
         } = prepare_toolchain(
             toolchain,
@@ -2493,6 +2518,7 @@ impl CompilerPlan {
             runtime_link_required: BTreeSet::new(),
             runtime_link_contexts: Vec::new(),
             retained_runtime: None,
+            runtime_bootstrap,
             runtime_private_outputs: BTreeSet::new(),
             runtime_projected_dirs: compiler_projected_dirs,
             runtime_private_roots: private_roots,
@@ -3613,12 +3639,10 @@ mod tests {
         let mut current = plan.clone();
         let mut receipts = Vec::new();
         let seed = ObservedIncrementalSeed::select(&current.spec, store, 64 << 20)?;
-        let mut reuse_incremental = seed.as_ref().is_some_and(|seed| {
-            matches!(
-                current.preflight_incremental(None, seed.proof()),
-                DependencyDecision::Incremental { reuse: true }
-            )
-        });
+        let mut reuse_incremental = matches!(
+            current.preflight_runtime(None, seed.as_ref().map(|seed| seed.proof()))?,
+            DependencyDecision::Preflight { reuse: true }
+        );
         for _ in 0..max_attempts {
             let active = current.spec.input_trees();
             let leases = current
@@ -3663,14 +3687,15 @@ mod tests {
             )?;
             if let Some(mut result) = result {
                 let discovery = DependencyDiscovery::from_execution(
-                    seed.iter()
-                        .map(|seed| DependencyRequest::Incremental(Box::new(seed.proof().clone())))
-                        .chain(
-                            receipts
-                                .iter()
-                                .cloned()
-                                .map(|receipt| DependencyRequest::Runtime(Box::new(receipt))),
-                        ),
+                    std::iter::once(DependencyRequest::Preflight(
+                        seed.as_ref().map(|seed| Box::new(seed.proof().clone())),
+                    ))
+                    .chain(
+                        receipts
+                            .iter()
+                            .cloned()
+                            .map(|receipt| DependencyRequest::Runtime(Box::new(receipt))),
+                    ),
                     &next.spec.root,
                     |id| {
                         Ok(next
@@ -5062,6 +5087,60 @@ void payload(void) {
 
     #[test]
     #[ignore = "requires nightly Rust and Linux Bubblewrap"]
+    fn native_runtime_loader_bootstrap_executes_once() -> Result<()> {
+        let rustc = fixture_rustc()?;
+        let fixture = CompilerPlanFixture::new()?;
+        let cwd = tempfile::tempdir_in(fixture.root.path())?;
+        let cwd = cwd.path().canonicalize()?;
+        std::fs::create_dir(cwd.join("build"))?;
+        let args = incremental_fixture_arguments(false);
+        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let source = r#"
+core::arch::global_asm!(".pushsection .sccache_payload,\"a\"\n.byte 1\n.popsection");
+pub fn value() -> u32 { 42 }
+"#;
+        let (plan, _) =
+            incremental_fixture_plan(&fixture, &cwd, &rustc, &args, &environment, source, false)?;
+        assert!(
+            plan.runtime_bootstrap
+                .contains(Path::new("/etc/ld.so.cache"))
+        );
+        let policy = ExecutionPolicy {
+            platform: plan.spec.platform,
+            bubblewrap: "/usr/bin/bwrap".into(),
+            scratch: cwd,
+            timeout: Duration::from_secs(120),
+            max_result_bytes: 64 << 20,
+            compiler_cgroup: None,
+        };
+        let mut unseeded = plan.clone();
+        unseeded.runtime_bootstrap.clear();
+        let (old, old_plan, old_receipts) =
+            execute_observed_fixture(&unseeded, &fixture.store, &policy)?;
+        let (new, new_plan, new_receipts) =
+            execute_observed_fixture(&plan, &fixture.store, &policy)?;
+        assert!(
+            old_receipts.len() >= 3,
+            "baseline did not reproduce loader retries"
+        );
+        assert_eq!(new_receipts.len(), 1, "bootstrap did not eliminate retries");
+        assert_eq!(
+            old.successful_result()
+                .context("missing baseline result")?
+                .outputs,
+            new.successful_result()
+                .context("missing preflight result")?
+                .outputs,
+        );
+        assert_eq!(
+            old_plan.spec.action_request()?.action_fingerprint()?,
+            new_plan.spec.action_request()?.action_fingerprint()?,
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires nightly Rust and Linux Bubblewrap"]
     fn native_runtime_incremental_external_input_mutation() -> Result<()> {
         verify_runtime_incremental_input_mutation(false)
     }
@@ -5339,7 +5418,7 @@ pub mod stable;
         let mut candidate = plan.clone();
         assert!(matches!(
             candidate.preflight_incremental(None, seed.proof()),
-            crate::build_runtime::wire::DependencyDecision::Incremental { reuse: false }
+            crate::build_runtime::wire::DependencyDecision::Preflight { reuse: false }
         ));
         assert_eq!(
             candidate.spec, plan.spec,

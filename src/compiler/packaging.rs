@@ -291,6 +291,7 @@ mod tests {
                     mapping: MappedTree::new(metadata),
                     search: None,
                     coordinates: crate::dist::PathLayout::default(),
+                    runtime_bootstrap: Default::default(),
                 },
                 stage,
             );
@@ -325,6 +326,7 @@ mod tests {
             NativeToolchain {
                 mapping: tools,
                 coordinates: crate::dist::PathLayout::default(),
+                runtime_bootstrap: Default::default(),
                 search: Some(NativeSearchEnvironment {
                     path: Some(b"/tools".to_vec()),
                     libraries: Some(b"/lib".to_vec()),
