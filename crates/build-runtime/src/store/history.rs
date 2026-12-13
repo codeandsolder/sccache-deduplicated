@@ -22,6 +22,8 @@ use crate::{
     analytics::{DuplicateMisses, DuplicatePublication, DuplicateReceipt},
 };
 
+#[cfg(test)]
+mod benchmark;
 mod discovery;
 mod incremental;
 mod verified;
