@@ -1015,7 +1015,7 @@ struct RuntimeProjection<'a> {
 impl RuntimeProjection<'_> {
     fn identity(&self) -> Result<ContentId> {
         let mut digest = crate::util::CompilerKeyHasher::new();
-        digest.delimiter(b"native-observed-runtime-closure-v4");
+        digest.delimiter(b"native-observed-runtime-closure-v5");
         digest.update(self.negative.as_bytes());
         if let Some(layout) = self.mount_layout {
             digest.delimiter(b"observed-mount-layout");
@@ -1204,11 +1204,14 @@ fn projected_runtime_evidence<'a>(
     let observed_names = metadata.union(&topology).cloned().collect();
     inodes.retain(&mut content, &observed_names);
     let mut entries = BTreeMap::new();
-    // Keep admitted topology, even for an unobserved member. Inode
-    // assignment, link counts and directory ordering depend on namespace
-    // geometry, not on unrelated regular-file bytes. No additional caller
-    // directory is inventoried for this identity.
-    for (path, entry) in &root.entries {
+    // The receipt records the names visited during path resolution and
+    // all immediate members of enumerated directories. Hash those names,
+    // not every speculative input or every file in the installed environment.
+    // Inode equivalences of observed names have already been expanded.
+    for selected in content.union(&observed_names) {
+        let Some((path, entry)) = root.entries.get_key_value(selected) else {
+            continue;
+        };
         let entry = match entry {
             TreeEntry::File {
                 blob,
@@ -1755,7 +1758,26 @@ mod tests {
             .insert(TreePath::new(b"attributes".to_vec())?, entry(b"old"));
         let additional = TreePath::new(b"new-name".to_vec())?;
         root.entries.insert(additional.clone(), entry(b""));
-        assert_ne!(before, key(&root, negative)?);
+        assert_eq!(before, key(&root, negative)?);
+        root.entries.remove(&additional);
+        root.entries.remove(&TreePath::new(b"unobserved".to_vec())?);
+        assert_eq!(before, key(&root, negative)?);
+        // A newly enumerated name is an observed topology input.
+        let mut enumerated = topology.clone();
+        enumerated.insert(BuildPath::new(b"/new-name".to_vec())?);
+        root.entries.insert(additional.clone(), entry(b""));
+        assert_ne!(
+            before,
+            projected_runtime_evidence(
+                &root,
+                &ObservableInodes::new(&root),
+                [&content, &metadata, &enumerated],
+                negative,
+                &[],
+                None,
+            )?
+            .identity()?
+        );
         root.entries.remove(&additional);
         assert_ne!(before, key(&root, ContentId::of(b"new absence"))?);
         root.entries.insert(
@@ -1788,7 +1810,7 @@ mod tests {
         };
         let selected = BTreeSet::from([absolute("selected")?]);
         let metadata = BTreeSet::from([absolute("metadata")?]);
-        let topology = BTreeSet::new();
+        let topology = BTreeSet::from([absolute("directory")?]);
         let absent = BTreeSet::from([absolute("missing")?]);
         let links = [ContentId::of(b"linker context")];
         let layout = ContentId::of(b"mount layout");

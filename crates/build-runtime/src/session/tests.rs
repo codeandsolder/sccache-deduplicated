@@ -6817,7 +6817,7 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
             requests,
             &initial.root,
             None,
-            Some(Default::default()),
+            Some(crate::wire::RuntimeSeed::default()),
             |id| {
                 ensure!(id == initial.root.id, "unexpected manifest");
                 // No runtime extension layers in this fixture.
