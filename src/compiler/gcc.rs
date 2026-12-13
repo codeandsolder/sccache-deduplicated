@@ -1093,6 +1093,18 @@ pub(super) fn preprocess_arguments<F>(
 where
     F: Fn(Language) -> Option<&'static str>,
 {
+    frontend_query_arguments(parsed_args, mode, "-E", config)
+}
+
+fn frontend_query_arguments<F>(
+    parsed_args: &ParsedArguments,
+    mode: PreprocessMode,
+    action: &str,
+    config: GccPreprocessConfig<F>,
+) -> Vec<OsString>
+where
+    F: Fn(Language) -> Option<&'static str>,
+{
     let GccPreprocessConfig {
         ignorable_whitespace_flags,
         language_to_arg,
@@ -1102,7 +1114,7 @@ where
     if let Some(lang) = &language {
         arguments.extend([OsString::from("-x"), OsString::from(*lang)]);
     }
-    arguments.push("-E".into());
+    arguments.push(action.into());
     // When preserving executable preprocessor output, line number info is important for error
     // reporting and to not cause spurious compilation failure (e.g. no exceptions build
     // fails due to exceptions transitively included in the stdlib).
@@ -1152,9 +1164,18 @@ pub(super) fn trace_source_preprocessing(
 ) -> Result<(process::Output, super::discovery::DiscoveryPaths)> {
     use crate::server::activity::{IntervalKind, TraceInterval};
     let _interval = TraceInterval::new(IntervalKind::CPreprocessor);
-    let arguments = preprocess_arguments(
+    let action = if kind == CCompilerKind::Clang && clang::explicit_pch_reader_query(parsed_args) {
+        // Observe the actual AST reader and its validated inputs without
+        // generating code or a serialized artifact on the caller. The
+        // exact native action key includes this complete source snapshot.
+        "-fsyntax-only"
+    } else {
+        "-E"
+    };
+    let arguments = frontend_query_arguments(
         parsed_args,
         PreprocessMode::PreserveSourceLocations,
+        action,
         GccPreprocessConfig {
             ignorable_whitespace_flags: Vec::new(),
             language_to_arg: match kind {
