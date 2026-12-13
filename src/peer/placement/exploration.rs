@@ -91,34 +91,6 @@ fn question(
     Some((direction, cohort))
 }
 
-fn additional_inputs(details: &ServerDetails, requested: &NativeInputBlobs) -> NativeInputBlobs {
-    let placement = &details.capabilities.native_placement;
-    let residency = super::pipeline::WorkerResidency::new(
-        &details.jobs_assigned,
-        placement,
-        &details.recent_residency,
-    );
-    let mut missing: NativeInputBlobs = requested
-        .iter()
-        .filter(|(id, size)| !residency.contains(**id, **size))
-        .map(|(&id, &bytes)| (id, bytes))
-        .collect();
-    let queued = details
-        .jobs_assigned
-        .iter()
-        .filter(|(id, _)| {
-            placement.queue.jobs.get(id).is_none_or(|job| {
-                job.phase != sccache::build_runtime::wire::NativeJobPhase::Terminal
-            })
-        })
-        .map(|(_, job)| &job.inputs);
-    for id in sccache::dist::NativeInputClosure::distinct_trees(queued).flat_map(|tree| tree.keys())
-    {
-        missing.remove(id);
-    }
-    missing
-}
-
 fn logical_size(inputs: &NativeInputBlobs) -> u128 {
     inputs.values().map(|&bytes| u128::from(bytes)).sum()
 }
@@ -143,7 +115,12 @@ impl Opportunity {
         prediction: Option<&super::PlacementEstimate>,
         plan: &NativeTransferPlan<'_>,
     ) -> Self {
-        let inputs = additional_inputs(details, requested);
+        let inputs = super::pipeline::additional_inputs(
+            &details.jobs_assigned,
+            &details.capabilities.native_placement,
+            &details.recent_residency,
+            requested,
+        );
         let peer = plan.path_peer(Peer::Node(server), Direction::Send);
         let logical = logical_size(&inputs);
         let encoded = prediction.map_or_else(
