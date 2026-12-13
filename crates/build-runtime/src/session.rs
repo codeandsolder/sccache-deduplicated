@@ -1459,15 +1459,14 @@ impl NativeSessions {
             session: Arc::clone(&session),
             intent,
         };
-        let PlacementInputs { blobs, trees } = match prepared {
-            Some(placement) => placement,
-            None => {
-                #[cfg(test)]
-                self.preparation_counts
-                    .placement_closures
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                PlacementInputs::prepare(&inputs)?
-            }
+        let PlacementInputs { blobs, trees } = if let Some(placement) = prepared {
+            placement
+        } else {
+            #[cfg(test)]
+            self.preparation_counts
+                .placement_closures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            PlacementInputs::prepare(&inputs)?
         };
         Ok(SchedulePreparation::Dispatch(ScheduleReservation {
             recompute,
