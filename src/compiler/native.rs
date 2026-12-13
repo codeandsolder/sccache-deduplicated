@@ -1118,6 +1118,12 @@ impl NativeCompilerClient {
         let provenance_directory = self.provenance_directory.clone();
         let provenance_limit = self.policy.max_metadata_bytes;
         let provenance_plan = provenance_directory.as_ref().map(|_| plan.clone());
+        let split_link = !plan.spec.working_inputs.is_empty();
+        let initial_companions = if split_link {
+            NativeLink::stage_companions(&plan)
+        } else {
+            Vec::new()
+        };
         let result = match &self.endpoint {
             Endpoint::Direct(_) => {
                 let action = crate::dist::native::action::ActionControl::new(Duration::from_secs(
@@ -1194,6 +1200,15 @@ impl NativeCompilerClient {
             );
             Ok::<_, anyhow::Error>(key)
         })?;
+        if split_link && result.output.status.success() {
+            // Live discovery can add or withdraw companions. Rejoin only
+            // those in the final approved delivery contract, including hits.
+            let staged = resolved
+                .as_ref()
+                .map_or(initial_companions, NativeLink::stage_companions);
+            pool.spawn_blocking(move || NativeLink::join_companions(staged))
+                .await??;
+        }
         let result = record_completed_provenance(
             result,
             provenance_directory,
@@ -3091,7 +3106,9 @@ impl NativeLink {
             if tree.kind != OutputKind::GeneratedTree {
                 continue;
             }
-            let root = &plan.destinations[tree_name];
+            let Some(root) = plan.destinations.get(tree_name) else {
+                continue;
+            };
             for (name, output) in &plan.spec.outputs {
                 if let Some(relative) = tree.generated_file_child(output)
                     && let Some(source) = plan.destinations.get(name)
@@ -3301,93 +3318,33 @@ fn prepare_dispatch(
     Ok((outputs, layout, packagers))
 }
 
-/// Obtain the actual linker command in a scheduler-owned, cacheable
-/// planning task. No generated compiler artifacts are published by this
-/// task. A failing discovery is explicit; there is no broad inventory or
-/// caller-side linking fallback.
-async fn prepare_link_action(
+/// Configure the final execution's live linker continuation. The same
+/// resolver handles split and whole linking, including receipt replay.
+fn prepare_live_link(
     native: &NativePreparation,
     plan: &mut CompilerPlan,
     inputs: Arc<link_inputs::LinkInputs>,
-    mode: ActionMode,
-    pool: &tokio::runtime::Handle,
-    reports: &mut Vec<crate::protocol::NativeCompileReport>,
-) -> Result<Option<NativeBuildResult>> {
-    use crate::protocol::{NativeCompileReport, NativeStage};
-    let start = Instant::now();
-    let client = &native.client;
-    let preparation = native.clone();
-    let discovery = Arc::clone(&inputs);
-    let mut base = plan.clone();
-    let admission = client.acquire_preparation().await?;
-    crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
-    let prepared = admission
-        .scope(super::preparation::blocking(pool, move || {
-            let scratch = tempfile::Builder::new()
-                .prefix("sccache-link-capture-")
-                .tempdir()?;
-            let capture = discovery
-                .relay()?
-                .map(|(basename, expected)| {
-                    link_capture::LinkCapture::configure(
-                        base.clone(),
-                        &basename,
-                        expected,
-                        scratch.path(),
-                        &preparation.client.toolchain_digests,
-                    )
-                })
-                .transpose()?;
-            if capture.is_none() {
-                base.complete_link_inputs(
-                    &discovery,
-                    Vec::new(),
-                    &preparation.client.toolchain_digests,
-                    Some(&preparation),
-                )?;
-            }
-            Ok::<_, anyhow::Error>((base, capture, scratch))
-        }))
-        .await??;
-    drop(admission);
-    let (base, capture, scratch) = prepared;
-    *plan = base;
-    let Some((capture, capture_plan)) = capture else {
-        return Ok(None);
-    };
-    crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
-    let (result, key) = Arc::clone(client)
-        .execute(capture_plan, mode, BTreeSet::new(), pool)
-        .await?;
-    reports.push(crate::server::activity::native_stage(NativeCompileReport {
-        key,
-        mode,
-        source: result.source,
-        stage: NativeStage::LinkPlan,
-        successful: result.output.status.success(),
-        duration: start.elapsed(),
-    }));
-    if !result.output.status.success() {
-        return Ok(Some(result));
+) -> Result<()> {
+    if let Some((basename, expected)) = inputs.relay()? {
+        if !plan.spec.working_inputs.is_empty()
+            && !plan.spec.command.arguments.iter().any(|arg| {
+                arg.windows(b"codegen-backend".len())
+                    .any(|part| part == b"codegen-backend")
+            })
+        {
+            plan.project_link_sources(&BTreeSet::new(), false)?;
+        }
+        link_capture::configure_live(plan, &basename, expected, &native.client.toolchain_digests)?;
+        plan.live_link_inputs = Some(inputs);
+    } else {
+        plan.complete_link_inputs(
+            &inputs,
+            Vec::new(),
+            &native.client.toolchain_digests,
+            Some(native),
+        )?;
     }
-    let preparation = native.clone();
-    let mut completed = plan.clone();
-    let admission = client.acquire_preparation().await?;
-    crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
-    *plan = admission
-        .scope(super::preparation::blocking(pool, move || {
-            let _scratch = scratch;
-            completed.complete_link_inputs(
-                &inputs,
-                capture.read(preparation.client.policy.max_metadata_bytes)?,
-                &preparation.client.toolchain_digests,
-                Some(&preparation),
-            )?;
-            Ok::<_, anyhow::Error>(completed)
-        }))
-        .await??;
-    drop(admission);
-    Ok(None)
+    Ok(())
 }
 
 fn deliver_compiler_messages(
@@ -3440,42 +3397,23 @@ async fn execute_split_link(
             .context("missing successful codegen manifest")?;
         let admission = client.acquire_preparation().await?;
         crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
-        let (link, mut link_plan, artifact) = admission
+        let preparation = native.clone();
+        let (link, link_plan, artifact) = admission
             .scope(super::preparation::blocking(pool, move || {
-                let (link_plan, artifact) = link.plan(&plan, &manifest, &lease.provider)?;
+                let (mut link_plan, artifact) = link.plan(&plan, &manifest, &lease.provider)?;
+                prepare_live_link(&preparation, &mut link_plan, Arc::clone(&link.inputs))?;
                 Ok::<_, anyhow::Error>((link, link_plan, artifact))
             }))
             .await??;
         drop(admission);
-        let failure = prepare_link_action(
-            native,
-            &mut link_plan,
-            Arc::clone(&link.inputs),
-            mode,
-            pool,
-            reports,
-        )
-        .await?;
-        let staged_companions = NativeLink::stage_companions(&link_plan);
         let stage_start = Instant::now();
-        let (mut linked, key) = if let Some(mut failure) = failure {
-            generated.output.stdout.append(&mut failure.output.stdout);
-            generated.output.stderr.append(&mut failure.output.stderr);
-            failure.output.stdout = generated.output.stdout;
-            failure.output.stderr = generated.output.stderr;
-            return Ok(failure);
-        } else {
-            crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
-            Arc::clone(client)
-                .execute(link_plan, mode, BTreeSet::new(), pool)
-                .await?
-        };
+        crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
+        let (mut linked, key) = Arc::clone(client)
+            .execute(link_plan, mode, BTreeSet::new(), pool)
+            .await?;
         if linked.output.status.success() {
-            pool.spawn_blocking(move || {
-                NativeLink::join_companions(staged_companions)?;
-                link.publish(&artifact)
-            })
-            .await??;
+            pool.spawn_blocking(move || link.publish(&artifact))
+                .await??;
         }
         generated.output.stdout.append(&mut linked.output.stdout);
         generated.output.stderr.append(&mut linked.output.stderr);
@@ -3506,22 +3444,7 @@ async fn prepare_whole_link(
     let admission = invocation.client.acquire_preparation().await?;
     plan = admission
         .scope(super::preparation::blocking(pool, move || {
-            if let Some((basename, expected)) = inputs.relay()? {
-                link_capture::configure_live(
-                    &mut plan,
-                    &basename,
-                    expected,
-                    &native.client.toolchain_digests,
-                )?;
-                plan.live_link_inputs = Some(inputs);
-            } else {
-                plan.complete_link_inputs(
-                    &inputs,
-                    Vec::new(),
-                    &native.client.toolchain_digests,
-                    Some(&native),
-                )?;
-            }
+            prepare_live_link(&native, &mut plan, inputs)?;
             Ok::<_, anyhow::Error>(plan)
         }))
         .await??;

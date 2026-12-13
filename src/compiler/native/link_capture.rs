@@ -1,6 +1,5 @@
-//! Capture rustc's actual native linker command as a scheduler-owned action.
-//! The relay records arguments but never invokes a real linker. A planning
-//! result is separate from the final link result and cannot publish binaries.
+//! Capture rustc's actual native linker command in a live worker continuation.
+//! The relay pauses until the origin has resolved the exact linker inputs.
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -13,8 +12,8 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{
     build_runtime::{
-        BuildPath, MappedTree, OutputKind, OutputSpec, PreparedTree, SourceDigestCache,
-        TreeManifest, TreeMetadata, TreePath,
+        BuildPath, MappedTree, PreparedTree, SourceDigestCache, TreeManifest, TreeMetadata,
+        TreePath,
         runtime_receipt::{
             ObservedPath,
             namespace::{ManifestNamespace, NamespaceLookup},
@@ -25,9 +24,12 @@ use crate::{
 };
 
 use super::CompilerPlan;
+#[cfg(test)]
+use crate::build_runtime::{OutputKind, OutputSpec};
 
 const CAPTURE_ROOT: &str = "/__sccache_link_capture";
 const CAPTURE_OUTPUT: &str = "/__sccache_link_capture/out";
+#[cfg(test)]
 const OUTPUT_NAME: &str = "link-invocation";
 
 // The shell is itself part of the task's immutable CAS toolchain. The relay
@@ -52,6 +54,7 @@ pwd -P > "$out/cwd"
 
 // Offline capture runs to completion without an origin continuation. Only
 // that mode needs to record provisional operand existence and response bytes.
+#[cfg(test)]
 const OFFLINE_CAPTURE: &str = r#"i=0
 search_next=0
 record_file() {
@@ -145,6 +148,7 @@ case "$kind" in
 esac
 "#;
 
+#[cfg(test)]
 const WRAPPER: &str = r#"
 expected=$1
 shift
@@ -158,6 +162,7 @@ done
 test "$n" -eq "$expected"
 "#;
 
+#[cfg(test)]
 pub(super) struct LinkCapture {
     destination: PathBuf,
     expected: usize,
@@ -330,10 +335,8 @@ fn need_probe(path: &Path, kind: LinkProbeKind) -> Result<NeedLinkProbe> {
     }])))
 }
 
-fn relay_script(plan: &CompilerPlan, live: bool) -> Result<Vec<u8>> {
-    if live {
-        return Ok(live_capture_script());
-    }
+#[cfg(test)]
+fn offline_relay_script(plan: &CompilerPlan) -> Result<Vec<u8>> {
     // A search root can only be enumerated if it is inside a private
     // generated output or scratch tree. The shell patterns quote all
     // path bytes; only the trailing descendant wildcard is active.
@@ -399,7 +402,14 @@ fn package_relay(
         |path: &Path| TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec());
     let mut mapping = MappedTree::new(directories);
     mapping.add_directory(relative(Path::new(CAPTURE_OUTPUT))?)?;
-    let mut script = relay_script(plan, live)?;
+    #[cfg(test)]
+    let mut script = if live {
+        live_capture_script()
+    } else {
+        offline_relay_script(plan)?
+    };
+    #[cfg(not(test))]
+    let mut script = live_capture_script();
     if live {
         script.extend_from_slice(LIVE_WAIT.as_bytes());
     }
@@ -416,6 +426,7 @@ fn package_relay(
     if live {
         utilities.push("/usr/bin/mkfifo");
     } else {
+        #[cfg(test)]
         utilities.extend(["/usr/bin/xargs", "/usr/bin/realpath"]);
     }
     for path in utilities {
@@ -470,6 +481,7 @@ pub(super) fn configure_live(
     plan.spec.validate()
 }
 
+#[cfg(test)]
 impl LinkCapture {
     pub(super) fn configure(
         mut plan: CompilerPlan,
@@ -685,6 +697,7 @@ impl CapturedInvocation {
         Ok(())
     }
 
+    #[cfg(test)]
     fn read(path: &Path, limit: u64) -> Result<Self> {
         use rustix::fs::{Mode, OFlags, open};
         let directory = std::fs::File::from(open(

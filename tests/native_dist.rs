@@ -6268,7 +6268,8 @@ fn native_rust_unused_extern_replay(fixture: &DirectCompilerFixture<'_>) -> Resu
     let second = compile()?;
     let a = action_reports(&first)?;
     let b = action_reports(&second)?;
-    ensure!(a.len() >= 2 && b.len() >= 2, "expected split-link actions");
+    assert_eq!(a.len(), 2, "cold split link: {a:?}");
+    assert_eq!(b.len(), 2, "warm split link: {b:?}");
     assert_eq!(a[0].0, b[0].0, "unused extern invalidated codegen");
     assert_eq!(b[0].1, "hit");
     assert_eq!(
@@ -8228,9 +8229,23 @@ fn verify_elf_companion_mode(
             command.current_dir(&cwd).env("RUSTC_BOOTSTRAP", bootstrap);
         })
     };
+    let before = fixture
+        .service
+        .stats()?
+        .dist_compiles
+        .values()
+        .sum::<usize>();
     let result = run().with_context(|| format!("{mode}: compile/link"))?;
     let reports = action_reports(&result)?;
-    assert_eq!(reports.len() > 1, mode == "split", "{mode}");
+    let expected = if mode == "split" { 2 } else { 1 };
+    assert_eq!(reports.len(), expected, "{mode}: {reports:?}");
+    let after = fixture
+        .service
+        .stats()?
+        .dist_compiles
+        .values()
+        .sum::<usize>();
+    assert_eq!(after - before, expected, "{mode}: worker actions");
     let (key, origin) = reports.last().context("missing link report")?;
     assert_eq!(origin, "worker", "{mode}");
     let names = [
@@ -8267,6 +8282,7 @@ fn verify_elf_companion_mode(
     let before = fixture.service.stats()?;
     let result = run().with_context(|| format!("{mode}: replay"))?;
     let replay = action_reports(&result)?;
+    assert_eq!(replay.len(), expected, "{mode}: {replay:?}");
     let (restored, origin) = replay.last().context("missing replay report")?;
     assert_eq!((restored, origin.as_str()), (key, "hit"), "{mode}");
     assert!(replay.iter().all(|(_, origin)| origin == "hit"), "{mode}");
