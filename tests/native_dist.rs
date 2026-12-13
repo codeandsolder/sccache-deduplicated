@@ -4586,7 +4586,6 @@ fn same_host_worker_owns_independent_store_and_commits_results() -> Result<()> {
         CompilerAliases::default(),
         Some(provenance.clone()),
         ConnectionLimits::default(),
-        None,
     )?;
     let direct = root.join("direct.toml");
     fs::write(&direct, "client_side_mode = false\n")?;
