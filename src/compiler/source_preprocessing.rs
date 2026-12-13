@@ -500,7 +500,7 @@ mod retained {
             memo: &super::super::probe_memo::ProbeMemo,
         ) -> Result<(Output, DiscoveryPaths)> {
             let key = sccache_binary_codec::encoding().digest(
-                b"c-source-preprocessing-proof-v6",
+                b"c-source-preprocessing-proof-v7",
                 &(
                     self.executable,
                     super::super::invocation_argv0(self.executable.as_os_str()),
