@@ -7551,6 +7551,7 @@ async fn cold_manifest_negotiation_preserves_unavailable_owner_and_producer() ->
     assert_eq!(delta.in_flight, 2);
     assert_eq!(delta.hits, 2);
     service.cancel_admission(producer, owner)?;
+    drop(service);
     Ok(())
 }
 
@@ -7601,6 +7602,7 @@ async fn manifest_negotiation_refresh_does_not_hide_reuse_hit() -> Result<()> {
     assert_eq!(service.status(hit)?, NativeStatus::Ready(original));
     service.cancel_admission(waiter, other)?;
     service.cancel_admission(hit, other)?;
+    drop(service);
     Ok(())
 }
 
@@ -7691,6 +7693,7 @@ async fn invalid_manifest_continuations_cancel_only_their_own_generation() -> Re
         service.cancel_admission(producer, owner)?;
         service.cancel_admission(waiter, other)?;
     }
+    drop(service);
     Ok(())
 }
 
@@ -7775,6 +7778,7 @@ async fn dropped_manifest_continuation_releases_flight_while_promotion_waits() -
     );
     service.cancel_admission(waiter, other)?;
     service.cancel_admission(producer, owner)?;
+    drop(service);
     Ok(())
 }
 
@@ -7843,6 +7847,7 @@ async fn manifest_negotiation_budget_is_shared_and_reclaimed() -> Result<()> {
     ));
     service.cancel_admission(third, owner)?;
     assert_eq!(negotiation_usage(&service), 0);
+    drop(service);
     Ok(())
 }
 
