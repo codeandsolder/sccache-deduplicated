@@ -59,7 +59,7 @@ impl NegotiationCharge {
         let additional = bytes.saturating_sub(self.bytes);
         ensure!(
             self.total
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                     used.checked_add(additional).filter(|&next| next <= limit)
                 })
                 .is_ok(),
