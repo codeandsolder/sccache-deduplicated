@@ -807,15 +807,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
                         )
                         .await;
                 }
-                #[cfg(all(target_os = "linux", feature = "dist-client"))]
-                if let Some(broker) = service.native_client.memo_broker.clone()
-                    && A::unix_stream(&socket).is_some()
-                {
-                    return service
-                        .bind_ordinary_unix(socket, broker, A::unix_stream)
-                        .await;
-                }
-                service.bind(socket).await
+                service.bind_accepted::<A>(socket).await
             }
         });
 
@@ -1254,6 +1246,21 @@ where
         )
     }
 
+    async fn bind_accepted<A: crate::net::Acceptor>(self, socket: A::Socket) -> Result<()>
+    where
+        A::Socket: 'static,
+    {
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        if let Some(broker) = self.native_client.memo_broker.clone()
+            && A::unix_stream(&socket).is_some()
+        {
+            return self
+                .bind_ordinary_unix(socket, broker, A::unix_stream)
+                .await;
+        }
+        self.bind(socket).await
+    }
+
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     async fn bind_ordinary_unix<T>(
         self,
@@ -1264,6 +1271,7 @@ where
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        use std::os::fd::AsFd as _;
         use tokio::io::AsyncWriteExt as _;
 
         // Read exactly the first bounded frame. No buffered framing task
@@ -1298,7 +1306,6 @@ where
                 return Ok(());
             }
         };
-        use std::os::fd::AsFd as _;
         let stream = std::os::unix::net::UnixStream::from(
             unix(&socket)
                 .context("missing Unix peer")?

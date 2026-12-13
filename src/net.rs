@@ -210,7 +210,7 @@ fn local_unix_address(addr: &SocketAddr) -> std::io::Result<Option<socket2::Sock
 /// Connect a dedicated local descriptor channel through the same bounded
 /// Unix connection path as ordinary RPCs. TCP cannot carry descriptors.
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
-pub(crate) fn connect_local_unix(
+pub fn connect_local_unix(
     addr: &SocketAddr,
     timeout: std::time::Duration,
 ) -> std::io::Result<Option<std::os::unix::net::UnixStream>> {

@@ -308,7 +308,7 @@ impl Default for ProbeMemo {
 
 impl ProbeMemo {
     #[cfg(feature = "dist-server")]
-    pub(crate) fn local_with_store(store: Arc<ProbeStore>) -> Self {
+    pub(crate) const fn local_with_store(store: Arc<ProbeStore>) -> Self {
         Self {
             backend: Backend::Local(store),
         }

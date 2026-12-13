@@ -15,7 +15,7 @@ pub struct Peer {
 
 /// Authenticated filesystem and credential scope shared by compiler
 /// executors and ordinary caller-owned preparation. Capturing this
-/// scope does not duplicate caller stdin or require CAP_SYS_PTRACE.
+/// scope does not duplicate caller stdin or require `CAP_SYS_PTRACE`.
 pub(super) struct PeerContext {
     pub(super) credentials: Credentials,
     pub(super) mount: File,
