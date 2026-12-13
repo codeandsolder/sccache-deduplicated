@@ -747,6 +747,7 @@ impl InvocationDigests {
                 }
             }
         }
+        drop(entries);
         Ok(())
     }
 
