@@ -2,11 +2,12 @@
 //! a live mounted generation; neither an installation path nor a catalog
 //! attestation grants access to the generation's content.
 use crate::build_runtime::{
-    BlobRef, InstallationMount, ReferenceBlobProvider, TreeId, TreeManifest, TreePath,
+    BlobRef, InstallationMount, ReferenceBlobProvider, TreeEntry, TreeId, TreeManifest, TreePath,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     os::unix::fs::MetadataExt,
@@ -26,24 +27,108 @@ pub(super) fn identity(file: &File) -> Result<Generation> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
+// Root admission transfers only the complete first three levels (including
+// lib/rustlib's direct children), group summaries and hardlink provenance.
+// Deeper paths are looked up exactly in the same live generation.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Manifest {
-    pub tree: TreeManifest,
+pub struct Index {
+    entries: BTreeMap<TreePath, TreeEntry>,
+    linked: BTreeSet<TreePath>,
     pub targets: BTreeSet<String>,
     pub libraries: BTreeMap<TreePath, LibraryGroup>,
 }
 
+fn within_levels(path: &[u8], levels: usize) -> bool {
+    path.split(|&byte| byte == b'/').nth(levels).is_none()
+}
+
+fn shallow(path: &[u8]) -> bool {
+    within_levels(path, 3)
+}
+
+impl Index {
+    #[cfg(any(feature = "dist-server", test))]
+    fn new(
+        tree: &TreeManifest,
+        targets: BTreeSet<String>,
+        libraries: BTreeMap<TreePath, LibraryGroup>,
+    ) -> Self {
+        Self {
+            entries: tree
+                .entries
+                .iter()
+                .filter(|(path, _)| shallow(path.as_bytes()))
+                .map(|(path, entry)| (path.clone(), entry.clone()))
+                .collect(),
+            linked: tree
+                .entries
+                .values()
+                .filter_map(|entry| match entry {
+                    TreeEntry::Hardlink(target) => Some(target.clone()),
+                    _ => None,
+                })
+                .collect(),
+            targets,
+            libraries,
+        }
+    }
+}
+
+type Entries = BTreeMap<TreePath, TreeEntry>;
+type EntryProvider = Arc<dyn Fn(&[TreePath]) -> Result<Vec<Option<TreeEntry>>> + Send + Sync>;
+type SubtreeProvider = Arc<dyn Fn(&TreePath, bool) -> Result<Entries> + Send + Sync>;
 pub type LibraryProvider = Arc<dyn Fn(&[TreeId]) -> Result<Vec<TreeManifest>> + Send + Sync>;
 
 pub struct Proof {
-    pub manifest: Manifest,
+    pub index: Index,
     pub provider: ReferenceBlobProvider,
     pub libraries: LibraryProvider,
+    pub(super) entries: EntryProvider,
+    pub(super) subtree: SubtreeProvider,
+}
+
+// A path is always relative to the admitted generation, never a host
+// pathname. Seek over deeper subtrees when only direct children are needed.
+fn subtree(entries: &Entries, path: &[u8], direct: bool) -> Entries {
+    use std::ops::Bound;
+    let mut prefix = path.to_vec();
+    if !prefix.is_empty() {
+        prefix.push(b'/');
+    }
+    if !direct {
+        return entries
+            .range::<[u8], _>((Bound::Included(prefix.as_slice()), Bound::Unbounded))
+            .take_while(|(path, _)| path.as_bytes().starts_with(&prefix))
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect();
+    }
+    let mut cursor = prefix.clone();
+    let mut result = BTreeMap::new();
+    while let Some((key, entry)) = entries
+        .range::<[u8], _>((Bound::Included(cursor.as_slice()), Bound::Unbounded))
+        .next()
+    {
+        let Some(name) = key.as_bytes().strip_prefix(prefix.as_slice()) else {
+            break;
+        };
+        if let Some(slash) = name.iter().position(|byte| *byte == b'/') {
+            cursor.clear();
+            cursor.extend_from_slice(&prefix);
+            cursor.extend_from_slice(&name[..slash]);
+            cursor.push(b'/' + 1);
+        } else {
+            result.insert(key.clone(), entry.clone());
+            cursor.clear();
+            cursor.extend_from_slice(key.as_bytes());
+            cursor.push(0);
+        }
+    }
+    result
 }
 
 pub(super) struct Mounted {
     mount: InstallationMount,
-    manifest: Manifest,
+    index: Index,
     encoded: File,
     blobs: BTreeMap<crate::build_runtime::ContentId, u64>,
     groups: Groups,
@@ -69,11 +154,31 @@ impl Mounted {
             .collect()
     }
 
+    pub(super) fn entries(&self, paths: &[TreePath]) -> Vec<Option<TreeEntry>> {
+        let entries = &self.mount.lease().manifest().entries;
+        paths
+            .iter()
+            .map(|path| entries.get(path).cloned())
+            .collect()
+    }
+
+    pub(super) fn subtree(&self, root: &TreePath, direct: bool) -> Entries {
+        subtree(
+            &self.mount.lease().manifest().entries,
+            root.as_bytes(),
+            direct,
+        )
+    }
+
     fn proof(self: &Arc<Self>) -> Proof {
         let mount = Arc::clone(self);
         let libraries = Arc::clone(self);
+        let entries = Arc::clone(self);
+        let subtrees = Arc::clone(self);
         Proof {
-            manifest: self.manifest.clone(),
+            index: self.index.clone(),
+            entries: Arc::new(move |paths| Ok(entries.entries(paths))),
+            subtree: Arc::new(move |root, direct| Ok(subtrees.subtree(root, direct))),
             libraries: Arc::new(move |trees| {
                 trees
                     .iter()
@@ -150,15 +255,11 @@ impl Installations {
         mount: InstallationMount,
         targets: BTreeSet<String>,
     ) -> Result<()> {
-        let tree = mount.lease().manifest().clone();
+        let tree = mount.lease().manifest();
         let blobs = tree.blobs()?;
-        let mut groups = Groups::new(&tree)?;
-        let manifest = Manifest {
-            tree,
-            targets,
-            libraries: std::mem::take(&mut groups.selections),
-        };
-        let encoded = super::probe_artifact::encode(&manifest)?;
+        let mut groups = Groups::new(tree)?;
+        let index = Index::new(tree, targets, std::mem::take(&mut groups.selections));
+        let encoded = super::probe_artifact::encode(&index)?;
         let generation = identity(mount.root())?;
         ensure!(
             generations
@@ -166,7 +267,7 @@ impl Installations {
                     generation,
                     Arc::new(Mounted {
                         mount,
-                        manifest,
+                        index,
                         encoded,
                         blobs,
                         groups,
@@ -221,30 +322,16 @@ pub struct VerifiedRoot {
     root: std::path::PathBuf,
     descriptor: File,
     pub proof: Proof,
-    linked: BTreeSet<crate::build_runtime::TreePath>,
+    entries: RefCell<BTreeMap<TreePath, Option<TreeEntry>>>,
 }
 
 impl VerifiedRoot {
     pub(crate) fn new(root: std::path::PathBuf, descriptor: File, proof: Proof) -> Result<Self> {
-        use crate::build_runtime::TreeEntry;
-        let linked = proof
-            .manifest
-            .tree
-            .entries
-            .values()
-            .filter_map(|entry| {
-                if let TreeEntry::Hardlink(target) = entry {
-                    Some(target.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
         let result = Self {
             root,
             descriptor,
             proof,
-            linked,
+            entries: RefCell::default(),
         };
         result.validate()?;
         Ok(result)
@@ -263,6 +350,70 @@ impl VerifiedRoot {
         Ok(())
     }
 
+    pub(crate) fn entry(&self, path: &[u8]) -> Result<Option<TreeEntry>> {
+        if shallow(path) {
+            return Ok(self.proof.index.entries.get(path).cloned());
+        }
+        if let Some(entry) = self.entries.borrow().get(path) {
+            return Ok(entry.clone());
+        }
+        let path = TreePath::new(path.to_vec())?;
+        self.fetch_entries(std::slice::from_ref(&path))?;
+        Ok(self.entries.borrow().get(&path).cloned().flatten())
+    }
+
+    fn fetch_entries(&self, paths: &[TreePath]) -> Result<()> {
+        for batch in paths.chunks(crate::build_runtime::MAX_DESCRIPTOR_BATCH) {
+            let entries = (self.proof.entries)(batch)?;
+            ensure!(
+                entries.len() == batch.len(),
+                "installation entry count mismatch"
+            );
+            self.entries
+                .borrow_mut()
+                .extend(batch.iter().cloned().zip(entries));
+        }
+        Ok(())
+    }
+
+    /// The runtime resolver determines its complete physical file list
+    /// first. Batch any deeper metadata lookups, without opening descriptors
+    /// for the individual installed files.
+    pub(crate) fn prefetch<'a>(&self, paths: impl Iterator<Item = &'a Path>) -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let cached = self.entries.borrow();
+        let paths = paths
+            .filter_map(|path| path.strip_prefix(&self.root).ok())
+            .map(|path| path.as_os_str().as_bytes())
+            .filter(|path| !shallow(path) && !cached.contains_key(*path))
+            .map(|path| TreePath::new(path.to_vec()))
+            .collect::<Result<BTreeSet<_>>>()?;
+        drop(cached);
+        self.fetch_entries(&paths.into_iter().collect::<Vec<_>>())
+    }
+
+    pub(crate) fn children(&self, path: &[u8]) -> Result<Entries> {
+        if within_levels(path, 2) {
+            return Ok(subtree(&self.proof.index.entries, path, true));
+        }
+        self.fetch_subtree(path, true)
+    }
+
+    pub(crate) fn descendants(&self, path: &[u8]) -> Result<Entries> {
+        self.fetch_subtree(path, false)
+    }
+
+    fn fetch_subtree(&self, path: &[u8], direct: bool) -> Result<Entries> {
+        let entries = (self.proof.subtree)(&TreePath::new(path.to_vec())?, direct)?;
+        self.entries.borrow_mut().extend(
+            entries
+                .iter()
+                .filter(|(path, _)| !shallow(path.as_bytes()))
+                .map(|(path, entry)| (path.clone(), Some(entry.clone()))),
+        );
+        Ok(entries)
+    }
+
     /// The caller passes a physically resolved path. The manifest supplies
     /// ordinary file bytes directly; only actual hardlink classes need inode
     /// metadata to compose with separately discovered runtime files.
@@ -277,21 +428,20 @@ impl VerifiedRoot {
         let Ok(relative) = source.strip_prefix(&self.root) else {
             return Ok(false);
         };
-        let entries = &self.proof.manifest.tree.entries;
-        let Some((path, entry)) = entries.get_key_value(relative.as_os_str().as_bytes()) else {
-            anyhow::bail!(
+        let path = relative.as_os_str().as_bytes();
+        let entry = self.entry(path)?.with_context(|| {
+            format!(
                 "resolved installation file absent from live manifest: {}",
                 source.display()
-            );
-        };
+            )
+        })?;
         let (entry, linked) = match entry {
             TreeEntry::Hardlink(target) => (
-                entries
-                    .get(target)
+                self.entry(target.as_bytes())?
                     .context("missing installation hardlink")?,
                 true,
             ),
-            entry => (entry, self.linked.contains(path)),
+            entry => (entry, self.proof.index.linked.contains(path)),
         };
         let TreeEntry::File { blob, metadata } = entry else {
             anyhow::bail!(
@@ -311,7 +461,7 @@ impl VerifiedRoot {
         };
         mapping.add_reference_with_version(
             destination,
-            *blob,
+            blob,
             TreeMetadata::compiler_file(metadata.mode),
             self.proof.provider.clone(),
             version,

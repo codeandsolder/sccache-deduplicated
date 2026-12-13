@@ -512,6 +512,14 @@ mod toolchain_imp {
             Ok(())
         }
 
+        /// Physical ordinary files selected by the runtime resolver.
+        pub(crate) fn reference_sources(&self) -> impl Iterator<Item = &Path> {
+            self.file_set
+                .values()
+                .filter(|file| file.generated.is_none())
+                .map(|file| file.source.resolved.as_path())
+        }
+
         /// The exact regular-file placements for selected physical inputs.
         /// Generated replacements have already chosen a different content role.
         pub(crate) fn selected_native_files(

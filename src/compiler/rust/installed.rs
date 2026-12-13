@@ -317,7 +317,7 @@ impl RustToolchainPackager {
                             continue;
                         }
                         if name.to_str().is_some_and(|name| {
-                            root.proof.manifest.targets.contains(name)
+                            root.proof.index.targets.contains(name)
                                 || rustlib.join(format!("manifest-rust-std-{name}")).is_file()
                         }) && entry.is_dir()
                             && name != self.host.as_str()
@@ -392,70 +392,23 @@ impl<'a> ManagedLibrarySelection<'a> {
         }
     }
 
-    fn entries_below(
-        root: &'a crate::server::shared::installations::VerifiedRoot,
-        path: &Path,
-    ) -> Result<impl Iterator<Item = (PathBuf, &'a crate::build_runtime::TreeEntry)>> {
-        use std::{ops::Bound, os::unix::ffi::OsStrExt};
-        let relative = path.strip_prefix(root.path())?;
-        let mut prefix = relative.as_os_str().as_bytes().to_vec();
-        if !prefix.is_empty() {
-            prefix.push(b'/');
-        }
-        let entries = &root.proof.manifest.tree.entries;
-        Ok(entries
-            .range::<[u8], _>((Bound::Included(prefix.as_slice()), Bound::Unbounded))
-            .map_while(move |(path, entry)| {
-                path.as_bytes()
-                    .starts_with(&prefix)
-                    .then(|| (root.path().join(OsStr::from_bytes(path.as_bytes())), entry))
-            }))
-    }
-
     fn children(&self, path: &Path) -> Result<Vec<PathBuf>> {
-        use std::{ops::Bound, os::unix::ffi::OsStrExt};
+        use std::os::unix::ffi::OsStrExt;
         let relative = path.strip_prefix(self.root.path())?;
-        let mut prefix = relative.as_os_str().as_bytes().to_vec();
-        if !prefix.is_empty() {
-            prefix.push(b'/');
-        }
-        let entries = &self.root.proof.manifest.tree.entries;
-        let mut cursor = prefix.clone();
-        let mut children = Vec::new();
-        // Direct children and their subtrees are not necessarily adjacent:
-        // "custom-extra" sorts before "custom/file". Seek over a subtree
-        // only after encountering its first descendant.
-        while let Some((key, _)) = entries
-            .range::<[u8], _>((Bound::Included(cursor.as_slice()), Bound::Unbounded))
-            .next()
-        {
-            let Some(name) = key.as_bytes().strip_prefix(prefix.as_slice()) else {
-                break;
-            };
-            if let Some(slash) = name.iter().position(|byte| *byte == b'/') {
-                cursor.clear();
-                cursor.extend_from_slice(&prefix);
-                cursor.extend_from_slice(&name[..slash]);
-                cursor.push(b'/' + 1);
-            } else {
-                children.push(self.root.path().join(OsStr::from_bytes(key.as_bytes())));
-                cursor.clear();
-                cursor.extend_from_slice(key.as_bytes());
-                // NUL is excluded by TreePath; this is the next lower bound.
-                cursor.push(0);
-            }
-        }
-        Ok(children)
+        Ok(self
+            .root
+            .children(relative.as_os_str().as_bytes())?
+            .into_keys()
+            .map(|key| self.root.path().join(OsStr::from_bytes(key.as_bytes())))
+            .collect())
     }
 
-    fn entry(&self, path: &Path) -> Option<&crate::build_runtime::TreeEntry> {
+    fn entry(&self, path: &Path) -> Result<Option<crate::build_runtime::TreeEntry>> {
         use std::os::unix::ffi::OsStrExt;
-        self.root.proof.manifest.tree.entries.get(
-            path.strip_prefix(self.root.path())
-                .ok()?
-                .as_os_str()
-                .as_bytes(),
-        )
+        let Ok(relative) = path.strip_prefix(self.root.path()) else {
+            return Ok(None);
+        };
+        self.root.entry(relative.as_os_str().as_bytes())
     }
 
     fn select_root(&mut self, path: &Path) -> Result<()> {
@@ -468,7 +421,7 @@ impl<'a> ManagedLibrarySelection<'a> {
             && let Some(group) = self
                 .root
                 .proof
-                .manifest
+                .index
                 .libraries
                 .get(relative.as_os_str().as_bytes())
         {
@@ -488,25 +441,32 @@ impl<'a> ManagedLibrarySelection<'a> {
             }
             return Ok(());
         }
-        let entries = &self.root.proof.manifest.tree.entries;
-        match self.entry(path) {
+        match self.entry(path)? {
             Some(TreeEntry::File { .. }) => {
                 self.files.insert(path.to_owned());
             }
             Some(TreeEntry::Hardlink(target))
-                if matches!(entries.get(target), Some(TreeEntry::File { .. })) =>
+                if matches!(
+                    self.root.entry(target.as_bytes())?,
+                    Some(TreeEntry::File { .. })
+                ) =>
             {
                 self.files.insert(path.to_owned());
             }
             Some(TreeEntry::Directory(_)) => {
-                for (file, entry) in Self::entries_below(self.root, path)? {
+                let relative = path.strip_prefix(self.root.path())?;
+                for (key, entry) in self.root.descendants(relative.as_os_str().as_bytes())? {
+                    let file = self.root.path().join(OsStr::from_bytes(key.as_bytes()));
                     match entry {
                         TreeEntry::Directory(_) => {}
                         TreeEntry::File { .. } => {
                             self.files.insert(file);
                         }
                         TreeEntry::Hardlink(target)
-                            if matches!(entries.get(target), Some(TreeEntry::File { .. })) =>
+                            if matches!(
+                                self.root.entry(target.as_bytes())?,
+                                Some(TreeEntry::File { .. })
+                            ) =>
                         {
                             self.files.insert(file);
                         }
@@ -564,6 +524,11 @@ impl<'a> ManagedLibrarySelection<'a> {
             .iter()
             .map(|file| Ok((file, self.builder.native_path(file)?)))
             .collect::<Result<Vec<_>>>()?;
+        self.root.prefetch(
+            self.builder
+                .reference_sources()
+                .chain(self.files.iter().map(PathBuf::as_path)),
+        )?;
         let mut mapping = self
             .builder
             .into_native_mapping_with(|file, mapping, destination| {
