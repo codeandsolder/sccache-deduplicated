@@ -5147,6 +5147,165 @@ fn same_digest_recipe_refinement_is_validated_without_reopening_staging() -> Res
     Ok(())
 }
 
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise inode refinement through the live scheduler trust boundary"
+)]
+fn dependency_refinement_preserves_immutable_inode_partition() -> Result<()> {
+    use crate::{
+        TreeLayer, TreeLayerKind, TreePath,
+        runtime_receipt::{ObservedPath, RuntimeObservation, RuntimeReceipt},
+        wire::{
+            DependencyDecision, DependencyDemand, DependencyRequest, DependencyResolution,
+            DependencySupply, RuntimeDependencies,
+        },
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let sender = test_peer(3);
+    let base = input_tree(&[("x", b"same"), ("y", b"same"), ("z", b"same")])?;
+    let alias = input_tree(&[("a", b"same")])?;
+    let (base_id, alias_id) = (base.id()?, alias.id()?);
+    let packages = BTreeMap::from([(base_id, &base), (alias_id, &alias)]);
+    let path = |name: &[u8]| TreePath::new(name.to_vec());
+    let root = |recipe: TreeRecipe| -> Result<ExecutionRoot> {
+        Ok(ExecutionRoot {
+            id: recipe.compose(&packages)?.id()?,
+            recipe,
+        })
+    };
+    let mut recipe = TreeRecipe::union(base.root, [base_id]);
+    recipe.hardlinks.insert((path(b"x")?, path(b"z")?));
+    let mut initial = request()?;
+    initial.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 2 };
+    initial.root = root(recipe.clone())?;
+    initial.input_trees = BTreeSet::from([base_id]);
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        initial.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::from([(base_id, base.clone())]),
+    )?
+    else {
+        bail!("expected observed compilation");
+    };
+    let worker = delegate_input(&service, ticket, &initial, sender, 43)?;
+    assert!(service.inputs_staged(ticket, worker)?);
+    service.dependency_request(
+        ticket,
+        worker,
+        DependencyDemand {
+            sequence: 0,
+            request: DependencyRequest::Preflight(None),
+        },
+    )?;
+    recipe.layers.push(TreeLayer {
+        tree: alias_id,
+        kind: TreeLayerKind::RuntimeContent,
+        source: None,
+        destination: None,
+    });
+    let ax = (path(b"a")?, path(b"x")?);
+    let az = (path(b"a")?, path(b"z")?);
+    let ay = (path(b"a")?, path(b"y")?);
+    let supply = |recipe| -> Result<DependencySupply> {
+        Ok(DependencySupply {
+            sequence: 0,
+            resolution: DependencyResolution {
+                root: root(recipe)?,
+                outputs: BTreeMap::new(),
+                decision: DependencyDecision::Preflight { reuse: false },
+            },
+            manifests: BTreeMap::from([(alias_id, alias.clone())]),
+        })
+    };
+    // These recipes have correct composed digests but invalid immutable
+    // equivalences: splitting the admitted x/z inode or merging in y.
+    recipe.hardlinks = BTreeSet::from([ax.clone()]);
+    assert!(
+        service
+            .dependency_supply(ticket, sender, supply(recipe.clone())?)
+            .is_err()
+    );
+    recipe.hardlinks = BTreeSet::from([ax.clone(), az.clone(), ay]);
+    assert!(
+        service
+            .dependency_supply(ticket, sender, supply(recipe.clone())?)
+            .is_err()
+    );
+    recipe.hardlinks = BTreeSet::from([ax, az]);
+    let valid = supply(recipe)?;
+    service.dependency_supply(ticket, sender, valid)?;
+    assert!(service.inputs_staged(ticket, worker)?);
+    let observed = ObservedPath::new(b"/compiler".to_vec())?;
+    service.dependency_request(
+        ticket,
+        worker,
+        DependencyDemand {
+            sequence: 1,
+            request: DependencyRequest::Runtime(Box::new(RuntimeReceipt {
+                incremental_guard: None,
+                private_mounts: BTreeMap::new(),
+                observations: vec![RuntimeObservation::Executed {
+                    path: observed.clone(),
+                    image: observed.clone(),
+                    chain: vec![observed],
+                    interpreter: None,
+                    opened: 0,
+                    kernel_entries: BTreeMap::new(),
+                }],
+            })),
+        },
+    )?;
+    let removal = DependencySupply {
+        sequence: 1,
+        resolution: DependencyResolution {
+            root: initial.root.clone(),
+            outputs: BTreeMap::new(),
+            decision: DependencyDecision::Retry,
+        },
+        manifests: BTreeMap::new(),
+    };
+    // A competing catalog owner evicts the idle input cache. The pending
+    // action must still be able to validate and retain its original inode
+    // partition, and discard the discovered alias without restaging.
+    let eviction = InputManifest::new(empty_root())?;
+    let eviction_id = eviction.id();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| -> Result<()> {
+        let evictor = scope.spawn(|| -> Result<()> {
+            barrier.wait();
+            for _ in 0..16 {
+                let mut catalog = service
+                    .sessions
+                    .manifests
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("manifest catalog poisoned"))?;
+                catalog.remember(eviction_id, Arc::clone(&eviction), 1, 1);
+            }
+            Ok(())
+        });
+        barrier.wait();
+        service.dependency_supply(ticket, sender, removal)?;
+        evictor
+            .join()
+            .map_err(|_| anyhow::anyhow!("manifest eviction thread panicked"))??;
+        Ok(())
+    })?;
+    assert!(!service.inputs_staged(ticket, worker)?);
+    let session = service.get(ticket)?;
+    let state = NativeSessions::lock(&session)?;
+    let Phase::Pending(action) = &state.phase else {
+        bail!("expected pending refinement");
+    };
+    assert_eq!(action.request.root, initial.root);
+    assert_eq!(action.request.input_trees, BTreeSet::from([base_id]));
+    assert!(!action.inputs.contains_key(&alias_id));
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "exercise one complete scheduler discovery and publication transaction"
