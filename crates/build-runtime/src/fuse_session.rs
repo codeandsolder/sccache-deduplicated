@@ -89,7 +89,7 @@ fn directory_page<'a>(
     Ok(())
 }
 
-pub(crate) fn reply_directory<'a>(
+pub(super) fn reply_directory<'a>(
     mut reply: fuser::ReplyDirectory,
     offset: u64,
     len: usize,
@@ -103,7 +103,7 @@ pub(crate) fn reply_directory<'a>(
     }
 }
 
-pub(crate) fn reply_attr(
+pub(super) fn reply_attr(
     reply: fuser::ReplyAttr,
     ttl: Duration,
     result: Result<fuser::FileAttr, fuser::Errno>,
@@ -114,7 +114,7 @@ pub(crate) fn reply_attr(
     }
 }
 
-pub(crate) fn reply_statx(
+pub(super) fn reply_statx(
     reply: fuser::ReplyStatx,
     ttl: Duration,
     result: Result<fuser::FileAttr, fuser::Errno>,
