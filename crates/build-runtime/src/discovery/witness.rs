@@ -19,6 +19,24 @@ use std::{
 const MAX_PATHS: usize = 2048;
 const MAX_PATH_BYTES: usize = 128 * 1024;
 
+// Capability probes retain small inline records; source translation units
+// use the independently bounded CAS artifact budget.
+#[derive(Debug, Default, Serialize, Deserialize)]
+enum Budget {
+    #[default]
+    Capability,
+    Source,
+}
+
+impl Budget {
+    const fn limits(&self) -> (usize, usize) {
+        match self {
+            Self::Capability => (MAX_PATHS, MAX_PATH_BYTES),
+            Self::Source => (65_536, 16 * 1024 * 1024),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Stamp {
     Present(FileVersion),
@@ -157,6 +175,7 @@ impl WorkingDirectory {
 /// mature inode or absence. Unreconstructible or mutable inputs disqualify it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ProbeWitness {
+    budget: Budget,
     program: Option<OsString>,
     cwd: Option<WorkingDirectory>,
     cwd_sensitive: bool,
@@ -166,6 +185,13 @@ pub struct ProbeWitness {
 }
 
 impl ProbeWitness {
+    pub(super) fn source() -> Self {
+        Self {
+            budget: Budget::Source,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn bind_launch(&mut self, program: &Path, cwd: &Path) {
         if !program.is_absolute() {
             self.invalidate();
@@ -284,7 +310,8 @@ impl ProbeWitness {
         let bytes = self
             .path_bytes
             .saturating_add(path.as_os_str().as_encoded_bytes().len());
-        if self.paths.len() >= MAX_PATHS || bytes > MAX_PATH_BYTES {
+        let (max_paths, max_path_bytes) = self.budget.limits();
+        if self.paths.len() >= max_paths || bytes > max_path_bytes {
             self.invalidate();
             return;
         }
@@ -389,11 +416,12 @@ impl ProbeWitness {
     /// The caller's query deadline or cancellation was reached.
     pub fn validate(&self, control: &crate::QueryControl<'_>) -> anyhow::Result<bool> {
         control.check()?;
+        let (max_paths, max_path_bytes) = self.budget.limits();
         if self.volatile
             || (self.cwd_sensitive && !self.cwd.as_ref().is_some_and(WorkingDirectory::is_current))
             || self.paths.is_empty()
-            || self.paths.len() > MAX_PATHS
-            || self.path_bytes > MAX_PATH_BYTES
+            || self.paths.len() > max_paths
+            || self.path_bytes > max_path_bytes
             || self
                 .paths
                 .keys()
@@ -539,6 +567,24 @@ mod tests {
         }
         assert!(!witness.validate(&control)?);
         assert!(witness.paths.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn source_witness_retains_large_lookup_closure_and_revalidates_absence() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut witness = ProbeWitness::source();
+        for index in 0..=MAX_PATHS {
+            witness.observe(&directory.path().join(index.to_string()));
+        }
+        let control = crate::QueryControl {
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+            output_limit: 0,
+            cancelled: &|| false,
+        };
+        assert!(witness.validate(&control)?);
+        std::fs::write(directory.path().join(MAX_PATHS.to_string()), b"new header")?;
+        assert!(!witness.validate(&control)?);
         Ok(())
     }
 }

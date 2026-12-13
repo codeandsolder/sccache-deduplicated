@@ -3017,7 +3017,11 @@ fn query_observations<'a>(
     mode: DiscoveryMode,
 ) -> Result<Observations<'a>> {
     let probe_witness = mode.witnesses().then(|| {
-        let mut witness = ProbeWitness::default();
+        let mut witness = if mode == DiscoveryMode::NormalizeAndWitness {
+            ProbeWitness::source()
+        } else {
+            ProbeWitness::default()
+        };
         if let Some(cwd) = command.get_current_dir() {
             witness.bind_launch(Path::new(command.get_program()), cwd);
             if mode == DiscoveryMode::NormalizeAndWitness {
