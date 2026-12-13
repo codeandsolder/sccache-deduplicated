@@ -486,26 +486,6 @@ impl ProbeMemo {
         self.hits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Reuse a positive qualification only within the same scoped memo.
-    /// The caller validates the exact immutable input and physical witness
-    /// on both sides of the actual qualification.
-    pub(super) fn qualify_projection<T>(
-        &self,
-        key: [u8; 32],
-        work: impl FnOnce(bool) -> Result<(T, bool)>,
-    ) -> Result<T> {
-        self.transact(ProbeKey(key), |candidate| {
-            let present = candidate == Some(&[1]);
-            let (result, retain) = work(present)?;
-            let update = match (present, retain) {
-                (true, true) => Update::Keep,
-                (false, true) => Update::Publish(vec![1]),
-                (_, false) => Update::Discard,
-            };
-            Ok((result, update))
-        })
-    }
-
     fn transact<T>(
         &self,
         key: ProbeKey,
@@ -581,6 +561,71 @@ impl ProbeMemo {
                 }
             };
             Ok((result, update))
+        })
+    }
+
+    /// Retain a typed, already identified compiler fact. Small values use
+    /// inline metadata, large values use the same scoped CAS as observations.
+    /// The caller supplies the complete input identity; no second compiler
+    /// run or filesystem witness is needed.
+    pub(super) fn memo_value<T: Serialize + serde::de::DeserializeOwned>(
+        &self,
+        key: [u8; 32],
+        compute: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.transact(ProbeKey(key), |previous| {
+            match previous.and_then(|bytes| crate::ipc::decode::<Option<T>>(bytes).ok()) {
+                Some(Some(value)) => {
+                    #[cfg(test)]
+                    self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok((value, Update::Keep));
+                }
+                Some(None) => {
+                    return self.artifact(key, |offer| {
+                        let available = matches!(&offer, Offer::Retained(_));
+                        if let Offer::Retained(Some(artifact)) = offer
+                            && let Ok(value) =
+                                artifact.decode::<T>(&mut super::preparation::checkpoint)
+                        {
+                            #[cfg(test)]
+                            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(((value, Update::Keep), ArtifactUpdate::Keep));
+                        }
+                        let value = compute()?;
+                        let publication = if available {
+                            probe_artifact::encode(&value)
+                                .map_or(ArtifactUpdate::Discard, ArtifactUpdate::Publish)
+                        } else {
+                            ArtifactUpdate::Discard
+                        };
+                        Ok(((value, Update::Keep), publication))
+                    });
+                }
+                None => {}
+            }
+            let value = compute()?;
+            let inline = sccache_binary_codec::encoding()
+                .with_limit(MAX_ENTRY_BYTES as u64)
+                .encoded_size(&Some(&value))
+                .ok()
+                .and_then(|_| crate::ipc::encode(&Some(&value)).ok());
+            let update = match inline {
+                Some(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::Publish(bytes),
+                _ => self.artifact(key, |offer| {
+                    let update = if matches!(offer, Offer::Unavailable) {
+                        (Update::Discard, ArtifactUpdate::Discard)
+                    } else if let Ok(file) = probe_artifact::encode(&value) {
+                        (
+                            Update::Publish(crate::ipc::encode(&None::<T>)?),
+                            ArtifactUpdate::Publish(file),
+                        )
+                    } else {
+                        (Update::Discard, ArtifactUpdate::Discard)
+                    };
+                    Ok(update)
+                })?,
+            };
+            Ok((value, update))
         })
     }
 

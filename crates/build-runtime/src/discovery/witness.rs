@@ -267,11 +267,6 @@ impl ProbeWitness {
         self.validate(control)
     }
 
-    /// Absolute spellings retained by the physical lookup witness.
-    pub fn observed_paths(&self) -> impl Iterator<Item = &Path> {
-        self.paths.keys().map(Path::new)
-    }
-
     /// True if the inode is already part of the observed input closure.
     /// A replayed output must never truncate an alias of any such input.
     #[must_use = "output aliases cannot be replayed as independent files"]

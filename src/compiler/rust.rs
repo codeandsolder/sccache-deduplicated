@@ -861,6 +861,7 @@ async fn get_compiler_outputs<T>(
     arguments: Vec<OsString>,
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
+    identity: Option<ContentId>,
 ) -> Result<Vec<String>>
 where
     T: Clone + CommandCreatorSync,
@@ -874,7 +875,12 @@ where
         environment: env_vars,
         pool: &tokio::runtime::Handle::current(),
     }
-    .run_rust(creator, &arguments, stdin, Reuse::CaptureOnly)
+    .run_rust(
+        creator,
+        &arguments,
+        stdin,
+        identity.map_or(Reuse::CaptureOnly, Reuse::Immutable),
+    )
     .await?;
 
     let outstr = String::from_utf8(outputs.stdout).context("Error parsing rustc output")?;
@@ -4538,41 +4544,56 @@ where
         // Reuse the initial link-aware dep-info targets when available. Other
         // output contracts still require their own compiler query in the original
         // namespace, before selecting a canonical input layout.
-        let outputs = async {
-            if link_names.is_some() {
-                return Ok(None);
-            }
-            if self.parsed_args.exact_outputs {
-                let query_env = compiler_query_environment(&env_vars, unstable_options);
-                return outputs::discover(
-                    &self.parsed_args,
-                    self.stdin.as_deref(),
+        let discover_outputs = |identity: Option<[u8; 32]>| {
+            let parsed = &self.parsed_args;
+            let stdin = self.stdin.as_deref();
+            let executable = &self.executable;
+            let cwd = &cwd;
+            let env_vars = &env_vars;
+            let arguments = &prepass_os_string_arguments;
+            async move {
+                if link_names.is_some() {
+                    return Ok(None);
+                }
+                if parsed.exact_outputs {
+                    let query_env = compiler_query_environment(env_vars, unstable_options);
+                    return outputs::discover(
+                        parsed, stdin, creator, executable, cwd, &query_env, identity,
+                    )
+                    .await
+                    .map(Some);
+                }
+                if let Some(metadata) = &parsed.metadata_only_output {
+                    return Ok(Some(vec![metadata.clone()]));
+                }
+                let arguments = arguments
+                    .iter()
+                    .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
+                    .cloned()
+                    .collect();
+                get_compiler_outputs(
+                    stdin,
                     creator,
-                    &self.executable,
-                    &cwd,
-                    &query_env,
+                    executable,
+                    arguments,
+                    cwd,
+                    env_vars,
+                    identity.map(ContentId),
                 )
                 .await
-                .map(Some);
+                .map(Some)
             }
-            if let Some(metadata) = &self.parsed_args.metadata_only_output {
-                return Ok(Some(vec![metadata.clone()]));
+        };
+
+        // Foreign actions already have a source dependency pass. Reuse its
+        // actual content identities instead of independently witnessing a
+        // second output-discovery query on every hit.
+        let outputs = async {
+            if native_discovery {
+                Ok(None)
+            } else {
+                discover_outputs(None).await
             }
-            let arguments = prepass_os_string_arguments
-                .iter()
-                .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
-                .cloned()
-                .collect();
-            get_compiler_outputs(
-                self.stdin.as_deref(),
-                creator,
-                &self.executable,
-                arguments,
-                &cwd,
-                &env_vars,
-            )
-            .await
-            .map(Some)
         };
 
         // Perform all hashing operations on the files.
@@ -4600,6 +4621,38 @@ where
             target_json_hash,
             outputs
         )?;
+        let outputs = if native_discovery
+            && linked_outputs.is_none()
+            && link_names.is_none()
+            && (self.parsed_args.exact_outputs || self.parsed_args.metadata_only_output.is_none())
+        {
+            // Include the complete discovered source/extern/target closure
+            // and the original effective invocation. Output paths are the
+            // caller's real destinations, never the temporary query roots.
+            let identity = sccache_binary_codec::encoding().digest(
+                b"sccache rust output contract v1",
+                &(
+                    compiler_identity,
+                    &cwd,
+                    &prepass_os_string_arguments,
+                    self.parsed_args
+                        .arguments
+                        .iter()
+                        .flat_map(Argument::iter_os_strings)
+                        .collect::<Vec<_>>(),
+                    &env_vars,
+                    self.stdin.as_deref().map(ContentId::of),
+                    (&source_files, &source_hashes),
+                    (&abs_externs, &extern_hashes),
+                    (&target_json_files, &target_json_hash),
+                ),
+            )?;
+            discover_outputs(Some(identity)).await?
+        } else if native_discovery && linked_outputs.is_none() {
+            discover_outputs(None).await?
+        } else {
+            outputs
+        };
         let mut outputs = linked_outputs
             .or(outputs)
             .context("missing rustc output names")?;
@@ -9349,6 +9402,7 @@ LLVM version: 15.0.2
             ovec!("a", "b"),
             "cwd".as_ref(),
             &[],
+            None,
         )
         .wait()
         .unwrap();
@@ -9366,7 +9420,8 @@ LLVM version: 15.0.2
                 "rustc".as_ref(),
                 ovec!("a", "b"),
                 "cwd".as_ref(),
-                &[]
+                &[],
+                None
             )
             .wait()
             .is_err()

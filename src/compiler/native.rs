@@ -225,30 +225,6 @@ impl NativePreparation {
         Ok(digests)
     }
 
-    /// Candidate tree identities stay isolated until the complete proof
-    /// has been checked. Failed proof validation cannot seed live preparation.
-    #[cfg(all(
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(super) fn isolated_observations(&self) -> Self {
-        Self {
-            observed: Arc::default(),
-            ..self.clone()
-        }
-    }
-
-    #[cfg(all(
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(super) fn restore_tree_evidence(
-        &self,
-        evidence: &crate::build_runtime::FileDigestEvidence,
-    ) -> Result<()> {
-        self.observed.restore_tree_evidence(evidence)
-    }
-
     pub(super) fn managed_environment(
         &self,
     ) -> Result<Option<Arc<crate::server::shared::installations::ManagedEnvironment>>> {
@@ -1703,7 +1679,6 @@ fn prepare_toolchain(
         preprocessed_c,
         additional_code,
         source_driver,
-        verified_tree,
         mut installed,
     } = packager.discover(opaque, command, native)?;
     if let Some(search) = package.search {
@@ -1728,12 +1703,6 @@ fn prepare_toolchain(
     };
     for tree in &installed {
         tree.validate_installation_overlap(&prepared)?;
-    }
-    if let Some(verified) = verified_tree {
-        ensure!(
-            installed.is_empty() && prepared.id() == verified,
-            "compiler toolchain changed after projection qualification"
-        );
     }
     let environment = native
         .map(NativePreparation::managed_environment)
@@ -3186,10 +3155,12 @@ impl CompilerPlan {
             link_metadata,
             link_archives,
             source_prefix_maps,
-            verified_tree,
             compiler_projected_dirs,
         } = inputs;
-        let inputs = prepare_verified_inputs(mapped, native, verified_tree)?;
+        let inputs = match native {
+            Some(native) => native.prepare_mapping(mapped)?,
+            None => mapped.prepare()?,
+        };
         let toolchain = prepare_toolchain(
             toolchain,
             toolchain_digests,
@@ -3337,25 +3308,6 @@ fn prepare_execution_layout(
         None
     };
     Ok((inputs, root, runtime_namespace))
-}
-
-fn prepare_verified_inputs(
-    mapped: MappedTree,
-    native: Option<&NativePreparation>,
-    verified_tree: Option<crate::build_runtime::TreeId>,
-) -> Result<PreparedTree> {
-    let inputs = if let Some(native) = native {
-        native.prepare_mapping(mapped)?
-    } else {
-        mapped.prepare()?
-    };
-    if let Some(verified) = verified_tree {
-        ensure!(
-            inputs.id() == verified,
-            "projected source inputs changed after compiler verification"
-        );
-    }
-    Ok(inputs)
 }
 
 fn capture_coordinates(

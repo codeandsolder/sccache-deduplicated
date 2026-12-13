@@ -2124,7 +2124,7 @@ fn trace_config(
 
 struct TraceCollector {
     endpoint: String,
-    receiver: std::sync::mpsc::Receiver<opentelemetry_proto::tonic::trace::v1::Span>,
+    receiver: std::sync::mpsc::Receiver<Vec<opentelemetry_proto::tonic::trace::v1::Span>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -2147,6 +2147,7 @@ impl TraceCollector {
                     let Ok(request) = ExportTraceServiceRequest::decode(body) else {
                         return http::StatusCode::BAD_REQUEST;
                     };
+                    let mut spans = Vec::new();
                     for resource in request.resource_spans {
                         let revision = resource.resource.as_ref().and_then(|resource| {
                             resource.attributes.iter().find(|attr| attr.key == "service.version")
@@ -2159,11 +2160,13 @@ impl TraceCollector {
                         if revision != Some(sccache::BUILD_REVISION) {
                             return http::StatusCode::BAD_REQUEST;
                         }
-                        for span in resource.scope_spans.into_iter().flat_map(|scope| scope.spans) {
-                        if sender.send(span).is_err() {
-                            return http::StatusCode::SERVICE_UNAVAILABLE;
-                        }
-                        }
+                        spans.extend(resource.scope_spans.into_iter().flat_map(|scope| scope.spans));
+                    }
+                    // A complete compilation submission is exported together.
+                    // Do not expose its root while its child spans are still
+                    // in the same HTTP request.
+                    if sender.send(spans).is_err() {
+                        return http::StatusCode::SERVICE_UNAVAILABLE;
                     }
                     http::StatusCode::OK
                 }
@@ -2200,7 +2203,7 @@ impl TraceCollector {
         let start = Instant::now();
         let mut spans = Vec::new();
         while !ready(&spans) {
-            spans.push(
+            spans.extend(
                 self.receiver
                     .recv_timeout(Duration::from_secs(20).saturating_sub(start.elapsed()))
                     .with_context(|| {
@@ -2706,6 +2709,10 @@ fn shared_source_proof_traces(
             .filter(|span| span.trace_id == root.trace_id && is_c_preprocessing_launch(span))
             .map(|span| span.name.as_str())
             .collect::<Vec<_>>();
+        assert!(
+            !launch_names.contains(&"c_preprocessor_projected"),
+            "source projection must not launch another frontend"
+        );
         let launches = launch_names.len();
         let outcome = trace_attribute(root, "sccache.outcome");
         eprintln!(
@@ -2805,7 +2812,7 @@ fn process_cpu_ticks(pid: u32, children_only: bool) -> Result<u64> {
 
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
-fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
+fn native_c_preprocessing_memo_avoids_redundant_frontends() -> Result<()> {
     let temp = tempfile::Builder::new()
         .prefix("native-c-source-proof-")
         .tempdir_in("/tmp")?;
@@ -3024,7 +3031,10 @@ impl CSourceProofFixture {
         let run = || run_with(&[], "1700000000", None);
         let (cold, cold_trace, object, dependencies, diagnostics, _) = run()?;
         assert_eq!(cold.last().context("missing cold action")?.1, "worker");
-        assert!(cold_trace.1 > 0, "{name}: cold action did not preprocess");
+        assert_eq!(
+            cold_trace.1, 1,
+            "{name}: cold ordinary C action must preprocess exactly once"
+        );
         // Force actual dependency replay rather than accept an old depfile.
         fs::write(cwd.join("out/probe.d"), b"not the compiler's dependencies")?;
         let (
@@ -3168,7 +3178,21 @@ fn verify_caller_owned_proof_variants(
                     && trace_attribute(root, "sccache.outcome").as_deref() == Some("failed")
             })
         })?;
-        assert_eq!(traces.iter().any(is_c_preprocessing_launch), attempt == 0);
+        let root = traces
+            .iter()
+            .find(|root| {
+                root.name == "compile"
+                    && root.parent_span_id.is_empty()
+                    && trace_attribute(root, "sccache.outcome").as_deref() == Some("failed")
+            })
+            .context("missing failed compilation trace")?;
+        assert_eq!(
+            traces
+                .iter()
+                .any(|span| span.trace_id == root.trace_id && is_c_preprocessing_launch(span)),
+            attempt == 0,
+            "failed preprocessing launch count"
+        );
         if let Some(previous) = failure.replace((output.status, output.stderr.clone())) {
             assert_eq!(previous, (output.status, output.stderr));
         }
@@ -3180,6 +3204,14 @@ fn verify_caller_owned_proof_variants(
         "newly available header was not found: {}",
         String::from_utf8_lossy(&recovered.stderr)
     );
+    let reports = action_reports(&recovered)?;
+    let trace = c_preparation_trace(collector)?;
+    assert_eq!(trace.0, "worker");
+    assert!(
+        trace.1 > 0,
+        "new header did not invalidate the failed observation"
+    );
+    assert!(reports.iter().any(|(_, origin)| origin == "worker"));
     Ok(())
 }
 
@@ -6862,6 +6894,72 @@ fn native_staged_source_provenance() -> Result<()> {
             native_clang_effective_source_targets,
         ),
     ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_c_projection_preserves_absolute_source_lookup() -> Result<()> {
+    direct_compiler_stages(&[("absolute source lookup", native_c_absolute_lookup_contract)])
+}
+
+fn native_c_absolute_lookup_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    use object::{Object as _, ObjectSymbol as _};
+    let root = fixture.cwd.join("absolute-lookup");
+    fs::create_dir(&root)?;
+    let header = root.join("literal.h");
+    let header_name = header.to_str().context("header path")?;
+    fs::write(
+        root.join("probe.c"),
+        format!(
+            "#if __has_include(\"{header_name}\")\n#include \"{header_name}\"\nint literal_present(void) {{ return VALUE; }}\n#else\nint literal_absent(void) {{ return 0; }}\n#endif\n"
+        ),
+    )?;
+    for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
+        let run = || {
+            fixture.run_configured(
+                Path::new(compiler),
+                &["-O2", "-g", "-c", "probe.c", "-o", "probe.o"],
+                None,
+                |command| {
+                    command.current_dir(&root);
+                },
+            )
+        };
+        for present in [true, false, true] {
+            if present {
+                fs::write(&header, "#define VALUE 9831\n")?;
+            } else {
+                fs::remove_file(&header)?;
+            }
+            let expected = if present {
+                "literal_present"
+            } else {
+                "literal_absent"
+            };
+            let unexpected = if present {
+                "literal_absent"
+            } else {
+                "literal_present"
+            };
+            let first = run()?;
+            let (key, _) = action_report(&first)?;
+            let bytes = fs::read(root.join("probe.o"))?;
+            let file = object::File::parse(bytes.as_slice())?;
+            assert!(
+                file.symbols()
+                    .any(|s| s.name().is_ok_and(|n| n == expected))
+            );
+            assert!(
+                !file
+                    .symbols()
+                    .any(|s| s.name().is_ok_and(|n| n == unexpected))
+            );
+            fs::remove_file(root.join("probe.o"))?;
+            fixture.verify_action(&run()?, (&key, "hit"))?;
+            assert_eq!(fs::read(root.join("probe.o"))?, bytes);
+        }
+    }
+    Ok(())
 }
 
 #[test]

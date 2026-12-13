@@ -372,7 +372,6 @@ impl Compilation for LinkCompilation {
             tools,
             inputs,
             links,
-            coordinate_replay,
             ..
         } = *self;
         let stage = if links {
@@ -380,12 +379,7 @@ impl Compilation for LinkCompilation {
         } else {
             DirectDriverStage::Compile
         };
-        Ok(NativePackaging::direct_driver(
-            inputs,
-            tools,
-            stage,
-            coordinate_replay.and_then(|replay| replay.verified),
-        ))
+        Ok(NativePackaging::direct_driver(inputs, tools, stage))
     }
     fn outputs(&self) -> Box<dyn Iterator<Item = FileObjectSource> + '_> {
         Box::new(self.outputs.iter().cloned())
