@@ -454,6 +454,23 @@ result_catalog_bytes = 536870912
 
 ```
 
+The scheduler's `max_sessions` bounds each of four independent ticket pools:
+admission reservations, admitted actions (including cache hits), required input
+delivery, and advisory incremental delivery (including discovery). Each assigned
+action may own one required and one advisory delivery at a time; required trees
+are staged serially, and opening the next retires the previous ticket even if
+its asynchronous close was lost. Finishing staging retires the required ticket;
+failure, cancellation, expiry, worker loss, or result publication retires both.
+Advisory saturation is a cold compile, not a required input staging failure.
+The worker reserves its authenticated delivery capability through the reliable
+reservation service before opening metadata. Repeated metadata opens replay
+the same ticket and selected seed (including an absent seed); abandoned
+reservation replies roll back unclaimed tickets. The worker's cleanup guard
+owns the known child throughout transfer. Parent retirement releases both
+delivery slots without invalidating independently acquired local CAS leases.
+The total registered ticket bound is four times `max_sessions`; separate ingress
+and metadata budgets remain in force.
+
 The scheduler's `result_catalog_bytes` bounds persistent receipt metadata
 (default 512 MiB). It is independent of `max_metadata_bytes`, which bounds
 RPC metadata and the session manifest cache. Increasing catalog retention

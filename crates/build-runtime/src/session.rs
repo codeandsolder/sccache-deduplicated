@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::remote_ingress::RemoteInputOffer;
+use crate::remote_ingress::{PackageCatalogQuery, RemoteInputOffer};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -17,8 +17,8 @@ use crate::{
     wire::{
         ActionRequest, ArchiveSelection, ClientDeliveryObservation, DeliverySelection, InputDemand,
         InputPoll, MAX_PACKAGE_OWNER_ASSOCIATIONS, MAX_PACKAGE_PINS, NativeAdmission, NativeStatus,
-        PackageDiscovery, Publisher, RecomputeConstraint, RecomputeWitness, ScheduleReply, Ticket,
-        TreeRead, WorkerAllocation,
+        PackageDiscovery, Publisher, RecomputeConstraint, RecomputeQuote, RecomputeWitness,
+        ScheduleReply, Ticket, TreeDeliveryTarget, TreeRead, WorkerAllocation,
     },
 };
 
@@ -47,6 +47,7 @@ pub struct AdmissionDecision {
     reply: NativeAdmission,
     reason: AdmissionReason,
     owner: Option<AdmissionOwnerEvidence>,
+    negotiation_elapsed: Option<Duration>,
 }
 
 impl AdmissionDecision {
@@ -63,6 +64,12 @@ impl AdmissionDecision {
     #[must_use = "Identifies the actual owner or explains unsuccessful discovery"]
     pub const fn owner(&self) -> Option<AdmissionOwnerEvidence> {
         self.owner
+    }
+
+    /// Elapsed time since the first missing-input reply, on a continuation.
+    #[must_use = "Observes manifest negotiation latency"]
+    pub const fn negotiation_elapsed(&self) -> Option<Duration> {
+        self.negotiation_elapsed
     }
 
     #[must_use = "Contains the admission reply for the requester"]
@@ -82,14 +89,24 @@ impl AdmissionDecision {
 /// the hit, so quote its complete selected fraction rather than only misses.
 pub struct PreparedRecompute {
     pub witness: RecomputeWitness,
-    pub blobs: BTreeMap<ContentId, u64>,
-    pub trees: Vec<Arc<BTreeMap<ContentId, u64>>>,
+    pub placement: Arc<PlacementInputs>,
     pub remote_fraction: u64,
     inputs: ResolvedInputs,
+    request: ActionRequest,
+    selection: DeliverySelection,
+    ticket: Ticket,
+    requester: crate::PeerId,
+}
+
+struct StoredRecomputeQuote {
+    token: Ticket,
+    quote: RecomputeQuote,
+    expires: Instant,
+    prepared: Box<PreparedRecompute>,
 }
 
 pub enum RecomputePreparation {
-    Ready(PreparedRecompute),
+    Ready(Box<PreparedRecompute>),
     MissingInputs { trees: BTreeSet<TreeId> },
     Unavailable,
 }
@@ -98,6 +115,9 @@ pub enum RecomputePreparation {
 #[derive(Debug, Clone, Copy)]
 pub struct SessionLimits {
     pub idle_timeout: Duration,
+    /// Independent limit for each admission, active-action, required delivery,
+    /// and advisory delivery pool. Each action can own at most one live
+    /// delivery of each class.
     pub max_sessions: usize,
     pub max_result_bytes: u64,
     pub max_result_blobs: usize,
@@ -154,17 +174,52 @@ type TreeBlobClosure = Arc<BTreeMap<ContentId, u64>>;
 
 type InputManifest = VerifiedOwnerManifest<TreeManifest>;
 
-struct PlacementInputs {
-    blobs: BTreeMap<ContentId, u64>,
-    trees: Vec<TreeBlobClosure>,
+#[cfg(test)]
+#[derive(Default)]
+struct InputPreparationCounts {
+    root_compositions: std::sync::atomic::AtomicUsize,
+    root_identities: std::sync::atomic::AtomicUsize,
+    placement_closures: std::sync::atomic::AtomicUsize,
+    placement_entries: std::sync::atomic::AtomicUsize,
+}
+
+/// Immutable placement metadata for exactly one verified input tree set.
+///
+/// A scheduling attempt borrows this preparation; worker availability,
+/// package coverage and forecasts are deliberately not part of it.
+pub struct PlacementInputs {
+    blobs: Arc<BTreeMap<ContentId, u64>>,
+    trees: Arc<[TreeBlobClosure]>,
+    query: Arc<PackageCatalogQuery>,
 }
 
 impl PlacementInputs {
-    fn prepare(inputs: &ResolvedInputs) -> Result<Self> {
+    #[must_use = "the verified union is shared by placement attempts"]
+    pub const fn blobs(&self) -> &Arc<BTreeMap<ContentId, u64>> {
+        &self.blobs
+    }
+
+    #[must_use = "the verified tree closures are shared by placement attempts"]
+    pub const fn trees(&self) -> &Arc<[TreeBlobClosure]> {
+        &self.trees
+    }
+
+    fn prepare(
+        inputs: &ResolvedInputs,
+        #[cfg(test)] counts: &InputPreparationCounts,
+    ) -> Result<Self> {
+        #[cfg(test)]
+        counts
+            .placement_closures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut blobs = BTreeMap::new();
         let mut trees = Vec::with_capacity(inputs.len());
         for tree in inputs.values() {
             for (&id, &size) in tree.blobs() {
+                #[cfg(test)]
+                counts
+                    .placement_entries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 ensure!(
                     blobs
                         .insert(id, size)
@@ -174,8 +229,43 @@ impl PlacementInputs {
             }
             trees.push(tree.shared_blobs());
         }
-        Ok(Self { blobs, trees })
+        let query = Arc::new(PackageCatalogQuery::new(
+            blobs
+                .iter()
+                .map(|(&id, &size)| BlobRef { id, size })
+                .collect(),
+        ));
+        Ok(Self {
+            blobs: Arc::new(blobs),
+            trees: trees.into(),
+            query,
+        })
     }
+}
+
+fn input_manifest_bytes(input: &InputManifest) -> Result<usize> {
+    let manifest = input.manifest();
+    let blobs = input.blobs();
+    let serialized = usize::try_from(sccache_binary_codec::encoding().encoded_size(manifest)?)?;
+    let bytes = serialized
+        .saturating_add(size_of::<InputManifest>())
+        .saturating_add(size_of::<TreeManifest>())
+        .saturating_add(size_of::<BTreeMap<ContentId, u64>>())
+        .saturating_add(6 * size_of::<usize>())
+        .saturating_add(
+            manifest
+                .entries
+                .len()
+                .saturating_mul(size_of::<(crate::TreePath, crate::TreeEntry)>())
+                .saturating_mul(2),
+        )
+        .saturating_add(
+            blobs
+                .len()
+                .saturating_mul(size_of::<(ContentId, u64)>())
+                .saturating_mul(2),
+        );
+    Ok(bytes)
 }
 
 struct CachedManifest {
@@ -247,7 +337,7 @@ struct PendingAction {
     request: ActionRequest,
     permit: OwnerCompilePermit,
     inputs: ResolvedInputs,
-    prepared_placement: Option<PlacementInputs>,
+    prepared_placement: Option<Arc<PlacementInputs>>,
     inputs_staged: bool,
     demands: BTreeMap<ContentId, (TreeId, Arc<Backfill>)>,
     unavailable: BTreeSet<(TreeId, ContentId)>,
@@ -386,6 +476,7 @@ enum InputSelection {
 enum Ready {
     Result(Arc<RemoteResult>),
     Tree(Box<TreeDelivery>),
+    TreeAbsent,
 }
 
 impl Ready {
@@ -399,7 +490,8 @@ impl Ready {
 }
 
 enum Phase {
-    Admitting(Option<tokio::sync::oneshot::Sender<()>>),
+    Admitting(admission::AdmissionState),
+    TreeOpening(Option<tokio::sync::oneshot::Sender<()>>),
     Pending(Box<PendingAction>),
     Publishing(Option<ResultManifest>),
     Ready(Ready),
@@ -453,14 +545,58 @@ pub struct DeliveryReceipt {
     pub observation: ClientDeliveryObservation,
 }
 
+#[derive(Clone, Copy)]
+struct TreeReservation {
+    action: Ticket,
+    target: TreeDeliveryTarget,
+}
+
+#[derive(Default)]
+struct DeliveryTickets {
+    required: Option<Ticket>,
+    advisory: Option<Ticket>,
+}
+
+impl DeliveryTickets {
+    const fn slot(&mut self, target: TreeDeliveryTarget) -> &mut Option<Ticket> {
+        match target {
+            TreeDeliveryTarget::Required(_) => &mut self.required,
+            TreeDeliveryTarget::Incremental => &mut self.advisory,
+        }
+    }
+
+    fn take(&mut self) -> impl Iterator<Item = Ticket> + use<> {
+        [self.required.take(), self.advisory.take()]
+            .into_iter()
+            .flatten()
+    }
+}
+
+/// Exclusive optional discovery claim. Cancellation resets only this attempt;
+/// retiring the reservation changes the phase and drops its cancellation sender.
+struct TreeOpenClaim(SharedSession);
+
+impl Drop for TreeOpenClaim {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.lock()
+            && let Phase::TreeOpening(attempt) = &mut state.phase
+        {
+            attempt.take();
+        }
+    }
+}
+
 struct Session {
+    tree_reservation: Option<TreeReservation>,
+    deliveries: DeliveryTickets,
     /// A hit ticket is bound to the exact admitted action, never an arbitrary spec.
     hit_action: Option<ActionKey>,
     capacity: Option<OwnedSemaphorePermit>,
     admission_owner: Option<crate::PeerId>,
-    admission_claimed: bool,
+    claimed: bool,
     admission_wait: Option<crate::FlightObservation>,
     recompute_identity: Option<ContentId>,
+    recompute_quote: Option<Box<StoredRecomputeQuote>>,
     replica_offered: bool,
     worker_lost: bool,
     allocating: Option<Arc<AllocationIntent>>,
@@ -501,6 +637,40 @@ struct AllocationClaim {
     intent: Arc<AllocationIntent>,
 }
 
+impl AllocationClaim {
+    fn prepare_placement(
+        &self,
+        inputs: &ResolvedInputs,
+        prepared: Option<Arc<PlacementInputs>>,
+        #[cfg(test)] counts: &InputPreparationCounts,
+    ) -> Result<Arc<PlacementInputs>> {
+        if let Some(placement) = prepared {
+            return Ok(placement);
+        }
+        let placement = Arc::new(PlacementInputs::prepare(
+            inputs,
+            #[cfg(test)]
+            counts,
+        )?);
+        // Publish even when the HTTP caller has cancelled the blocking
+        // preparation future. Our claim excludes another preparation.
+        let mut state = NativeSessions::lock(&self.session)?;
+        ensure!(
+            state
+                .allocating
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.intent)),
+            NativeLeaseRejected::Expired
+        );
+        let Phase::Pending(action) = &mut state.phase else {
+            return Err(NativeLeaseRejected::Expired.into());
+        };
+        action.prepared_placement = Some(Arc::clone(&placement));
+        drop(state);
+        Ok(placement)
+    }
+}
+
 impl Drop for AllocationClaim {
     fn drop(&mut self) {
         if let Ok(mut state) = self.session.lock()
@@ -526,8 +696,7 @@ pub enum SchedulePreparation {
 pub struct ScheduleReservation {
     recompute: Option<RecomputeConstraint>,
     claim: AllocationClaim,
-    blobs: BTreeMap<ContentId, u64>,
-    trees: Vec<TreeBlobClosure>,
+    placement: Arc<PlacementInputs>,
     allocation_started: Instant,
     idle_timeout: Duration,
 }
@@ -540,14 +709,11 @@ impl ScheduleReservation {
         self.recompute
     }
 
-    /// Move the exact union into worker transport and share the immutable
-    /// per-tree closures with the scheduler's placement state.
+    /// Share the verified union, per-tree closures and package query across
+    /// allocation attempts without transferring ownership out of the action.
     #[must_use = "placement must use the admitted input closure"]
-    pub fn placement_inputs(&mut self) -> (BTreeMap<ContentId, u64>, Vec<TreeBlobClosure>) {
-        (
-            std::mem::take(&mut self.blobs),
-            std::mem::take(&mut self.trees),
-        )
+    pub const fn placement_inputs(&self) -> &Arc<PlacementInputs> {
+        &self.placement
     }
 
     /// Install the delegated publisher after the worker acknowledges.
@@ -582,6 +748,11 @@ impl ScheduleReservation {
                 peer: allocation.peer,
                 job: allocation.job,
             };
+            // Successful assignment ends the preparation's useful lifetime:
+            // all later schedule calls replay the allocation without placement.
+            if let Phase::Pending(action) = &mut state.phase {
+                action.prepared_placement = None;
+            }
         }
         state.allocating = None;
         state.expires = Instant::now() + self.idle_timeout;
@@ -619,11 +790,16 @@ pub struct NativeSessions {
     limits: SessionLimits,
     sessions: Mutex<HashMap<Ticket, SharedSession>>,
     admission_slots: Arc<Semaphore>,
+    negotiation_bytes: Arc<std::sync::atomic::AtomicUsize>,
     session_slots: Arc<Semaphore>,
+    required_delivery_slots: Arc<Semaphore>,
+    advisory_delivery_slots: Arc<Semaphore>,
     retained: retention::RetentionGroups,
     backfills: Mutex<HashMap<(crate::PeerId, ContentId), Weak<Backfill>>>,
     manifests: Mutex<ManifestCatalog>,
     live_traces: live::LiveTraces,
+    #[cfg(test)]
+    preparation_counts: InputPreparationCounts,
 }
 
 /// A definitive lease rejection, distinct from a busy or unavailable service.
@@ -749,11 +925,16 @@ impl NativeSessions {
             limits,
             sessions: Mutex::new(HashMap::new()),
             admission_slots: Arc::new(Semaphore::new(limits.max_sessions)),
+            negotiation_bytes: Arc::default(),
             session_slots: Arc::new(Semaphore::new(limits.max_sessions)),
+            required_delivery_slots: Arc::new(Semaphore::new(limits.max_sessions)),
+            advisory_delivery_slots: Arc::new(Semaphore::new(limits.max_sessions)),
             retained: retention::RetentionGroups::default(),
             backfills: Mutex::new(HashMap::new()),
             manifests: Mutex::new(ManifestCatalog::default()),
             live_traces: live::LiveTraces::default(),
+            #[cfg(test)]
+            preparation_counts: InputPreparationCounts::default(),
         })
     }
 
@@ -852,10 +1033,23 @@ impl NativeSessions {
         hit_action: Option<ActionKey>,
         admission_owner: Option<crate::PeerId>,
     ) -> Result<Ticket> {
-        let slots = if admission_owner.is_some() {
-            &self.admission_slots
-        } else {
-            &self.session_slots
+        self.register_session(kind, publisher, phase, hit_action, admission_owner, None)
+    }
+
+    fn register_session(
+        &self,
+        kind: Kind,
+        publisher: Publisher,
+        phase: Phase,
+        hit_action: Option<ActionKey>,
+        admission_owner: Option<crate::PeerId>,
+        tree_reservation: Option<TreeReservation>,
+    ) -> Result<Ticket> {
+        let slots = match tree_reservation.map(|reservation| reservation.target) {
+            Some(TreeDeliveryTarget::Required(_)) => &self.required_delivery_slots,
+            Some(TreeDeliveryTarget::Incremental) => &self.advisory_delivery_slots,
+            None if admission_owner.is_some() => &self.admission_slots,
+            None => &self.session_slots,
         };
         let capacity = Arc::clone(slots)
             .try_acquire_owned()
@@ -870,12 +1064,15 @@ impl NativeSessions {
         sessions.insert(
             ticket,
             Arc::new(Mutex::new(Session {
+                tree_reservation,
+                deliveries: DeliveryTickets::default(),
                 hit_action,
                 capacity: Some(capacity),
                 admission_owner,
-                admission_claimed: false,
+                claimed: false,
                 admission_wait: None,
                 recompute_identity: None,
+                recompute_quote: None,
                 replica_offered: false,
                 worker_lost: false,
                 allocating: None,
@@ -908,8 +1105,10 @@ impl NativeSessions {
         {
             return Err(NativeLeaseRejected::Expired.into());
         }
-        session.expires = self.deadline();
-        session.admission_claimed = true;
+        if !matches!(&session.phase, Phase::Admitting(admission) if admission.negotiating()) {
+            session.expires = self.deadline();
+        }
+        session.claimed = true;
         Ok(())
     }
 
@@ -955,32 +1154,6 @@ impl NativeSessions {
         }
     }
 
-    fn register_tree_delivery(
-        &self,
-        action: Ticket,
-        reader: Publisher,
-        origin: crate::PeerId,
-        input: Arc<InputManifest>,
-        incremental: Option<RemoteTree>,
-    ) -> Result<TreeRead> {
-        let manifest = input.shared_manifest();
-        let ticket = self.register(
-            Kind::Tree,
-            reader,
-            Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
-                incremental,
-                action,
-                origin,
-                input,
-                packages: BTreeMap::new(),
-                package_offers: BTreeMap::new(),
-            }))),
-            None,
-            None,
-        )?;
-        Ok(TreeRead { ticket, manifest })
-    }
-
     fn authorize_reader(&self, session: &mut Session, reader: Publisher) -> Result<()> {
         let expected = match session.kind {
             Kind::Action => Publisher::Client,
@@ -998,6 +1171,7 @@ impl NativeSessions {
     /// Returns an error if the session map is poisoned.
     pub fn reap(&self) -> Result<usize> {
         let now = Instant::now();
+        let mut expired_quotes = Vec::new();
         let (count, expired) = {
             let mut map = self.sessions()?;
             let before = map.len();
@@ -1005,14 +1179,24 @@ impl NativeSessions {
             // Never wait on another session's I/O while holding the global map.
             map.retain(|_, shared| match shared.try_lock() {
                 Ok(mut state) => {
+                    if state
+                        .recompute_quote
+                        .as_ref()
+                        .is_some_and(|quote| quote.expires <= now || state.expires <= now)
+                    {
+                        expired_quotes.extend(state.recompute_quote.take());
+                    }
                     if state.expires <= now
                         && state.allocating.is_none()
                         && !matches!(state.phase, Phase::Publishing(_))
-                        && !(matches!(state.phase, Phase::Admitting(Some(_)))
+                        && !(matches!(&state.phase, Phase::Admitting(admission) if admission.active())
                             && state.admission_wait.is_some())
                     {
-                        state.capacity.take();
-                        expired.push(std::mem::replace(&mut state.phase, Phase::Failed));
+                        expired.push((
+                            state.capacity.take(),
+                            std::mem::replace(&mut state.phase, Phase::Failed),
+                            state.deliveries.take().collect::<Vec<_>>(),
+                        ));
                         state.changes.send_replace(());
                         false
                     } else {
@@ -1022,8 +1206,12 @@ impl NativeSessions {
                 Err(std::sync::TryLockError::WouldBlock) => true,
                 Err(std::sync::TryLockError::Poisoned(error)) => {
                     let mut state = error.into_inner();
-                    state.capacity.take();
-                    expired.push(std::mem::replace(&mut state.phase, Phase::Failed));
+                    expired_quotes.extend(state.recompute_quote.take());
+                    expired.push((
+                        state.capacity.take(),
+                        std::mem::replace(&mut state.phase, Phase::Failed),
+                        state.deliveries.take().collect::<Vec<_>>(),
+                    ));
                     state.changes.send_replace(());
                     false
                 }
@@ -1031,9 +1219,15 @@ impl NativeSessions {
             (before - map.len(), expired)
         };
         // Release permits even if an expired upload still owns a session Arc.
-        drop(expired);
+        let mut retired = 0;
+        for (capacity, phase, children) in expired {
+            drop(phase);
+            retired += self.retire_tree_children(children)?;
+            drop(capacity);
+        }
+        drop(expired_quotes);
         self.reap_backfills(now)?;
-        Ok(count + self.retained.reap(now)? + self.tree_offers.reap()?)
+        Ok(count + retired + self.retained.reap(now)? + self.tree_offers.reap()?)
     }
 
     // A canceled origin can leave an upload claim alive in a flight shared
@@ -1112,25 +1306,7 @@ impl NativeSessions {
         }
         let blobs = input.blobs();
         self.limits.check_blobs(Kind::Tree, blobs)?;
-        let serialized = usize::try_from(sccache_binary_codec::encoding().encoded_size(manifest)?)?;
-        let bytes = serialized
-            .saturating_add(size_of::<InputManifest>())
-            .saturating_add(size_of::<TreeManifest>())
-            .saturating_add(size_of::<BTreeMap<ContentId, u64>>())
-            .saturating_add(6 * size_of::<usize>())
-            .saturating_add(
-                manifest
-                    .entries
-                    .len()
-                    .saturating_mul(size_of::<(crate::TreePath, crate::TreeEntry)>())
-                    .saturating_mul(2),
-            )
-            .saturating_add(
-                blobs
-                    .len()
-                    .saturating_mul(size_of::<(ContentId, u64)>())
-                    .saturating_mul(2),
-            );
+        let bytes = input_manifest_bytes(&input)?;
         let mut catalog = self
             .manifests
             .lock()
@@ -1165,54 +1341,91 @@ impl NativeSessions {
     fn resolve_action_inputs_with(
         &self,
         request: &ActionRequest,
-        mut declared: BTreeMap<TreeId, TreeManifest>,
+        declared: BTreeMap<TreeId, TreeManifest>,
         pinned: Option<&ResolvedInputs>,
         validate_root: impl FnOnce(&TreeManifest) -> Result<()>,
     ) -> Result<InputResolution> {
+        let mut inputs = pinned
+            .into_iter()
+            .flat_map(|inputs| inputs.iter())
+            .filter(|(id, _)| request.input_trees.contains(id))
+            .map(|(&id, input)| (id, Arc::clone(input)))
+            .collect();
+        let missing = self.collect_action_inputs(request, declared, &mut inputs, |_| {})?;
+        if !missing.is_empty() {
+            return Ok(Err(missing));
+        }
+        Ok(Ok(self.validate_action_inputs(
+            request,
+            inputs,
+            pinned.is_some(),
+            validate_root,
+        )?))
+    }
+
+    fn collect_action_inputs(
+        &self,
+        request: &ActionRequest,
+        mut declared: BTreeMap<TreeId, TreeManifest>,
+        inputs: &mut BTreeMap<TreeId, Arc<InputManifest>>,
+        mut accepted: impl FnMut(TreeId),
+    ) -> Result<BTreeSet<TreeId>> {
         ensure!(
             declared.keys().all(|id| request.input_trees.contains(id)),
             "undeclared input manifest"
         );
-        let mut inputs = BTreeMap::new();
         let mut missing = BTreeSet::new();
         for &id in &request.input_trees {
-            let declaration = declared.remove(&id);
-            let input = if let Some(input) = pinned.and_then(|inputs| inputs.get(&id)) {
+            if let Some(input) = inputs.get(&id) {
+                // A transport replay may repeat an already accepted immutable
+                // declaration. It cannot change or replace the verified tree.
                 ensure!(
-                    declaration
-                        .as_ref()
-                        .is_none_or(|manifest| manifest == input.manifest()),
+                    declared
+                        .remove(&id)
+                        .is_none_or(|manifest| &manifest == input.manifest()),
                     "input manifest differs from validated declaration"
                 );
-                Some(Arc::clone(input))
-            } else {
-                self.input_manifest(id, declaration)?
-            };
-            if let Some(input) = input {
+            } else if let Some(input) = self.input_manifest(id, declared.remove(&id))? {
                 inputs.insert(id, input);
+                accepted(id);
             } else {
                 missing.insert(id);
             }
         }
-        if !missing.is_empty() {
-            return Ok(Err(missing));
-        }
+        Ok(missing)
+    }
+
+    fn validate_action_inputs(
+        &self,
+        request: &ActionRequest,
+        inputs: BTreeMap<TreeId, Arc<InputManifest>>,
+        continuation: bool,
+        validate_root: impl FnOnce(&TreeManifest) -> Result<()>,
+    ) -> Result<ResolvedInputs> {
         let packages = inputs
             .iter()
             .map(|(&id, input)| (id, input.manifest()))
             .collect();
-        if pinned.is_some() {
+        if continuation {
             log::debug!(target: "native_runtime_observation", "scheduler continuation root composition");
         }
+        #[cfg(test)]
+        self.preparation_counts
+            .root_compositions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let composed = request.root.recipe.compose_verified(&packages)?;
-        if pinned.is_some() {
+        #[cfg(test)]
+        self.preparation_counts
+            .root_identities
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if continuation {
             log::debug!(target: "native_runtime_observation", "scheduler continuation root identity and blob closure");
         }
         let (root_id, blobs) = composed.identity_and_blobs()?;
         request.root.verify(root_id)?;
         self.limits.check_blobs(Kind::Tree, &blobs)?;
         validate_root(&composed)?;
-        Ok(Ok(Arc::new(inputs)))
+        Ok(Arc::new(inputs))
     }
 
     /// Prepare a read-only comparison against a live hit. Exact missing
@@ -1225,8 +1438,9 @@ impl NativeSessions {
     pub async fn prepare_recompute_quote(
         self: &Arc<Self>,
         ticket: Ticket,
+        requester: crate::PeerId,
         request: ActionRequest,
-        selected: BTreeSet<String>,
+        selection: DeliverySelection,
         missing: BTreeMap<ContentId, u64>,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<RecomputePreparation> {
@@ -1234,6 +1448,10 @@ impl NativeSessions {
         let lease = {
             let session = self.get(ticket)?;
             let mut state = Self::lock(&session)?;
+            ensure!(
+                state.admission_owner == Some(requester),
+                NativeLeaseRejected::Unauthorized
+            );
             self.authorize_reader(&mut state, Publisher::Client)?;
             ensure!(
                 state.hit_action == Some(key),
@@ -1247,17 +1465,18 @@ impl NativeSessions {
             lease
         };
         ensure!(
-            selected
+            selection
+                .outputs
                 .iter()
                 .all(|name| request.required_outputs.contains_key(name)
                     || request.optional_outputs.contains_key(name)),
             "undeclared selected output"
         );
-        let selection = lease.manifest().selected_blobs(&selected)?;
+        let selected_blobs = lease.manifest().selected_blobs(&selection.outputs)?;
         ensure!(
             missing
                 .iter()
-                .all(|(id, size)| selection.get(id) == Some(size)),
+                .all(|(id, size)| selected_blobs.get(id) == Some(size)),
             "recomputation missing closure exceeds selected result"
         );
         if missing.is_empty() {
@@ -1266,7 +1485,7 @@ impl NativeSessions {
         let Some(witness) = self.results.recompute_witness(key, &lease).await? else {
             return Ok(RecomputePreparation::Unavailable);
         };
-        let selected_bytes = selection.values().copied().sum::<u64>();
+        let selected_bytes = selected_blobs.values().copied().sum::<u64>();
         let result_bytes = lease.blobs().values().copied().sum::<u64>();
         // Lease closures were already checked against max_result_bytes.
         let remote_fraction = if result_bytes == 0 {
@@ -1280,16 +1499,69 @@ impl NativeSessions {
                 Ok(inputs) => inputs,
                 Err(trees) => return Ok(RecomputePreparation::MissingInputs { trees }),
             };
-            let PlacementInputs { blobs, trees } = PlacementInputs::prepare(&inputs)?;
-            Ok(RecomputePreparation::Ready(PreparedRecompute {
+            let placement = Arc::new(PlacementInputs::prepare(
+                &inputs,
+                #[cfg(test)]
+                &sessions.preparation_counts,
+            )?);
+            Ok(RecomputePreparation::Ready(Box::new(PreparedRecompute {
                 witness,
-                blobs,
-                trees,
+                placement,
                 remote_fraction,
                 inputs,
-            }))
+                request,
+                selection,
+                ticket,
+                requester,
+            })))
         })
         .await?
+    }
+
+    /// Install at most one short-lived comparison on its authenticated hit.
+    /// No compile permit is held by a quote. A newer quote supersedes it.
+    ///
+    /// # Errors
+    /// The original hit disappeared, its owner changed, or the prediction
+    /// does not describe the verified comparison.
+    pub fn retain_recompute_quote(
+        &self,
+        prepared: Box<PreparedRecompute>,
+        quote: RecomputeQuote,
+    ) -> Result<Ticket> {
+        ensure!(
+            quote.witness == prepared.witness && quote.worker != quote.witness.producer(),
+            "prediction differs from verified comparison"
+        );
+        let session = self.get(prepared.ticket)?;
+        let mut state = Self::lock(&session)?;
+        ensure!(
+            state.admission_owner == Some(prepared.requester),
+            NativeLeaseRejected::Unauthorized
+        );
+        self.authorize_reader(&mut state, Publisher::Client)?;
+        ensure!(
+            matches!(state.phase, Phase::Ready(Ready::Result(_)))
+                && state.hit_action == Some(prepared.witness.action),
+            NativeLeaseRejected::Expired
+        );
+        let token = Ticket(rand::random());
+        let expires = Instant::now()
+            + self
+                .limits
+                .idle_timeout
+                .min(sccache_timing::timeouts().scheduler_placement_freshness());
+        let previous = state
+            .recompute_quote
+            .replace(Box::new(StoredRecomputeQuote {
+                token,
+                quote,
+                expires,
+                prepared,
+            }));
+        drop(state);
+        drop(previous);
+        Ok(token)
     }
 
     /// Allocate one scheduler job for a pending action, or replay the
@@ -1362,7 +1634,7 @@ impl NativeSessions {
             "recompute allocation differs from comparison"
         );
         let inputs = Arc::clone(&action.inputs);
-        let prepared = action.prepared_placement.take();
+        let prepared = action.prepared_placement.clone();
         let intent = Arc::new(AllocationIntent {
             declaration,
             requester,
@@ -1374,15 +1646,16 @@ impl NativeSessions {
             session: Arc::clone(&session),
             intent,
         };
-        let PlacementInputs { blobs, trees } = match prepared {
-            Some(placement) => placement,
-            None => PlacementInputs::prepare(&inputs)?,
-        };
+        let placement = claim.prepare_placement(
+            &inputs,
+            prepared,
+            #[cfg(test)]
+            &self.preparation_counts,
+        )?;
         Ok(SchedulePreparation::Dispatch(ScheduleReservation {
             recompute,
             claim,
-            blobs,
-            trees,
+            placement,
             allocation_started: Instant::now(),
             idle_timeout: self.limits.idle_timeout,
         }))
@@ -1470,10 +1743,14 @@ impl NativeSessions {
         } else {
             self.authorize(&mut state, publisher)
         }?;
+        let valid_for = if matches!(&state.phase, Phase::Admitting(admission) if admission.negotiating())
+        {
+            state.expires.saturating_duration_since(Instant::now())
+        } else {
+            self.limits.idle_timeout
+        };
         drop(state);
-        Ok(crate::wire::LeaseRenewal {
-            valid_for: self.limits.idle_timeout,
-        })
+        Ok(crate::wire::LeaseRenewal { valid_for })
     }
 
     // The closure must come from this exact validated manifest, either at
@@ -1546,7 +1823,9 @@ impl NativeSessions {
             }
             _ => bail!("native session is not accepting a result"),
         }
+        let children = state.deliveries.take().collect::<Vec<_>>();
         drop(state);
+        self.retire_tree_children(children)?;
         Ok(())
     }
 
@@ -1590,38 +1869,193 @@ impl NativeSessions {
         self.tree_offers.close(ticket, sender).await
     }
 
-    /// Open a tree delivery lease. Executors can only fetch a declared input of
-    /// their currently delegated action.
+    fn validate_tree_target<'a>(
+        &self,
+        state: &'a mut Session,
+        reader: Publisher,
+        target: TreeDeliveryTarget,
+    ) -> Result<&'a mut PendingAction> {
+        let pending = self.pending_worker(state, reader)?;
+        ensure!(pending.result.is_none(), NativeLeaseRejected::Unauthorized);
+        match target {
+            TreeDeliveryTarget::Required(id) => ensure!(
+                !pending.inputs_staged && pending.request.input_trees.contains(&id),
+                NativeLeaseRejected::Unauthorized
+            ),
+            TreeDeliveryTarget::Incremental => {
+                ensure!(pending.inputs_staged, NativeLeaseRejected::Unauthorized);
+            }
+        }
+        Ok(pending)
+    }
+
+    /// Reserve a child before sending its ticket to the worker. Holding the
+    /// parent lock across registration makes cancellation and stage transitions
+    /// a fence, rather than a second best-effort lookup.
     ///
     /// # Errors
-    /// Returns an error for unauthorized, missing or invalid trees.
-    pub fn open_tree(
+    /// Invalid assignment, undeclared tree or exhausted delivery capacity.
+    pub fn reserve_tree_delivery(
         &self,
-        id: TreeId,
+        action: Ticket,
         reader: Publisher,
-        action_ticket: Ticket,
-    ) -> Result<TreeRead> {
+        target: TreeDeliveryTarget,
+    ) -> Result<Ticket> {
         self.reap()?;
-        let action = self.get(action_ticket)?;
-        let mut state = Self::lock(&action)?;
-        let action = self.pending_worker(&mut state, reader)?;
-        ensure!(
-            !action.inputs_staged && action.request.input_trees.contains(&id),
-            "tree is not an available input of this action"
-        );
-        let input = Arc::clone(
-            action
-                .inputs
-                .get(&id)
-                .context("missing admitted input manifest")?,
-        );
-        let origin = state
-            .allocation
-            .as_ref()
-            .context("missing delegated action allocation")?
-            .requester;
+        let parent = self.get(action)?;
+        let mut state = Self::lock(&parent)?;
+        let pending = self.validate_tree_target(&mut state, reader, target)?;
+        let phase = match target {
+            TreeDeliveryTarget::Required(id) => {
+                let input = Arc::clone(
+                    pending
+                        .inputs
+                        .get(&id)
+                        .context("missing admitted input manifest")?,
+                );
+                let origin = state
+                    .allocation
+                    .as_ref()
+                    .context("missing delegated action allocation")?
+                    .requester;
+                Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
+                    incremental: None,
+                    action,
+                    origin,
+                    input,
+                    packages: BTreeMap::new(),
+                    package_offers: BTreeMap::new(),
+                })))
+            }
+            TreeDeliveryTarget::Incremental => Phase::TreeOpening(None),
+        };
+        // Required transfers are serial: a new reservation supersedes the
+        // previous one, even if its asynchronous close was lost. Concurrent
+        // advisory discovery is refused rather than replacing an active seed.
+        let slot = state.deliveries.slot(target);
+        if matches!(target, TreeDeliveryTarget::Incremental) {
+            if let Some(previous) = *slot {
+                ensure!(!self.sessions()?.contains_key(&previous), NativeServiceBusy);
+            }
+        } else {
+            self.retire_tree_children(slot.take())?;
+        }
+        let ticket = self.register_session(
+            Kind::Tree,
+            reader,
+            phase,
+            None,
+            None,
+            Some(TreeReservation { action, target }),
+        )?;
+        *slot = Some(ticket);
         drop(state);
-        self.register_tree_delivery(action_ticket, reader, origin, input, None)
+        Ok(ticket)
+    }
+
+    fn tree_reservation(
+        &self,
+        ticket: Ticket,
+        reader: Publisher,
+    ) -> Result<(SharedSession, SharedSession, TreeReservation)> {
+        let child = self.get(ticket)?;
+        let reservation = {
+            let state = Self::lock(&child)?;
+            ensure!(state.publisher == reader, NativeLeaseRejected::Unauthorized);
+            state
+                .tree_reservation
+                .ok_or(NativeLeaseRejected::Unauthorized)?
+        };
+        let parent = self.get(reservation.action)?;
+        Ok((parent, child, reservation))
+    }
+
+    fn check_tree_parent<'a>(
+        &self,
+        state: &'a mut Session,
+        ticket: Ticket,
+        reader: Publisher,
+        reservation: TreeReservation,
+    ) -> Result<&'a mut PendingAction> {
+        ensure!(
+            *state.deliveries.slot(reservation.target) == Some(ticket),
+            NativeLeaseRejected::Expired
+        );
+        self.validate_tree_target(state, reader, reservation.target)
+    }
+
+    /// Replay the manifest on a caller-known required delivery ticket.
+    ///
+    /// # Errors
+    /// Invalid or expired reservation or assignment.
+    pub fn open_tree(&self, ticket: Ticket, reader: Publisher) -> Result<TreeRead> {
+        let (parent, child, reservation) = self.tree_reservation(ticket, reader)?;
+        ensure!(
+            matches!(reservation.target, TreeDeliveryTarget::Required(_)),
+            NativeLeaseRejected::Unauthorized
+        );
+        let mut parent_state = Self::lock(&parent)?;
+        self.check_tree_parent(&mut parent_state, ticket, reader, reservation)?;
+        let mut state = Self::lock(&child)?;
+        let delivery = self.tree_reader(&mut state, reader)?;
+        let manifest = delivery.input.shared_manifest();
+        drop(state);
+        drop(parent_state);
+        Ok(TreeRead { ticket, manifest })
+    }
+
+    /// Cancel an abandoned reliable reservation reply, but never a ticket the
+    /// worker has already started using.
+    /// # Errors
+    /// Invalid owner or unavailable registry.
+    pub fn abandon_tree_delivery(&self, ticket: Ticket, reader: Publisher) -> Result<()> {
+        self.release_tree_delivery(ticket, reader, true)
+    }
+
+    /// Close a caller-known child even if it is still discovering a seed.
+    /// Already retired children are an idempotent success.
+    /// # Errors
+    /// Invalid owner or unavailable registry.
+    pub fn close_tree_delivery(&self, ticket: Ticket, reader: Publisher) -> Result<()> {
+        self.release_tree_delivery(ticket, reader, false)
+    }
+
+    fn release_tree_delivery(
+        &self,
+        ticket: Ticket,
+        reader: Publisher,
+        unclaimed: bool,
+    ) -> Result<()> {
+        match self.close_checked(ticket, |state| {
+            ensure!(
+                state.tree_reservation.is_some() && state.publisher == reader,
+                NativeLeaseRejected::Unauthorized
+            );
+            Ok(!unclaimed || !state.claimed)
+        }) {
+            Ok(_) => Ok(()),
+            Err(error)
+                if error.downcast_ref::<NativeLeaseRejected>()
+                    == Some(&NativeLeaseRejected::Expired) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn retire_tree_children(&self, children: impl IntoIterator<Item = Ticket>) -> Result<usize> {
+        let mut retired = 0;
+        for ticket in children {
+            match self.close_checked(ticket, |state| Ok(state.tree_reservation.is_some())) {
+                Ok(closed) => retired += usize::from(closed),
+                Err(error)
+                    if error.downcast_ref::<NativeLeaseRejected>()
+                        == Some(&NativeLeaseRejected::Expired) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(retired)
     }
 
     /// Observe peer head incarnations before a delegated compilation starts.
@@ -1690,77 +2124,120 @@ impl NativeSessions {
             .await
     }
 
-    /// Open an optional incremental snapshot for the assigned action.
-    /// The authenticated owner lease lasts for the delivery; only its exact
-    /// closure is authorized. Unavailable advisory state is a cold compile.
+    /// Discover or replay the selected optional seed on its reserved ticket.
+    /// A negative result is also replayed. A cancelled discovery cannot publish
+    /// after either the parent or the reservation has been retired.
     /// # Errors
     /// Invalid assignment or manifest limits.
     pub async fn open_incremental(
         &self,
-        action_ticket: Ticket,
+        ticket: Ticket,
         reader: Publisher,
     ) -> Result<Option<TreeRead>> {
         let Publisher::Worker { peer, .. } = reader else {
             bail!("incremental delivery requires a worker");
         };
-        let action = self.get(action_ticket)?;
-        let identity = {
-            let mut state = Self::lock(&action)?;
-            let pending = self.pending_worker(&mut state, reader)?;
-            ensure!(
-                pending.inputs_staged,
-                "incremental discovery before required input staging"
-            );
-            let identity = pending.request.incremental;
-            drop(state);
-            identity
-        };
-        let Some(identity) = identity else {
-            return Ok(None);
-        };
-        let Some(seed) = self
-            .tree_offers
-            .incremental_seed(
-                peer,
-                identity,
-                self.limits.idle_timeout.min(Duration::from_secs(2)),
-            )
-            .await
-        else {
-            return Ok(None);
-        };
-        let input = self.remember_input_manifest(seed.verified_manifest())?;
-        // Recheck the assignment after the asynchronous owner acquisition.
-        let mut state = Self::lock(&action)?;
-        let pending = self.pending_worker(&mut state, reader)?;
+        let (parent, child, reservation) = self.tree_reservation(ticket, reader)?;
         ensure!(
-            pending.inputs_staged,
-            "incremental discovery before required input staging"
+            reservation.target == TreeDeliveryTarget::Incremental,
+            NativeLeaseRejected::Unauthorized
         );
+        let (identity, cancelled, claim) = {
+            let mut parent_state = Self::lock(&parent)?;
+            let identity = self
+                .check_tree_parent(&mut parent_state, ticket, reader, reservation)?
+                .request
+                .incremental;
+            let mut state = Self::lock(&child)?;
+            self.authorize_reader(&mut state, reader)?;
+            let result = match &mut state.phase {
+                Phase::Ready(Ready::Tree(delivery)) => {
+                    ensure!(
+                        delivery.incremental.as_ref().is_some_and(RemoteTree::valid),
+                        NativeLeaseRejected::Expired
+                    );
+                    return Ok(Some(TreeRead {
+                        ticket,
+                        manifest: delivery.input.shared_manifest(),
+                    }));
+                }
+                Phase::Ready(Ready::TreeAbsent) => return Ok(None),
+                Phase::TreeOpening(attempt) => {
+                    ensure!(attempt.is_none(), NativeServiceBusy);
+                    let (sender, cancelled) = tokio::sync::oneshot::channel();
+                    *attempt = Some(sender);
+                    (identity, cancelled, TreeOpenClaim(Arc::clone(&child)))
+                }
+                _ => return Err(NativeLeaseRejected::Expired.into()),
+            };
+            drop(state);
+            drop(parent_state);
+            result
+        };
+        let seed = if let Some(identity) = identity {
+            tokio::select! {
+                biased;
+                _ = cancelled => return Err(NativeLeaseRejected::Expired.into()),
+                seed = self.tree_offers.incremental_seed(
+                    peer, identity, self.limits.idle_timeout.min(Duration::from_secs(2)),
+                ) => seed,
+            }
+        } else {
+            None
+        };
+        let delivery = seed
+            .map(|seed| -> Result<_> {
+                let input = self.remember_input_manifest(seed.verified_manifest())?;
+                Ok(TreeDelivery {
+                    origin: seed.worker(),
+                    incremental: Some(seed),
+                    action: reservation.action,
+                    input,
+                    packages: BTreeMap::new(),
+                    package_offers: BTreeMap::new(),
+                })
+            })
+            .transpose()?;
+        let mut parent_state = Self::lock(&parent)?;
+        self.check_tree_parent(&mut parent_state, ticket, reader, reservation)?;
+        let mut state = Self::lock(&child)?;
+        self.authorize_reader(&mut state, reader)?;
+        ensure!(
+            matches!(state.phase, Phase::TreeOpening(Some(_))),
+            NativeLeaseRejected::Expired
+        );
+        let reply = delivery.as_ref().map(|delivery| TreeRead {
+            ticket,
+            manifest: delivery.input.shared_manifest(),
+        });
+        state.phase = Phase::Ready(delivery.map_or(Ready::TreeAbsent, |delivery| {
+            Ready::Tree(Box::new(delivery))
+        }));
         drop(state);
-        self.register_tree_delivery(action_ticket, reader, seed.worker(), input, Some(seed))
-            .map(Some)
+        drop(parent_state);
+        drop(claim);
+        Ok(reply)
     }
 
     async fn collect_package_catalog(
         &self,
         requester: Option<crate::PeerId>,
-        missing: &[BlobRef],
+        declared: &BTreeMap<ContentId, u64>,
+        query: Arc<PackageCatalogQuery>,
         budget: Duration,
     ) -> (PackageCatalog, BTreeMap<ContentId, BTreeSet<crate::PeerId>>) {
-        let declared: BTreeMap<_, _> = missing.iter().map(|blob| (blob.id, blob.size)).collect();
         let mut catalog = PackageCatalog::default();
         let mut owners: BTreeMap<ContentId, BTreeSet<crate::PeerId>> = BTreeMap::new();
         let mut associations = 0_usize;
         for (worker, incoming) in self
             .tree_offers
-            .package_catalogs(requester, Arc::from(missing), budget)
+            .package_catalogs(requester, query, budget)
             .await
         {
             let archives: Vec<_> = incoming.archives().collect();
             // An invalid advisory report must not partially mutate the
             // combined catalog or grant authority to transfer an archive.
-            if let Err(error) = catalog.merge(incoming, &declared) {
+            if let Err(error) = catalog.merge(incoming, declared) {
                 log::warn!("invalid worker package catalog: {error:#}");
                 continue;
             }
@@ -1778,14 +2255,17 @@ impl NativeSessions {
 
     /// Advisory package coverage from worker indexes. No body I/O or
     /// storage ownership on the scheduler.
-    pub async fn placement_package_catalog(&self, missing: &[BlobRef]) -> PackageCatalog {
-        self.collect_package_catalog(
-            None,
-            missing,
-            sccache_timing::timeouts().scheduler_package_placement(),
-        )
-        .await
-        .0
+    pub async fn placement_package_catalog(&self, placement: &PlacementInputs) -> PackageCatalog {
+        let (mut catalog, _) = self
+            .collect_package_catalog(
+                None,
+                &placement.blobs,
+                Arc::clone(&placement.query),
+                sccache_timing::timeouts().scheduler_package_placement(),
+            )
+            .await;
+        catalog.restrict_to_trees(placement.trees.iter().map(AsRef::as_ref));
+        catalog
     }
 
     /// Discover verified package coverage without selecting or pinning a source.
@@ -1808,10 +2288,12 @@ impl NativeSessions {
                 .context("invalid package request content")?;
             drop(state);
         }
+        let declared = missing.iter().map(|blob| (blob.id, blob.size)).collect();
         let (catalog, mut owners) = self
             .collect_package_catalog(
                 Some(peer),
-                missing,
+                &declared,
+                Arc::new(PackageCatalogQuery::new(missing.to_vec())),
                 sccache_timing::timeouts().scheduler_package_discovery(),
             )
             .await;
@@ -1910,8 +2392,11 @@ impl NativeSessions {
                 ensure!(pending.result.is_some(), "missing result declaration");
             }
             Phase::Publishing(_) => return Err(NativeServiceBusy.into()),
-            Phase::Admitting(_) | Phase::Failed => bail!("native session cannot commit"),
+            Phase::Admitting(_) | Phase::TreeOpening(_) | Phase::Failed => {
+                bail!("native session cannot commit")
+            }
         }
+        self.retire_tree_children(state.deliveries.take())?;
         let preview = state.negotiated_result().cloned();
         let Phase::Pending(pending) =
             std::mem::replace(&mut state.phase, Phase::Publishing(preview))
@@ -2042,7 +2527,9 @@ impl NativeSessions {
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 NativeStatus::Ready(lease.manifest().clone())
             }
-            Phase::Ready(Ready::Tree(_)) => bail!("native action has a tree result"),
+            Phase::Ready(Ready::Tree(_) | Ready::TreeAbsent) | Phase::TreeOpening(_) => {
+                bail!("native action has a tree result")
+            }
             Phase::Admitting(_) => bail!("native admission is not complete"),
             Phase::Failed => NativeStatus::Failed,
         })
@@ -2351,7 +2838,9 @@ impl NativeSessions {
             action.inputs_staged = true;
             state.changes.send_replace(());
         }
+        let children = state.deliveries.required.take();
         drop(state);
+        self.retire_tree_children(children)?;
         Ok(changed)
     }
 
@@ -2826,11 +3315,22 @@ impl NativeSessions {
     /// # Errors
     /// Returns an error for unauthorized tickets or publication already in progress.
     pub fn close(&self, ticket: Ticket, reader: Publisher) -> Result<()> {
-        self.close_checked(ticket, |state| {
+        match self.close_checked(ticket, |state| {
             self.authorize_reader(state, reader)?;
             Ok(true)
-        })
-        .map(|_| ())
+        }) {
+            // A worker delivery can already have been retired by the next
+            // tree open or a parent transition. Cleanup is idempotent; known
+            // tickets belonging to another assignment still reject the caller.
+            Err(error)
+                if matches!(reader, Publisher::Worker { .. })
+                    && error.downcast_ref::<NativeLeaseRejected>()
+                        == Some(&NativeLeaseRejected::Expired) =>
+            {
+                Ok(())
+            }
+            result => result.map(|_| ()),
+        }
     }
 
     fn close_checked(
@@ -2839,7 +3339,7 @@ impl NativeSessions {
         authorize: impl FnOnce(&mut Session) -> Result<bool>,
     ) -> Result<bool> {
         let session = self.get(ticket)?;
-        let previous = {
+        let (capacity, previous, children, quote) = {
             let mut state = Self::lock(&session)?;
             if !authorize(&mut state)? {
                 return Ok(false);
@@ -2850,15 +3350,24 @@ impl NativeSessions {
             );
             state.expires = Instant::now();
             state.allocating = None;
-            state.capacity.take();
+            let capacity = state.capacity.take();
             let previous = std::mem::replace(&mut state.phase, Phase::Failed);
             state.changes.send_replace(());
-            previous
+            (
+                capacity,
+                previous,
+                state.deliveries.take().collect::<Vec<_>>(),
+                state.recompute_quote.take(),
+            )
         };
         let removed = self.sessions()?.remove(&ticket);
+        let closed = removed.is_some();
         drop(removed);
         drop(previous);
-        Ok(true)
+        self.retire_tree_children(children)?;
+        drop(capacity);
+        drop(quote);
+        Ok(closed)
     }
 
     /// Fail an action from its authenticated publisher, releasing its permit.
@@ -2874,9 +3383,11 @@ impl NativeSessions {
             "native action already publishing or committed"
         );
         let previous = std::mem::replace(&mut state.phase, Phase::Failed);
+        let children = state.deliveries.take().collect::<Vec<_>>();
         state.changes.send_replace(());
         drop(state);
         drop(previous);
+        self.retire_tree_children(children)?;
         Ok(())
     }
 }

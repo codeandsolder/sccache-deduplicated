@@ -80,6 +80,8 @@ fn limits() -> SessionLimits {
     }
 }
 
+type ObservedPlacementInputs = Arc<Mutex<Vec<std::sync::Weak<crate::dist::NativeInputBlobs>>>>;
+
 struct TestEndpoint {
     url: url::Url,
     scheduler: ServerId,
@@ -97,10 +99,12 @@ struct TestEndpoint {
     ingress: Arc<crate::build_runtime::TreeIngress>,
     reject_schedule: Arc<std::sync::atomic::AtomicBool>,
     pause_schedule: Arc<FixturePause>,
+    allocation_inputs: ObservedPlacementInputs,
     pause_owner: Arc<OwnerPause>,
     maintenance: Arc<MaintenanceGate>,
     maintenance_marker: std::path::PathBuf,
     prefetch_requests: Arc<std::sync::atomic::AtomicUsize>,
+    tree_open_fault: Arc<std::sync::atomic::AtomicUsize>,
 }
 fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient> {
     let peer = match token {
@@ -317,7 +321,7 @@ impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
     fn package_catalog(
         &self,
         _: ServerId,
-        _: Arc<[BlobRef]>,
+        _: Arc<crate::build_runtime::PackageCatalogQuery>,
     ) -> crate::build_runtime::PackageCatalogFuture<'_> {
         Box::pin(async { Ok(PackageCatalog::default()) })
     }
@@ -449,8 +453,10 @@ struct FixtureWorkerState {
     authorizer: Arc<super::super::JWTJobAuthorizer>,
     reject_schedule: Arc<std::sync::atomic::AtomicBool>,
     pause_schedule: Arc<FixturePause>,
+    allocation_inputs: ObservedPlacementInputs,
     pause_owner: Arc<OwnerPause>,
     prefetch_requests: Arc<std::sync::atomic::AtomicUsize>,
+    tree_open_fault: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
@@ -577,8 +583,10 @@ fn fixture_worker_state(
             authorizer,
             reject_schedule: Arc::default(),
             pause_schedule: Arc::default(),
+            allocation_inputs: Arc::default(),
             pause_owner,
             prefetch_requests: Arc::default(),
+            tree_open_fault: Arc::default(),
         },
         sessions,
     ))
@@ -747,10 +755,12 @@ fn with_native_service_timeout(
             ingress: worker_state.ingress,
             reject_schedule: worker_state.reject_schedule,
             pause_schedule: worker_state.pause_schedule,
+            allocation_inputs: worker_state.allocation_inputs,
             pause_owner: worker_state.pause_owner,
             maintenance: Arc::clone(&maintenance),
             maintenance_marker,
             prefetch_requests: worker_state.prefetch_requests,
+            tree_open_fault: worker_state.tree_open_fault,
         };
         let outcome = operation(&endpoint, &sessions, &network, &observations);
         drop(endpoint);
@@ -843,6 +853,7 @@ fn fixture_native_router(
     let observations = Arc::clone(observations);
     let reject_schedule = Arc::clone(&worker_state.reject_schedule);
     let pause_schedule = Arc::clone(&worker_state.pause_schedule);
+    let allocation_inputs = Arc::clone(&worker_state.allocation_inputs);
     let schedule_sessions = Arc::clone(&sessions);
     let schedule_network = Arc::clone(&network);
     let quote_sessions = Arc::clone(&sessions);
@@ -850,6 +861,7 @@ fn fixture_native_router(
     let observe_result = fixture_result_observer(observations);
     let source_plan = fixture_source_plan(sources, worker_state);
     let prefetch_requests = Arc::clone(&worker_state.prefetch_requests);
+    let tree_open_fault = Arc::clone(&worker_state.tree_open_fault);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
         worker_name: Arc::new(move |peer| (peer == worker).then(|| "fixture-worker".into())),
@@ -862,7 +874,12 @@ fn fixture_native_router(
             if operation == "input_prefetch" {
                 prefetch_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            respond(
+            let fault = if operation == "tree_open" {
+                tree_open_fault.swap(0, std::sync::atomic::Ordering::AcqRel)
+            } else {
+                0
+            };
+            let response = respond(
                 request,
                 role,
                 operation,
@@ -871,17 +888,29 @@ fn fixture_native_router(
                     source_plan: source_plan.as_ref(),
                     observe_result: observe_result.as_ref(),
                 },
-                1024 * 1024,
-            )
+                // The ticket fits, but its nonempty manifest cannot be encoded.
+                if fault == 2 { 32 } else { 1024 * 1024 },
+            );
+            if fault == 1 && response.status().is_success() {
+                // Lose the response after the real scheduler has opened it.
+                StatusCode::GATEWAY_TIMEOUT.into_response()
+            } else {
+                response
+            }
         },
         move |request| {
             let reject = reject_schedule.load(std::sync::atomic::Ordering::Acquire);
             let pause = Arc::clone(&pause_schedule);
+            let inputs = Arc::clone(&allocation_inputs);
             schedule_response(
                 request,
                 Arc::clone(&schedule_sessions),
                 Arc::clone(&schedule_network),
-                Arc::new(move |_, _, _| {
+                Arc::new(move |assignment: crate::dist::NativeAssignment, _, _| {
+                    inputs
+                        .lock()
+                        .unwrap()
+                        .push(Arc::downgrade(&assignment.input_blobs));
                     let pause = Arc::clone(&pause);
                     async move {
                         pause.wait().await?;
@@ -2195,7 +2224,7 @@ fn verify_projected_worker_input(
             .len(),
         0
     );
-    worker.close(read.ticket)?;
+    worker.close_tree_delivery(read.ticket)?;
     client.close(ticket)?;
     Ok(())
 }
@@ -2443,7 +2472,19 @@ fn expired_allocation_releases_dispatch_for_retry() -> Result<()> {
             .pause_schedule
             .enabled
             .store(false, Ordering::Release);
+        assert!(client.schedule(ticket, spec.clone()).is_ok());
+        // The real HTTP allocation timeout cancels the first dispatch.
+        // Weak references distinguish identity without retaining the blob union.
+        {
+            let observed = endpoint.allocation_inputs.lock().unwrap();
+            assert!(observed.len() >= 2);
+            assert!(observed.windows(2).all(|pair| pair[0].ptr_eq(&pair[1])));
+            assert!(observed.iter().all(|inputs| inputs.upgrade().is_none()));
+            drop(observed);
+        }
+        let attempts = endpoint.allocation_inputs.lock().unwrap().len();
         assert!(client.schedule(ticket, spec).is_ok());
+        assert_eq!(endpoint.allocation_inputs.lock().unwrap().len(), attempts);
         client.close(ticket)?;
         Ok(())
     })
@@ -3151,13 +3192,15 @@ impl DirectUploadFixture<'_> {
         invalid.missing.insert(ContentId::of(b"not an output"), 10);
         assert!(client.quote_recompute(&invalid).is_err());
         assert!(self.worker_client.quote_recompute(&comparison).is_err());
-        let RecomputeQuoteReply::Quote(quote) = client.quote_recompute(&comparison)? else {
+        let RecomputeQuoteReply::Quote { token, quote } = client.quote_recompute(&comparison)?
+        else {
             anyhow::bail!("expected a read-only alternate worker quote");
         };
         assert_eq!(quote.worker, ServerId::from_digest([9; 32]));
         assert_ne!(quote.worker, quote.witness.producer());
         let mut reservation = RecomputeReserveRequest {
-            comparison,
+            hit,
+            token,
             quote,
             max_cost: quote.cost,
             trace: None,
@@ -3191,6 +3234,16 @@ impl DirectUploadFixture<'_> {
         slot.transfer(recompute)?;
         client.close(recompute)?;
         let mut slot = Reservation::open(client, timeout)?;
+        assert_eq!(
+            slot.reserve_recompute(&reservation, timeout)?,
+            RecomputeReserveReply::Unavailable
+        );
+        let RecomputeQuoteReply::Quote { token, quote } = client.quote_recompute(&comparison)?
+        else {
+            anyhow::bail!("closing the unused ticket must permit a fresh comparison");
+        };
+        reservation.token = token;
+        reservation.quote = quote;
         let RecomputeReserveReply::Reserved(retry) =
             slot.reserve_recompute(&reservation, timeout)?
         else {
@@ -4160,7 +4213,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             "scheduler received input payload"
         );
         assert!(url.worker_store.open_available_blob(unused)?.is_none());
-        worker.close(read.ticket)?;
+        worker.close_tree_delivery(read.ticket)?;
         assert!(client.inputs_staged(ticket).is_err());
         assert!(
             make_client(url, "worker-token")?
@@ -4179,6 +4232,71 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         assert_eq!(client.wait_input_for_test(ticket)?, InputPoll::Complete);
         worker.fail(ticket)?;
         client.close(ticket)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn tree_open_replays_lost_reply_and_retires_failed_encoding() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    with_native_service(|endpoint, sessions, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let blob = BlobRef {
+            id: ContentId::of(b"input"),
+            size: 5,
+        };
+        let unused = BlobRef {
+            id: ContentId::of(b"unused"),
+            size: 6,
+        };
+        let (ticket, id, spec) = admit_lazy_input_fixture(&client, blob, unused)?;
+        assert!(matches!(
+            client.schedule(ticket, spec)?,
+            ScheduleReply::Assigned(_)
+        ));
+        endpoint.tree_open_fault.store(1, Ordering::Release);
+        let read = worker.open_tree(ticket, id)?;
+        assert_eq!(read.manifest.id()?, id);
+        assert_eq!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("busy telemetry")?
+                .tree,
+            1
+        );
+        worker.close_tree_delivery(read.ticket)?;
+        endpoint.tree_open_fault.store(2, Ordering::Release);
+        assert!(worker.open_tree(ticket, id).is_err());
+        assert_eq!(endpoint.tree_open_fault.load(Ordering::Acquire), 0);
+        // Guard cleanup uses the same authenticated mesh as real workers.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if sessions
+                .telemetry()?
+                .tickets
+                .is_some_and(|tickets| tickets.tree == 0 && tickets.busy == 0)
+            {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "failed encoding left a live tree reservation"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let read = worker.open_tree(ticket, id)?;
+        assert_eq!(read.manifest.id()?, id);
+        client.close(ticket)?;
+        assert_eq!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("busy telemetry")?
+                .tree,
+            0
+        );
         Ok(())
     })
 }
@@ -4257,7 +4375,7 @@ fn origin_supply_reopens_only_after_observing_replacement_offer() -> Result<()> 
             .context("missing backfilled content")?
             .read_to_end(&mut actual)?;
         assert_eq!(actual, bytes);
-        worker.close(read.ticket)?;
+        worker.close_tree_delivery(read.ticket)?;
         client.close(ticket)?;
         Ok(())
     })

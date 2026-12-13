@@ -1,6 +1,6 @@
 //! Exclusive in-flight action ownership, independent of any content store.
 use crate::{
-    ActionKey,
+    ActionKey, ContentId,
     wire::{Ticket, TraceContext},
 };
 use anyhow::{Result, anyhow};
@@ -10,10 +10,19 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// Only callers using the same result lookup policy may share its negative
+/// observation. Refresh and recomputation flights do not hide reuse hits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReuseSelection {
+    Exact,
+    Discovery(ContentId),
+}
+
 struct Running {
     generation: Ticket,
     trace: Option<TraceContext>,
     finished: watch::Sender<()>,
+    confirmed_miss: Option<ReuseSelection>,
 }
 
 /// A particular producer incarnation, not an action-key-wide wait.
@@ -22,6 +31,7 @@ pub struct FlightObservation {
     pub generation: Ticket,
     pub trace: Option<TraceContext>,
     finished: watch::Receiver<()>,
+    pub(crate) confirmed_miss: bool,
 }
 
 impl FlightObservation {
@@ -51,6 +61,7 @@ impl ActionFlights {
         &self,
         key: ActionKey,
         trace: Option<TraceContext>,
+        selection: Option<ReuseSelection>,
     ) -> Result<FlightAdmission> {
         let mut running = self
             .running
@@ -63,6 +74,7 @@ impl ActionFlights {
                     generation: owner.generation,
                     trace: owner.trace,
                     finished: owner.finished.subscribe(),
+                    confirmed_miss: selection.is_some() && owner.confirmed_miss == selection,
                 }))
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -70,6 +82,7 @@ impl ActionFlights {
                     generation: Ticket(rand::random()),
                     trace,
                     finished: watch::channel(()).0,
+                    confirmed_miss: None,
                 });
                 Ok(FlightAdmission::Reserved(ActionFlight {
                     running: Arc::clone(&self.running),
@@ -83,6 +96,19 @@ impl ActionFlights {
 impl ActionFlight {
     pub(crate) const fn key(&self) -> ActionKey {
         self.key
+    }
+
+    pub(crate) fn confirm_miss(&self, selection: ReuseSelection) -> Result<()> {
+        let mut running = self
+            .running
+            .lock()
+            .map_err(|_| anyhow!("native action admission lock poisoned"))?;
+        let owner = running
+            .get_mut(&self.key)
+            .ok_or_else(|| anyhow!("native compilation permit lost its reservation"))?;
+        owner.confirmed_miss = Some(selection);
+        drop(running);
+        Ok(())
     }
 }
 
@@ -118,7 +144,7 @@ mod tests {
                     let barrier = &barrier;
                     scope.spawn(move || {
                         barrier.wait();
-                        flights.reserve(key, None)
+                        flights.reserve(key, None, None)
                     })
                 })
                 .collect::<Vec<_>>();
@@ -145,7 +171,7 @@ mod tests {
         );
         drop(results);
         assert!(matches!(
-            flights.reserve(key, None)?,
+            flights.reserve(key, None, None)?,
             FlightAdmission::Reserved(_)
         ));
         Ok(())

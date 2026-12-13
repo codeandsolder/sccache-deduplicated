@@ -381,7 +381,7 @@ impl TreeIngressTransport for Transport {
     fn package_catalog(
         &self,
         _worker: PeerId,
-        _missing: Arc<[BlobRef]>,
+        _query: Arc<sccache_build::PackageCatalogQuery>,
     ) -> PackageCatalogFuture<'_> {
         Box::pin(async { bail!("unexpected package catalog request") })
     }

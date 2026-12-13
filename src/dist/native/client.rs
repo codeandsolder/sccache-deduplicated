@@ -579,7 +579,7 @@ impl<'a> Delivery<'a> {
         let Some((retrieval, rtt)) = self.retrieval_comparison(&missing, policy.timeout)? else {
             return Ok(None);
         };
-        let mut comparison = RecomputeQuoteRequest {
+        let comparison = RecomputeQuoteRequest {
             ticket: self.pin.ticket,
             spec: spec.clone(),
             selected: self.pin.selected.clone(),
@@ -590,8 +590,8 @@ impl<'a> Delivery<'a> {
         // Charge measured negotiation time and the remaining RPCs. An
         // optional comparison cannot consume the ordinary delivery budget.
         let budget = retrieval.min(policy.timeout);
-        let Some(quote) =
-            request_recompute_quote(client, &mut comparison, inputs, budget, start, rtt)?
+        let Some((token, quote)) =
+            request_recompute_quote(client, comparison, inputs, budget, start, rtt)?
         else {
             return Ok(None);
         };
@@ -602,7 +602,8 @@ impl<'a> Delivery<'a> {
             return Ok(None);
         }
         let reservation = RecomputeReserveRequest {
-            comparison,
+            hit: self.pin.ticket,
+            token,
             quote,
             max_cost,
             trace: self.pin.trace,
@@ -775,12 +776,12 @@ impl<'a> Delivery<'a> {
 
 fn request_recompute_quote(
     client: &NativeCacheClient,
-    comparison: &mut RecomputeQuoteRequest,
+    mut comparison: RecomputeQuoteRequest,
     inputs: &mut impl InputProvider,
     budget: Duration,
     start: Instant,
     rtt: Duration,
-) -> Result<Option<RecomputeQuote>> {
+) -> Result<Option<(Ticket, RecomputeQuote)>> {
     comparison.spec.validate()?;
     let input_trees = comparison.spec.input_trees();
     loop {
@@ -788,9 +789,9 @@ fn request_recompute_quote(
             return Ok(None);
         };
         let reply: Result<RecomputeQuoteReply> =
-            client.control_with_timeout("quote_recompute", comparison, timeout);
+            client.control_with_timeout("quote_recompute", &comparison, timeout);
         match reply {
-            Ok(RecomputeQuoteReply::Quote(quote)) => return Ok(Some(quote)),
+            Ok(RecomputeQuoteReply::Quote { token, quote }) => return Ok(Some((token, quote))),
             Ok(RecomputeQuoteReply::MissingInputs { trees }) => {
                 ensure!(!trees.is_empty(), "empty recompute manifest request");
                 for id in trees {
@@ -1171,6 +1172,7 @@ impl NativeCacheClient {
         inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
         let start = Instant::now();
         let mut declared = BTreeMap::new();
+        let mut accepted_inputs = BTreeSet::new();
         let trace = inputs.trace_context();
         let mut waiting = ProducerWait::Idle;
         let mut reservation = super::admission::Reservation::open(self, self.timeout)?;
@@ -1190,6 +1192,8 @@ impl NativeCacheClient {
                 },
             };
             let admission = reservation.admit(trace, &spec, &query, &declared)?;
+            accepted_inputs.extend(declared.keys().copied());
+            declared.clear();
             let exact_miss = replaying
                 && matches!(
                     admission,
@@ -1290,6 +1294,10 @@ impl NativeCacheClient {
                         if resumed {
                             inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
                         }
+                        ensure!(
+                            accepted_inputs.is_disjoint(&trees),
+                            "scheduler requested an already accepted input"
+                        );
                         self.declare_missing_inputs(
                             &mut declared,
                             &input_trees,
@@ -1352,6 +1360,7 @@ impl NativeCacheClient {
             }
             input_trees = spec.input_trees();
             declared.clear();
+            accepted_inputs.clear();
             drop(reservation);
             reservation = super::admission::Reservation::open(self, self.timeout)?;
         }
