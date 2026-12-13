@@ -101,20 +101,21 @@ done
 printf "compiler phase probe/refresh: %ss\n" "$(($(date +%s) - started))"
 started=$(date +%s)
 
-# The two calls have exactly the same Rust codegen inputs and arguments.
-# Change the native archive, response-file contents, and literal linker
-# argument. None is a codegen input; the same generated tree must be reused.
-for value in 17 42; do
+# Direct mode changes the native archive, response-file contents and literal
+# linker argument while preserving Rust codegen inputs. Namespace mode uses
+# a third, previously unseen value: the link must actually observe the
+# private caller's files, not just replay either direct-mode result.
+case "$4" in
+    cold) link_values="17 42" ;;
+    relocated) link_values="73" ;;
+esac
+for value in $link_values; do
     printf 'unsigned native_value(void) { return %s; }\n' "$value" > native.c
     "$2" -c native.c -o native.o
     /usr/bin/ar rcs libnative.a native.o
     printf '%s\n' "-Wl,--defsym,native_marker=$value" > native.rsp
     rm -f build/linked-stage build/linked-stage.d build/linked-stage.dwp build/liblinked-stage.rmeta
-    expectation=any
-    case "$4" in
-        cold) expectation=worker ;;
-    esac
-    run_cached "$expectation" "$1" "$3" --crate-name linked --crate-type bin --edition=2024 --emit=link,metadata,dep-info --out-dir build -Cextra-filename=-stage -Cdebuginfo=2 -Csplit-debuginfo=packed -Lnative=. -lstatic=native -Clink-arg=@native.rsp "-Clink-arg=-Wl,--defsym,live_marker=$value" linked.rs
+    run_cached worker "$1" "$3" --crate-name linked --crate-type bin --edition=2024 --emit=link,metadata,dep-info --out-dir build -Cextra-filename=-stage -Cdebuginfo=2 -Csplit-debuginfo=packed -Lnative=. -lstatic=native -Clink-arg=@native.rsp "-Clink-arg=-Wl,--defsym,live_marker=$value" linked.rs
     test "$(build/linked-stage)" = "$value"
     test "$(readelf -Ws build/linked-stage | awk '$7 == "ABS" && $8 == "live_marker" { print $2 }')" = "$(printf '%016x' "$value")"
     test -f build/liblinked-stage.rmeta
