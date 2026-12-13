@@ -2857,11 +2857,7 @@ fn start_trace(
     Ok(())
 }
 
-fn tracee_exited(
-    pid: Pid,
-    observations: &mut Observations<'_>,
-    tracees: &mut Tracees<'_>,
-) {
+fn tracee_exited(pid: Pid, observations: &mut Observations<'_>, tracees: &mut Tracees<'_>) {
     #[cfg(feature = "mapping")]
     if observations.runtime.is_some()
         && let Some(pending) = tracees.pending.remove(&pid)
