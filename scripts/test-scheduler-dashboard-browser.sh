@@ -230,7 +230,8 @@ await_js 'return workerRow===document.querySelector("#workers tbody tr") && work
 select_tab Jobs
 await_js 'return document.querySelectorAll("#jobs tbody tr").length===2 && !document.querySelector("#jobs").innerText.includes("fixture-crate-0")'
 select_tab CAS
-await_js 'return document.querySelector("#cas")?.innerText.includes("12.0 KiB / 32.0 MiB") && document.querySelector("#cas").innerText.includes("Result receipts") && document.querySelector("#cas").innerText.includes("3 / 256") && document.querySelector("#cas").innerText.includes("Admission reservations / limit") && document.querySelector("#cas").innerText.includes("1/128") && !document.querySelector("#cas").innerText.includes("Filesystem free")'
+# Match each displayed capacity with its own label, not an unrelated value elsewhere in the panel.
+await_js 'const cas=document.querySelector("#cas"); if (!cas) return false; const stats=new Map([...cas.querySelectorAll("small")].map(label=>[label.textContent.trim(),label.parentElement.querySelector("strong")?.textContent.trim()])); return Object.entries({"Result receipts":"17","Receipt metadata / limit":"12.0 KiB / 32.0 MiB","Registered tickets / combined limit":"3 / 512","Admission slots":"1 / 128","Active action slots":"1 / 128","Required delivery slots":"1 / 128","Advisory delivery slots (including discovery)":"0 / 128","Action / tree tickets":"2 / 1","Manifest cache":"4.0 KiB / 1.0 MiB · 3 entries"}).every(([label,value])=>stats.get(label)===value) && !cas.innerText.includes("Filesystem free")'
 js 'document.querySelector("#cas button").click(); return true' >/dev/null
 await_js 'return document.querySelector("#cache-analytics")?.innerText.includes("Worker native CAS storage")'
 select_tab Network
