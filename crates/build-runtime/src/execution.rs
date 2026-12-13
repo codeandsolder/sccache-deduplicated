@@ -206,7 +206,7 @@ impl CapturedExecution {
     /// Shell-style signal statuses and launch failures are not deterministic
     /// compiler errors. Bubblewrap's status record carries an exit code, not
     /// an independent signal bit, so do not retain its reserved range.
-    #[must_use]
+    #[must_use = "identifies a completed result eligible for publication"]
     pub fn cacheable_result(&self) -> Option<&ResultManifest> {
         matches!(self.status.code(), Some(0..=125)).then_some(&self.manifest)
     }

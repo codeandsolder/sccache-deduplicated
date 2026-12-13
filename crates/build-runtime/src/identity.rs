@@ -371,28 +371,6 @@ pub struct ResultManifest {
     pub stderr: Option<BlobRef>,
 }
 
-/// The original persistent success record, used only during the one-time
-/// index migration. The existing successful result identity remains stable.
-#[cfg(feature = "store")]
-#[derive(Deserialize)]
-pub(crate) struct LegacyResultManifest {
-    pub outputs: BTreeMap<String, Artifact>,
-    pub stdout: Option<BlobRef>,
-    pub stderr: Option<BlobRef>,
-}
-
-#[cfg(feature = "store")]
-impl From<LegacyResultManifest> for ResultManifest {
-    fn from(old: LegacyResultManifest) -> Self {
-        Self {
-            exit_code: 0,
-            outputs: old.outputs,
-            stdout: old.stdout,
-            stderr: old.stderr,
-        }
-    }
-}
-
 impl ResultManifest {
     /// Hash the complete result independently of action identity.
     ///
@@ -400,18 +378,10 @@ impl ResultManifest {
     /// Returns an error if the manifest cannot be encoded.
     pub fn id(&self) -> Result<ResultId> {
         self.validate_outcome()?;
-        let digest = if self.success() {
-            typed_digest(
-                b"sccache-result-v2\0",
-                &(&self.outputs, self.stdout, self.stderr),
-            )?
-        } else {
-            typed_digest(b"sccache-failed-result-v1\0", self)?
-        };
-        Ok(ResultId(digest))
+        Ok(ResultId(typed_digest(b"sccache-result-v3\0", self)?))
     }
 
-    #[must_use]
+    #[must_use = "distinguishes successful producer results from diagnostic-only failures"]
     pub const fn success(&self) -> bool {
         self.exit_code == 0
     }

@@ -689,6 +689,7 @@ mod tests {
             .write(true)
             .open(&source)?;
         let plan = ResultPlan {
+            exit_code: 0,
             diagnostics: [None, None],
             directories: StageDirectories::default(),
             outputs: Vec::new(),

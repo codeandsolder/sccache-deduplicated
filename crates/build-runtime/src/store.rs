@@ -42,7 +42,7 @@ const INDEX_PAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const STORE_ROOT: TableDefinition<'static, u8, &[u8]> = TableDefinition::new("store_root_v1");
 // Separate local metadata encoding revision: unmanaged stores and callers
 // providing their own cache epoch must also reject the previous index layout.
-const STORE_CODEC_EPOCH: u64 = 1;
+const STORE_CODEC_EPOCH: u64 = 2;
 // Separate durable generation of result lookup state, not the physical CAS.
 const RESULT_EPOCH_KEY: u8 = 2;
 const DEMAND_EPOCH_START_KEY: u8 = 3;
@@ -52,7 +52,6 @@ const STORE_PATH_FORMAT: TableDefinition<'static, u8, u8> =
     TableDefinition::new("store_path_format");
 type ResultRecordTable = TableDefinition<'static, &'static [u8; 32], &'static [u8]>;
 const ACTIONS: ResultRecordTable = TableDefinition::new("actions_v1");
-const LEGACY_RESULTS: ResultRecordTable = TableDefinition::new("results_v1");
 const RESULTS: ResultRecordTable = TableDefinition::new("results_v2");
 const PACKAGES: ResultRecordTable = TableDefinition::new("packages_v1");
 const PACKAGE_ORIGINS: TableDefinition<'static, &[u8; 32], &[u8]> =
@@ -1992,30 +1991,7 @@ impl NativeStore {
         history::initialize(&write, history::HistoryKind::Worker)?;
         #[cfg(target_os = "linux")]
         incremental::initialize(&write)?;
-        {
-            let mut results = write.open_table(RESULTS)?;
-            if write
-                .list_tables()?
-                .any(|table| table.name() == LEGACY_RESULTS.name())
-            {
-                let old = write.open_table(LEGACY_RESULTS)?;
-                ensure!(results.is_empty()?, "conflicting result schemas");
-                for entry in old.iter()? {
-                    let (id, value) = entry?;
-                    let manifest = ResultManifest::from(
-                        encoding()
-                            .decode::<crate::identity::LegacyResultManifest>(value.value())?,
-                    );
-                    ensure!(
-                        manifest.id()?.0 == *id.value(),
-                        "invalid migrated result identity"
-                    );
-                    results.insert(id.value(), encoding().encode(&manifest)?.as_slice())?;
-                }
-                drop(old);
-                write.delete_table(LEGACY_RESULTS)?;
-            }
-        }
+        write.open_table(RESULTS)?;
         write.open_table(TREES)?;
         write.open_table(PACKAGES)?;
         write.open_table(PACKAGE_ORIGINS)?;

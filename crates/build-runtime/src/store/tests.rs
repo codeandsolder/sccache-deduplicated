@@ -33,45 +33,6 @@ fn result(blob: BlobRef) -> ResultManifest {
 }
 
 #[test]
-fn legacy_success_indexes_migrate_without_changing_action_or_result_ids() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = NativeStore::open(dir.path())?;
-    let staged = store.stage(&b"legacy object"[..])?;
-    let blob = staged.reference();
-    let action = action("legacy success");
-    let manifest = result(blob);
-    let published = store.publish(&action, &manifest, vec![staged], ActionMode::Reuse)?;
-    // Reconstruct the old success-only payload in the old table while
-    // retaining actual action aliases and CAS root references.
-    let old = (&manifest.outputs, manifest.stdout, manifest.stderr);
-    let old_id = ResultId(crate::identity::typed_digest(b"sccache-result-v2\0", &old)?);
-    assert_eq!(published.result, old_id);
-    let bytes = encoding().encode(&old)?;
-    let write = store.inner.db.begin_write()?;
-    write.delete_table(RESULTS)?;
-    write
-        .open_table(LEGACY_RESULTS)?
-        .insert(&old_id.0, bytes.as_slice())?;
-    write.commit()?;
-    drop(store);
-    let store = NativeStore::open(dir.path())?;
-    let lease = store
-        .lookup(action.key()?)?
-        .context("migrated action missing")?;
-    assert_eq!(lease.manifest(), &manifest);
-    assert_eq!(lease.manifest().id()?, old_id);
-    let mut actual = Vec::new();
-    lease.open_blob(blob.id)?.read_to_end(&mut actual)?;
-    assert_eq!(actual, b"legacy object");
-    drop(lease);
-    // Restart must not rerun the migration or lose the result.
-    drop(store);
-    let store = NativeStore::open(dir.path())?;
-    assert!(store.lookup(action.key()?)?.is_some());
-    Ok(())
-}
-
-#[test]
 fn failed_results_retain_exit_status_and_diagnostics_without_artifacts() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;

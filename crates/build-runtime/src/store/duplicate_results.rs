@@ -378,10 +378,9 @@ mod tests {
             stderr: None,
         };
         let diagnostics = ResultManifest {
-            exit_code: 0,
             outputs: BTreeMap::new(),
-            stdout: None,
             stderr: Some(blob(b"warning")),
+            ..empty.clone()
         };
         catalog.publish(
             &action("prior"),
