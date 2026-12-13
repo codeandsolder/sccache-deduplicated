@@ -1062,6 +1062,7 @@ mod tests {
                     ],
                     debug_only,
                     explicit_prefix_maps: false,
+                    fixed_ast_base: false,
                 };
                 let original = paths.compiler_options().collect::<Vec<_>>();
                 let projection = ExecutionProjection::new(&paths);
