@@ -302,7 +302,7 @@ fn parse_compilers(bytes: &[u8]) -> Result<CompilerDescriptors> {
         .split(|&byte| byte == 0)
         .collect::<Vec<_>>();
     ensure!(fields.len() % 3 == 0, "incomplete runtime compiler role");
-    for fields in fields.chunks_exact(3) {
+    for fields in fields.as_chunks::<3>().0 {
         let role = std::str::from_utf8(fields[0])?;
         let path = TreePath::new(
             fields[1]

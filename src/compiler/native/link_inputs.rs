@@ -1540,6 +1540,22 @@ impl LinkInputs {
         Ok(())
     }
 
+    fn prepare_selected_link_toolchain(
+        &self,
+        managed: bool,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        capture: &super::link_capture::CapturedInvocation,
+        generated: &dyn Fn(&Path) -> bool,
+        preserve_search: bool,
+    ) -> Result<pkg::NativeToolchain> {
+        if managed {
+            self.package_builder().into_native_toolchain()
+        } else {
+            self.prepare_link_toolchain(driver, closure, capture, generated, preserve_search)
+        }
+    }
+
     fn prepare_mappings(
         &self,
         mut driver: driver::DriverPlan,
@@ -1577,13 +1593,14 @@ impl LinkInputs {
         let compatible = (projection.metadata || projection.archives)
             && Self::metadata_projection_allowed(&driver, &closure, capture);
         let metadata_projection = projection.metadata && compatible;
-        let tools = if managed {
-            // Fixed system tools and their loaders are already admitted as
-            // the immutable base; no helper inventory or search comparison.
-            self.package_builder().into_native_toolchain()?
-        } else {
-            self.prepare_link_toolchain(&driver, &closure, capture, &generated, preserve_search)?
-        };
+        let tools = self.prepare_selected_link_toolchain(
+            managed,
+            &driver,
+            &closure,
+            capture,
+            &generated,
+            preserve_search,
+        )?;
         // Decide relocation using exactly the worker's effective environment.
         // The verified loader closure replaces the caller's search path, and
         // ordinary driver execution does not retain orchestration variables.
