@@ -19,6 +19,9 @@ pub(super) enum Reuse {
     Verified,
     /// A synthetic query of an already identified compiler on this host.
     Immutable(crate::build_runtime::ContentId),
+    /// A synthetic information query of an installed immutable tool.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    InstalledInformation,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     VerifiedTokenlessSyntax,
     CaptureOnly,
@@ -127,10 +130,16 @@ pub(super) fn run_sync(
     ))]
     {
         if let Some(memo) = super::preparation::probe_memo() {
+            let mut environment = environment.into_iter().collect();
+            let reuse = if reuse == Reuse::InstalledInformation {
+                installed_information_reuse(&memo, executable, &mut environment)?
+            } else {
+                reuse
+            };
             let invocation = super::probe_memo::Invocation::from_environment(
                 executable,
                 cwd,
-                environment.into_iter().collect(),
+                environment,
                 arguments,
                 stdin.map(super::probe_memo::ProbeInput::Stdin),
             )
@@ -152,6 +161,45 @@ pub(super) fn run_sync(
         .interval()
         .map(crate::server::activity::TraceInterval::new);
     capture_bounded(command, cwd, stdin.as_deref())
+}
+
+/// The environment generation already identifies the executable and its
+/// standard loader dependencies. Explicit loader overrides can select
+/// mutable libraries, so use the ordinary memo for those invocations.
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn installed_information_reuse(
+    memo: &super::probe_memo::ProbeMemo,
+    executable: &Path,
+    environment: &mut std::collections::BTreeMap<OsString, OsString>,
+) -> Result<Reuse> {
+    let custom_loader = environment.iter().any(|(name, value)| {
+        !value.is_empty()
+            && (name.as_encoded_bytes().starts_with(b"LD_") || name == "GLIBC_TUNABLES")
+    });
+    if !custom_loader
+        && let Some(selected) = memo.managed_environment()?
+        && selected.file(executable)?.is_some()
+    {
+        // These callers pass only synthetic, input-independent operands.
+        // Keep BFD's effective default emulation and target, not caller
+        // working-directory or orchestration state.
+        let mut effective = super::dynamic_dependencies::loader_probe_environment(environment);
+        for name in ["GNUTARGET", "LDEMULATION"] {
+            if let Some(value) = environment.get(std::ffi::OsStr::new(name)) {
+                effective.insert(name.into(), value.clone());
+            }
+        }
+        *environment = effective;
+        return Ok(Reuse::Immutable(crate::build_runtime::ContentId(
+            selected.id().0,
+        )));
+    }
+    Ok(Reuse::Verified)
 }
 
 /// Bounded capture for an explicitly constructed command which needs no
