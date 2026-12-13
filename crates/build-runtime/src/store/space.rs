@@ -16,8 +16,10 @@ use anyhow::{Context, Result, anyhow, ensure};
 use redb::{ReadableDatabase, ReadableMultimapTable, ReadableTable};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+use super::Eviction;
 use super::{
-    BLOB_ROOTS, Eviction, Inner, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS, TREES, encoding,
+    BLOB_ROOTS, Inner, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS, TREES, encoding,
     packages::PackageRecord, persist_usage,
 };
 use crate::{ActionKey, BlobRef, ContentId, ResultId, SpacePolicy, TreeId};
@@ -579,8 +581,13 @@ impl NativeStore {
                     break;
                 }
                 let observations = self.evict_batch(&plan.targets[start..end])?;
+                if observations.is_empty() {
+                    // A concurrent lease may have blocked an earlier group.
+                    // Later selections can depend on that group, so replan.
+                    break;
+                }
                 start = end;
-                if !observations.is_empty() {
+                {
                     evicted_roots += observations.len();
                     for event in observations {
                         observe_eviction(event);

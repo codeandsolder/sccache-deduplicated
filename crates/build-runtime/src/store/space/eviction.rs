@@ -46,6 +46,8 @@ struct RootInfo {
     // Fractional physical ownership estimates progress for owner sets that
     // cannot fit in one bounded pass. They are never reported as reclaimed.
     fair_share: u128,
+    demand_share: u128,
+    demand_last_used: u64,
     pinned: bool,
     non_advisory: bool,
     singleton_retention: bool,
@@ -59,6 +61,8 @@ impl RootInfo {
             usage,
             logical: 0,
             fair_share: 0,
+            demand_share: 0,
+            demand_last_used: 0,
             pinned,
             non_advisory: true,
             singleton_retention: false,
@@ -165,30 +169,6 @@ impl OwnerIndex {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct GroupWeight {
-    allocated: u64,
-    // A hot admitted input must not appear cold just because its historical
-    // owning trees have not been looked up. Take the strongest observation
-    // within this group without multiplying it by the number of owners.
-    demand: u64,
-    last_used: u64,
-}
-
-impl GroupWeight {
-    fn add(&mut self, allocated: u64, demand: Option<&UsageRecord>, logical: u64, observed: u64) {
-        self.allocated = self.allocated.saturating_add(allocated);
-        if let Some(record) = demand {
-            self.last_used = self.last_used.max(record.last_used_ms);
-            if logical != 0 {
-                self.demand = self
-                    .demand
-                    .max(reuse_utility(Some(record), logical, observed));
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Score {
     non_advisory: bool,
@@ -197,20 +177,24 @@ struct Score {
     last_used: u64,
 }
 
-fn score(roots: &[RootInfo], group: &[usize], weight: GroupWeight, observed: u64) -> Score {
-    let mut utility = u128::from(weight.demand);
-    let mut last_used = weight.last_used;
+fn score(roots: &[RootInfo], group: &[usize], allocated: u64, observed: u64) -> Score {
+    let mut utility = 0_u128;
+    let mut last_used = 0;
     let mut non_advisory = false;
     for &id in group {
         let root = roots[id];
-        utility = utility.saturating_add(u128::from(root.utility(observed)));
-        last_used = last_used.max(root.usage.map_or(0, |record| record.last_used_ms));
+        utility = utility
+            .saturating_add(u128::from(root.utility(observed)) << 32)
+            .saturating_add(root.demand_share);
+        last_used = last_used
+            .max(root.demand_last_used)
+            .max(root.usage.map_or(0, |record| record.last_used_ms));
         non_advisory |= root.non_advisory;
     }
     Score {
         non_advisory,
-        utility_per_byte: utility.saturating_mul(1 << 20) / u128::from(weight.allocated.max(1)),
-        potential: Reverse(weight.allocated),
+        utility_per_byte: utility.saturating_mul(1 << 20) / u128::from(allocated.max(1)),
+        potential: Reverse(allocated),
         last_used,
     }
 }
@@ -242,9 +226,8 @@ impl NativeStore {
         let blobs = read.open_table(BLOBS)?;
         let owners = read.open_multimap_table(BLOB_ROOTS)?;
         let allocations = crate::store::allocation::allocated(&read)?;
-        let mut groups = HashMap::<Vec<usize>, GroupWeight>::new();
+        let mut groups = HashMap::<Vec<usize>, u64>::new();
         let mut current = Vec::new();
-        let mut fallback_demand = vec![GroupWeight::default(); index.roots.len()];
         for entry in blobs.iter()? {
             let (id, logical) = entry?;
             let id = ContentId(*id.value());
@@ -286,27 +269,34 @@ impl NativeStore {
             // add that history a second time as independent root utility.
             let prior = current.iter().find_map(|&root| {
                 let root = &index.roots[root];
-                root.singleton_retention
-                    .then_some(root.usage.as_ref())
-                    .flatten()
+                root.singleton_retention.then_some(root.usage).flatten()
             });
-            let demand = usage.get(&UsageRoot::Blob(id)).or(prior);
+            let demand = usage.get(&UsageRoot::Blob(id)).copied().or(prior);
             // Fixed-point shares preserve the ability to make progress
             // even when a tiny blob is owned by many historical roots.
             let share = (u128::from(allocated) << 32) / current.len() as u128;
+            // Charge the loss of collateral content as well as that of the
+            // candidate's defining group. Dividing by owner count avoids
+            // counting one hot blob several times when its owners co-evict.
+            let demand_share = demand.filter(|_| logical != 0).map_or(0, |record| {
+                (u128::from(reuse_utility(Some(&record), logical, observed)) << 32)
+                    / current.len() as u128
+            });
             for &root in &current {
-                index.roots[root].fair_share += share;
-                fallback_demand[root].add(0, demand, logical, observed);
+                let info = &mut index.roots[root];
+                info.fair_share = info.fair_share.saturating_add(share);
+                info.demand_share = info.demand_share.saturating_add(demand_share);
+                info.demand_last_used = info
+                    .demand_last_used
+                    .max(demand.map_or(0, |record| record.last_used_ms));
             }
             if current.len() > limit {
                 report.oversized_group_allocated_bytes = report
                     .oversized_group_allocated_bytes
                     .saturating_add(allocated);
             } else if allocated != 0 {
-                groups
-                    .entry(current.clone())
-                    .or_default()
-                    .add(allocated, demand, logical, observed);
+                let total = groups.entry(current.clone()).or_default();
+                *total = total.saturating_add(allocated);
             }
         }
 
@@ -357,11 +347,10 @@ impl NativeStore {
                 .enumerate()
                 .filter(|&(id, root)| !selected[id] && !root.pinned && root.fair_share != 0)
                 .map(|(id, root)| {
-                    let mut weight = fallback_demand[id];
-                    weight.allocated = u64::try_from(root.fair_share >> 32)
+                    let allocated = u64::try_from(root.fair_share >> 32)
                         .unwrap_or(u64::MAX)
                         .max(1);
-                    (score(&index.roots, &[id], weight, observed), id)
+                    (score(&index.roots, &[id], allocated, observed), id)
                 })
                 .collect::<Vec<_>>();
             partial.sort_unstable();
@@ -376,13 +365,12 @@ impl NativeStore {
         // another selection. Do not claim fractional or pinned allocation.
         for (group, weight) in groups {
             if group.iter().all(|&id| selected[id]) {
-                report.predicted_allocated_bytes = report
-                    .predicted_allocated_bytes
-                    .saturating_add(weight.allocated);
+                report.predicted_allocated_bytes =
+                    report.predicted_allocated_bytes.saturating_add(weight);
                 if group.len() > 1 {
                     report.predicted_shared_allocated_bytes = report
                         .predicted_shared_allocated_bytes
-                        .saturating_add(weight.allocated);
+                        .saturating_add(weight);
                 }
             }
         }
