@@ -744,7 +744,7 @@ impl Pins {
                 manifest: snapshot.manifest,
                 data: LeasedContent {
                     inner: Arc::clone(inner),
-                    blobs: snapshot.blobs,
+                    blobs: Arc::new(snapshot.blobs),
                 },
             });
             self.results.insert(result, Arc::downgrade(&content));
@@ -1962,7 +1962,7 @@ impl NativeStore {
     fn initialize_index(db: &Database) -> Result<()> {
         let write = db.begin_write()?;
         write.open_table(ACTIONS)?;
-        history::initialize(&write)?;
+        history::initialize(&write, history::HistoryKind::Worker)?;
         #[cfg(target_os = "linux")]
         incremental::initialize(&write)?;
         write.open_table(RESULTS)?;
@@ -1985,7 +1985,7 @@ impl NativeStore {
         write.open_table(integrity::ATTESTATIONS)?;
         write.open_multimap_table(RESULT_ACTIONS)?;
         write.open_multimap_table(BLOB_ROOTS)?;
-        duplicate_results::initialize(&write, true)?;
+        duplicate_results::initialize(&write, history::HistoryKind::Worker, true)?;
         write.open_table(PENDING_DELETIONS)?;
         {
             let mut accounting = write.open_table(ACCOUNTING)?;
@@ -2005,6 +2005,7 @@ impl NativeStore {
     fn initialize_result_epoch(
         write: &WriteTransaction,
         epoch: u64,
+        kind: history::HistoryKind,
         retire: impl FnOnce(&WriteTransaction) -> Result<()>,
     ) -> Result<()> {
         ensure!(epoch > 0, "invalid result identity epoch");
@@ -2015,8 +2016,8 @@ impl NativeStore {
         let changed = previous != Some(epoch);
         if changed {
             retire(write)?;
-            history::reset(write)?;
-            duplicate_results::reset(write)?;
+            history::reset(write, kind)?;
+            duplicate_results::reset(write, kind)?;
             log::info!(
                 "native result identity epoch {previous:?} -> {epoch}; retired result indexes"
             );
@@ -2037,6 +2038,23 @@ impl NativeStore {
         }
         state.insert(RESULT_EPOCH_KEY, epoch)?;
         Ok(())
+    }
+
+    fn initialize_worker_result_epoch(db: &Database, result_epoch: u64) -> Result<u64> {
+        let write = db.begin_write()?;
+        Self::initialize_result_epoch(
+            &write,
+            result_epoch,
+            history::HistoryKind::Worker,
+            Self::retire_worker_results,
+        )?;
+        let demand_generation = write
+            .open_table(STORE_EPOCH)?
+            .get(DEMAND_GENERATION_KEY)?
+            .context("missing demand generation")?
+            .value();
+        write.commit()?;
+        Ok(demand_generation)
     }
 
     fn retire_worker_results(write: &WriteTransaction) -> Result<()> {
@@ -2127,14 +2145,7 @@ impl NativeStore {
         // Validate the physical directories before changing durable cache state.
         Self::initialize_epoch(&db, managed.map(|(_, epoch)| epoch))?;
         Self::initialize_index(&db)?;
-        let write = db.begin_write()?;
-        Self::initialize_result_epoch(&write, result_epoch, Self::retire_worker_results)?;
-        let demand_generation = write
-            .open_table(STORE_EPOCH)?
-            .get(DEMAND_GENERATION_KEY)?
-            .context("missing demand generation")?
-            .value();
-        write.commit()?;
+        let demand_generation = Self::initialize_worker_result_epoch(&db, result_epoch)?;
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
         let allocation_policy = allocation::AllocationPolicy::new(&root.join("staging"))?;
@@ -3697,13 +3708,13 @@ impl std::ops::Deref for ResultLease {
 /// accessible only through a lease that retains the relevant eviction pins.
 pub struct LeasedContent {
     inner: Arc<Inner>,
-    blobs: BTreeMap<ContentId, u64>,
+    blobs: Arc<BTreeMap<ContentId, u64>>,
 }
 
 impl LeasedContent {
     /// Unique content lengths in the verified closure.
     #[must_use = "use the pinned content map"]
-    pub const fn blobs(&self) -> &BTreeMap<ContentId, u64> {
+    pub fn blobs(&self) -> &BTreeMap<ContentId, u64> {
         &self.blobs
     }
 

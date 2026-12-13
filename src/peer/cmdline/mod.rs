@@ -40,7 +40,7 @@ pub enum Command {
     ClusterId {
         directory: std::path::PathBuf,
     },
-    EnrollmentDirectory(std::path::PathBuf),
+    PrintDirectory(std::path::PathBuf),
     ClusterMigrateRegistry {
         directory: std::path::PathBuf,
     },

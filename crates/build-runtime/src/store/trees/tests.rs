@@ -95,6 +95,91 @@ fn retention_manifest_represents_exact_blob_closure_without_action_identity() ->
 }
 
 #[tokio::test]
+async fn verified_ingress_checks_unpinned_physical_content_and_exact_index_record() -> Result<()> {
+    use crate::{
+        BlobEncoding, PeerId, TreeIngress, TreeIngressLimits, VerifiedOwnerManifest, wire::Ticket,
+    };
+    use redb::{ReadableDatabase, ReadableTable};
+    use std::{io::Read, sync::Arc, time::Duration};
+
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let bytes = b"original content";
+    let stage = store.stage(bytes.as_slice())?;
+    let blob = stage.reference();
+    let tree = sample_tree(blob)?;
+    let id = store.publish_tree(&tree, vec![stage])?;
+    let proof = VerifiedOwnerManifest::new(tree.clone())?;
+    let encoded = super::encoding().encode(&tree)?;
+    {
+        let read = store.inner.db.begin_read()?;
+        let trees = read.open_table(super::TREES)?;
+        assert_eq!(
+            trees.get(&id.0)?.context("missing durable record")?.value(),
+            encoded.as_slice()
+        );
+    }
+    // A cold index record alone is not proof of physical availability.
+    std::fs::remove_file(store.inner.encoded_blob_path(blob.id))?;
+    assert!(store.lookup_shared_verified_tree(&proof)?.is_none());
+
+    let service = Arc::new(TreeIngress::new(
+        store.clone(),
+        TreeIngressLimits {
+            idle_timeout: Duration::from_secs(30),
+            metadata_bytes: 64 * 1024,
+            concurrent_uploads: 2,
+            uploads_per_tree: 1,
+        },
+    )?);
+    let owner = PeerId::from_digest([9; 32]);
+    let ticket = Ticket(rand::random());
+    assert_eq!(service.offer(ticket, owner, tree.clone())?.missing, [blob]);
+    assert!(service.commit(ticket).await.is_err());
+    assert!(service.upload_reader(ticket, owner, blob, BlobEncoding::Raw, bytes.as_slice())?);
+    assert_eq!(service.commit(ticket).await?, id);
+    let live = store
+        .lookup_shared_verified_tree(&proof)?
+        .context("repaired tree missing")?;
+    let mut decoded = Vec::new();
+    live.open_blob(blob.id)?.read_to_end(&mut decoded)?;
+    assert_eq!(decoded, bytes);
+    drop(live);
+    service.release(ticket)?;
+
+    // Even an independently valid declaration cannot override a conflicting
+    // stored record at that identity. Simulate an invalid index association.
+    let mut conflict = tree.clone();
+    conflict.root.modified.seconds += 1;
+    let conflicting_bytes = super::encoding().encode(&conflict)?;
+    let write = store.inner.db.begin_write()?;
+    write
+        .open_table(super::TREES)?
+        .insert(&id.0, conflicting_bytes.as_slice())?;
+    write.commit()?;
+    assert!(store.lookup_shared_verified_tree(&proof).is_err());
+    assert!(service.offer(ticket, owner, tree.clone()).is_err());
+    assert!(
+        store
+            .publish_verified_tree_pinned_async(proof, Vec::new(), ())
+            .await
+            .is_err()
+    );
+    // Restore the exact record to confirm the normal path still works.
+    let write = store.inner.db.begin_write()?;
+    write
+        .open_table(super::TREES)?
+        .insert(&id.0, encoded.as_slice())?;
+    write.commit()?;
+    assert_eq!(
+        service.offer(ticket, owner, tree)?.missing,
+        [] as [BlobRef; 0]
+    );
+    assert_eq!(service.commit(ticket).await?, id);
+    Ok(())
+}
+
+#[tokio::test]
 async fn concurrent_tree_publications_commit_together_and_isolate_invalid_requests() -> Result<()> {
     use std::sync::atomic::Ordering;
     let temp = tempfile::tempdir()?;
@@ -152,39 +237,52 @@ async fn cancelled_tree_publication_retains_content_until_durable_commit() -> Re
         task::Poll,
         time::Duration,
     };
-    let temp = tempfile::tempdir()?;
-    let store = NativeStore::open(temp.path())?;
-    let staged = store.stage(&b"shared input"[..])?;
-    let blob = staged.reference();
-    let original = NativeStore::blob_retention_manifest(blob)?;
-    let id = store.publish_tree(&original, vec![staged])?;
-    let reserve = store.reserve_tree_upload(&original)?;
-    let target = sample_tree(blob)?;
-    let target_id = target.id()?;
-    let published = store
-        .inner
-        .publications
-        .register(std::iter::once(blob.id))?;
-    let mut future = Box::pin(store.publish_tree_pinned_async(target, Vec::new(), reserve));
-    // Poll once to admit it, then drop the response waiter before the drain
-    // can run on this single-thread runtime.
-    poll_fn(|cx| {
-        assert!(future.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
-    drop(future);
-    assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
-    assert_eq!(store.collect_garbage(8)?.blobs, 0);
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), published.next()).await?,
-        std::collections::BTreeSet::from([blob.id])
-    );
-    let lease = store
-        .lookup_tree(target_id)?
-        .context("cancelled publication lost its root")?;
-    assert_eq!(lease.blobs().get(&blob.id), Some(&blob.size));
-    assert_eq!(store.collect_garbage(8)?.blobs, 0);
+    for verified in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let store = NativeStore::open(temp.path())?;
+        let staged = store.stage(&b"shared input"[..])?;
+        let blob = staged.reference();
+        let original = NativeStore::blob_retention_manifest(blob)?;
+        let id = store.publish_tree(&original, vec![staged])?;
+        let reserve = store.reserve_tree_upload(&original)?;
+        let target = sample_tree(blob)?;
+        let target_id = target.id()?;
+        let published = store
+            .inner
+            .publications
+            .register(std::iter::once(blob.id))?;
+        let mut future = Box::pin(async {
+            if verified {
+                let proof = crate::VerifiedOwnerManifest::new(target)?;
+                store
+                    .publish_verified_tree_pinned_async(proof, Vec::new(), reserve)
+                    .await
+            } else {
+                store
+                    .publish_tree_pinned_async(target, Vec::new(), reserve)
+                    .await
+            }
+        });
+        // Poll once to admit it, then drop the response waiter before the drain
+        // can run on this single-thread runtime.
+        poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(future);
+        assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+        assert_eq!(store.collect_garbage(8)?.blobs, 0);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), published.next()).await?,
+            std::collections::BTreeSet::from([blob.id])
+        );
+        let lease = store
+            .lookup_tree(target_id)?
+            .context("cancelled publication lost its root")?;
+        assert_eq!(lease.blobs().get(&blob.id), Some(&blob.size));
+        assert_eq!(store.collect_garbage(8)?.blobs, 0);
+    }
     Ok(())
 }
 

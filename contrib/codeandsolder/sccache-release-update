@@ -773,6 +773,64 @@ restore_enrollment_snapshot() {
     done
 }
 
+# Scheduler-local catalog schemas have their own coordinated migration
+# declarations, independent of wire, result identity and worker CAS epochs.
+# Capture the preimage only after STOP, while admission and activation are
+# fenced. Never restore a catalog under a running scheduler.
+prepare_scheduler_catalog_snapshot() {
+    local snapshot=$1 previous candidate item config directory
+    local -a entries
+    [[ "$fleet_role" == scheduler ]] || return 0
+    previous=${old_contract#*:*:}
+    candidate=${migration_contract#*:*:}
+    IFS=, read -ra entries <<< "$candidate"
+    for item in "${entries[@]:1}"; do
+        [[ "$item" == host-scheduler-catalog-* && ",$previous," != *",$item,"* ]] || continue
+        [[ -n "$protocol_transition" ]] || return 1
+        config="${peer_config_paths[scheduler]}"
+        if [[ -f "$snapshot/scheduler.conf.new" ]]; then config="$snapshot/scheduler.conf.new"; fi
+        directory=$("$release_dir/sccache" --peer scheduler-catalog-directory --config "$config") || return
+        [[ "$directory" == /* && "$directory" != *$'\n'* && "$directory" != *$'\r'* && -d "$directory" ]] || return 1
+        directory=$(realpath -e -- "$directory") || return
+        install -d -m 0700 "$snapshot/scheduler-catalog"
+        printf '%s\n' "$directory" | durable_text "$snapshot/scheduler-catalog/directory" || return
+        return 0
+    done
+    return 0
+}
+
+snapshot_scheduler_catalog() {
+    local snapshot="$1/scheduler-catalog" directory path
+    [[ -f "$snapshot/directory" ]] || return 0
+    [[ -n "$protocol_transition" && $(<"$protocol_fence") == "$transaction" ]] || return 1
+    [[ ! -e "$snapshot/snapshot-ready" ]] || return 1
+    directory=$(<"$snapshot/directory")
+    path="$directory/result-catalog.redb"
+    [[ -d "$directory" && ! -L "$path" ]] || return 1
+    if [[ -e "$path" ]]; then
+        [[ -f "$path" ]] || return 1
+        cp -a --reflink=auto -- "$path" "$snapshot/result-catalog.redb" || return
+        sync "$snapshot/result-catalog.redb" || return
+    fi
+    # Absence is a valid preimage. This marker is durable before activation.
+    printf 'ready\n' | durable_text "$snapshot/snapshot-ready"
+}
+
+restore_scheduler_catalog() {
+    local snapshot="$1/scheduler-catalog" directory path
+    [[ -f "$snapshot/snapshot-ready" ]] || return 0
+    [[ -n "$protocol_transition" && $(<"$protocol_fence") == "$transaction" ]] || return 1
+    directory=$(<"$snapshot/directory")
+    path="$directory/result-catalog.redb"
+    [[ -d "$directory" && ! -L "$path" ]] || return 1
+    if [[ -f "$snapshot/result-catalog.redb" ]]; then
+        replace_peer_config "$snapshot/result-catalog.redb" "$path" || return
+    else
+        rm -f -- "$path" || return
+        sync "$directory" || return
+    fi
+}
+
 # Same-release topology recovery uses the same durable decision as binary
 # updates. Neither decision may restart the scheduler or replace its ELF.
 recover_node_topology() {
@@ -928,6 +986,7 @@ recover_participant() {
                 replace_peer_config "$snapshot/$role.conf" "$destination" || return 1
             done < <(jq -r '.configs[]' "$plan")
             restore_enrollment_snapshot "$snapshot" || return 1
+            restore_scheduler_catalog "$snapshot" || return 1
             # Embedded dashboard updates never modify the retired external
             # asset tree or symlink. Restoring the original scheduler config
             # and binary restores the original dashboard as well.
@@ -1715,7 +1774,7 @@ restore_release_state() {
 rollback() {
     local rc="$1"
     trap - EXIT INT TERM
-    if (( participant_committed || participant_uncertain )); then
+    if (( participant_committed || participant_uncertain )) || [[ -f "$backup_dir/scheduler-catalog/snapshot-ready" ]]; then
         echo "sccache-release-update: fleet decision required to reopen admission" >&2
         exit "$rc"
     fi
@@ -1824,6 +1883,7 @@ for role in "${prepared_configs[@]}"; do
 done
 if [[ -n "$current_dist_protocol" ]]; then
     prepare_enrollment_migration "$backup_dir"
+    prepare_scheduler_catalog_snapshot "$backup_dir"
 fi
 mkdir "$backup_dir/candidate-state"
 "$native_metadata" state-publish "$backup_dir/candidate-state" "$release_dir" "$tag" "$published_at" "$candidate_sha" "$rollout_epoch"
@@ -1865,6 +1925,7 @@ if [[ -n "$cache_transition" ]]; then
     "$cache_helper" verify-stopped "$backup_dir/cache-storage.json"
 fi
 migrate_enrollment_snapshot "$backup_dir"
+snapshot_scheduler_catalog "$backup_dir"
 for role in "${prepared_configs[@]}"; do
     # Refuse to overwrite any concurrent operator edit.
     config_path="${peer_config_paths[$role]}"

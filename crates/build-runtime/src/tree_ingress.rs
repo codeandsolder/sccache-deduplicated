@@ -13,8 +13,9 @@ use anyhow::{Context, Result, anyhow, ensure};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
-    BlobEncoding, BlobRef, ContentId, NativeLeaseRejected, NativeServiceBusy, NativeStore,
+    BlobEncoding, BlobRef, NativeLeaseRejected, NativeServiceBusy, NativeStore,
     NativeUploadAlreadyStaged, PeerId, PhysicalStager, StagedBlob, TreeId, TreeLease, TreeManifest,
+    VerifiedOwnerManifest,
     transfer::Transfer,
     wire::{LeaseRenewal, Ticket, TreeIngressReply, TreeIngressRequest, TreeOffer},
 };
@@ -52,15 +53,15 @@ impl TreeIngressLimits {
 }
 
 struct Pending {
-    manifest: TreeManifest,
+    tree: Arc<VerifiedOwnerManifest<TreeManifest>>,
     transfer: Transfer,
 }
 
 enum Phase {
-    Preparing,
+    Preparing(Arc<TreeManifest>),
     Pending(Box<Pending>),
-    Publishing,
-    Ready(TreeLease),
+    Publishing(Arc<TreeManifest>),
+    Ready(Arc<TreeLease>),
     Failed,
     Cancelled,
 }
@@ -86,11 +87,17 @@ impl Session {
         &mut self,
         ticket: Ticket,
         sender: PeerId,
-        id: TreeId,
+        declaration: &TreeManifest,
         limits: TreeIngressLimits,
     ) -> Result<TreeOffer> {
         ensure!(self.sender == sender, NativeLeaseRejected::Unauthorized);
-        ensure!(self.id == id, "tree ingress offer changed");
+        let original = match &self.phase {
+            Phase::Preparing(manifest) | Phase::Publishing(manifest) => manifest.as_ref(),
+            Phase::Pending(pending) => pending.tree.manifest(),
+            Phase::Ready(lease) => lease.manifest(),
+            Phase::Failed | Phase::Cancelled => return Err(NativeLeaseRejected::Expired.into()),
+        };
+        ensure!(original == declaration, "tree ingress offer changed");
         self.refresh(ticket, limits)
     }
 
@@ -99,7 +106,7 @@ impl Session {
         let missing = match &self.phase {
             Phase::Pending(pending) => pending.transfer.missing(),
             Phase::Ready(_) => Vec::new(),
-            Phase::Preparing | Phase::Publishing => return Err(NativeServiceBusy.into()),
+            Phase::Preparing(_) | Phase::Publishing(_) => return Err(NativeServiceBusy.into()),
             Phase::Failed | Phase::Cancelled => return Err(NativeLeaseRejected::Expired.into()),
         };
         Ok(TreeOffer {
@@ -230,7 +237,7 @@ impl TreeIngress {
                     return false;
                 }
             };
-            if session.expires > now || matches!(session.phase, Phase::Publishing) {
+            if session.expires > now || matches!(session.phase, Phase::Publishing(_)) {
                 return true;
             }
             released += entry.charge;
@@ -254,22 +261,41 @@ impl TreeIngress {
         manifest: TreeManifest,
     ) -> Result<TreeOffer> {
         self.reap()?;
-        let (id, blobs) = manifest.identity_and_blobs()?;
-        let charge = usize::try_from(sccache_binary_codec::encoding().encoded_size(&manifest)?)?
-            .checked_add(
-                blobs
-                    .len()
-                    .checked_mul(128)
-                    .context("tree ingress metadata overflow")?,
-            )
-            .and_then(|bytes| bytes.checked_add(256))
-            .context("tree ingress metadata overflow")?;
+        // An existing ticket already binds an independently verified exact
+        // declaration. Do not hash, reconstruct the closure or charge it again.
+        let existing = self
+            .registry()?
+            .entries
+            .get(&ticket)
+            .map(|entry| Arc::clone(&entry.session));
+        if let Some(session) = existing {
+            return Self::session(&session)?.offer(ticket, sender, &manifest, self.limits);
+        }
+        let tree = self.store.verify_tree_declaration(manifest)?;
+        #[cfg(test)]
+        self.store.observe_tree_charge();
+        let id = tree.id();
+        let charge =
+            usize::try_from(sccache_binary_codec::encoding().encoded_size(tree.manifest())?)?
+                .checked_add(
+                    tree.blobs()
+                        .len()
+                        .checked_mul(128)
+                        .context("tree ingress metadata overflow")?,
+                )
+                .and_then(|bytes| bytes.checked_add(256))
+                .context("tree ingress metadata overflow")?;
         let session = {
             let mut registry = self.registry()?;
             if let Some(entry) = registry.entries.get(&ticket) {
                 let session = Arc::clone(&entry.session);
                 drop(registry);
-                return Self::session(&session)?.offer(ticket, sender, id, self.limits);
+                return Self::session(&session)?.offer(
+                    ticket,
+                    sender,
+                    tree.manifest(),
+                    self.limits,
+                );
             }
             if charge > self.limits.metadata_bytes.saturating_sub(registry.bytes) {
                 return Err(NativeServiceBusy.into());
@@ -278,7 +304,7 @@ impl TreeIngress {
                 sender,
                 id,
                 expires: self.limits.deadline(),
-                phase: Phase::Preparing,
+                phase: Phase::Preparing(tree.shared_manifest()),
             }));
             registry.entries.insert(
                 ticket,
@@ -292,7 +318,7 @@ impl TreeIngress {
         };
         // Pin or reserve physical storage without holding either registry or
         // session locks. A cancelled preparation cannot resurrect the ticket.
-        let prepared = self.prepare(manifest, id, &blobs);
+        let prepared = self.prepare(tree);
         let mut state = Self::session(&session)?;
         if let Err(error) = state.touch(self.limits) {
             drop(state);
@@ -300,13 +326,13 @@ impl TreeIngress {
             return Err(error);
         }
         ensure!(
-            matches!(state.phase, Phase::Preparing),
+            matches!(state.phase, Phase::Preparing(_)),
             "tree ingress preparation changed"
         );
         match prepared {
             Ok(phase) => {
                 state.phase = phase;
-                state.offer(ticket, sender, id, self.limits)
+                state.refresh(ticket, self.limits)
             }
             Err(error) => {
                 state.phase = Phase::Failed;
@@ -325,17 +351,12 @@ impl TreeIngress {
         Self::session(&self.get(ticket)?)?.refresh(ticket, self.limits)
     }
 
-    fn prepare(
-        &self,
-        manifest: TreeManifest,
-        id: TreeId,
-        blobs: &BTreeMap<ContentId, u64>,
-    ) -> Result<Phase> {
-        if let Some(lease) = self.store.lookup_tree(id)? {
+    fn prepare(&self, tree: Arc<VerifiedOwnerManifest<TreeManifest>>) -> Result<Phase> {
+        if let Some(lease) = self.store.lookup_shared_verified_tree(&tree)? {
             return Ok(Phase::Ready(lease));
         }
-        let transfer = Transfer::new(&self.store, self.store.reserve_blobs(blobs)?)?;
-        Ok(Phase::Pending(Box::new(Pending { manifest, transfer })))
+        let transfer = Transfer::new(&self.store, self.store.reserve_blobs(tree.blobs())?)?;
+        Ok(Phase::Pending(Box::new(Pending { tree, transfer })))
     }
 
     /// Reserve one actual body transfer. Only the scheduler-designated
@@ -373,7 +394,7 @@ impl TreeIngress {
                     );
                     return Err(NativeUploadAlreadyStaged.into());
                 }
-                Phase::Preparing | Phase::Publishing => return Err(NativeServiceBusy.into()),
+                Phase::Preparing(_) | Phase::Publishing(_) => return Err(NativeServiceBusy.into()),
                 Phase::Failed | Phase::Cancelled => return Err(NativeLeaseRejected::Expired.into()),
             }
         };
@@ -424,16 +445,20 @@ impl TreeIngress {
         let mut pending = {
             let mut state = Self::session(&session)?;
             state.touch(self.limits)?;
-            match &state.phase {
+            let declaration = match &state.phase {
                 Phase::Ready(lease) => return Ok(lease.id()),
-                Phase::Pending(pending) => ensure!(
-                    pending.transfer.complete(),
-                    "tree ingress upload incomplete"
-                ),
-                Phase::Preparing | Phase::Publishing => return Err(NativeServiceBusy.into()),
+                Phase::Pending(pending) => {
+                    ensure!(
+                        pending.transfer.complete(),
+                        "tree ingress upload incomplete"
+                    );
+                    pending.tree.shared_manifest()
+                }
+                Phase::Preparing(_) | Phase::Publishing(_) => return Err(NativeServiceBusy.into()),
                 Phase::Failed | Phase::Cancelled => return Err(NativeLeaseRejected::Expired.into()),
-            }
-            let Phase::Pending(pending) = std::mem::replace(&mut state.phase, Phase::Publishing)
+            };
+            let Phase::Pending(pending) =
+                std::mem::replace(&mut state.phase, Phase::Publishing(declaration))
             else {
                 return Err(anyhow!("tree ingress publication phase changed"));
             };
@@ -450,7 +475,7 @@ impl TreeIngress {
             Ok(result) => result,
             Err(error) => {
                 let mut state = Self::session(&session)?;
-                if matches!(state.phase, Phase::Publishing) {
+                if matches!(state.phase, Phase::Publishing(_)) {
                     state.phase = Phase::Failed;
                 }
                 drop(state);
@@ -461,7 +486,7 @@ impl TreeIngress {
         if let Err(error) = admitted {
             let mut state = Self::session(&session)?;
             ensure!(
-                matches!(state.phase, Phase::Publishing),
+                matches!(state.phase, Phase::Publishing(_)),
                 NativeLeaseRejected::Expired
             );
             state.expires = self.limits.deadline();
@@ -469,11 +494,16 @@ impl TreeIngress {
             drop(state);
             return Err(error);
         }
-        let Pending { manifest, transfer } = *pending;
-        let published = transfer.publish_async(&self.store, manifest).await;
+        let Pending { tree, transfer } = *pending;
+        let published = async {
+            let lease = transfer.publish_async(&self.store, tree).await?;
+            let store = self.store.clone();
+            tokio::task::spawn_blocking(move || store.remember_shared_tree(lease)).await?
+        }
+        .await;
         let mut state = Self::session(&session)?;
         ensure!(
-            matches!(state.phase, Phase::Publishing),
+            matches!(state.phase, Phase::Publishing(_)),
             NativeLeaseRejected::Expired
         );
         state.expires = self.limits.deadline();
@@ -899,18 +929,19 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn duplicate_ingress_admits_only_actual_resident_allocation() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let probe_dir = tempfile::tempdir_in(dir.path())?;
+    fn single_blob_capacity_store(
+        dir: &std::path::Path,
+        payload: &[u8],
+    ) -> Result<(NativeStore, u64)> {
+        let probe_dir = tempfile::tempdir_in(dir)?;
         let probe = NativeStore::open(probe_dir.path())?;
-        let footprint = probe.stage(&b"object"[..])?.allocated_bytes();
+        let footprint = probe.stage(payload)?.allocated_bytes();
         drop(probe);
         probe_dir.close()?;
         let store = NativeStore::open_managed(
             1,
-            dir.path(),
-            dir.path(),
+            dir,
+            dir,
             crate::SpacePolicy {
                 min_available_bytes: 1,
                 target_available_bytes: 1,
@@ -920,6 +951,409 @@ mod tests {
                 gc_batch: 8,
             },
         )?;
+        Ok((store, footprint))
+    }
+
+    fn large_ingress_service(store: &NativeStore, metadata_mib: usize) -> Result<Arc<TreeIngress>> {
+        Ok(Arc::new(TreeIngress::new(
+            store.clone(),
+            TreeIngressLimits {
+                metadata_bytes: metadata_mib * 1024 * 1024,
+                ..limits()
+            },
+        )?))
+    }
+
+    fn repeated_payloads(count: u32, repeats: usize) -> Vec<Vec<u8>> {
+        (0..count)
+            .map(|i| i.to_le_bytes().repeat(repeats))
+            .collect()
+    }
+
+    fn repeated_tree(entries: usize, payloads: &[Vec<u8>]) -> Result<TreeManifest> {
+        let names = (0..entries)
+            .map(|i| format!("file-{i:08}"))
+            .collect::<Vec<_>>();
+        let parts = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), payloads[i % payloads.len()].as_slice()))
+            .collect::<Vec<_>>();
+        manifest(&parts)
+    }
+
+    fn concurrent_resident_offers(
+        service: &TreeIngress,
+        owner: PeerId,
+        declarations: Vec<(Ticket, TreeManifest)>,
+        id: TreeId,
+    ) -> Result<()> {
+        std::thread::scope(|scope| {
+            let offers = declarations
+                .into_iter()
+                .map(|(ticket, declaration)| {
+                    scope.spawn(move || service.offer(ticket, owner, declaration))
+                })
+                .collect::<Vec<_>>();
+            for offer in offers {
+                let offer = offer
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("concurrent offer panicked"))??;
+                assert_eq!(offer.id, id);
+                assert_eq!(offer.missing, [] as [BlobRef; 0]);
+            }
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn verified_ingress_reuses_declaration_and_shared_pins_until_durable_reopen() -> Result<()>
+    {
+        use crate::store::reservation_observation::{TreeWork, Work};
+        use std::io::Read;
+
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let service = large_ingress_service(&store, 8)?;
+        let owner = PeerId::from_digest([1; 32]);
+        let payloads = repeated_payloads(16, 32);
+        let tree = repeated_tree(512, &payloads)?;
+        let id = tree.id()?;
+        let ticket = Ticket(rand::random());
+        let offer = service.offer(ticket, owner, tree.clone())?;
+        assert_eq!(offer.id, id);
+        assert_eq!(offer.missing.len(), payloads.len());
+        let expected = |count| TreeWork {
+            verifications: count,
+            verified_entries: count * tree.entries.len(),
+            closure_entries: count * payloads.len(),
+            charges: count,
+            ..TreeWork::default()
+        };
+        assert_eq!(store.take_tree_work(), expected(1));
+        let proof = {
+            let session = service.get(ticket)?;
+            let session = TreeIngress::session(&session)?;
+            let Phase::Pending(pending) = &session.phase else {
+                anyhow::bail!("new input should require upload");
+            };
+            let proof = Arc::clone(&pending.tree);
+            drop(session);
+            proof
+        };
+        let charged = service.registry()?.bytes;
+        assert_eq!(service.offer(ticket, owner, tree.clone())?, offer);
+        assert_eq!(service.registry()?.bytes, charged);
+        assert_eq!(store.take_tree_work(), TreeWork::default());
+        for bytes in &payloads {
+            supply(&service, ticket, owner, bytes)?;
+        }
+        assert_eq!(service.commit(ticket).await?, id);
+        // No second verification, decode, or closure allocation on publication.
+        assert_eq!(store.take_tree_work(), TreeWork::default());
+        let lease = store
+            .lookup_shared_tree(id)?
+            .context("missing live input")?;
+        assert!(std::ptr::eq(lease.manifest(), proof.manifest()));
+        assert!(std::ptr::eq(lease.blobs(), proof.blobs()));
+        assert_eq!(lease.manifest(), &tree);
+        for bytes in &payloads {
+            let mut actual = Vec::new();
+            lease
+                .open_blob(ContentId::of(bytes))?
+                .read_to_end(&mut actual)?;
+            assert_eq!(&actual, bytes);
+        }
+        drop(proof);
+        store.take_reservation_work();
+        let tickets = (0..8).map(|_| Ticket(rand::random())).collect::<Vec<_>>();
+        let declarations = tickets
+            .iter()
+            .map(|&ticket| (ticket, tree.clone()))
+            .collect();
+        concurrent_resident_offers(&service, owner, declarations, id)?;
+        assert_eq!(store.take_tree_work(), expected(tickets.len()));
+        // Live lease: no disk manifest decode, presence probe, or new root pin.
+        assert_eq!(store.take_reservation_work(), Work::default());
+        for &ticket in &tickets {
+            let session = service.get(ticket)?;
+            let session = TreeIngress::session(&session)?;
+            let Phase::Ready(warm) = &session.phase else {
+                anyhow::bail!("resident input should be ready");
+            };
+            let same = Arc::ptr_eq(warm, &lease);
+            drop(session);
+            assert!(same);
+        }
+        service.release(ticket)?;
+        drop(lease);
+        assert_eq!(store.evict_tree(id)?, crate::Eviction::Pinned);
+        assert_eq!(store.collect_garbage(32)?.blobs, 0);
+        for ticket in tickets {
+            assert_eq!(service.commit(ticket).await?, id);
+            service.release(ticket)?;
+        }
+        assert_eq!(service.registry()?.bytes, 0);
+        drop((service, store));
+        verify_cold_reopened_tree(dir.path(), ticket, owner, &tree, id, payloads.len()).await
+    }
+
+    async fn verify_cold_reopened_tree(
+        dir: &std::path::Path,
+        ticket: Ticket,
+        owner: PeerId,
+        tree: &TreeManifest,
+        id: TreeId,
+        distinct_blobs: usize,
+    ) -> Result<()> {
+        use crate::store::reservation_observation::{TreeWork, Work};
+        // A cold reopened store must independently check the durable record
+        // and every physical member, but needs no second manifest digest.
+        let store = NativeStore::open(dir)?;
+        let service = large_ingress_service(&store, 8)?;
+        let offer = service.offer(ticket, owner, tree.clone())?;
+        assert_eq!(offer.id, id);
+        assert_eq!(offer.missing, [] as [BlobRef; 0]);
+        assert_eq!(
+            store.take_tree_work(),
+            TreeWork {
+                decodes: 1,
+                decoded_entries: tree.entries.len(),
+                verifications: 1,
+                verified_entries: tree.entries.len(),
+                closure_entries: distinct_blobs,
+                charges: 1,
+            }
+        );
+        assert_eq!(
+            store.take_reservation_work(),
+            Work {
+                probes: distinct_blobs,
+                tree_pins: 1,
+                ..Work::default()
+            }
+        );
+        assert_eq!(service.commit(ticket).await?, id);
+        assert_eq!(store.evict_tree(id)?, crate::Eviction::Pinned);
+        service.release(ticket)?;
+        assert!(matches!(
+            store.evict_tree(id)?,
+            crate::Eviction::Removed { .. }
+        ));
+        assert_eq!(
+            store.collect_garbage(32)?.blobs,
+            u64::try_from(distinct_blobs)?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_ingress_declarations_and_payloads_do_not_change_a_bound_ticket() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let service = Arc::new(TreeIngress::new(store.clone(), limits())?);
+        let owner = PeerId::from_digest([1; 32]);
+        let other = PeerId::from_digest([2; 32]);
+        let ticket = Ticket(rand::random());
+        let tree = manifest(&[("a", b"alpha")])?;
+        let malformed = manifest(&[("undeclared/child", b"alpha")])?;
+        assert!(service.offer(ticket, owner, malformed.clone()).is_err());
+        assert_eq!(service.registry()?.bytes, 0);
+        let offer = service.offer(ticket, owner, tree.clone())?;
+        let charge = service.registry()?.bytes;
+        let mut changed = tree.clone();
+        changed.root.modified.seconds += 1;
+        assert!(service.offer(ticket, owner, changed).is_err());
+        assert!(service.offer(ticket, owner, malformed).is_err());
+        assert!(matches!(
+            service.offer(ticket, other, tree.clone()),
+            Err(error) if error.downcast_ref::<NativeLeaseRejected>() == Some(&NativeLeaseRejected::Unauthorized)
+        ));
+        assert_eq!(service.registry()?.bytes, charge);
+        assert_eq!(service.offer(ticket, owner, tree.clone())?, offer);
+        assert!(service.commit(ticket).await.is_err());
+        assert!(
+            service
+                .upload_reader(
+                    ticket,
+                    owner,
+                    offer.missing[0],
+                    BlobEncoding::Raw,
+                    &b"wrong"[..]
+                )
+                .is_err()
+        );
+        assert_eq!(service.refresh(ticket)?, offer);
+        assert_eq!(store.stats()?.trees, 0);
+        supply(&service, ticket, owner, b"alpha")?;
+        assert_eq!(service.commit(ticket).await?, tree.id()?);
+        assert!(service.offer(ticket, other, tree.clone()).is_err());
+        assert_eq!(service.offer(ticket, owner, tree)?.missing, []);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn release_during_publication_does_not_resurrect_ingress_ticket() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let service = Arc::new(TreeIngress::new(store.clone(), limits())?);
+        let owner = PeerId::from_digest([1; 32]);
+        let ticket = Ticket(rand::random());
+        let tree = manifest(&[("a", b"alpha")])?;
+        let id = tree.id()?;
+        service.offer(ticket, owner, tree.clone())?;
+        supply(&service, ticket, owner, b"alpha")?;
+        let (entered, resume) = store.pause_next_reservation()?;
+        let commit = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move { service.commit(ticket).await })
+        };
+        tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(10)))
+            .await??;
+        assert!(
+            matches!(service.offer(ticket, owner, tree), Err(error) if error.is::<NativeServiceBusy>())
+        );
+        service.release(ticket)?;
+        resume.send(())?;
+        let error = commit
+            .await?
+            .expect_err("released ticket must not acquire a lease");
+        assert_eq!(
+            error.downcast_ref::<NativeLeaseRejected>(),
+            Some(&NativeLeaseRejected::Expired)
+        );
+        assert!(service.refresh(ticket).is_err());
+        assert_eq!(service.registry()?.bytes, 0);
+        let lease = store
+            .lookup_tree(id)?
+            .context("owned publication must finish durably")?;
+        assert_eq!(lease.id(), id);
+        drop(lease);
+        assert!(matches!(
+            store.evict_tree(id)?,
+            crate::Eviction::Removed { .. }
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retryable_resident_pressure_preserves_verified_ingress_stages() -> Result<()> {
+        let dir = crate::store::immediate_allocation_tempdir()?;
+        let (store, footprint) = single_blob_capacity_store(dir.path(), b"first")?;
+        let service = Arc::new(TreeIngress::new(store.clone(), limits())?);
+        let owner = PeerId::from_digest([1; 32]);
+        let a = Ticket(rand::random());
+        let b = Ticket(rand::random());
+        let first = manifest(&[("first", b"first")])?;
+        let second = manifest(&[("second", b"other")])?;
+        service.offer(a, owner, first.clone())?;
+        supply(&service, a, owner, b"first")?;
+        assert_eq!(service.commit(a).await?, first.id()?);
+        service.offer(b, owner, second.clone())?;
+        supply(&service, b, owner, b"other")?;
+        store.take_tree_work();
+        let error = service
+            .commit(b)
+            .await
+            .expect_err("pinned resident quota must prevent publication");
+        assert!(error.is::<crate::StageSpaceExhausted>());
+        assert!(
+            service.refresh(b)?.missing.is_empty(),
+            "stage lost on retryable pressure"
+        );
+        assert_eq!(
+            store.take_tree_work(),
+            crate::store::reservation_observation::TreeWork::default()
+        );
+        assert_eq!(store.evict_tree(first.id()?)?, crate::Eviction::Pinned);
+        service.release(a)?;
+        let reclaimed = store.maintain_space()?.context("missing space policy")?;
+        assert_eq!(reclaimed.evicted_roots, 1);
+        assert!(reclaimed.target_satisfied);
+        assert_eq!(service.commit(b).await?, second.id()?);
+        assert_eq!(
+            store.take_tree_work(),
+            crate::store::reservation_observation::TreeWork::default()
+        );
+        assert_eq!(store.stats()?.allocated_bytes, footprint);
+        assert_eq!(store.space_status()?.staged_bytes, Some(0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "large ingress-to-durable-publication benchmark"]
+    async fn benchmark_verified_tree_ingress() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let service = large_ingress_service(&store, 128)?;
+        let owner = PeerId::from_digest([1; 32]);
+        let payloads = repeated_payloads(256, 1024);
+        let tree = repeated_tree(20_000, &payloads)?;
+        let id = tree.id()?;
+        let ticket = Ticket(rand::random());
+        let declaration = tree.clone();
+        let started = Instant::now();
+        let offer = service.offer(ticket, owner, declaration)?;
+        let cold_offer = started.elapsed();
+        assert_eq!(offer.missing.len(), payloads.len());
+        for payload in &payloads {
+            supply(&service, ticket, owner, payload)?;
+        }
+        let upload = started.elapsed().saturating_sub(cold_offer);
+        let before_commit = Instant::now();
+        assert_eq!(service.commit(ticket).await?, id);
+        let cold_commit = before_commit.elapsed();
+        eprintln!(
+            "cold offer={cold_offer:?}, upload={upload:?}, durable commit={cold_commit:?}, total={:?}, work={:?}, reservations={:?}",
+            started.elapsed(),
+            store.take_tree_work(),
+            store.take_reservation_work()
+        );
+        let declaration = tree.clone();
+        let started = Instant::now();
+        assert_eq!(
+            service.offer(ticket, owner, declaration)?.missing,
+            [] as [BlobRef; 0]
+        );
+        eprintln!(
+            "exact replay={:?}, work={:?}, reservations={:?}",
+            started.elapsed(),
+            store.take_tree_work(),
+            store.take_reservation_work()
+        );
+        let declaration = tree.clone();
+        let warm_ticket = Ticket(rand::random());
+        let started = Instant::now();
+        assert_eq!(
+            service.offer(warm_ticket, owner, declaration)?.missing,
+            [] as [BlobRef; 0]
+        );
+        assert_eq!(service.commit(warm_ticket).await?, id);
+        eprintln!(
+            "warm offer+commit={:?}, work={:?}, reservations={:?}",
+            started.elapsed(),
+            store.take_tree_work(),
+            store.take_reservation_work()
+        );
+        let declarations = (0..8)
+            .map(|_| (Ticket(rand::random()), tree.clone()))
+            .collect::<Vec<_>>();
+        let started = Instant::now();
+        concurrent_resident_offers(&service, owner, declarations, id)?;
+        eprintln!(
+            "8 concurrent warm offers={:?}, work={:?}, reservations={:?}",
+            started.elapsed(),
+            store.take_tree_work(),
+            store.take_reservation_work()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_ingress_admits_only_actual_resident_allocation() -> Result<()> {
+        let dir = crate::store::immediate_allocation_tempdir()?;
+        let (store, footprint) = single_blob_capacity_store(dir.path(), b"object")?;
         let service = Arc::new(TreeIngress::new(store.clone(), limits())?);
         let owner = PeerId::from_digest([1; 32]);
         let first = manifest(&[("first", b"object")])?;

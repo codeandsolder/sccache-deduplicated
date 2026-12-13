@@ -248,6 +248,11 @@ fn identity_commands(
                 .arg(flag_infer_long("role").value_parser(["scheduler", "worker", "node"]).required(true)),
         )
         .subcommand(
+            ClapCommand::new("scheduler-catalog-directory")
+                .about("Print the result catalog directory from a validated scheduler configuration")
+                .arg(config_with_help_message("Use the scheduler configuration at PATH").required(true)),
+        )
+        .subcommand(
             ClapCommand::new("cluster-migrate-registry")
                 .about("Convert the stopped scheduler registry to the current node metadata format")
                 .arg(flag_infer_long("directory").value_parser(clap::value_parser!(PathBuf)).required(true)),
@@ -397,8 +402,13 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
                 .clone(),
         },
         Some(("enrollment-directory", matches)) => {
-            Command::EnrollmentDirectory(enrollment_directory(matches)?)
+            Command::PrintDirectory(enrollment_directory(matches)?)
         }
+        Some(("scheduler-catalog-directory", matches)) => Command::PrintDirectory(
+            load_service_config(matches, config::scheduler::from_path)?
+                .native_cache
+                .index_directory,
+        ),
         Some(("cluster-migrate-registry", matches)) => Command::ClusterMigrateRegistry {
             directory: matches
                 .get_one::<PathBuf>("directory")

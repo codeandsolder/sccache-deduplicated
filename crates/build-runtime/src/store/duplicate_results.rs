@@ -65,7 +65,11 @@ impl OutputIdentity {
     }
 }
 
-pub(super) fn initialize(write: &WriteTransaction, live_actions: bool) -> Result<()> {
+pub(super) fn initialize(
+    write: &WriteTransaction,
+    kind: history::HistoryKind,
+    live_actions: bool,
+) -> Result<()> {
     write.open_table(ACTION_DIGESTS)?;
     write.open_multimap_table(OUTPUT_ACTIONS)?;
     write.open_multimap_table(RESULT_ACTIONS)?;
@@ -99,17 +103,17 @@ pub(super) fn initialize(write: &WriteTransaction, live_actions: bool) -> Result
         drop(results);
         drop(actions);
     }
-    history::seed_duplicate_index(write)?;
+    history::seed_duplicate_index(write, kind)?;
     write.open_table(STATE)?.insert(INITIALIZED, 1)?;
     Ok(())
 }
 
-pub(super) fn reset(write: &WriteTransaction) -> Result<()> {
+pub(super) fn reset(write: &WriteTransaction, kind: history::HistoryKind) -> Result<()> {
     write.delete_table(ACTION_DIGESTS)?;
     write.delete_multimap_table(OUTPUT_ACTIONS)?;
     write.delete_multimap_table(RESULT_ACTIONS)?;
     write.delete_table(STATE)?;
-    initialize(write, false)
+    initialize(write, kind, false)
 }
 
 pub(super) fn forget(write: &WriteTransaction, action: ActionKey) -> Result<()> {

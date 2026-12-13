@@ -1,4 +1,4 @@
-//! Standalone immutable metadata benchmarks. No network or CAS payload I/O.
+//! Standalone immutable metadata and worker-ingress benchmarks without network I/O.
 #![cfg(all(target_os = "linux", feature = "store"))]
 
 use anyhow::{Context, Result, bail, ensure};
@@ -93,19 +93,25 @@ fn measure(
 }
 
 fn tree(namespace: u32, files: u32) -> Result<TreeManifest> {
+    tree_with_blobs(files, |i| {
+        let key = if i % 4 == 3 { i - 1 } else { i };
+        let id = ContentId::of(&((u64::from(namespace) << 32) | u64::from(key)).to_le_bytes());
+        Ok(BlobRef {
+            id,
+            size: 1024 + u64::from(key % 4096),
+        })
+    })
+}
+
+fn tree_with_blobs(files: u32, blob: impl Fn(u32) -> Result<BlobRef>) -> Result<TreeManifest> {
     let root = TreeMetadata::COMPILER_DIRECTORY;
     let mut entries =
         BTreeMap::from([(TreePath::new(b"lib".to_vec())?, TreeEntry::Directory(root))]);
     for i in 0..files {
-        let key = if i % 4 == 3 { i - 1 } else { i };
-        let id = ContentId::of(&((u64::from(namespace) << 32) | u64::from(key)).to_le_bytes());
         entries.insert(
             TreePath::new(format!("lib/object-{i:05}.rlib").into_bytes())?,
             TreeEntry::File {
-                blob: BlobRef {
-                    id,
-                    size: 1024 + u64::from(key % 4096),
-                },
+                blob: blob(i)?,
                 metadata: TreeMetadata::compiler_file(0o644),
             },
         );
@@ -454,6 +460,146 @@ fn benchmark_manifest_metadata() -> Result<()> {
                     sessions.close_remote_tree(offer.ticket, sender).await?;
                 }
                 ensure!(transport.attempts.load(Ordering::Relaxed) == N * 8);
+                Ok(())
+            })
+        },
+    )
+}
+
+/// Count allocator traffic across the actual worker offer and publication,
+/// including blocking runtime threads. Construct the incoming declarations
+/// outside the measurement, as if they have already been decoded from wire.
+#[test]
+#[ignore = "worker ingress latency and allocation benchmark"]
+fn benchmark_worker_tree_ingress() -> Result<()> {
+    use sccache_build::{BlobEncoding, NativeStore, TreeIngress, TreeIngressLimits, wire::Ticket};
+
+    const DISTINCT: u32 = 256;
+    let payloads = (0..DISTINCT)
+        .map(|i| {
+            let bytes = i.to_le_bytes().repeat(1024);
+            let blob = BlobRef {
+                id: ContentId::of(&bytes),
+                size: u64::try_from(bytes.len())?,
+            };
+            Ok((blob, bytes))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let manifest = tree_with_blobs(20_000, |i| Ok(payloads[usize::try_from(i % DISTINCT)?].0))?;
+    let metadata = sccache_binary_codec::encoding().encoded_size(&manifest)?;
+    let id = manifest.id()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let service = Arc::new(TreeIngress::new(
+        store.clone(),
+        TreeIngressLimits {
+            idle_timeout: Duration::from_secs(60),
+            metadata_bytes: 128 * 1024 * 1024,
+            concurrent_uploads: 8,
+            uploads_per_tree: 4,
+        },
+    )?);
+    let owner = PeerId::from_digest([1; 32]);
+    let ticket = Ticket([0; 32]);
+    let declaration = manifest.clone();
+    measure("worker ingress cold offer", 1, metadata, || {
+        let offer = service.offer(ticket, owner, declaration)?;
+        ensure!(offer.id == id && offer.missing.len() == payloads.len());
+        Ok(())
+    })?;
+    let declaration = manifest.clone();
+    measure("worker ingress pending replay", 1, metadata, || {
+        let offer = service.offer(ticket, owner, declaration)?;
+        ensure!(offer.id == id && offer.missing.len() == payloads.len());
+        Ok(())
+    })?;
+    measure(
+        "worker ingress upload and durable commit",
+        1,
+        metadata,
+        || {
+            for (blob, bytes) in &payloads {
+                ensure!(service.upload_reader(
+                    ticket,
+                    owner,
+                    *blob,
+                    BlobEncoding::Raw,
+                    bytes.as_slice()
+                )?);
+            }
+            ensure!(runtime.block_on(service.commit(ticket))? == id);
+            Ok(())
+        },
+    )?;
+    let declaration = manifest.clone();
+    measure("worker ingress ready replay", 1, metadata, || {
+        ensure!(
+            service
+                .offer(ticket, owner, declaration)?
+                .missing
+                .is_empty()
+        );
+        ensure!(runtime.block_on(service.commit(ticket))? == id);
+        Ok(())
+    })?;
+    let declaration = manifest.clone();
+    let warm_ticket = Ticket([1; 32]);
+    measure("worker ingress warm offer and commit", 1, metadata, || {
+        ensure!(
+            service
+                .offer(warm_ticket, owner, declaration)?
+                .missing
+                .is_empty()
+        );
+        ensure!(runtime.block_on(service.commit(warm_ticket))? == id);
+        Ok(())
+    })?;
+    measure_concurrent_worker_ingress(&service, owner, &manifest, id, metadata)?;
+    let lease = store.lookup_tree(id)?.context("durable input missing")?;
+    ensure!(lease.manifest() == &manifest);
+    for (blob, bytes) in &payloads {
+        let mut actual = Vec::new();
+        std::io::Read::read_to_end(&mut lease.open_blob(blob.id)?, &mut actual)?;
+        ensure!(&actual == bytes);
+    }
+    Ok(())
+}
+
+fn measure_concurrent_worker_ingress(
+    service: &sccache_build::TreeIngress,
+    owner: PeerId,
+    manifest: &TreeManifest,
+    id: TreeId,
+    metadata: u64,
+) -> Result<()> {
+    use sccache_build::wire::Ticket;
+    const CONCURRENT: u8 = 8;
+    let declarations = (2..2 + CONCURRENT)
+        .map(|i| (Ticket([i; 32]), manifest.clone()))
+        .collect::<Vec<_>>();
+    measure(
+        "worker ingress concurrent warm offers",
+        usize::from(CONCURRENT),
+        metadata,
+        || {
+            std::thread::scope(|scope| {
+                let tasks = declarations
+                    .into_iter()
+                    .map(|(ticket, declaration)| {
+                        scope.spawn(move || {
+                            let offer = service.offer(ticket, owner, declaration)?;
+                            ensure!(offer.id == id && offer.missing.is_empty());
+                            Ok::<_, anyhow::Error>(())
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                for task in tasks {
+                    task.join()
+                        .map_err(|_| anyhow::anyhow!("ingress benchmark worker panicked"))??;
+                }
                 Ok(())
             })
         },

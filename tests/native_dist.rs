@@ -2417,7 +2417,7 @@ impl Drop for LocalService {
 }
 
 #[test]
-fn enrollment_directory_is_read_from_validated_service_configuration() -> Result<()> {
+fn service_directories_are_read_from_validated_configuration() -> Result<()> {
     use sccache::config::node::{NodeConfig, Submission};
 
     let temporary = tempfile::tempdir()?;
@@ -2499,6 +2499,23 @@ fn enrollment_directory_is_read_from_validated_service_configuration() -> Result
             expected.to_str().context("fixture path")?
         );
     }
+    let output = peer_command()
+        .args(["scheduler-catalog-directory", "--config"])
+        .arg(root.join("scheduler.toml"))
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?.trim_end(),
+        scheduler
+            .native_cache
+            .index_directory
+            .to_str()
+            .context("fixture path")?
+    );
     Ok(())
 }
 
@@ -2627,6 +2644,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         };
         collector.collect(|spans| spans.iter().any(matches_failure))?;
     }
+    trace_rust_closure_pair(root, &service, &collector)?;
     service.stop()?;
     fleet.finish()?;
     Ok(())
@@ -3171,6 +3189,97 @@ fn assert_c_source_proof_hits(previous: &[(String, String)], replay: &[(String, 
         assert_eq!(replayed_key, key);
         assert_eq!(origin, "hit", "{replay:?}");
     }
+}
+
+fn trace_rust_closure_pair(
+    root: &Path,
+    service: &LocalService,
+    collector: &TraceCollector,
+) -> Result<()> {
+    let rustc = compiler()?;
+    fs::write(
+        root.join("closure_probe.rs"),
+        "pub fn closure_probe() -> u32 { 42 }",
+    )?;
+    let artifact = root.join("libclosure_probe.rmeta");
+    let mut produced = None;
+    for _ in 0..2 {
+        let output = service
+            .command(executable::sccache())
+            .arg(&rustc)
+            .args([
+                "--crate-name",
+                "closure_probe",
+                "--crate-type=rlib",
+                "--emit=metadata",
+                "closure_probe.rs",
+            ])
+            .current_dir(root)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "Rust closure probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = fs::read(&artifact)?;
+        if let Some(previous) = &produced {
+            assert_eq!(previous, &bytes);
+        }
+        produced = Some(bytes);
+        fs::remove_file(&artifact)?;
+    }
+    let spans = collector.collect(|spans| {
+        ["worker", "hit"].into_iter().all(|outcome| {
+            spans.iter().any(|stage| {
+                stage.name == "native_stage"
+                    && trace_attribute(stage, "sccache.compiler").as_deref() == Some("rustc")
+                    && trace_attribute(stage, "sccache.outcome").as_deref() == Some(outcome)
+                    && verified_closure_span(spans, stage).is_some()
+            })
+        })
+    })?;
+    let mut pair = Vec::new();
+    for outcome in ["worker", "hit"] {
+        let stage = spans
+            .iter()
+            .find(|stage| {
+                stage.name == "native_stage"
+                    && trace_attribute(stage, "sccache.compiler").as_deref() == Some("rustc")
+                    && trace_attribute(stage, "sccache.outcome").as_deref() == Some(outcome)
+            })
+            .context("missing completed Rust stage")?;
+        let closure =
+            verified_closure_span(&spans, stage).context("missing verified closure audit")?;
+        let fields = serde_json::from_str::<Vec<(String, String)>>(
+            &trace_attribute(closure, "sccache.key.components")
+                .context("missing closure fields")?,
+        )?
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+        assert!(fields.contains_key("closure/digest"));
+        assert!(fields.contains_key("closure/role/content"));
+        assert!(fields.contains_key("closure/absence"));
+        assert!(fields.contains_key("context/command/arguments"));
+        pair.push((trace_attribute(stage, "sccache.action_key"), fields));
+    }
+    assert_eq!(
+        pair[0], pair[1],
+        "execution and verified cache hit must explain the same closure"
+    );
+    Ok(())
+}
+
+fn verified_closure_span<'a>(
+    spans: &'a [opentelemetry_proto::tonic::trace::v1::Span],
+    stage: &opentelemetry_proto::tonic::trace::v1::Span,
+) -> Option<&'a opentelemetry_proto::tonic::trace::v1::Span> {
+    let key = trace_attribute(stage, "sccache.action_key")?;
+    spans.iter().find(|span| {
+        span.trace_id == stage.trace_id
+            && trace_attribute(span, "sccache.key.kind").as_deref()
+                == Some("native-runtime-closure-v1")
+            && trace_attribute(span, "sccache.key.digest").as_deref() == Some(key.as_str())
+    })
 }
 
 fn complete_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> bool {

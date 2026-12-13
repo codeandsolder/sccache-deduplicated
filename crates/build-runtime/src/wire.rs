@@ -408,6 +408,14 @@ impl ActionRequest {
         Ok(())
     }
 
+    /// Exact execution context used to bind observed semantic results.
+    /// The returned components explain the runtime-context digest without
+    /// including the admitted root or the resolved dependency evidence.
+    #[must_use = "these components identify the exact execution context"]
+    pub const fn execution_context_fingerprint(&self) -> &ActionFingerprint {
+        &self.fingerprint
+    }
+
     /// Exact declaration identity, distinct from its potentially normalized result key.
     /// # Errors
     /// The request could not be serialized.
