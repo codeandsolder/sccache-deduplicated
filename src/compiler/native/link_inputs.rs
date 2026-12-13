@@ -1533,12 +1533,7 @@ impl LinkInputs {
             generated_paths,
             normalized,
         )?;
-        let mut linker_companions = auxiliary::AuxiliaryOutputs::default();
-        for (path, presence) in &closure.outputs {
-            if closure.primary_output.as_ref() != Some(path) {
-                linker_companions.file(path.clone(), presence.required());
-            }
-        }
+        let linker_companions = linker_companion_outputs(&closure);
         let archive_projection = archive_sources
             .as_ref()
             .map(|sources| inputs.selected_native_files(sources))
@@ -1571,6 +1566,16 @@ impl LinkInputs {
             environment,
         })
     }
+}
+
+fn linker_companion_outputs(closure: &closure::LinkClosure) -> auxiliary::AuxiliaryOutputs {
+    let mut linker_companions = auxiliary::AuxiliaryOutputs::default();
+    for (path, presence) in &closure.outputs {
+        if closure.primary_output.as_ref() != Some(path) {
+            linker_companions.file(path.clone(), presence.required());
+        }
+    }
+    linker_companions
 }
 
 fn observe_compound_source(
