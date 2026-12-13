@@ -165,8 +165,9 @@ reordering from added/removed operands, then compare option-family digests to
 locate changes despite shifted positions. All roles are independently bounded
 and use deterministic digest partitions above 128 entries. No raw operands
 are exported. Initial and resolved execution identities are recorded when
-available, with identical audit records deduplicated and a separate bounded
-budget so frontend evidence is not displaced. The audit never changes cache
+available, with identical audit records deduplicated. Native action fingerprints
+and command arguments each have their own bounded initial/final stage budget,
+so frontend evidence cannot displace either one. The audit never changes cache
 identity, invocation semantics, or the execution decision.
 
 ### Rust dependency evidence

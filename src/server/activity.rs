@@ -262,20 +262,37 @@ impl KeyEvidence {
 const MAX_NATIVE_STAGES: usize = 8;
 const MAX_KEY_EVIDENCE: usize = 8;
 // Initial and verified execution identities may differ for each native stage.
-const MAX_NATIVE_ARGUMENT_EVIDENCE: usize = MAX_NATIVE_STAGES * 2;
+const MAX_NATIVE_EVIDENCE: usize = MAX_NATIVE_STAGES * 2;
 pub(crate) const NATIVE_ARGUMENT_EVIDENCE_KIND: &str = "native-command-arguments-v1";
 
-fn evidence_limit(kind: &str) -> usize {
-    if kind == NATIVE_ARGUMENT_EVIDENCE_KIND {
-        MAX_NATIVE_ARGUMENT_EVIDENCE
-    } else {
-        MAX_KEY_EVIDENCE
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvidenceRole {
+    Frontend,
+    NativeAction,
+    NativeArguments,
+}
+
+impl EvidenceRole {
+    const ALL: [Self; 3] = [Self::Frontend, Self::NativeAction, Self::NativeArguments];
+
+    fn of(kind: &str) -> Self {
+        match kind {
+            NATIVE_ARGUMENT_EVIDENCE_KIND => Self::NativeArguments,
+            crate::build_runtime::EXECUTION_SCHEMA | crate::build_runtime::COMPILER_SCHEMA => {
+                Self::NativeAction
+            }
+            _ => Self::Frontend,
+        }
+    }
+
+    const fn limit(self) -> usize {
+        match self {
+            Self::Frontend => MAX_KEY_EVIDENCE,
+            Self::NativeAction | Self::NativeArguments => MAX_NATIVE_EVIDENCE,
+        }
     }
 }
 
-fn native_argument_evidence(kind: &str) -> bool {
-    kind == NATIVE_ARGUMENT_EVIDENCE_KIND
-}
 const MAX_WORKER_NAMES: usize = 128;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -474,18 +491,13 @@ impl TraceHistory {
                 .native_stages
                 .windows(2)
                 .all(|pair| pair[0].end <= pair[1].end)
-            && self
-                .key_evidence
-                .iter()
-                .filter(|e| native_argument_evidence(&e.kind))
-                .count()
-                <= MAX_NATIVE_ARGUMENT_EVIDENCE
-            && self
-                .key_evidence
-                .iter()
-                .filter(|e| !native_argument_evidence(&e.kind))
-                .count()
-                <= MAX_KEY_EVIDENCE
+            && EvidenceRole::ALL.into_iter().all(|role| {
+                self.key_evidence
+                    .iter()
+                    .filter(|e| EvidenceRole::of(&e.kind) == role)
+                    .count()
+                    <= role.limit()
+            })
             && self
                 .key_evidence
                 .iter()
@@ -1448,13 +1460,14 @@ pub(crate) fn key_evidence(kind: &str, digest: &str, fields: Vec<(impl Into<Stri
         if let Some(activity) = current {
             let mut state = lock(&activity.state);
             let offset = nanos(activity.started.elapsed());
+            let role = EvidenceRole::of(kind);
             if state
                 .history
                 .key_evidence
                 .iter()
-                .filter(|e| native_argument_evidence(&e.kind) == native_argument_evidence(kind))
+                .filter(|e| EvidenceRole::of(&e.kind) == role)
                 .count()
-                < evidence_limit(kind)
+                < role.limit()
             {
                 let evidence = KeyEvidence {
                     kind: kind.into(),
@@ -1466,7 +1479,7 @@ pub(crate) fn key_evidence(kind: &str, digest: &str, fields: Vec<(impl Into<Stri
                     offset,
                 };
                 if evidence.valid(offset)
-                    && (!native_argument_evidence(kind)
+                    && (role == EvidenceRole::Frontend
                         || !state.history.key_evidence.iter().any(|e| {
                             e.kind == evidence.kind
                                 && e.digest == evidence.digest
@@ -1847,7 +1860,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_argument_evidence_has_independent_budget_and_survives_observation() -> Result<()>
+    async fn native_evidence_roles_have_independent_budgets_and_survive_observation() -> Result<()>
     {
         let identity = CompileIdentity {
             client_pid: 42,
@@ -1869,9 +1882,15 @@ mod tests {
             for i in 0..MAX_KEY_EVIDENCE {
                 key_evidence("frontend", &digest(i), vec![("field", digest(i))]);
             }
-            for i in 0..MAX_NATIVE_ARGUMENT_EVIDENCE {
-                // Repeated verification of the same command must not exhaust the budget.
+            for i in 0..MAX_NATIVE_EVIDENCE {
+                let schema = if i % 2 == 0 {
+                    crate::build_runtime::EXECUTION_SCHEMA
+                } else {
+                    crate::build_runtime::COMPILER_SCHEMA
+                };
+                // Repeated verification of an action must not exhaust either budget.
                 for _ in 0..2 {
+                    key_evidence(schema, &digest(i), vec![("root/tree", digest(i))]);
                     key_evidence(
                         NATIVE_ARGUMENT_EVIDENCE_KIND,
                         &digest(i),
@@ -1880,6 +1899,11 @@ mod tests {
                 }
             }
             key_evidence("frontend", &digest(100), vec![("field", digest(100))]);
+            key_evidence(
+                crate::build_runtime::COMPILER_SCHEMA,
+                &digest(100),
+                vec![("root/tree", digest(100))],
+            );
             key_evidence(
                 NATIVE_ARGUMENT_EVIDENCE_KIND,
                 &digest(100),
@@ -1891,7 +1915,7 @@ mod tests {
         let history = parent.snapshot().trace;
         assert_eq!(
             history.key_evidence.len(),
-            MAX_KEY_EVIDENCE + MAX_NATIVE_ARGUMENT_EVIDENCE
+            MAX_KEY_EVIDENCE + 2 * MAX_NATIVE_EVIDENCE
         );
         let mut spans = Vec::new();
         history.append_spans(
@@ -1900,26 +1924,32 @@ mod tests {
             history.start + history.elapsed,
             &mut spans,
         );
-        let native = spans
-            .iter()
-            .filter(|span| {
-                span.attributes
-                    .contains(&("sccache.key.kind", NATIVE_ARGUMENT_EVIDENCE_KIND.into()))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(native.len(), MAX_NATIVE_ARGUMENT_EVIDENCE);
-        for (i, span) in native.iter().enumerate() {
-            assert!(span.attributes.contains(&("sccache.key.digest", digest(i))));
-            let fields = &span
-                .attributes
+        for (role, component) in [
+            (EvidenceRole::NativeAction, "root/tree"),
+            (EvidenceRole::NativeArguments, "command/arguments"),
+        ] {
+            let native = spans
                 .iter()
-                .find(|(name, _)| *name == "sccache.key.components")
-                .unwrap()
-                .1;
-            assert_eq!(
-                serde_json::from_str::<Vec<(String, String)>>(fields)?,
-                vec![("command/arguments".into(), digest(i))]
-            );
+                .filter(|span| {
+                    span.attributes.iter().any(|(name, kind)| {
+                        *name == "sccache.key.kind" && EvidenceRole::of(kind) == role
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(native.len(), MAX_NATIVE_EVIDENCE);
+            for (i, span) in native.iter().enumerate() {
+                assert!(span.attributes.contains(&("sccache.key.digest", digest(i))));
+                let fields = &span
+                    .attributes
+                    .iter()
+                    .find(|(name, _)| *name == "sccache.key.components")
+                    .unwrap()
+                    .1;
+                assert_eq!(
+                    serde_json::from_str::<Vec<(String, String)>>(fields)?,
+                    vec![(component.into(), digest(i))]
+                );
+            }
         }
         Ok(())
     }
