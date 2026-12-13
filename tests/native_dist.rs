@@ -5912,6 +5912,10 @@ fn native_staged_metadata_and_leases() -> Result<()> {
             native_rust_output_namespace_contract,
         ),
         (
+            "Rust explicit output and absent search coordinates",
+            native_rust_exact_output_layout_contract,
+        ),
+        (
             "Rust named target and archive path constraints",
             native_rust_consumer_path_constraints,
         ),
@@ -8033,6 +8037,69 @@ impl RustConsumerConstraintFixture<'_, '_> {
         assert_ne!(bytes, changed);
         Ok(())
     }
+}
+
+/// Explicit emit destinations identify worker artifacts, not physical lease
+/// names. An unused absent search directory must not disable relocation.
+fn native_rust_exact_output_layout_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    for case in ["emit", "output-file", "missing-search"] {
+        let compile = |name: &str, value: u32| -> Result<_> {
+            let workspace = fixture.cwd.join(format!("exact-{case}-{name}"));
+            let lease = fixture.root.join(format!("exact-{case}-lease-{name}"));
+            let output = lease.join("debug/deps");
+            fs::create_dir_all(&workspace)?;
+            fs::create_dir_all(&output)?;
+            fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+            let source = workspace.join("probe.rs");
+            fs::write(
+                &source,
+                format!("pub const VALUE: u32 = {value}; pub const CASE: &str = {case:?};"),
+            )?;
+            fs::File::open(&source)?
+                .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))?;
+            let artifact = output.join("libexact_probe.rmeta");
+            let emit = format!("--emit=metadata={}", artifact.display());
+            let missing = fixture.root.join("unused-search-parent").join("missing");
+            fs::create_dir_all(missing.parent().context("missing search parent")?)?;
+            let search = format!("-Ldependency={}", missing.display());
+            let mut args = vec![
+                "--crate-name=exact_probe",
+                "--crate-type=rlib",
+                "--edition=2024",
+                "--out-dir",
+                output.to_str().context("output path")?,
+                "probe.rs",
+            ];
+            match case {
+                "emit" => args.push(&emit),
+                "output-file" => args.extend([
+                    "--emit=metadata",
+                    "-o",
+                    artifact.to_str().context("artifact path")?,
+                ]),
+                _ => args.extend(["--emit=metadata", &search]),
+            }
+            let result = fixture.run_configured(&fixture.rustc, &args, None, |command| {
+                command
+                    .current_dir(&workspace)
+                    .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                    .env("SCCACHE_CANONICAL_BUILD_ROOT", &workspace)
+                    .env("CARGO_TARGET_DIR", &lease)
+                    .env_remove("CARGO_BUILD_BUILD_DIR");
+            })?;
+            Ok((action_report(&result)?, fs::read(&artifact)?))
+        };
+        let ((first, origin), bytes) = compile("first", 42)?;
+        assert_eq!(origin, "worker", "{case}");
+        let ((second, origin), restored) = compile("second", 42)?;
+        assert_eq!((second, origin), (first.clone(), "hit".into()), "{case}");
+        assert_eq!(bytes, restored, "{case}");
+        let ((different, origin), changed) = compile("third", 17)?;
+        assert_ne!(different, first, "{case}");
+        assert_eq!(origin, "worker", "{case}");
+        assert_ne!(bytes, changed, "{case}");
+    }
+    Ok(())
 }
 
 /// A compiler invoked by a build script may write below `OUT_DIR`, below

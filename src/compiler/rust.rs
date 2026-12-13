@@ -3881,7 +3881,10 @@ where
             .as_ref()
             .filter(|_| {
                 (!explicit_alias || native_discovery)
-                    && !self.parsed_args.exact_outputs
+                    && (!self.parsed_args.exact_outputs
+                        || native_discovery
+                            && !self.parsed_args.emit.contains("dep-info")
+                            && self.parsed_args.link_mode == RustLinkMode::None)
                     && !operands::requires_physical_layout(&effective_arguments)
             })
             .and_then(|output_dir| {
@@ -4768,7 +4771,9 @@ where
                 // An rmeta can implicitly load a host proc macro through -L
                 // dependency, even when no direct --extern names that macro.
                 // A split layout must cover these search directories too.
-                .chain(self.parsed_args.crate_link_paths.iter())
+                .chain(self.parsed_args.crate_link_paths.iter().filter(|path| {
+                    !native_discovery || !canonical.absent_directory_is_visible(path)
+                }))
                 .find(|path| {
                     if native_discovery {
                         !canonical.native_input_is_visible(path)
@@ -5325,8 +5330,21 @@ where
             .into_iter()
             .map(|o| {
                 let p = artifact_dir.join(&o);
+                let name = if self.parsed_args.exact_outputs {
+                    canonical_paths.as_ref().map_or_else(
+                        || o.clone(),
+                        |paths| {
+                            paths
+                                .to_canonical(&cwd.join(&p))
+                                .to_string_lossy()
+                                .into_owned()
+                        },
+                    )
+                } else {
+                    o
+                };
                 (
-                    o,
+                    name,
                     ArtifactDescriptor {
                         path: p,
                         optional: false,
