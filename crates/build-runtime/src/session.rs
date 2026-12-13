@@ -47,6 +47,7 @@ pub struct AdmissionDecision {
     reply: NativeAdmission,
     reason: AdmissionReason,
     owner: Option<AdmissionOwnerEvidence>,
+    negotiation_elapsed: Option<Duration>,
 }
 
 impl AdmissionDecision {
@@ -63,6 +64,12 @@ impl AdmissionDecision {
     #[must_use = "Identifies the actual owner or explains unsuccessful discovery"]
     pub const fn owner(&self) -> Option<AdmissionOwnerEvidence> {
         self.owner
+    }
+
+    /// Elapsed time since the first missing-input reply, on a continuation.
+    #[must_use = "Observes manifest negotiation latency"]
+    pub const fn negotiation_elapsed(&self) -> Option<Duration> {
+        self.negotiation_elapsed
     }
 
     #[must_use = "Contains the admission reply for the requester"]
@@ -176,6 +183,31 @@ impl PlacementInputs {
         }
         Ok(Self { blobs, trees })
     }
+}
+
+fn input_manifest_bytes(input: &InputManifest) -> Result<usize> {
+    let manifest = input.manifest();
+    let blobs = input.blobs();
+    let serialized = usize::try_from(sccache_binary_codec::encoding().encoded_size(manifest)?)?;
+    let bytes = serialized
+        .saturating_add(size_of::<InputManifest>())
+        .saturating_add(size_of::<TreeManifest>())
+        .saturating_add(size_of::<BTreeMap<ContentId, u64>>())
+        .saturating_add(6 * size_of::<usize>())
+        .saturating_add(
+            manifest
+                .entries
+                .len()
+                .saturating_mul(size_of::<(crate::TreePath, crate::TreeEntry)>())
+                .saturating_mul(2),
+        )
+        .saturating_add(
+            blobs
+                .len()
+                .saturating_mul(size_of::<(ContentId, u64)>())
+                .saturating_mul(2),
+        );
+    Ok(bytes)
 }
 
 struct CachedManifest {
@@ -399,7 +431,7 @@ impl Ready {
 }
 
 enum Phase {
-    Admitting(Option<tokio::sync::oneshot::Sender<()>>),
+    Admitting(admission::AdmissionState),
     Pending(Box<PendingAction>),
     Publishing(Option<ResultManifest>),
     Ready(Ready),
@@ -619,6 +651,7 @@ pub struct NativeSessions {
     limits: SessionLimits,
     sessions: Mutex<HashMap<Ticket, SharedSession>>,
     admission_slots: Arc<Semaphore>,
+    negotiation_bytes: Arc<std::sync::atomic::AtomicUsize>,
     session_slots: Arc<Semaphore>,
     retained: retention::RetentionGroups,
     backfills: Mutex<HashMap<(crate::PeerId, ContentId), Weak<Backfill>>>,
@@ -749,6 +782,7 @@ impl NativeSessions {
             limits,
             sessions: Mutex::new(HashMap::new()),
             admission_slots: Arc::new(Semaphore::new(limits.max_sessions)),
+            negotiation_bytes: Arc::default(),
             session_slots: Arc::new(Semaphore::new(limits.max_sessions)),
             retained: retention::RetentionGroups::default(),
             backfills: Mutex::new(HashMap::new()),
@@ -908,7 +942,9 @@ impl NativeSessions {
         {
             return Err(NativeLeaseRejected::Expired.into());
         }
-        session.expires = self.deadline();
+        if !matches!(&session.phase, Phase::Admitting(admission) if admission.negotiating()) {
+            session.expires = self.deadline();
+        }
         session.admission_claimed = true;
         Ok(())
     }
@@ -1008,7 +1044,7 @@ impl NativeSessions {
                     if state.expires <= now
                         && state.allocating.is_none()
                         && !matches!(state.phase, Phase::Publishing(_))
-                        && !(matches!(state.phase, Phase::Admitting(Some(_)))
+                        && !(matches!(&state.phase, Phase::Admitting(admission) if admission.active())
                             && state.admission_wait.is_some())
                     {
                         state.capacity.take();
@@ -1112,25 +1148,7 @@ impl NativeSessions {
         }
         let blobs = input.blobs();
         self.limits.check_blobs(Kind::Tree, blobs)?;
-        let serialized = usize::try_from(sccache_binary_codec::encoding().encoded_size(manifest)?)?;
-        let bytes = serialized
-            .saturating_add(size_of::<InputManifest>())
-            .saturating_add(size_of::<TreeManifest>())
-            .saturating_add(size_of::<BTreeMap<ContentId, u64>>())
-            .saturating_add(6 * size_of::<usize>())
-            .saturating_add(
-                manifest
-                    .entries
-                    .len()
-                    .saturating_mul(size_of::<(crate::TreePath, crate::TreeEntry)>())
-                    .saturating_mul(2),
-            )
-            .saturating_add(
-                blobs
-                    .len()
-                    .saturating_mul(size_of::<(ContentId, u64)>())
-                    .saturating_mul(2),
-            );
+        let bytes = input_manifest_bytes(&input)?;
         let mut catalog = self
             .manifests
             .lock()
@@ -1165,25 +1183,59 @@ impl NativeSessions {
     fn resolve_action_inputs_with(
         &self,
         request: &ActionRequest,
-        mut declared: BTreeMap<TreeId, TreeManifest>,
+        declared: BTreeMap<TreeId, TreeManifest>,
         validate_root: impl FnOnce(&TreeManifest) -> Result<()>,
     ) -> Result<InputResolution> {
+        let mut inputs = BTreeMap::new();
+        let missing = self.collect_action_inputs(request, declared, &mut inputs, |_| {})?;
+        if !missing.is_empty() {
+            return Ok(Err(missing));
+        }
+        Ok(Ok(self.validate_action_inputs(
+            request,
+            inputs,
+            validate_root,
+        )?))
+    }
+
+    fn collect_action_inputs(
+        &self,
+        request: &ActionRequest,
+        mut declared: BTreeMap<TreeId, TreeManifest>,
+        inputs: &mut BTreeMap<TreeId, Arc<InputManifest>>,
+        mut accepted: impl FnMut(TreeId),
+    ) -> Result<BTreeSet<TreeId>> {
         ensure!(
             declared.keys().all(|id| request.input_trees.contains(id)),
             "undeclared input manifest"
         );
-        let mut inputs = BTreeMap::new();
         let mut missing = BTreeSet::new();
         for &id in &request.input_trees {
-            if let Some(input) = self.input_manifest(id, declared.remove(&id))? {
+            if let Some(input) = inputs.get(&id) {
+                // A transport replay may repeat an already accepted immutable
+                // declaration. It cannot change or replace the verified tree.
+                ensure!(
+                    declared
+                        .remove(&id)
+                        .is_none_or(|manifest| &manifest == input.manifest()),
+                    "input manifest differs from validated declaration"
+                );
+            } else if let Some(input) = self.input_manifest(id, declared.remove(&id))? {
                 inputs.insert(id, input);
+                accepted(id);
             } else {
                 missing.insert(id);
             }
         }
-        if !missing.is_empty() {
-            return Ok(Err(missing));
-        }
+        Ok(missing)
+    }
+
+    fn validate_action_inputs(
+        &self,
+        request: &ActionRequest,
+        inputs: BTreeMap<TreeId, Arc<InputManifest>>,
+        validate_root: impl FnOnce(&TreeManifest) -> Result<()>,
+    ) -> Result<ResolvedInputs> {
         let packages = inputs
             .iter()
             .map(|(&id, input)| (id, input.manifest()))
@@ -1193,7 +1245,7 @@ impl NativeSessions {
         request.root.verify(root_id)?;
         self.limits.check_blobs(Kind::Tree, &blobs)?;
         validate_root(&composed)?;
-        Ok(Ok(Arc::new(inputs)))
+        Ok(Arc::new(inputs))
     }
 
     /// Prepare a read-only comparison against a live hit. Exact missing
@@ -1451,10 +1503,14 @@ impl NativeSessions {
         } else {
             self.authorize(&mut state, publisher)
         }?;
+        let valid_for = if matches!(&state.phase, Phase::Admitting(admission) if admission.negotiating())
+        {
+            state.expires.saturating_duration_since(Instant::now())
+        } else {
+            self.limits.idle_timeout
+        };
         drop(state);
-        Ok(crate::wire::LeaseRenewal {
-            valid_for: self.limits.idle_timeout,
-        })
+        Ok(crate::wire::LeaseRenewal { valid_for })
     }
 
     // The closure must come from this exact validated manifest, either at

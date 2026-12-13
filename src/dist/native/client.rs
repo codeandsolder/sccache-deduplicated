@@ -1171,6 +1171,7 @@ impl NativeCacheClient {
         inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
         let start = Instant::now();
         let mut declared = BTreeMap::new();
+        let mut accepted_inputs = BTreeSet::new();
         let trace = inputs.trace_context();
         let mut waiting = ProducerWait::Idle;
         let mut reservation = super::admission::Reservation::open(self, self.timeout)?;
@@ -1190,6 +1191,8 @@ impl NativeCacheClient {
                 },
             };
             let admission = reservation.admit(trace, &spec, &query, &declared)?;
+            accepted_inputs.extend(declared.keys().copied());
+            declared.clear();
             let exact_miss = replaying
                 && matches!(
                     admission,
@@ -1290,6 +1293,10 @@ impl NativeCacheClient {
                         if resumed {
                             inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
                         }
+                        ensure!(
+                            accepted_inputs.is_disjoint(&trees),
+                            "scheduler requested an already accepted input"
+                        );
                         self.declare_missing_inputs(
                             &mut declared,
                             &input_trees,
@@ -1352,6 +1359,7 @@ impl NativeCacheClient {
             }
             input_trees = spec.input_trees();
             declared.clear();
+            accepted_inputs.clear();
             drop(reservation);
             reservation = super::admission::Reservation::open(self, self.timeout)?;
         }

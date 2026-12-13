@@ -1620,10 +1620,20 @@ async fn admit_response(
             AdmissionPolicy,
             BTreeMap<TreeId, TreeManifest>,
         ) = decode_metadata(&data, limit)?;
-        ensure!(
-            trace.is_none_or(crate::latency_trace::TraceContext::valid),
-            "invalid admission trace context"
-        );
+        let action = (|| {
+            ensure!(
+                trace.is_none_or(crate::latency_trace::TraceContext::valid),
+                "invalid admission trace context"
+            );
+            input.action_request()
+        })();
+        let action = match action {
+            Ok(action) => action,
+            Err(error) => {
+                sessions.reject_input_negotiation(ticket, owner)?;
+                return Err(error);
+            }
+        };
         let mut span = trace
             .filter(|_| crate::latency_trace::enabled())
             .map(|parent| {
@@ -1634,14 +1644,7 @@ async fn admit_response(
                 )
             });
         let decision = sessions
-            .admit(
-                ticket,
-                owner,
-                trace,
-                input.action_request()?,
-                policy,
-                declared,
-            )
+            .admit(ticket, owner, trace, action, policy, declared)
             .await;
         if let Some(span) = &mut span {
             match &decision {
@@ -1653,7 +1656,15 @@ async fn admit_response(
                             .to_string(),
                     );
                     span.attribute("sccache.admission_reason", decision.reason().name().into());
-                    if let Some(owner) = decision.owner() {
+                    if let Some(elapsed) = decision.negotiation_elapsed() {
+                        span.attribute(
+                            "sccache.input_negotiation_elapsed_ns",
+                            crate::latency_trace::nanos(elapsed).to_string(),
+                        );
+                    }
+                    if decision.negotiation_elapsed().is_some() {
+                        span.attribute("sccache.owner_evidence_reused", "true".into());
+                    } else if let Some(owner) = decision.owner() {
                         trace_admission_owner(span, owner, worker_name.as_ref());
                     }
                     span.succeed();

@@ -4,9 +4,9 @@
 //! authority even if a blocking preparation job is still unwinding.
 
 use super::{
-    AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, Kind, NativeLeaseRejected,
-    NativeServiceBusy, NativeSessions, PendingAction, Phase, PlacementInputs, Ready,
-    RecomputePreparation, ResolvedInputs, SharedSession,
+    AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, InputManifest, Kind,
+    NativeLeaseRejected, NativeServiceBusy, NativeSessions, PendingAction, Phase, PlacementInputs,
+    Ready, RecomputePreparation, ResolvedInputs, SharedSession, input_manifest_bytes,
 };
 use crate::{
     ActionKey, ContentId, OwnerAdmission, OwnerCompilePermit, TreeId, TreeManifest,
@@ -18,16 +18,84 @@ use crate::{
 use anyhow::{Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+
+/// The admission slot, rather than an execution slot, owns incomplete
+/// manifest negotiation. The deadline is absolute from the first request
+/// for metadata, including while a continuation is being validated.
+#[derive(Default)]
+pub(super) struct AdmissionState {
+    attempt: Option<oneshot::Sender<()>>,
+    negotiation: Option<Box<Negotiation>>,
+    deadline: Option<Instant>,
+}
+
+impl AdmissionState {
+    pub(super) fn active(&self) -> bool {
+        self.attempt.is_some()
+    }
+
+    pub(super) fn negotiating(&self) -> bool {
+        self.deadline.is_some()
+    }
+}
+
+/// Separate bounded accounting for live negotiations, independent of idle
+/// cache eviction. Charge each retained reference conservatively even when
+/// several admissions share the same immutable manifest.
+struct NegotiationCharge {
+    total: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl NegotiationCharge {
+    fn resize(&mut self, bytes: usize, limit: usize) -> Result<()> {
+        let additional = bytes.saturating_sub(self.bytes);
+        ensure!(
+            self.total
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    used.checked_add(additional).filter(|&next| next <= limit)
+                })
+                .is_ok(),
+            "native input negotiation metadata budget exceeded"
+        );
+        self.bytes += additional;
+        Ok(())
+    }
+}
+
+impl Drop for NegotiationCharge {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+struct PartialInputs {
+    inputs: BTreeMap<TreeId, Arc<InputManifest>>,
+    charge: NegotiationCharge,
+}
+
+struct Negotiation {
+    request: ActionRequest,
+    policy: AdmissionPolicy,
+    permit: Box<OwnerCompilePermit>,
+    owner: Option<AdmissionOwnerEvidence>,
+    partial: PartialInputs,
+}
 
 struct Claim {
     session: SharedSession,
     ticket: Ticket,
     idle_timeout: Duration,
     session_slots: Arc<Semaphore>,
+    negotiation_timeout: Duration,
+    negotiation_deadline: Option<Instant>,
 }
 
 // Keep cancellation and ownership in one value: dropping the awaiting
@@ -35,15 +103,32 @@ struct Claim {
 struct AdmissionAttempt {
     claim: Claim,
     cancelled: oneshot::Receiver<()>,
+    negotiation: Option<Box<Negotiation>>,
 }
 
 impl AdmissionAttempt {
-    async fn run<T>(self, operation: impl AsyncFnOnce(&Claim) -> Result<T>) -> Result<T> {
-        let Self { claim, cancelled } = self;
+    async fn run<T>(
+        self,
+        operation: impl AsyncFnOnce(&Claim, Option<Box<Negotiation>>) -> Result<T>,
+    ) -> Result<T> {
+        let Self {
+            claim,
+            cancelled,
+            negotiation,
+        } = self;
+        let operation = Box::pin(operation(&claim, negotiation));
         tokio::select! {
             biased;
             _ = cancelled => Err(NativeLeaseRejected::Expired.into()),
-            result = Box::pin(operation(&claim)) => result,
+            result = async {
+                if let Some(deadline) = claim.negotiation_deadline {
+                    tokio::time::timeout_at(deadline.into(), operation)
+                        .await
+                        .map_err(|_| NativeLeaseRejected::Expired)?
+                } else {
+                    operation.await
+                }
+            } => result,
         }
     }
 }
@@ -51,7 +136,8 @@ impl AdmissionAttempt {
 impl Claim {
     fn ensure_active(state: &super::Session) -> Result<()> {
         ensure!(
-            matches!(state.phase, Phase::Admitting(Some(_))) && state.expires > Instant::now(),
+            matches!(&state.phase, Phase::Admitting(admission) if admission.active())
+                && state.expires > Instant::now(),
             NativeLeaseRejected::Expired
         );
         Ok(())
@@ -63,14 +149,25 @@ impl Claim {
         hit_action: Option<ActionKey>,
         recompute_identity: Option<ContentId>,
     ) -> Result<()> {
-        let mut state = NativeSessions::lock(&self.session)?;
-        Self::ensure_active(&state)?;
-        // Admission waiters must not exhaust the slots needed by an admitted
-        // producer and its transfers. Promote atomically, retaining the
-        // reservation if active capacity is temporarily unavailable.
+        {
+            let state = NativeSessions::lock(&self.session)?;
+            Self::ensure_active(&state)?;
+        }
         let capacity = Arc::clone(&self.session_slots)
             .try_acquire_owned()
             .map_err(|_| NativeServiceBusy)?;
+        self.publish_with_capacity(phase, hit_action, recompute_identity, capacity)
+    }
+
+    fn publish_with_capacity(
+        &self,
+        phase: Phase,
+        hit_action: Option<ActionKey>,
+        recompute_identity: Option<ContentId>,
+        capacity: OwnedSemaphorePermit,
+    ) -> Result<()> {
+        let mut state = NativeSessions::lock(&self.session)?;
+        Self::ensure_active(&state)?;
         state.capacity = Some(capacity);
         state.hit_action = hit_action;
         state.recompute_identity = recompute_identity;
@@ -81,6 +178,28 @@ impl Claim {
         drop(state);
         Ok(())
     }
+
+    fn retain_negotiation(&self, negotiation: Box<Negotiation>) -> Result<()> {
+        let mut state = NativeSessions::lock(&self.session)?;
+        Self::ensure_active(&state)?;
+        let Phase::Admitting(admission) = &mut state.phase else {
+            unreachable!("active claim requires admission");
+        };
+        let deadline = *admission
+            .deadline
+            .get_or_insert_with(|| Instant::now() + self.negotiation_timeout);
+        admission.negotiation = Some(negotiation);
+        state.expires = deadline;
+        drop(state);
+        Ok(())
+    }
+
+    fn negotiation_elapsed(&self) -> Option<Duration> {
+        self.negotiation_deadline
+            .and_then(|deadline| deadline.checked_sub(self.negotiation_timeout))
+            .map(|started| started.elapsed())
+    }
+
     fn observe(&self, observation: crate::FlightObservation) -> Result<()> {
         let mut state = NativeSessions::lock(&self.session)?;
         Self::ensure_active(&state)?;
@@ -103,10 +222,18 @@ impl Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         if let Ok(mut state) = self.session.lock()
-            && let Phase::Admitting(attempt) = &mut state.phase
+            && let Phase::Admitting(admission) = &mut state.phase
         {
-            attempt.take();
-            if state.admission_wait.is_some() {
+            admission.attempt.take();
+            if admission.negotiating() && admission.negotiation.is_none() {
+                // A continuation failed or its connection dropped before it
+                // could publish. Its local permit is released by RAII; do not
+                // allow this ticket to start a new producer generation.
+                state.expires = Instant::now();
+                state.capacity.take();
+                state.phase = Phase::Failed;
+                state.changes.send_replace(());
+            } else if state.admission_wait.is_some() {
                 state.expires = Instant::now() + self.idle_timeout;
             }
         }
@@ -123,7 +250,7 @@ impl NativeSessions {
         self.register(
             Kind::Action,
             Publisher::Client,
-            Phase::Admitting(None),
+            Phase::Admitting(AdmissionState::default()),
             None,
             Some(owner),
         )
@@ -146,6 +273,34 @@ impl NativeSessions {
         self.release_admission(ticket, owner, true)
     }
 
+    /// Revoke a retained input negotiation when the authenticated continuation
+    /// cannot even be converted into a valid action declaration.
+    ///
+    /// An invalid duplicate must not revoke a concurrently active attempt or
+    /// an already promoted session.
+    /// # Errors
+    /// The ticket belongs to another peer or its state is unavailable.
+    pub fn reject_input_negotiation(&self, ticket: Ticket, owner: crate::PeerId) -> Result<()> {
+        match self.close_checked(ticket, |state| {
+            ensure!(
+                state.admission_owner == Some(owner),
+                NativeLeaseRejected::Unauthorized
+            );
+            Ok(matches!(&state.phase, Phase::Admitting(admission)
+                if admission.negotiating() && !admission.active()))
+        }) {
+            Ok(_) => Ok(()),
+            Err(error)
+                if error.is::<NativeLeaseRejected>()
+                    && error.downcast_ref::<NativeLeaseRejected>()
+                        == Some(&NativeLeaseRejected::Expired) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn release_admission(
         &self,
         ticket: Ticket,
@@ -158,7 +313,8 @@ impl NativeSessions {
                 NativeLeaseRejected::Unauthorized
             );
             Ok(!only_unclaimed
-                || !state.admission_claimed && matches!(state.phase, Phase::Admitting(None)))
+                || !state.admission_claimed
+                    && matches!(&state.phase, Phase::Admitting(admission) if !admission.active()))
         }) {
             Err(error)
                 if error.downcast_ref::<NativeLeaseRejected>()
@@ -178,7 +334,7 @@ impl NativeSessions {
     ) -> Result<AdmissionAttempt> {
         let session = self.get(ticket)?;
         let (sender, cancelled) = oneshot::channel();
-        {
+        let (negotiation, deadline) = {
             let mut state = Self::lock(&session)?;
             ensure!(
                 state.admission_owner == Some(owner),
@@ -194,25 +350,34 @@ impl NativeSessions {
                     "admission producer generation differs"
                 );
             }
-            let Phase::Admitting(attempt) = &mut state.phase else {
+            let Phase::Admitting(admission) = &mut state.phase else {
                 bail!("native admission ticket already used");
             };
-            ensure!(attempt.is_none(), NativeServiceBusy);
-            *attempt = Some(sender);
+            ensure!(!admission.active(), NativeServiceBusy);
+            admission.attempt = Some(sender);
+            let deadline = admission.deadline;
+            let negotiation = admission.negotiation.take();
             state.admission_claimed = true;
             if generation.is_none() {
                 state.admission_wait = None;
             }
-            state.expires = self.deadline();
-        }
+            state.expires = deadline.unwrap_or_else(|| self.deadline());
+            (negotiation, deadline)
+        };
         Ok(AdmissionAttempt {
             claim: Claim {
                 session,
                 ticket,
                 idle_timeout: self.limits.idle_timeout,
                 session_slots: Arc::clone(&self.session_slots),
+                negotiation_timeout: self
+                    .limits
+                    .idle_timeout
+                    .min(sccache_timing::timeouts().scheduler_admission_idle()),
+                negotiation_deadline: deadline,
             },
             cancelled,
+            negotiation,
         })
     }
 
@@ -231,8 +396,8 @@ impl NativeSessions {
     ) -> Result<AdmissionDecision> {
         let result = self
             .claim_admission(ticket, owner, None)?
-            .run(async |claim| {
-                self.admit_inner(claim, trace, request, policy, declared)
+            .run(async |claim, negotiation| {
+                self.admit_inner(claim, negotiation, trace, request, policy, declared)
                     .await
             })
             .await;
@@ -253,7 +418,7 @@ impl NativeSessions {
         watch: crate::wire::AdmissionWatch,
     ) -> Result<()> {
         self.claim_admission(watch.ticket, owner, Some(watch.generation))?
-            .run(async |claim| {
+            .run(async |claim, _| {
                 claim.observation()?.released().await;
                 Ok(())
             })
@@ -263,11 +428,19 @@ impl NativeSessions {
     async fn admit_inner(
         self: &Arc<Self>,
         claim: &Claim,
+        negotiation: Option<Box<Negotiation>>,
         trace: Option<crate::wire::TraceContext>,
         request: ActionRequest,
         policy: AdmissionPolicy,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<AdmissionDecision> {
+        if let Some(negotiation) = negotiation {
+            ensure!(
+                negotiation.request == request && negotiation.policy == policy,
+                "native input negotiation changed request or policy"
+            );
+            return self.finish_compile(claim, *negotiation, declared).await;
+        }
         let fingerprint = request.action_fingerprint()?;
         let key = fingerprint.key()?;
         let discovers = request.discovers_dependencies();
@@ -330,35 +503,25 @@ impl NativeSessions {
                 let owner = permit.take_owner_miss().map(|(previous, evidence)| {
                     AdmissionOwnerEvidence::Unavailable { previous, evidence }
                 });
-                let sessions = Arc::clone(self);
-                let reason = AdmissionReason::Compile(permit.reason());
-                let prepared = tokio::task::spawn_blocking(move || {
-                    let resolution = sessions.resolve_action_inputs(&request, declared)?;
-                    match resolution {
-                        Ok(inputs) => Ok::<_, anyhow::Error>(Ok(pending_action(
-                            request, inputs, *permit, None, None,
-                        ))),
-                        Err(trees) => Ok(Err(trees)),
-                    }
-                })
-                .await??;
-                match prepared {
-                    Ok(pending) => {
-                        claim.publish(pending, None, None)?;
-                        (
-                            NativeAdmission::Compile {
-                                ticket: claim.ticket,
-                            },
-                            reason,
+                return self
+                    .finish_compile(
+                        claim,
+                        Negotiation {
+                            request,
+                            policy,
+                            permit,
                             owner,
-                        )
-                    }
-                    Err(trees) => (
-                        NativeAdmission::MissingInputs { trees },
-                        AdmissionReason::MissingInputs,
-                        owner,
-                    ),
-                }
+                            partial: PartialInputs {
+                                inputs: BTreeMap::new(),
+                                charge: NegotiationCharge {
+                                    total: Arc::clone(&self.negotiation_bytes),
+                                    bytes: 0,
+                                },
+                            },
+                        },
+                        declared,
+                    )
+                    .await;
             }
         };
         Ok(AdmissionDecision {
@@ -366,6 +529,112 @@ impl NativeSessions {
             reply,
             reason,
             owner,
+            negotiation_elapsed: None,
+        })
+    }
+
+    async fn finish_compile(
+        self: &Arc<Self>,
+        claim: &Claim,
+        negotiation: Negotiation,
+        declared: BTreeMap<TreeId, TreeManifest>,
+    ) -> Result<AdmissionDecision> {
+        let Negotiation {
+            request,
+            policy,
+            permit,
+            owner,
+            partial,
+        } = negotiation;
+        let key = permit.key();
+        let reason = AdmissionReason::Compile(permit.reason());
+        let sessions = Arc::clone(self);
+        let continuation = claim.negotiation_deadline.is_some();
+        // Keep the exclusive permit in the cancellable async operation,
+        // never in a blocking job that may outlive its admission claim.
+        let prepared = tokio::task::spawn_blocking(move || {
+            let mut partial = partial;
+            let mut added = Vec::new();
+            let missing =
+                sessions.collect_action_inputs(&request, declared, &mut partial.inputs, |id| {
+                    added.push(id)
+                })?;
+            if missing.is_empty() {
+                let inputs =
+                    sessions.validate_action_inputs(&request, partial.inputs, |_| Ok(()))?;
+                let capacity = Arc::clone(&sessions.session_slots).try_acquire_owned();
+                let mut charge = partial.charge;
+                let capacity = match capacity {
+                    Ok(capacity) => Some(capacity),
+                    Err(_) if continuation => {
+                        // Waiting for promotion must also be bounded when
+                        // the final manifest is large. Complete actions
+                        // that can promote immediately need no idle budget.
+                        charge.resize(
+                            negotiation_bytes(&request, &policy, &inputs, &added, charge.bytes)?,
+                            sessions.limits.max_manifest_cache_bytes,
+                        )?;
+                        None
+                    }
+                    Err(_) => return Err(NativeServiceBusy.into()),
+                };
+                Ok((request, policy, Ok((inputs, charge, capacity))))
+            } else {
+                partial.charge.resize(
+                    negotiation_bytes(
+                        &request,
+                        &policy,
+                        &partial.inputs,
+                        &added,
+                        partial.charge.bytes,
+                    )?,
+                    sessions.limits.max_manifest_cache_bytes,
+                )?;
+                Ok::<_, anyhow::Error>((request, policy, Err((partial, missing))))
+            }
+        })
+        .await??;
+        let (request, policy, resolution) = prepared;
+        let (reply, reason) = match resolution {
+            Ok((inputs, charge, capacity)) => {
+                let capacity = match capacity {
+                    Some(capacity) => capacity,
+                    None => Arc::clone(&claim.session_slots).acquire_owned().await?,
+                };
+                claim.publish_with_capacity(
+                    pending_action(request, inputs, *permit, None, None),
+                    None,
+                    None,
+                    capacity,
+                )?;
+                drop(charge);
+                (
+                    NativeAdmission::Compile {
+                        ticket: claim.ticket,
+                    },
+                    reason,
+                )
+            }
+            Err((partial, trees)) => {
+                claim.retain_negotiation(Box::new(Negotiation {
+                    request,
+                    policy,
+                    permit,
+                    owner,
+                    partial,
+                }))?;
+                (
+                    NativeAdmission::MissingInputs { trees },
+                    AdmissionReason::MissingInputs,
+                )
+            }
+        };
+        Ok(AdmissionDecision {
+            action: key,
+            reply,
+            reason,
+            owner,
+            negotiation_elapsed: claim.negotiation_elapsed(),
         })
     }
 
@@ -420,7 +689,11 @@ impl NativeSessions {
             "alternate must own a distinct ticket"
         );
         self.claim_admission(ticket, requester, None)?
-            .run(async |claim| {
+            .run(async |claim, negotiation| {
+                ensure!(
+                    negotiation.is_none(),
+                    "native input negotiation cannot be used for recomputation"
+                );
                 self.reserve_recompute_inner(claim, reservation, requester, identity)
                     .await
             })
@@ -524,6 +797,90 @@ impl NativeSessions {
         drop(state);
         Ok(RecomputeReserveReply::Reserved(claim.ticket))
     }
+}
+
+fn negotiation_bytes(
+    request: &ActionRequest,
+    policy: &AdmissionPolicy,
+    inputs: &BTreeMap<TreeId, Arc<InputManifest>>,
+    added: &[TreeId],
+    existing: usize,
+) -> Result<usize> {
+    let metadata = if existing == 0 {
+        // Charge the owned request, policy and the permit's copy of the
+        // fingerprint, including allocation overhead for their collections.
+        let fingerprint_entries = request.fingerprint.components.len().saturating_add(
+            request
+                .result_fingerprint
+                .as_ref()
+                .map_or(0, |f| f.components.len()),
+        );
+        let nodes = fingerprint_entries
+            .saturating_mul(4 * size_of::<(String, ContentId)>())
+            .saturating_add(
+                request
+                    .input_trees
+                    .len()
+                    .saturating_mul(2 * size_of::<TreeId>()),
+            )
+            .saturating_add(
+                request
+                    .root
+                    .recipe
+                    .layers
+                    .len()
+                    .saturating_mul(2 * size_of::<crate::recipe::TreeLayer>()),
+            )
+            .saturating_add(
+                request
+                    .root
+                    .recipe
+                    .hardlinks
+                    .len()
+                    .saturating_mul(2 * size_of::<(crate::TreePath, crate::TreePath)>()),
+            )
+            .saturating_add(
+                request
+                    .required_outputs
+                    .len()
+                    .saturating_add(request.optional_outputs.len())
+                    .saturating_mul(2 * size_of::<(String, crate::OutputKind)>()),
+            )
+            .saturating_add(
+                request
+                    .early_outputs
+                    .len()
+                    .saturating_mul(2 * size_of::<String>()),
+            )
+            .saturating_add(
+                policy
+                    .rejected_discoveries
+                    .len()
+                    .saturating_mul(2 * size_of::<u64>()),
+            )
+            .saturating_add(request.late_link.as_ref().map_or(0, |link| {
+                link.relay_arguments
+                    .len()
+                    .saturating_mul(2 * size_of::<Vec<u8>>())
+            }));
+        usize::try_from(sccache_binary_codec::encoding().encoded_size(&(request, policy))?)?
+            .saturating_mul(2)
+            .saturating_add(nodes)
+            .saturating_add(size_of::<Negotiation>())
+            .saturating_add(size_of::<OwnerCompilePermit>())
+    } else {
+        existing
+    };
+    // Already retained immutable manifests have been charged in an earlier
+    // round. Replays neither reserialize them nor consume additional budget.
+    added.iter().try_fold(metadata, |sum, id| {
+        let input = inputs
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("newly collected manifest missing"))?;
+        Ok(sum
+            .saturating_add(input_manifest_bytes(input)?)
+            .saturating_add(4 * size_of::<(TreeId, Arc<InputManifest>)>()))
+    })
 }
 
 fn pending_action(
