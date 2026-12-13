@@ -274,10 +274,29 @@ impl ExecutionProjection {
         .with_double_dashes()
         {
             let argument = argument?;
-            if matches!(argument, crate::compiler::args::Argument::Raw(_)) {
+            let tokens = argument.iter_os_strings().collect::<Vec<_>>();
+            // Managed Clang inputs always request serialized AST validation.
+            // That cc1 flag neither remaps filenames nor records driver argv.
+            // Unqualified forwarded grammar still prevents elision.
+            if self.kind == CCompilerKind::Clang
+                && tokens.len() == 2
+                && tokens[0] == "-Xclang"
+                && super::super::c_reproducibility::clang_ast_validation_frontend_flag(
+                    tokens[1].as_encoded_bytes(),
+                )
+            {
                 continue;
             }
-            for token in argument.iter_os_strings() {
+            if matches!(argument, crate::compiler::args::Argument::Raw(_)) {
+                if tokens
+                    .iter()
+                    .any(|token| token.as_encoded_bytes().starts_with(b"@"))
+                {
+                    return Ok(false);
+                }
+                continue;
+            }
+            for token in &tokens {
                 let Some(token) = token.to_str() else {
                     return Ok(false);
                 };
@@ -1081,12 +1100,24 @@ mod tests {
                     env_vars: Vec::new(),
                     cwd: "/canonical".into(),
                 };
+                let mut expected = ["-g", "-c", "/canonical/probe.cc", "-o", "/out/object.o"]
+                    .map(str::to_owned)
+                    .to_vec();
+                if kind == CCompilerKind::Clang {
+                    // Exercise the real validation policy injected into
+                    // ordinary Clang driver invocations.
+                    let validation = [
+                        "-fpch-validate-input-files-content",
+                        "-Xclang",
+                        "-fmodules-validate-system-headers",
+                    ]
+                    .map(str::to_owned);
+                    command.arguments.extend(validation.clone());
+                    expected.extend(validation);
+                }
                 let original_command = command.arguments.clone();
                 projection.command(&mut command)?;
-                assert_eq!(
-                    command.arguments,
-                    ["-g", "-c", "/canonical/probe.cc", "-o", "/out/object.o"]
-                );
+                assert_eq!(command.arguments, expected);
                 if !debug_only {
                     assert!(projection.filename_contracts_match(
                         b"# 1 \"/physical/probe.cc\"\nconst char *name = __builtin_FILE();\n",
@@ -1094,6 +1125,24 @@ mod tests {
                         &command.arguments,
                         Path::new("/physical"),
                     ));
+                }
+                if kind == CCompilerKind::Clang {
+                    for forwarded in ["-fmacro-prefix-map=/physical=/elsewhere", "-load"] {
+                        command.arguments = original_command.clone();
+                        command
+                            .arguments
+                            .extend(["-Xclang".into(), forwarded.into()]);
+                        if forwarded == "-load" {
+                            command
+                                .arguments
+                                .extend(["-Xclang".into(), "/plugin.so".into()]);
+                        }
+                        projection.command(&mut command)?;
+                        assert!(command.arguments.iter().any(|arg| {
+                            arg.starts_with("-ffile-prefix-map=/canonical=")
+                                || arg.starts_with("-fdebug-prefix-map=/canonical=")
+                        }));
+                    }
                 }
                 // An identity map can suppress a competing user substitution.
                 // Recording and forwarded options must also retain the maps.
