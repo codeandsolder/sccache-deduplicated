@@ -468,7 +468,6 @@ fn independent_output_arguments(
         || !driver.compilation.outputs.is_empty()
         || !driver.compilation.auxiliary.files.is_empty()
         || !driver.compilation.auxiliary.generated_dirs.is_empty()
-        || driver.compilation.auxiliary.fresh
         || !ordinary_inputs()
     {
         return None;
@@ -1142,7 +1141,6 @@ impl LinkInputs {
         // Auxiliary reports can embed paths, unlike ordinary ELF output.
         if !driver.compilation.auxiliary.files.is_empty()
             || !driver.compilation.auxiliary.generated_dirs.is_empty()
-            || driver.compilation.auxiliary.fresh
             || !self.relocatable_plugin_selection(driver, closure, capture)
         {
             return None;
@@ -1326,7 +1324,6 @@ impl LinkInputs {
             && closure.paths.archive_projection
             && driver.compilation.auxiliary.files.is_empty()
             && driver.compilation.auxiliary.generated_dirs.is_empty()
-            && !driver.compilation.auxiliary.fresh
         {
             self.exclusive_archives(driver, closure, generated)
                 .map(Some)
