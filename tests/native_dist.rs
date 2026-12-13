@@ -5878,6 +5878,10 @@ fn native_staged_source_provenance() -> Result<()> {
             native_gcc_relative_source_replay_identity,
         ),
         (
+            "Generated C/C++ prefix maps with unused registry roots",
+            native_generated_prefix_map_identity,
+        ),
+        (
             "GCC and Clang implicit macro value equivalence",
             native_implicit_macro_value_equivalence,
         ),
@@ -9874,6 +9878,62 @@ fn native_gcc_relative_source_replay_identity(fixture: &DirectCompilerFixture<'_
     assert_ne!(changed, key);
     assert_eq!(origin, "worker");
     assert_ne!(fs::read(roots[1].join("pkg/build/probe.o"))?, object);
+    Ok(())
+}
+
+/// Source projection already realizes the generated Cargo filename policy.
+/// Additional unused source roots must not fragment the actual worker argv.
+fn native_generated_prefix_map_identity(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let target = fixture.cwd.join("target");
+    let out = target.join("debug/build/probe-0123456789abcdef/out");
+    let registry = fixture.cwd.join("unused-registry");
+    fs::create_dir_all(&out)?;
+    fs::create_dir_all(&registry)?;
+    let source = out.join("probe.cc");
+    fs::write(
+        &source,
+        "const char *file() { return __FILE__; }\nconst char *builtin() { return __builtin_FILE(); }\n",
+    )?;
+    for compiler in ["/usr/bin/g++", "/usr/bin/clang++"] {
+        let cc = Path::new(compiler);
+        let object = out.join("probe.o");
+        let args = [
+            "-g",
+            "-O2",
+            "-c",
+            source.to_str().context("source")?,
+            "-o",
+            object.to_str().context("object")?,
+        ];
+        let run = |extra_root: bool, refresh: bool| {
+            fixture.run_configured(cc, &args, None, |command| {
+                command
+                    .current_dir(&out)
+                    .env("OUT_DIR", &out)
+                    .env("SCCACHE_CANONICAL_TARGET_ROOT", &target)
+                    .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                    .env_remove("CARGO_HOME")
+                    .env_remove("CARGO_MANIFEST_DIR")
+                    .env_remove("EPHEMERAL_CARGO_REGISTRY_SRC");
+                if extra_root {
+                    command.env("EPHEMERAL_CARGO_REGISTRY_SRC", &registry);
+                }
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            })
+        };
+        let (key, origin) = action_report(&run(false, false)?)?;
+        assert_eq!(origin, "worker");
+        let bytes = fs::read(&object)?;
+        assert_eq!(
+            action_report(&run(true, false)?)?,
+            (key.clone(), "hit".into())
+        );
+        assert_eq!(fs::read(&object)?, bytes);
+        assert_eq!(action_report(&run(true, true)?)?, (key, "worker".into()));
+        assert_eq!(fs::read(&object)?, bytes);
+    }
     Ok(())
 }
 
