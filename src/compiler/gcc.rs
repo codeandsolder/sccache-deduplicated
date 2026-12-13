@@ -1181,6 +1181,7 @@ pub(super) fn trace_source_preprocessing(
         .dependency_args
         .windows(2)
         .rfind(|pair| pair[0] == "-MF")
+        .filter(|pair| pair[1] != "-")
         .map(|pair| cwd.join(&pair[1]));
     let (output, mut paths) = super::source_preprocessing::Query {
         executable,

@@ -249,6 +249,82 @@ mod retained {
         Ok(())
     }
 
+    fn witnessable_options(arguments: &[std::ffi::OsString]) -> bool {
+        // Clang's driver injects validation-only frontend controls even for
+        // ordinary translation units. These do not enable modules or plugins.
+        fn validation_only(option: &[u8]) -> bool {
+            matches!(
+                option,
+                b"-fmodules-validate-system-headers" | b"-fvalidate-ast-input-files-content"
+            )
+        }
+
+        let mut arguments = arguments.iter();
+        while let Some(argument) = arguments.next() {
+            let option = argument.as_encoded_bytes();
+            if option == b"-Xclang" {
+                if !arguments
+                    .next()
+                    .is_some_and(|arg| validation_only(arg.as_encoded_bytes()))
+                {
+                    return false;
+                }
+            } else if let Some(frontend) = option.strip_prefix(b"-Xclang=") {
+                if !validation_only(frontend) {
+                    return false;
+                }
+            } else if !validation_only(option)
+                && [
+                    b"-B".as_slice(),
+                    b"-Xassembler",
+                    b"-mllvm",
+                    b"-Wp,",
+                    b"-fplugin",
+                    b"-fmodules",
+                    b"-fcxx-modules",
+                    b"-fimplicit-modules",
+                    b"-serialize-diagnostics",
+                    b"-MJ",
+                    b"-ftime-report",
+                    b"-fmem-report",
+                    b"-fstats",
+                    b"-ftime-trace",
+                ]
+                .iter()
+                .any(|prefix| option.starts_with(prefix))
+                || option == b"-v"
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn frontend_validation_does_not_enable_opaque_extensions() {
+        let options = |args: &[&str]| {
+            args.iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        assert!(witnessable_options(&options(&[
+            "-fpch-validate-input-files-content",
+            "-Xclang",
+            "-fmodules-validate-system-headers"
+        ])));
+        for args in [
+            &["-Xclang", "-load"][..],
+            &["-Xclang=-plugin"],
+            &["-fmodules"],
+            &["-Xclang"],
+            &["-ftime-report"],
+            &["-v"],
+        ] {
+            assert!(!witnessable_options(&options(args)));
+        }
+    }
+
     impl Query<'_> {
         pub(super) fn eligible(&self) -> bool {
             self.environment
@@ -275,22 +351,7 @@ mod retained {
                         )
                 })
                 && !super::super::c_driver_environment::opaque_driver_extension(self.arguments)
-                && !self.arguments.iter().any(|arg| {
-                    let b = arg.as_encoded_bytes();
-                    [
-                        b"-B".as_slice(),
-                        b"-Xclang",
-                        b"-Xassembler",
-                        b"-mllvm",
-                        b"-Wp,",
-                        b"-fplugin",
-                        b"-fmodules",
-                        b"-serialize-diagnostics",
-                        b"-MJ",
-                    ]
-                    .iter()
-                    .any(|prefix| b.starts_with(prefix))
-                })
+                && witnessable_options(self.arguments)
                 && self
                     .depfile
                     .as_ref()
