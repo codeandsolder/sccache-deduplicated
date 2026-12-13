@@ -495,7 +495,7 @@ struct DeliveryTickets {
 }
 
 impl DeliveryTickets {
-    fn slot(&mut self, advisory: bool) -> &mut Option<Ticket> {
+    const fn slot(&mut self, advisory: bool) -> &mut Option<Ticket> {
         if advisory {
             &mut self.advisory
         } else {
@@ -1742,7 +1742,7 @@ impl NativeSessions {
         let capacity = Arc::clone(&self.required_delivery_slots)
             .try_acquire_owned()
             .map_err(|_| NativeServiceBusy)?;
-        self.register_tree_delivery(
+        let result = self.register_tree_delivery(
             &mut state,
             reader,
             TreeDelivery {
@@ -1754,7 +1754,9 @@ impl NativeSessions {
                 package_offers: BTreeMap::new(),
             },
             capacity,
-        )
+        );
+        drop(state);
+        result
     }
 
     /// Observe peer head incarnations before a delegated compilation starts.
@@ -1883,7 +1885,9 @@ impl NativeSessions {
             packages: BTreeMap::new(),
             package_offers: BTreeMap::new(),
         };
-        match self.register_tree_delivery(&mut state, reader, delivery, capacity) {
+        let result = self.register_tree_delivery(&mut state, reader, delivery, capacity);
+        drop(state);
+        match result {
             Ok(read) => Ok(Some(read)),
             Err(error) if error.is::<NativeServiceBusy>() => Ok(None),
             Err(error) => Err(error),
