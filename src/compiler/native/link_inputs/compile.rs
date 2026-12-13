@@ -99,10 +99,12 @@ fn preprocesses(program: &Path, args: &[OsString]) -> bool {
 fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
     let mut outputs = Vec::new();
     let mut dependency = None;
+    let gcc = gcc_frontend(program);
+    let clang = args.first().is_some_and(|arg| arg == "-cc1");
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("-MD" | "-MMD") if gcc_frontend(program) => {
+            Some("-MD" | "-MMD") if gcc => {
                 dependency = Some(PathBuf::from(
                     args.next().context("missing GCC dependency output")?,
                 ));
@@ -128,6 +130,12 @@ fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
                 let path = args.next().context("missing driver stage output operand")?;
                 outputs.push(PathBuf::from(path));
             }
+            Some("--output-pch") if gcc => {
+                outputs.push(PathBuf::from(
+                    args.next().context("missing GCC PCH output operand")?,
+                ));
+            }
+
             // Do not interpret a dep target or an option's operand as an output.
             Some(
                 "-MT" | "-MQ" | "-D" | "-U" | "-I" | "-include" | "-imacros" | "-isystem"
@@ -137,6 +145,11 @@ fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
                 args.next();
             }
             _ => {
+                if clang && let Some(path) = arg.as_bytes().strip_prefix(b"-fmodule-output=") {
+                    ensure!(!path.is_empty(), "missing Clang module output operand");
+                    outputs.push(PathBuf::from(OsStr::from_bytes(path)));
+                    continue;
+                }
                 if let Some(path) = arg
                     .as_bytes()
                     .strip_prefix(b"-MF")
@@ -322,6 +335,7 @@ impl<'a> ClangDependencyProjection<'a> {
         // -M selects a different terminal phase; Clang diagnoses -c,
         // -S and -fsyntax-only as unused under -Werror in that query.
         if clang_linker_only(arg)
+            || matches!(arg.get_data(), Some(ArgData::ClangModuleOutput(_)))
             || matches!(arg.flag_str(), Some("-c" | "-S" | "-E" | "-fsyntax-only"))
             || matches!(arg, Argument::UnknownFlag(flag) if matches!(flag.to_str(), Some("-c" | "-S" | "-E" | "-fsyntax-only")))
         {
