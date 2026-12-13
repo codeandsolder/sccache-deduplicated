@@ -1380,6 +1380,7 @@ fn prepare_toolchain(
         preprocessed_c,
         additional_code,
         source_driver,
+        verified_tree,
     } = packager.discover(opaque, command)?;
     if let Some(search) = package.search {
         if let Some(path) = search.path {
@@ -1434,6 +1435,12 @@ fn prepare_toolchain(
             package.mapping.prepare_with_cache(digests, None)?
         }
     };
+    if let Some(verified) = verified_tree {
+        ensure!(
+            prepared.id() == verified,
+            "compiler toolchain changed after projection qualification"
+        );
+    }
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -3306,9 +3313,22 @@ fn record_compiler_stage(
 
 fn requires_physical_replay(
     result: &Result<(NativeBuildResult, crate::build_runtime::ActionKey)>,
+    direct_link: bool,
 ) -> bool {
     match result {
-        Ok((result, _)) => !result.output.status.success(),
+        Ok((result, _)) => {
+            !result.output.status.success()
+                || (direct_link
+                    && [&result.output.stdout, &result.output.stderr]
+                        .into_iter()
+                        .any(|bytes| {
+                            memchr::memmem::find(
+                                bytes,
+                                link_inputs::relocation::LOGICAL_ROOT.as_bytes(),
+                            )
+                            .is_some()
+                        }))
+        }
         Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
     }
 }
@@ -3409,7 +3429,7 @@ pub(super) async fn compile(
             .execute(plan, mode, BTreeSet::new(), pool)
             .await;
         if let Some((replay, original_key)) = physical_replay
-            && requires_physical_replay(&result)
+            && requires_physical_replay(&result, direct_link)
         {
             let key = original_key.unwrap_or_else(|| {
                 if relocate_split_dwarf {

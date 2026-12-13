@@ -9,7 +9,7 @@ use crate::build_runtime::TreeId;
 use crate::compiler::{NativeCommand, args::ArgsIter, clang, gcc};
 use crate::dist::{PathTransformer, pkg::CompilerInputs};
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -21,6 +21,7 @@ pub(in crate::compiler) struct ExecutionProjection {
     verified_tree: Option<TreeId>,
     explicit_prefix_maps: bool,
     generated_file_maps: bool,
+    raw_inputs: BTreeSet<PathBuf>,
 }
 
 impl ExecutionProjection {
@@ -32,7 +33,50 @@ impl ExecutionProjection {
             verified_tree: None,
             explicit_prefix_maps: paths.explicit_prefix_maps,
             generated_file_maps: !paths.debug_only,
+            raw_inputs: BTreeSet::new(),
         }
+    }
+
+    /// The compound driver owns the same source namespace as its linker.
+    /// Positional source operands are lowered only when witnessed by its
+    /// frontend; other raw driver values are not assumed to be file paths.
+    pub(in crate::compiler) fn for_compound(
+        kind: CCompilerKind,
+        root: &Path,
+        logical: &str,
+        arguments: &[OsString],
+        raw_inputs: BTreeSet<PathBuf>,
+    ) -> Option<Self> {
+        Some(Self {
+            kind,
+            language: crate::compiler::Language::C,
+            maps: vec![PrefixMap {
+                physical: root.to_str()?.to_owned(),
+                canonical: logical.to_owned(),
+            }],
+            verified_tree: None,
+            explicit_prefix_maps: arguments.iter().any(|arg| {
+                let bytes = arg.as_encoded_bytes();
+                bytes.starts_with(b"-fdebug-prefix-map=")
+                    || bytes.starts_with(b"-ffile-prefix-map=")
+            }),
+            generated_file_maps: false,
+            raw_inputs,
+        })
+    }
+
+    pub(in crate::compiler) fn source_names(bytes: &[u8]) -> BTreeSet<PathBuf> {
+        use std::os::unix::ffi::OsStringExt as _;
+        let mut names = BTreeSet::new();
+        rewrite_linemarkers(bytes, |name| {
+            if let Some(marker) = MarkerName::parse(name) {
+                names.insert(PathBuf::from(OsString::from_vec(
+                    marker.decoded.into_owned(),
+                )));
+            }
+            None
+        });
+        names
     }
 
     /// Rebase the execution root to include all source-observed parent
@@ -196,6 +240,17 @@ impl ExecutionProjection {
         .with_double_dashes()
         {
             let argument = argument?;
+            if let crate::compiler::args::Argument::Raw(raw) = &argument
+                && self.raw_inputs.contains(Path::new(raw))
+            {
+                identities.sort_unstable();
+                result.append(&mut identities);
+                result.push(
+                    self.path(Path::new(raw))
+                        .context("invalid projected source operand")?,
+                );
+                continue;
+            }
             let tokens = argument
                 .iter_strings(|path| self.path(path))
                 .collect::<std::result::Result<Vec<_>, _>>()

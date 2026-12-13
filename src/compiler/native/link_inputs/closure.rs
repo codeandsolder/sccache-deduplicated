@@ -347,11 +347,16 @@ enum ArgumentPhase {
     RawResponse,
 }
 
+struct WordRewrite<'a> {
+    path: &'a dyn Fn(&OsStr) -> OsString,
+    words: Vec<OsString>,
+}
+
 struct LinkWords<'a> {
     phase: ArgumentPhase,
     pending: VecDeque<OsString>,
     next: usize,
-    rewrite: Option<(&'a Path, Vec<OsString>)>,
+    rewrite: Option<WordRewrite<'a>>,
 }
 
 impl LinkWords<'_> {
@@ -371,7 +376,11 @@ impl LinkWords<'_> {
     }
 
     fn rewrite_path(&mut self, index: usize, prefix: usize, path: &OsStr, list: bool) {
-        let Some((cwd, words)) = &mut self.rewrite else {
+        let Some(WordRewrite {
+            path: rewrite,
+            words,
+        }) = &mut self.rewrite
+        else {
             return;
         };
         let lowered = if list {
@@ -380,13 +389,11 @@ impl LinkWords<'_> {
                 if index != 0 {
                     bytes.push(b':');
                 }
-                bytes.extend(
-                    super::relocation::relative_operand(cwd, OsStr::from_bytes(part)).as_bytes(),
-                );
+                bytes.extend(rewrite(OsStr::from_bytes(part)).as_bytes());
             }
             OsString::from_vec(bytes)
         } else {
-            super::relocation::relative_operand(cwd, path)
+            rewrite(path)
         };
         if lowered != path {
             let mut bytes = words[index].as_bytes()[..prefix].to_vec();
@@ -418,10 +425,19 @@ fn path_value(
 
 /// Lower only operands that the linker parser identified as filesystem paths.
 pub(super) fn relative_arguments(words: Vec<OsString>, cwd: &Path) -> Result<Vec<OsString>> {
+    rewrite_arguments(words, &|path| {
+        super::relocation::relative_operand(cwd, path)
+    })
+}
+
+pub(super) fn rewrite_arguments(
+    words: Vec<OsString>,
+    rewrite: &dyn Fn(&OsStr) -> OsString,
+) -> Result<Vec<OsString>> {
     let (_, words) = CommandInputs::parse_words(
         words,
         InformationOptions::Unknown,
-        Some(cwd),
+        Some(rewrite),
         ArgumentPhase::Expanded,
     )?;
     words.context("missing rewritten linker arguments")
@@ -471,12 +487,18 @@ impl CommandInputs {
                 .as_deref()
                 .unwrap_or_else(|| Path::new("a.out")),
         )
-        .chain(self.reproduce.as_deref())
-        .chain(self.side_outputs.iter().map(PathBuf::as_path))
         .chain(self.report_outputs.iter().map(PathBuf::as_path))
-        .chain(self.rpath.iter().map(PathBuf::as_path))
         .chain(self.rpath_link.iter().map(PathBuf::as_path))
-        .chain(self.sysroot.as_deref())
+        {
+            paths.observe_command(cwd, path);
+        }
+        for path in self
+            .reproduce
+            .as_deref()
+            .into_iter()
+            .chain(self.side_outputs.iter().map(PathBuf::as_path))
+            .chain(self.rpath.iter().map(PathBuf::as_path))
+            .chain(self.sysroot.as_deref())
         {
             paths.observe(cwd, path);
         }
@@ -682,10 +704,13 @@ impl CommandInputs {
     fn parse_words(
         words: Vec<OsString>,
         information: InformationOptions,
-        cwd: Option<&Path>,
+        rewrite: Option<&dyn Fn(&OsStr) -> OsString>,
         phase: ArgumentPhase,
     ) -> Result<(Self, Option<Vec<OsString>>)> {
-        let rewrite = cwd.map(|cwd| (cwd, words.clone()));
+        let rewrite = rewrite.map(|path| WordRewrite {
+            path,
+            words: words.clone(),
+        });
         // BFD's get_sysroot runs on the expanded argv before getopt.
         // Only the last joined form matters, even when it is also an
         // operand of another option. The separated form is consumed
@@ -742,7 +767,7 @@ impl CommandInputs {
             "unbalanced linker state stack"
         );
         result.finish_operands(default_script);
-        Ok((result, pending.rewrite.map(|(_, words)| words)))
+        Ok((result, pending.rewrite.map(|rewrite| rewrite.words)))
     }
 
     fn parse_link_option(
@@ -1042,7 +1067,11 @@ pub(super) fn default_search_paths(script: &[u8]) -> Result<Vec<PathBuf>> {
 /// filesystem locators used to capture the selected dependency bytes.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct LinkPaths {
+    /// Literal paths (including script contents and runtime runpaths).
     pub absolute: BTreeSet<PathBuf>,
+    /// Absolute command operands the linker grammar can rewrite. Keep
+    /// separate from literal paths, even when both refer to the same file.
+    pub command_absolute: BTreeSet<PathBuf>,
     pub relative: BTreeSet<PathBuf>,
     pub scripts: BTreeSet<PathBuf>,
     pub opaque: bool,
@@ -1060,12 +1089,20 @@ impl LinkPaths {
         }
     }
 
+    fn observe_command(&mut self, cwd: &Path, path: &Path) {
+        if path.is_absolute() {
+            self.command_absolute.insert(path.to_owned());
+        } else {
+            self.observe(cwd, path);
+        }
+    }
+
     fn observe_operand(&mut self, cwd: &Path, operand: &Operand) {
         match operand {
-            Operand::File(path, _)
-            | Operand::Script(path, _)
-            | Operand::OpaqueFile(path)
-            | Operand::SymbolsOrDirectory(path, _) => self.observe(cwd, path),
+            Operand::File(path, _) | Operand::Script(path, _) => self.observe_command(cwd, path),
+            Operand::OpaqueFile(path) | Operand::SymbolsOrDirectory(path, _) => {
+                self.observe(cwd, path);
+            }
             Operand::Library(..) | Operand::Search(_) | Operand::NoStandardLibraries => {}
             // Plugin lookup belongs to the host loader. Only an absolute
             // compiler-selected built-in plugin can participate in relocation;
@@ -1726,6 +1763,8 @@ impl Resolver<'_> {
         };
         if bytes.starts_with(b"=") || bytes.starts_with(b"$SYSROOT") {
             self.closure.paths.observe(self.cwd, &resolved);
+        } else if origin == SearchOrigin::CommandLine {
+            self.closure.paths.observe_command(self.cwd, path);
         } else {
             self.closure.paths.observe(self.cwd, path);
         }
