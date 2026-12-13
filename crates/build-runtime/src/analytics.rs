@@ -84,6 +84,16 @@ pub struct CacheBucket {
     pub weight: CacheWeight,
 }
 
+/// Distinct content requested by one foreground assignment, before transfer.
+/// Includes blobs resident under an unrelated tree or result, not just tree hits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputResidency {
+    pub requested_objects: u64,
+    pub requested_bytes: u128,
+    pub missing_objects: u64,
+    pub missing_bytes: u128,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheDistribution {
     /// Measured live plus pending-GC allocations from the index snapshot.
@@ -94,6 +104,14 @@ pub struct CacheDistribution {
     pub age_seconds: Vec<CacheBucket>,
     pub frequency: Vec<CacheBucket>,
     pub eviction: EvictionDistribution,
+    /// Foreground demand is not inferred from root touches. Unknown content
+    /// has not been observed by the demand tracker while resident.
+    pub demand_age_seconds: Vec<CacheBucket>,
+    pub demand_epoch_start_ms: u64,
+    pub demanded_in_epoch: CacheWeight,
+    pub shared_objects: u64,
+    pub shared_allocated_bytes: u64,
+    pub owner_references: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +190,34 @@ impl CacheDistribution {
         insert(&mut self.frequency, touches.map(log_bucket), &weight);
         record_age_bucket(&mut self.age_seconds, age, &weight);
         weight
+    }
+
+    pub(crate) fn record_demand(
+        &mut self,
+        mut weight: CacheWeight,
+        references: u64,
+        demand: Option<(u64, u64)>,
+        observed_ms: u64,
+    ) {
+        self.owner_references = self.owner_references.saturating_add(references);
+        if references > 1 {
+            self.shared_objects += 1;
+            self.shared_allocated_bytes = self
+                .shared_allocated_bytes
+                .saturating_add(weight.allocated_bytes);
+        }
+        weight.touches = u128::from(demand.map_or(0, |(hits, _)| hits));
+        weight.byte_touches = u128::from(weight.logical_bytes) * weight.touches;
+        if let Some((_, last_used_ms)) = demand
+            && last_used_ms >= self.demand_epoch_start_ms
+        {
+            self.demanded_in_epoch.add(&weight);
+        }
+        record_age_bucket(
+            &mut self.demand_age_seconds,
+            demand.map(|(_, last_used_ms)| observed_ms.saturating_sub(last_used_ms) / 1000),
+            &weight,
+        );
     }
 }
 

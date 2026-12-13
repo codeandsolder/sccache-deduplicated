@@ -51,6 +51,25 @@ pub struct LatencySpan {
 }
 
 impl LatencySpan {
+    /// An independent service observation, not attached to a client trace.
+    #[must_use = "the returned span must be submitted to the exporter"]
+    pub fn standalone(service: &'static str, name: &'static str, start: u64, end: u64) -> Self {
+        Self {
+            context: TraceContext::request(&format!(
+                "{service}-{name}-{start}-{}",
+                rand::random::<u128>()
+            )),
+            parent: None,
+            links: Vec::new(),
+            service,
+            name,
+            start,
+            end: end.max(start),
+            attributes: Vec::new(),
+            error: false,
+        }
+    }
+
     #[must_use = "the returned span must be submitted to the exporter"]
     pub fn child(
         parent: TraceContext,

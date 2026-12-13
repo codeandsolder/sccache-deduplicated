@@ -154,6 +154,7 @@ impl<'a> DependencyExecution<'a> {
             .into_iter()
             .chain(root.recipe.layers.iter().map(|layer| layer.tree))
             .collect::<BTreeSet<_>>();
+        let first_new = self.leases.len();
         for &id in active.difference(&existing) {
             let cached = self.context.store.lookup_shared_tree(id)?;
             let (lease, hit) = self
@@ -173,6 +174,13 @@ impl<'a> DependencyExecution<'a> {
         self.client
             .announce_worker_inputs(self.context.ticket, self.deadline, self.check)
             .await?;
+        if let Err(error) = self
+            .context
+            .store
+            .record_input_demand(self.leases[first_new..].iter().map(std::sync::Arc::as_ref))
+        {
+            log::warn!("could not observe runtime-extension CAS demand: {error:#}");
+        }
         // An executing attempt owns its own leases. After refinement, no
         // obsolete speculative tree remains pinned by continuation state.
         self.leases.retain(|lease| active.contains(&lease.id()));

@@ -550,6 +550,7 @@ impl NativeCacheClient {
             };
             // The assignment has been acknowledged and delegated. Only now
             // inspect/pin its CAS closure, under a separate bounded I/O budget.
+            let residency_started = crate::latency_trace::unix_nanos();
             let pins = pin_worker_inputs(
                 store,
                 &request,
@@ -558,6 +559,7 @@ impl NativeCacheClient {
                 check,
             )
             .await?;
+            trace_input_residency(&request, pins.demand(), residency_started);
             let progress = preparation.on_progress;
             progress(WorkerInputProgress::Missing(pins.missing()));
             let mut on_tree = |tree: &TreeLease| progress(WorkerInputProgress::Tree(tree));
@@ -581,7 +583,11 @@ impl NativeCacheClient {
                 on_tree(&tree);
                 inputs.push(tree);
             }
-            // Complete tree leases now own the closure.
+            // Complete tree leases now own the closure. Count foreground
+            // demand once per unique blob, not per overlapping input tree.
+            if let Err(error) = store.record_input_demand(inputs.iter().map(Arc::as_ref)) {
+                log::warn!("could not observe foreground CAS input demand: {error:#}");
+            }
             drop(pins);
             warm &= self.announce_worker_inputs(ticket, deadline, check).await?;
             let warm_staging = warm.then(|| started.elapsed());
@@ -970,6 +976,55 @@ async fn pin_worker_inputs(
     .await??;
     check()?;
     Ok(pins)
+}
+
+fn trace_input_residency(
+    request: &ActionRequest,
+    demand: crate::build_runtime::analytics::InputResidency,
+    started: u64,
+) {
+    use crate::latency_trace::{self, LatencySpan};
+    if !latency_trace::enabled() {
+        return;
+    }
+    let mut span = LatencySpan::standalone(
+        "sccache-worker",
+        "native_input_residency",
+        started,
+        latency_trace::unix_nanos(),
+    );
+    span.attributes.extend([
+        (
+            "sccache.result_epoch",
+            crate::build_runtime::RESULT_EPOCH.to_string(),
+        ),
+        (
+            "sccache.requested_objects",
+            demand.requested_objects.to_string(),
+        ),
+        (
+            "sccache.requested_logical_bytes",
+            demand.requested_bytes.to_string(),
+        ),
+        (
+            "sccache.missing_objects",
+            demand.missing_objects.to_string(),
+        ),
+        (
+            "sccache.missing_logical_bytes",
+            demand.missing_bytes.to_string(),
+        ),
+    ]);
+    if let Ok(key) = request
+        .action_fingerprint()
+        .and_then(|fingerprint| fingerprint.key())
+    {
+        span.attributes.push((
+            "sccache.action_key",
+            crate::build_runtime::ContentId(key.0).to_hex(),
+        ));
+    }
+    latency_trace::submit(vec![span]);
 }
 
 fn trace_tree_access(id: TreeId, tree: &TreeLease, hit: bool) -> Result<()> {

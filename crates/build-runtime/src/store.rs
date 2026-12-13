@@ -41,6 +41,7 @@ const STORE_ROOT: TableDefinition<'static, u8, &[u8]> = TableDefinition::new("st
 const STORE_CODEC_EPOCH: u64 = 1;
 // Separate durable generation of result lookup state, not the physical CAS.
 const RESULT_EPOCH_KEY: u8 = 2;
+const DEMAND_EPOCH_START_KEY: u8 = 3;
 const STORE_EPOCH: TableDefinition<'static, u8, u64> = TableDefinition::new("store_epoch_v1");
 const STORE_PATH_FORMAT: TableDefinition<'static, u8, u8> =
     TableDefinition::new("store_path_format");
@@ -56,6 +57,10 @@ const TREE_PACKAGES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
 const TREES: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("trees_v1");
 const BLOBS: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::new("blobs_v1");
 const USAGE: TableDefinition<'static, &[u8; 33], &[u8]> = TableDefinition::new("usage_v2");
+// Content demand is independent of root publication/lookup counters and of
+// the result namespace. Its rows disappear only when content is collected.
+const BLOB_DEMAND: TableDefinition<'static, &[u8; 32], &[u8]> =
+    TableDefinition::new("blob_demand_v1");
 const BLOB_LAYOUTS: TableDefinition<'static, &[u8; 32], u8> =
     TableDefinition::new("blob_layouts_v1");
 // Filesystem detection is used only by cross-filesystem tests.
@@ -755,9 +760,17 @@ fn persist_usage(db: &Database, records: &[(space::UsageRoot, space::UsageRecord
     let write = db.begin_write()?;
     {
         let mut usage = write.open_table(USAGE)?;
+        let mut demand = write.open_table(BLOB_DEMAND)?;
         for (root, record) in records {
             let bytes = encoding().encode(record)?;
-            usage.insert(&root.key(), bytes.as_slice())?;
+            match root {
+                space::UsageRoot::Blob(id) => {
+                    demand.insert(&id.0, bytes.as_slice())?;
+                }
+                _ => {
+                    usage.insert(&root.key(), bytes.as_slice())?;
+                }
+            }
         }
     }
     write.commit()?;
@@ -1581,6 +1594,19 @@ impl Inner {
                 layouts.remove(&id)?;
                 attestations.remove(&id)?;
             }
+            let mut demand = write.open_table(BLOB_DEMAND)?;
+            // Pending GC and any interrupted older recovery have no
+            // surviving leases. Retire demand with the physical content.
+            let mut stale_demand = Vec::new();
+            for entry in demand.iter()? {
+                let (id, _) = entry?;
+                if blobs.get(id.value())?.is_none() {
+                    stale_demand.push(*id.value());
+                }
+            }
+            for id in stale_demand {
+                demand.remove(&id)?;
+            }
             let mut pending = write.open_table(PENDING_DELETIONS)?;
             pending.retain(|_, _| false)?;
             let mut accounting = write.open_table(ACCOUNTING)?;
@@ -1745,6 +1771,18 @@ impl NativeStore {
             let record: space::UsageRecord = encoding().decode(value.value())?;
             pins.usage.insert(root, record);
         }
+        // Exclusive startup recovery collects all pending-only content.
+        // Do not load its demand records into the live in-memory index.
+        let live = read.open_table(BLOBS)?;
+        for entry in read.open_table(BLOB_DEMAND)?.iter()? {
+            let (id, value) = entry?;
+            if live.get(id.value())?.is_some() {
+                pins.usage.insert(
+                    space::UsageRoot::Blob(ContentId(*id.value())),
+                    encoding().decode(value.value())?,
+                );
+            }
+        }
         Ok(pins)
     }
 
@@ -1817,6 +1855,7 @@ impl NativeStore {
             state.insert(0, epoch)?;
             state.insert(1, STORE_CODEC_EPOCH)?;
             state.remove(RESULT_EPOCH_KEY)?;
+            state.remove(DEMAND_EPOCH_START_KEY)?;
         }
         write.commit()?;
         log::info!(
@@ -1842,6 +1881,7 @@ impl NativeStore {
         // result reuse. Discard only those advisory counters, never payloads.
         write.delete_table(TableDefinition::<&[u8; 33], &[u8]>::new("usage_v1"))?;
         write.open_table(USAGE)?;
+        write.open_table(BLOB_DEMAND)?;
         write.open_table(BLOB_LAYOUTS)?;
         write.open_table(integrity::ATTESTATIONS)?;
         write.open_multimap_table(RESULT_ACTIONS)?;
@@ -1874,14 +1914,22 @@ impl NativeStore {
             .get(RESULT_EPOCH_KEY)?
             .map(|value| value.value());
         if previous == Some(epoch) {
+            let mut state = write.open_table(STORE_EPOCH)?;
+            // First installation of demand tracking starts its observation
+            // window here, not at an invented earlier deployment time.
+            if state.get(DEMAND_EPOCH_START_KEY)?.is_none() {
+                state.insert(DEMAND_EPOCH_START_KEY, space::now_ms())?;
+            }
             return Ok(());
         }
         retire(write)?;
         history::reset(write)?;
         duplicate_results::reset(write)?;
-        write
-            .open_table(STORE_EPOCH)?
-            .insert(RESULT_EPOCH_KEY, epoch)?;
+        {
+            let mut state = write.open_table(STORE_EPOCH)?;
+            state.insert(RESULT_EPOCH_KEY, epoch)?;
+            state.insert(DEMAND_EPOCH_START_KEY, space::now_ms())?;
+        }
         log::info!("native result identity epoch {previous:?} -> {epoch}; retired result indexes");
         Ok(())
     }
@@ -3206,6 +3254,7 @@ impl NativeStore {
                 let mut pending = write.open_table(PENDING_DELETIONS)?;
                 let mut layouts = write.open_table(BLOB_LAYOUTS)?;
                 let mut attestations = write.open_table(integrity::ATTESTATIONS)?;
+                let mut demand = write.open_table(BLOB_DEMAND)?;
                 let mut accounting = write.open_table(ACCOUNTING)?;
                 let mut allocations = allocation::Ledger::open(&write)?;
                 for id in &completed {
@@ -3216,6 +3265,7 @@ impl NativeStore {
                         "missing physical encoding for removed blob"
                     );
                     attestations.remove(&id.0)?;
+                    demand.remove(&id.0)?;
                 }
                 let queued = accounting
                     .get(PENDING_BYTES)?
@@ -3229,6 +3279,12 @@ impl NativeStore {
                 )?;
             }
             write.commit()?;
+            {
+                let mut pins = self.inner.lock_pins()?;
+                for id in &completed {
+                    pins.forget_usage(space::UsageRoot::Blob(*id));
+                }
+            }
             self.inner.remove_allocations(&completed);
         }
         Ok(report)
@@ -3532,8 +3588,8 @@ mod space;
 use crate::SpacePolicy;
 pub use space::StagingReservation;
 pub use space::{
-    CacheAnalyticsSampler, EvictionObservation, EvictionTarget, SpaceReport, SpaceStatus,
-    StageBudget, StageSpaceExhausted, StageSpaceTooLarge,
+    CacheAnalyticsSampler, EvictionObservation, EvictionTarget, ReclamationPlan, SpaceReport,
+    SpaceStatus, StageBudget, StageSpaceExhausted, StageSpaceTooLarge,
 };
 mod audit;
 mod seed;

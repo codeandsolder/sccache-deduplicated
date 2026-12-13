@@ -23,12 +23,19 @@ use crate::{BlobRef, ContentId, ExecutionRoot, TreeId};
 pub struct ResidentInputs {
     trees: BTreeMap<TreeId, Arc<TreeLease>>,
     blobs: UploadReservation,
+    demand: crate::analytics::InputResidency,
 }
 
 impl ResidentInputs {
     #[must_use = "missing inputs must be acquired before execution"]
     pub fn missing(&self) -> &[BlobRef] {
         self.blobs.missing()
+    }
+
+    /// Exact initial distinct-content residency, before any input transfer.
+    #[must_use]
+    pub const fn demand(&self) -> crate::analytics::InputResidency {
+        self.demand
     }
 
     /// Return the already pinned immutable tree without another store lookup.
@@ -49,6 +56,8 @@ impl NativeStore {
         trees: impl IntoIterator<Item = TreeId>,
         mut uncovered: BTreeMap<ContentId, u64>,
     ) -> Result<ResidentInputs> {
+        let requested_objects = u64::try_from(uncovered.len())?;
+        let requested_bytes = uncovered.values().copied().map(u128::from).sum();
         let mut leases = BTreeMap::new();
         for id in trees {
             if let Some(tree) = self.lookup_shared_tree(id)? {
@@ -61,10 +70,46 @@ impl NativeStore {
             }
         }
         let blobs = self.reserve_blobs(&uncovered)?;
+        let missing_objects = u64::try_from(blobs.missing().len())?;
+        let missing_bytes = blobs
+            .missing()
+            .iter()
+            .map(|blob| u128::from(blob.size))
+            .sum();
         Ok(ResidentInputs {
             trees: leases,
             blobs,
+            demand: crate::analytics::InputResidency {
+                requested_objects,
+                requested_bytes,
+                missing_objects,
+                missing_bytes,
+            },
         })
+    }
+
+    /// Observe a completed foreground staging closure, once per distinct
+    /// content ID. Unlike tree lookup/publication or a speculative replica,
+    /// the caller has actually admitted these bytes for execution.
+    /// # Errors
+    /// A lease belongs to another store or the usage lock is unavailable.
+    pub fn record_input_demand<'a>(
+        &self,
+        trees: impl IntoIterator<Item = &'a TreeLease>,
+    ) -> Result<()> {
+        let mut ids = std::collections::BTreeSet::new();
+        for tree in trees {
+            ensure!(tree.belongs_to(self), "foreign input demand lease");
+            ids.extend(tree.blobs().keys().copied());
+        }
+        let observed = super::space::now_ms();
+        let mut pins = self.inner.lock_pins()?;
+        for id in ids {
+            // The supplied tree or its constituent leases keep the
+            // content live throughout this observation and checkpoint.
+            pins.touch_at(super::space::UsageRoot::Blob(id), observed);
+        }
+        Ok(())
     }
 }
 
@@ -315,6 +360,15 @@ mod tests {
         let inputs = BTreeMap::from([(blob, length), (missing, 7)]);
         let pins = store.reserve_resident_inputs([id], inputs)?;
         assert_eq!(
+            pins.demand(),
+            crate::analytics::InputResidency {
+                requested_objects: 2,
+                requested_bytes: u128::from(length) + 7,
+                missing_objects: 1,
+                missing_bytes: 7,
+            }
+        );
+        assert_eq!(
             pins.missing(),
             &[BlobRef {
                 id: missing,
@@ -410,6 +464,83 @@ mod tests {
         drop(inputs);
         assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
         assert!(!path.exists());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod demand_tests {
+    use super::*;
+    use crate::{ActionFingerprint, ActionMode, Artifact, Eviction, ResultManifest};
+
+    #[test]
+    fn demand_is_distinct_from_publication_and_survives_restart_until_gc() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let blob;
+        let first;
+        let second;
+        {
+            let store = NativeStore::open(root)?;
+            let stage = store.stage(&b"foreground demand"[..])?;
+            blob = stage.reference();
+            let mut manifest = NativeStore::blob_retention_manifest(blob)?;
+            first = store.publish_tree(&manifest, vec![stage])?;
+            manifest.root.mode = 0o700;
+            second = store.publish_tree(&manifest, vec![])?;
+            let a = store.lookup_tree(first)?.context("missing singleton")?;
+            let b = store
+                .lookup_tree(second)?
+                .context("missing ordinary tree")?;
+            assert_eq!(store.cache_distribution()?.demanded_in_epoch.objects, 0);
+            store.record_input_demand([&a, &b])?;
+            let report = store.cache_distribution()?;
+            assert_eq!(report.demanded_in_epoch.objects, 1);
+            assert_eq!(report.demanded_in_epoch.touches, 1);
+            assert_eq!(report.shared_objects, 1);
+            assert_eq!(report.owner_references, 2);
+            store.checkpoint_usage()?;
+        }
+        let store = NativeStore::open(root)?;
+        assert_eq!(store.cache_distribution()?.demanded_in_epoch.touches, 1);
+        assert!(matches!(store.evict_tree(first)?, Eviction::Removed { .. }));
+        assert_eq!(store.cache_distribution()?.demanded_in_epoch.touches, 1);
+        let pins = store.reserve_blobs(&BTreeMap::from([(blob.id, blob.size)]))?;
+        assert!(matches!(
+            store.evict_tree(second)?,
+            Eviction::Removed { .. }
+        ));
+        assert_eq!(store.collect_garbage(16)?.blobs, 0);
+        // Pending but pinned content can still be attached without transfer,
+        // and must retain the observation until its physical collection.
+        let fingerprint = ActionFingerprint {
+            schema: "demand-test".into(),
+            components: BTreeMap::new(),
+        };
+        let manifest = ResultManifest {
+            outputs: BTreeMap::from([("out".into(), Artifact::File { blob, mode: None })]),
+            stdout: None,
+            stderr: None,
+        };
+        let action = store
+            .publish(&fingerprint, &manifest, vec![], ActionMode::Reuse)?
+            .action;
+        drop(pins);
+        assert_eq!(store.cache_distribution()?.demanded_in_epoch.touches, 1);
+        store.evict(action)?;
+        assert_eq!(store.collect_garbage(16)?.blobs, 1);
+        let stage = store.stage(&b"foreground demand"[..])?;
+        store.publish_tree(&NativeStore::blob_retention_manifest(blob)?, vec![stage])?;
+        assert_eq!(store.cache_distribution()?.demanded_in_epoch.objects, 0);
+        store.checkpoint_usage()?;
+        drop(store);
+        assert_eq!(
+            NativeStore::open(root)?
+                .cache_distribution()?
+                .demanded_in_epoch
+                .objects,
+            0
+        );
         Ok(())
     }
 }
