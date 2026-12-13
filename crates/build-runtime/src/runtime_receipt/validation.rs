@@ -123,13 +123,25 @@ pub enum Validation {
     Verified(ContentId),
 }
 
+/// A membership observation cannot authorize materialized contents. A
+/// complete observation satisfies either request for the rest of the replay.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DiscoveryLevel {
+    Member,
+    Complete,
+}
+
+struct DiscoveredEntry {
+    level: DiscoveryLevel,
+    entry: CallerEntry,
+}
+
 struct Reconciliation<'a, C> {
     overlay: RuntimeOverlay<'a>,
     mount_points: BTreeSet<BuildPath>,
     caller: C,
-    discovered: BTreeMap<BuildPath, CallerEntry>,
+    discovered: BTreeMap<BuildPath, DiscoveredEntry>,
     members: &'a BTreeSet<BuildPath>,
-    discovered_members: BTreeMap<BuildPath, CallerEntry>,
     absence: BTreeSet<BuildPath>,
     enumerated: BTreeSet<BuildPath>,
     observed_directories: BTreeMap<BuildPath, (usize, Vec<Vec<u8>>)>,
@@ -168,7 +180,6 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             caller,
             discovered: BTreeMap::new(),
             members,
-            discovered_members: BTreeMap::new(),
             absence: BTreeSet::new(),
             enumerated: BTreeSet::new(),
             observed_directories: BTreeMap::new(),
@@ -190,32 +201,33 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         Ok(())
     }
 
-    fn discover(&mut self, path: &BuildPath, record_absence: bool) -> Result<CallerEntry> {
-        let entry = if let Some(entry) = self.discovered.get(path) {
-            entry.clone()
-        } else {
-            let entry = self.caller.discover(path)?;
-            self.extended |= matches!(entry, CallerEntry::Present(_));
-            self.discovered.insert(path.clone(), entry.clone());
-            entry
-        };
-        if record_absence && entry == CallerEntry::Absent {
-            self.absence.insert(path.clone());
-        }
-        Ok(entry)
-    }
-
-    fn discover_member(&mut self, path: &BuildPath, record_absence: bool) -> Result<CallerEntry> {
-        let entry = if let Some(entry) = self
+    fn discover(
+        &mut self,
+        path: &BuildPath,
+        level: DiscoveryLevel,
+        record_absence: bool,
+    ) -> Result<CallerEntry> {
+        let entry = if let Some(cached) = self
             .discovered
             .get(path)
-            .or_else(|| self.discovered_members.get(path))
+            .filter(|cached| cached.level >= level)
         {
-            entry.clone()
+            cached.entry.clone()
         } else {
-            let entry = self.caller.member(path)?;
+            let entry = match level {
+                DiscoveryLevel::Member => self.caller.member(path)?,
+                DiscoveryLevel::Complete => self.caller.discover(path)?,
+            };
             self.extended |= matches!(entry, CallerEntry::Present(_));
-            self.discovered_members.insert(path.clone(), entry.clone());
+            // Promotion replaces weaker evidence, rather than retaining
+            // two copies of the path and its now superseded observation.
+            self.discovered.insert(
+                path.clone(),
+                DiscoveredEntry {
+                    level,
+                    entry: entry.clone(),
+                },
+            );
             entry
         };
         if record_absence && entry == CallerEntry::Absent {
@@ -237,7 +249,8 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             && self.members.contains(origin)
         {
             ensure!(
-                self.discover(origin, true)? == CallerEntry::Present(PathKind::File),
+                self.discover(origin, DiscoveryLevel::Complete, true)?
+                    == CallerEntry::Present(PathKind::File),
                 "directory member changed before materialization"
             );
         }
@@ -303,9 +316,11 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
                     }
                     PathState::PrivateAbsent => None,
                     PathState::CallerAbsent(origin) => {
-                        match self
-                            .discover_member(&origin, created_origin.as_ref() != Some(&origin))?
-                        {
+                        match self.discover(
+                            &origin,
+                            DiscoveryLevel::Member,
+                            created_origin.as_ref() != Some(&origin),
+                        )? {
                             CallerEntry::Present(kind) => Some(kind),
                             CallerEntry::Absent | CallerEntry::Private => None,
                         }
@@ -367,7 +382,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             for name in self.caller.children(origin)? {
                 let current = child(directory, &name)?;
                 if let PathState::CallerAbsent(path) = self.overlay.entry(&current)? {
-                    self.discover_member(&path, false)?;
+                    self.discover(&path, DiscoveryLevel::Member, false)?;
                 }
             }
         }
@@ -1431,15 +1446,19 @@ mod tests {
         probed: BTreeSet<BuildPath>,
         materialized: BTreeSet<BuildPath>,
         enumerated: BTreeSet<BuildPath>,
+        member_calls: usize,
+        materialization_calls: usize,
     }
 
     impl CallerNamespace for Caller {
         fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+            self.materialization_calls += 1;
             self.materialized.insert(path.clone());
             self.member(path)
         }
 
         fn member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+            self.member_calls += 1;
             self.probed.insert(path.clone());
             Ok(self
                 .nodes
@@ -1917,6 +1936,49 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn caller_evidence_promotes_membership_once_and_retains_later_absence_witnesses() -> Result<()>
+    {
+        let manifest = baseline()?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let file = path(b"/src/member")?;
+        let missing = path(b"/src/missing")?;
+        let mut caller = Caller::default();
+        caller.nodes.insert(file.clone(), PathKind::File);
+        let private = BTreeMap::new();
+        let members = BTreeSet::new();
+        let mut replay = Reconciliation::new(&ns, &mut caller, &private, &members)?;
+        for level in [
+            DiscoveryLevel::Member,
+            DiscoveryLevel::Member,
+            DiscoveryLevel::Complete,
+            DiscoveryLevel::Complete,
+            DiscoveryLevel::Member,
+        ] {
+            assert_eq!(
+                replay.discover(&file, level, false)?,
+                CallerEntry::Present(PathKind::File)
+            );
+        }
+        // The first missing name is a creation precondition; a later
+        // ordinary lookup of the same name must still key the absence.
+        assert_eq!(
+            replay.discover(&missing, DiscoveryLevel::Member, false)?,
+            CallerEntry::Absent
+        );
+        assert_eq!(replay.absence, BTreeSet::new());
+        assert_eq!(
+            replay.discover(&missing, DiscoveryLevel::Member, true)?,
+            CallerEntry::Absent
+        );
+        assert_eq!(replay.absence, BTreeSet::from([missing]));
+        drop(replay);
+        assert_eq!(caller.materialization_calls, 1);
+        assert_eq!(caller.member_calls, 3);
+        assert_eq!(caller.materialized, BTreeSet::from([file]));
+        Ok(())
+    }
+
     #[test]
     fn enumeration_is_not_a_file_content_dependency_until_lookup() -> Result<()> {
         let mut manifest = baseline()?;
