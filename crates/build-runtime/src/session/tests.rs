@@ -3756,13 +3756,8 @@ fn cold_backfill_measurement(count: usize, origin_count: usize) -> Result<()> {
     drop(service);
     assert_backfill_scaling(&stats, count, origin_count);
     eprintln!(
-        "cold input backfill: {count} blobs, {origin_count} origins, {} inspections, {} index updates, {} registry acquisitions, {} subscriptions, selection {:?}, offer observation {selection_elapsed:?}, full transfer {:?}",
-        stats.inspections,
-        stats.index_updates,
-        stats.locks,
-        stats.subscriptions,
-        stats.selection,
-        elapsed
+        "cold input backfill: {count} blobs, {origin_count} origins, {} inspections, {} index updates, {} registry acquisitions, {} subscriptions, selection {:?}, offer observation {selection_elapsed:?}, full transfer {elapsed:?}",
+        stats.inspections, stats.index_updates, stats.locks, stats.subscriptions, stats.selection
     );
     Ok(())
 }
