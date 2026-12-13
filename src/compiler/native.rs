@@ -2436,15 +2436,15 @@ impl CompilerPlan {
         let coordinates =
             capture_coordinates(native.map(|native| native.client.as_ref()), &transformer)?;
         let source_coordinates = transformer.fork_layout().into_layout();
-        let mut layout = pkg::CompilerInputs::new(transformer);
-        layout.directory(cwd)?;
-        let (outputs, scratch_directories) = outputs;
-        let PreparedOutputLayout {
-            paths,
-            destinations,
-            private_roots,
-            mut scratch,
-        } = prepare_output_layout(outputs, &scratch_directories, &mut layout)?;
+        let (
+            layout,
+            PreparedOutputLayout {
+                paths,
+                destinations,
+                private_roots,
+                mut scratch,
+            },
+        ) = prepare_caller_layout(cwd, outputs, transformer)?;
         let observes_runtime = packagers.observes_runtime();
         let (inputs, toolchain) = packagers.discover_inputs()?;
         let compiler_result = toolchain.compiler_result(identity.1);
@@ -2535,6 +2535,18 @@ impl CompilerPlan {
             gcov_delivery: None,
         })
     }
+}
+
+/// Construct the caller working directory and output layout together.
+fn prepare_caller_layout(
+    cwd: &Path,
+    (outputs, scratch_directories): (Vec<NativeOutput>, Vec<PathBuf>),
+    transformer: dist::PathTransformer,
+) -> Result<(pkg::CompilerInputs, PreparedOutputLayout)> {
+    let mut layout = pkg::CompilerInputs::new(transformer);
+    layout.directory(cwd)?;
+    let outputs = prepare_output_layout(outputs, &scratch_directories, &mut layout)?;
+    Ok((layout, outputs))
 }
 
 fn prepare_execution_layout(
@@ -3640,7 +3652,7 @@ mod tests {
         let mut receipts = Vec::new();
         let seed = ObservedIncrementalSeed::select(&current.spec, store, 64 << 20)?;
         let mut reuse_incremental = matches!(
-            current.preflight_runtime(None, seed.as_ref().map(|seed| seed.proof()))?,
+            current.preflight_runtime(None, seed.as_ref().map(ObservedIncrementalSeed::proof))?,
             DependencyDecision::Preflight { reuse: true }
         );
         for _ in 0..max_attempts {
