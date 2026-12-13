@@ -102,7 +102,11 @@ jobs:
               "$sysroot/lib/rustlib/$host/bin/llvm-profdata" --version
               "$sysroot/lib/rustlib/$host/bin/llvm-cov" --version
               rustup target add --toolchain "$RUST_TOOLCHAIN" wasm32-unknown-unknown x86_64-pc-windows-gnu x86_64-unknown-uefi
-              bash scripts/ci-prepare-linux-tests.sh
+              if [[ -d .release-policy ]]; then
+                bash .release-policy/scripts/ci-prepare-linux-tests.sh
+              else
+                bash scripts/ci-prepare-linux-tests.sh
+              fi
               ;;
             *) exit 2 ;;
           esac
@@ -198,8 +202,9 @@ jobs:
           [[ "$fingerprint" == 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421 ]]
           sudo install -m 0644 "$key" /usr/share/keyrings/sccache-llvm-fixture.asc
           echo 'deb [signed-by=/usr/share/keyrings/sccache-llvm-fixture.asc] https://apt.llvm.org/resolute/ llvm-toolchain-resolute-23 main' | sudo tee /etc/apt/sources.list.d/sccache-llvm-fixture.list
-          sudo apt-get update -qq -o APT::Update::Error-Mode=any
-          sudo apt-get install -y --no-install-recommends 'clang-23=1:23.1.8~++20261201073802+07d1eed783f3-1~exp1~20261201193827.102'
+          policy=.
+          if [[ -d .release-policy ]]; then policy=.release-policy; fi
+          bash "$policy/scripts/ci-install-ubuntu-packages.sh" --llvm-fixture 'clang-23=1:23.1.8~++20261201073802+07d1eed783f3-1~exp1~20261201193827.102'
           /usr/bin/clang-23 --version
 
       - name: Run selected test tier without coverage collection
