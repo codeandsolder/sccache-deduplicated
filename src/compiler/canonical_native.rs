@@ -378,6 +378,7 @@ impl NativeSourcePaths {
             return None;
         }
         if kind != CCompilerKind::Clang
+            || !(args.language == Language::CxxModule || args.language.is_c_like_header())
             || args.profile_generate
             || observes_invocation(args)
             || args
