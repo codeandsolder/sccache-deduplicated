@@ -1000,20 +1000,21 @@ mod tests {
         let receipts = std::thread::scope(|scope| {
             let catalog = &catalog;
             let barrier = Arc::new(std::sync::Barrier::new(8));
-            let threads: Vec<_> = (0..8)
-                .map(|index| {
-                    let barrier = Arc::clone(&barrier);
-                    scope.spawn(move || {
-                        barrier.wait();
-                        let key = if index % 2 == 0 {
-                            first_key
-                        } else {
-                            second_key
-                        };
-                        catalog.lookup(key)?.context("missing concurrent receipt")
-                    })
-                })
-                .collect();
+            // Start every participant before joining any of them: the
+            // barrier intentionally requires concurrent cold lookups.
+            let mut threads = Vec::with_capacity(8);
+            for index in 0..8 {
+                let barrier = Arc::clone(&barrier);
+                threads.push(scope.spawn(move || {
+                    barrier.wait();
+                    let key = if index % 2 == 0 {
+                        first_key
+                    } else {
+                        second_key
+                    };
+                    catalog.lookup(key)?.context("missing concurrent receipt")
+                }));
+            }
             threads
                 .into_iter()
                 .map(|thread| {
