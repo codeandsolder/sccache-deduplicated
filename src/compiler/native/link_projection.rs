@@ -745,6 +745,55 @@ mod tests {
                 Ok(BTreeMap::new())
             })?;
         assert_eq!(again.projected.id(), projected.id());
+        // A projected input that disappears from the final link graph
+        // must not survive merely because a discarded attempt selected it.
+        let mut discarded = live.clone();
+        let unused = discarded
+            .finish_attempt(&BTreeSet::new(), &BTreeSet::new(), &provenance)?
+            .context("discarded projection was not removed")?;
+        assert!(unused.exact.manifest().entries.is_empty());
+        assert!(unused.projected.manifest().entries.is_empty());
+        assert!(unused.provenance.is_empty());
+        let mut independently_used = live.clone();
+        let exact = independently_used
+            .finish_attempt(&BTreeSet::new(), &archives, &provenance)?
+            .context("independent observation was not restored")?;
+        assert!(
+            matches!(exact.exact.manifest().entries[&archive], TreeEntry::File { blob: id, .. } if id == blob(b"original"))
+        );
+        assert!(exact.provenance.is_empty());
+        let mut discovered = live.clone();
+        let exact = discovered
+            .restore_independent(&tree(&["lib.rlib"], None)?, &provenance)?
+            .context("independently discovered original was not restored")?;
+        assert!(
+            matches!(exact.exact.manifest().entries[&archive], TreeEntry::File { blob: id, .. } if id == blob(b"original"))
+        );
+        assert!(exact.provenance.is_empty());
+
+        // The approved representation survives replay, but the earlier
+        // receipt is not itself authority to project a new archive.
+        let mut replayed = LiveSource::new(
+            source.clone(),
+            BTreeSet::from([metadata.clone()]),
+            archives.clone(),
+        );
+        replayed.constrain_replay(&RuntimeSeed {
+            content: BTreeSet::from([archive.clone(), metadata.clone()]),
+            ..RuntimeSeed::default()
+        });
+        let mut capture = [tree(&[], None)?, tree(&["lib.rlib"], None)?];
+        let exact =
+            replayed.observe_with(&mut capture, (true, Some(&archives)), &[], |_, missing| {
+                assert!(
+                    missing.is_empty(),
+                    "receipt's exact input was upgraded to a projection"
+                );
+                Ok(BTreeMap::new())
+            })?;
+        assert_eq!(exact.exact.id(), source.id());
+        assert!(exact.projected.manifest().entries.is_empty());
+
         let mut opaque = [tree(&[], None)?, tree(&["lib.rlib", "lib.rmeta"], None)?];
         let restored = live.observe_with(&mut opaque, (false, None), &[], |_, missing| {
             assert!(missing.is_empty());
