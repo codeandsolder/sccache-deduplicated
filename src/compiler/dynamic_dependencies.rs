@@ -90,21 +90,10 @@ impl ElfLoader {
     }
 
     pub(super) fn chain(executable: &Path, cwd: &Path) -> Result<(Vec<PathBuf>, Self)> {
-        let mut path = cwd.join(executable);
-        let mut scripts = Vec::new();
-        let mut seen = BTreeSet::new();
-        loop {
-            ensure!(
-                seen.insert(path.canonicalize()?),
-                "cyclic executable interpreter chain"
-            );
-            let Some(interpreter) = crate::build_runtime::executable::script_interpreter(&path)?
-            else {
-                return Ok((scripts, Self::open(path, cwd)?));
-            };
-            scripts.push(path);
-            path = cwd.join(interpreter);
-        }
+        let mut scripts =
+            crate::build_runtime::executable::interpreter_chain(executable, cwd, None)?;
+        let image = scripts.pop().context("missing terminal executable")?;
+        Ok((scripts, Self::open(image, cwd)?))
     }
 
     pub(super) fn configuration_file(&self) -> Option<PathBuf> {

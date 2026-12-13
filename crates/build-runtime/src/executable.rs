@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use object::read::elf::ProgramHeader;
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs,
     io::Read,
@@ -46,6 +47,44 @@ pub fn elf_interpreter<'data, R: object::read::ReadRef<'data>>(
         .transpose()
 }
 
+/// Retain the actual spelling of each interpreter operand, including aliases.
+/// When the kernel's installed image is known, the chain must reach that image
+/// rather than merely terminate at some non-script file.
+///
+/// # Errors
+/// A missing or malformed operand, a canonical cycle, or an image mismatch.
+pub fn interpreter_chain(
+    invoked: &Path,
+    cwd: &Path,
+    installed_image: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    ensure!(cwd.is_absolute(), "executable probe cwd must be absolute");
+    let mut path = cwd.join(invoked);
+    let mut seen = BTreeSet::new();
+    let mut chain = Vec::new();
+    loop {
+        let canonical = path.canonicalize()?;
+        ensure!(
+            seen.insert(canonical.clone()),
+            "cyclic executable interpreter chain"
+        );
+        if installed_image == Some(canonical.as_path()) {
+            chain.push(path);
+            return Ok(chain);
+        }
+        let interpreter = script_interpreter(&path)?;
+        chain.push(path);
+        let Some(interpreter) = interpreter else {
+            ensure!(
+                installed_image.is_none(),
+                "kernel executable selection is not an ELF or shebang chain"
+            );
+            return Ok(chain);
+        };
+        path = cwd.join(interpreter);
+    }
+}
+
 /// Linux `binfmt_script` reads the first `BINPRM_BUF_SIZE` bytes. Only spaces
 /// and tabs delimit the interpreter name; the rest of the line is an
 /// optional single argument, not shell syntax.
@@ -86,4 +125,34 @@ pub(crate) fn shebang_interpreter(prefix: &[u8]) -> Result<Option<PathBuf>> {
         .find(|part| !part.is_empty())
         .context("missing shebang interpreter")?;
     Ok(Some(PathBuf::from(OsStr::from_bytes(name))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn interpreter_chain_retains_aliases_and_checks_the_installed_image() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let image = root.join("image");
+        let alias = root.join("image-alias");
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::write(&image, b"terminal executable")?;
+        symlink(&image, &alias)?;
+        fs::write(&first, b"#!second --argument\n")?;
+        fs::write(&second, b"#!image-alias\n")?;
+        let expected = [first.clone(), second.clone(), alias];
+        assert_eq!(interpreter_chain(Path::new("first"), root, None)?, expected);
+        let installed = image.canonicalize()?;
+        assert_eq!(interpreter_chain(&first, root, Some(&installed))?, expected);
+        assert!(interpreter_chain(&first, root, Some(&first.with_extension("other"))).is_err());
+        symlink(&first, root.join("first-alias"))?;
+        fs::write(&second, b"#!first-alias\n")?;
+        assert!(interpreter_chain(&first, root, None).is_err());
+        assert!(interpreter_chain(&first, root, Some(&installed)).is_err());
+        Ok(())
+    }
 }

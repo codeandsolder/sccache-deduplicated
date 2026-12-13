@@ -93,6 +93,8 @@ pub use plan::{
 };
 mod blob_digest;
 mod identity;
+mod lexical_path;
+pub use lexical_path::lexical_path;
 mod result_identity {
     include!(concat!(env!("OUT_DIR"), "/result-identity.rs"));
 }

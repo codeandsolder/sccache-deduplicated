@@ -201,14 +201,14 @@ impl Coordinates<'_> {
                 // Relocated aliases of the same inode are harmless. Distinct
                 // physical trees must not silently shadow one another.
                 ensure!(
-                    *previous == version && *previous_kind == kind,
+                    **previous == version && *previous_kind == kind,
                     "ambiguous caller placement for {path:?}"
                 );
             } else {
                 found = Some(Candidate::Present {
                     physical,
                     kind,
-                    version,
+                    version: Box::new(version),
                 });
             }
         }
@@ -374,7 +374,7 @@ enum Candidate {
     Present {
         physical: PathBuf,
         kind: PathKind,
-        version: FileVersion,
+        version: Box<FileVersion>,
     },
 }
 

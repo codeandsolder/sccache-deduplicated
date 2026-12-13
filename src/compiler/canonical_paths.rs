@@ -417,23 +417,7 @@ pub(super) fn logical_absolute_path(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
-    Some(lexical_path(path))
-}
-
-/// Normalize coordinates lexically, without consulting the host filesystem.
-/// A rooted logical Windows path may have no drive prefix.
-pub(super) fn lexical_path(path: &Path) -> PathBuf {
-    let mut result = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                result.pop();
-            }
-            Component::CurDir => {}
-            other => result.push(other),
-        }
-    }
-    result
+    Some(crate::build_runtime::lexical_path(path))
 }
 
 /// Resolve an operand against the invocation's physical cwd before applying

@@ -370,65 +370,61 @@ impl Mesh {
             .collect()
     }
 
-    /// A live, directly verified round trip is required for new assignments.
-    /// This does not revoke leases owned by already admitted operations.
-    #[must_use = "new work requires a live control path"]
-    pub fn peer_visible(&self, peer: PeerId, role: Role) -> bool {
+    fn live_paths<'a>(
+        &'a self,
+        links: &'a LinkTable,
+        peer: PeerId,
+        role: Role,
+    ) -> impl Iterator<Item = &'a Arc<Link>> {
         let start = LinkKey {
             peer,
             local: std::net::Ipv4Addr::UNSPECIFIED.into(),
             remote: std::net::Ipv4Addr::UNSPECIFIED.into(),
         };
-        let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
-        let visible = links
+        links
             .paths
             .range(start..)
-            .take_while(|(key, _)| key.peer == peer)
-            .any(|(_, link)| {
-                !link.closed()
-                    && self.authorized(peer, role)
-                    && link.remote.role == role
-                    && link.info().round_trip.is_some()
-            });
-        drop(links);
-        visible
+            .take_while(move |(key, _)| key.peer == peer)
+            .map(|(_, link)| link)
+            .filter(move |link| {
+                !link.closed() && link.remote.role == role && self.authorized(peer, role)
+            })
+    }
+
+    /// A live, directly verified round trip is required for new assignments.
+    /// This does not revoke leases owned by already admitted operations.
+    #[must_use = "new work requires a live control path"]
+    pub fn peer_visible(&self, peer: PeerId, role: Role) -> bool {
+        let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live_paths(&links, peer, role)
+            .any(|link| link.info().round_trip.is_some())
     }
 
     /// All current authorized connections to an exact principal.
     #[must_use = "each path has an independent subscription lifetime"]
     pub fn links_to(&self, peer: PeerId, role: Role) -> Vec<Arc<Link>> {
-        self.links
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .paths
-            .values()
-            .filter(|link| {
-                !link.closed()
-                    && link.remote.id == peer
-                    && link.remote.role == role
-                    && self.authorized(peer, role)
-            })
+        let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live_paths(&links, peer, role).cloned().collect()
+    }
+
+    fn select_link(
+        &self,
+        peer: PeerId,
+        role: Role,
+        matches: impl Fn(&RemotePeer) -> bool,
+    ) -> Option<Arc<Link>> {
+        let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live_paths(&links, peer, role)
+            .filter(|link| matches(&link.remote))
+            .min_by_key(|link| link.info().round_trip.unwrap_or(Duration::MAX))
             .cloned()
-            .collect()
     }
 
     /// Select a verified path to this principal, independently of discovery
     /// hints. An established inbound link is just as useful as an outbound one.
     #[must_use = "link observations identify usable authenticated paths"]
     pub fn best_link(&self, peer: PeerId, role: Role) -> Option<Arc<Link>> {
-        self.links
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .paths
-            .values()
-            .filter(|link| {
-                !link.closed()
-                    && self.authorized(peer, role)
-                    && link.remote.id == peer
-                    && link.remote.role == role
-            })
-            .min_by_key(|link| link.info().round_trip.unwrap_or(Duration::MAX))
-            .cloned()
+        self.select_link(peer, role, |_| true)
     }
 
     /// Find a live link by authenticated peer and actual source/destination.
@@ -440,22 +436,10 @@ impl Mesh {
         target: IpAddr,
         source: Option<IpAddr>,
     ) -> Option<Arc<Link>> {
-        self.links
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .paths
-            .values()
-            .filter(|link| {
-                let remote = link.remote;
-                !link.closed()
-                    && self.authorized(peer, role)
-                    && remote.id == peer
-                    && remote.role == role
-                    && (remote.local_path.remote == target || remote.remote_path.local == target)
-                    && source.is_none_or(|source| remote.local_path.local == source)
-            })
-            .min_by_key(|link| link.info().round_trip.unwrap_or(Duration::MAX))
-            .cloned()
+        self.select_link(peer, role, |remote| {
+            (remote.local_path.remote == target || remote.remote_path.local == target)
+                && source.is_none_or(|source| remote.local_path.local == source)
+        })
     }
 
     fn changed(&self) {

@@ -2216,7 +2216,9 @@ impl Observations<'_> {
             self.paths.exec_boundary = Some(boundary);
             return Ok(());
         }
-        let mut chain = executable::script_chain(&invoked, &image, &cwd)?;
+        let mut chain = crate::executable::interpreter_chain(&invoked, &cwd, Some(&image))?
+            .into_iter()
+            .collect::<BTreeSet<_>>();
         chain.insert(image.clone());
         for path in chain {
             if !virtual_path(&path) && !path.starts_with(self.private) {

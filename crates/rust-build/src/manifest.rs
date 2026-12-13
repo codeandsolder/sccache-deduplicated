@@ -1,9 +1,10 @@
 use crate::{
     TargetSelector,
     toml_fields::{optional_string as text, optional_table},
-    workspace_io::{Reader, lexical_path, relative_path},
+    workspace_io::{Reader, relative_path},
 };
 use anyhow::{Context, Result, bail, ensure};
+use sccache_build::lexical_path;
 use semver::{Version, VersionReq};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -260,7 +261,7 @@ impl Workspace {
                     .and_then(|p| p.get("workspace"))
                     .and_then(Value::as_str);
                 if let Some(explicit) = explicit
-                    && reader.canonicalize(&lexical_path(&path, Path::new(explicit)))? != self.root
+                    && reader.canonicalize(&lexical_path(&path.join(explicit)))? != self.root
                 {
                     continue;
                 }
@@ -477,7 +478,7 @@ pub fn dependency(
             git_reference = Some((key.to_owned(), value.to_owned()));
         }
     }
-    let path = text(&spec, "path")?.map(|p| lexical_path(base, Path::new(p)));
+    let path = text(&spec, "path")?.map(|p| lexical_path(&base.join(p)));
     let git = text(&spec, "git")?.map(str::to_owned);
     let registry = text(&spec, "registry")?
         .or(text(&spec, "registry-index")?)
@@ -535,7 +536,7 @@ fn target(
     kind: TargetKind,
 ) -> Result<Target> {
     let name = text(spec, "name")?.unwrap_or(name).to_owned();
-    let source = text(spec, "path")?.map_or(path, |path| lexical_path(root, Path::new(path)));
+    let source = text(spec, "path")?.map_or(path, |path| lexical_path(&root.join(path)));
     // Published dependencies may omit auxiliary test/example sources.
     // Validate source existence when an action is actually requested.
     let declared_types = strings(spec.get("crate-type"))?;
@@ -709,7 +710,7 @@ fn discover_target_kind(
             "duplicate {kind:?} target {name}"
         );
         let source = if let Some(path) = text(spec, "path")? {
-            lexical_path(root, Path::new(path))
+            lexical_path(&root.join(path))
         } else {
             let mut matching = candidates.iter().filter(|(candidate, _)| candidate == name);
             let (_, source) = matching
@@ -791,7 +792,7 @@ fn discover_targets(
     }
     let build = match package.get("build") {
         Some(Value::Boolean(false)) => None,
-        Some(Value::String(path)) => Some(lexical_path(root, Path::new(path))),
+        Some(Value::String(path)) => Some(lexical_path(&root.join(path))),
         Some(Value::Boolean(true)) => Some(root.join("build.rs")),
         None => reader
             .is_file(&root.join("build.rs"))?
@@ -847,7 +848,7 @@ fn inherited_package(
             };
             if let Some(inherited) = inherited {
                 *value = Value::String(
-                    relative_path(root, &lexical_path(&workspace.root, &inherited))
+                    relative_path(root, &lexical_path(&workspace.root.join(&inherited)))
                         .into_os_string()
                         .into_string()
                         .map_err(|_| anyhow::anyhow!("non-UTF8 inherited package path"))?,

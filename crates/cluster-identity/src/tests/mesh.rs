@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context as _;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -125,6 +126,12 @@ async fn outbound_established_link_obeys_local_revocation() -> Result<()> {
     mesh.recheck_authorization();
     assert!(link.closed());
     assert!(mesh.best_link(b.id()?, Role::Node).is_none());
+    assert!(mesh.links_to(b.id()?, Role::Node).is_empty());
+    assert!(!mesh.peer_visible(b.id()?, Role::Node));
+    assert!(
+        mesh.find(b.id()?, Role::Node, endpoint.address.ip(), None)
+            .is_none()
+    );
     assert!(
         tokio::time::timeout(Duration::from_secs(5), remote.call(7, vec![5]))
             .await?
@@ -212,6 +219,31 @@ async fn three_node_mesh_preserves_surviving_paths_during_interface_loss() -> Re
         .await?;
     assert_eq!(a_mesh.links_to(b.id()?, Role::Node).len(), 2);
     assert_eq!(c_mesh.links().len(), 2);
+    let exact = a_mesh
+        .find(
+            b.id()?,
+            Role::Node,
+            secondary.address.ip(),
+            Some(surviving.info().remote.local_path.local),
+        )
+        .context("missing exact surviving path")?;
+    assert_eq!(exact.info().connection, surviving.info().connection);
+    assert!(
+        a_mesh
+            .find(
+                b.id()?,
+                Role::Node,
+                secondary.address.ip(),
+                Some("192.0.2.1".parse()?)
+            )
+            .is_none()
+    );
+    assert!(
+        a_mesh
+            .find(b.id()?, Role::Scheduler, secondary.address.ip(), None)
+            .is_none()
+    );
+    assert!(a_mesh.links_to(b.id()?, Role::Scheduler).is_empty());
     let pending = tokio::spawn({
         let failed = Arc::clone(&failed);
         async move { failed.call(8, vec![]).await }
@@ -223,6 +255,19 @@ async fn three_node_mesh_preserves_surviving_paths_during_interface_loss() -> Re
     let paths = a_mesh.links_to(b.id()?, Role::Node);
     assert_eq!(paths.len(), 1);
     assert!(Arc::ptr_eq(&paths[0], &surviving));
+    assert!(
+        a_mesh
+            .find(b.id()?, Role::Node, "127.0.0.1".parse()?, None)
+            .is_none()
+    );
+    assert_eq!(
+        a_mesh
+            .best_link(b.id()?, Role::Node)
+            .context("missing remaining path")?
+            .info()
+            .connection,
+        surviving.info().connection
+    );
     let (a_reply, c_reply, other_reply) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::try_join!(
             surviving.call(7, vec![1]),

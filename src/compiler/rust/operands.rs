@@ -278,7 +278,8 @@ fn prepare_path(
     canonical: &CanonicalRustPaths,
     cwd: &Path,
 ) -> Option<PathBuf> {
-    use super::super::canonical_paths::{lexical_path, physical_operand};
+    use super::super::canonical_paths::physical_operand;
+    use crate::build_runtime::lexical_path;
     if role == Role::Prefix {
         return canonical
             .remap_prefix_is_relocatable(path)

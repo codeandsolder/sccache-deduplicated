@@ -1,10 +1,7 @@
 //! Serializable native graph metadata. Path relocation is a typed operation;
 //! arbitrary package metadata, descriptions and Git URLs are not paths.
 
-use crate::{
-    BuildDomain, DependencyKind,
-    workspace_io::{lexical_path, relative_path},
-};
+use crate::{BuildDomain, DependencyKind, workspace_io::relative_path};
 use anyhow::{Context, Result, ensure};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -182,7 +179,7 @@ impl PackageMetadata {
             .flatten()
         {
             let absolute = path.is_absolute();
-            let mut projected = lexical_path(&root, path);
+            let mut projected = sccache_build::lexical_path(&root.join(path));
             map_path(&mut projected, map)?;
             *path = if absolute {
                 projected
