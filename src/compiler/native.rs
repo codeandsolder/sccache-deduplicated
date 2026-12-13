@@ -2861,10 +2861,6 @@ impl CompilerPlan {
         Ok(changed)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "construct the complete immutable compiler plan from one qualified input snapshot"
-    )]
     fn prepare(
         command: crate::compiler::NativeCommand,
         cwd: &Path,
@@ -4620,6 +4616,7 @@ mod tests {
         verify_static_fixture_selection(&link_plan, cwd, static_fixture)?;
         let native = test_preparation(&config()?)?;
         prepare_live_link(&native, &mut link_plan, Arc::clone(&link.inputs))?;
+        verify_provisional_metadata_omission(&link_plan)?;
         let policy = ExecutionPolicy {
             platform: link_plan.spec.platform,
             bubblewrap: "/usr/bin/bwrap".into(),
@@ -4628,7 +4625,7 @@ mod tests {
             max_result_bytes: 64 * 1024 * 1024,
             compiler_cgroup: None,
         };
-        let (linked, link_plan, _) = execute_observed_fixture(&link_plan, store, &policy)?;
+        let (linked, link_plan, receipts) = execute_observed_fixture(&link_plan, store, &policy)?;
         if !linked.status().success() {
             let mut stderr = Vec::new();
             if let Some(blob) = linked.diagnostics().1 {
@@ -4655,12 +4652,7 @@ mod tests {
             assert!(plan.codegen_only.contains(&source_path));
             assert!(!root.entries.contains_key(&source_path) || members.contains(&source_path));
         }
-        for path in &plan.link_metadata {
-            assert!(
-                !root.entries.contains_key(path) || members.contains(path),
-                "standalone Rust metadata remained in ordinary link snapshot: {path:?}"
-            );
-        }
+        verify_observed_link_metadata(plan, &root, &members, &receipts)?;
         if cwd.join("deps/libfixture_dep.rlib").is_file() {
             let path = TreePath::new(
                 cwd.join("deps/libfixture_dep.rlib")
@@ -4691,6 +4683,54 @@ mod tests {
         );
         assert!(!cwd.join("build/input-stage.rlink").exists());
         Ok(replayed)
+    }
+
+    fn verify_provisional_metadata_omission(plan: &CompilerPlan) -> Result<()> {
+        let root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
+        for path in &plan.link_metadata {
+            assert!(
+                !root.entries.contains_key(path),
+                "frontend metadata was admitted before live linking: {path:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_observed_link_metadata(
+        original: &CompilerPlan,
+        root: &TreeManifest,
+        members: &BTreeSet<TreePath>,
+        receipts: &[crate::build_runtime::runtime_receipt::RuntimeReceipt],
+    ) -> Result<()> {
+        use crate::build_runtime::runtime_receipt::{LookupOutcome, RuntimeObservation};
+        let receipt = receipts
+            .last()
+            .context("missing final observed link receipt")?;
+        for path in &original.link_metadata {
+            if !root.entries.contains_key(path) || members.contains(path) {
+                continue;
+            }
+            // Live rustc/linker observations supersede frontend-only role
+            // hints. A metadata file may be omitted at admission, but must
+            // be restored if the real linker process looks it up. Require
+            // both exact original bytes and evidence from the approved
+            // attempt, not merely a discovery from a discarded attempt.
+            let absolute = [b"/", path.as_bytes()].concat();
+            let observed = receipt.observations.iter().any(|entry| {
+                matches!(entry, RuntimeObservation::Lookup { path, outcome: LookupOutcome::Success { resolved, .. }, .. }
+                    if path.as_bytes() == absolute || resolved.as_ref().is_some_and(|resolved| resolved.as_bytes() == absolute))
+            });
+            assert!(
+                observed,
+                "unobserved frontend metadata retained in final link snapshot: {path:?}"
+            );
+            assert_eq!(
+                root.entries.get(path),
+                original.inputs[1].manifest().entries.get(path),
+                "observed frontend metadata must retain exact original representation: {path:?}"
+            );
+        }
+        Ok(())
     }
 
     fn verify_metadata_retention(plan: &CompilerPlan) -> Result<()> {
