@@ -7,3 +7,5 @@ The real command environment is still transmitted and used for execution.
 Drain unfinished actions and transition scheduler, workers and clients together.
 Rollback likewise requires a coordinated fleet transition. Persistent CAS and
 catalog formats are unchanged; clock-independent actions receive distinct keys.
+
+Schema-change: 351d221852d9e31945d791177eacff6c362001515e9c7de1736af2eaa11f6592
