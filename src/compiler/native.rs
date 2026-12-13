@@ -4122,6 +4122,17 @@ mod tests {
         store: &NativeStore,
         scratch: &Path,
     ) -> Result<crate::build_runtime::CapturedExecution> {
+        Ok(execute_fixture_plan_with_key(plan, store, scratch)?.0)
+    }
+
+    fn execute_fixture_plan_with_key(
+        plan: &CompilerPlan,
+        store: &NativeStore,
+        scratch: &Path,
+    ) -> Result<(
+        crate::build_runtime::CapturedExecution,
+        crate::build_runtime::ActionKey,
+    )> {
         let policy = ExecutionPolicy {
             platform: plan.spec.platform,
             bubblewrap: "/usr/bin/bwrap".into(),
@@ -4130,26 +4141,37 @@ mod tests {
             max_result_bytes: 64 * 1024 * 1024,
             compiler_cgroup: None,
         };
-        let result = if plan.spec.runtime_dependencies.observes() {
-            execute_observed_fixture(plan, store, &policy)?.0
+        let (result, key) = if plan.spec.runtime_dependencies.observes() {
+            let (result, verified, _) = execute_observed_fixture(plan, store, &policy)?;
+            (
+                result,
+                verified
+                    .spec
+                    .action_request()?
+                    .action_fingerprint()?
+                    .key()?,
+            )
         } else {
             let leases = plan
                 .inputs
                 .iter()
                 .map(|tree| tree.import(store).map(Arc::new))
                 .collect::<Result<Vec<_>>>()?;
-            execute(
-                &plan.spec,
-                store,
-                &policy,
-                &leases,
-                None,
-                || Ok(()),
-                crate::build_runtime::ExecutionObserver {
-                    phase: |_| {},
-                    early: None,
-                },
-            )?
+            (
+                execute(
+                    &plan.spec,
+                    store,
+                    &policy,
+                    &leases,
+                    None,
+                    || Ok(()),
+                    crate::build_runtime::ExecutionObserver {
+                        phase: |_| {},
+                        early: None,
+                    },
+                )?,
+                plan.spec.action_request()?.action_fingerprint()?.key()?,
+            )
         };
         if !result.status().success() {
             let mut stderr = Vec::new();
@@ -4165,7 +4187,7 @@ mod tests {
             .successful_result()
             .context("missing successful fixture result")?;
         plan.spec.validate_result(manifest, None)?;
-        Ok(result)
+        Ok((result, key))
     }
 
     fn fixture_live_link(
@@ -4582,7 +4604,7 @@ mod tests {
                 "missing compiler-selected metadata role"
             );
         }
-        let result = execute_fixture_plan(&plan, &fixture.store, &cwd)?;
+        let (result, producer) = execute_fixture_plan_with_key(&plan, &fixture.store, &cwd)?;
         let replayed = replay
             .as_ref()
             .map(|link| {
@@ -4590,7 +4612,7 @@ mod tests {
                     link,
                     &plan,
                     &fixture.store,
-                    &result,
+                    (&result, producer),
                     &cwd,
                     name,
                     args.iter().any(|arg| arg == "static=fixture"),
@@ -4740,11 +4762,15 @@ mod tests {
         link: &NativeLink,
         plan: &CompilerPlan,
         store: &NativeStore,
-        result: &crate::build_runtime::CapturedExecution,
+        generated: (
+            &crate::build_runtime::CapturedExecution,
+            crate::build_runtime::ActionKey,
+        ),
         cwd: &Path,
         name: &str,
         static_fixture: bool,
     ) -> Result<FixtureLinkResult> {
+        let (result, producer) = generated;
         let manifest = result
             .successful_result()
             .context("missing compiler fixture result")?;
@@ -4763,12 +4789,7 @@ mod tests {
                 file, encoding,
             )?))
         });
-        let (mut link_plan, artifact) = link.plan(
-            plan,
-            manifest,
-            plan.spec.action_request()?.action_fingerprint()?.key()?,
-            &provider,
-        )?;
+        let (mut link_plan, artifact) = link.plan(plan, manifest, producer, &provider)?;
         verify_metadata_retention(&link_plan)?;
         verify_static_fixture_selection(&link_plan, cwd, static_fixture)?;
         let native = test_preparation(&config()?)?;
@@ -6858,15 +6879,19 @@ pub fn value() -> u32 { 42 }
             second.spec.rust_incremental_family()?
         );
         assert!(first.spec.rust_incremental_family()?.is_some());
-        let warm = execute_fixture_plan(&second, &fixture.store, &cwd)?;
+        let (warm, warm_key) = execute_fixture_plan_with_key(&second, &fixture.store, &cwd)?;
         assert_eq!(
             warm.incremental_seed_used(),
             source_provenance,
             "a changed source may reuse retained work products only with compiler provenance"
         );
         let cold_store = NativeStore::open(&fixture.root.path().join("cold-reference-store"))?;
-        let cold = execute_fixture_plan(&second, &cold_store, &cwd)?;
+        let (cold, cold_key) = execute_fixture_plan_with_key(&second, &cold_store, &cwd)?;
         assert!(!cold.incremental_seed_used());
+        assert_eq!(
+            warm_key, cold_key,
+            "equivalent codegen actions have different verified identities"
+        );
         if split_link {
             let (cold_plan, cold_link) = plan(43)?;
             verify_incremental_link(
@@ -6876,11 +6901,13 @@ pub fn value() -> u32 { 42 }
                     &second,
                     &warm_link.context("missing warm link plan")?,
                     &warm,
+                    warm_key,
                 ),
                 (
                     &cold_plan,
                     &cold_link.context("missing cold link plan")?,
                     &cold,
+                    cold_key,
                 ),
                 &cold_store,
             )?;
@@ -6910,11 +6937,13 @@ pub fn value() -> u32 { 42 }
             &CompilerPlan,
             &NativeLink,
             &crate::build_runtime::CapturedExecution,
+            crate::build_runtime::ActionKey,
         ),
         cold: (
             &CompilerPlan,
             &NativeLink,
             &crate::build_runtime::CapturedExecution,
+            crate::build_runtime::ActionKey,
         ),
         cold_store: &NativeStore,
     ) -> Result<()> {
@@ -6922,13 +6951,20 @@ pub fn value() -> u32 { 42 }
             warm.1,
             warm.0,
             &fixture.store,
-            warm.2,
+            (warm.2, warm.3),
             cwd,
             "input.rs",
             false,
         )?;
-        let cold_linked =
-            verify_fixture_link(cold.1, cold.0, cold_store, cold.2, cwd, "input.rs", false)?;
+        let cold_linked = verify_fixture_link(
+            cold.1,
+            cold.0,
+            cold_store,
+            (cold.2, cold.3),
+            cwd,
+            "input.rs",
+            false,
+        )?;
         assert_eq!(
             warm_linked
                 .outputs
