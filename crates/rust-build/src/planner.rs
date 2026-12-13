@@ -674,7 +674,7 @@ impl<'a> Planner<'a> {
     fn allocate(&mut self) -> Result<()> {
         self.allocate_dependency_units()?;
         if self.options.mode == Mode::Doc {
-            return self.allocate_docs();
+            return self.allocate_rustdoc(false);
         }
         let roots = self.allocate_selected_targets()?;
         let doctests = self.options.mode == Mode::Test
@@ -690,7 +690,7 @@ impl<'a> Planner<'a> {
         );
         self.allocate_publications(roots)?;
         if doctests {
-            self.allocate_doctests()?;
+            self.allocate_rustdoc(true)?;
         }
         Ok(())
     }
@@ -783,16 +783,15 @@ impl<'a> Planner<'a> {
     fn allocate_binaries(
         &mut self,
         unit: usize,
-        targets: &[Target],
-        features: &BTreeSet<String>,
         needs_integration_binaries: bool,
         roots: &mut Vec<SelectedTarget>,
     ) -> Result<()> {
-        let available = |target: &Target| target.required_features.is_subset(features);
+        let graph = self.graph;
+        let features = &graph.units[unit].features;
         // Build actual binaries for integration tests, not the unit-test
         // harnesses. The executable paths must remain usable at test time.
-        for (index, target) in targets.iter().enumerate() {
-            if target.kind != TargetKind::Binary || !available(target) {
+        for (index, target) in graph.manifest(unit).targets.iter().enumerate() {
+            if target.kind != TargetKind::Binary || !target.required_features.is_subset(features) {
                 continue;
             }
             let selected = self.selects(unit, target);
@@ -815,20 +814,15 @@ impl<'a> Planner<'a> {
 
     fn allocate_selected_targets(&mut self) -> Result<Vec<SelectedTarget>> {
         let mut roots = Vec::new();
-        for &unit in &self.graph.roots {
-            let targets = self.unit_manifest(unit).targets.clone();
-            let features = self.graph.units[unit].features.clone();
-            let available = |target: &Target| target.required_features.is_subset(&features);
+        let graph = self.graph;
+        for &unit in &graph.roots {
+            let targets = &graph.manifest(unit).targets;
+            let features = &graph.units[unit].features;
+            let available = |target: &Target| target.required_features.is_subset(features);
             let needs_integration_binaries = targets.iter().any(|target| {
                 target.kind == TargetKind::Test && self.selects(unit, target) && available(target)
             });
-            self.allocate_binaries(
-                unit,
-                &targets,
-                &features,
-                needs_integration_binaries,
-                &mut roots,
-            )?;
+            self.allocate_binaries(unit, needs_integration_binaries, &mut roots)?;
             for (index, target) in targets.iter().enumerate() {
                 if target.kind == TargetKind::BuildScript || !self.selects(unit, target) {
                     continue;
@@ -977,40 +971,6 @@ impl<'a> Planner<'a> {
         self.publication_destination(compiler, 0)
     }
 
-    fn allocate_doctests(&mut self) -> Result<()> {
-        let mut docs = 0;
-        for &unit in &self.graph.roots {
-            let targets = self.unit_manifest(unit).targets.clone();
-            for (target, spec) in targets.iter().enumerate() {
-                if spec.kind == TargetKind::Library
-                    && spec.tests.doctest
-                    && self.selects(unit, spec)
-                    && spec
-                        .required_features
-                        .is_subset(&self.graph.units[unit].features)
-                {
-                    self.requested.insert(self.nodes.len());
-                    self.nodes.push(Node {
-                        action: Action::Rustdoc {
-                            unit,
-                            target,
-                            test: true,
-                        },
-                        deps: BTreeSet::new(),
-                        outputs: Vec::new(),
-                        label: format!("doctest {}", spec.name),
-                    });
-                    docs += 1;
-                }
-            }
-        }
-        ensure!(
-            !self.options.has(crate::PlanFlag::DocOnly) || docs > 0,
-            "no selected documentation tests"
-        );
-        Ok(())
-    }
-
     fn docs_directory(&self) -> PathBuf {
         self.final_root
             .parent()
@@ -1018,52 +978,80 @@ impl<'a> Planner<'a> {
             .join("doc")
     }
 
-    fn allocate_docs(&mut self) -> Result<()> {
-        // rustdoc writes a shared search index and static resources. Serialize
-        // writers while still compiling every prerequisite concurrently.
+    fn allocate_rustdoc(&mut self, test: bool) -> Result<()> {
+        // Documentation includes dependency libraries, while doctests only
+        // run for explicitly selected roots. Preserve each traversal order.
+        let graph = self.graph;
+        let (roots, others) = if test {
+            (graph.roots.as_slice(), 0..0)
+        } else {
+            (&[][..], 0..graph.units.len())
+        };
+        let first = self.nodes.len();
         let mut previous = None;
-        for unit in 0..self.graph.units.len() {
-            let root = self.graph.units[unit].root;
-            if !root && self.options.has(crate::PlanFlag::NoDependencies) {
+        for unit in roots.iter().copied().chain(others) {
+            let resolved = &graph.units[unit];
+            if !resolved.root && self.options.has(crate::PlanFlag::NoDependencies) {
                 continue;
             }
-            let targets = self.unit_manifest(unit).targets.clone();
-            for (target, spec) in targets.iter().enumerate() {
-                if !spec.doc
-                    || !spec
-                        .required_features
-                        .is_subset(&self.graph.units[unit].features)
-                    || if root {
-                        !self.selects(unit, spec)
-                    } else {
-                        spec.kind != TargetKind::Library
-                    }
-                {
+            for (target, spec) in graph.manifest(unit).targets.iter().enumerate() {
+                if !spec.required_features.is_subset(&resolved.features) {
                     continue;
                 }
-                let mut deps = BTreeSet::new();
-                if let Some(previous) = previous {
-                    deps.insert(previous);
+                let selected = if test {
+                    spec.kind == TargetKind::Library
+                        && spec.tests.doctest
+                        && self.selects(unit, spec)
+                } else {
+                    spec.doc
+                        && if resolved.root {
+                            self.selects(unit, spec)
+                        } else {
+                            spec.kind == TargetKind::Library
+                        }
+                };
+                if !selected {
+                    continue;
                 }
-                previous = Some(self.nodes.len());
+                let (deps, outputs, label) = if test {
+                    (
+                        BTreeSet::new(),
+                        Vec::new(),
+                        format!("doctest {}", spec.name),
+                    )
+                } else {
+                    // Rustdoc writes shared search index and static resources.
+                    // Serialize writers, not their compilation prerequisites.
+                    let deps = previous.into_iter().collect();
+                    previous = Some(self.nodes.len());
+                    (
+                        deps,
+                        vec![
+                            self.docs_directory()
+                                .join(crate_name(&spec.name))
+                                .join("index.html"),
+                        ],
+                        format!("document {}", spec.name),
+                    )
+                };
                 self.requested.insert(self.nodes.len());
                 self.nodes.push(Node {
-                    action: Action::Rustdoc {
-                        unit,
-                        target,
-                        test: false,
-                    },
+                    action: Action::Rustdoc { unit, target, test },
                     deps,
-                    outputs: vec![
-                        self.docs_directory()
-                            .join(crate_name(&spec.name))
-                            .join("index.html"),
-                    ],
-                    label: format!("document {}", spec.name),
+                    outputs,
+                    label,
                 });
             }
         }
-        ensure!(previous.is_some(), "no documentation targets selected");
+        let allocated = self.nodes.len() > first;
+        if test {
+            ensure!(
+                !self.options.has(crate::PlanFlag::DocOnly) || allocated,
+                "no selected documentation tests"
+            );
+        } else {
+            ensure!(allocated, "no documentation targets selected");
+        }
         Ok(())
     }
 
@@ -2916,6 +2904,128 @@ default-run = "shared"
             fs::write(directory.join("Cargo.toml"), manifest)?;
             fs::write(directory.join("src").join(source), body)?;
         }
+        Ok(())
+    }
+
+    fn assert_documentation_writers(planner: &Planner<'_>, root: &Path, expected: &BTreeSet<&str>) {
+        let mut observed = BTreeSet::new();
+        let mut previous = None;
+        for (index, node) in planner.nodes.iter().enumerate() {
+            let Action::Rustdoc { unit, target, test } = node.action else {
+                continue;
+            };
+            assert!(!test);
+            let name = &planner.target(unit, target).name;
+            observed.insert(name.as_str());
+            assert!(planner.requested.contains(&index));
+            assert_eq!(
+                node.outputs,
+                [root
+                    .join("target/doc")
+                    .join(crate_name(name))
+                    .join("index.html")]
+            );
+            assert_eq!(
+                node.deps
+                    .iter()
+                    .copied()
+                    .filter(|&dependency| matches!(
+                        planner.nodes[dependency].action,
+                        Action::Rustdoc { .. }
+                    ))
+                    .collect::<Vec<_>>(),
+                previous.into_iter().collect::<Vec<_>>()
+            );
+            previous = Some(index);
+        }
+        assert_eq!(&observed, expected);
+    }
+
+    #[test]
+    fn rustdoc_selection_serializes_writers_but_not_doctests() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        write_pipeline_workspace(root)?;
+        fs::write(root.join("src/lib.rs"), "pub fn documented() {}")?;
+        fs::write(root.join("src/gated.rs"), "fn main() {}")?;
+        fs::write(root.join("middle/src/main.rs"), "fn main() {}")?;
+        let manifest = root.join("Cargo.toml");
+        let mut document = fs::read_to_string(&manifest)?;
+        document.push_str("\n[lib]\nname='pipeline_lib'\n[features]\nextra=[]\n[[bin]]\nname='gated'\npath='src/gated.rs'\nrequired-features=['extra']\n");
+        fs::write(&manifest, document)?;
+        let leaf_manifest = root.join("leaf/Cargo.toml");
+        let mut document = fs::read_to_string(&leaf_manifest)?;
+        document.push_str("\n[lib]\ndoc=false\n");
+        fs::write(leaf_manifest, document)?;
+        let mut workspace = Workspace::discover(&manifest)?;
+        let settings = Settings::default();
+        let toolchain = crate::CompilerIdentity::discover(Path::new("."), None, None)?
+            .platforms(None, &settings)?;
+        let graph = test_support::fixture_graph(root, &workspace, &toolchain)?;
+        for (flags, expected) in [
+            (
+                BTreeSet::new(),
+                BTreeSet::from(["middle", "pipeline_lib", "pipeline-bin"]),
+            ),
+            (
+                BTreeSet::from([crate::PlanFlag::NoDependencies]),
+                BTreeSet::from(["pipeline_lib", "pipeline-bin"]),
+            ),
+        ] {
+            let options = PlanOptions {
+                mode: Mode::Doc,
+                flags,
+                ..PlanOptions::default()
+            };
+            let selected = Planner::select(
+                &graph,
+                &workspace,
+                &settings,
+                &toolchain,
+                &options,
+                root.join("intermediate"),
+                root.join("target/debug"),
+            )?;
+            assert_documentation_writers(&selected.planner, root, &expected);
+        }
+        // Select another workspace root explicitly. Each root's doctest
+        // depends on its compiled inputs, never another rustdoc writer.
+        workspace.defaults.push(root.join("middle").canonicalize()?);
+        let graph = test_support::fixture_graph(root, &workspace, &toolchain)?;
+        let options = PlanOptions {
+            mode: Mode::Test,
+            flags: BTreeSet::from([crate::PlanFlag::DocOnly]),
+            ..PlanOptions::default()
+        };
+        let selected = Planner::select(
+            &graph,
+            &workspace,
+            &settings,
+            &toolchain,
+            &options,
+            root.join("intermediate"),
+            root.join("target/debug"),
+        )?;
+        let planner = selected.planner;
+        let mut observed = BTreeSet::new();
+        for index in &planner.requested {
+            let node = &planner.nodes[*index];
+            let Action::Rustdoc {
+                unit,
+                target,
+                test: true,
+            } = node.action
+            else {
+                bail!("doc-only selected non-doctest action");
+            };
+            observed.insert(planner.target(unit, target).name.as_str());
+            assert_eq!(node.outputs, [] as [PathBuf; 0]);
+            assert!(node.deps.iter().all(|&dependency| !matches!(
+                planner.nodes[dependency].action,
+                Action::Rustdoc { .. }
+            )));
+        }
+        assert_eq!(observed, BTreeSet::from(["middle", "pipeline_lib"]));
         Ok(())
     }
 
