@@ -595,9 +595,10 @@ pub trait Compilation: Send {
         path_transformer: &mut dist::PathTransformer,
     ) -> Result<crate::compiler::NativeCommand>;
 
-    /// Replan a canonical action with the original execution contract when
-    /// its result cannot be delivered. A semantic replay can supply the
-    /// original key; coordinate-only replays retain the normal key policy.
+    /// Recover from an actual artifact or execution-coordinate relocation
+    /// failure. A speculative argument substitution supplies the original key
+    /// and may also retry on compiler failure. Diagnostic streams never
+    /// require replay.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_exact_replay(&self) -> Option<(Box<dyn Compilation>, Option<ContentId>)> {
         None

@@ -523,7 +523,7 @@ impl NativeSourcePaths {
     /// in an ephemeral checkout or its build directory. Preserve the full
     /// relative geometry, including parent traversal to sibling source trees.
     /// The preprocessor stream still keys the exact observable spelling of
-    /// absolute source names, macro expansions, and diagnostic locations.
+    /// absolute source names and macro expansions that the program observes.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub(super) fn relative_source_maps(
         cwd: &Path,

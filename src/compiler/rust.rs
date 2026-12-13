@@ -3943,6 +3943,13 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_backend = false;
         let native_discovery = native_backend && eligibility.is_ready();
+        if native_discovery {
+            effective_arguments.retain(|argument| {
+                !matches!(argument.get_data(), Some(Unstable(option))
+                    if option_is(&option.key, "ignore-directory-in-diagnostics-source-blocks"))
+            });
+        }
+
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let external_linkers =
             if native_discovery && self.parsed_args.link_mode != RustLinkMode::None {

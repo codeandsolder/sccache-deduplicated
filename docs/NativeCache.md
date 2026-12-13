@@ -413,7 +413,7 @@ statistics and map displays may report the logical worker namespace.
 
 For standalone and preprocessed assembly, target switches are reduced only
 when the actual compiler driver selects the same assembler executable, full
-stage arguments and diagnostic policy. The original source preprocessing and
+stage arguments. Diagnostic wording is not a qualification criterion. The original source preprocessing and
 its output remain unchanged, so target-defined macros still affect identity.
 Verified driver queries use the existing probe memo rather than a second cache.
 
@@ -423,9 +423,11 @@ display switches collapse to their last effective setting. Warning severity
 and enabled diagnostic categories remain part of the compilation. Clang
 command and DWARF recording use logical paths in the metadata supplied to its
 frontend; preprocessed assembly line markers are normalized in the actual
-worker input as well as its identity. Cached diagnostic streams never trigger
-an exact-identity recompilation merely because they contain messages; they
-may contain the original producer's diagnostic location.
+worker input as well as its identity. Diagnostic path spelling and informational reports are incidental output,
+not grounds for cache-key fragmentation, projection rejection or replay.
+Cached diagnostics may contain canonical paths or the original producer's
+locations. Compiler exit status, actual input selection and output delivery
+remain authoritative.
 Named tool lookups omit unrelated frontend/diagnostic arguments and build
 orchestration environment, and ELF loader list queries use their loader
 inputs instead of arbitrary environment. Both execute the reduced command,
