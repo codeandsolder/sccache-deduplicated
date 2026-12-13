@@ -6071,6 +6071,7 @@ fn native_staged_serialized_driver_outputs() -> Result<()> {
     direct_compiler_stages_with_inputs(
         FixtureInputs::DiscoveredOnDemand,
         &[
+            ("wrapped Clang PCH reader", native_wrapped_clang_pch_reader),
             ("wrapped GCC PCH output", native_wrapped_gcc_pch_output),
             (
                 "wrapped Clang module companion",
@@ -7256,6 +7257,109 @@ fn native_wrapped_gcc_pch_output(fixture: &DirectCompilerFixture<'_>) -> Result<
     consume(43)
 }
 
+fn native_wrapped_clang_pch_reader(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang");
+    let cwd = fixture.cwd;
+    let driver = serialized_output_driver(cwd, "clang")?;
+    fs::write(
+        cwd.join("pch.h"),
+        "#if __INCLUDE_LEVEL__ != 0\n#error PCH must not be re-included\n#endif\n#include \"value.h\"\nstatic inline int value(void) { return VALUE; }\n",
+    )?;
+    fs::write(cwd.join("value.h"), "#define VALUE 42\n")?;
+    let header_time = fs::metadata(cwd.join("value.h"))?.modified()?;
+    fs::write(
+        cwd.join("main.c"),
+        "extern int other(void); int main(void) { return other(); }\n",
+    )?;
+    fs::write(cwd.join("other.c"), "int other(void) { return value(); }\n")?;
+    let produce = || {
+        fixture.run(
+            compiler,
+            &["-O2", "-x", "c-header", "-c", "pch.h", "-o", "pch.h.pch"],
+            None,
+        )
+    };
+    let common = [
+        "-O2",
+        "-Werror",
+        "-include-pch",
+        "pch.h.pch",
+        "-fpch-validate-input-files-content",
+        "-Xclang",
+        "-fmodules-validate-system-headers",
+    ];
+    let mut compile = common.to_vec();
+    compile.extend(["-c", "other.c", "-o", "other.o", "-MD", "-MF", "other.d"]);
+    let mut link = common.to_vec();
+    link.extend(["main.c", "other.c", "-o", "program"]);
+    let execute = |expected| -> Result<()> {
+        assert_eq!(
+            Command::new(cwd.join("program")).status()?.code(),
+            Some(expected)
+        );
+        Ok(())
+    };
+    produce()?;
+    let mut implicit = compile.clone();
+    let include = implicit
+        .iter()
+        .position(|arg| *arg == "-include-pch")
+        .context("missing fixture include")?;
+    implicit[include] = "-include";
+    implicit[include + 1] = "pch.h";
+    let key = verify_pch_reader_object(fixture, &driver, &compile)?;
+    let implicit_key = verify_pch_reader_object(fixture, compiler, &implicit)?;
+    let (link_key, _) = action_report(&fixture.run(&driver, &link, None)?)?;
+    execute(42)?;
+    fs::write(cwd.join("value.h"), "#define VALUE 43\n")?;
+    File::open(cwd.join("value.h"))?.set_times(fs::FileTimes::new().set_modified(header_time))?;
+    for (consumer, args) in [(driver.as_path(), &compile), (compiler, &implicit)] {
+        let stale = fixture.run_raw(consumer, args, None, |_| {})?;
+        assert!(
+            !stale.status.success(),
+            "stale PCH accepted by actual reader"
+        );
+    }
+    produce()?;
+    assert_ne!(
+        action_report(&fixture.run(&driver, &compile, None)?)?.0,
+        key
+    );
+    assert_ne!(
+        action_report(&fixture.run(compiler, &implicit, None)?)?.0,
+        implicit_key
+    );
+    assert_ne!(
+        action_report(&fixture.run(&driver, &link, None)?)?.0,
+        link_key
+    );
+    execute(43)
+}
+
+fn verify_pch_reader_object(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+    arguments: &[&str],
+) -> Result<String> {
+    let cwd = fixture.cwd;
+    let (key, origin) = action_report(&fixture.run(compiler, arguments, None)?)?;
+    assert_eq!(origin, "worker");
+    let object = fs::read(cwd.join("other.o"))?;
+    let deps = fs::read_to_string(cwd.join("other.d"))?;
+    for dependency in ["pch.h", "value.h", "other.c"] {
+        assert!(deps.contains(dependency), "missing {dependency}: {deps}");
+    }
+    fs::remove_file(cwd.join("other.o"))?;
+    fs::remove_file(cwd.join("other.d"))?;
+    assert_eq!(
+        action_report(&fixture.run(compiler, arguments, None)?)?,
+        (key.clone(), "hit".into())
+    );
+    assert_eq!(fs::read(cwd.join("other.o"))?, object);
+    assert_eq!(fs::read_to_string(cwd.join("other.d"))?, deps);
+    Ok(key)
+}
+
 fn native_wrapped_clang_module_output(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let compiler = Path::new("/usr/bin/clang++");
     let cwd = fixture.cwd;
@@ -7298,31 +7402,46 @@ fn native_wrapped_clang_module_output(fixture: &DirectCompilerFixture<'_>) -> Re
     for (path, expected) in artifacts.iter().zip(&bytes) {
         assert_eq!(&fs::read(path)?, expected);
     }
-    let consume = |expected| -> Result<()> {
-        fixture.run(
-            compiler,
-            &[
-                "-std=c++20",
-                "-O2",
-                "-fmodule-file=math=math.pcm",
-                "-c",
-                "main.cpp",
-                "-o",
-                "main.o",
-            ],
-            None,
-        )?;
+    let consume = |expected| -> Result<Vec<(String, String)>> {
+        let mut reports = Vec::new();
+        for consumer in [compiler, driver.as_path()] {
+            reports.push(action_report(&fixture.run(
+                consumer,
+                &[
+                    "-std=c++20",
+                    "-O2",
+                    "-Werror",
+                    "-fmodule-file=math=math.pcm",
+                    "-fmodule-file=unused=unused.pcm",
+                    "-c",
+                    "main.cpp",
+                    "-o",
+                    "main.o",
+                ],
+                None,
+            )?)?);
+        }
         fixture.run(compiler, &["main.o", "math.o", "-o", "program"], None)?;
         assert_eq!(
             Command::new(cwd.join("program")).status()?.code(),
             Some(expected)
         );
-        Ok(())
+        Ok(reports)
     };
     consume(42)?;
     fs::write(cwd.join("value.h"), "#define VALUE 43\n")?;
     assert_ne!(action_report(&produce()?)?.0, key);
-    consume(43)
+    consume(43)?;
+    fs::remove_file(cwd.join("math.cppm"))?;
+    fs::remove_file(cwd.join("value.h"))?;
+    let reports = consume(43)?;
+    // The unused named mapping is legal even when its destination does
+    // not exist. Its bytes cannot affect either actual AST reader.
+    fs::write(cwd.join("unused.pcm"), b"not a selected module")?;
+    for ((key, _), actual) in reports.into_iter().zip(consume(43)?) {
+        assert_eq!(actual, (key, "hit".into()));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

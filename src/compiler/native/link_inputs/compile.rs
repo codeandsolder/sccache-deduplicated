@@ -17,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 
 const DEP_TARGET: &str = "__sccache_compound_input__";
 const DEP_PREFIX: [&str; 5] = ["-M", "-MF", "-", "-MT", DEP_TARGET];
+const AST_DEP_PREFIX: [&str; 6] = ["-fsyntax-only", "-MD", "-MF", "-", "-MT", DEP_TARGET];
 
 mod projection;
 pub(super) use projection::{ProjectedSource, SourceObservation, SourceProbe};
@@ -491,6 +492,7 @@ fn strip_arguments(
             Some(ArgData::ExtraHashFile(path)) => {
                 inputs.insert(cwd.join(path));
             }
+
             _ => {}
         }
         if matches!(
@@ -598,16 +600,22 @@ impl CompileGraph {
                 .map(|path| cwd.join(path))
                 .collect::<BTreeSet<_>>()
         });
-        let (query, inputs) = dependency_arguments(arguments, cwd, gcc, clang_sources.as_ref())?;
+        let (mut query, inputs) =
+            dependency_arguments(arguments, cwd, gcc, clang_sources.as_ref())?;
         graph.inputs.extend(inputs);
-        graph.source_probe = SourceProbe::new(
-            stages,
-            arguments,
-            &query[DEP_PREFIX.len()..],
-            &graph.generated,
-            cwd,
-            gcc,
-        )?;
+        let ast_reader = !gcc && clang::selected_ast_reader(stages);
+        if ast_reader {
+            query.splice(..DEP_PREFIX.len(), AST_DEP_PREFIX.map(OsString::from));
+        } else {
+            graph.source_probe = SourceProbe::new(
+                stages,
+                arguments,
+                &query[DEP_PREFIX.len()..],
+                &graph.generated,
+                cwd,
+                gcc,
+            )?;
+        }
         if stages
             .iter()
             .any(|(program, args)| preprocesses(program, args))
