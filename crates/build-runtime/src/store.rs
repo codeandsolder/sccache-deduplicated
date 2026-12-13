@@ -1962,7 +1962,7 @@ impl NativeStore {
     fn initialize_index(db: &Database) -> Result<()> {
         let write = db.begin_write()?;
         write.open_table(ACTIONS)?;
-        history::initialize(&write)?;
+        history::initialize(&write, history::HistoryKind::Worker)?;
         #[cfg(target_os = "linux")]
         incremental::initialize(&write)?;
         write.open_table(RESULTS)?;
@@ -1985,8 +1985,7 @@ impl NativeStore {
         write.open_table(integrity::ATTESTATIONS)?;
         write.open_multimap_table(RESULT_ACTIONS)?;
         write.open_multimap_table(BLOB_ROOTS)?;
-        duplicate_results::initialize(&write, true)?;
-        history::trim_configured(&write)?;
+        duplicate_results::initialize(&write, history::HistoryKind::Worker, true)?;
         write.open_table(PENDING_DELETIONS)?;
         {
             let mut accounting = write.open_table(ACCOUNTING)?;
@@ -2006,6 +2005,7 @@ impl NativeStore {
     fn initialize_result_epoch(
         write: &WriteTransaction,
         epoch: u64,
+        kind: history::HistoryKind,
         retire: impl FnOnce(&WriteTransaction) -> Result<()>,
     ) -> Result<()> {
         ensure!(epoch > 0, "invalid result identity epoch");
@@ -2016,8 +2016,8 @@ impl NativeStore {
         let changed = previous != Some(epoch);
         if changed {
             retire(write)?;
-            history::reset(write)?;
-            duplicate_results::reset(write)?;
+            history::reset(write, kind)?;
+            duplicate_results::reset(write, kind)?;
             log::info!(
                 "native result identity epoch {previous:?} -> {epoch}; retired result indexes"
             );
@@ -2129,7 +2129,12 @@ impl NativeStore {
         Self::initialize_epoch(&db, managed.map(|(_, epoch)| epoch))?;
         Self::initialize_index(&db)?;
         let write = db.begin_write()?;
-        Self::initialize_result_epoch(&write, result_epoch, Self::retire_worker_results)?;
+        Self::initialize_result_epoch(
+            &write,
+            result_epoch,
+            history::HistoryKind::Worker,
+            Self::retire_worker_results,
+        )?;
         let demand_generation = write
             .open_table(STORE_EPOCH)?
             .get(DEMAND_GENERATION_KEY)?

@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use lru::LruCache;
 
 use super::super::memo::Slots;
@@ -14,7 +14,7 @@ use crate::{
 };
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ENTRIES: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
+const MAX_ENTRIES: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4095);
 
 type Manifest = VerifiedOwnerManifest<ResultManifest>;
 
@@ -29,6 +29,7 @@ struct Entry {
 struct Cache {
     entries: LruCache<ResultId, Arc<Entry>>,
     bytes: usize,
+    limit: usize,
 }
 
 impl Default for Cache {
@@ -36,6 +37,7 @@ impl Default for Cache {
         Self {
             entries: LruCache::new(MAX_ENTRIES),
             bytes: 0,
+            limit: MAX_BYTES,
         }
     }
 }
@@ -91,23 +93,34 @@ impl VerifiedReceipts {
             "noncanonical receipt manifest"
         );
         let weight = weight(payload.len(), &manifest);
-        if weight <= MAX_BYTES {
-            let entry = Arc::new(Entry {
-                payload: payload.into(),
-                manifest: Arc::clone(&manifest),
-                weight,
-            });
+        let mut retired = Vec::new();
+        {
             let mut cache = self
                 .cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while cache.bytes > MAX_BYTES - weight || cache.entries.len() >= MAX_ENTRIES.get() {
-                let (_, removed) = cache.entries.pop_lru().expect("nonempty receipt cache");
-                cache.bytes -= removed.weight;
+            if weight <= cache.limit {
+                let entry = Arc::new(Entry {
+                    payload: payload.into(),
+                    manifest: Arc::clone(&manifest),
+                    weight,
+                });
+                while cache.bytes > cache.limit - weight
+                    || cache.entries.len() >= cache.entries.cap().get()
+                {
+                    let (_, removed) = cache
+                        .entries
+                        .pop_lru()
+                        .context("missing receipt cache eviction candidate")?;
+                    cache.bytes -= removed.weight;
+                    retired.push(removed);
+                }
+                cache.entries.put(id, entry);
+                cache.bytes += weight;
             }
-            cache.entries.put(id, entry);
-            cache.bytes += weight;
         }
+        // Large manifest/closure destruction must not hold the shared LRU lock.
+        drop(retired);
         Ok(manifest)
     }
 }
@@ -142,4 +155,81 @@ fn weight(payload: usize, verified: &Manifest) -> usize {
                 .len()
                 .saturating_mul(3 * size_of::<(ContentId, u64)>()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BlobRef;
+    use std::{collections::BTreeMap, sync::atomic::Ordering};
+
+    fn result(byte: u8) -> Result<Arc<Manifest>> {
+        Manifest::new(ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob: BlobRef {
+                        id: ContentId::of(&[byte]),
+                        size: 1,
+                    },
+                    mode: None,
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        })
+    }
+
+    #[test]
+    fn bounded_cache_evicts_idle_metadata_and_does_not_retain_oversize_entries() -> Result<()> {
+        let first = result(1)?;
+        let second = result(2)?;
+        let bytes = encoding().encode(first.manifest())?;
+        let other = encoding().encode(second.manifest())?;
+        let limit = weight(bytes.len(), &first);
+        let cache = VerifiedReceipts {
+            cache: Mutex::new(Cache {
+                limit,
+                ..Cache::default()
+            }),
+            ..VerifiedReceipts::default()
+        };
+        let live = cache.load(first.id(), &bytes)?;
+        assert!(Arc::ptr_eq(&live, &cache.load(first.id(), &bytes)?));
+        cache.load(second.id(), &other)?;
+        let reloaded = cache.load(first.id(), &bytes)?;
+        assert!(!Arc::ptr_eq(&live, &reloaded));
+        assert_eq!(live, reloaded);
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 3);
+        assert!(
+            cache
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .bytes
+                <= limit
+        );
+
+        let cache = VerifiedReceipts {
+            cache: Mutex::new(Cache {
+                limit: 1,
+                ..Cache::default()
+            }),
+            ..VerifiedReceipts::default()
+        };
+        let one = cache.load(first.id(), &bytes)?;
+        let two = cache.load(first.id(), &bytes)?;
+        assert_eq!(one, two);
+        assert!(!Arc::ptr_eq(&one, &two));
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 2);
+        assert!(
+            cache
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entries
+                .is_empty()
+        );
+        Ok(())
+    }
 }

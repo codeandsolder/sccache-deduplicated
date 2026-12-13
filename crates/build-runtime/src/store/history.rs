@@ -13,7 +13,7 @@ use redb::{
     Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle,
     WriteTransaction,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{ACTIONS, ActionRecord, NativeStore, RESULTS, duplicate_results, encoding};
 use crate::{
@@ -30,7 +30,7 @@ use verified::VerifiedReceipts;
 
 const MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("evicted_result_manifests_v2");
-const LEGACY_MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
+const WORKER_MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("evicted_result_manifests_v1");
 const AGE: TableDefinition<'static, u64, &[u8; 32]> = TableDefinition::new("evicted_result_age_v1");
 const STATE: TableDefinition<'static, u8, u64> = TableDefinition::new("evicted_result_state_v1");
@@ -164,15 +164,44 @@ impl ReceiptHeader {
     }
 }
 
-#[derive(Deserialize)]
-struct LegacyReceipt {
+#[derive(Serialize, Deserialize)]
+struct WorkerReceipt<M = ResultManifest> {
     sequence: u64,
-    manifest: ResultManifest,
+    manifest: M,
     producer: Option<PeerId>,
 }
 
-pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
-    write.open_table(MANIFESTS)?;
+#[derive(Clone, Copy)]
+pub(super) enum HistoryKind {
+    Worker,
+    Catalog,
+}
+
+impl HistoryKind {
+    const fn table(self) -> TableDefinition<'static, &'static [u8; 32], &'static [u8]> {
+        match self {
+            Self::Worker => WORKER_MANIFESTS,
+            Self::Catalog => MANIFESTS,
+        }
+    }
+
+    fn sequence(self, bytes: &[u8]) -> Result<u64> {
+        match self {
+            Self::Worker => Ok(encoding().decode::<WorkerReceipt>(bytes)?.sequence),
+            Self::Catalog => Ok(Receipt::parse(bytes)?.header.sequence),
+        }
+    }
+
+    fn manifest(self, bytes: &[u8]) -> Result<ResultManifest> {
+        match self {
+            Self::Worker => Ok(encoding().decode::<WorkerReceipt>(bytes)?.manifest),
+            Self::Catalog => Receipt::parse(bytes)?.manifest(),
+        }
+    }
+}
+
+pub(super) fn initialize(write: &WriteTransaction, kind: HistoryKind) -> Result<()> {
+    write.open_table(kind.table())?;
     write.open_table(AGE)?;
     discovery::initialize(write)?;
     let mut state = write.open_table(STATE)?;
@@ -183,17 +212,22 @@ pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
     }
     // One transactional rewrite preserves retained generations and duplicate
     // telemetry across the storage layout change. No legacy read path remains.
-    if write
-        .list_tables()?
-        .any(|table| table.name() == LEGACY_MANIFESTS.name())
+    if matches!(kind, HistoryKind::Catalog)
+        && write
+            .list_tables()?
+            .any(|table| table.name() == WORKER_MANIFESTS.name())
     {
-        let old = write.open_table(LEGACY_MANIFESTS)?;
+        let old = write.open_table(WORKER_MANIFESTS)?;
         let mut new = write.open_table(MANIFESTS)?;
         ensure!(new.is_empty()?, "conflicting receipt schemas");
         let mut total = 0_u64;
+        let mut old_total = 0_u64;
         for entry in old.iter()? {
             let (action, bytes) = entry?;
-            let receipt: LegacyReceipt = encoding().decode(bytes.value())?;
+            old_total = old_total
+                .checked_add(charge(bytes.value().len())?)
+                .context("legacy receipt charge overflow")?;
+            let receipt: WorkerReceipt = encoding().decode(bytes.value())?;
             receipt.manifest.blobs()?;
             let header = ReceiptHeader {
                 sequence: receipt.sequence,
@@ -206,31 +240,30 @@ pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
                 .context("receipt charge overflow")?;
             new.insert(action.value(), encoded.as_slice())?;
         }
+        ensure!(
+            state
+                .get(BYTES)?
+                .context("missing result history size")?
+                .value()
+                == old_total,
+            "legacy receipt charge mismatch"
+        );
         drop(new);
         drop(old);
-        write.delete_table(LEGACY_MANIFESTS)?;
+        write.delete_table(WORKER_MANIFESTS)?;
         state.insert(BYTES, total)?;
     }
     Ok(())
 }
 
-pub(super) fn reset(write: &WriteTransaction) -> Result<()> {
-    write.open_table(MANIFESTS)?.retain(|_, _| false)?;
+pub(super) fn reset(write: &WriteTransaction, kind: HistoryKind) -> Result<()> {
+    write.open_table(kind.table())?.retain(|_, _| false)?;
     write.open_table(AGE)?.retain(|_, _| false)?;
     discovery::reset(write)?;
     let mut state = write.open_table(STATE)?;
     state.insert(BYTES, 0)?;
     state.insert(NEXT, 0)?;
     Ok(())
-}
-
-pub(super) fn trim_configured(write: &WriteTransaction) -> Result<()> {
-    let limit = write
-        .open_table(STATE)?
-        .get(LIMIT)?
-        .context("missing result history limit")?
-        .value();
-    trim(write, limit, None, None)
 }
 
 pub(super) fn configured_limit(db: &redb::Database) -> Result<u64> {
@@ -251,18 +284,19 @@ fn charge(bytes: usize) -> Result<u64> {
 }
 
 pub(super) fn forget(write: &WriteTransaction, action: ActionKey) -> Result<()> {
-    let mut manifests = write.open_table(MANIFESTS)?;
+    forget_receipt(write, HistoryKind::Worker, action)
+}
+
+fn forget_receipt(write: &WriteTransaction, kind: HistoryKind, action: ActionKey) -> Result<()> {
+    let mut manifests = write.open_table(kind.table())?;
     let Some(value) = manifests.remove(&action.0)? else {
         return Ok(());
     };
-    let receipt = Receipt::parse(value.value())?;
+    let sequence = kind.sequence(value.value())?;
     let removed = charge(value.value().len())?;
-    discovery::forget(write, action, receipt.header.sequence)?;
+    discovery::forget(write, action, sequence)?;
     ensure!(
-        write
-            .open_table(AGE)?
-            .remove(receipt.header.sequence)?
-            .is_some(),
+        write.open_table(AGE)?.remove(sequence)?.is_some(),
         "missing result history age index"
     );
     let mut state = write.open_table(STATE)?;
@@ -315,6 +349,7 @@ fn eviction_candidate(
 
 fn trim(
     write: &WriteTransaction,
+    kind: HistoryKind,
     limit: u64,
     recent: Option<&Mutex<RecentHits>>,
     protected: Option<ActionKey>,
@@ -331,7 +366,7 @@ fn trim(
             return Ok(());
         }
         let action = eviction_candidate(write, recent, protected)?;
-        forget(write, action)?;
+        forget_receipt(write, kind, action)?;
         duplicate_results::forget(write, action)?;
     }
 }
@@ -352,7 +387,7 @@ pub(super) fn remember_evicted<M: std::borrow::Borrow<ResultManifest>>(
         remember(
             write,
             action,
-            ReceiptSource {
+            &ReceiptSource {
                 result,
                 manifest: manifest()?.borrow(),
                 producer: None,
@@ -374,7 +409,7 @@ struct ReceiptSource<'a> {
 fn remember(
     write: &WriteTransaction,
     action: ActionKey,
-    source: ReceiptSource<'_>,
+    source: &ReceiptSource<'_>,
     limit: u64,
     recent: Option<&Mutex<RecentHits>>,
     group: Option<ActionKey>,
@@ -382,18 +417,30 @@ fn remember(
     if limit == 0 {
         return Ok(false);
     }
-    forget(write, action)?;
+    let kind = if source.producer.is_some() {
+        HistoryKind::Catalog
+    } else {
+        HistoryKind::Worker
+    };
+    forget_receipt(write, kind, action)?;
     let mut state = write.open_table(STATE)?;
     let sequence = state
         .get(NEXT)?
         .context("missing result history sequence")?
         .value();
-    let bytes = ReceiptHeader {
-        sequence,
-        result: source.result,
-        producer: source.producer,
-    }
-    .encode(source.manifest)?;
+    let bytes = match kind {
+        HistoryKind::Worker => encoding().encode(&WorkerReceipt {
+            sequence,
+            manifest: source.manifest,
+            producer: None,
+        })?,
+        HistoryKind::Catalog => ReceiptHeader {
+            sequence,
+            result: source.result,
+            producer: source.producer,
+        }
+        .encode(source.manifest)?,
+    };
     let added = charge(bytes.len())?;
     let total_added = added
         .checked_add(group.map_or(0, |_| discovery::INDEX_CHARGE))
@@ -420,13 +467,13 @@ fn remember(
     )?;
     drop(state);
     write
-        .open_table(MANIFESTS)?
+        .open_table(kind.table())?
         .insert(&action.0, bytes.as_slice())?;
     write.open_table(AGE)?.insert(sequence, &action.0)?;
     if let Some(group) = group {
         discovery::insert(write, group, action, sequence)?;
     }
-    trim(write, limit, recent, Some(action))?;
+    trim(write, kind, limit, recent, Some(action))?;
     Ok(true)
 }
 
@@ -440,12 +487,15 @@ fn lookup_header(
         .transpose()
 }
 
-pub(super) fn seed_duplicate_index(write: &WriteTransaction) -> Result<()> {
-    let receipts = write.open_table(MANIFESTS)?;
+pub(super) fn seed_duplicate_index(write: &WriteTransaction, kind: HistoryKind) -> Result<()> {
+    let receipts = write.open_table(kind.table())?;
     for item in receipts.iter()? {
         let (key, value) = item?;
-        let receipt = Receipt::parse(value.value())?;
-        duplicate_results::record_existing(write, ActionKey(*key.value()), &receipt.manifest()?)?;
+        duplicate_results::record_existing(
+            write,
+            ActionKey(*key.value()),
+            &kind.manifest(value.value())?,
+        )?;
     }
     Ok(())
 }
@@ -457,7 +507,7 @@ impl NativeStore {
     pub(crate) fn enable_result_history(&self, limit: u64) -> Result<()> {
         let _mutation = self.inner.lock_mutations()?;
         let write = self.inner.db.begin_write()?;
-        trim(&write, limit, None, None)?;
+        trim(&write, HistoryKind::Worker, limit, None, None)?;
         write.open_table(STATE)?.insert(LIMIT, limit)?;
         write.commit()?;
         self.inner
@@ -493,10 +543,10 @@ impl NativeStore {
             );
             return Ok(Some(manifest));
         }
-        read.open_table(MANIFESTS)?
+        read.open_table(WORKER_MANIFESTS)?
             .get(&action.0)?
             .map(|value| {
-                let manifest = Receipt::parse(value.value())?.manifest()?;
+                let manifest = HistoryKind::Worker.manifest(value.value())?;
                 manifest.blobs()?;
                 Ok(manifest)
             })
@@ -568,10 +618,12 @@ impl ResultCatalog {
         File::open(&directory)?.sync_all()?;
         NativeStore::initialize_epoch(&db, Some(epoch))?;
         let write = db.begin_write()?;
-        initialize(&write)?;
-        duplicate_results::initialize(&write, false)?;
+        initialize(&write, HistoryKind::Catalog)?;
+        duplicate_results::initialize(&write, HistoryKind::Catalog, false)?;
         incremental::initialize(&write)?;
-        NativeStore::initialize_result_epoch(&write, result_epoch, |_| Ok(()))?;
+        NativeStore::initialize_result_epoch(&write, result_epoch, HistoryKind::Catalog, |_| {
+            Ok(())
+        })?;
         {
             let manifests = write.open_table(MANIFESTS)?;
             discovery::reconcile(&write, |action, generation| {
@@ -579,7 +631,7 @@ impl ResultCatalog {
                     .is_some_and(|header| header.sequence == generation))
             })?;
         }
-        trim(&write, limit, None, None)?;
+        trim(&write, HistoryKind::Catalog, limit, None, None)?;
         write.open_table(STATE)?.insert(LIMIT, limit)?;
         write.commit()?;
         Ok(Self {
@@ -608,15 +660,16 @@ impl ResultCatalog {
     ) -> Result<Option<ResultReceipt>> {
         manifests
             .get(&action.0)?
-            .map(|value| {
-                let receipt = Receipt::parse(value.value())?;
-                Ok(ResultReceipt {
-                    generation: receipt.header.sequence,
-                    producer: receipt.header.producer.context("missing result producer")?,
-                    manifest: self.verified.load(receipt.header.result, receipt.payload)?,
-                })
-            })
+            .map(|value| self.materialize_receipt(&Receipt::parse(value.value())?))
             .transpose()
+    }
+
+    fn materialize_receipt(&self, receipt: &Receipt<'_>) -> Result<ResultReceipt> {
+        Ok(ResultReceipt {
+            generation: receipt.header.sequence,
+            producer: receipt.header.producer.context("missing result producer")?,
+            manifest: self.verified.load(receipt.header.result, receipt.payload)?,
+        })
     }
 
     // Refresh needs only the current authoritative identity, not ownership
@@ -653,14 +706,15 @@ impl ResultCatalog {
         let Some((action, generation)) = candidate else {
             return Ok(None);
         };
-        let receipt = self
-            .load_receipt(&manifests, action)?
+        let value = manifests
+            .get(&action.0)?
             .context("missing indexed discovery receipt")?;
+        let receipt = Receipt::parse(value.value())?;
         ensure!(
-            receipt.generation == generation,
+            receipt.header.sequence == generation,
             "discovery index generation mismatch"
         );
-        Ok(Some((action, receipt)))
+        Ok(Some((action, self.materialize_receipt(&receipt)?)))
     }
 
     /// The provisional action's single-flight permit is held by the caller.
@@ -761,7 +815,7 @@ impl ResultCatalog {
                 self.load_receipt(&manifests, group)?
                     .context("missing provisional receipt")?;
                 drop(manifests);
-                forget(&write, group)?;
+                forget_receipt(&write, HistoryKind::Catalog, group)?;
                 duplicate_results::forget(&write, group)?;
             }
             None
@@ -808,7 +862,7 @@ impl ResultCatalog {
             remember(
                 &write,
                 action,
-                ReceiptSource {
+                &ReceiptSource {
                     result,
                     manifest,
                     producer: Some(producer)
@@ -968,7 +1022,11 @@ mod tests {
                 .collect();
             threads
                 .into_iter()
-                .map(|thread| thread.join().expect("lookup thread"))
+                .map(|thread| {
+                    thread
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("lookup thread panicked"))?
+                })
                 .collect::<Result<Vec<_>>>()
         })?;
         assert_eq!(catalog.verified.loads.load(Ordering::Relaxed), 1);
@@ -1084,7 +1142,7 @@ mod tests {
         })?;
         write.delete_table(MANIFESTS)?;
         write
-            .open_table(LEGACY_MANIFESTS)?
+            .open_table(WORKER_MANIFESTS)?
             .insert(&key.0, bytes.as_slice())?;
         write
             .open_table(STATE)?
@@ -1407,9 +1465,7 @@ mod tests {
         catalog.publish_discovery(group, &second, peer(1))?;
         assert_eq!(catalog.stats()?.metadata_bytes, 2 * one_charge);
 
-        // Model retirement by the immediately preceding scheduler version,
-        // which owns the same receipt and age tables but not the derived
-        // discovery index. Its authoritative byte accounting must remain
+        // Model retirement of a receipt without its derived discovery index. Its authoritative byte accounting must remain
         // consistent without knowing about the new secondary index.
         let write = catalog.db.begin_write()?;
         let base_charge = {
