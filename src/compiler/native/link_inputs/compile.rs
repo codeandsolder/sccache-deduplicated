@@ -596,6 +596,19 @@ impl CompileGraph {
         Ok(())
     }
 
+    fn prepare_module_output_directories(&mut self) -> Result<()> {
+        // The mapper creates its repository lazily, unlike an explicit
+        // -o parent. Prepare only compiler-selected CMI destinations after
+        // the complete metadata reader has succeeded. Include their parent
+        // directory consistently whether or not a previous CMI existed.
+        for path in &self.module_outputs {
+            let parent = path.parent().context("missing GCC CMI parent")?;
+            std::fs::create_dir_all(parent)?;
+            self.directories.insert(parent.to_owned());
+        }
+        Ok(())
+    }
+
     pub(super) fn discover(
         driver: &Path,
         stages: &[(PathBuf, Vec<OsString>)],
@@ -633,30 +646,8 @@ impl CompileGraph {
         let modules = gcc_modules::ModuleAction::select(stages, environment)?;
         let ast_reader = !gcc && clang::selected_ast_input(stages) != clang::AstInput::None;
         if modules.is_some() {
-            // Mixed frontend/assembler actions retain their exact namespace.
-            // Only a module frontend and its own private assembler edge
-            // can use the serialized filename qualification.
-            if !arguments
-                .iter()
-                .any(|arg| projection::module_coordinate_contract(arg))
-                && stages.iter().all(|(program, args)| {
-                    if gcc_frontend(program) {
-                        gcc_modules::modules_enabled(args)
-                            && preprocesses(program, args)
-                            && !gcc_modules::frontend_options(args)
-                                .any(projection::module_coordinate_contract)
-                    } else {
-                        external_assembler(program)
-                            && args
-                                .last()
-                                .is_some_and(|source| graph.generated.contains(&cwd.join(source)))
-                    }
-                })
-            {
-                graph.source_probe = Some(SourceProbe::for_modules(
-                    gcc_modules::metadata_arguments(&query, true)?,
-                ));
-            }
+            graph.source_probe =
+                gcc_modules::source_probe(stages, arguments, &query, &graph.generated, cwd)?;
             query = gcc_modules::metadata_arguments(&query, false)?;
         } else if ast_reader {
             query.splice(..DEP_PREFIX.len(), AST_DEP_PREFIX.map(OsString::from));
@@ -723,15 +714,7 @@ impl CompileGraph {
                 }
             }
         }
-        // The mapper creates its repository lazily, unlike an explicit
-        // -o parent. Prepare only compiler-selected CMI destinations after
-        // the complete metadata reader has succeeded. Include their parent
-        // directory consistently whether or not a previous CMI existed.
-        for path in &graph.module_outputs {
-            let parent = path.parent().context("missing GCC CMI parent")?;
-            std::fs::create_dir_all(parent)?;
-            graph.directories.insert(parent.to_owned());
-        }
+        graph.prepare_module_output_directories()?;
         add_assembler_sources(cwd, stages, &mut graph, stdin)?;
         let null_input = graph.inputs.remove(Path::new("/dev/null"));
         graph.inputs.retain(|path| !graph.generated.contains(path));

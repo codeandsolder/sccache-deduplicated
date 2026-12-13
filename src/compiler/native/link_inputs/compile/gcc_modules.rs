@@ -63,6 +63,37 @@ pub(super) fn modules_enabled(args: &[OsString]) -> bool {
         .unwrap_or(false)
 }
 
+/// Only module frontends and their private assembler edges qualify for
+/// serialized source coordinate projection.
+pub(super) fn source_probe(
+    stages: &[(PathBuf, Vec<OsString>)],
+    arguments: &[OsString],
+    query: &[OsString],
+    generated: &BTreeSet<PathBuf>,
+    cwd: &Path,
+) -> Result<Option<super::SourceProbe>> {
+    use super::{external_assembler, preprocesses, projection::module_coordinate_contract};
+    if arguments.iter().any(|arg| module_coordinate_contract(arg))
+        || !stages.iter().all(|(program, args)| {
+            if gcc_frontend(program) {
+                modules_enabled(args)
+                    && preprocesses(program, args)
+                    && !frontend_options(args).any(module_coordinate_contract)
+            } else {
+                external_assembler(program)
+                    && args
+                        .last()
+                        .is_some_and(|source| generated.contains(&cwd.join(source)))
+            }
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(super::SourceProbe::for_modules(metadata_arguments(
+        query, true,
+    )?)))
+}
+
 enum Mapper<'a> {
     Builtin,
     File(&'a OsStr),

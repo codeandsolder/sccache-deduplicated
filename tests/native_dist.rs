@@ -6924,8 +6924,12 @@ fn native_gcc_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<
             fs::create_dir_all(root.join("build"))?;
             fs::write(root.join("src/value.h"), "#define VALUE 42\n")?;
             fs::write(
+                root.join("src/base.cpp"),
+                "module;\n#include \"value.h\"\nexport module base;\nexport constexpr int basevalue(){return VALUE;}\n",
+            )?;
+            fs::write(
                 root.join("src/part.cpp"),
-                "module;\n#include \"value.h\"\nexport module math:part;\nexport constexpr int value(){return VALUE;}\nexport constexpr const char *name(){return __FILE__;}\nexport constexpr const char *builtin_name(){return __builtin_FILE();}\n",
+                "export module math:part;\nimport base;\nexport constexpr int value(){return basevalue();}\nexport constexpr const char *name(){return __FILE__;}\nexport constexpr const char *builtin_name(){return __builtin_FILE();}\n",
             )?;
             fs::write(
                 root.join("src/math.cpp"),
@@ -6938,21 +6942,18 @@ fn native_gcc_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<
             if custom_mapper {
                 fs::write(
                     root.join("mapper"),
-                    "$root ../cache dir\nmath:part part file.gcm\nmath main.gcm\nunused missing.gcm\n",
+                    "$root ../cache dir\nbase base.gcm\nmath:part part file.gcm\nmath main.gcm\nunused missing.gcm\n",
                 )?;
             }
         }
-        let cmi = |root: &Path, part: bool| {
-            root.join(if custom_mapper {
-                if part {
-                    "cache dir/part file.gcm"
-                } else {
-                    "cache dir/main.gcm"
-                }
-            } else if part {
-                "build/gcm.cache/math-part.gcm"
-            } else {
-                "build/gcm.cache/math.gcm"
+        let cmi = |root: &Path, unit: &str| {
+            root.join(match (custom_mapper, unit) {
+                (true, "base") => "cache dir/base.gcm",
+                (true, "part") => "cache dir/part file.gcm",
+                (true, _) => "cache dir/main.gcm",
+                (false, "base") => "build/gcm.cache/base.gcm",
+                (false, "part") => "build/gcm.cache/math-part.gcm",
+                (false, _) => "build/gcm.cache/math.gcm",
             })
         };
         let compile = |root: &Path, unit: &str, refresh: bool| -> Result<_> {
@@ -6996,7 +6997,7 @@ fn native_gcc_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<
                 root.join("build").join(format!("{unit}.d")),
             ];
             if unit != "main" {
-                files.push(cmi(root, unit == "part"));
+                files.push(cmi(root, unit));
             }
             if structured && unit == "math" {
                 files.push(root.join("build/math.json"));
@@ -7004,7 +7005,7 @@ fn native_gcc_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<
             files
         };
         let mut keys = BTreeMap::new();
-        for unit in ["part", "math", "main"] {
+        for unit in ["base", "part", "math", "main"] {
             let (key, origin) = action_report(&compile(&roots[0], unit, false)?)?;
             assert_eq!(origin, "worker");
             let bytes = artifacts(&roots[0], unit)
@@ -7024,9 +7025,10 @@ fn native_gcc_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<
         }
         let deps = fs::read_to_string(roots[1].join("build/part.d"))?;
         assert!(
-            deps.contains("../src/part.cpp") && deps.contains("../src/value.h"),
+            deps.contains("../src/part.cpp") && deps.contains("base.gcm"),
             "{deps}"
         );
+        assert!(fs::read_to_string(roots[1].join("build/base.d"))?.contains("../src/value.h"));
         if custom_mapper {
             assert!(deps.contains("../cache\\ dir/part\\ file.gcm"), "{deps}");
         } else {
@@ -7042,7 +7044,7 @@ fn native_gcc_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<
             let cwd = roots[1].join("build");
             fixture.run_configured(
                 compiler,
-                &["part.o", "math.o", "main.o", "-o", "program"],
+                &["base.o", "part.o", "math.o", "main.o", "-o", "program"],
                 None,
                 |command| {
                     command.current_dir(&cwd);
@@ -7056,21 +7058,24 @@ fn native_gcc_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<
         link(42)?;
         fs::remove_dir_all(&roots[0])?;
         fs::write(roots[1].join("src/value.h"), "#define VALUE 43\n")?;
-        for unit in ["part", "math", "main"] {
+        for unit in ["base", "part", "math", "main"] {
             assert_ne!(
                 action_report(&compile(&roots[1], unit, false)?)?.0,
                 keys[unit]
             );
         }
         link(43)?;
+        fs::remove_file(roots[1].join("src/base.cpp"))?;
         fs::remove_file(roots[1].join("src/part.cpp"))?;
         fs::remove_file(roots[1].join("src/math.cpp"))?;
         let (key, origin) = action_report(&compile(&roots[1], "main", false)?)?;
         assert_eq!(origin, "hit");
         assert_ne!(key, keys["main"]);
 
-        // The second imported CMI is needed even after its source is gone.
-        fs::remove_file(cmi(&roots[1], true))?;
+        // The partition is embedded in the facade, but the distinct base
+        // module remains an external transitive import. Its absence must
+        // invalidate a previously successful consumer action.
+        fs::remove_file(cmi(&roots[1], "base"))?;
         let mut args = vec![
             "-std=c++20",
             "-fmodules-ts",
@@ -7086,7 +7091,7 @@ fn native_gcc_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<
             command.current_dir(roots[1].join("build"));
         })?;
         assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("math"));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("base"));
     }
     native_gcc_module_literal_coordinates(fixture)
 }
