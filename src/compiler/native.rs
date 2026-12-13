@@ -5288,6 +5288,43 @@ mod tests {
         Ok(())
     }
 
+    /// Recheck multiple real observation prefixes, then the complete receipt,
+    /// against a prepared closure. Prefix approval is not result approval.
+    fn verify_observed_prefixes(
+        mut plan: CompilerPlan,
+        verified: &CompilerPlan,
+        replay: &crate::build_runtime::wire::RuntimeReplay,
+    ) -> Result<()> {
+        use crate::build_runtime::wire::DependencyDecision;
+        runtime_dependencies::restore_seed(&mut plan, None, &replay.seed)?;
+        let root = plan.spec.root.clone();
+        let mut receipt = replay.receipt.clone();
+        receipt.incremental_guard = None;
+        let len = receipt.observations.len();
+        for end in [len / 3, 2 * len / 3, len] {
+            let mut prefix = receipt.clone();
+            prefix.observations.truncate(end);
+            prefix.validate()?;
+            assert!(matches!(
+                runtime_dependencies::resolve_early(&mut plan, root.id, &prefix),
+                DependencyDecision::EarlyArtifact { approved: true }
+            ));
+            assert_eq!(plan.spec.root, root);
+        }
+        let DependencyDecision::Verified { evidence, .. } =
+            runtime_dependencies::resolve(&mut plan, None, &receipt)?
+        else {
+            anyhow::bail!("complete receipt could not be verified after prefixes");
+        };
+        assert_eq!(plan.spec.root, root);
+        plan.spec.resolve_dependencies(Some(evidence))?;
+        assert_eq!(
+            plan.spec.action_request()?.action_fingerprint()?,
+            verified.spec.action_request()?.action_fingerprint()?
+        );
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires GCC, ldd and Linux Bubblewrap"]
     fn native_substituted_assembler_observation_replays_and_invalidates() -> Result<()> {
@@ -5354,6 +5391,7 @@ void payload(void) {
                 .any(|bytes| bytes == b"original-asm-payload")
         );
         let record = cold_fixture_runtime_replay(&verified, receipts)?;
+        verify_observed_prefixes(prepare()?, &verified, &record)?;
         let replay = |mut current: CompilerPlan| -> Result<CompilerPlan> {
             let DependencyDecision::Verified { evidence, .. } =
                 current.replay_runtime(None, &record)?
@@ -5622,6 +5660,8 @@ pub fn value() -> u32 { 42 }
             "baseline did not reproduce loader retries"
         );
         assert_eq!(new_receipts.len(), 1, "bootstrap did not eliminate retries");
+        let replay = cold_fixture_runtime_replay(&new_plan, new_receipts)?;
+        verify_observed_prefixes(plan, &new_plan, &replay)?;
         assert_eq!(
             old.successful_result()
                 .context("missing baseline result")?
