@@ -1,7 +1,7 @@
 //! The single-threaded trusted entry point drops privileges before decoding
 //! the user's compile request or running any compiler-related code.
 use super::{
-    Credentials, ExecutorEvent, Job, Operation, bootstrap::Descriptors, frame, read_sync_frame,
+    Credentials, ExecutorEvent, Job, Operation, bootstrap::Bootstrap, frame, read_sync_frame,
     retry_interrupted,
 };
 use crate::client::{ServerConnection, connection_task};
@@ -326,7 +326,7 @@ pub(super) fn run() -> Result<()> {
         "shared executor must be launched by root daemon"
     );
     let input = io::stdin();
-    let Descriptors {
+    let Bootstrap {
         broker,
         mount,
         root,
@@ -339,7 +339,7 @@ pub(super) fn run() -> Result<()> {
         preparation,
         #[cfg(feature = "dist-client")]
         native_descriptors,
-    } = Descriptors::receive(&input)?;
+    } = Bootstrap::receive(&input)?;
     let mut input = input.lock();
     let credentials: Credentials = read_sync_frame(&mut input)?;
     let supervisor = enter_pid_namespace(&credentials, &pid_namespace)?;

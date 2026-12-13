@@ -8,7 +8,7 @@ use std::os::fd::{AsFd, OwnedFd};
 const MARKER: [u8; 1] = [1];
 const COUNT: usize = if cfg!(feature = "dist-client") { 9 } else { 6 };
 
-pub(super) struct Descriptors<F> {
+pub(super) struct Bootstrap<F> {
     pub broker: F,
     pub mount: F,
     pub root: F,
@@ -23,7 +23,7 @@ pub(super) struct Descriptors<F> {
     pub native_descriptors: F,
 }
 
-impl<F: AsFd> Descriptors<F> {
+impl<F: AsFd> Bootstrap<F> {
     pub(super) fn send(&self, socket: impl AsFd) -> Result<()> {
         descriptor_wire::send(
             socket,
@@ -47,7 +47,7 @@ impl<F: AsFd> Descriptors<F> {
     }
 }
 
-impl Descriptors<OwnedFd> {
+impl Bootstrap<OwnedFd> {
     pub(super) fn receive(socket: impl AsFd) -> Result<Self> {
         let mut marker = [0];
         let (bytes, files) = descriptor_wire::receive(socket, &mut marker, Mode::Blocking)?;
@@ -92,7 +92,7 @@ mod tests {
             file.rewind()?;
             Ok(file)
         };
-        let descriptors = Descriptors {
+        let descriptors = Bootstrap {
             broker: file(b"broker")?,
             mount: file(b"mount")?,
             root: file(b"root")?,
@@ -109,7 +109,7 @@ mod tests {
         descriptors.send(&sender)?;
         drop(descriptors);
         sender.write_all(&crate::ipc::frame(&42_u32)?)?;
-        let descriptors = Descriptors::receive(&receiver)?;
+        let descriptors = Bootstrap::receive(&receiver)?;
         assert_eq!(crate::ipc::read_sync::<u32>(&mut receiver)?, 42);
         for (fd, expected) in [
             (descriptors.broker, "broker"),
@@ -141,7 +141,7 @@ mod tests {
         for (marker, count) in [(MARKER, COUNT - 1), (MARKER, COUNT + 1), ([0], COUNT)] {
             let (sender, receiver) = UnixStream::pair()?;
             descriptor_wire::send(&sender, &marker, &vec![&file; count], Mode::Blocking)?;
-            assert!(Descriptors::receive(&receiver).is_err());
+            assert!(Bootstrap::receive(&receiver).is_err());
         }
         Ok(())
     }

@@ -376,7 +376,7 @@ impl SharedExecutor {
         let mut child = spawn_executor(executor_input)?;
         let pid = i32::try_from(child.id().context("missing executor PID")?)?;
         let mut group = GroupGuard(Some(pid));
-        bootstrap::Descriptors {
+        bootstrap::Bootstrap {
             broker: helper.as_fd(),
             mount: peer.mount.as_fd(),
             root: peer.root.as_fd(),
