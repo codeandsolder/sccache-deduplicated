@@ -180,6 +180,28 @@ async fn crossed_connections_converge_to_one_bidirectional_link() -> Result<()> 
 }
 
 #[cfg(target_os = "linux")]
+fn verify_route_selection(
+    mesh: &crate::mesh::Mesh,
+    peer: PeerId,
+    surviving: &crate::mesh::Link,
+) -> Result<()> {
+    let remote = surviving.info().remote;
+    let target = remote.local_path.remote;
+    let source = remote.local_path.local;
+    let exact = mesh
+        .find(peer, Role::Node, target, Some(source))
+        .context("missing exact surviving path")?;
+    assert_eq!(exact.info().connection, surviving.info().connection);
+    assert!(
+        mesh.find(peer, Role::Node, target, Some("192.0.2.1".parse()?))
+            .is_none()
+    );
+    assert!(mesh.find(peer, Role::Scheduler, target, None).is_none());
+    assert!(mesh.links_to(peer, Role::Scheduler).is_empty());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn three_node_mesh_preserves_surviving_paths_during_interface_loss() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -218,31 +240,7 @@ async fn three_node_mesh_preserves_surviving_paths_during_interface_loss() -> Re
         .await?;
     assert_eq!(a_mesh.links_to(b.id()?, Role::Node).len(), 2);
     assert_eq!(c_mesh.links().len(), 2);
-    let exact = a_mesh
-        .find(
-            b.id()?,
-            Role::Node,
-            secondary.address.ip(),
-            Some(surviving.info().remote.local_path.local),
-        )
-        .context("missing exact surviving path")?;
-    assert_eq!(exact.info().connection, surviving.info().connection);
-    assert!(
-        a_mesh
-            .find(
-                b.id()?,
-                Role::Node,
-                secondary.address.ip(),
-                Some("192.0.2.1".parse()?)
-            )
-            .is_none()
-    );
-    assert!(
-        a_mesh
-            .find(b.id()?, Role::Scheduler, secondary.address.ip(), None)
-            .is_none()
-    );
-    assert!(a_mesh.links_to(b.id()?, Role::Scheduler).is_empty());
+    verify_route_selection(&a_mesh, b.id()?, &surviving)?;
     let pending = tokio::spawn({
         let failed = Arc::clone(&failed);
         async move { failed.call(8, vec![]).await }
