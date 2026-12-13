@@ -2461,7 +2461,7 @@ where
             digest.audit_field("options/environment");
             for (name, value) in &environment {
                 if matches!(name.to_str(), Some("PATH" | "LD_LIBRARY_PATH" | "TMPDIR"))
-                    || (!opaque && name == "SOURCE_DATE_EPOCH")
+                    || (!absolute_identity && name == "SOURCE_DATE_EPOCH")
                 {
                     continue;
                 }

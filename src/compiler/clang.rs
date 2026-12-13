@@ -178,6 +178,9 @@ pub(super) fn frontend_options(
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) fn explicit_pch_reader_query(args: &ParsedArguments) -> bool {
     if args.compilation_flag != "-c"
+        // Parsed long option operands are normalized to separated form.
+        // Avoid allocating an option inventory for ordinary compilations.
+        || !args.preprocessor_args.iter().any(|arg| arg == "-include-pch")
         || !matches!(
             args.language,
             Language::C | Language::Cxx | Language::ObjectiveC | Language::ObjectiveCxx
