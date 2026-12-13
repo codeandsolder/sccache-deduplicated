@@ -4454,10 +4454,11 @@ fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result
     service.close(read.ticket, worker)?;
     service.fail(ticket, worker)?;
     let mut incompatible = self::request()?;
-    incompatible.incremental = Some(crate::IncrementalIdentity {
+    let incompatible_identity = crate::IncrementalIdentity {
         disambiguator: ContentId::of(b"other rustc"),
         ..identity
-    });
+    };
+    incompatible.incremental = Some(incompatible_identity);
     let NativeAdmission::Compile { ticket } = service.admit(
         None,
         incompatible,
@@ -4469,8 +4470,19 @@ fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result
         bail!("expected native compilation")
     };
     service.inputs_staged(ticket, worker)?;
-    assert!(run(service.open_incremental(ticket, worker))?.is_none());
+    let absent = service.reserve_tree_delivery(ticket, worker, TreeDeliveryTarget::Incremental)?;
+    assert!(run(service.sessions.open_incremental(absent, worker))?.is_none());
+    // A formerly missing head becoming available cannot change the
+    // response to a replay of the same selected reservation.
+    let new_head = sender.capture_tree(&root)?;
+    sender.remember_incremental(incompatible_identity, sender.begin_incremental()?, new_head)?;
+    assert!(run(service.sessions.open_incremental(absent, worker))?.is_none());
+    service.close_tree_delivery(absent, worker)?;
+    let read = run(service.open_incremental(ticket, worker))?
+        .context("new reservation did not discover the new head")?;
+    assert_eq!(read.manifest.id()?, replacement_id);
     service.fail(ticket, worker)?;
+    assert!(run(service.sessions.open_incremental(read.ticket, worker)).is_err());
     drop(service);
     Ok(())
 }
@@ -6242,5 +6254,49 @@ async fn parent_cancel_releases_seed_owner_during_lost_acquire_reply() -> Result
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn tree_reservation_racing_parent_close_cannot_outlive_parent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let request = request()?;
+    let id = *request.input_trees.iter().next().context("missing input")?;
+    for job in 0..16 {
+        let NativeAdmission::Compile { ticket } = service.admit(
+            None,
+            request.clone(),
+            Publisher::Client,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )?
+        else {
+            bail!("expected native compilation")
+        };
+        let worker = delegate_input(&service, ticket, &request, test_peer(3), job)?;
+        let barrier = std::sync::Barrier::new(2);
+        let reservation = std::thread::scope(|scope| -> Result<_> {
+            let opened = scope.spawn(|| {
+                barrier.wait();
+                service.reserve_tree_delivery(ticket, worker, TreeDeliveryTarget::Required(id))
+            });
+            barrier.wait();
+            service.close(ticket, Publisher::Client)?;
+            opened
+                .join()
+                .map_err(|_| anyhow!("reservation thread panicked"))
+        })?;
+        if let Ok(child) = reservation {
+            assert!(service.sessions.open_tree(child, worker).is_err());
+            service.close_tree_delivery(child, worker)?;
+        }
+        let status = service.telemetry()?;
+        assert_eq!(
+            (status.action_in_use, status.required_delivery_in_use),
+            (0, 0)
+        );
+        assert_eq!(status.tickets.context("busy telemetry")?.tree, 0);
+    }
     Ok(())
 }
