@@ -169,6 +169,7 @@ pub fn prepare_stdin(
     command: &mut std::process::Command,
     bytes: Option<&[u8]>,
     private: Option<&std::path::Path>,
+    normalize_metadata: bool,
 ) -> Result<()> {
     use std::io::{Seek as _, Write as _};
     if let Some(bytes) = bytes {
@@ -177,6 +178,14 @@ pub fn prepare_stdin(
             None => tempfile::tempfile()?,
         };
         input.write_all(bytes)?;
+        if normalize_metadata {
+            // The input is an immutable anonymous source, not a caller-owned
+            // output. GCC reads its mtime for __TIMESTAMP__, even with an epoch.
+            let timestamp = crate::TreeTimestamp::COMPILER;
+            let modified = std::time::UNIX_EPOCH
+                + Duration::new(u64::try_from(timestamp.seconds)?, timestamp.nanoseconds);
+            input.set_times(std::fs::FileTimes::new().set_modified(modified))?;
+        }
         input.rewind()?;
         command.stdin(input);
     } else {
@@ -200,7 +209,7 @@ pub fn capture_command(
     use std::process::{Output, Stdio};
 
     control.check()?;
-    prepare_stdin(&mut command, stdin, None)?;
+    prepare_stdin(&mut command, stdin, None, false)?;
     control.check()?;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = RunningChild(crate::process_spawn::spawn(command)?);

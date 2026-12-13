@@ -3996,16 +3996,31 @@ fn run_c_epoch_audit(service: &LocalService, root: &Path, config: &Path) -> Resu
         assert_ne!(key, different);
         assert!(fresh.windows(11).any(|bytes| bytes == b"Jan 15 2027"));
         assert!(fresh.windows(8).any(|bytes| bytes == b"08:00:00"));
-        let ((explicit, origin), custom) = compile(
-            Some("1800000000"),
-            &[
-                "-Wno-builtin-macro-redefined",
-                r#"-D__DATE__="explicit-date""#,
-            ],
-        )?;
-        assert_eq!(origin, "worker");
-        assert_ne!(explicit, different);
-        assert!(custom.windows(13).any(|bytes| bytes == b"explicit-date"));
+        for (options, expected) in [
+            (&[r#"-D__DATE__="explicit-date""#][..], "explicit-date"),
+            (
+                &[r#"-Wp,-D__DATE__="forwarded-date""#][..],
+                "forwarded-date",
+            ),
+            (
+                &["-Xpreprocessor", r#"-D__DATE__="preprocessor-date""#][..],
+                "preprocessor-date",
+            ),
+        ] {
+            let mut flags = vec!["-Werror", "-Wno-builtin-macro-redefined"];
+            flags.extend(options);
+            let ((explicit, origin), custom) = compile(Some("1800000000"), &flags)?;
+            assert_eq!(origin, "worker");
+            assert_ne!(explicit, different);
+            assert!(
+                custom
+                    .windows(expected.len())
+                    .any(|bytes| bytes == expected.as_bytes())
+            );
+            let ((same, origin), repeat) = compile(Some("1700000000"), &flags)?;
+            assert_eq!((same, origin), (explicit, "hit".into()));
+            assert_eq!(custom, repeat);
+        }
     }
     Ok(())
 }

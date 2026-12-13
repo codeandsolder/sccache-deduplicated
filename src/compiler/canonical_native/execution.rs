@@ -987,9 +987,6 @@ fn preprocessing_invocation(
         .map(|(name, value)| (name.into(), value.into()))
         .collect();
     environment.insert("SOURCE_DATE_EPOCH".into(), "0".into());
-    if action == "-E" {
-        gcc::key_clock_arguments(&mut arguments)?;
-    }
     SandboxInvocation::new(
         command.executable.clone().into(),
         arguments,

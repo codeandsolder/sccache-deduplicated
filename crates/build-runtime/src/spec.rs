@@ -925,6 +925,7 @@ mod tests {
 
     #[test]
     fn execution_only_environment_changes_execution_but_not_cache_identity() -> Result<()> {
+        use crate::wire::RuntimeDependencies;
         let mut first = spec()?;
         let epoch = b"SOURCE_DATE_EPOCH".to_vec();
         first.unkeyed_environment.insert(epoch.clone());
@@ -951,7 +952,6 @@ mod tests {
             let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
             assert_ne!(first.command, second.command);
             assert_ne!(first.command, absent.command);
-            use crate::wire::RuntimeDependencies;
             for runtime in [
                 RuntimeDependencies::Static,
                 RuntimeDependencies::Observe { max_attempts: 2 },

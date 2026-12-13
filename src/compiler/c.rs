@@ -2393,7 +2393,7 @@ where
                 opaque_executable,
             );
             // No caller epoch means the real compiler should use its clock.
-            // Only the key query receives a synthetic epoch and clock macros.
+            // Only the key query receives a synthetic epoch.
             environment.retain(|(name, _)| name != "SOURCE_DATE_EPOCH");
             if let Some(epoch) = original_environment.as_ref().and_then(|env| {
                 env.iter()

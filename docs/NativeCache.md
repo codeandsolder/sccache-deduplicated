@@ -380,8 +380,9 @@ source, generated and toolchain input snapshots have deterministic timestamps
 and canonical permissions (0644 for non-executable files, 0755 for executable
 files). Worker compiler umask is 0022. Native C driver environments use the C
 locale, UTC and private temporary storage. For native GCC/Clang source replay,
-clock macros are normalized only in key preprocessing and SOURCE_DATE_EPOCH
-is an execution-only environment input. A miss runs the compiler with the
+the key query uses a fixed epoch and canonical source metadata (including
+anonymous stdin). Compiler builtins and user macro definitions are not
+redefined. SOURCE_DATE_EPOCH is an execution-only environment input. A miss runs the compiler with the
 caller's actual epoch (or the real clock if absent); a hit returns the prior
 artifact regardless of elapsed time. Driver-only actions retain their
 deterministic default epoch. Rust compiler environments normalize the epoch unless the source observes
@@ -420,7 +421,7 @@ orchestration environment, and ELF loader list queries use their loader
 inputs instead of arbitrary environment. Both execute the reduced command,
 not just a reduced key, and retain witnesses for selected and missing files.
 
-Clock macro overrides apply to source-key discovery and its projected query,
+The synthetic epoch applies to source-key discovery and its projected query,
 not to compilation. Opaque Rust procedural macros can observe caller metadata
 during discovery; that remains a separate concern.
 Compiler randomness and other arbitrary extension behavior are not yet
