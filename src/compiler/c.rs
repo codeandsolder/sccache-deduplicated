@@ -725,7 +725,7 @@ pub(super) fn lower_direct_native_target(
             environment.iter().cloned(),
             arguments,
             None,
-            super::compiler_query::Reuse::CaptureOnly,
+            super::compiler_query::Reuse::Verified,
         )
     };
     let output = crate::util::successful_output(dry_run(&parsed.original)?)?;
@@ -1123,7 +1123,7 @@ where
         creator,
         arguments,
         Some(Vec::new()),
-        super::compiler_query::Reuse::CaptureOnly,
+        super::compiler_query::Reuse::Verified,
     )
     .await?;
     let mut driver_line = None;

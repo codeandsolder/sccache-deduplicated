@@ -1,6 +1,6 @@
 //! Cache observations of explicit compiler queries, never constructed
-//! compiler/proxy objects. Every reuse verifies the actual filesystem inputs
-//! (including absent lookups and selected executable/interpreter images).
+//! compiler/proxy objects. Filesystem-dependent queries validate their lookup
+//! witness; synthetic queries of an identified compiler reuse host-local results.
 use crate::build_runtime::ContentId;
 use crate::build_runtime::{DiscoveryMode, QueryControl, discovery::ProbeWitness};
 use crate::server::shared::{
@@ -45,7 +45,7 @@ pub(super) struct Invocation {
     environment: BTreeMap<OsString, OsString>,
     arguments: Vec<OsString>,
     input: Option<ProbeInput>,
-    host_sensitive: bool,
+    capture_only: bool,
     interval: Option<crate::server::activity::IntervalKind>,
 }
 
@@ -80,14 +80,14 @@ impl Invocation {
             environment,
             arguments,
             input,
-            host_sensitive: false,
+            capture_only: false,
             interval: None,
         }
     }
 
-    /// Hardware queries observe CPU state outside the filesystem witness.
-    pub(super) const fn host_sensitive(mut self, host_sensitive: bool) -> Self {
-        self.host_sensitive = host_sensitive;
+    /// Explicitly opaque queries must execute, even when their inputs match.
+    pub(super) const fn capture_only(mut self, capture_only: bool) -> Self {
+        self.capture_only = capture_only;
         self
     }
 
@@ -296,12 +296,16 @@ enum Backend {
 /// records, and every hit is validated under its own credentials.
 pub struct ProbeMemo {
     backend: Backend,
+    #[cfg(test)]
+    hits: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for ProbeMemo {
     fn default() -> Self {
         Self {
             backend: Backend::Local(Arc::default()),
+            #[cfg(test)]
+            hits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -311,6 +315,8 @@ impl ProbeMemo {
     pub(crate) const fn local_with_store(store: Arc<ProbeStore>) -> Self {
         Self {
             backend: Backend::Local(store),
+            #[cfg(test)]
+            hits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -342,6 +348,8 @@ impl ProbeMemo {
     pub(crate) const fn shared(transport: MemoTransport) -> Self {
         Self {
             backend: Backend::Shared(transport),
+            #[cfg(test)]
+            hits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -369,10 +377,9 @@ impl ProbeMemo {
     ) -> Result<Output> {
         control.check()?;
         // An initial PATH search occurs before the tracer attaches.
-        // Opaque scripts may also reenter the managed daemon. Host-sensitive
-        // queries depend on state a filesystem witness cannot verify. None
-        // can hold a reusable query slot while executing.
-        if invocation.host_sensitive || !invocation.witnessable() {
+        // Opaque scripts may also reenter the managed daemon. Explicitly opaque
+        // queries are not retained and cannot hold a reusable query slot.
+        if invocation.capture_only || !invocation.witnessable() {
             return invocation
                 .execute(DiscoveryMode::CaptureOnly, control)
                 .map(|(output, _)| output);
@@ -400,6 +407,58 @@ impl ProbeMemo {
         })?;
         control.check()?;
         Ok(output)
+    }
+
+    /// Synthetic queries depend on the identified compiler, explicit query
+    /// operands and stable host capabilities, not the crate's filesystem.
+    /// The supervisor memo is host-local and is reset when it restarts.
+    pub(super) fn run_immutable(
+        &self,
+        invocation: &Invocation,
+        identity: ContentId,
+    ) -> Result<Output> {
+        let mut hash = blake3::Hasher::new_derive_key("sccache immutable compiler query v1");
+        hash.update(identity.as_bytes());
+        hash.update(&invocation.shared_key().0);
+        let key = ProbeKey(*hash.finalize().as_bytes());
+        super::preparation::with_discovery_control(|control| {
+            control.check()?;
+            self.transact(key, |candidate| {
+                if let Some((stdout, stderr)) =
+                    candidate.and_then(|bytes| crate::ipc::decode::<(Vec<u8>, Vec<u8>)>(bytes).ok())
+                {
+                    ensure!(
+                        stdout.len().saturating_add(stderr.len()) as u64 <= control.output_limit,
+                        "compiler discovery output exceeded its budget"
+                    );
+                    control.check()?;
+                    #[cfg(test)]
+                    self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    trace!("immutable compiler query memo hit");
+                    return Ok((
+                        Output {
+                            status: std::process::ExitStatus::from_raw(0),
+                            stdout,
+                            stderr,
+                        },
+                        Update::Keep,
+                    ));
+                }
+                let (output, _) = invocation.execute(DiscoveryMode::CaptureOnly, control)?;
+                control.check()?;
+                let update = if Record::eligible(&output) {
+                    Update::Publish(crate::ipc::encode(&(&output.stdout, &output.stderr))?)
+                } else {
+                    Update::Discard
+                };
+                Ok((output, update))
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Reuse a positive qualification only within the same scoped memo.
@@ -1063,7 +1122,7 @@ int main(int argc, char **argv) {
     }
 
     #[test]
-    fn stdin_probe_uses_exact_input_and_host_sensitive_queries_execute() -> Result<()> {
+    fn stdin_probe_uses_exact_input_and_capture_only_queries_execute() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let memo = ProbeMemo::default();
         for bytes in [b"first".as_slice(), b"second".as_slice()] {
@@ -1074,7 +1133,7 @@ int main(int argc, char **argv) {
                 Vec::new(),
                 Some(ProbeInput::Stdin(bytes.to_vec())),
             )
-            .host_sensitive(true);
+            .capture_only(true);
             assert_eq!(memo.run_sync(&input)?.stdout, bytes);
             let file = Invocation::new(
                 Path::new("/usr/bin/cat"),
