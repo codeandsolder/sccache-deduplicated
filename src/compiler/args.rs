@@ -214,10 +214,9 @@ enum Emission<'a, T> {
 }
 
 impl<T> Argument<T> {
-    fn next_emission(&self, emitted: &mut usize) -> Option<Emission<'_, T>> {
+    const fn next_emission(&self, emitted: &mut usize) -> Option<Emission<'_, T>> {
         let emission = match (self, *emitted) {
             (Self::Raw(raw) | Self::UnknownFlag(raw), 0) => Emission::Raw(raw),
-            (Self::Flag(flag, _), 0) => Emission::Flag(flag),
             (
                 Self::WithValue(
                     flag,
@@ -227,7 +226,8 @@ impl<T> Argument<T> {
                 0,
             ) => Emission::Joined(flag, *d, value),
             (
-                Self::WithValue(
+                Self::Flag(flag, _)
+                | Self::WithValue(
                     flag,
                     _,
                     ArgDisposition::Separated | ArgDisposition::CanBeConcatenated(_),

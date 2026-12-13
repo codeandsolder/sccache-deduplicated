@@ -1,6 +1,6 @@
 use crate::{
     TargetSelector,
-    toml_fields::optional_string as text,
+    toml_fields::{optional_string as text, optional_table},
     workspace_io::{Reader, lexical_path, relative_path},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -132,17 +132,6 @@ fn boolean(table: &Table, key: &str, default: bool) -> Result<bool> {
     })
 }
 
-fn table<'a>(document: &'a Table, key: &str) -> Result<Option<&'a Table>> {
-    document
-        .get(key)
-        .map(|value| {
-            value
-                .as_table()
-                .with_context(|| format!("{key} must be a table"))
-        })
-        .transpose()
-}
-
 fn expand(
     reader: &mut Reader,
     root: &Path,
@@ -173,7 +162,8 @@ impl Workspace {
     }
 
     fn from_root(reader: &mut Reader, root: PathBuf, document: Table) -> Result<Self> {
-        let ws = table(&document, "workspace")?.context("missing [workspace]")?;
+        let ws = optional_table(document.get("workspace"), "workspace")?
+            .context("missing [workspace]")?;
         let mut members = Vec::new();
         let mut excluded = Vec::new();
         let mut defaults = Vec::new();
@@ -266,7 +256,7 @@ impl Workspace {
                 if path != self.root && candidate.contains_key("workspace") {
                     continue;
                 }
-                let explicit = table(&candidate, "package")?
+                let explicit = optional_table(candidate.get("package"), "package")?
                     .and_then(|p| p.get("workspace"))
                     .and_then(Value::as_str);
                 if let Some(explicit) = explicit
@@ -362,7 +352,7 @@ impl WorkspaceLocation {
                 explicit: false,
             });
         }
-        let explicit = table(&local, "package")?
+        let explicit = optional_table(local.get("package"), "package")?
             .and_then(|p| p.get("workspace"))
             .and_then(Value::as_str);
         let root = if let Some(path) = explicit {
@@ -528,7 +518,7 @@ fn dependencies(
         ("build-dependencies", DependencyKind::Build),
         ("dev-dependencies", DependencyKind::Dev),
     ] {
-        if let Some(deps) = table(document, key)? {
+        if let Some(deps) = optional_table(document.get(key), key)? {
             for (alias, value) in deps {
                 out.push(dependency(alias, value, kind, platform, root, workspace)?);
             }
@@ -594,7 +584,7 @@ fn target(
 }
 
 fn lint_arguments(document: &Table, workspace: Option<&Workspace>) -> Result<Vec<String>> {
-    let Some(local) = table(document, "lints")? else {
+    let Some(local) = optional_table(document.get("lints"), "lints")? else {
         return Ok(Vec::new());
     };
     let lints = if boolean(local, "workspace", false)? {
@@ -768,7 +758,7 @@ fn discover_targets(
     {
         targets.push(target(
             root,
-            table(document, "lib")?.unwrap_or(&empty),
+            optional_table(document.get("lib"), "lib")?.unwrap_or(&empty),
             &name.replace('-', "_"),
             root.join("src/lib.rs"),
             TargetKind::Library,
@@ -827,7 +817,7 @@ fn inherited_package(
     document: &Table,
     workspace: Option<&Workspace>,
 ) -> Result<Table> {
-    let mut package = table(document, "package")?
+    let mut package = optional_table(document.get("package"), "package")?
         .context("missing [package]")?
         .clone();
     for (key, value) in &mut package {
@@ -984,7 +974,7 @@ impl Manifest {
         let fields = package_fields(reader, &root, &package)?;
         let mut deps = Vec::new();
         dependencies(&document, None, &root, workspace, &mut deps)?;
-        if let Some(platforms) = table(&document, "target")? {
+        if let Some(platforms) = optional_table(document.get("target"), "target")? {
             for (platform, value) in platforms {
                 dependencies(
                     value
@@ -998,7 +988,7 @@ impl Manifest {
             }
         }
         let mut features = BTreeMap::new();
-        if let Some(values) = table(&document, "features")? {
+        if let Some(values) = optional_table(document.get("features"), "features")? {
             for (name, value) in values {
                 features.insert(name.clone(), strings(Some(value))?);
             }

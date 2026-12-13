@@ -291,6 +291,22 @@ impl RuntimeDependencies {
         Ok(())
     }
 
+    pub(crate) const fn requires_discovery(self, late_link: bool) -> bool {
+        late_link || self.observes()
+    }
+
+    pub(crate) fn resolved(self, late_link: bool, evidence: Option<ContentId>) -> Result<Self> {
+        ensure!(
+            self.requires_discovery(late_link),
+            "not a dependency discovery action"
+        );
+        ensure!(
+            self.observes() == evidence.is_some(),
+            "missing or unexpected runtime approval"
+        );
+        Ok(evidence.map_or(Self::Static, |evidence| Self::Verified { evidence }))
+    }
+
     #[must_use = "observed actions require the discovery lifecycle"]
     pub const fn observes(self) -> bool {
         matches!(self, Self::Observe { .. })

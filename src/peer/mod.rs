@@ -10,7 +10,7 @@ use sccache::dist::{
     ServerId, ServerNonce, UpdateJobStateResult,
 };
 use sccache::util::BASE64_URL_SAFE_ENGINE;
-use sccache::util::daemonize;
+use sccache::util::{daemonize, validate_worker_name};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map};
 use std::env;
@@ -46,36 +46,22 @@ pub const INSECURE_DIST_SERVER_TOKEN: &str = "dangerously_insecure_server";
 #[cfg(target_os = "linux")]
 const DIST_WORKER_NAME_ENV: &str = "SCCACHE_DIST_WORKER_NAME";
 
-fn validate_worker_name(name: String) -> Result<String> {
-    if name.is_empty() {
-        bail!("distributed worker name must not be empty")
-    }
-    if name.len() > 253 {
-        bail!("distributed worker name must be at most 253 bytes")
-    }
-    if !name
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-    {
-        bail!("distributed worker name may contain only ASCII letters, digits, '.', '-' and '_'")
-    }
-    Ok(name)
-}
-
 #[cfg(target_os = "linux")]
 fn dist_worker_name() -> Result<String> {
     if let Some(name) = env::var_os(DIST_WORKER_NAME_ENV) {
         let name = name
             .into_string()
             .map_err(|_| anyhow::anyhow!("{DIST_WORKER_NAME_ENV} is not valid UTF-8"))?;
-        return validate_worker_name(name);
+        validate_worker_name(&name)?;
+        return Ok(name);
     }
 
     let name = hostname::get()
         .context("could not read distributed worker hostname")?
         .into_string()
         .map_err(|_| anyhow::anyhow!("distributed worker hostname is not valid UTF-8"))?;
-    validate_worker_name(name)
+    validate_worker_name(&name)?;
+    Ok(name)
 }
 
 #[cfg(not(any(
@@ -2908,7 +2894,7 @@ impl SchedulerIncoming for Scheduler {
     ) -> Result<()> {
         #[cfg(feature = "scheduler-dashboard")]
         let _dashboard_change = DashboardChange(self);
-        let worker_name = validate_worker_name(worker_name)?;
+        validate_worker_name(&worker_name)?;
         // Match heartbeat lock ordering so a stale named worker cannot reserve
         // a display name after it has stopped heartbeating.
         let mut jobs = self

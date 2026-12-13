@@ -16,15 +16,6 @@ pub struct Profile {
     pub(crate) release: bool,
 }
 
-fn table<'a>(value: Option<&'a Value>, name: &str) -> Result<Option<&'a Table>> {
-    value
-        .map(|v| {
-            v.as_table()
-                .with_context(|| format!("invalid {name} table"))
-        })
-        .transpose()
-}
-
 fn scalar(value: &Value) -> Result<String> {
     match value {
         Value::String(v) => Ok(v.clone()),
@@ -50,7 +41,8 @@ pub struct ProfileResolver {
 type Options = BTreeMap<String, String>;
 
 fn profile_table(document: &Table) -> Result<BTreeMap<String, TomlProfile>> {
-    let Some(profiles) = table(document.get("profile"), "profile")? else {
+    let Some(profiles) = crate::toml_fields::optional_table(document.get("profile"), "profile")?
+    else {
         return Ok(BTreeMap::new());
     };
     profiles

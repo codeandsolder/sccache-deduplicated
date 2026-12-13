@@ -328,7 +328,8 @@ pub struct SourceDriver {
 impl ExecutionSpec {
     #[must_use = "discovery actions require origin continuation"]
     pub const fn discovers_dependencies(&self) -> bool {
-        self.late_link.is_some() || self.runtime_dependencies.observes()
+        self.runtime_dependencies
+            .requires_discovery(self.late_link.is_some())
     }
 
     /// # Errors
@@ -347,19 +348,10 @@ impl ExecutionSpec {
     /// # Errors
     /// Missing discovery configuration or runtime approval.
     pub fn resolve_dependencies(&mut self, evidence: Option<ContentId>) -> Result<()> {
-        ensure!(
-            self.discovers_dependencies(),
-            "not a dependency discovery action"
-        );
-        ensure!(
-            self.runtime_dependencies.observes() == evidence.is_some(),
-            "missing or unexpected runtime approval"
-        );
+        self.runtime_dependencies = self
+            .runtime_dependencies
+            .resolved(self.late_link.is_some(), evidence)?;
         self.late_link = None;
-        self.runtime_dependencies = evidence
-            .map_or(crate::wire::RuntimeDependencies::Static, |evidence| {
-                crate::wire::RuntimeDependencies::Verified { evidence }
-            });
         self.validate()
     }
 
@@ -1427,6 +1419,42 @@ mod tests {
             .mounts
             .insert(BuildPath::new(b"/other".to_vec())?, TreeId([2; 32]));
         assert_ne!(first, key(&changed)?);
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_resolution_requires_the_same_approval_on_both_boundaries() -> Result<()> {
+        use crate::wire::RuntimeDependencies;
+        let evidence = ContentId::of(b"approved namespace");
+        for (runtime, approval, accepted) in [
+            (RuntimeDependencies::Static, None, false),
+            (RuntimeDependencies::Static, Some(evidence), false),
+            (
+                RuntimeDependencies::Observe { max_attempts: 2 },
+                None,
+                false,
+            ),
+            (
+                RuntimeDependencies::Observe { max_attempts: 2 },
+                Some(evidence),
+                true,
+            ),
+        ] {
+            let mut action = spec()?;
+            action.runtime_dependencies = runtime;
+            let request = action.action_request()?;
+            let resolved = request.resolved_dependencies(approval);
+            assert_eq!(action.resolve_dependencies(approval).is_ok(), accepted);
+            assert_eq!(resolved.is_ok(), accepted);
+            if accepted {
+                assert_eq!(
+                    action.runtime_dependencies,
+                    RuntimeDependencies::Verified { evidence }
+                );
+                assert_eq!(resolved?.runtime_dependencies, action.runtime_dependencies);
+                assert!(!action.discovers_dependencies());
+            }
+        }
         Ok(())
     }
 

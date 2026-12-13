@@ -481,7 +481,8 @@ impl ActionRequest {
 
     #[must_use = "discovery actions require origin continuation"]
     pub const fn discovers_dependencies(&self) -> bool {
-        self.late_link.is_some() || self.runtime_dependencies.observes()
+        self.runtime_dependencies
+            .requires_discovery(self.late_link.is_some())
     }
 
     /// # Errors
@@ -500,20 +501,12 @@ impl ActionRequest {
     /// # Errors
     /// Missing continuation or runtime approval.
     pub fn resolved_dependencies(&self, evidence: Option<ContentId>) -> Result<Self> {
-        ensure!(
-            self.discovers_dependencies(),
-            "not a dependency discovery action"
-        );
-        ensure!(
-            self.runtime_dependencies.observes() == evidence.is_some(),
-            "missing or unexpected runtime approval"
-        );
+        let resolved = self
+            .runtime_dependencies
+            .resolved(self.late_link.is_some(), evidence)?;
         let mut final_request = self.clone();
+        final_request.runtime_dependencies = resolved;
         final_request.late_link = None;
-        final_request.runtime_dependencies = evidence
-            .map_or(RuntimeDependencies::Static, |evidence| {
-                RuntimeDependencies::Verified { evidence }
-            });
         Ok(final_request)
     }
 

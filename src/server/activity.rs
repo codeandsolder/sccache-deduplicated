@@ -262,14 +262,6 @@ impl KeyEvidence {
 const MAX_NATIVE_STAGES: usize = 8;
 const MAX_WORKER_NAMES: usize = 128;
 
-pub(super) fn valid_worker_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 253
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct CompilerDetails {
     version: String,
@@ -445,7 +437,7 @@ impl TraceHistory {
             && self
                 .worker_names
                 .values()
-                .all(|name| valid_worker_name(name))
+                .all(|name| crate::util::validate_worker_name(name).is_ok())
             && self
                 .compiler_details
                 .as_ref()
@@ -1609,7 +1601,7 @@ pub fn job(id: u64, peer: crate::build_runtime::PeerId, worker_name: Option<Stri
             let mut state = lock(&activity.state);
             state.distributed_job = Some(id);
             state.worker_id = Some(peer);
-            let name = worker_name.filter(|name| valid_worker_name(name));
+            let name = worker_name.filter(|name| crate::util::validate_worker_name(name).is_ok());
             if let Some(name) = name.as_ref()
                 && state.history.worker_names.len() < MAX_WORKER_NAMES
             {
