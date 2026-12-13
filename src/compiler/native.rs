@@ -6032,7 +6032,10 @@ pub fn value() -> u32 { 42 }
     fn rust_source_installation_fixture(sysroot: &Path) -> Result<tempfile::TempDir> {
         let root = tempfile::tempdir_in(sysroot.parent().context("toolchain parent")?)?;
         std::fs::create_dir(root.path().join("bin"))?;
-        for name in ["rustc", "sccache-rustc-provenance"] {
+        for name in [
+            "rustc",
+            crate::build_runtime::runtime_receipt::source_protocol::COMPANION_NAME,
+        ] {
             std::fs::hard_link(
                 sysroot.join("bin").join(name),
                 root.path().join("bin").join(name),

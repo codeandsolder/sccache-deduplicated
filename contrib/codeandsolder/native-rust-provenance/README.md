@@ -56,8 +56,11 @@ compilers continue using the complete-action guard.
 The companion inherits the repository's canonical Rust nightly, with no
 independent compiler pin. Build with that exact toolchain's rustc-dev
 component through managed Cargo (the prepare script installs the component).
-Install the companion next to the stock rustc executable in its matching
-sysroot. The relative ELF runpath selects that toolchain's own libraries.
+Install the companion as `sccache-rustc-provenance-v3` next to the stock
+rustc executable in its matching sysroot. The ABI-qualified filename allows
+the coordinator to stage the exact new companion before stopping the old
+client; remove the superseded companion after the rollout. The new planner
+never accepts a different ABI. The relative ELF runpath selects that toolchain's own libraries.
 Do not replace stock rustc.
 
 Release-core qualification provisions the companion from the exact selected

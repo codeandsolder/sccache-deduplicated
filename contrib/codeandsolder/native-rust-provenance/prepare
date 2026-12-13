@@ -10,7 +10,7 @@ rustup component add --toolchain "$channel" rustc-dev
 rustc=$(rustup which --toolchain "$channel" rustc)
 root=$("$rustc" --print sysroot)
 [[ "$rustc" == "$root/bin/rustc" ]]
-destination="$root/bin/sccache-rustc-provenance"
+destination="$root/bin/sccache-rustc-provenance-v3"
 [[ ! -e "$destination" && ! -L "$destination" ]]
 scratch=$(mktemp -d "$2/provenance-driver.XXXXXXXX")
 stage=$(mktemp "$root/bin/.sccache-rustc-provenance.XXXXXXXX")
