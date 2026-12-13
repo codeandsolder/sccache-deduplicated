@@ -19,6 +19,7 @@ const MAX_WITNESSES: u64 = 65_536;
 const WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Cumulative committed observations since this store's tracking began.
+///
 /// A missing witness is unknown history, not evidence of no regret.
 /// Allocation denotes ledger charges, not filesystem free-space changes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,7 +65,7 @@ struct Witness {
 }
 
 impl Witness {
-    fn covers(self, now: u64) -> bool {
+    const fn covers(self, now: u64) -> bool {
         now >= self.collected_at && now - self.collected_at < WINDOW_MS
     }
 
@@ -178,11 +179,20 @@ impl<'txn> Journal<'txn> {
         Ok(())
     }
 
-    pub(super) fn prune(&mut self, now: u64) -> Result<()> {
-        self.prune_to(now, MAX_WITNESSES)
+    pub(super) fn prune(
+        &mut self,
+        now: u64,
+        observations: impl FnMut(ContentId) -> Result<[Option<UsageRecord>; 2]>,
+    ) -> Result<()> {
+        self.prune_to(now, MAX_WITNESSES, observations)
     }
 
-    fn prune_to(&mut self, now: u64, capacity: u64) -> Result<()> {
+    fn prune_to(
+        &mut self,
+        now: u64,
+        capacity: u64,
+        mut observations: impl FnMut(ContentId) -> Result<[Option<UsageRecord>; 2]>,
+    ) -> Result<()> {
         loop {
             let Some(id) = self
                 .order
@@ -197,6 +207,11 @@ impl<'txn> Journal<'txn> {
             let expired = !witness.covers(now);
             if !expired && self.report.retained_witnesses <= capacity {
                 break;
+            }
+            // Do not lose a known, in-window observation merely because it
+            // has not reached the regular usage checkpoint yet.
+            if witness.admitted_at.is_some() {
+                self.observe_many(id, &observations(id)?)?;
             }
             self.remove(id, witness)?;
             if expired {
@@ -220,11 +235,7 @@ impl<'txn> Journal<'txn> {
     ) -> Result<()> {
         // Preserve any not-yet-checkpointed reuse of a previous residency
         // before replacing its witness with the next collection.
-        for (kind, record) in DemandKind::ALL.into_iter().zip(observations) {
-            if let Some(record) = record {
-                self.observe(id, kind, *record)?;
-            }
-        }
+        self.observe_many(id, observations)?;
         if let Some(old) = self.get(id)? {
             self.remove(id, old)?;
         }
@@ -263,9 +274,6 @@ impl<'txn> Journal<'txn> {
                 successful: false,
             },
         )?;
-        if self.report.retained_witnesses > MAX_WITNESSES {
-            self.prune(now)?;
-        }
         Ok(())
     }
 
@@ -273,28 +281,53 @@ impl<'txn> Journal<'txn> {
     pub(super) fn admit(&mut self, id: ContentId, logical: u64, now: u64) -> Result<()> {
         self.report.admissions = self.report.admissions.saturating_add(1);
         self.dirty = true;
-        if let Some(mut witness) = self.get(id)? {
-            if witness.covers(now) && witness.admitted_at.is_none() {
-                witness.admitted_at = Some(now);
-                witness.logical = logical;
-                self.report.readmitted_blobs = self.report.readmitted_blobs.saturating_add(1);
-                self.report.readmitted_logical_bytes =
-                    self.report.readmitted_logical_bytes.saturating_add(logical);
-                self.report.readmitted_prior_allocated_bytes = self
+        if let Some(mut witness) = self.get(id)?
+            && witness.covers(now)
+            && witness.admitted_at.is_none()
+        {
+            witness.admitted_at = Some(now);
+            witness.logical = logical;
+            self.report.readmitted_blobs = self.report.readmitted_blobs.saturating_add(1);
+            self.report.readmitted_logical_bytes =
+                self.report.readmitted_logical_bytes.saturating_add(logical);
+            self.report.readmitted_prior_allocated_bytes = self
+                .report
+                .readmitted_prior_allocated_bytes
+                .saturating_add(witness.prior_allocated.unwrap_or(0));
+            if witness.prior_allocated.is_none() {
+                self.report.readmitted_unknown_prior_allocation = self
                     .report
-                    .readmitted_prior_allocated_bytes
-                    .saturating_add(witness.prior_allocated.unwrap_or(0));
-                if witness.prior_allocated.is_none() {
-                    self.report.readmitted_unknown_prior_allocation = self
-                        .report
-                        .readmitted_unknown_prior_allocation
-                        .saturating_add(1);
-                }
-                return self.put(id, witness);
+                    .readmitted_unknown_prior_allocation
+                    .saturating_add(1);
             }
+            return self.put(id, witness);
         }
         self.report.admissions_without_witness =
             self.report.admissions_without_witness.saturating_add(1);
+        Ok(())
+    }
+
+    pub(super) fn prune_capacity(
+        &mut self,
+        now: u64,
+        observations: impl FnMut(ContentId) -> Result<[Option<UsageRecord>; 2]>,
+    ) -> Result<()> {
+        if self.report.retained_witnesses > MAX_WITNESSES {
+            self.prune(now, observations)?;
+        }
+        Ok(())
+    }
+
+    fn observe_many(
+        &mut self,
+        id: ContentId,
+        observations: &[Option<UsageRecord>; 2],
+    ) -> Result<()> {
+        for (kind, record) in DemandKind::ALL.into_iter().zip(observations) {
+            if let Some(record) = record {
+                self.observe(id, kind, *record)?;
+            }
+        }
         Ok(())
     }
 
@@ -378,6 +411,46 @@ impl<'txn> Journal<'txn> {
     }
 }
 
+// Recovery has durably removed pending files before retiring their ledger.
+// Older indexes may lack per-inode charges: keep that uncertainty explicit.
+pub(super) fn recover_pending(
+    read: &redb::ReadTransaction,
+    write: &WriteTransaction,
+    allocations: &super::allocation::Ledger<'_>,
+    generation: u64,
+) -> Result<()> {
+    let pending = read.open_table(super::PENDING_DELETIONS)?;
+    let input = read.open_table(DemandKind::Input.table())?;
+    let delivery = read.open_table(DemandKind::Delivery.table())?;
+    let mut journal = Journal::open(write)?;
+    let now = super::space::now_ms();
+    for entry in pending.iter()? {
+        let (id, _) = entry?;
+        let id = ContentId(*id.value());
+        let observations = [
+            input
+                .get(&id.0)?
+                .map(|value| super::decode_demand(value.value()))
+                .transpose()?,
+            delivery
+                .get(&id.0)?
+                .map(|value| super::decode_demand(value.value()))
+                .transpose()?,
+        ];
+        journal.collect(
+            id,
+            allocations.allocation_if_present(id)?,
+            &observations,
+            generation,
+            now,
+            true,
+        )?;
+        journal.prune_capacity(now, |_| Ok([None, None]))?;
+    }
+    journal.prune(now, |_| Ok([None, None]))?;
+    journal.finish()
+}
+
 pub(super) fn snapshot(db: &redb::Database) -> Result<EvictionRegret> {
     let read = db.begin_read()?;
     let totals = read.open_table(TOTALS)?;
@@ -425,7 +498,7 @@ mod tests {
             for (id, time) in [(first, 100), (second, 101), (third, 102)] {
                 journal.collect(id, Some(4096), &[None, None], 1, time, false)?;
             }
-            journal.prune_to(103, 2)?;
+            journal.prune_to(103, 2, |_| Ok([None, None]))?;
             journal.admit(first, 7, 103)?;
             journal.admit(unknown, 7, 103)?;
             journal.admit(second, 7, 103)?;
@@ -444,7 +517,7 @@ mod tests {
         let write = db.begin_write()?;
         {
             let mut journal = Journal::open(&write)?;
-            journal.prune(103 + WINDOW_MS)?;
+            journal.prune(103 + WINDOW_MS, |_| Ok([None, None]))?;
             journal.admit(third, 7, 103 + WINDOW_MS)?;
             journal.finish()?;
         }
@@ -455,6 +528,52 @@ mod tests {
         assert_eq!(expired.witness_payload_bytes, 0);
         assert_eq!(expired.readmitted_blobs, 1);
         assert_eq!(expired.admissions_without_witness, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_preserves_buffered_in_window_reuse() -> Result<()> {
+        for expiry in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let db = redb::Database::create(directory.path().join("regret.redb"))?;
+            let id = ContentId::of(b"reused before pruning");
+            let write = db.begin_write()?;
+            initialize(&write, 100)?;
+            {
+                let mut journal = Journal::open(&write)?;
+                journal.collect(id, Some(4096), &[None, None], 1, 100, false)?;
+                journal.admit(id, 17, 101)?;
+                journal.finish()?;
+            }
+            write.commit()?;
+
+            // The first input and successful execution are in-window.
+            // A later input touch after expiry must not hide that reuse.
+            let mut input = UsageRecord::default();
+            input.first_observed_at_ms = Some(102);
+            input.successful_at_ms = Some(103);
+            input.last_used_ms = if expiry { 100 + WINDOW_MS } else { 104 };
+            let now = input.last_used_ms;
+            let write = db.begin_write()?;
+            {
+                let mut journal = Journal::open(&write)?;
+                journal.prune_to(now, if expiry { MAX_WITNESSES } else { 0 }, |candidate| {
+                    ensure!(candidate == id, "unexpected pruning candidate");
+                    Ok([Some(input), None])
+                })?;
+                journal.finish()?;
+            }
+            write.commit()?;
+            let report = snapshot(&db)?;
+            assert_eq!(report.retained_witnesses, 0);
+            assert_eq!(report.witness_payload_bytes, 0);
+            assert_eq!(report.readmitted_input_blobs, 1);
+            assert_eq!(report.readmitted_successful_execution_blobs, 1);
+            assert_eq!(report.readmitted_successful_execution_logical_bytes, 17);
+            assert_eq!(report.readmitted_observed_blobs, 1);
+            assert_eq!(report.expired_witnesses, u64::from(expiry));
+            assert_eq!(report.capacity_discarded_witnesses, u64::from(!expiry));
+        }
         Ok(())
     }
 

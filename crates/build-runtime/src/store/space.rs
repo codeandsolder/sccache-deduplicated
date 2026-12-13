@@ -280,9 +280,8 @@ pub struct SpaceReport {
     pub collected_logical_bytes: u64,
     pub collected_allocated_bytes: u64,
     pub collected_demand_allocated_bytes: ReclamationDemand,
-    /// Durable cumulative witness counters; not a free-space measurement.
-    pub eviction_regret: super::EvictionRegret,
-    pub eviction_regret_changed: bool,
+    /// Changed durable cumulative witness counters, not a free-space measurement.
+    pub eviction_regret: Option<super::EvictionRegret>,
     pub collection_failures: u64,
     /// Both physical free space and resident-budget admission are satisfied.
     pub minimum_satisfied: bool,
@@ -610,15 +609,17 @@ impl NativeStore {
                 self.compact_retention(policy.max_evictions_per_pass)
             })?;
         }
-        report.eviction_regret = self.eviction_regret()?;
+        let regret = self.eviction_regret()?;
         {
             let mut state = self
                 .inner
                 .space
                 .lock()
                 .map_err(|_| anyhow!("native space lock poisoned"))?;
-            report.eviction_regret_changed = state.last_regret != Some(report.eviction_regret);
-            state.last_regret = Some(report.eviction_regret);
+            if state.last_regret != Some(regret) {
+                report.eviction_regret = Some(regret);
+                state.last_regret = Some(regret);
+            }
         }
         report.timing.total = started.elapsed();
         Ok(Some(report))
@@ -717,8 +718,7 @@ impl NativeStore {
             collected_logical_bytes: collected.logical_bytes,
             collected_allocated_bytes: collected.allocated_bytes,
             collected_demand_allocated_bytes: collected.demand_allocated_bytes,
-            eviction_regret: super::EvictionRegret::default(),
-            eviction_regret_changed: false,
+            eviction_regret: None,
             collection_failures: u64::try_from(collected.failed.len())?,
             minimum_satisfied: net_available >= policy.min_available_bytes
                 && projected_resident <= policy.resident_limit(),

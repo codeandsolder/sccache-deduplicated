@@ -3379,9 +3379,20 @@ fn demand_cohort_tracks_epoch_activation_and_re_admission() -> Result<()> {
     assert_eq!(admitted.retained_at_epoch.objects, 0);
     assert_eq!(admitted.input_demand.in_epoch.objects, 0);
     assert_eq!(admitted.delivery_demand.in_epoch.objects, 0);
+    assert_readmitted_generation_demand(&store, id, gc.allocated_bytes)?;
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn assert_readmitted_generation_demand(
+    store: &NativeStore,
+    id: crate::TreeId,
+    allocated: u64,
+) -> Result<()> {
     let regret = store.eviction_regret()?;
     assert_eq!(regret.readmitted_blobs, 1);
-    assert_eq!(regret.readmitted_prior_allocated_bytes, gc.allocated_bytes);
+    assert_eq!(regret.readmitted_prior_allocated_bytes, allocated);
     assert_eq!(regret.readmitted_input_blobs, 0);
     assert_eq!(regret.readmitted_successful_execution_blobs, 0);
     let lease = store.lookup_tree(id)?.context("missing readmitted tree")?;

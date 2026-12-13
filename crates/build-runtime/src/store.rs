@@ -1636,38 +1636,7 @@ impl Inner {
             let blobs = read.open_table(BLOBS)?;
             let layouts = read.open_table(BLOB_LAYOUTS)?;
             let mut allocations = allocation::Ledger::open(&write)?;
-            // Recovery has durably removed pending files before retiring their ledger.
-            // Older indexes may not have per-inode charges: keep that uncertainty explicit.
-            {
-                let pending = read.open_table(PENDING_DELETIONS)?;
-                let input = read.open_table(space::DemandKind::Input.table())?;
-                let delivery = read.open_table(space::DemandKind::Delivery.table())?;
-                let mut regret = regret::Journal::open(&write)?;
-                let now = space::now_ms();
-                for entry in pending.iter()? {
-                    let (id, _) = entry?;
-                    let id = ContentId(*id.value());
-                    regret.collect(
-                        id,
-                        allocations.allocation_if_present(id)?,
-                        &[
-                            input
-                                .get(&id.0)?
-                                .map(|value| decode_demand(value.value()))
-                                .transpose()?,
-                            delivery
-                                .get(&id.0)?
-                                .map(|value| decode_demand(value.value()))
-                                .transpose()?,
-                        ],
-                        self.demand_generation,
-                        now,
-                        true,
-                    )?;
-                }
-                regret.prune(now)?;
-                regret.finish()?;
-            }
+            regret::recover_pending(&read, &write, &allocations, self.demand_generation)?;
             allocations.reset()?;
             for entry in blobs.iter()? {
                 let (id, _) = entry?;
@@ -2439,17 +2408,7 @@ impl NativeStore {
                 missing: Vec::new(),
             });
         }
-        // Live references can be pinned under the same lock used by GC's
-        // candidate selection. Only pending-only references require exclusion
-        // of a collector that may already have selected their files.
-        let live = self.reserve_indexed_blobs(blobs, false)?;
-        let mut reservation = if let Some(reservation) = live {
-            reservation
-        } else {
-            let _mutation = self.inner.lock_mutations()?;
-            self.reserve_indexed_blobs(blobs, true)?
-                .context("pending reservation unexpectedly declined")?
-        };
+        let mut reservation = self.pin_indexed_blobs(blobs)?;
         #[cfg(test)]
         self.inner.reservation_observation.pause()?;
         let read = self.inner.db.begin_read()?;
@@ -2507,6 +2466,20 @@ impl NativeStore {
             Ok(reservation)
         })
         .await?
+    }
+
+    fn pin_indexed_blobs(&self, blobs: &BTreeMap<ContentId, u64>) -> Result<UploadReservation> {
+        // Live references can be pinned under the same lock used by GC's
+        // candidate selection. Only pending-only references require exclusion
+        // of a collector that may already have selected their files.
+        let live = self.reserve_indexed_blobs(blobs, false)?;
+        if let Some(reservation) = live {
+            Ok(reservation)
+        } else {
+            let _mutation = self.inner.lock_mutations()?;
+            self.reserve_indexed_blobs(blobs, true)?
+                .context("pending reservation unexpectedly declined")
+        }
     }
 
     fn reserve_indexed_blobs(
@@ -3454,6 +3427,9 @@ impl NativeStore {
                         now,
                         false,
                     )?;
+                    regret.prune_capacity(now, |id| {
+                        Ok(self.inner.lock_pins()?.demand_observations(id))
+                    })?;
                     report.allocated_bytes = report
                         .allocated_bytes
                         .checked_add(allocated)
@@ -3469,7 +3445,9 @@ impl NativeStore {
                     delivery.remove(&id.0)?;
                     birth.remove(&id.0)?;
                 }
-                regret.prune(now)?;
+                regret.prune(now, |id| {
+                    Ok(self.inner.lock_pins()?.demand_observations(id))
+                })?;
                 regret.finish()?;
                 let queued = accounting
                     .get(PENDING_BYTES)?
@@ -3510,7 +3488,9 @@ impl NativeStore {
             let write = self.inner.db.begin_write()?;
             {
                 let mut regret = regret::Journal::open(&write)?;
-                regret.prune(space::now_ms())?;
+                regret.prune(space::now_ms(), |id| {
+                    Ok(self.inner.lock_pins()?.demand_observations(id))
+                })?;
                 regret.finish()?;
             }
             write.commit()?;
