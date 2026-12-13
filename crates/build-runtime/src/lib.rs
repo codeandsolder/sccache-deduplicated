@@ -244,9 +244,10 @@ pub use store::{
     BlobAcquisition, CacheAnalyticsSampler, CacheStats, ComponentAudit, Eviction,
     EvictionObservation, EvictionTarget, GarbageCollected, LeasedContent, NativeIndexAudit,
     NativeStore, PackageArchiveLease, PackageDecoder, PackageImport, PackageImportLimits,
-    PackagePolicy, PackagePreparation, PackageSlot, PhysicalStager, Published, ReclamationPlan,
-    ResultCatalog, ResultLease, ResultReceipt, SchemaInventory, SpaceReport, SpaceStatus,
-    StageBudget, StageSpaceExhausted, StageSpaceTooLarge, StagedBlob, TreeLease, UploadReservation,
+    PackagePolicy, PackagePreparation, PackageSlot, PhysicalStager, Published, ReclamationDemand,
+    ReclamationPlan, ReclamationPreview, ResultCatalog, ResultLease, ResultReceipt,
+    SchemaInventory, SpaceMaintenanceTiming, SpaceReport, SpaceStatus, StageBudget,
+    StageSpaceExhausted, StageSpaceTooLarge, StagedBlob, TreeLease, UploadReservation,
     VerifiedPackage, decode_package_process,
 };
 

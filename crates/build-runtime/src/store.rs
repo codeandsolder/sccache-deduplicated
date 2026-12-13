@@ -62,6 +62,8 @@ const USAGE: TableDefinition<'static, &[u8; 33], &[u8]> = TableDefinition::new("
 // the result namespace. Its rows disappear only when content is collected.
 const BLOB_DEMAND: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("blob_demand_v1");
+const BLOB_DELIVERY: TableDefinition<'static, &[u8; 32], &[u8]> =
+    TableDefinition::new("blob_delivery_v1");
 // Missing entries belong to content already present when tracking was installed.
 const BLOB_BIRTH: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::new("blob_birth_v1");
 const BLOB_LAYOUTS: TableDefinition<'static, &[u8; 32], u8> =
@@ -775,11 +777,16 @@ fn persist_usage(db: &Database, records: &[(space::UsageRoot, space::UsageRecord
     let write = db.begin_write()?;
     {
         let mut usage = write.open_table(USAGE)?;
-        let mut demand = write.open_table(BLOB_DEMAND)?;
+        let mut input = write.open_table(BLOB_DEMAND)?;
+        let mut delivery = write.open_table(BLOB_DELIVERY)?;
         for (root, record) in records {
-            if let space::UsageRoot::Blob(id) = root {
+            if let space::UsageRoot::Blob(id, kind) = root {
                 let bytes = encoding().encode(&(record, record.demand_generation))?;
-                demand.insert(&id.0, bytes.as_slice())?;
+                let table = match kind {
+                    space::DemandKind::Input => &mut input,
+                    space::DemandKind::Delivery => &mut delivery,
+                };
+                table.insert(&id.0, bytes.as_slice())?;
             } else {
                 let bytes = encoding().encode(record)?;
                 usage.insert(&root.key(), bytes.as_slice())?;
@@ -867,6 +874,8 @@ struct Inner {
     // inversion with transactional publication and eviction.
     space_released: space::SpaceReleases,
     result_history_limit: AtomicU64,
+    #[cfg(test)]
+    reservation_observation: reservation_observation::Observation,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1288,6 +1297,8 @@ impl Inner {
         id: ContentId,
         size: u64,
     ) -> Result<bool> {
+        #[cfg(test)]
+        self.reservation_observation.probe();
         Ok(self.open_checked_reader(layouts, id, size)?.is_some())
     }
 
@@ -1639,7 +1650,9 @@ impl Inner {
             }
             // Pending GC and interrupted older recovery have no surviving
             // leases. Retire demand and admission history with the content.
-            prune_blob_observations(&write, &blobs, BLOB_DEMAND)?;
+            for kind in space::DemandKind::ALL {
+                prune_blob_observations(&write, &blobs, kind.table())?;
+            }
             prune_blob_observations(&write, &blobs, BLOB_BIRTH)?;
             let mut pending = write.open_table(PENDING_DELETIONS)?;
             pending.retain(|_, _| false)?;
@@ -1649,6 +1662,35 @@ impl Inner {
         write.commit()?;
         Ok(())
     }
+}
+
+// Read the same durable observations for worker recovery and offline audit.
+// The live store always requires every current table; the audit explicitly
+// enumerates the tables present in its snapshot.
+fn read_usage_records(
+    read: &ReadTransaction,
+    kinds: &[space::DemandKind],
+) -> Result<BTreeMap<space::UsageRoot, space::UsageRecord>> {
+    let mut usage = BTreeMap::new();
+    for entry in read.open_table(USAGE)?.iter()? {
+        let (key, value) = entry?;
+        let root = space::UsageRoot::from_key(*key.value())?;
+        let record: space::UsageRecord = encoding().decode(value.value())?;
+        usage.insert(root, record);
+    }
+    let live = read.open_table(BLOBS)?;
+    for &kind in kinds {
+        for entry in read.open_table(kind.table())?.iter()? {
+            let (id, value) = entry?;
+            if live.get(id.value())?.is_some() {
+                let (mut record, generation): (space::UsageRecord, u64) =
+                    encoding().decode(value.value())?;
+                record.demand_generation = generation;
+                usage.insert(space::UsageRoot::Blob(ContentId(*id.value()), kind), record);
+            }
+        }
+    }
+    Ok(usage)
 }
 
 fn prune_blob_observations<V: redb::Value + 'static>(
@@ -1816,28 +1858,11 @@ impl NativeStore {
     }
 
     fn load_usage(db: &Database) -> Result<Pins> {
-        let mut pins = Pins::default();
         let read = db.begin_read()?;
-        for entry in read.open_table(USAGE)?.iter()? {
-            let (key, value) = entry?;
-            let root = space::UsageRoot::from_key(*key.value())?;
-            let record: space::UsageRecord = encoding().decode(value.value())?;
-            pins.usage.insert(root, record);
-        }
-        // Exclusive startup recovery collects all pending-only content.
-        // Do not load its demand records into the live in-memory index.
-        let live = read.open_table(BLOBS)?;
-        for entry in read.open_table(BLOB_DEMAND)?.iter()? {
-            let (id, value) = entry?;
-            if live.get(id.value())?.is_some() {
-                let (mut record, generation): (space::UsageRecord, u64) =
-                    encoding().decode(value.value())?;
-                record.demand_generation = generation;
-                pins.usage
-                    .insert(space::UsageRoot::Blob(ContentId(*id.value())), record);
-            }
-        }
-        Ok(pins)
+        Ok(Pins {
+            usage: read_usage_records(&read, &space::DemandKind::ALL)?,
+            ..Pins::default()
+        })
     }
 
     fn owned_directory(path: &Path) -> Result<PathBuf> {
@@ -1936,7 +1961,9 @@ impl NativeStore {
         // result reuse. Discard only those advisory counters, never payloads.
         write.delete_table(TableDefinition::<&[u8; 33], &[u8]>::new("usage_v1"))?;
         write.open_table(USAGE)?;
-        write.open_table(BLOB_DEMAND)?;
+        for kind in space::DemandKind::ALL {
+            write.open_table(kind.table())?;
+        }
         write.open_table(BLOB_BIRTH)?;
         write.open_table(BLOB_LAYOUTS)?;
         write.open_table(integrity::ATTESTATIONS)?;
@@ -2135,6 +2162,8 @@ impl NativeStore {
             incremental_retirement_pending,
             space_released: space::SpaceReleases::default(),
             result_history_limit: AtomicU64::new(result_history_limit),
+            #[cfg(test)]
+            reservation_observation: reservation_observation::Observation::default(),
         });
         inner.initialize_physical_paths()?;
         inner.recover_orphans()?;
@@ -2353,6 +2382,8 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for inconsistent lengths or storage failure.
     pub fn reserve_blobs(&self, blobs: &BTreeMap<ContentId, u64>) -> Result<UploadReservation> {
+        #[cfg(test)]
+        self.inner.reservation_observation.call();
         if blobs.is_empty() {
             return Ok(UploadReservation {
                 inner: Arc::clone(&self.inner),
@@ -2371,6 +2402,8 @@ impl NativeStore {
             self.reserve_indexed_blobs(blobs, true)?
                 .context("pending reservation unexpectedly declined")?
         };
+        #[cfg(test)]
+        self.inner.reservation_observation.pause()?;
         let read = self.inner.db.begin_read()?;
         let layouts = read.open_table(BLOB_LAYOUTS)?;
         let mut unavailable = Vec::new();
@@ -2458,6 +2491,8 @@ impl NativeStore {
             }
         }
         pins.reserve_content(reserved.iter())?;
+        #[cfg(test)]
+        self.inner.reservation_observation.pins(reserved.len());
         drop(pins);
         Ok(Some(UploadReservation {
             inner: Arc::clone(&self.inner),
@@ -3339,6 +3374,7 @@ impl NativeStore {
                 let mut layouts = write.open_table(BLOB_LAYOUTS)?;
                 let mut attestations = write.open_table(integrity::ATTESTATIONS)?;
                 let mut demand = write.open_table(BLOB_DEMAND)?;
+                let mut delivery = write.open_table(BLOB_DELIVERY)?;
                 let mut birth = write.open_table(BLOB_BIRTH)?;
                 let mut accounting = write.open_table(ACCOUNTING)?;
                 let mut allocations = allocation::Ledger::open(&write)?;
@@ -3355,6 +3391,7 @@ impl NativeStore {
                     );
                     attestations.remove(&id.0)?;
                     demand.remove(&id.0)?;
+                    delivery.remove(&id.0)?;
                     birth.remove(&id.0)?;
                 }
                 let queued = accounting
@@ -3372,7 +3409,9 @@ impl NativeStore {
             {
                 let mut pins = self.inner.lock_pins()?;
                 for id in &completed {
-                    pins.forget_usage(space::UsageRoot::Blob(*id));
+                    for kind in space::DemandKind::ALL {
+                        pins.forget_usage(space::UsageRoot::Blob(*id, kind));
+                    }
                 }
             }
             self.inner.remove_allocations(&completed);
@@ -3455,24 +3494,6 @@ impl ContentAdmission<'_> {
 }
 
 impl UploadReservation {
-    // A group already holds these immutable blobs. Release redundant pins
-    // without sorting or traversing its entire accumulated closure.
-    pub(crate) fn discard_covered_pins(
-        &mut self,
-        covered: &BTreeMap<ContentId, u64>,
-    ) -> Result<()> {
-        let mut pins = self.inner.lock_pins()?;
-        self.reserved.retain(|id| {
-            if covered.contains_key(id) {
-                release_pin(&mut pins.blobs, id);
-                false
-            } else {
-                true
-            }
-        });
-        Ok(())
-    }
-
     // Retention charges count only the distinct IDs this reservation still
     // owns. Vec::retain alone preserves the old allocation.
     pub(crate) fn compact_owner_pins(&mut self) -> Result<()> {
@@ -3678,12 +3699,13 @@ mod space;
 use crate::SpacePolicy;
 pub use space::StagingReservation;
 pub use space::{
-    CacheAnalyticsSampler, EvictionObservation, EvictionTarget, ReclamationPlan, SpaceReport,
-    SpaceStatus, StageBudget, StageSpaceExhausted, StageSpaceTooLarge,
+    CacheAnalyticsSampler, EvictionObservation, EvictionTarget, ReclamationDemand, ReclamationPlan,
+    SpaceMaintenanceTiming, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
+    StageSpaceTooLarge,
 };
 mod audit;
 mod seed;
-pub use audit::{ComponentAudit, NativeIndexAudit, SchemaInventory};
+pub use audit::{ComponentAudit, NativeIndexAudit, ReclamationPreview, SchemaInventory};
 mod packages;
 pub use packages::{
     PackageArchiveLease, PackageDecoder, PackageImportLimits, PackagePolicy, PackageSlot,
@@ -3695,5 +3717,7 @@ mod trees;
 pub use trees::MountedTree;
 pub use trees::{BlobAcquisition, TreeLease, TreePin};
 
+#[cfg(test)]
+pub mod reservation_observation;
 #[cfg(test)]
 mod tests;

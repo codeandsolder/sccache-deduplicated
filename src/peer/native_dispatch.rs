@@ -525,7 +525,7 @@ fn spawn_maintenance(
             tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
-                () = shared.worker.wait_for_local_maintenance(previous) => {}
+                () = shared.worker.wait_for_local_maintenance(previous.as_ref()) => {}
             }
             previous =
                 match tokio::task::spawn_blocking(move || shared.worker.maintain_local_store())
