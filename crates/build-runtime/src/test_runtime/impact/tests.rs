@@ -218,6 +218,33 @@ fn selects_covered_function_but_never_turns_a_prediction_into_a_cache_hit() -> R
 }
 
 #[test]
+fn body_edits_require_coverage_of_both_neighboring_lines() {
+    // Includes nested/overlapping ranges using the index's prefix maximum end.
+    let extents = [1..=4, 3..=4, 6..=10];
+    for (change, contained, interior) in [
+        (1..=1, true, false),
+        (2..=3, true, true),
+        (3..=4, true, false),
+        (4..=6, false, false),
+        (6..=9, true, false),
+        (7..=9, true, true),
+        (0..=0, false, false),
+        (u64::MAX..=u64::MAX, false, false),
+    ] {
+        assert_eq!(
+            super::contains_extent(&extents, &change),
+            contained,
+            "{change:?}"
+        );
+        assert_eq!(
+            super::contains_body_extent(&extents, &change),
+            interior,
+            "{change:?}"
+        );
+    }
+}
+
+#[test]
 fn signature_and_between_function_insertions_are_structural() -> Result<()> {
     let old = tree(CODE)?;
     let old = SourceSnapshot::new(&old)?;

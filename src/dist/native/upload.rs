@@ -331,8 +331,11 @@ async fn send_file(
         .context("native upload length overflow")?;
     let length = BodyLength::new(estimate, framed_deadline.is_some());
     let (header, encoder) = if let Some(deadline) = framed_deadline {
-        let (encoder, wire_header) =
-            super::ingress::WireFrames::new(size, Some(deadline.std_deadline()))?;
+        let (encoder, wire_header) = super::ingress::WireFrames::new(
+            super::ingress::WireSource::File(Arc::clone(&file)),
+            size,
+            Some(deadline.std_deadline()),
+        )?;
         let mut combined = Vec::with_capacity(header.len() + wire_header.len());
         combined.extend_from_slice(&header);
         combined.extend_from_slice(&wire_header);
@@ -359,7 +362,7 @@ async fn send_file(
                     let frame_result = async {
                         if let Some(wire) = encoder.take() {
                             let (frame, width, wire) = wire
-                                .next_frame(Arc::clone(&file), offset, ())
+                                .next_frame(())
                                 .await?
                                 .context("truncated framed CAS source")?;
                             encoder = Some(wire);

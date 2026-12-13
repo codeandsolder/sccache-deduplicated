@@ -340,7 +340,12 @@ async fn abandoned_owned_reply_is_rolled_back_but_accepted_reply_is_not() -> Res
         .server
         .lookup(owner, session)
         .context("receiver session disappeared")?;
-    assert!(receiver.expire_if_idle(Instant::now() + idle_lifetime()));
+    let expires = Instant::now() + idle_lifetime();
+    assert!(receiver.expire_if_idle(expires));
+    // A competing lookup cannot refresh an expired receiver, even with an
+    // earlier timestamp obtained before the expiry lock was acquired.
+    assert!(!receiver.touch(Instant::now()));
+    assert!(receiver.expire_if_idle(Instant::now()));
     drop(receiver);
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), cleanup.recv()).await?,

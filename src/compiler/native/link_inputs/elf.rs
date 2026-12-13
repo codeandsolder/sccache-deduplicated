@@ -144,13 +144,6 @@ pub(super) struct DynamicInfo {
     pub identity: Option<Identity>,
 }
 
-fn paths(bytes: &[u8]) -> Vec<PathBuf> {
-    bytes
-        .split(|byte| *byte == b':')
-        .map(|value| PathBuf::from(OsStr::from_bytes(value)))
-        .collect()
-}
-
 impl DynamicInfo {
     pub(super) fn read(path: &Path) -> Result<Option<Self>> {
         Self::read_opened(sccache_bounded_io::open_regular(path)?)
@@ -191,9 +184,16 @@ impl DynamicInfo {
                         object::elf::DT_SONAME => {
                             result.soname = Some(OsString::from_vec(table.string(entry)?.to_vec()))
                         }
-                        object::elf::DT_RPATH => result.rpath = paths(table.string(entry)?),
+                        object::elf::DT_RPATH => {
+                            result.rpath =
+                                std::env::split_paths(OsStr::from_bytes(table.string(entry)?))
+                                    .collect()
+                        }
                         object::elf::DT_RUNPATH => {
-                            result.runpath = Some(paths(table.string(entry)?))
+                            result.runpath = Some(
+                                std::env::split_paths(OsStr::from_bytes(table.string(entry)?))
+                                    .collect(),
+                            )
                         }
                         _ => {}
                     }

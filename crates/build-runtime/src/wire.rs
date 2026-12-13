@@ -235,26 +235,20 @@ pub(crate) enum OwnerObjectId {
 impl OwnerObject {
     #[cfg(all(unix, feature = "store"))]
     pub(crate) fn verified(&self) -> Result<(OwnerObjectId, BTreeMap<ContentId, u64>)> {
+        use crate::OwnerManifest as _;
         match self {
             Self::Result { id, manifest } => {
-                ensure!(
-                    manifest.id()? == *id,
-                    "owner lease result identity mismatch"
-                );
-                Ok((OwnerObjectId::Result(*id), manifest.blobs()?))
+                let (actual, blobs) = manifest.verified_identity()?;
+                ensure!(actual == *id, "owner lease result identity mismatch");
+                Ok((OwnerObjectId::Result(actual), blobs))
             }
             Self::Tree { id, manifest } => {
-                let (actual, blobs) = manifest.identity_and_blobs()?;
+                let (actual, blobs) = manifest.verified_identity()?;
                 ensure!(actual == *id, "owner lease tree identity mismatch");
-                Ok((OwnerObjectId::Tree(*id), blobs))
+                Ok((OwnerObjectId::Tree(actual), blobs))
             }
             Self::Package(package) => {
-                let identity = package.receipt.source.identity;
-                let (id, blobs) = package.manifest.identity_and_blobs()?;
-                ensure!(
-                    id == package.receipt.tree,
-                    "owner lease package tree mismatch"
-                );
+                let (identity, blobs) = package.verified_identity()?;
                 Ok((OwnerObjectId::Package(identity), blobs))
             }
         }
@@ -1593,6 +1587,86 @@ mod owner_object_tests {
             assert_eq!(PackageSource::from_wire(bytes)?, source);
             bytes[33] = 1;
             assert!(PackageSource::from_wire(bytes).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "store"))]
+    #[test]
+    fn owner_objects_verify_the_exact_manifest_identity_and_references() -> Result<()> {
+        let blob = BlobRef {
+            id: ContentId::of(b"data"),
+            size: 4,
+        };
+        let tree = Arc::new(TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([(
+                crate::TreePath::new(b"file".to_vec())?,
+                crate::TreeEntry::File {
+                    blob,
+                    metadata: TreeMetadata::compiler_file(0o644),
+                },
+            )]),
+        });
+        let result = Arc::new(ResultManifest {
+            outputs: BTreeMap::from([("obj".into(), crate::Artifact::File { blob, mode: None })]),
+            stdout: None,
+            stderr: None,
+        });
+        let tree_id = tree.id()?;
+        let result_id = result.id()?;
+        let package_identity = PackageIdentity {
+            sha256: [1; 32],
+            compression: PackageCompression::Gzip,
+        };
+        let package = RetainedPackage {
+            receipt: PackageReceipt {
+                source: PackageSource {
+                    identity: package_identity,
+                    size: 12,
+                },
+                tree: tree_id,
+            },
+            manifest: tree.as_ref().clone(),
+        };
+        let refs = BTreeMap::from([(blob.id, blob.size)]);
+        let valid = [
+            (
+                OwnerObject::Tree {
+                    id: tree_id,
+                    manifest: Arc::clone(&tree),
+                },
+                OwnerObjectId::Tree(tree_id),
+            ),
+            (
+                OwnerObject::Result {
+                    id: result_id,
+                    manifest: Arc::clone(&result),
+                },
+                OwnerObjectId::Result(result_id),
+            ),
+            (
+                OwnerObject::Package(Arc::new(package.clone())),
+                OwnerObjectId::Package(package_identity),
+            ),
+        ];
+        for (object, identity) in valid {
+            assert_eq!(object.verified()?, (identity, refs.clone()));
+        }
+        let mut wrong_package = package;
+        wrong_package.receipt.tree = TreeId([0; 32]);
+        for object in [
+            OwnerObject::Tree {
+                id: TreeId([0; 32]),
+                manifest: tree,
+            },
+            OwnerObject::Result {
+                id: crate::ResultId([0; 32]),
+                manifest: result,
+            },
+            OwnerObject::Package(Arc::new(wrong_package)),
+        ] {
+            assert!(object.verified().is_err());
         }
         Ok(())
     }

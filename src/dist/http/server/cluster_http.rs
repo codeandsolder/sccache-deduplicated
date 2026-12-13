@@ -17,6 +17,7 @@ use axum::{
     body::{Body, HttpBody as _},
     extract::rejection::PathRejection,
     extract::{Extension, Path, State},
+    handler::Handler,
     response::{IntoResponse, Response},
     routing::{MethodFilter, MethodRouter, on},
 };
@@ -31,7 +32,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::{
     build_runtime::TransferMeter,
     dist::cluster_routes::{Transfer, interface},
-    dist::native::ingress::WireFrames,
+    dist::native::ingress::{WireFrames, WireSource},
     errors::{Context, Result},
 };
 
@@ -90,14 +91,7 @@ impl Request {
         length: u64,
         meter: Option<TransferMeter>,
     ) -> Result<Response> {
-        self.compressed_source_body(
-            CompressedSource::File {
-                file: Arc::new(file),
-                offset: 0,
-            },
-            length,
-            meter,
-        )
+        self.compressed_source_body(WireSource::File(Arc::new(file)), length, meter)
     }
 
     pub(super) fn compressed_logical_body(
@@ -106,18 +100,17 @@ impl Request {
         length: u64,
         meter: Option<TransferMeter>,
     ) -> Result<Response> {
-        self.compressed_source_body(CompressedSource::Logical(reader), length, meter)
+        self.compressed_source_body(WireSource::Logical(reader), length, meter)
     }
 
     fn compressed_source_body(
         &self,
-        source: CompressedSource,
+        source: WireSource,
         length: u64,
         meter: Option<TransferMeter>,
     ) -> Result<Response> {
-        let (encoder, header) = WireFrames::new(length, None)?;
-        let body =
-            compressed_reader_body(source, encoder, header, meter, Arc::clone(&self.admission));
+        let (encoder, header) = WireFrames::new(source, length, None)?;
+        let body = compressed_reader_body(encoder, header, meter, Arc::clone(&self.admission));
         let mut response = (
             [(http::header::CONTENT_TYPE, "application/octet-stream")],
             body,
@@ -401,6 +394,22 @@ impl AdmissionPools {
     }
 }
 
+// Axum's GET routes implicitly admit HEAD. Native operations are admitted
+// only for the method declared by the protocol, including stateful GETs.
+fn explicit_method<S, F, T>(method: MethodFilter, handler: F) -> MethodRouter<Arc<S>>
+where
+    S: Send + Sync + 'static,
+    F: Handler<T, Arc<S>>,
+    T: 'static,
+{
+    let router = on(method, handler);
+    if method == MethodFilter::GET {
+        router.head(|| std::future::ready(StatusCode::NOT_FOUND))
+    } else {
+        router
+    }
+}
+
 pub(super) fn route<S, F>(
     method: MethodFilter,
     class: AdmissionClass,
@@ -412,7 +421,7 @@ where
     F: Fn(&S, &Request) -> Response + Send + Sync + 'static,
 {
     let handler = Arc::new(handler);
-    let router = on(
+    explicit_method(
         method,
         move |State(state): State<Arc<S>>,
               Extension(peer): Extension<AuthenticatedPeer>,
@@ -427,12 +436,7 @@ where
                 .await
             }
         },
-    );
-    if method == MethodFilter::GET {
-        router.head(|| std::future::ready(StatusCode::NOT_FOUND))
-    } else {
-        router
-    }
+    )
 }
 
 /// An admitted operation that can await transport directly. Its task retains
@@ -448,7 +452,7 @@ where
     Fut: Future<Output = Response> + Send + 'static,
 {
     let handler = Arc::new(handler);
-    let router = on(
+    explicit_method(
         method,
         move |State(state): State<Arc<S>>,
               Extension(peer): Extension<AuthenticatedPeer>,
@@ -480,12 +484,7 @@ where
                 track_response(peer, permit, response)
             }
         },
-    );
-    if method == MethodFilter::GET {
-        router.head(|| std::future::ready(StatusCode::NOT_FOUND))
-    } else {
-        router
-    }
+    )
 }
 
 pub(super) fn path_route<S, P, F>(
@@ -500,7 +499,7 @@ where
     F: Fn(&S, &Request, P) -> Response + Send + Sync + 'static,
 {
     let handler = Arc::new(handler);
-    let router = on(
+    explicit_method(
         method,
         move |State(state): State<Arc<S>>,
               Extension(peer): Extension<AuthenticatedPeer>,
@@ -522,12 +521,7 @@ where
                 }
             }
         },
-    );
-    if method == MethodFilter::GET {
-        router.head(|| std::future::ready(StatusCode::NOT_FOUND))
-    } else {
-        router
-    }
+    )
 }
 
 pub(super) fn routes<S: Send + Sync + 'static>(router: Router<Arc<S>>, state: S) -> Router {
@@ -572,62 +566,27 @@ fn reader_body(
     ))
 }
 
-enum CompressedSource {
-    File { file: Arc<File>, offset: u64 },
-    Logical(Box<dyn io::Read + Send>),
-}
-
-impl CompressedSource {
-    async fn next(
-        self,
-        encoder: WireFrames,
-        permit: Arc<OwnedSemaphorePermit>,
-    ) -> Result<Option<(Vec<u8>, Self, WireFrames)>> {
-        match self {
-            Self::File { file, offset } => Ok(encoder
-                .next_frame(Arc::clone(&file), offset, permit)
-                .await?
-                .map(|(frame, width, encoder)| {
-                    (
-                        frame,
-                        Self::File {
-                            file,
-                            offset: offset + width as u64,
-                        },
-                        encoder,
-                    )
-                })),
-            Self::Logical(reader) => Ok(encoder
-                .next_reader_frame(reader, permit)
-                .await?
-                .map(|(frame, reader, encoder)| (frame, Self::Logical(reader), encoder))),
-        }
-    }
-}
-
 /// Emit the final header immediately and drain the bounded shared read-ahead
 /// window in blob order. Slow receivers retain credits, never codec threads.
 fn compressed_reader_body(
-    source: CompressedSource,
     encoder: WireFrames,
     header: [u8; 32],
     meter: Option<TransferMeter>,
     permit: Arc<OwnedSemaphorePermit>,
 ) -> Body {
     Body::from_stream(stream::try_unfold(
-        (source, encoder, meter, permit, Some(header)),
-        |(source, encoder, mut meter, permit, header)| async move {
+        (encoder, meter, permit, Some(header)),
+        |(encoder, mut meter, permit, header)| async move {
             if let Some(header) = header {
                 if let Some(meter) = &mut meter {
                     meter.observe(header.len() as u64);
                 }
                 return Ok(Some((
                     Bytes::copy_from_slice(&header),
-                    (source, encoder, meter, permit, None),
+                    (encoder, meter, permit, None),
                 )));
             }
-            let Some((frame, source, encoder)) = source.next(encoder, Arc::clone(&permit)).await?
-            else {
+            let Some((frame, _, encoder)) = encoder.next_frame(Arc::clone(&permit)).await? else {
                 if let Some(meter) = &mut meter {
                     meter.eof();
                 }
@@ -636,10 +595,7 @@ fn compressed_reader_body(
             if let Some(meter) = &mut meter {
                 meter.observe(frame.len() as u64);
             }
-            Ok::<_, anyhow::Error>(Some((
-                Bytes::from(frame),
-                (source, encoder, meter, permit, None),
-            )))
+            Ok::<_, anyhow::Error>(Some((Bytes::from(frame), (encoder, meter, permit, None))))
         },
     ))
 }
@@ -1179,6 +1135,54 @@ mod revocation_tests {
 mod streaming_tests {
     use super::*;
     use std::io::Write;
+
+    #[tokio::test]
+    async fn all_native_get_route_kinds_reject_implicit_head() -> Result<()> {
+        use tower::ServiceExt as _;
+        let router = routes(
+            Router::new()
+                .route(
+                    "/sync",
+                    route(
+                        MethodFilter::GET,
+                        AdmissionClass::Control,
+                        |(): &()| None,
+                        |(), _| StatusCode::OK.into_response(),
+                    ),
+                )
+                .route(
+                    "/async",
+                    async_route(MethodFilter::GET, AdmissionClass::Watch, |_: Arc<()>, _| {
+                        std::future::ready(StatusCode::OK.into_response())
+                    }),
+                )
+                .route(
+                    "/path/{key}",
+                    path_route(
+                        MethodFilter::GET,
+                        |_: &String| AdmissionClass::Control,
+                        |(): &(), _| None,
+                        |(), _, _| StatusCode::OK.into_response(),
+                    ),
+                ),
+            (),
+        );
+        // HEAD must be rejected before authenticated extensions, admission,
+        // path handling or application code is required.
+        for uri in ["/sync", "/async", "/path/key"] {
+            let response = router
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(http::Method::HEAD)
+                        .uri(uri)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn unfinished_request_body_releases_reader_at_idle_deadline() -> Result<()> {
