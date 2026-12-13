@@ -272,6 +272,10 @@ where
 }
 
 impl TestService {
+    fn poll_initial_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputPoll> {
+        run(self.sessions.poll_input(InputWatch::new(ticket), sender))
+    }
+
     fn open_tree(&self, id: TreeId, reader: Publisher, action: Ticket) -> Result<TreeRead> {
         let ticket =
             self.reserve_tree_delivery(action, reader, TreeDeliveryTarget::Required(id))?;
@@ -3062,13 +3066,11 @@ fn verify_worker_tree_fetch(
             .is_err()
     );
     assert_eq!(
-        run(service.poll_input(InputWatch::new(ticket), sender))?,
+        service.poll_initial_input(ticket, sender)?,
         InputPoll::Waiting
     );
     service.request_inputs(read.ticket, worker, vec![blob])?;
-    let InputPoll::Demand { input, offer } =
-        run(service.poll_input(InputWatch::new(ticket), sender))?
-    else {
+    let InputPoll::Demand { input, offer } = service.poll_initial_input(ticket, sender)? else {
         bail!("missing routed input offer");
     };
     assert_eq!(input, InputDemand { tree: id, blob });
@@ -3083,7 +3085,7 @@ fn verify_worker_tree_fetch(
     assert_eq!(service.worker.evict_tree(retention)?, Eviction::Pinned);
     service.input_received(read.ticket, worker, blob)?;
     assert_eq!(
-        run(service.poll_input(InputWatch::new(ticket), sender))?,
+        service.poll_initial_input(ticket, sender)?,
         InputPoll::Waiting
     );
     service.close(read.ticket, worker)?;
@@ -3501,7 +3503,7 @@ fn replace_expired_origin_offer(
     let InputPoll::Demand {
         input: replacement_demand,
         offer: replacement,
-    } = run(service.poll_input(InputWatch::new(ticket), sender))?
+    } = service.poll_initial_input(ticket, sender)?
     else {
         bail!("missing replacement offer")
     };
@@ -3575,16 +3577,12 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     assert!(service.request_inputs(ta, worker_b, vec![blob]).is_err());
     service.request_inputs(ta, worker_a, vec![blob])?;
     service.request_inputs(tb, worker_b, vec![blob])?;
-    let InputPoll::Demand { input, offer } = run(service.poll_input(InputWatch::new(a), sender_a))?
-    else {
+    let InputPoll::Demand { input, offer } = service.poll_initial_input(a, sender_a)? else {
         bail!("missing first offer")
     };
     assert_eq!(input, InputDemand { tree: id, blob });
-    assert_eq!(
-        run(service.poll_input(InputWatch::new(b), sender_b))?,
-        InputPoll::Waiting
-    );
-    assert!(run(service.poll_input(InputWatch::new(a), sender_b)).is_err());
+    assert_eq!(service.poll_initial_input(b, sender_b)?, InputPoll::Waiting);
+    assert!(service.poll_initial_input(a, sender_b).is_err());
     assert!(run(service.complete_input(a, sender_a, input, Ticket([0; 32]))).is_err());
     assert!(run(service.renew_input(a, sender_a, input, offer.ticket))?.valid_for > Duration::ZERO);
     assert!(upload_encoded(&service.ingress, offer.ticket, sender_b, blob, bytes).is_err());
@@ -3606,9 +3604,7 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     };
     let offer = replace_expired_origin_offer(&service, b, sender_b, input, &offer, bytes)?;
     upload_encoded(&service.ingress, offer.ticket, sender_b, blob, bytes)?;
-    let InputPoll::Demand { offer: replay, .. } =
-        run(service.poll_input(InputWatch::new(b), sender_b))?
-    else {
+    let InputPoll::Demand { offer: replay, .. } = service.poll_initial_input(b, sender_b)? else {
         bail!("missing replay")
     };
     assert_eq!(replay.ticket, offer.ticket);
@@ -3622,10 +3618,7 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     assert_eq!(service.worker.evict_tree(id)?, Eviction::Pinned);
     service.input_received(tb, worker_b, blob)?;
     service.input_received(ta, worker_a, blob)?;
-    assert_eq!(
-        run(service.poll_input(InputWatch::new(b), sender_b))?,
-        InputPoll::Waiting
-    );
+    assert_eq!(service.poll_initial_input(b, sender_b)?, InputPoll::Waiting);
     drop(lease);
     service.close(ta, worker_a)?;
     service.close(tb, worker_b)?;
@@ -3868,7 +3861,7 @@ fn backfill_alternate_sources_cancellation_and_receivers_are_independent() -> Re
     let (input, original) = a.wait(&service)?;
     assert_eq!(input.tree, first_id);
     assert_eq!(
-        run(service.poll_input(InputWatch::new(b.ticket), b.sender))?,
+        service.poll_initial_input(b.ticket, b.sender)?,
         InputPoll::Waiting
     );
     let (other_input, other_offer) = c.wait(&service)?;
@@ -3943,9 +3936,7 @@ impl BackfillOrigin {
         &self,
         service: &TestService,
     ) -> Result<(InputDemand, Box<crate::wire::RoutedTreeOffer>)> {
-        require_input_offer(run(
-            service.poll_input(InputWatch::new(self.ticket), self.sender)
-        )?)
+        require_input_offer(service.poll_initial_input(self.ticket, self.sender)?)
     }
 
     fn finish(&self, service: &TestService) -> Result<()> {
@@ -4129,7 +4120,7 @@ fn backfill_receipt_before_claim_suppresses_other_origin() -> Result<()> {
     service.input_received(first.read, first.worker, blob)?;
     for origin in [first, second] {
         assert_eq!(
-            run(service.poll_input(InputWatch::new(origin.ticket), origin.sender))?,
+            service.poll_initial_input(origin.ticket, origin.sender)?,
             InputPoll::Waiting
         );
         service.input_received(origin.read, origin.worker, blob)?;
@@ -4657,9 +4648,7 @@ fn stage_saturated_input(
     assert!(service.worker.open_available_physical(blob)?.is_none());
     service.request_inputs(read.ticket, worker, vec![blob])?;
     let origin = test_peer(3);
-    let InputPoll::Demand { input, offer } =
-        run(service.poll_input(InputWatch::new(action), origin))?
-    else {
+    let InputPoll::Demand { input, offer } = service.poll_initial_input(action, origin)? else {
         bail!("cold input never requested")
     };
     assert_eq!(input, InputDemand { tree, blob });
