@@ -6097,19 +6097,37 @@ pub fn value() -> u32 { 42 }
         .into_iter()
         .map(OsString::from)
         .collect::<Vec<_>>();
-        let source = if let Some(call) = macro_call {
-            args.extend(["--extern", "probe=libprobe.so"].map(OsString::from));
-            format!("pub fn value() -> u64 {{ probe::{call}!() }}")
-        } else {
-            "pub fn value() -> u64 { 42 }".into()
-        };
-        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let source = macro_call.map_or_else(
+            || "pub fn value() -> u64 { 42 }".into(),
+            |call| {
+                args.extend(["--extern", "probe=libprobe.so"].map(OsString::from));
+                format!("pub fn value() -> u64 {{ probe::{call}!() }}")
+            },
+        );
+        let environment = vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+            (
+                "SCCACHE_CANONICAL_BUILD_ROOT".into(),
+                cwd.as_os_str().into(),
+            ),
+            (
+                "SCCACHE_CANONICAL_TARGET_ROOT".into(),
+                cwd.join("build").into_os_string(),
+            ),
+        ];
         let (plan, _) =
             incremental_fixture_plan(fixture, cwd, rustc, &args, &environment, &source, false)?;
         if !translate {
+            let driver = plan
+                .spec
+                .source_driver
+                .as_ref()
+                .context("virtual-source action did not select the admitted driver")?;
             ensure!(
-                plan.spec.source_driver.is_some(),
-                "virtual-source action did not select the admitted driver"
+                driver.path.as_bytes().starts_with(b"/rust/bin/"),
+                "source-installation fixture did not relocate the compiler into the immutable toolchain: {:?}",
+                driver.path
             );
         }
         let policy = ExecutionPolicy {
