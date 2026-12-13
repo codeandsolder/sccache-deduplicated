@@ -1190,6 +1190,7 @@ impl NativeCacheClient {
                 },
             };
             let admission = reservation.admit(trace, &spec, &query, &declared)?;
+            declared.clear();
             let exact_miss = replaying
                 && matches!(
                     admission,

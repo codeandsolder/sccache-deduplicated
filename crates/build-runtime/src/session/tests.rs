@@ -78,6 +78,7 @@ struct TestWorker {
     store: NativeStore,
     other_workers: Mutex<BTreeMap<crate::PeerId, Arc<crate::TreeIngress>>>,
     stalled_retirement: Mutex<Option<crate::PeerId>>,
+    result_acquisitions: std::sync::atomic::AtomicUsize,
 }
 
 impl crate::OwnerLeaseTransport for TestWorker {
@@ -91,6 +92,16 @@ impl crate::OwnerLeaseTransport for TestWorker {
     ) -> crate::OwnerLeaseFuture<'_> {
         Box::pin(async move {
             ensure!(worker == self.peer, "unknown test worker");
+            if matches!(
+                &request,
+                crate::wire::OwnerLeaseRequest::Acquire {
+                    object: crate::wire::OwnerObject::Result { .. },
+                    ..
+                }
+            ) {
+                self.result_acquisitions
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             self.leases.handle(request)
         })
     }
@@ -301,6 +312,7 @@ fn service_with_owner_budget(dir: &std::path::Path, budget: usize) -> Result<Tes
         store: worker.clone(),
         other_workers: Mutex::default(),
         stalled_retirement: Mutex::default(),
+        result_acquisitions: std::sync::atomic::AtomicUsize::default(),
     });
     let sessions = test_sessions(&catalog_directory, &transport)?;
     Ok(TestService {
@@ -5533,5 +5545,581 @@ fn retention_capacity_and_origin_index_recover_after_abandoned_opens() -> Result
     );
     assert_eq!(service.retained.indexed_count()?, 0);
     drop(service);
+    Ok(())
+}
+
+fn negotiation_request() -> Result<(ActionRequest, BTreeMap<TreeId, TreeManifest>)> {
+    let trees = [
+        input_tree(&[("a", b"first")])?,
+        input_tree(&[("b", b"second")])?,
+        input_tree(&[("c", b"third")])?,
+    ]
+    .into_iter()
+    .map(|tree| Ok((tree.id()?, tree)))
+    .collect::<Result<BTreeMap<_, _>>>()?;
+    let recipe = TreeRecipe::union(empty_root().root, trees.keys().copied());
+    let root = recipe.compose(&trees.iter().map(|(&id, tree)| (id, tree)).collect())?;
+    let mut request = request()?;
+    request.root = ExecutionRoot {
+        id: root.id()?,
+        recipe,
+    };
+    request.input_trees = trees.keys().copied().collect();
+    Ok((request, trees))
+}
+
+async fn admit_negotiation(
+    service: &TestService,
+    ticket: Ticket,
+    owner: crate::PeerId,
+    request: &ActionRequest,
+    mode: ActionMode,
+    declared: BTreeMap<TreeId, TreeManifest>,
+) -> Result<AdmissionDecision> {
+    service
+        .sessions
+        .admit(ticket, owner, None, request.clone(), mode.into(), declared)
+        .await
+}
+
+async fn negotiation_watch(
+    service: &TestService,
+    ticket: Ticket,
+    owner: crate::PeerId,
+    request: &ActionRequest,
+    mode: ActionMode,
+) -> Result<crate::wire::AdmissionWatch> {
+    let NativeAdmission::InFlight { generation, .. } =
+        admit_negotiation(service, ticket, owner, request, mode, BTreeMap::new())
+            .await?
+            .into_reply()
+    else {
+        bail!("expected the existing manifest producer");
+    };
+    Ok(crate::wire::AdmissionWatch { ticket, generation })
+}
+
+fn result_acquisitions(service: &TestService) -> usize {
+    service
+        .transport
+        .result_acquisitions
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn negotiation_usage(service: &TestService) -> usize {
+    service
+        .negotiation_bytes
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn evict_idle_manifests(service: &TestService) -> Result<()> {
+    // Drop the idle cache and weak registry, but not any live ticket.
+    *service
+        .manifests
+        .lock()
+        .map_err(|_| anyhow!("manifest catalog poisoned"))? = ManifestCatalog::default();
+    Ok(())
+}
+
+async fn publish_negotiated_result(
+    service: &TestService,
+    ticket: Ticket,
+    bytes: &[u8],
+) -> Result<ResultManifest> {
+    let worker = Publisher::Worker {
+        peer: test_peer(1),
+        job: 42,
+    };
+    NativeSessions::lock(&service.get(ticket)?)?.publisher = worker;
+    let output = manifest(bytes);
+    let blob = output.outputs["obj"].test_file_blob();
+    service.publish_worker(ticket, &output, &[(blob, bytes)])?;
+    service.begin(ticket, worker, output.clone())?;
+    assert_eq!(service.sessions.commit_async(ticket, worker).await?, output);
+    Ok(output)
+}
+
+#[tokio::test]
+async fn cold_manifest_negotiation_preserves_unavailable_owner_and_producer() -> Result<()> {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let (request, trees) = negotiation_request()?;
+    let owner = test_peer(3);
+    let original = service.open_admission(owner)?;
+    assert_eq!(
+        admit_negotiation(
+            &service,
+            original,
+            owner,
+            &request,
+            ActionMode::Reuse,
+            trees.clone()
+        )
+        .await?
+        .reply(),
+        &NativeAdmission::Compile { ticket: original }
+    );
+    let old = publish_negotiated_result(&service, original, b"old object").await?;
+    service.cancel_admission(original, owner)?;
+    assert!(matches!(
+        service.worker.evict(request.action_fingerprint()?.key()?)?,
+        Eviction::Removed { .. }
+    ));
+    let blob = old.outputs["obj"].test_file_blob();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            service.worker.collect_garbage(32)?;
+            if service.worker.open_available_physical(blob)?.is_none() {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    evict_idle_manifests(&service)?;
+    let baseline = result_acquisitions(&service);
+    let stats = service.admission_stats();
+    let producer = service.open_admission(owner)?;
+    let first = admit_negotiation(
+        &service,
+        producer,
+        owner,
+        &request,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )
+    .await?;
+    assert_eq!(
+        first.reply(),
+        &NativeAdmission::MissingInputs {
+            trees: request.input_trees.clone()
+        }
+    );
+    assert!(
+        matches!(first.owner(), Some(AdmissionOwnerEvidence::Unavailable { previous, evidence }) if previous == old.id()? && evidence.missing_content == 1)
+    );
+    assert_eq!(result_acquisitions(&service) - baseline, 1);
+    let peer = test_peer(4);
+    let other = test_peer(5);
+    let waiter = service.open_admission(peer)?;
+    let waiter2 = service.open_admission(other)?;
+    let (watch, watch2) = tokio::try_join!(
+        negotiation_watch(&service, waiter, peer, &request, ActionMode::Reuse),
+        negotiation_watch(&service, waiter2, other, &request, ActionMode::Reuse),
+    )?;
+    assert_eq!(watch.generation, watch2.generation);
+    let mut waiting = Box::pin(service.wait_admission(peer, watch));
+    let mut waiting2 = Box::pin(service.wait_admission(other, watch2));
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        assert!(waiting2.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let deadline = NativeSessions::lock(&service.get(producer)?)?.expires;
+    let mut remaining = request.input_trees.clone();
+    for (&id, tree) in &trees {
+        // Delay metadata, and evict idle entries between rounds. Only the
+        // new declaration is sent; already validated trees are never resent.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            service.session_slots.available_permits(),
+            service.limits.max_sessions
+        );
+        remaining.remove(&id);
+        let declared = BTreeMap::from([(id, tree.clone())]);
+        let decision = admit_negotiation(
+            &service,
+            producer,
+            owner,
+            &request,
+            ActionMode::Reuse,
+            declared.clone(),
+        )
+        .await?;
+        assert!(
+            decision
+                .negotiation_elapsed()
+                .is_some_and(|elapsed| elapsed >= Duration::from_millis(10))
+        );
+        assert_eq!(decision.owner(), first.owner());
+        assert_eq!(result_acquisitions(&service) - baseline, 1);
+        if remaining.is_empty() {
+            assert_eq!(
+                decision.reply(),
+                &NativeAdmission::Compile { ticket: producer }
+            );
+            assert_eq!(
+                decision.reason(),
+                AdmissionReason::Compile(crate::CompileReason::OwnerUnavailable)
+            );
+            assert_eq!(negotiation_usage(&service), 0);
+            // A terminal replay cannot start another generation.
+            assert!(
+                admit_negotiation(
+                    &service,
+                    producer,
+                    owner,
+                    &request,
+                    ActionMode::Reuse,
+                    declared
+                )
+                .await
+                .is_err()
+            );
+        } else {
+            assert_eq!(
+                decision.reply(),
+                &NativeAdmission::MissingInputs {
+                    trees: remaining.clone()
+                }
+            );
+            assert!(negotiation_usage(&service) > 0);
+            evict_idle_manifests(&service)?;
+            // Identical immutable declarations may be replayed, but the
+            // server must neither re-probe nor extend the negotiation lease.
+            let replay = admit_negotiation(
+                &service,
+                producer,
+                owner,
+                &request,
+                ActionMode::Reuse,
+                declared,
+            )
+            .await?;
+            assert_eq!(replay.reply(), decision.reply());
+            service.renew(producer, Publisher::Client)?;
+            assert_eq!(
+                NativeSessions::lock(&service.get(producer)?)?.expires,
+                deadline
+            );
+        }
+        poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            assert!(waiting2.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+    assert_eq!(
+        service.session_slots.available_permits(),
+        service.limits.max_sessions - 1
+    );
+    let output = publish_negotiated_result(&service, producer, b"replacement object").await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::try_join!(waiting, waiting2)
+    })
+    .await??;
+    for (ticket, peer) in [(waiter, peer), (waiter2, other)] {
+        assert!(matches!(
+            admit_negotiation(&service, ticket, peer, &request, ActionMode::Reuse, BTreeMap::new()).await?.into_reply(),
+            NativeAdmission::Hit { manifest, .. } if manifest == output
+        ));
+        service.cancel_admission(ticket, peer)?;
+    }
+    let delta = service
+        .admission_stats()
+        .since(stats)
+        .context("admission counters regressed")?;
+    assert_eq!(delta.misses, 1);
+    assert_eq!(delta.in_flight, 2);
+    assert_eq!(delta.hits, 2);
+    service.cancel_admission(producer, owner)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn manifest_negotiation_refresh_does_not_hide_reuse_hit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let (request, trees) = negotiation_request()?;
+    let owner = test_peer(3);
+    let old = service.open_admission(owner)?;
+    assert!(matches!(
+        admit_negotiation(&service, old, owner, &request, ActionMode::Reuse, trees)
+            .await?
+            .reply(),
+        NativeAdmission::Compile { .. }
+    ));
+    let original = publish_negotiated_result(&service, old, b"existing").await?;
+    service.cancel_admission(old, owner)?;
+    evict_idle_manifests(&service)?;
+    let refresh = service.open_admission(owner)?;
+    let baseline = result_acquisitions(&service);
+    assert!(matches!(
+        admit_negotiation(
+            &service,
+            refresh,
+            owner,
+            &request,
+            ActionMode::Refresh,
+            BTreeMap::new()
+        )
+        .await?
+        .reply(),
+        NativeAdmission::MissingInputs { .. }
+    ));
+    assert_eq!(result_acquisitions(&service), baseline);
+    let other = test_peer(4);
+    let hit = service.open_admission(other)?;
+    assert!(matches!(
+        admit_negotiation(&service, hit, other, &request, ActionMode::Reuse, BTreeMap::new()).await?.into_reply(),
+        NativeAdmission::Hit { manifest, .. } if manifest == original
+    ));
+    let waiter = service.open_admission(other)?;
+    let watch = negotiation_watch(&service, waiter, other, &request, ActionMode::Refresh).await?;
+    service.cancel_admission(refresh, owner)?;
+    service.cancel_admission(refresh, owner)?;
+    tokio::time::timeout(Duration::from_secs(2), service.wait_admission(other, watch)).await??;
+    assert_eq!(negotiation_usage(&service), 0);
+    assert_eq!(service.status(hit)?, NativeStatus::Ready(original));
+    service.cancel_admission(waiter, other)?;
+    service.cancel_admission(hit, other)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_manifest_continuations_cancel_only_their_own_generation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let (mut request, trees) = negotiation_request()?;
+    request.result_fingerprint = Some(request.fingerprint.clone());
+    let owner = test_peer(3);
+    let other = test_peer(4);
+    let mut old_generation = None;
+    for fault in 0..6 {
+        evict_idle_manifests(&service)?;
+        let producer = service.open_admission(owner)?;
+        assert!(matches!(
+            admit_negotiation(
+                &service,
+                producer,
+                owner,
+                &request,
+                ActionMode::Reuse,
+                BTreeMap::new()
+            )
+            .await?
+            .reply(),
+            NativeAdmission::MissingInputs { .. }
+        ));
+        let waiter = service.open_admission(other)?;
+        let watch = negotiation_watch(&service, waiter, other, &request, ActionMode::Reuse).await?;
+        assert_ne!(old_generation, Some(watch.generation));
+        old_generation = Some(watch.generation);
+        // Unauthorized traffic cannot release another origin's producer.
+        let error = admit_negotiation(
+            &service,
+            producer,
+            other,
+            &request,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<NativeLeaseRejected>(),
+            Some(&NativeLeaseRejected::Unauthorized)
+        );
+        let mut changed = request.clone();
+        let mut mode = ActionMode::Reuse;
+        let mut declared = BTreeMap::new();
+        match fault {
+            0 => {
+                // Same action key, but changed exact execution declaration.
+                changed
+                    .fingerprint
+                    .components
+                    .insert("different".into(), ContentId::of(b"execution"));
+                assert_eq!(
+                    changed.action_fingerprint()?.key()?,
+                    request.action_fingerprint()?.key()?
+                );
+            }
+            1 => mode = ActionMode::Refresh,
+            2 => {
+                let id = *trees.keys().next().context("missing fixture tree")?;
+                declared.insert(id, empty_root());
+            }
+            3 => {
+                declared.insert(empty_root().id()?, empty_root());
+            }
+            4 => {
+                NativeSessions::lock(&service.get(producer)?)?.expires = Instant::now();
+                assert_eq!(service.reap()?, 1);
+            }
+            5 => {
+                service.reject_input_negotiation(producer, owner)?;
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            admit_negotiation(&service, producer, owner, &changed, mode, declared)
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(2), service.wait_admission(other, watch))
+            .await??;
+        assert_eq!(negotiation_usage(&service), 0);
+        service.cancel_admission(producer, owner)?;
+        service.cancel_admission(waiter, other)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_manifest_continuation_releases_flight_while_promotion_waits() -> Result<()> {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let (request, trees) = negotiation_request()?;
+    let owner = test_peer(3);
+    let producer = service.open_admission(owner)?;
+    assert!(matches!(
+        admit_negotiation(
+            &service,
+            producer,
+            owner,
+            &request,
+            ActionMode::Reuse,
+            BTreeMap::new()
+        )
+        .await?
+        .reply(),
+        NativeAdmission::MissingInputs { .. }
+    ));
+    let original_charge = negotiation_usage(&service);
+    let other = test_peer(4);
+    let waiter = service.open_admission(other)?;
+    let watch = negotiation_watch(&service, waiter, other, &request, ActionMode::Reuse).await?;
+    let capacity = Arc::clone(&service.session_slots)
+        .acquire_many_owned(u32::try_from(service.limits.max_sessions)?)
+        .await?;
+    let mut continuing = Box::pin(admit_negotiation(
+        &service,
+        producer,
+        owner,
+        &request,
+        ActionMode::Reuse,
+        trees.clone(),
+    ));
+    poll_fn(|cx| {
+        assert!(continuing.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while negotiation_usage(&service) <= original_charge {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    // The complete metadata is charged while no active slot is available.
+    // Dropping the authenticated request is equivalent to losing its stream.
+    drop(continuing);
+    tokio::time::timeout(Duration::from_secs(2), service.wait_admission(other, watch)).await??;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while negotiation_usage(&service) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    drop(capacity);
+    assert!(
+        admit_negotiation(
+            &service,
+            producer,
+            owner,
+            &request,
+            ActionMode::Reuse,
+            trees.clone()
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        admit_negotiation(&service, waiter, other, &request, ActionMode::Reuse, trees)
+            .await?
+            .reply(),
+        &NativeAdmission::Compile { ticket: waiter }
+    );
+    service.cancel_admission(waiter, other)?;
+    service.cancel_admission(producer, owner)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn manifest_negotiation_budget_is_shared_and_reclaimed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut service = service(dir.path())?;
+    let (request, trees) = negotiation_request()?;
+    let owner = test_peer(3);
+    let partial = trees.into_iter().take(1).collect::<BTreeMap<_, _>>();
+    let first = service.open_admission(owner)?;
+    assert!(matches!(
+        admit_negotiation(
+            &service,
+            first,
+            owner,
+            &request,
+            ActionMode::Reuse,
+            partial.clone()
+        )
+        .await?
+        .reply(),
+        NativeAdmission::MissingInputs { .. }
+    ));
+    let charge = negotiation_usage(&service);
+    Arc::get_mut(&mut service.sessions)
+        .context("fixture holds an unexpected session reference")?
+        .limits
+        .max_manifest_cache_bytes = charge;
+    let mut distinct = request.clone();
+    *distinct
+        .fingerprint
+        .components
+        .values_mut()
+        .next()
+        .context("missing fingerprint component")? = ContentId::of(b"distinct");
+    let second = service.open_admission(owner)?;
+    let result = admit_negotiation(
+        &service,
+        second,
+        owner,
+        &distinct,
+        ActionMode::Reuse,
+        partial.clone(),
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(negotiation_usage(&service), charge);
+    service.cancel_admission(second, owner)?;
+    service.cancel_admission(first, owner)?;
+    assert_eq!(negotiation_usage(&service), 0);
+    // The failed producer did not retain a flight or consume the shared budget.
+    let third = service.open_admission(owner)?;
+    assert!(matches!(
+        admit_negotiation(
+            &service,
+            third,
+            owner,
+            &distinct,
+            ActionMode::Reuse,
+            partial
+        )
+        .await?
+        .reply(),
+        NativeAdmission::MissingInputs { .. }
+    ));
+    service.cancel_admission(third, owner)?;
+    assert_eq!(negotiation_usage(&service), 0);
     Ok(())
 }
