@@ -1,5 +1,4 @@
 use super::*;
-use anyhow::Context as _;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},

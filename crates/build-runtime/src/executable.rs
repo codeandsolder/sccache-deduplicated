@@ -48,6 +48,7 @@ pub fn elf_interpreter<'data, R: object::read::ReadRef<'data>>(
 }
 
 /// Retain the actual spelling of each interpreter operand, including aliases.
+///
 /// When the kernel's installed image is known, the chain must reach that image
 /// rather than merely terminate at some non-script file.
 ///
@@ -64,11 +65,12 @@ pub fn interpreter_chain(
     let mut chain = Vec::new();
     loop {
         let canonical = path.canonicalize()?;
+        let reaches_image = installed_image == Some(canonical.as_path());
         ensure!(
-            seen.insert(canonical.clone()),
+            seen.insert(canonical),
             "cyclic executable interpreter chain"
         );
-        if installed_image == Some(canonical.as_path()) {
+        if reaches_image {
             chain.push(path);
             return Ok(chain);
         }

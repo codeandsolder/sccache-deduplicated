@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 /// Normalize coordinates lexically, without consulting the host filesystem.
+///
 /// Parents at the root are clamped; callers join relative operands to their
 /// declared base before normalization. A rooted Windows path may lack a drive.
 #[must_use = "use the normalized logical coordinate"]
