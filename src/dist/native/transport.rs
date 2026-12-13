@@ -757,7 +757,10 @@ impl NativeCacheClient {
         ).await?;
         let result = reply.map_err(Into::into);
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
-        if matches!(request, LeaseRenewalRequest::Retention { .. }) {
+        if matches!(
+            request,
+            crate::build_runtime::wire::LeaseRenewalRequest::Retention { .. }
+        ) {
             // A background loss of build-owned content must invalidate the
             // attempt even when Cargo is not currently calling the wrapper.
             return result.map_err(|error| self.recover_error(error));
