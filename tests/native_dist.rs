@@ -7170,7 +7170,8 @@ fn native_rust_linker_companion_contract(fixture: &DirectCompilerFixture<'_>) ->
             .success(),
         "create noncanonical fixture archive"
     );
-    let archive_bytes = fs::read(fixture.cwd.join("libaux_fixture.a"))?;
+    let archive_bytes =
+        fs::read(fixture.cwd.join("libaux_fixture.a")).context("read fixture archive")?;
     for (mode, bootstrap) in [("split", "1"), ("whole", "-1")] {
         let cwd = fixture.cwd.join(mode);
         fs::create_dir_all(cwd.join("outputs"))?;
@@ -7204,7 +7205,7 @@ fn main() { println!("linker companion {}", unsafe { aux_value() }); }"#,
                 command.current_dir(&cwd).env("RUSTC_BOOTSTRAP", bootstrap);
             })
         };
-        let result = run()?;
+        let result = run().with_context(|| format!("{mode}: compile/link"))?;
         let reports = action_reports(&result)?;
         assert_eq!(reports.len() > 1, mode == "split", "{mode}");
         let (key, origin) = reports.last().context("missing link report")?;
@@ -7215,10 +7216,15 @@ fn main() { println!("linker companion {}", unsafe { aux_value() }); }"#,
             "companions/program.tar",
             "outputs/extract.txt",
         ];
+        eprintln!("{mode}: initial action reports {reports:?}");
         let originals = names
             .iter()
-            .map(|name| fs::read(cwd.join(name)))
-            .collect::<std::io::Result<Vec<_>>>()?;
+            .map(|name| {
+                fs::read(cwd.join(name)).with_context(|| {
+                    format!("{mode}: missing {name} after successful link; reports {reports:?}")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         assert!(originals[0].starts_with(b"\x7fELF"));
         assert!(
             originals[1]
@@ -7227,20 +7233,27 @@ fn main() { println!("linker companion {}", unsafe { aux_value() }); }"#,
         );
         verify_reproduced_native_archive(&originals[2], &archive_bytes, mode)?;
         assert!(originals[3].starts_with(b"reference"));
-        let executed = Command::new(cwd.join("outputs/program")).output()?;
+        let executed = Command::new(cwd.join("outputs/program"))
+            .output()
+            .with_context(|| format!("{mode}: execute published program"))?;
         assert!(executed.status.success());
         assert_eq!(executed.stdout, b"linker companion 42\n");
         for name in names {
-            fs::remove_file(cwd.join(name))?;
+            fs::remove_file(cwd.join(name)).with_context(|| format!("{mode}: remove {name}"))?;
         }
         let before = fixture.service.stats()?;
-        let result = run()?;
+        let result = run().with_context(|| format!("{mode}: replay"))?;
         let replay = action_reports(&result)?;
         let (restored, origin) = replay.last().context("missing replay report")?;
         assert_eq!((restored, origin.as_str()), (key, "hit"), "{mode}");
         assert!(replay.iter().all(|(_, origin)| origin == "hit"), "{mode}");
         for (name, expected) in names.into_iter().zip(originals) {
-            assert_eq!(fs::read(cwd.join(name))?, expected, "{mode}: {name}");
+            assert_eq!(
+                fs::read(cwd.join(name))
+                    .with_context(|| format!("{mode}: missing {name} on replay"))?,
+                expected,
+                "{mode}: {name}"
+            );
         }
         let after = fixture.service.stats()?;
         assert_eq!(after.dist_errors, 0);

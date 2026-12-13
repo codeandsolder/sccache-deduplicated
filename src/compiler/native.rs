@@ -958,6 +958,10 @@ impl NativeCompilerClient {
         .await?
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one origin continuation owns the complete dependency transaction and attempt state"
+    )]
     fn dependency_resolver(
         self: &Arc<Self>,
         plan: &CompilerPlan,
@@ -2529,10 +2533,6 @@ impl CompilerPlan {
         self.spec.validate()
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "assemble and validate the complete compiler plan in dependency order"
-    )]
     fn prepare(
         command: crate::compiler::NativeCommand,
         cwd: &Path,
