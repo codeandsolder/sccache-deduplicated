@@ -1171,6 +1171,18 @@ fn preprocess_cmd<F, T>(
 pub(super) enum SourceQuery {
     Preprocessor,
     AstReader,
+    ModuleProducer,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl SourceQuery {
+    pub(super) const fn actions(self) -> &'static [&'static str] {
+        match self {
+            Self::Preprocessor => &["-E"],
+            Self::AstReader => &["-fsyntax-only"],
+            Self::ModuleProducer => &["-E", "-fsyntax-only"],
+        }
+    }
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -1182,13 +1194,13 @@ fn selected_source_query(
     environment: &std::collections::BTreeMap<OsString, OsString>,
     private: &Path,
 ) -> Result<SourceQuery> {
-    use clang::AstReaderSelection;
+    use clang::{AstInput, AstReaderSelection};
     if kind != CCompilerKind::Clang {
         return Ok(SourceQuery::Preprocessor);
     }
-    match clang::ast_reader_selection(args) {
-        AstReaderSelection::Preprocessor => Ok(SourceQuery::Preprocessor),
-        AstReaderSelection::Explicit => Ok(SourceQuery::AstReader),
+    let input = match clang::ast_reader_selection(args) {
+        AstReaderSelection::Preprocessor => AstInput::None,
+        AstReaderSelection::Explicit(input) => input,
         AstReaderSelection::Driver => {
             let mut arguments = vec!["-o".into(), args.outputs["obj"].path.as_os_str().to_owned()];
             arguments.extend(frontend_query_arguments(
@@ -1208,13 +1220,14 @@ fn selected_source_query(
                 private,
             )?;
             let (_, stages) = super::driver_plan::dry_commands(&output.stderr)?;
-            Ok(if clang::selected_ast_reader(&stages) {
-                SourceQuery::AstReader
-            } else {
-                SourceQuery::Preprocessor
-            })
+            clang::selected_ast_input(&stages)
         }
-    }
+    };
+    Ok(match input {
+        AstInput::None => SourceQuery::Preprocessor,
+        AstInput::Module if args.language == Language::CxxModule => SourceQuery::ModuleProducer,
+        AstInput::Module | AstInput::Pch => SourceQuery::AstReader,
+    })
 }
 
 // Trace the actual source frontend used for the key and caller depfile.
@@ -1247,41 +1260,65 @@ pub(super) fn trace_source_preprocessing(
         &environment,
         private.path(),
     )?;
-    let action = match query {
-        SourceQuery::Preprocessor => "-E",
-        SourceQuery::AstReader => "-fsyntax-only",
-    };
-    let arguments = frontend_query_arguments(
-        parsed_args,
-        PreprocessMode::PreserveSourceLocations,
-        action,
-        GccPreprocessConfig {
-            ignorable_whitespace_flags: Vec::new(),
-            language_to_arg: match kind {
-                CCompilerKind::Clang => {
-                    super::clang::language_to_clang_arg as fn(Language) -> Option<&'static str>
-                }
-                CCompilerKind::Gcc => language_to_gcc_arg,
-                _ => anyhow::bail!("unsupported normalized C preprocessor"),
-            },
-        },
-    );
-
+    let mut observed = super::discovery::DiscoveryPaths::default();
+    let mut preprocessed = None;
+    let mut result = None;
     let excluded = parsed_args
         .outputs
         .values()
         .map(|output| cwd.join(&output.path))
         .collect();
-    let (output, mut paths) = super::discovery::DiscoveryPaths::query_native(
-        executable,
-        &arguments,
-        cwd,
-        &environment,
-        private.path(),
-        &excluded,
-        stdin,
-        crate::build_runtime::DiscoveryMode::NormalizeAndObserve,
-    )?;
+    for &action in query.actions() {
+        let mut args = parsed_args.clone();
+        if query == SourceQuery::ModuleProducer && action == "-E" {
+            // The real AST reader, not the token stream, owns dependency
+            // delivery for a producer that imports existing modules.
+            args.dependency_args.clear();
+        }
+        if kind == CCompilerKind::Clang {
+            args.common_args = clang::metadata_query_options(args.common_args)?;
+        }
+        let arguments = frontend_query_arguments(
+            &args,
+            PreprocessMode::PreserveSourceLocations,
+            action,
+            GccPreprocessConfig {
+                ignorable_whitespace_flags: Vec::new(),
+                language_to_arg: match kind {
+                    CCompilerKind::Clang => {
+                        clang::language_to_clang_arg as fn(Language) -> Option<&'static str>
+                    }
+                    CCompilerKind::Gcc => language_to_gcc_arg,
+                    _ => anyhow::bail!("unsupported normalized C preprocessor"),
+                },
+            },
+        );
+        let (mut output, paths) = super::discovery::DiscoveryPaths::query_native(
+            executable,
+            &arguments,
+            cwd,
+            &environment,
+            private.path(),
+            &excluded,
+            stdin,
+            crate::build_runtime::DiscoveryMode::NormalizeAndObserve,
+        )?;
+        observed.extend(paths);
+        let success = output.status.success();
+        if query == SourceQuery::ModuleProducer && success {
+            if action == "-E" {
+                preprocessed = Some(std::mem::take(&mut output.stdout));
+            } else if let Some(bytes) = preprocessed.take() {
+                output.stdout = bytes;
+            }
+        }
+        result = Some(output);
+        if !success {
+            break;
+        }
+    }
+    let output = result.ok_or_else(|| anyhow!("missing source query result"))?;
+    let mut paths = observed;
     for output in parsed_args.outputs.values() {
         paths.files.remove(&cwd.join(&output.path));
     }
