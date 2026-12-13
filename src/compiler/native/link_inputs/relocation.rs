@@ -494,6 +494,13 @@ fn observed_path_roles(
         // line markers. Include sibling source directories in the geometry
         // without treating installed headers as project roots.
         relatives.extend(source.absolute_sources.iter().cloned());
+        for path in source.module_coordinates() {
+            if path.is_absolute() {
+                absolute.insert(path.clone());
+            } else {
+                relatives.insert(capture.cwd.join(path));
+            }
+        }
     }
     Some((relatives, absolute))
 }
@@ -617,7 +624,9 @@ pub(super) fn discover(
     relocatable_inputs: &dyn Fn() -> bool,
     source: Option<&SourceObservation>,
 ) -> Option<PathBuf> {
-    if !(driver.native_elf_linker || driver.relocatable_coff_linker())
+    if !(driver.native_elf_linker
+        || driver.relocatable_coff_linker()
+        || (!driver.links && source.is_some_and(SourceObservation::is_module)))
         || driver.opaque_driver
         || (source.is_none()
             && (!driver.compilation.tools.is_empty()

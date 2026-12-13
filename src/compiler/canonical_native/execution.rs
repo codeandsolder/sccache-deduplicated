@@ -74,6 +74,27 @@ impl ExecutionProjection {
         })
     }
 
+    /// Serialized GCC AST state retains actual line-table names. The
+    /// compiler's special working-directory marker is not a source name.
+    pub(in crate::compiler) fn relative_serialized_names(
+        bytes: &[u8],
+        cwd: &Path,
+        root: &Path,
+    ) -> bool {
+        use std::os::unix::ffi::OsStrExt as _;
+        let cwd_marker = gcc_working_directory_marker(bytes, cwd);
+        let mut relative = true;
+        rewrite_linemarkers(bytes, |encoded| {
+            if !cwd_marker.is_some_and(|marker| std::ptr::eq(marker, encoded)) {
+                relative &= MarkerName::parse(encoded).is_some_and(|name| {
+                    !Path::new(OsStr::from_bytes(&name.decoded)).starts_with(root)
+                });
+            }
+            None
+        });
+        relative
+    }
+
     pub(in crate::compiler) fn source_names(bytes: &[u8]) -> BTreeSet<PathBuf> {
         use std::os::unix::ffi::OsStringExt as _;
         let mut names = BTreeSet::new();

@@ -49,6 +49,18 @@ pub(super) enum ForwardedDependencyOption {
     Operand,
 }
 
+/// GCC module dependency writers are not part of a discovery query.
+pub(super) fn module_dependency_writer_option(bytes: &[u8]) -> bool {
+    matches!(bytes, b"-Mmodules" | b"-Mno-modules")
+        || [
+            b"-fdeps-format=".as_slice(),
+            b"-fdeps-file=",
+            b"-fdeps-target=",
+        ]
+        .iter()
+        .any(|flag| bytes.starts_with(flag))
+}
+
 /// GCC cc1 and Clang's comma forwarding differ from their driver options.
 pub(super) fn forwarded_dependency_option(
     token: &[u8],
@@ -59,7 +71,8 @@ pub(super) fn forwarded_dependency_option(
         || ((gcc || wp) && matches!(token, b"-MD" | b"-MMD"))
     {
         Some(ForwardedDependencyOption::Operand)
-    } else if matches!(token, b"-M" | b"-MM" | b"-MD" | b"-MMD" | b"-MP" | b"-MG")
+    } else if (gcc && module_dependency_writer_option(token))
+        || matches!(token, b"-M" | b"-MM" | b"-MD" | b"-MMD" | b"-MP" | b"-MG")
         || [b"-MF".as_slice(), b"-MT", b"-MQ"]
             .iter()
             .any(|prefix| token.starts_with(prefix) && token.len() > prefix.len())
@@ -436,11 +449,9 @@ pub static ARGS: &[ArgInfo<ArgData>] = &[
         Concatenated(b'='),
         DiagnosticsColor
     ),
-    // Old: gcc/clang header module flag.
+    // GCC named modules require the native driver's dynamic output contract.
+    // Clang's implicit header-module cache is not that contract.
     flag!("-fmodules", TooHardFlag),
-    // New: C++20 gcc modules flag.
-    // TODO: Add support for GCC modules
-    // See https://github.com/mozilla/sccache/issues/2630
     flag!("-fmodules-ts", TooHardFlag),
     flag!("-fno-diagnostics-color", NoDiagnosticsColorFlag),
     flag!("-fno-profile-generate", TooHardFlag),
@@ -1087,6 +1098,36 @@ fn module_artifact_descriptor(
         path,
         optional: false,
     }
+}
+
+/// Named modules can produce an implicit CMI even with ordinary C++ source
+/// syntax. The single-object parser cannot describe that output.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn requires_module_driver(arguments: &[OsString]) -> bool {
+    ArgsIter::new(arguments.iter().cloned(), ARGS)
+        .with_double_dashes()
+        .any(|arg| {
+            arg.is_ok_and(|arg| {
+                !matches!(arg, Argument::Raw(_))
+                    && matches!(
+                        arg.flag_or_raw().as_encoded_bytes(),
+                        b"-fmodules" | b"-fmodules-ts" | b"-fmodule-only"
+                    )
+            })
+        })
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn gcc_module_driver_respects_typed_operands() {
+    let requires = |args: &[&str]| {
+        requires_module_driver(&args.iter().map(OsString::from).collect::<Vec<_>>())
+    };
+    assert!(requires(&["-c", "unit.cpp", "-fmodules-ts"]));
+    assert!(requires(&["-c", "unit.cpp", "-fmodules"]));
+    assert!(requires(&["-c", "unit.cpp", "-fmodule-only"]));
+    assert!(!requires(&["-c", "unit.cpp", "-o", "-fmodules"]));
+    assert!(!requires(&["-c", "--", "-fmodules-ts"]));
 }
 
 pub const fn language_to_gcc_arg(lang: Language) -> Option<&'static str> {
