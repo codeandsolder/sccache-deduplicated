@@ -882,7 +882,11 @@ impl ProjectedProof<'_> {
                 &command.argv0,
                 &command.arguments,
                 &command.cwd,
-                &command.env_vars,
+                command
+                    .env_vars
+                    .iter()
+                    .filter(|(name, _)| name != "SOURCE_DATE_EPOCH")
+                    .collect::<Vec<_>>(),
                 ContentId::of(expected),
             ),
         );
@@ -977,14 +981,20 @@ fn preprocessing_invocation(
     if kind == CCompilerKind::Clang {
         arguments = clang::metadata_query_options(arguments)?;
     }
+    let mut environment: BTreeMap<OsString, OsString> = command
+        .env_vars
+        .iter()
+        .map(|(name, value)| (name.into(), value.into()))
+        .collect();
+    environment.insert("SOURCE_DATE_EPOCH".into(), "0".into());
+    if action == "-E" {
+        gcc::key_clock_arguments(&mut arguments)?;
+    }
     SandboxInvocation::new(
         command.executable.clone().into(),
         arguments,
         Path::new(&command.cwd),
-        command
-            .env_vars
-            .iter()
-            .map(|(name, value)| (name.into(), value.into())),
+        environment,
         0o022,
     )?
     .with_argv0(command.argv0.clone())

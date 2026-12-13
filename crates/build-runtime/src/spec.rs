@@ -287,6 +287,7 @@ pub struct CompilerResultIdentity {
 /// #     };
 /// #     let id = root.id()?;
 /// #     Ok(ExecutionSpec {
+/// #         unkeyed_environment: BTreeSet::new(),
 /// #         late_link: None,
 /// #         runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
 /// #         rust_argument_offset: None,
@@ -327,6 +328,8 @@ pub struct CompilerResultIdentity {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
+    /// Execution-only environment inputs, whose values do not invalidate cached results.
+    pub unkeyed_environment: BTreeSet<Vec<u8>>,
     pub late_link: Option<crate::wire::LinkContinuation>,
     pub runtime_dependencies: crate::wire::RuntimeDependencies,
     /// Offset of the logical Rust argv in the command (including wrapped compilers).
@@ -398,6 +401,13 @@ impl ExecutionSpec {
 
     fn action_input_components(&self) -> Result<BTreeMap<String, ContentId>> {
         let mut components = self.command.input_components()?;
+        for name in &self.unkeyed_environment {
+            components.remove(&format!("environment/{}", name.escape_ascii()));
+            components.insert(
+                format!("environment-unkeyed/{}", name.escape_ascii()),
+                ContentId::of(b"execution-only-environment-v1"),
+            );
+        }
         components.insert("platform".into(), self.platform);
         components.insert(
             "execution/logical-filesystem".into(),
@@ -430,6 +440,9 @@ impl ExecutionSpec {
     /// Returns an error for invalid topology or process/output declarations.
     pub fn validate(&self) -> Result<()> {
         self.command.validate()?;
+        for name in &self.unkeyed_environment {
+            validate_environment_entry(name, b"")?;
+        }
         if let Some(driver) = &self.source_driver {
             driver.path.validate()?;
             ensure!(
@@ -754,6 +767,12 @@ impl ExecutionSpec {
             if let Some(stdin) = components.get("command/stdin") {
                 result_components.insert("command/stdin".into(), *stdin);
             }
+            result_components.extend(
+                components
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("environment-unkeyed/"))
+                    .map(|(name, digest)| (name.clone(), *digest)),
+            );
             result_components.extend(output_identity);
             // A generated tree is not an independent relocatable file:
             // rustc's rlink contains logical paths to its generated objects.
@@ -859,6 +878,7 @@ mod tests {
 
     fn spec() -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
+            unkeyed_environment: std::collections::BTreeSet::new(),
             late_link: None,
             runtime_dependencies: crate::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
@@ -901,6 +921,52 @@ mod tests {
                 },
             )]),
         })
+    }
+
+    #[test]
+    fn execution_only_environment_changes_execution_but_not_cache_identity() -> Result<()> {
+        let mut first = spec()?;
+        let epoch = b"SOURCE_DATE_EPOCH".to_vec();
+        first.unkeyed_environment.insert(epoch.clone());
+        first
+            .command
+            .environment
+            .insert(epoch.clone(), b"1700000000".to_vec());
+        let mut second = first.clone();
+        second
+            .command
+            .environment
+            .insert(epoch.clone(), b"1800000000".to_vec());
+        let mut absent = second.clone();
+        absent.command.environment.remove(&epoch);
+        for semantic in [
+            None,
+            Some(CompilerResultIdentity {
+                semantic: ContentId::of(b"same source"),
+            }),
+        ] {
+            first.compiler_result = semantic;
+            second.compiler_result = semantic;
+            absent.compiler_result = semantic;
+            let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
+            assert_ne!(first.command, second.command);
+            assert_ne!(first.command, absent.command);
+            assert_eq!(key(&first)?, key(&second)?);
+            assert_eq!(key(&first)?, key(&absent)?);
+            let mut changed = second.clone();
+            changed
+                .command
+                .environment
+                .insert(b"LANG".to_vec(), b"C".to_vec());
+            // With compiler semantic identity, a non-observed static action
+            // deliberately delegates environment identity to its frontend.
+            if semantic.is_none() {
+                assert_ne!(key(&first)?, key(&changed)?);
+            }
+            changed.unkeyed_environment.clear();
+            assert_ne!(key(&second)?, key(&changed)?);
+        }
+        Ok(())
     }
 
     #[test]

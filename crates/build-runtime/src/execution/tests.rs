@@ -210,6 +210,7 @@ fn shell_output_fixture(
     script: &[u8],
 ) -> Result<(ExecutionSpec, ExecutionPolicy)> {
     let spec = ExecutionSpec {
+        unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
@@ -712,6 +713,7 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
     let src = store.publish_tree(&original_manifest, vec![input])?;
     let platform = ContentId::of(b"test platform");
     let mut spec = ExecutionSpec {
+        unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
@@ -945,6 +947,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         scratch: dir.path().to_path_buf(),
     };
     let spec = ExecutionSpec {
+        unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
@@ -1011,6 +1014,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
 fn generated_identity_spec() -> Result<ExecutionSpec> {
     use crate::{CompilerResultIdentity, OutputKind};
     Ok(ExecutionSpec {
+        unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,

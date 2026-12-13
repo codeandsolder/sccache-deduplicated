@@ -55,6 +55,7 @@ fn add(
     let input = tree(files)?;
     let id = input.id()?;
     let spec = ExecutionSpec {
+        unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
@@ -383,6 +384,7 @@ fn cyclic_generated_dependencies_are_not_complete_provenance() -> Result<()> {
 fn runtime_spec(root: &TreeManifest) -> Result<ExecutionSpec> {
     let id = root.id()?;
     Ok(ExecutionSpec {
+        unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,

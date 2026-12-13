@@ -156,6 +156,7 @@ pub struct TestAttempt {
 /// # let source = TreeManifest { root: TreeMetadata::COMPILER_DIRECTORY, entries: BTreeMap::new() };
 /// # let source_id = source.id()?;
 /// # let spec = ExecutionSpec {
+/// #     unkeyed_environment: BTreeSet::new(),
 /// #     rust_argument_offset: None,
 /// #     source_driver: None,
 /// #     late_link: None,

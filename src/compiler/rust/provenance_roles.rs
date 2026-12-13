@@ -83,6 +83,7 @@ mod tests {
     fn spec(args: &[&str]) -> Result<ExecutionSpec> {
         let root = TreeId(ContentId::of(b"fixture").0);
         Ok(ExecutionSpec {
+            unkeyed_environment: std::collections::BTreeSet::new(),
             late_link: None,
             runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,

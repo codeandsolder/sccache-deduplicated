@@ -379,9 +379,12 @@ Native compiler actions instead use a reproducible compilation contract:
 source, generated and toolchain input snapshots have deterministic timestamps
 and canonical permissions (0644 for non-executable files, 0755 for executable
 files). Worker compiler umask is 0022. Native C driver environments use the C
-locale, UTC, private temporary storage, and a canonical SOURCE_DATE_EPOCH
-(default 0); explicitly supplied valid epochs are retained in canonical decimal
-form. Rust compiler environments normalize the epoch unless the source observes
+locale, UTC and private temporary storage. For native GCC/Clang source replay,
+clock macros are normalized only in key preprocessing and SOURCE_DATE_EPOCH
+is an execution-only environment input. A miss runs the compiler with the
+caller's actual epoch (or the real clock if absent); a hit returns the prior
+artifact regardless of elapsed time. Driver-only actions retain their
+deterministic default epoch. Rust compiler environments normalize the epoch unless the source observes
 its original value through env!/option_env!. Driver response files are expanded
 before constructing the execution action, rather than keyed by their incidental
 filename or quoting. Extension-loading arguments retain the environment needed
@@ -417,11 +420,9 @@ orchestration environment, and ELF loader list queries use their loader
 inputs instead of arbitrary environment. Both execute the reduced command,
 not just a reduced key, and retain witnesses for selected and missing files.
 
-This policy must also be realized during dependency discovery, not merely in
-the cache key. In particular, GCC's client-side __TIMESTAMP__ expansion still
-observes source mtime despite SOURCE_DATE_EPOCH, and opaque Rust procedural
-macros can observe caller metadata during discovery. These paths require
-consistent normalized discovery before deploying the complete contract.
+Clock macro overrides apply to source-key discovery and its projected query,
+not to compilation. Opaque Rust procedural macros can observe caller metadata
+during discovery; that remains a separate concern.
 Compiler randomness and other arbitrary extension behavior are not yet
 universally normalized.
 

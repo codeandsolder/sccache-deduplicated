@@ -2953,6 +2953,11 @@ impl CompilerPlan {
         let (inputs, toolchain) = packagers.discover_inputs()?;
         let gnu_driver_arguments = toolchain.gnu_driver_arguments();
         let compiler_result = toolchain.compiler_result(identity.1);
+        let unkeyed_environment = toolchain
+            .source_clock_is_unkeyed()
+            .then(|| b"SOURCE_DATE_EPOCH".to_vec())
+            .into_iter()
+            .collect();
         let rust_argument_offset = toolchain.is_rust().then_some(0);
         let normalized_environment = !toolchain.preserves_environment();
         let mut command = command.into_spec()?;
@@ -2996,6 +3001,7 @@ impl CompilerPlan {
             toolchain.additional_identity,
         )?;
         let spec = ExecutionSpec {
+            unkeyed_environment,
             late_link: None,
             runtime_dependencies: runtime_dependencies::policy(observes_runtime),
             rust_argument_offset,

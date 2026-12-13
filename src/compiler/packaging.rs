@@ -174,6 +174,13 @@ impl DeferredToolchain {
         matches!(self, Self::Rust(..) | Self::C(..))
     }
 
+    pub(super) const fn source_clock_is_unkeyed(&self) -> bool {
+        matches!(self, Self::C(toolchain,
+            CPackagingPolicy::SourceReplay | CPackagingPolicy::ExactSourceReplay
+            | CPackagingPolicy::ProjectedSourceReplay(_)
+        ) if toolchain.gnu_driver_arguments())
+    }
+
     pub(super) const fn preserves_environment(&self) -> bool {
         matches!(
             self,

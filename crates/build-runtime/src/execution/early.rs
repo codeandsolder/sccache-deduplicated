@@ -436,6 +436,7 @@ mod tests {
     fn fixture(root: &Path) -> Result<(ExecutionSpec, BTreeMap<String, OutputLocation>)> {
         let path = BuildPath::new(root.join("lib.rmeta").as_os_str().as_bytes().to_vec())?;
         let spec = ExecutionSpec {
+            unkeyed_environment: std::collections::BTreeSet::new(),
             late_link: None,
             runtime_dependencies: crate::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,

@@ -2374,6 +2374,7 @@ where
                     &query_environment,
                     stdin.as_deref(),
                     (
+                        true,
                         crate::server::activity::IntervalKind::CPreprocessor,
                         proof.as_ref(),
                     ),
@@ -2386,77 +2387,28 @@ where
                         .map_or(true, |path| !known.contains(&path))
                 })
             });
-            let environment = super::c_driver_environment::link_environment(
+            let mut environment = super::c_driver_environment::link_environment(
                 &arguments,
                 environment,
                 opaque_executable,
             );
+            // No caller epoch means the real compiler should use its clock.
+            // Only the key query receives a synthetic epoch and clock macros.
+            environment.retain(|(name, _)| name != "SOURCE_DATE_EPOCH");
+            environment.extend(
+                original_environment
+                    .as_ref()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(name, _)| name == "SOURCE_DATE_EPOCH")
+                    .cloned(),
+            );
+            environment.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             // Only ordinary compiler source discovery can use relative
             // semantic coordinates. User extensions and unexpected helpers
             // can observe the entire physical namespace.
             let ast_reader = query == super::gcc::SourceQuery::AstReader;
             let absolute_identity = opaque || opaque_executable || ast_reader;
-            // The ordinary source compiler consumes the reproducible
-            // clock during preprocessing. Qualify equivalent epochs by
-            // asking that compiler, then execute with the same canonical
-            // representative. Arbitrary helpers and serialized compiler
-            // state retain their exact execution environment.
-            let (output, paths, environment) = if !absolute_identity
-                && known_executables.is_some()
-                && output.status.success()
-                && relocatable_object(&parsed_args)
-                && !super::canonical_native::serialized_compiler_paths(&parsed_args)
-                && !super::canonical_native::observes_invocation(&parsed_args)
-                && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
-                && !self.original_arguments.iter().any(|arg| {
-                    let bytes = arg.as_encoded_bytes();
-                    bytes.starts_with(b"-B")
-                        || bytes.starts_with(b"-Xclang")
-                        || bytes.starts_with(b"-Xassembler")
-                        || bytes.starts_with(b"-mllvm")
-                })
-                && !environment.iter().any(|(name, value)| {
-                    !value.is_empty()
-                        && matches!(
-                            name.to_str(),
-                            Some("CCC_OVERRIDE_OPTIONS" | "GCC_EXEC_PREFIX" | "COMPILER_PATH")
-                        )
-                })
-                && validate_automatic_c_toolchain(&self.executable, &environment).is_ok()
-                && super::c_driver_environment::source_epoch_candidates(&environment).is_some()
-            {
-                let executable = self.executable.clone();
-                let args = parsed_args.clone();
-                let directory = cwd.clone();
-                let stdin = self.stdin.clone();
-                let proof = source_proof.clone();
-                super::preparation::blocking(pool, move || {
-                    let environment = super::c_driver_environment::qualify_source_epoch(
-                        environment,
-                        |candidate| {
-                            let (candidate_output, candidate_paths, candidate_query) =
-                                super::gcc::trace_source_preprocessing(
-                                    kind,
-                                    &executable,
-                                    &args,
-                                    &directory,
-                                    candidate,
-                                    stdin.as_deref(),
-                                    (crate::server::activity::IntervalKind::CAlternateClockPreprocessor, proof.as_ref()),
-                                )?;
-                            Ok(candidate_query == query
-                                && candidate_output.status == output.status
-                                && candidate_output.stdout == output.stdout
-                                && candidate_output.stderr == output.stderr
-                                && candidate_paths == paths)
-                        },
-                    );
-                    (output, paths, environment)
-                })
-                .await?
-            } else {
-                (output, paths, environment)
-            };
             // The original preprocessing and executable closure have already
             // been observed. Canonical macro spelling is used in the replay
             // argv, key, recorded metadata and verbose diagnostics alike.
@@ -2518,7 +2470,7 @@ where
             digest.audit_field("options/environment");
             for (name, value) in &environment {
                 if matches!(name.to_str(), Some("PATH" | "LD_LIBRARY_PATH" | "TMPDIR"))
-                    || (!absolute_identity && name == "SOURCE_DATE_EPOCH")
+                    || name == "SOURCE_DATE_EPOCH"
                 {
                     continue;
                 }
@@ -2619,7 +2571,11 @@ where
                     &directory,
                     &query_environment,
                     stdin.as_deref(),
-                    (crate::server::activity::IntervalKind::CPreprocessor, None),
+                    (
+                        false,
+                        crate::server::activity::IntervalKind::CPreprocessor,
+                        None,
+                    ),
                 )
             })
             .await??;
@@ -3379,6 +3335,7 @@ where
                         &environment,
                         None,
                         (
+                            true,
                             crate::server::activity::IntervalKind::CTokenlessPreprocessor,
                             proof.as_ref(),
                         ),

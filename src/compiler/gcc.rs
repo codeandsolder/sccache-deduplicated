@@ -1280,6 +1280,49 @@ fn selected_source_query(
     })
 }
 
+/// Replace only compiler-provided clock macros for key preprocessing.
+/// Explicit command-line definitions and undefinitions remain real inputs.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn key_clock_arguments(arguments: &mut Vec<OsString>) -> Result<()> {
+    let macros = [
+        ("__DATE__", r#"-D__DATE__="Jan  1 1970""#),
+        ("__TIME__", r#"-D__TIME__="00:00:00""#),
+        (
+            "__TIMESTAMP__",
+            r#"-D__TIMESTAMP__="Thu Jan  1 00:00:00 1970""#,
+        ),
+    ];
+    let mut explicit = [false; 3];
+    for argument in
+        ArgsIter::new(arguments.iter().cloned(), (ARGS, clang::ARGS)).with_double_dashes()
+    {
+        if let Argument::WithValue("-D" | "-U", PreprocessorArgument(value), _) = argument? {
+            let name = value
+                .as_encoded_bytes()
+                .split(|byte| matches!(byte, b'=' | b'('))
+                .next();
+            for (index, (builtin, _)) in macros.iter().enumerate() {
+                explicit[index] |= name == Some(builtin.as_bytes());
+            }
+        }
+    }
+    let overrides = macros
+        .into_iter()
+        .zip(explicit)
+        .filter(|(_, explicit)| !explicit)
+        .map(|((_, definition), _)| OsString::from(definition))
+        .collect::<Vec<_>>();
+    if !overrides.is_empty() {
+        arguments.splice(0..0, overrides);
+        let end = arguments
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(arguments.len());
+        arguments.insert(end, "-Wno-builtin-macro-redefined".into());
+    }
+    Ok(())
+}
+
 // Trace the actual source frontend used for the key and caller depfile.
 // The preprocessor-only action cannot reproduce PCH reinclusion or
 // named-module AST loading. Select the reader without generating code.
@@ -1291,7 +1334,8 @@ pub(super) fn trace_source_preprocessing(
     cwd: &Path,
     environment: &[(OsString, OsString)],
     stdin: Option<&[u8]>,
-    proof: (
+    (key_clock, phase, proof): (
+        bool,
         crate::server::activity::IntervalKind,
         Option<&super::source_preprocessing::Policy>,
     ),
@@ -1300,7 +1344,10 @@ pub(super) fn trace_source_preprocessing(
     super::discovery::DiscoveryPaths,
     SourceQuery,
 )> {
-    let environment = environment.iter().cloned().collect();
+    let mut environment: std::collections::BTreeMap<_, _> = environment.iter().cloned().collect();
+    if key_clock {
+        environment.insert("SOURCE_DATE_EPOCH".into(), "0".into());
+    }
     let private = tempfile::Builder::new()
         .prefix("sccache-source-replay-")
         .tempdir()?;
@@ -1330,7 +1377,7 @@ pub(super) fn trace_source_preprocessing(
         if kind == CCompilerKind::Clang {
             args.common_args = clang::metadata_query_options(args.common_args)?;
         }
-        let arguments = frontend_query_arguments(
+        let mut arguments = frontend_query_arguments(
             &args,
             PreprocessMode::PreserveSourceLocations,
             action,
@@ -1345,6 +1392,9 @@ pub(super) fn trace_source_preprocessing(
                 },
             },
         );
+        if key_clock && action == "-E" {
+            key_clock_arguments(&mut arguments)?;
+        }
         let depfile = args
             .dependency_args
             .windows(2)
@@ -1359,11 +1409,11 @@ pub(super) fn trace_source_preprocessing(
             private: private.path(),
             excluded: &excluded,
             stdin,
-            phase: proof.0,
+            phase,
             depfile,
         }
         .run(if query == SourceQuery::Preprocessor {
-            proof.1
+            proof
         } else {
             None
         })?;
@@ -1572,6 +1622,68 @@ mod test {
     use fs::File;
     use fs_err as fs;
     use itertools::assert_equal;
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn key_clock_macros_are_stable_without_changing_explicit_definitions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(
+            root.path().join("clock.h"),
+            b"#define INDIRECT __TIME__\nconst char *stamp = __TIMESTAMP__;\n",
+        )?;
+        let source = root.path().join("clock.c");
+        fs::write(
+            &source,
+            b"#include \"clock.h\"\nconst char *date = __DATE__, *time = INDIRECT;\n",
+        )?;
+        let run = |compiler: &str, epoch: &str, key: bool, explicit: bool| -> Result<Vec<u8>> {
+            let mut arguments = vec![OsString::from("-E"), "-P".into(), "-Werror".into()];
+            if explicit {
+                arguments.extend([
+                    "-Wno-builtin-macro-redefined".into(),
+                    "-D".into(),
+                    r#"__DATE__="explicit""#.into(),
+                ]);
+            }
+            arguments.push(source.as_os_str().to_owned());
+            if key {
+                key_clock_arguments(&mut arguments)?;
+            }
+            let output = process::Command::new(compiler)
+                .args(arguments)
+                .env("SOURCE_DATE_EPOCH", if key { "0" } else { epoch })
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(output.stdout)
+        };
+        for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
+            if !Path::new(compiler).is_file() {
+                continue;
+            }
+            let actual = run(compiler, "1700000000", false, false)?;
+            let changed = run(compiler, "1800000000", false, false)?;
+            assert_ne!(actual, changed);
+            let first = run(compiler, "1700000000", true, false)?;
+            fs::File::open(&source)?.set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345)),
+            )?;
+            fs::File::open(root.path().join("clock.h"))?.set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(54321)),
+            )?;
+            assert_eq!(first, run(compiler, "1800000000", true, false)?);
+            assert_ne!(first, actual);
+            let explicit = run(compiler, "1800000000", true, true)?;
+            assert!(String::from_utf8(explicit)?.contains("explicit"));
+        }
+        Ok(())
+    }
+
     use std::io::Write;
 
     use super::*;
