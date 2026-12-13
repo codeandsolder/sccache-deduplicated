@@ -12,10 +12,13 @@ use crate::{
 };
 
 /// Whether the query's result may be reused from a verified witness.
-/// Hardware-sensitive and opaque invocations always execute.
+/// Opaque invocations always execute. Hardware capabilities are stable within
+/// the host-local memo lifetime.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reuse {
     Verified,
+    /// A synthetic query of an already identified compiler on this host.
+    Immutable(crate::build_runtime::ContentId),
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     VerifiedTokenlessSyntax,
     CaptureOnly,
@@ -131,9 +134,12 @@ pub(super) fn run_sync(
                 arguments,
                 stdin.map(super::probe_memo::ProbeInput::Stdin),
             )
-            .host_sensitive(reuse == Reuse::CaptureOnly)
+            .capture_only(reuse == Reuse::CaptureOnly)
             .interval(reuse.interval());
-            return memo.run_sync(&invocation);
+            return match reuse {
+                Reuse::Immutable(identity) => memo.run_immutable(&invocation, identity),
+                _ => memo.run_sync(&invocation),
+            };
         }
     }
     let mut command = crate::compiler::process_command(executable);

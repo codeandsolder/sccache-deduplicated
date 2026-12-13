@@ -5,7 +5,7 @@ use crate::{
         LookupKind, ObservedPath, RuntimeObservation,
         source_protocol::{
             ANALYSIS_COMPLETE, ANALYZED_SOURCE, COMPILATION_COMPLETE, END_SOURCE_ACCESS,
-            SourceAccess,
+            STARTUP_BEGIN, STARTUP_END, SourceAccess,
         },
     },
 };
@@ -23,6 +23,8 @@ pub(super) struct SourceScopes {
     driver: Option<BuildPath>,
     primary: Option<Pid>,
     active: BTreeMap<Pid, (PathBuf, SourceAccess)>,
+    startup: Option<Pid>,
+    startup_seen: bool,
 }
 
 impl SourceScopes {
@@ -83,6 +85,28 @@ impl SourceScopes {
         operation: u64,
         path: &[u8],
     ) -> Result<Option<RuntimeObservation>> {
+        if operation == STARTUP_BEGIN {
+            ensure!(
+                !self.startup_seen && self.active.is_empty(),
+                "duplicate or nested compiler startup"
+            );
+            self.startup_seen = true;
+            self.startup = Some(pid);
+            return Ok(Some(RuntimeObservation::SourceStartupBegin {
+                cwd: ObservedPath::new(path.to_vec())?,
+            }));
+        }
+        if operation == STARTUP_END {
+            ensure!(
+                self.startup.take() == Some(pid),
+                "unpaired compiler startup end"
+            );
+            return Ok(Some(RuntimeObservation::SourceStartupEnd {
+                virtual_sysroot: (!path.is_empty())
+                    .then(|| ObservedPath::new(path.to_vec()))
+                    .transpose()?,
+            }));
+        }
         if matches!(
             operation,
             ANALYZED_SOURCE | ANALYSIS_COMPLETE | COMPILATION_COMPLETE
@@ -115,6 +139,10 @@ impl SourceScopes {
         }
         let access = SourceAccess::decode(operation).context("unknown compiler source access")?;
         ensure!(
+            access != SourceAccess::Startup && self.startup.is_none(),
+            "invalid compiler loader scope during startup"
+        );
+        ensure!(
             !path.is_empty() && !path.contains(&0),
             "invalid source operand"
         );
@@ -133,6 +161,13 @@ impl SourceScopes {
     }
 
     pub(super) fn access(&self, pid: Pid, path: &Path, kind: &LookupKind) -> Option<SourceAccess> {
+        if self.startup == Some(pid) {
+            return matches!(
+                kind,
+                LookupKind::Metadata { .. } | LookupKind::Readlink { .. }
+            )
+            .then_some(SourceAccess::Startup);
+        }
         let (operand, access) = self.active.get(&pid)?;
         if path.as_os_str().as_bytes() != operand.as_os_str().as_bytes() {
             return None;
@@ -149,6 +184,9 @@ impl SourceScopes {
     }
 
     pub(super) fn task_ended(&mut self, pid: Pid) -> Result<()> {
+        if self.startup == Some(pid) {
+            self.startup = None;
+        }
         ensure!(
             self.active.remove(&pid).is_none(),
             "compiler source scope interrupted"
@@ -188,6 +226,34 @@ fn mapping_contains(line: &[u8], ip: u64, image: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_scope_does_not_attribute_other_threads_or_later_accesses() -> Result<()> {
+        let mut scopes = SourceScopes::default();
+        let pid = Pid::from_raw(1);
+        let other = Pid::from_raw(2);
+        let path = Path::new("/rust/lib/rustlib/rustc-src/rust/compiler/rustc/src/main.rs");
+        let stat = LookupKind::Metadata { flags: 0, mask: 0 };
+        scopes.marker(pid, STARTUP_BEGIN, b"/src")?;
+        assert_eq!(scopes.access(pid, path, &stat), Some(SourceAccess::Startup));
+        assert_eq!(scopes.access(other, path, &stat), None);
+        assert_eq!(
+            scopes.access(
+                pid,
+                path,
+                &LookupKind::Open {
+                    flags: libc::O_RDONLY as u64,
+                    resolve: 0,
+                    boundary: None,
+                    absolute_operand: true,
+                }
+            ),
+            None
+        );
+        scopes.marker(pid, STARTUP_END, b"/rust")?;
+        assert_eq!(scopes.access(pid, path, &stat), None);
+        Ok(())
+    }
+
     #[test]
     fn only_exact_thread_and_operand_get_source_role() -> Result<()> {
         let mut scopes = SourceScopes::default();

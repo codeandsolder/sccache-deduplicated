@@ -14,6 +14,16 @@ Successful `statfs` and `fstatfs` calls on those logical objects expose a consis
 
 Admitted tree ownership is established by the fixed sandbox UID/GID; modes, link counts and explicit access/modification timestamp updates retain their kernel semantics. Logical change time is the canonical compiler timestamp, because physical ctime cannot be materialized portably. Birth time and filesystem-specific statx extensions (direct I/O alignment, subvolume and atomic write capabilities) are not supported by the logical filesystem. Mount-root status remains visible. Implicit access/modification time updates of writable files still use the execution clock; this is a separate clock contract, not part of backing filesystem identity.
 
+### Rust optional source installations
+
+With virtual imported source locations and the admitted provenance companion,
+rustc's two compiler-owned startup probes do not create dependencies on
+optional source components. The companion attests the actual configuration
+phase and clears the unused local source-base options before session creation.
+Independent observations of the same files (including proc macros, symlinks,
+metadata and contents) retain their ordinary runtime dependency semantics.
+Explicit translation and unqualified probes are not projected.
+
 ### Observed Rust incremental work products
 
 An observed Rust compilation may retain compiler work products across ordinary source edits when the matching pinned provenance companion is installed. Its qualified source-loader receipts distinguish graph-owned source reads from independent native content and metadata observations, including hardlink aliases and descriptor metadata. The retained external guard binds the exact execution context and all independent obligations. The full action key always binds the current verified source contents. Preflight replays the retained receipt against the current caller; final warm approval requires the union of retained and current observations to reproduce that full current evidence and the same external guard. A changed external dependency or unrepresentable new closure establishes a cold proof. Source provenance does not authorize an incomplete warm early artifact. See `contrib/codeandsolder/native-rust-provenance/README.md` for the pinned companion and installation contract.
@@ -379,9 +389,13 @@ Native compiler actions instead use a reproducible compilation contract:
 source, generated and toolchain input snapshots have deterministic timestamps
 and canonical permissions (0644 for non-executable files, 0755 for executable
 files). Worker compiler umask is 0022. Native C driver environments use the C
-locale, UTC, private temporary storage, and a canonical SOURCE_DATE_EPOCH
-(default 0); explicitly supplied valid epochs are retained in canonical decimal
-form. Rust compiler environments normalize the epoch unless the source observes
+locale, UTC and private temporary storage. For native GCC/Clang source replay,
+the key query uses a fixed epoch and canonical source metadata (including
+anonymous stdin). Compiler builtins and user macro definitions are not
+redefined. SOURCE_DATE_EPOCH is an execution-only environment input. A miss runs the compiler with the
+caller's actual epoch (or the real clock if absent); a hit returns the prior
+artifact regardless of elapsed time. Driver-only actions retain their
+deterministic default epoch. Rust compiler environments normalize the epoch unless the source observes
 its original value through env!/option_env!. Driver response files are expanded
 before constructing the execution action, rather than keyed by their incidental
 filename or quoting. Extension-loading arguments retain the environment needed
@@ -417,11 +431,9 @@ orchestration environment, and ELF loader list queries use their loader
 inputs instead of arbitrary environment. Both execute the reduced command,
 not just a reduced key, and retain witnesses for selected and missing files.
 
-This policy must also be realized during dependency discovery, not merely in
-the cache key. In particular, GCC's client-side __TIMESTAMP__ expansion still
-observes source mtime despite SOURCE_DATE_EPOCH, and opaque Rust procedural
-macros can observe caller metadata during discovery. These paths require
-consistent normalized discovery before deploying the complete contract.
+The synthetic epoch applies to source-key discovery and its projected query,
+not to compilation. Opaque Rust procedural macros can observe caller metadata
+during discovery; that remains a separate concern.
 Compiler randomness and other arbitrary extension behavior are not yet
 universally normalized.
 

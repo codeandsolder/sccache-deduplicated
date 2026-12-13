@@ -2656,10 +2656,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
 fn is_c_preprocessing_launch(span: &opentelemetry_proto::tonic::trace::v1::Span) -> bool {
     matches!(
         span.name.as_str(),
-        "c_preprocessor"
-            | "c_preprocessor_alternate_clock"
-            | "c_preprocessor_tokenless"
-            | "c_preprocessor_projected"
+        "c_preprocessor" | "c_preprocessor_tokenless" | "c_preprocessor_projected"
     )
 }
 
@@ -3121,9 +3118,8 @@ fn verify_caller_owned_proof_variants(
     let command = |extra: &[&str], epoch: &str, cpath: Option<&Path>| {
         fixture.command(service, direct, extra, epoch, cpath)
     };
-    // Different options, observed search environment and clocks
-    // establish independent proofs, each reusable on the next hit.
-    let mut previous_clock = None;
+    // Different options and observed search environments establish independent
+    // proofs, each reusable on the next hit. Clock changes reuse the same proof.
     for (extra, epoch, cpath) in [
         (&["-DPROOF_OPTION=53"][..], "1700000000", None),
         (
@@ -3132,7 +3128,6 @@ fn verify_caller_owned_proof_variants(
             Some(cwd.join("environment")),
         ),
         (&["-DPROOF_CLOCK"][..], "1700000000", None),
-        (&["-DPROOF_CLOCK"][..], "1800000000", None),
     ] {
         let (changed, trace, changed_object, changed_dep, changed_diagnostics, _) =
             run_with(extra, epoch, cpath.as_deref())?;
@@ -3142,11 +3137,6 @@ fn verify_caller_owned_proof_variants(
         );
         assert!(trace.1 > 0, "changed compiler query skipped preprocessing");
         assert_ne!(changed_object, object);
-        if extra == ["-DPROOF_CLOCK"]
-            && let Some(previous) = previous_clock.replace(changed_object.clone())
-        {
-            assert_ne!(previous, changed_object, "changed clock was not observed");
-        }
         fs::write(cwd.join("out/probe.d"), b"not the compiler's dependencies")?;
         let (repeat, trace, repeat_object, repeat_dep, repeat_diagnostics, _) =
             run_with(extra, epoch, cpath.as_deref())?;
@@ -3155,6 +3145,12 @@ fn verify_caller_owned_proof_variants(
         assert_eq!(repeat_object, changed_object);
         assert_eq!(repeat_dep, changed_dep);
         assert_eq!(repeat_diagnostics, changed_diagnostics);
+        if extra == ["-DPROOF_CLOCK"] {
+            let (repeat, trace, bytes, _, _, _) = run_with(extra, "1800000000", None)?;
+            assert_c_source_proof_hits(&changed, &repeat);
+            assert_eq!(trace.1, 0, "clock-only change launched a frontend");
+            assert_eq!(bytes, changed_object);
+        }
     }
     // A failed compiler query is never retained as a successful proof.
     let mut failure = None;
@@ -3201,7 +3197,9 @@ fn trace_rust_closure_pair(
         root.join("closure_probe.rs"),
         "pub fn closure_probe() -> u32 { 42 }",
     )?;
-    let artifact = root.join("libclosure_probe.rmeta");
+    // Metadata-only compilation can use a static dependency plan. Exercise an
+    // observed native action so both execution and replay have runtime receipts.
+    let artifact = root.join("closure_probe.o");
     let mut produced = None;
     for _ in 0..2 {
         let output = service
@@ -3211,7 +3209,7 @@ fn trace_rust_closure_pair(
                 "--crate-name",
                 "closure_probe",
                 "--crate-type=rlib",
-                "--emit=metadata",
+                "--emit=obj",
                 "closure_probe.rs",
             ])
             .current_dir(root)
@@ -3944,33 +3942,88 @@ fn run_rust_target_audit(
     Ok(())
 }
 
-/// The epoch affects C only through the expansion that the compiler consumes.
-/// Equal expanded dates must share a result even when the epochs differ.
+/// Clock-only changes reuse the actual first compilation, including
+/// indirect macro expansions, file timestamps and explicit epoch settings.
 fn run_c_epoch_audit(service: &LocalService, root: &Path, config: &Path) -> Result<()> {
-    let directory = root.join("epoch");
-    fs::create_dir(&directory)?;
-    fs::write(directory.join("date.c"), b"const char *date = __DATE__;\n")?;
-    let compile = |epoch: &str| -> Result<((String, String), Vec<u8>)> {
-        let output = service
-            .command(executable::sccache())
-            .args(["/usr/bin/gcc", "-c", "date.c", "-o", "date.o"])
-            .current_dir(&directory)
-            .env("SCCACHE_CONF", config)
-            .env("SOURCE_DATE_EPOCH", epoch)
-            .env("SCCACHE_LOG", "sccache::native_action=info")
-            .output()?;
-        Ok((action_report(&output)?, fs::read(directory.join("date.o"))?))
-    };
-    let ((key, source), first) = compile("0")?;
-    assert_eq!(source, "worker");
-    assert!(first.windows(11).any(|bytes| bytes == b"Jan  1 1970"));
-    let ((same, source), second) = compile("1")?;
-    assert_eq!((same, source), (key.clone(), "hit".into()));
-    assert_eq!(first, second);
-    let ((different, source), third) = compile("86400")?;
-    assert_eq!(source, "worker");
-    assert_ne!(key, different);
-    assert!(third.windows(11).any(|bytes| bytes == b"Jan  2 1970"));
+    for compiler in ["gcc", "clang"] {
+        let executable_path = Path::new("/usr/bin").join(compiler);
+        if !executable_path.is_file() {
+            continue;
+        }
+        let directory = root.join(format!("epoch-{compiler}"));
+        fs::create_dir(&directory)?;
+        fs::write(
+            directory.join("clock.h"),
+            b"#define CLOCK __TIME__\nconst char *stamp = __TIMESTAMP__;\n",
+        )?;
+        let source = directory.join("date.c");
+        fs::write(
+            &source,
+            b"#include \"clock.h\"\nconst char *date = __DATE__, *time = CLOCK;\n",
+        )?;
+        let compile =
+            |epoch: Option<&str>, extra: &[&str]| -> Result<((String, String), Vec<u8>)> {
+                let mut command = service.command(executable::sccache());
+                command
+                    .arg(&executable_path)
+                    .args(["-c", "date.c", "-o", "date.o"])
+                    .args(extra)
+                    .current_dir(&directory)
+                    .env("SCCACHE_CONF", config)
+                    .env("SCCACHE_LOG", "sccache::native_action=info");
+                if let Some(epoch) = epoch {
+                    command.env("SOURCE_DATE_EPOCH", epoch);
+                } else {
+                    command.env_remove("SOURCE_DATE_EPOCH");
+                }
+                let output = command.output()?;
+                Ok((action_report(&output)?, fs::read(directory.join("date.o"))?))
+            };
+        let ((key, origin), first) = compile(Some("1700000000"), &[])?;
+        assert_eq!(origin, "worker");
+        assert!(first.windows(11).any(|bytes| bytes == b"Nov 14 2023"));
+        assert!(first.windows(8).any(|bytes| bytes == b"22:13:20"));
+        for epoch in [Some("1800000000"), None, Some("0")] {
+            fs::File::open(&source)?.set_times(
+                fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(12345)),
+            )?;
+            let ((same, origin), bytes) = compile(epoch, &[])?;
+            assert_eq!((same, origin), (key.clone(), "hit".into()));
+            assert_eq!(first, bytes);
+        }
+        fs::write(&source, b"#include \"clock.h\"\nconst char *date = __DATE__, *time = CLOCK;\nint changed = 1;\n")?;
+        let ((different, origin), fresh) = compile(Some("1800000000"), &[])?;
+        assert_eq!(origin, "worker");
+        assert_ne!(key, different);
+        assert!(fresh.windows(11).any(|bytes| bytes == b"Jan 15 2027"));
+        assert!(fresh.windows(8).any(|bytes| bytes == b"08:00:00"));
+        for (options, expected) in [
+            (&[r#"-D__DATE__="explicit-date""#][..], "explicit-date"),
+            (
+                &[r#"-Wp,-D__DATE__="forwarded-date""#][..],
+                "forwarded-date",
+            ),
+            (
+                &["-Xpreprocessor", r#"-D__DATE__="preprocessor-date""#][..],
+                "preprocessor-date",
+            ),
+        ] {
+            let mut flags = vec!["-Werror", "-Wno-builtin-macro-redefined"];
+            flags.extend(options);
+            let ((explicit, origin), custom) = compile(Some("1800000000"), &flags)?;
+            assert_eq!(origin, "worker");
+            assert_ne!(explicit, different);
+            assert!(
+                custom
+                    .windows(expected.len())
+                    .any(|bytes| bytes == expected.as_bytes())
+            );
+            let ((same, origin), repeat) = compile(Some("1700000000"), &flags)?;
+            assert_eq!((same, origin), (explicit, "hit".into()));
+            assert_eq!(custom, repeat);
+        }
+    }
     Ok(())
 }
 
@@ -15646,6 +15699,7 @@ fn assembler_fixture_spec(
     source_tree: &sccache::build_runtime::PreparedTree,
 ) -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
+        unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: sccache::build_runtime::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,

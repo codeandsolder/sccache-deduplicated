@@ -143,7 +143,7 @@ benchmark records should be imported into production.
 
 ### C/C++ preparation intervals
 
-The `c_preprocessor`, `c_preprocessor_alternate_clock`,
+The `c_preprocessor`,
 `c_preprocessor_tokenless` and `c_preprocessor_projected` intervals denote
 actual frontend query launches, not proof lookups. A fully witnessed warm
 result hit can have none of these. The `c_source_proof`,

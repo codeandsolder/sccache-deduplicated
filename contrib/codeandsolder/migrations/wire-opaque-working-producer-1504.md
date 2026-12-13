@@ -8,7 +8,7 @@ physical inputs and exact action identity. No compiler revision allowlist or
 private intermediate decoder remains.
 
 Drain active jobs and coordinate scheduler, workers, clients, and local IPC
-participants across wire 42 and namespace protocol 38. Rollback likewise
+participants across wire 43 and namespace protocol 40. Rollback likewise
 requires a coordinated transition. CAS and catalog storage epochs do not
 change; old normalized incremental split-link results and previous link keys
 are isolated by the changed key components. Provenance journals use format 2;

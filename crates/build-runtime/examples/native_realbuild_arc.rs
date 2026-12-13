@@ -184,6 +184,7 @@ mod linux {
         platform: ContentId,
     ) -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
+            unkeyed_environment: std::collections::BTreeSet::new(),
             late_link: None,
             runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
