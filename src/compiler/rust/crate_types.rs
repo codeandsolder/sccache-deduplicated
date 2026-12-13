@@ -1,8 +1,8 @@
 //! Resolve implicit crate types using the compiler's root parser. This
 //! includes injected crate attributes, unlike the file-names print request.
 use super::{
-    ArgAssignment, ArgData, Argument, CommandCreatorSync, Context, CrateTypes, OsString, Path,
-    Result, RunCommand, run_input_output,
+    ArgAssignment, ArgData, Argument, CommandCreatorSync, CompilerQuery, Context, CrateTypes,
+    OsString, Result, Reuse,
 };
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::collections::BTreeSet;
@@ -92,33 +92,11 @@ fn root_crate_types(output: &[u8]) -> Result<EffectiveCrateTypes> {
     Ok(EffectiveCrateTypes::new(types))
 }
 
-async fn query_compiler<T: CommandCreatorSync>(
-    creator: &T,
-    executable: &Path,
-    cwd: &Path,
-    environment: &[(OsString, OsString)],
-    arguments: &[OsString],
-    stdin: Option<&[u8]>,
-) -> Result<Vec<u8>> {
-    let prepared = super::super::rust_response::prepare(executable, arguments)?;
-    let mut command = creator.clone().new_command_sync(executable);
-    command
-        .args(&prepared.args)
-        .env_clear()
-        .envs(environment.to_vec())
-        .current_dir(cwd);
-    Ok(run_input_output(command, stdin.map(<[u8]>::to_vec))
-        .await?
-        .stdout)
-}
-
 pub(super) async fn discover<T: CommandCreatorSync>(
     arguments: &[Argument<ArgData>],
     stdin: Option<&[u8]>,
     creator: &T,
-    executable: &Path,
-    cwd: &Path,
-    environment: &[(OsString, OsString)],
+    compiler: &CompilerQuery<'_>,
 ) -> Result<EffectiveCrateTypes> {
     if arguments
         .iter()
@@ -144,9 +122,10 @@ pub(super) async fn discover<T: CommandCreatorSync>(
             !matches!(arg.get_data(), Some(ArgData::Emit(_) | ArgData::OutDir(_) | ArgData::OutputFile(_)))
                 && !matches!(arg.get_data(), Some(ArgData::Unstable(ArgAssignment { key: opt, .. })) if matches!(opt.as_str(), "unpretty" | "parse-crate-root-only"))
         }).flat_map(Argument::iter_os_strings));
-        root_crate_types(
-            &query_compiler(creator, executable, cwd, environment, &query, stdin).await?,
-        )?
+        let output = compiler
+            .run_rust(creator, &query, stdin, Reuse::CaptureOnly)
+            .await?;
+        root_crate_types(&output.stdout)?
     } else {
         EffectiveCrateTypes::new(
             explicit
@@ -183,8 +162,10 @@ pub(super) async fn discover<T: CommandCreatorSync>(
             })
             .flat_map(Argument::iter_os_strings),
     );
-    let output = query_compiler(creator, executable, cwd, environment, &query, None).await?;
-    let supported = std::str::from_utf8(&output)?
+    let output = compiler
+        .run_rust(creator, &query, None, Reuse::Verified)
+        .await?;
+    let supported = std::str::from_utf8(&output.stdout)?
         .lines()
         .collect::<BTreeSet<_>>();
     types.0.retain(|kind| supported.contains(kind.as_str()));
@@ -198,6 +179,41 @@ pub(super) async fn discover<T: CommandCreatorSync>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn implicit_crate_types_are_filtered_by_actual_target_support() -> Result<()> {
+        use crate::mock_command::{MockChild, exit_status};
+        use crate::test::utils::{new_creator, next_command_calls, single_threaded_runtime};
+        use std::path::Path;
+        let runtime = single_threaded_runtime();
+        let creator = new_creator();
+        next_command_calls(&creator, |args| {
+            assert_eq!(args, ["-Zunpretty=normal", "-Zparse-crate-root-only"]);
+            Ok(MockChild::new(
+                exit_status(0),
+                "#![crate_type = \"staticlib\"]\n#![crate_type = \"dylib\"]",
+                "",
+            ))
+        });
+        next_command_calls(&creator, |args| {
+            assert_eq!(
+                args,
+                ["-Zunstable-options", "--print=supported-crate-types"]
+            );
+            Ok(MockChild::new(exit_status(0), "bin\nrlib\nstaticlib\n", ""))
+        });
+        let compiler = CompilerQuery {
+            executable: Path::new("rustc"),
+            cwd: Path::new("."),
+            environment: &[],
+            pool: runtime.handle(),
+        };
+        let types = runtime.block_on(discover(&[], None, &creator, &compiler))?;
+        assert!(types.archives().staticlib);
+        assert!(types.requires_split_link());
+        assert_eq!(types.external_linkers(), 0);
+        Ok(())
+    }
+
     #[test]
     fn only_root_crate_attributes_define_implicit_link_types() -> Result<()> {
         assert_eq!(root_crate_types(b"fn main() {}")?.external_linkers(), 1);

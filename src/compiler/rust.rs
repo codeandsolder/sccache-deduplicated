@@ -861,20 +861,13 @@ where
     let start = time::Instant::now();
     let mut arguments = arguments;
     arguments.extend([OsString::from("--print"), OsString::from("file-names")]);
-    let prepared = super::rust_response::prepare(executable, &arguments)?;
-    trace!("get_compiler_outputs: {:?}", prepared.args);
     let outputs = CompilerQuery {
         executable,
         cwd,
         environment: env_vars,
         pool: &tokio::runtime::Handle::current(),
     }
-    .run_checked(
-        creator,
-        prepared,
-        stdin.map(<[u8]>::to_vec),
-        Reuse::CaptureOnly,
-    )
+    .run_rust(creator, &arguments, stdin, Reuse::CaptureOnly)
     .await?;
 
     let outstr = String::from_utf8(outputs.stdout).context("Error parsing rustc output")?;
@@ -1009,7 +1002,7 @@ impl ParsedArguments {
             environment: env,
             pool: &tokio::runtime::Handle::current(),
         }
-        .run_checked(creator, arguments, Some(Vec::new()), Reuse::Verified)
+        .run_rust(creator, &arguments, Some(&[]), Reuse::Verified)
         .await?;
         let probe_name = format!("{}{STATIC_ARCHIVE_PROBE_SUFFIX}", self.crate_name);
         let naming = StaticArchiveNaming::parse(&output.stdout, &probe_name)?;
@@ -2086,6 +2079,19 @@ enum CpuQueryKind {
 }
 
 impl CompilerQuery<'_> {
+    async fn run_rust<T: CommandCreatorSync>(
+        &self,
+        creator: &T,
+        arguments: &[OsString],
+        stdin: Option<&[u8]>,
+        reuse: Reuse,
+    ) -> Result<process::Output> {
+        let prepared = super::rust_response::prepare(self.executable, arguments)?;
+        trace!("rustc query: {:?}", prepared.args);
+        self.run_checked(creator, prepared, stdin.map(<[u8]>::to_vec), reuse)
+            .await
+    }
+
     async fn profile<T: CommandCreatorSync>(
         &self,
         creator: T,
@@ -3450,17 +3456,16 @@ where
                 .flat_map(Argument::iter_os_strings)
                 .collect::<Vec<_>>();
             arguments.push("--print=crate-name".into());
-            let prepared = super::rust_response::prepare(&self.executable, &arguments)?;
             let name = CompilerQuery {
                 executable: &self.executable,
                 cwd: &cwd,
                 environment: &env_vars,
                 pool,
             }
-            .run_checked(
+            .run_rust(
                 creator,
-                prepared,
-                self.stdin.as_deref().map(<[u8]>::to_vec),
+                &arguments,
+                self.stdin.as_deref(),
                 Reuse::CaptureOnly,
             )
             .await?;
@@ -3749,9 +3754,12 @@ where
                     &effective_arguments,
                     self.stdin.as_deref(),
                     creator,
-                    &self.executable,
-                    &cwd,
-                    &query_env,
+                    &CompilerQuery {
+                        executable: &self.executable,
+                        cwd: &cwd,
+                        environment: &query_env,
+                        pool,
+                    },
                 )
                 .await?;
                 self.parsed_args.crate_types = types.archives();
