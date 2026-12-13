@@ -4530,6 +4530,17 @@ int main(int argc, char **argv) {
 #[test]
 #[ignore = "requires installed GCC and Linux ptrace"]
 fn normalized_witness_preserves_preprocessing_and_rejects_header_shadowing() -> Result<()> {
+    verify_normalized_source_witness("/usr/bin/gcc")
+}
+
+#[test]
+#[ignore = "requires installed Clang and Linux ptrace"]
+fn normalized_witness_preserves_clang_preprocessing() -> Result<()> {
+    verify_normalized_source_witness("/usr/bin/clang")
+}
+
+#[cfg(test)]
+fn verify_normalized_source_witness(compiler: &str) -> Result<()> {
     let root = tempfile::tempdir()?;
     let cwd = root.path().canonicalize()?;
     let private = cwd.join("private");
@@ -4550,7 +4561,7 @@ fn normalized_witness_preserves_preprocessing_and_rejects_header_shadowing() -> 
     let excluded = BTreeSet::from([depfile.clone()]);
     std::thread::sleep(Duration::from_secs(4));
     let run = |mode| {
-        let mut command = Command::new("/usr/bin/gcc");
+        let mut command = Command::new(compiler);
         command
             .current_dir(&cwd)
             .env_clear()
