@@ -165,7 +165,9 @@ async fn cancelled_tree_publication_retains_content_until_durable_commit() -> Re
         .inner
         .publications
         .register(std::iter::once(blob.id))?;
-    let mut future = Box::pin(store.publish_tree_pinned_async(target, Vec::new(), reserve));
+    let verified = crate::VerifiedOwnerManifest::new(target)?;
+    let mut future =
+        Box::pin(store.publish_verified_tree_pinned_async(verified, Vec::new(), reserve));
     // Poll once to admit it, then drop the response waiter before the drain
     // can run on this single-thread runtime.
     poll_fn(|cx| {

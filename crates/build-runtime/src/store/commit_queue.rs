@@ -18,6 +18,7 @@ use super::{
 };
 use crate::{
     ActionFingerprint, ActionKey, ActionMode, Artifact, ResultManifest, TreeLease, TreeManifest,
+    VerifiedOwnerManifest,
 };
 
 const QUEUE_CAPACITY: usize = 256;
@@ -106,8 +107,29 @@ impl<T, R> PublicationJob<T, R> {
     }
 }
 
+enum TreeDeclaration {
+    Raw(TreeManifest),
+    Verified(Arc<VerifiedOwnerManifest<TreeManifest>>),
+}
+
+impl TreeDeclaration {
+    fn manifest(&self) -> &TreeManifest {
+        match self {
+            Self::Raw(manifest) => manifest,
+            Self::Verified(tree) => tree.manifest(),
+        }
+    }
+
+    fn verify(self, store: &NativeStore) -> Result<Arc<VerifiedOwnerManifest<TreeManifest>>> {
+        match self {
+            Self::Raw(manifest) => store.verify_tree_declaration(manifest),
+            Self::Verified(tree) => Ok(tree),
+        }
+    }
+}
+
 struct TreeRequest {
-    manifest: TreeManifest,
+    manifest: TreeDeclaration,
     staged: Vec<StagedBlob>,
 }
 
@@ -144,7 +166,7 @@ impl<T> Completion<T> {
 impl Request {
     fn cost(&self) -> usize {
         match self {
-            Self::Tree(work) => work.payload.manifest.entries.len().max(1),
+            Self::Tree(work) => work.payload.manifest.manifest().entries.len().max(1),
             Self::Result(work) => {
                 work.payload
                     .manifest
@@ -174,8 +196,12 @@ impl Request {
         match self {
             Self::Tree(work) => work
                 .advance(|request| {
-                    PreparedTree::new(store, Cow::Owned(request.manifest), request.staged)
-                        .map(PublicationProgress::Continue)
+                    PreparedTree::from_verified(
+                        store,
+                        &request.manifest.verify(store)?,
+                        request.staged,
+                    )
+                    .map(PublicationProgress::Continue)
                 })
                 .map(Prepared::Tree),
             Self::Result(work) => work
@@ -268,6 +294,26 @@ impl NativeStore {
     pub async fn publish_tree_pinned_async<R: Send + 'static>(
         &self,
         manifest: TreeManifest,
+        staged: Vec<StagedBlob>,
+        retained: R,
+    ) -> Result<TreeLease> {
+        self.queue_tree_publication(TreeDeclaration::Raw(manifest), staged, retained)
+            .await
+    }
+
+    pub(crate) async fn publish_verified_tree_pinned_async<R: Send + 'static>(
+        &self,
+        tree: Arc<VerifiedOwnerManifest<TreeManifest>>,
+        staged: Vec<StagedBlob>,
+        retained: R,
+    ) -> Result<TreeLease> {
+        self.queue_tree_publication(TreeDeclaration::Verified(tree), staged, retained)
+            .await
+    }
+
+    async fn queue_tree_publication<R: Send + 'static>(
+        &self,
+        manifest: TreeDeclaration,
         staged: Vec<StagedBlob>,
         retained: R,
     ) -> Result<TreeLease> {

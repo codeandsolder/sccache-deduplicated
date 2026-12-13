@@ -739,7 +739,7 @@ impl Pins {
                 manifest: snapshot.manifest,
                 data: LeasedContent {
                     inner: Arc::clone(inner),
-                    blobs: snapshot.blobs,
+                    blobs: Arc::new(snapshot.blobs),
                 },
             });
             self.results.insert(result, Arc::downgrade(&content));
@@ -3618,13 +3618,13 @@ impl std::ops::Deref for ResultLease {
 /// accessible only through a lease that retains the relevant eviction pins.
 pub struct LeasedContent {
     inner: Arc<Inner>,
-    blobs: BTreeMap<ContentId, u64>,
+    blobs: Arc<BTreeMap<ContentId, u64>>,
 }
 
 impl LeasedContent {
     /// Unique content lengths in the verified closure.
     #[must_use = "use the pinned content map"]
-    pub const fn blobs(&self) -> &BTreeMap<ContentId, u64> {
+    pub fn blobs(&self) -> &BTreeMap<ContentId, u64> {
         &self.blobs
     }
 

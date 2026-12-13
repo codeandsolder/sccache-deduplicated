@@ -999,7 +999,9 @@ mod tests {
         restore_clock(&clock, "txg birth state\n103 1 C\n104 2 O\n")?;
         transfer.admit(&store)?;
         let manifest = real_zfs_group_manifest(&[payload.as_slice()])?;
-        let lease = transfer.publish_async(&store, manifest).await?;
+        let lease = transfer
+            .publish_async(&store, crate::VerifiedOwnerManifest::new(manifest)?)
+            .await?;
         let mut decoded = Vec::new();
         std::io::Read::read_to_end(&mut lease.open_blob(blob.id)?, &mut decoded)?;
         assert_eq!(decoded, payload);
@@ -1472,7 +1474,9 @@ mod tests {
             }
         }
         assert_eq!(transfer.missing(), [] as [BlobRef; 0]);
-        let lease = transfer.publish_async(&store, manifest).await?;
+        let lease = transfer
+            .publish_async(&store, crate::VerifiedOwnerManifest::new(manifest)?)
+            .await?;
         let mut measured = 0;
         for bytes in payloads {
             let id = ContentId::of(bytes);
