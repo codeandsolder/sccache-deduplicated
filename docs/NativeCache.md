@@ -218,8 +218,9 @@ replace independent retained-reference authorization or installed-toolchain
 digest catalogs. The existing quiescent-input contract still applies.
 
 Completed native actions emit bounded `native_stage` intervals, including
-the action key, compile/codegen/link-plan/link stage, reuse or refresh mode,
-hit or worker outcome, producer and status. Query these intervals for per-action
+the action key, compile/codegen/link/command stage, reuse or refresh mode,
+hit or worker outcome, producer and status. Completed stages remain attached
+to their request across namespace replanning or later failure. Query these intervals for per-action
 cache statistics: a request root reports its final action key but is classified
 as worker-executed if any stage ran. Root request hit rates and action hit rates
 therefore have different denominators. Scheduler `native_admission` spans

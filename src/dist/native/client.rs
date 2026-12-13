@@ -1137,6 +1137,7 @@ impl NativeCacheClient {
                         attempt_root,
                         &BTreeMap::new(),
                         &BTreeMap::new(),
+                        false,
                     ) {
                         debug!("dependency receipt cannot be replayed: {error:#}");
                         return Ok(false);

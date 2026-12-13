@@ -646,19 +646,30 @@ impl DependencyResolution {
         &self,
         previous: &ExecutionRoot,
         previous_outputs: &LinkOutputs,
+        observes: bool,
     ) -> Result<()> {
-        ensure!(
-            self.root.recipe.layers.starts_with(&previous.recipe.layers)
-                && self.root.recipe.hardlinks == previous.recipe.hardlinks,
-            "live linker cannot replace admitted layers or inode equivalences"
-        );
-        for layer in &self.root.recipe.layers[previous.recipe.layers.len()..] {
+        if observes {
+            // Observed execution restarts whenever its approved root changes.
+            // A linker may therefore refine speculative caller inputs before
+            // the next attempt, but cannot rewrite any immutable layer.
             ensure!(
-                !layer.kind.is_membership()
-                    && layer.source.is_none()
-                    && layer.destination.is_none(),
-                "late linker input is not a root extension"
+                self.preserves_immutable_inputs(previous),
+                "observed linker replaces a non-runtime input"
             );
+        } else {
+            ensure!(
+                self.root.recipe.layers.starts_with(&previous.recipe.layers)
+                    && self.root.recipe.hardlinks == previous.recipe.hardlinks,
+                "live linker cannot replace admitted layers or inode equivalences"
+            );
+            for layer in &self.root.recipe.layers[previous.recipe.layers.len()..] {
+                ensure!(
+                    !layer.kind.is_membership()
+                        && layer.source.is_none()
+                        && layer.destination.is_none(),
+                    "late linker input is not a root extension"
+                );
+            }
         }
         ensure!(
             previous_outputs.iter().all(|(name, old)| {
@@ -683,6 +694,7 @@ impl DependencyResolution {
         attempt_root: TreeId,
         previous_outputs: &LinkOutputs,
         attempt_outputs: &LinkOutputs,
+        observes: bool,
     ) -> Result<()> {
         self.root.recipe.validate()?;
         validate_link_outputs(&self.outputs)?;
@@ -720,7 +732,7 @@ impl DependencyResolution {
                 DependencyRequest::Link(_) | DependencyRequest::LinkResponse(_),
                 DependencyDecision::Link(command),
             ) => {
-                self.validate_link_extension(previous, previous_outputs)?;
+                self.validate_link_extension(previous, previous_outputs, observes)?;
                 command.validate()?;
                 ensure!(
                     command.stdin.is_none()
@@ -800,6 +812,10 @@ pub struct RuntimeSeed {
     pub directories: BTreeSet<TreePath>,
     pub content: BTreeSet<TreePath>,
     pub membership: BTreeSet<TreePath>,
+    /// Paths of the final attempt actually supplied in a qualified archive
+    /// representation. Re-derive their bytes from current caller inputs;
+    /// exact entries are not silently upgraded during receipt replay.
+    pub archive_projections: BTreeSet<TreePath>,
 }
 
 impl RuntimeSeed {
@@ -819,6 +835,9 @@ impl RuntimeSeed {
                     seed.membership.insert(path.clone());
                 } else {
                     seed.content.insert(path.clone());
+                    if layer.kind == crate::TreeLayerKind::RuntimeLinkProjection {
+                        seed.archive_projections.insert(path.clone());
+                    }
                 }
             }
         }
@@ -830,8 +849,9 @@ impl RuntimeSeed {
         ensure!(
             self.content.is_disjoint(&self.membership)
                 && self.directories.is_disjoint(&self.content)
-                && self.directories.is_disjoint(&self.membership),
-            "overlapping runtime seed entries"
+                && self.directories.is_disjoint(&self.membership)
+                && self.archive_projections.is_subset(&self.content),
+            "overlapping or unbound runtime seed entries"
         );
         Ok(())
     }

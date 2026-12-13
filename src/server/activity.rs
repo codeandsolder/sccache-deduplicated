@@ -364,7 +364,6 @@ impl StageEvidence {
         let stage = match report.stage {
             NativeStage::Compile => "compile",
             NativeStage::Codegen => "codegen",
-            NativeStage::LinkPlan => "link_plan",
             NativeStage::Link => "link",
             NativeStage::Command => "command",
         };

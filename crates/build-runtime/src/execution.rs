@@ -518,7 +518,7 @@ impl GeneratedBaseline {
 
 // The proof travels with the CAS tree, including cross-worker seed
 // replication. It is never mounted into rustc's private directory.
-const INCREMENTAL_PROOF_FILE: &str = ".sccache-runtime-proof-v2";
+const INCREMENTAL_PROOF_FILE: &str = ".sccache-runtime-proof-v3";
 
 /// Exact pinned CAS session offered for origin preflight. The origin may
 /// authorize this proof, not another head published while it was resolving.

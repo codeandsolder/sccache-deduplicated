@@ -40,7 +40,7 @@ use crate::{
     },
 };
 
-use super::{Compilation, CompileResult, NativePackaging};
+use super::{Compilation, NativePackaging};
 
 mod provenance_capture;
 pub(super) mod runtime_dependencies;
@@ -1130,6 +1130,12 @@ impl NativeCompilerClient {
         let provenance_directory = self.provenance_directory.clone();
         let provenance_limit = self.policy.max_metadata_bytes;
         let provenance_plan = provenance_directory.as_ref().map(|_| plan.clone());
+        let split_link = !plan.spec.working_inputs.is_empty();
+        let initial_companions = if split_link {
+            NativeLink::stage_companions(&plan)
+        } else {
+            Vec::new()
+        };
         let result = match &self.endpoint {
             Endpoint::Direct(_) => {
                 let action = crate::dist::native::action::ActionControl::new(Duration::from_secs(
@@ -1190,22 +1196,16 @@ impl NativeCompilerClient {
             .lock()
             .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))?
             .take();
-        let key = resolved.as_ref().map_or(Ok(key), |plan| {
-            let request = plan.spec.action_request()?;
-            let fingerprint = request.action_fingerprint()?;
-            let verified_key = fingerprint.key()?;
-            if verified_key != key {
-                crate::server::activity::observe_action_fingerprint(&fingerprint, verified_key);
-            }
-            record_native_argument_evidence(plan, verified_key);
-            let key = verified_key;
-            debug!(
-                "Verified native action {key:?}: result={:?}; command={:?}; scratch={:?}; outputs={:?}; root={:?}",
-                fingerprint.components, plan.spec.command.input_components()?,
-                plan.spec.scratch, plan.spec.outputs, plan.spec.root.id
-            );
-            Ok::<_, anyhow::Error>(key)
-        })?;
+        let key = verified_action_key(key, resolved.as_ref())?;
+        if split_link && result.output.status.success() {
+            // Live discovery can add or withdraw companions. Rejoin only
+            // those in the final approved delivery contract, including hits.
+            let staged = resolved
+                .as_ref()
+                .map_or(initial_companions, NativeLink::stage_companions);
+            pool.spawn_blocking(move || NativeLink::join_companions(staged))
+                .await??;
+        }
         let result = record_completed_provenance(
             result,
             provenance_directory,
@@ -1217,6 +1217,28 @@ impl NativeCompilerClient {
         .await?;
         Ok((result, key))
     }
+}
+
+fn verified_action_key(
+    key: crate::build_runtime::ActionKey,
+    resolved: Option<&CompilerPlan>,
+) -> Result<crate::build_runtime::ActionKey> {
+    resolved.map_or(Ok(key), |plan| {
+        let request = plan.spec.action_request()?;
+        let fingerprint = request.action_fingerprint()?;
+        let verified_key = fingerprint.key()?;
+        if verified_key != key {
+            crate::server::activity::observe_action_fingerprint(&fingerprint, verified_key);
+        }
+        record_native_argument_evidence(plan, verified_key);
+        let key = verified_key;
+        debug!(
+            "Verified native action {key:?}: result={:?}; command={:?}; scratch={:?}; outputs={:?}; root={:?}",
+            fingerprint.components, plan.spec.command.input_components()?,
+            plan.spec.scratch, plan.spec.outputs, plan.spec.root.id
+        );
+        Ok::<_, anyhow::Error>(key)
+    })
 }
 
 fn record_native_command(plan: &CompilerPlan) -> Result<crate::build_runtime::ActionKey> {
@@ -1678,6 +1700,7 @@ struct CachedRuntimeNamespace {
 struct CompilerPlan {
     runtime_namespace: Option<CachedRuntimeNamespace>,
     live_link_inputs: Option<Arc<link_inputs::LinkInputs>>,
+    live_link_source: Option<link_projection::LiveSource>,
     runtime_coordinates: Vec<dist::PathLayout>,
     runtime_link_required: BTreeSet<TreePath>,
     runtime_link_contexts: Vec<ContentId>,
@@ -2069,6 +2092,7 @@ impl CompilerPlan {
         &self,
         invocation: &link_capture::CapturedInvocation,
         scope: &link_capture::LinkProbeScope,
+        replay: Option<&crate::build_runtime::wire::RuntimeSeed>,
     ) -> Result<BTreeSet<PathBuf>> {
         let mut recipe = self.spec.root.recipe.clone();
         recipe.layers.retain(|layer| {
@@ -2102,7 +2126,25 @@ impl CompilerPlan {
             let admitted = if let Some(admitted) = scope.explicit_mount_contains(&path) {
                 admitted
             } else {
-                immutable.contains(&TreePath::new(path.as_bytes()[1..].to_vec())?)?
+                let relative = TreePath::new(path.as_bytes()[1..].to_vec())?;
+                // The replay starts from provisional admission, not the
+                // final attempt. A pathname retained in its approved caller
+                // seed was already admitted when the worker observed it.
+                // Requalify it through the current origin linker closure
+                // instead of treating its recorded snapshot as generated.
+                // Private generated trees never acquire caller authority
+                // from a historical seed.
+                let retained = replay.is_some_and(|seed| {
+                    (seed.content.contains(&relative) || seed.membership.contains(&relative))
+                        && !self.spec.working_inputs.iter().any(|root| {
+                            relative == *root
+                                || relative
+                                    .as_bytes()
+                                    .strip_prefix(root.as_bytes())
+                                    .is_some_and(|suffix| suffix.starts_with(b"/"))
+                        })
+                });
+                retained || immutable.contains(&relative)?
             };
             if !admitted {
                 generated.extend([operand.clone(), resolved.clone()]);
@@ -2138,7 +2180,6 @@ impl CompilerPlan {
         outputs: &link_inputs::auxiliary::AuxiliaryOutputs,
         companions: &link_inputs::auxiliary::AuxiliaryOutputs,
         cwd: &Path,
-        live: bool,
     ) -> Result<()> {
         let layout = runtime_dependencies::link_output_layout(self, outputs, companions, cwd)?;
         self.runtime_private_outputs.extend(layout.private);
@@ -2164,7 +2205,7 @@ impl CompilerPlan {
                 );
                 if existing_name != &name {
                     ensure!(
-                        !live || !required || output.required,
+                        !required || output.required,
                         "linker companion conflicts with existing output presence"
                     );
                     output.required |= required;
@@ -2180,14 +2221,12 @@ impl CompilerPlan {
                     "linker companion destination changed"
                 );
             }
-            if live {
-                self.live_companions
-                    .insert(name.clone(), self.spec.outputs[&name].clone());
-                self.seen_live_companions
-                    .entry(name)
-                    .and_modify(|previous| previous.required |= required)
-                    .or_insert(declared);
-            }
+            self.live_companions
+                .insert(name.clone(), self.spec.outputs[&name].clone());
+            self.seen_live_companions
+                .entry(name)
+                .and_modify(|previous| previous.required |= required)
+                .or_insert(declared);
         }
         self.spec.validate()
     }
@@ -2211,88 +2250,6 @@ impl CompilerPlan {
         self.live_companions.clone_from(&self.seen_live_companions);
         self.spec.validate()?;
         Ok(true)
-    }
-
-    fn complete_link_inputs(
-        &mut self,
-        inputs: &link_inputs::LinkInputs,
-        captures: Vec<link_capture::CapturedInvocation>,
-        cache: &SourceDigestCache,
-        native: Option<&NativePreparation>,
-    ) -> Result<()> {
-        let mut required = BTreeSet::new();
-        let mut project_metadata = !self.link_metadata.is_empty();
-        let mut archives = link_projection::ArchiveRoles::new(!self.link_archives.is_empty());
-        for invocation in captures {
-            let scope = link_capture::LinkProbeScope::new(self)?;
-            let generated = self.generated_paths(&invocation, &scope)?;
-            let prepared = inputs.prepare_captured(
-                &invocation,
-                &generated,
-                cache,
-                native,
-                link_inputs::ProjectionRequest {
-                    metadata: project_metadata,
-                    archives: archives.enabled(),
-                },
-            )?;
-            project_metadata &= prepared.metadata_projection;
-            archives.observe(&prepared.trees, prepared.archive_projection.as_ref());
-            for tree in &prepared.trees {
-                required.extend(tree.manifest().entries.keys().cloned());
-            }
-            self.runtime_coordinates.push(prepared.coordinates);
-            self.extend_inputs(prepared.trees)?;
-            self.declare_link_outputs(
-                &prepared.outputs,
-                &prepared.linker_companions,
-                &invocation.cwd,
-                false,
-            )?;
-        }
-        if !self.spec.command.arguments.iter().any(|arg| {
-            arg.windows(b"codegen-backend".len())
-                .any(|part| part == b"codegen-backend")
-        }) {
-            self.project_link_sources(&required, project_metadata)?;
-            let paths = archives.selected(&self.link_archives, &self.inputs);
-            let replacements = link_projection::derive(
-                &self.inputs[1],
-                &paths,
-                |session, originals| {
-                    native.map_or_else(
-                        || {
-                            Ok(vec![
-                                crate::build_runtime::OwnerProjection::Unavailable;
-                                originals.len()
-                            ])
-                        },
-                        |native| native.client.project_archive_batch(session, originals),
-                    )
-                },
-                |reference| {
-                    native
-                        .context("missing native archive owner transport")?
-                        .client
-                        .reference_provider(reference)
-                },
-            )?;
-            if !replacements.is_empty() {
-                self.archive_projections
-                    .extend(replacements.iter().map(|(path, replacement)| {
-                        (
-                            path.clone(),
-                            crate::build_runtime::provenance::ArchiveInputProjection {
-                                original: replacement.original,
-                                projected: replacement.projected,
-                            },
-                        )
-                    }));
-                let projected = self.inputs[1].replace_file_references(replacements)?;
-                self.replace_link_source(projected)?;
-            }
-        }
-        Ok(())
     }
 
     /// Preserve the actual linker dependency selection and all independently
@@ -2346,9 +2303,149 @@ impl CompilerPlan {
         self.spec.validate()
     }
 
+    /// Keep compiler-qualified link candidates outside provisional admission.
+    /// Their exact original snapshots stay at the origin until the observed
+    /// linker or independent runtime access establishes a need for them.
+    /// This also lets a receipt be reconsidered when only discarded archive
+    /// metadata has changed, rather than salting admission with unused bytes.
+    fn prepare_live_link_source(&mut self) -> Result<()> {
+        let source = &self.inputs[1];
+        let requested = self
+            .link_metadata
+            .union(&self.link_archives)
+            .cloned()
+            .collect();
+        let others = self
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tree)| (index != 1).then_some(tree))
+            .collect::<Vec<_>>();
+        let eligible = link_projection::eligible_source_paths(source, &requested, &others);
+        if eligible.is_empty() {
+            return Ok(());
+        }
+        let exact = source.select_paths(eligible.iter().cloned())?;
+        let immutable = source.select_paths(
+            source
+                .manifest()
+                .entries
+                .keys()
+                .filter(|path| !eligible.contains(*path))
+                .cloned(),
+        )?;
+        let metadata = self
+            .link_metadata
+            .intersection(&eligible)
+            .cloned()
+            .collect();
+        let archives = self
+            .link_archives
+            .intersection(&eligible)
+            .cloned()
+            .collect();
+        self.replace_link_source(immutable)?;
+        self.live_link_source = Some(link_projection::LiveSource::new(exact, metadata, archives));
+        self.spec.validate()
+    }
+
+    fn project_live_link_source(
+        &mut self,
+        captured: &mut link_inputs::CapturedInputs,
+        native: Option<&NativePreparation>,
+    ) -> Result<()> {
+        let Some(source) = self.live_link_source.as_mut() else {
+            return Ok(());
+        };
+        let active = self
+            .spec
+            .root
+            .recipe
+            .layers
+            .iter()
+            .filter(|layer| !layer.kind.is_link_source() && !layer.kind.is_membership())
+            .map(|layer| layer.tree)
+            .collect::<BTreeSet<_>>();
+        let others = self
+            .inputs
+            .iter()
+            .filter(|tree| active.contains(&tree.id()))
+            .collect::<Vec<_>>();
+        let update = source.observe(captured, &others, native)?;
+        self.install_live_link_source(update)
+    }
+
+    fn restore_independent_link_source(&mut self, tree: &PreparedTree) -> Result<()> {
+        if let Some(source) = &mut self.live_link_source
+            && let Some(update) = source.restore_independent(tree, &self.archive_projections)?
+        {
+            self.install_live_link_source(update)?;
+        }
+        Ok(())
+    }
+
+    fn finish_live_link_source(
+        &mut self,
+        actual: &BTreeSet<TreePath>,
+        observed: &BTreeSet<TreePath>,
+    ) -> Result<bool> {
+        let previous = self.spec.root.id;
+        if let Some(source) = &mut self.live_link_source
+            && let Some(update) =
+                source.finish_attempt(actual, observed, &self.archive_projections)?
+        {
+            self.install_live_link_source(update)?;
+        }
+        Ok(self.spec.root.id != previous)
+    }
+
+    fn install_live_link_source(
+        &mut self,
+        update: link_projection::LinkSourceUpdate,
+    ) -> Result<()> {
+        let mut recipe = self.spec.root.recipe.clone();
+        let previous = recipe
+            .layers
+            .iter()
+            .filter(|layer| layer.kind.is_link_source())
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut next = Vec::new();
+        for (kind, tree) in [
+            (TreeLayerKind::RuntimeLinkSource, update.exact),
+            (TreeLayerKind::RuntimeLinkProjection, update.projected),
+        ] {
+            if tree.manifest().entries.is_empty() {
+                continue;
+            }
+            let id = tree.id();
+            next.push(TreeLayer {
+                tree: id,
+                kind,
+                source: None,
+                destination: None,
+            });
+            // Every newly referenced tree must reach the origin input
+            // provider, even if a previous attempt admitted the same ID.
+            if !previous.iter().any(|layer| layer.tree == id) {
+                self.inputs.push(tree);
+            }
+        }
+        if previous != next {
+            recipe.layers.retain(|layer| !layer.kind.is_link_source());
+            recipe.layers.extend(next);
+            recipe.hardlinks.clear();
+            recipe.capture_hardlinks(&self.inputs)?;
+            self.install_composition(PreparedComposition::new(recipe, &self.inputs)?, true)?;
+        }
+        self.archive_projections = update.provenance;
+        self.spec.validate()
+    }
+
     /// Append the directory topology and discovered content as one new
     /// immutable namespace. No intermediate membership-only root is used.
     fn extend_runtime_inputs(&mut self, members: PreparedTree, tree: PreparedTree) -> Result<()> {
+        self.restore_independent_link_source(&tree)?;
         if !self.extend_layers(
             Some(members),
             vec![tree],
@@ -2416,7 +2513,7 @@ impl CompilerPlan {
         pending: &mut Option<PendingLiveLink>,
     ) -> Result<crate::build_runtime::wire::DependencyDecision> {
         use crate::build_runtime::wire::DependencyDecision;
-        match self.resolve_live_link(native, &request, Arc::clone(&scope)) {
+        match self.resolve_live_link(native, &request, Arc::clone(&scope), None) {
             Ok(command) => Ok(DependencyDecision::Link(Box::new(command))),
             Err(error) => {
                 let Some(need) = error.downcast_ref::<link_capture::NeedLinkProbe>() else {
@@ -2442,6 +2539,7 @@ impl CompilerPlan {
         native: &NativePreparation,
         request: &crate::build_runtime::wire::LinkRequest,
         scope: Arc<link_capture::LinkProbeScope>,
+        replay: Option<&crate::build_runtime::wire::RuntimeSeed>,
     ) -> Result<CommandSpec> {
         let inputs = Arc::clone(
             self.live_link_inputs
@@ -2449,20 +2547,23 @@ impl CompilerPlan {
                 .context("missing live linker inputs")?,
         );
         let mut capture = link_capture::CapturedInvocation::from_request(request)?;
-        let generated = self.generated_paths(&capture, &scope)?;
+        let generated = self.generated_paths(&capture, &scope, replay)?;
         capture.configure_live_scope(generated.clone(), scope)?;
-        let prepared = inputs.prepare_captured(
+        let mut prepared = inputs.prepare_captured(
             &capture,
             &generated,
             &native.client.toolchain_digests,
             Some(native),
-            link_inputs::ProjectionRequest::default(),
+            self.live_link_source.as_ref().map_or_else(
+                link_inputs::ProjectionRequest::default,
+                link_projection::LiveSource::request,
+            ),
         )?;
         let command = prepared.live_command(&capture, &self.spec.command)?;
         if self.spec.runtime_dependencies.observes() {
             self.bind_live_link_context(&capture, &command)?;
         }
-        self.runtime_coordinates.push(prepared.coordinates);
+
         let kind = if self.spec.runtime_dependencies.observes() {
             // Keep the preflight closure of the linkers actually invoked
             // in this attempt. Earlier provisional linker selections may
@@ -2477,13 +2578,10 @@ impl CompilerPlan {
         } else {
             TreeLayerKind::Immutable
         };
+        self.project_live_link_source(&mut prepared, Some(native))?;
+        self.runtime_coordinates.push(prepared.coordinates);
         self.extend_inputs_inner(prepared.trees, kind, false)?;
-        self.declare_link_outputs(
-            &prepared.outputs,
-            &prepared.linker_companions,
-            &capture.cwd,
-            true,
-        )?;
+        self.declare_link_outputs(&prepared.outputs, &prepared.linker_companions, &capture.cwd)?;
         Ok(command)
     }
 
@@ -2602,6 +2700,9 @@ impl CompilerPlan {
         self.inputs = candidate.inputs;
         self.runtime_namespace = candidate.runtime_namespace;
         self.runtime_coordinates = candidate.runtime_coordinates;
+        // A replay's root and archive representations form one transaction.
+        self.live_link_source = candidate.live_link_source;
+        self.archive_projections = candidate.archive_projections;
         debug!("verified runtime replay seeded cold execution");
         true
     }
@@ -2615,11 +2716,15 @@ impl CompilerPlan {
             self.spec.runtime_dependencies.observes(),
             "runtime replay requires observed action"
         );
+        if let Some(source) = &mut self.live_link_source {
+            source.constrain_replay(&replay.seed);
+        }
         for request in &replay.links {
             self.resolve_live_link(
                 native.context("missing linker preparation for replay")?,
                 request,
                 Arc::new(link_capture::LinkProbeScope::new(self)?),
+                Some(&replay.seed),
             )?;
         }
         runtime_dependencies::restore_seed(self, native, &replay.seed)?;
@@ -2853,6 +2958,7 @@ impl CompilerPlan {
         Ok(Self {
             runtime_namespace,
             live_link_inputs: None,
+            live_link_source: None,
             runtime_coordinates: vec![source_coordinates, toolchain.coordinates],
             runtime_link_required: BTreeSet::new(),
             runtime_link_contexts: Vec::new(),
@@ -3241,7 +3347,9 @@ impl NativeLink {
             if tree.kind != OutputKind::GeneratedTree {
                 continue;
             }
-            let root = &plan.destinations[tree_name];
+            let Some(root) = plan.destinations.get(tree_name) else {
+                continue;
+            };
             for (name, output) in &plan.spec.outputs {
                 if let Some(relative) = tree.generated_file_child(output)
                     && let Some(source) = plan.destinations.get(name)
@@ -3451,93 +3559,30 @@ fn prepare_dispatch(
     Ok((outputs, layout, packagers))
 }
 
-/// Obtain the actual linker command in a scheduler-owned, cacheable
-/// planning task. No generated compiler artifacts are published by this
-/// task. A failing discovery is explicit; there is no broad inventory or
-/// caller-side linking fallback.
-async fn prepare_link_action(
+/// Configure the final execution's live linker continuation. The same
+/// resolver handles split and whole linking, including receipt replay.
+fn prepare_live_link(
     native: &NativePreparation,
     plan: &mut CompilerPlan,
     inputs: Arc<link_inputs::LinkInputs>,
-    mode: ActionMode,
-    pool: &tokio::runtime::Handle,
-    reports: &mut Vec<crate::protocol::NativeCompileReport>,
-) -> Result<Option<NativeBuildResult>> {
-    use crate::protocol::{NativeCompileReport, NativeStage};
-    let start = Instant::now();
-    let client = &native.client;
-    let preparation = native.clone();
-    let discovery = Arc::clone(&inputs);
-    let mut base = plan.clone();
-    let admission = client.acquire_preparation().await?;
-    crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
-    let prepared = admission
-        .scope(super::preparation::blocking(pool, move || {
-            let scratch = tempfile::Builder::new()
-                .prefix("sccache-link-capture-")
-                .tempdir()?;
-            let capture = discovery
-                .relay()?
-                .map(|(basename, expected)| {
-                    link_capture::LinkCapture::configure(
-                        base.clone(),
-                        &basename,
-                        expected,
-                        scratch.path(),
-                        &preparation.client.toolchain_digests,
-                    )
-                })
-                .transpose()?;
-            if capture.is_none() {
-                base.complete_link_inputs(
-                    &discovery,
-                    Vec::new(),
-                    &preparation.client.toolchain_digests,
-                    Some(&preparation),
-                )?;
-            }
-            Ok::<_, anyhow::Error>((base, capture, scratch))
-        }))
-        .await??;
-    drop(admission);
-    let (base, capture, scratch) = prepared;
-    *plan = base;
-    let Some((capture, capture_plan)) = capture else {
-        return Ok(None);
-    };
-    crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
-    let (result, key) = Arc::clone(client)
-        .execute(capture_plan, mode, BTreeSet::new(), pool)
-        .await?;
-    reports.push(crate::server::activity::native_stage(NativeCompileReport {
-        key,
-        mode,
-        source: result.source,
-        stage: NativeStage::LinkPlan,
-        successful: result.output.status.success(),
-        duration: start.elapsed(),
-    }));
-    if !result.output.status.success() {
-        return Ok(Some(result));
+) -> Result<()> {
+    let relay = inputs.relay()?;
+    if !plan.spec.working_inputs.is_empty()
+        && !plan.spec.command.arguments.iter().any(|arg| {
+            arg.windows(b"codegen-backend".len())
+                .any(|part| part == b"codegen-backend")
+        })
+    {
+        plan.project_link_sources(&BTreeSet::new(), relay.is_none())?;
+        if relay.is_some() {
+            plan.prepare_live_link_source()?;
+        }
     }
-    let preparation = native.clone();
-    let mut completed = plan.clone();
-    let admission = client.acquire_preparation().await?;
-    crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
-    *plan = admission
-        .scope(super::preparation::blocking(pool, move || {
-            let _scratch = scratch;
-            completed.complete_link_inputs(
-                &inputs,
-                capture.read(preparation.client.policy.max_metadata_bytes)?,
-                &preparation.client.toolchain_digests,
-                Some(&preparation),
-            )?;
-            Ok::<_, anyhow::Error>(completed)
-        }))
-        .await??;
-    drop(admission);
-    Ok(None)
+    if let Some((basename, expected)) = relay {
+        link_capture::configure_live(plan, &basename, expected, &native.client.toolchain_digests)?;
+        plan.live_link_inputs = Some(inputs);
+    }
+    Ok(())
 }
 
 fn deliver_compiler_messages(
@@ -3590,47 +3635,20 @@ async fn execute_split_link(
             .context("missing successful codegen manifest")?;
         let admission = client.acquire_preparation().await?;
         crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
-        let (link, mut link_plan, artifact) = admission
+        let preparation = native.clone();
+        let (link, link_plan, artifact) = admission
             .scope(super::preparation::blocking(pool, move || {
-                let (link_plan, artifact) = link.plan(&plan, &manifest, &lease.provider)?;
+                let (mut link_plan, artifact) = link.plan(&plan, &manifest, &lease.provider)?;
+                prepare_live_link(&preparation, &mut link_plan, Arc::clone(&link.inputs))?;
                 Ok::<_, anyhow::Error>((link, link_plan, artifact))
             }))
             .await??;
         drop(admission);
-        let failure = prepare_link_action(
-            native,
-            &mut link_plan,
-            Arc::clone(&link.inputs),
-            mode,
-            pool,
-            reports,
-        )
-        .await?;
-        let staged_companions = NativeLink::stage_companions(&link_plan);
         let stage_start = Instant::now();
-        let (mut linked, key) = if let Some(mut failure) = failure {
-            generated.output.stdout.append(&mut failure.output.stdout);
-            generated.output.stderr.append(&mut failure.output.stderr);
-            failure.output.stdout = generated.output.stdout;
-            failure.output.stderr = generated.output.stderr;
-            return Ok(failure);
-        } else {
-            crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
-            Arc::clone(client)
-                .execute(link_plan, mode, BTreeSet::new(), pool)
-                .await?
-        };
-        if linked.output.status.success() {
-            pool.spawn_blocking(move || {
-                NativeLink::join_companions(staged_companions)?;
-                link.publish(&artifact)
-            })
-            .await??;
-        }
-        generated.output.stdout.append(&mut linked.output.stdout);
-        generated.output.stderr.append(&mut linked.output.stderr);
-        linked.output.stdout = generated.output.stdout;
-        linked.output.stderr = generated.output.stderr;
+        crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
+        let (mut linked, key) = Arc::clone(client)
+            .execute(link_plan, mode, BTreeSet::new(), pool)
+            .await?;
         reports.push(crate::server::activity::native_stage(NativeCompileReport {
             key,
             mode,
@@ -3639,6 +3657,14 @@ async fn execute_split_link(
             successful: linked.output.status.success(),
             duration: stage_start.elapsed(),
         }));
+        if linked.output.status.success() {
+            pool.spawn_blocking(move || link.publish(&artifact))
+                .await??;
+        }
+        generated.output.stdout.append(&mut linked.output.stdout);
+        generated.output.stderr.append(&mut linked.output.stderr);
+        linked.output.stdout = generated.output.stdout;
+        linked.output.stderr = generated.output.stderr;
         Ok(linked)
     } else {
         Ok(generated)
@@ -3656,22 +3682,7 @@ async fn prepare_whole_link(
     let admission = invocation.client.acquire_preparation().await?;
     plan = admission
         .scope(super::preparation::blocking(pool, move || {
-            if let Some((basename, expected)) = inputs.relay()? {
-                link_capture::configure_live(
-                    &mut plan,
-                    &basename,
-                    expected,
-                    &native.client.toolchain_digests,
-                )?;
-                plan.live_link_inputs = Some(inputs);
-            } else {
-                plan.complete_link_inputs(
-                    &inputs,
-                    Vec::new(),
-                    &native.client.toolchain_digests,
-                    Some(&native),
-                )?;
-            }
+            prepare_live_link(&native, &mut plan, inputs)?;
             Ok::<_, anyhow::Error>(plan)
         }))
         .await??;
@@ -3750,9 +3761,9 @@ pub(super) async fn compile(
     compilation: Box<dyn Compilation>,
     identity: (ActionMode, &ContentId),
     pool: &tokio::runtime::Handle,
-) -> Result<(CompileResult, process::Output)> {
+    reports: &mut Vec<crate::protocol::NativeCompileReport>,
+) -> Result<process::Output> {
     let client = &invocation.client;
-    let start = Instant::now();
     let physical_replay = compilation.native_exact_replay();
     let relocate_split_dwarf = compilation.native_relocatable_split_dwarf();
     let gcov_delivery = compilation.native_gcov_delivery();
@@ -3815,7 +3826,6 @@ pub(super) async fn compile(
         .await??;
     drop(preparation);
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
-    let mut reports = Vec::new();
     let mut result = if let Some(RustLinkExecution::Split(link)) = split {
         Box::pin(execute_split_link(
             &invocation,
@@ -3823,7 +3833,7 @@ pub(super) async fn compile(
             *link,
             mode,
             pool,
-            &mut reports,
+            reports,
         ))
         .await?
     } else {
@@ -3834,6 +3844,17 @@ pub(super) async fn compile(
         let result = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
             .await;
+        // Preserve completed stages even when their delivered result needs a
+        // physical replay. The successful compiler work already happened.
+        if let Ok((result, executed_key)) = &result {
+            reports.push(record_compiler_stage(
+                result,
+                *executed_key,
+                mode,
+                direct_link,
+                stage_start,
+            ));
+        }
         if let Some((replay, original_key)) = physical_replay
             && requires_physical_replay(&result)
         {
@@ -3852,27 +3873,17 @@ pub(super) async fn compile(
                 replay,
                 (mode, &key),
                 pool,
+                reports,
             ))
             .await;
         }
-        let (result, executed_key) = result?;
-        reports.push(record_compiler_stage(
-            &result,
-            executed_key,
-            mode,
-            direct_link,
-            stage_start,
-        ));
-        result
+        result?.0
     };
     report_source_reuse(&invocation);
     if let Some(artifact) = stdout_artifact {
         artifact.deliver(&mut result.output, pool).await?;
     }
-    Ok((
-        CompileResult::Native(reports, start.elapsed()),
-        deliver_compiler_messages(result.output, delivery),
-    ))
+    Ok(deliver_compiler_messages(result.output, delivery))
 }
 
 #[cfg(all(test, feature = "native-store"))]
@@ -4038,6 +4049,143 @@ mod tests {
         Ok(result)
     }
 
+    fn fixture_live_link(
+        current: &CompilerPlan,
+        next: &mut CompilerPlan,
+        native: &NativePreparation,
+        request: &crate::build_runtime::wire::LinkRequest,
+        execution: &crate::build_runtime::LinkExecution<'_>,
+        checkpoint: &mut crate::build_runtime::Checkpoint<'_>,
+        requests: &mut Vec<crate::build_runtime::wire::DependencyRequest>,
+    ) -> Result<crate::build_runtime::LinkReply> {
+        use crate::build_runtime::{
+            LinkExit, LinkReply,
+            wire::{DependencyDecision, DependencyRequest, LinkResponse},
+        };
+        let scope = Arc::new(link_capture::LinkProbeScope::new(next)?);
+        let mut pending = None;
+        requests.push(DependencyRequest::Link(Box::new(request.clone())));
+        let invocation = request.invocation_id()?;
+        let mut decision =
+            next.resolve_live_link_round(native, request.clone(), scope, &mut pending)?;
+        let command = loop {
+            match decision {
+                DependencyDecision::Link(command) => break command,
+                DependencyDecision::LinkSnapshot(probes) => {
+                    let response = LinkResponse {
+                        invocation,
+                        snapshots: execution.snapshot_link_paths(&probes, checkpoint)?,
+                    };
+                    requests.push(DependencyRequest::LinkResponse(Box::new(response.clone())));
+                    let (mut request, expected, scope) =
+                        pending.take().context("missing fixture pending probes")?;
+                    ensure!(
+                        response.answers(&expected),
+                        "fixture response does not match pending probes"
+                    );
+                    request.append_response(response)?;
+                    decision =
+                        next.resolve_live_link_round(native, request, scope, &mut pending)?;
+                }
+                _ => anyhow::bail!("unexpected fixture linker decision"),
+            }
+        };
+        if next.spec.root.id != current.spec.root.id
+            || next.live_companions != current.live_companions
+        {
+            return Ok(LinkReply {
+                status: LinkExit::Restart,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            });
+        }
+        execution.run(&command, checkpoint)
+    }
+
+    fn verify_fixture_replay_identity(
+        replayed: &CompilerPlan,
+        executed: &CompilerPlan,
+    ) -> Result<()> {
+        let actual = replayed.spec.action_request()?.action_fingerprint()?;
+        let expected = executed.spec.action_request()?.action_fingerprint()?;
+        if actual != expected {
+            let actual_root = replayed
+                .spec
+                .root
+                .recipe
+                .compose_prepared(&replayed.inputs)?;
+            let expected_root = executed
+                .spec
+                .root
+                .recipe
+                .compose_prepared(&executed.inputs)?;
+            let paths = actual_root
+                .entries
+                .keys()
+                .chain(expected_root.entries.keys())
+                .collect::<BTreeSet<_>>();
+            for path in paths
+                .into_iter()
+                .filter(|path| actual_root.entries.get(*path) != expected_root.entries.get(*path))
+                .take(32)
+            {
+                eprintln!(
+                    "replay namespace difference {path:?}: replay={:?} executed={:?}",
+                    actual_root.entries.get(path),
+                    expected_root.entries.get(path)
+                );
+            }
+            eprintln!(
+                "replay archive roles: {:?}; executed archive roles: {:?}",
+                replayed.archive_projections, executed.archive_projections
+            );
+            eprintln!(
+                "replay link context: {:?}; executed link context: {:?}",
+                replayed.runtime_link_contexts, executed.runtime_link_contexts
+            );
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(replayed.spec.outputs, executed.spec.outputs);
+        Ok(())
+    }
+
+    fn verify_fixture_link_replay(
+        plan: &CompilerPlan,
+        next: &CompilerPlan,
+        native: &NativePreparation,
+        replay: &crate::build_runtime::wire::RuntimeReplay,
+    ) -> Result<()> {
+        use crate::build_runtime::wire::DependencyDecision;
+        let mut replayed = plan.clone();
+        let DependencyDecision::Verified { evidence, .. } =
+            replayed.replay_runtime(Some(native), replay)?
+        else {
+            anyhow::bail!("live link receipt did not verify against the original plan");
+        };
+        replayed.spec.resolve_dependencies(Some(evidence))?;
+        verify_fixture_replay_identity(&replayed, next)?;
+        // A replay hit may subsequently become an exact-result
+        // miss. Exercise the same verified seed and live linker
+        // observations again, without a new planning action.
+        let mut seeded = plan.clone();
+        let verified = seeded
+            .revalidate_runtime_seed(Some(native), replay)
+            .context("live link receipt did not qualify cold execution")?;
+        assert!(seeded.seed_cold_runtime(verified.plan));
+        let DependencyDecision::Verified { evidence, .. } =
+            seeded.replay_runtime(Some(native), replay)?
+        else {
+            anyhow::bail!("seeded live link could not be revalidated");
+        };
+        seeded.spec.resolve_dependencies(Some(evidence))?;
+        verify_fixture_replay_identity(&seeded, next)?;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fixture owns one observed execution transaction, including incremental state and its paired continuation callbacks"
+    )]
     fn execute_observed_fixture(
         plan: &CompilerPlan,
         store: &NativeStore,
@@ -4048,25 +4196,36 @@ mod tests {
         Vec<crate::build_runtime::runtime_receipt::RuntimeReceipt>,
     )> {
         use crate::build_runtime::{
-            ObservationAttempt, ObservedIncrementalSeed, execute_observed,
+            Checkpoint, LinkExecution, LiveLinker, ObservationAttempt, ObservedIncrementalSeed,
+            execute_observed,
             wire::{
-                DependencyDecision, DependencyDiscovery, DependencyRequest, RuntimeDependencies,
+                DependencyDecision, DependencyDiscovery, DependencyRequest, LinkRequest,
+                RuntimeDependencies,
             },
         };
         let RuntimeDependencies::Observe { max_attempts } = plan.spec.runtime_dependencies else {
             anyhow::bail!("fixture requires runtime observation");
         };
+        let native = plan
+            .spec
+            .late_link
+            .as_ref()
+            .map(|_| test_preparation(&config()?))
+            .transpose()?;
         let mut current = plan.clone();
         let mut receipts = Vec::new();
         let seed = ObservedIncrementalSeed::select(&current.spec, store, 64 << 20)?;
         let mut reuse_incremental = matches!(
             current.preflight_runtime(
-                None,
+                native.as_ref(),
                 seed.as_ref().map(ObservedIncrementalSeed::proof),
-                None
+                None,
             )?,
             DependencyDecision::Preflight { reuse: true }
         );
+        let mut requests = vec![DependencyRequest::Preflight(
+            seed.as_ref().map(|seed| Box::new(seed.proof().clone())),
+        )];
         for _ in 0..max_attempts {
             let active = current.spec.input_trees();
             let leases = current
@@ -4075,7 +4234,33 @@ mod tests {
                 .filter(|tree| active.contains(&tree.id()))
                 .map(|tree| tree.import(store).map(Arc::new))
                 .collect::<Result<Vec<_>>>()?;
-            let mut next = current.clone();
+            let state = RefCell::new((current.clone(), &mut requests));
+            let mut resolve = |request: &LinkRequest,
+                               execution: &LinkExecution<'_>,
+                               checkpoint: &mut Checkpoint<'_>| {
+                let mut state = state.borrow_mut();
+                let (next, requests) = &mut *state;
+                let native = native
+                    .as_ref()
+                    .context("missing fixture linker preparation")?;
+                fixture_live_link(
+                    &current, next, native, request, execution, checkpoint, requests,
+                )
+            };
+            let mut linker = current
+                .spec
+                .late_link
+                .as_ref()
+                .map(|config| -> Result<_> {
+                    Ok(LiveLinker {
+                        control: config.control.clone(),
+                        metadata_limit: 64 << 20,
+                        max_requests: usize::try_from(config.max_requests)?,
+                        resolve: &mut resolve,
+                    })
+                })
+                .transpose()?;
+            let mut retry = false;
             let result = execute_observed(
                 &current.spec,
                 store,
@@ -4088,9 +4273,26 @@ mod tests {
                     approve_early: None,
                     incremental_seed: seed.as_ref().filter(|_| reuse_incremental),
                     metadata_limit: 64 * 1024 * 1024,
-                    linker: None,
+                    linker: linker.as_mut(),
                     approve: &mut |_, receipt, _| {
-                        let decision = runtime_dependencies::resolve(&mut next, None, &receipt)?;
+                        let mut state = state.borrow_mut();
+                        let (next, requests) = &mut *state;
+                        let decision = if let Some(native) = &native {
+                            next.resolve_runtime_attempt(
+                                native,
+                                &receipt,
+                                current.spec.root.id,
+                                &current.live_companions,
+                            )?
+                        } else {
+                            runtime_dependencies::resolve(next, None, &receipt)?
+                        };
+                        if !matches!(decision, DependencyDecision::Verified { .. }) {
+                            next.runtime_link_required.clear();
+                            next.runtime_link_contexts.clear();
+                            next.seen_live_companions.clear();
+                        }
+                        requests.push(DependencyRequest::Runtime(Box::new(receipt.clone())));
                         receipts.push(receipt);
                         match decision {
                             DependencyDecision::Verified {
@@ -4101,7 +4303,7 @@ mod tests {
                                 Ok(Some(incremental_guard))
                             }
                             DependencyDecision::Retry | DependencyDecision::RetryCold => {
-                                reuse_incremental = false;
+                                retry = true;
                                 Ok(None)
                             }
                             _ => anyhow::bail!("unexpected fixture runtime decision"),
@@ -4109,29 +4311,26 @@ mod tests {
                     },
                 },
             )?;
+            let (next, _) = state.into_inner();
             if let Some(mut result) = result {
-                let discovery = DependencyDiscovery::from_execution(
-                    std::iter::once(DependencyRequest::Preflight(
-                        seed.as_ref().map(|seed| Box::new(seed.proof().clone())),
-                    ))
-                    .chain(
-                        receipts
-                            .iter()
-                            .cloned()
-                            .map(|receipt| DependencyRequest::Runtime(Box::new(receipt))),
-                    ),
-                    &next.spec.root,
-                    |id| {
+                let discovery =
+                    DependencyDiscovery::from_execution(requests, &next.spec.root, |id| {
                         Ok(next
                             .inputs
                             .iter()
                             .find(|tree| tree.id() == id)
                             .context("missing fixture discovery input")?
                             .manifest())
-                    },
-                )?;
+                    })?;
+                if let (Some(native), DependencyDiscovery::Runtime(replay)) = (&native, &discovery)
+                {
+                    verify_fixture_link_replay(plan, &next, native, replay)?;
+                }
                 result.qualify_incremental(&discovery)?;
                 return Ok((result, next, receipts));
+            }
+            if retry {
+                reuse_incremental = false;
             }
             current = next;
         }
@@ -4419,32 +4618,37 @@ mod tests {
                 file, encoding,
             )?))
         });
-        let cache = SourceDigestCache::default();
         let (mut link_plan, artifact) = link.plan(plan, manifest, &provider)?;
         verify_metadata_retention(&link_plan)?;
         verify_static_fixture_selection(&link_plan, cwd, static_fixture)?;
-        // Exercise the capture action without the external linker closure.
-        // No host linker is available to this execution.
-        if let Some((basename, expected)) = link.inputs.relay()? {
-            let scratch = tempfile::tempdir()?;
-            let (capture, capture_plan) = link_capture::LinkCapture::configure(
-                link_plan.clone(),
-                &basename,
-                expected,
-                scratch.path(),
-                &cache,
-            )?;
-            let captured = execute_fixture_plan(&capture_plan, store, cwd)?;
-            publish_fixture_trees(&capture_plan, &captured)?;
-            link_plan.complete_link_inputs(
-                &link.inputs,
-                capture.read(64 * 1024 * 1024)?,
-                &cache,
-                None,
-            )?;
-        } else {
-            link_plan.complete_link_inputs(&link.inputs, Vec::new(), &cache, None)?;
+        let native = test_preparation(&config()?)?;
+        prepare_live_link(&native, &mut link_plan, Arc::clone(&link.inputs))?;
+        verify_provisional_metadata_omission(&link_plan)?;
+        let policy = ExecutionPolicy {
+            platform: link_plan.spec.platform,
+            bubblewrap: "/usr/bin/bwrap".into(),
+            scratch: cwd.to_owned(),
+            timeout: Duration::from_secs(60),
+            max_result_bytes: 64 * 1024 * 1024,
+            compiler_cgroup: None,
+        };
+        let (linked, mut link_plan, receipts) =
+            execute_observed_fixture(&link_plan, store, &policy)?;
+        if !linked.status().success() {
+            let mut stderr = Vec::new();
+            if let Some(blob) = linked.diagnostics().1 {
+                linked.open_blob(blob.id)?.read_to_end(&mut stderr)?;
+            }
+            anyhow::bail!(
+                "isolated live link failed: {}",
+                String::from_utf8_lossy(&stderr)
+            );
         }
+        let (root, members) = link_plan
+            .spec
+            .root
+            .recipe
+            .compose_prepared_membership(&link_plan.inputs)?;
         {
             let source_path = TreePath::new(
                 cwd.join(name)
@@ -4454,19 +4658,9 @@ mod tests {
                     .to_vec(),
             )?;
             assert!(plan.codegen_only.contains(&source_path));
-            assert!(
-                !link_plan.inputs[1]
-                    .manifest()
-                    .entries
-                    .contains_key(&source_path)
-            );
+            assert!(!root.entries.contains_key(&source_path) || members.contains(&source_path));
         }
-        for path in &plan.link_metadata {
-            assert!(
-                !link_plan.inputs[1].manifest().entries.contains_key(path),
-                "standalone Rust metadata remained in ordinary link snapshot: {path:?}"
-            );
-        }
+        verify_observed_link_metadata(plan, &mut link_plan, &root, &members, &receipts)?;
         if cwd.join("deps/libfixture_dep.rlib").is_file() {
             let path = TreePath::new(
                 cwd.join("deps/libfixture_dep.rlib")
@@ -4481,7 +4675,6 @@ mod tests {
                 .context("local Rust archive was not projected for the actual link")?;
             assert_ne!(projection.original, projection.projected);
         }
-        let linked = execute_fixture_plan(&link_plan, store, cwd)?;
         publish_fixture_trees(&link_plan, &linked)?;
         NativeLink::join_companions(NativeLink::stage_companions(&link_plan))?;
         link.publish(&artifact)?;
@@ -4498,6 +4691,46 @@ mod tests {
         );
         assert!(!cwd.join("build/input-stage.rlink").exists());
         Ok(replayed)
+    }
+
+    fn verify_provisional_metadata_omission(plan: &CompilerPlan) -> Result<()> {
+        let root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
+        for path in &plan.link_metadata {
+            assert!(
+                !root.entries.contains_key(path),
+                "frontend metadata was admitted before live linking: {path:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_observed_link_metadata(
+        original: &CompilerPlan,
+        executed: &mut CompilerPlan,
+        root: &TreeManifest,
+        members: &BTreeSet<TreePath>,
+        receipts: &[crate::build_runtime::runtime_receipt::RuntimeReceipt],
+    ) -> Result<()> {
+        let receipt = receipts
+            .last()
+            .context("missing final observed link receipt")?;
+        for path in &original.link_metadata {
+            if !root.entries.contains_key(path) || members.contains(path) {
+                continue;
+            }
+            // Live rustc/linker observations supersede frontend-only role
+            // hints. A metadata file may be omitted at admission, but must
+            // be restored if the real linker process looks it up. Require
+            // both exact original bytes and evidence from the approved
+            // attempt, not merely a discovery from a discarded attempt.
+            runtime_dependencies::verify_requires_content(executed, receipt, path)?;
+            assert_eq!(
+                root.entries.get(path),
+                original.inputs[1].manifest().entries.get(path),
+                "observed frontend metadata must retain exact original representation: {path:?}"
+            );
+        }
+        Ok(())
     }
 
     fn verify_metadata_retention(plan: &CompilerPlan) -> Result<()> {
@@ -5512,6 +5745,7 @@ void payload(void) {
             initial.spec.root.id,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            initial.spec.runtime_dependencies.observes(),
         )?;
         let mut seeded = initial.clone();
         seeded.spec.root = preflight.root;
@@ -5633,6 +5867,10 @@ void payload(void) {
     #[test]
     #[ignore = "requires nightly Rust, native archive tools and Linux Bubblewrap"]
     fn native_rust_compiler_plans() -> Result<()> {
+        let _ = env_logger::builder()
+            .is_test(true)
+            .filter_module("sccache::compiler::native", log::LevelFilter::Debug)
+            .try_init();
         let rustc = fixture_rustc()?;
         let fixture = CompilerPlanFixture::new()?;
         for (name, split_link) in [("completed rlib", false), ("split-linked bin", true)] {
@@ -6093,6 +6331,7 @@ pub mod stable;
             plan.spec.root.id,
             &plan.live_companions,
             &plan.live_companions,
+            true,
         )?;
         let mut spec = plan.spec.clone();
         spec.root = resolution.root;
@@ -6133,6 +6372,7 @@ pub mod stable;
                         spec.root.id,
                         &plan.live_companions,
                         &plan.live_companions,
+                        true,
                     )?;
                     let DependencyDecision::Verified {
                         incremental_guard, ..
@@ -6431,6 +6671,19 @@ pub fn value() -> u32 { 42 }
                 Vec::new(),
             ))?
             .context("missing retained incremental successor")?;
+        // A stock compiler cannot attest the analyzed source graph. It
+        // must reuse an unchanged verified session but reject it after a
+        // source edit; a provenance-aware compiler may reuse work products
+        // across the edit after its external closure is independently proven.
+        let source_provenance = first.spec.source_driver.is_some();
+        if !source_provenance {
+            let unchanged = execute_fixture_plan(&first, &fixture.store, &cwd)?;
+            assert!(
+                unchanged.incremental_seed_used(),
+                "unchanged stock compiler session was not restored"
+            );
+            assert_eq!(unchanged.successful_result(), baseline.successful_result());
+        }
         let (second, warm_link) = plan(43)?;
         assert_ne!(
             first.spec.action_request()?.action_fingerprint()?,
@@ -6442,9 +6695,10 @@ pub fn value() -> u32 { 42 }
         );
         assert!(first.spec.rust_incremental_family()?.is_some());
         let warm = execute_fixture_plan(&second, &fixture.store, &cwd)?;
-        assert!(
+        assert_eq!(
             warm.incremental_seed_used(),
-            "previous session was not restored"
+            source_provenance,
+            "a changed source may reuse retained work products only with compiler provenance"
         );
         let cold_store = NativeStore::open(&fixture.root.path().join("cold-reference-store"))?;
         let cold = execute_fixture_plan(&second, &cold_store, &cwd)?;
