@@ -40,7 +40,7 @@ use crate::{
     },
 };
 
-use super::{Compilation, CompileResult, NativePackaging};
+use super::{Compilation, NativePackaging};
 
 mod provenance_capture;
 pub(super) mod runtime_dependencies;
@@ -3483,14 +3483,6 @@ async fn execute_split_link(
         let (mut linked, key) = Arc::clone(client)
             .execute(link_plan, mode, BTreeSet::new(), pool)
             .await?;
-        if linked.output.status.success() {
-            pool.spawn_blocking(move || link.publish(&artifact))
-                .await??;
-        }
-        generated.output.stdout.append(&mut linked.output.stdout);
-        generated.output.stderr.append(&mut linked.output.stderr);
-        linked.output.stdout = generated.output.stdout;
-        linked.output.stderr = generated.output.stderr;
         reports.push(crate::server::activity::native_stage(NativeCompileReport {
             key,
             mode,
@@ -3499,6 +3491,14 @@ async fn execute_split_link(
             successful: linked.output.status.success(),
             duration: stage_start.elapsed(),
         }));
+        if linked.output.status.success() {
+            pool.spawn_blocking(move || link.publish(&artifact))
+                .await??;
+        }
+        generated.output.stdout.append(&mut linked.output.stdout);
+        generated.output.stderr.append(&mut linked.output.stderr);
+        linked.output.stdout = generated.output.stdout;
+        linked.output.stderr = generated.output.stderr;
         Ok(linked)
     } else {
         Ok(generated)
@@ -3600,9 +3600,9 @@ pub(super) async fn compile(
     compilation: Box<dyn Compilation>,
     identity: (ActionMode, &ContentId),
     pool: &tokio::runtime::Handle,
-) -> Result<(CompileResult, process::Output)> {
+    reports: &mut Vec<crate::protocol::NativeCompileReport>,
+) -> Result<process::Output> {
     let client = &invocation.client;
-    let start = Instant::now();
     let physical_replay = compilation.native_exact_replay();
     let relocate_split_dwarf = compilation.native_relocatable_split_dwarf();
     let gcov_delivery = compilation.native_gcov_delivery();
@@ -3665,7 +3665,6 @@ pub(super) async fn compile(
         .await??;
     drop(preparation);
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
-    let mut reports = Vec::new();
     let mut result = if let Some(RustLinkExecution::Split(link)) = split {
         Box::pin(execute_split_link(
             &invocation,
@@ -3673,7 +3672,7 @@ pub(super) async fn compile(
             *link,
             mode,
             pool,
-            &mut reports,
+            reports,
         ))
         .await?
     } else {
@@ -3684,6 +3683,17 @@ pub(super) async fn compile(
         let result = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
             .await;
+        // Preserve completed stages even when their delivered result needs a
+        // physical replay. The successful compiler work already happened.
+        if let Ok((result, executed_key)) = &result {
+            reports.push(record_compiler_stage(
+                result,
+                *executed_key,
+                mode,
+                direct_link,
+                stage_start,
+            ));
+        }
         if let Some((replay, original_key)) = physical_replay
             && requires_physical_replay(&result, direct_link)
         {
@@ -3702,27 +3712,17 @@ pub(super) async fn compile(
                 replay,
                 (mode, &key),
                 pool,
+                reports,
             ))
             .await;
         }
-        let (result, executed_key) = result?;
-        reports.push(record_compiler_stage(
-            &result,
-            executed_key,
-            mode,
-            direct_link,
-            stage_start,
-        ));
-        result
+        result?.0
     };
     report_source_reuse(&invocation);
     if let Some(artifact) = stdout_artifact {
         artifact.deliver(&mut result.output, pool).await?;
     }
-    Ok((
-        CompileResult::Native(reports, start.elapsed()),
-        deliver_compiler_messages(result.output, delivery),
-    ))
+    Ok(deliver_compiler_messages(result.output, delivery))
 }
 
 #[cfg(all(test, feature = "native-store"))]
