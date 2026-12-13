@@ -7781,7 +7781,8 @@ fn native_rust_consumer_path_constraints(fixture: &DirectCompilerFixture<'_>) ->
     fs::create_dir_all(&inputs.cargo_home)?;
     fs::create_dir_all(&inputs.search)?;
     inputs.verify_named_target()?;
-    inputs.verify_thin_archive()
+    inputs.verify_thin_archive()?;
+    inputs.verify_observed_environment()
 }
 
 struct RustConsumerConstraintFixture<'a, 'b> {
@@ -7798,6 +7799,7 @@ impl RustConsumerConstraintFixture<'_, '_> {
         source: &[u8],
         extra: &[&str],
         artifact: &str,
+        configure: impl FnOnce(&mut Command),
     ) -> Result<((String, String), Vec<u8>)> {
         let workspace = self.fixture.cwd.join(format!("{case}-{lease_name}"));
         let lease = self.fixture.cwd.join(format!("{case}-lease-{lease_name}"));
@@ -7826,6 +7828,7 @@ impl RustConsumerConstraintFixture<'_, '_> {
                     .env("CARGO_HOME", &self.cargo_home)
                     .env("RUST_TARGET_PATH", &self.search)
                     .env_remove("CARGO_BUILD_BUILD_DIR");
+                configure(command);
             })?;
         Ok((action_report(&result)?, fs::read(output.join(artifact))?))
     }
@@ -7856,6 +7859,7 @@ impl RustConsumerConstraintFixture<'_, '_> {
                     "constraint_alias",
                 ],
                 "libconstraint_probe.rmeta",
+                |_| {},
             )
         };
         let ((first, origin), bytes) = target("first")?;
@@ -7911,6 +7915,7 @@ impl RustConsumerConstraintFixture<'_, '_> {
                 b"pub fn rust_value() -> u32 { 42 }",
                 &["--emit=link", "-lstatic=constraint", &search_flag],
                 "libconstraint_probe.rlib",
+                |_| {},
             )
         };
         let archive_bytes = fs::read(&archive)?;
@@ -7922,6 +7927,35 @@ impl RustConsumerConstraintFixture<'_, '_> {
         build_member(17)?;
         assert_eq!(fs::read(&archive)?, archive_bytes);
         let ((different, origin), changed) = bundled("third")?;
+        assert_ne!(different, first);
+        assert_eq!(origin, "worker");
+        assert_ne!(bytes, changed);
+        Ok(())
+    }
+
+    fn verify_observed_environment(&self) -> Result<()> {
+        let run = |lease, value: &str| {
+            self.compile(
+                "environment",
+                lease,
+                b"pub const VALUE: &str = env!(\"CONSTRAINT_VALUE\"); pub const HOME: &str = env!(\"HOME\");",
+                &["--emit=metadata"],
+                "libconstraint_probe.rmeta",
+                |command| {
+                    command.env("CONSTRAINT_VALUE", value).env("HOME", &self.search);
+                },
+            )
+        };
+        let value = format!(
+            "mode=literal;file={}/not-created",
+            self.cargo_home.display()
+        );
+        let ((first, origin), bytes) = run("first", &value)?;
+        assert_eq!(origin, "worker");
+        let ((second, origin), restored) = run("second", &value)?;
+        assert_eq!((second, origin), (first.clone(), "hit".into()));
+        assert_eq!(bytes, restored);
+        let ((different, origin), changed) = run("third", &format!("{value}-changed"))?;
         assert_ne!(different, first);
         assert_eq!(origin, "worker");
         assert_ne!(bytes, changed);

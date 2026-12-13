@@ -4593,15 +4593,6 @@ where
             extern_hashes
         };
 
-        // Source-observed workspace or external policy paths must remain
-        // physical without making independent output leases path-sensitive.
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if native_discovery
-            && let Some(paths) = canonical_paths.as_mut()
-            && !paths.preserve_observed_environment_roots(&env_vars, &env_dep_names)
-        {
-            canonical_paths = None;
-        }
         // All constraints only remove relocation roots or add literal
         // placements. Re-evaluate the independent consumers until the same
         // namespace satisfies all of them, before projecting Cargo metadata.
@@ -4631,7 +4622,18 @@ where
         let constrain_layout = |paths: &mut CanonicalRustPaths| {
             loop {
                 let previous = paths.clone();
-                if !paths.preserve_literal_input_paths(constraint_inputs.iter().copied())
+                if let Some(invocation) = &clippy_invocation {
+                    paths.constrain_opaque_arguments(
+                        invocation
+                            .arguments()
+                            .iter()
+                            .chain(&clippy_response_arguments)
+                            .map(OsString::as_os_str),
+                    );
+                }
+                if !paths.constrain_observed_environment(&env_vars, &env_dep_names, &cwd)
+                    || !operands::constrain_layout(&effective_arguments, paths, &cwd)
+                    || !paths.preserve_literal_input_paths(constraint_inputs.iter().copied())
                     || !paths.preserve_alias_namespaces(constraint_inputs.iter().copied())
                     || !abs_staticlibs
                         .iter()
@@ -4786,7 +4788,7 @@ where
                     .chain(&clippy_response_arguments)
                     .any(|argument| paths.normalize_os_value(argument) != *argument)
             });
-        if observes_relocated_environment || clippy_has_physical_operands {
+        if !native_discovery && (observes_relocated_environment || clippy_has_physical_operands) {
             // An observed absolute path is program data, and may also be used
             // by include!/include_str! during compilation. Preserve both the
             // value and the input layout rather than rewriting the value or

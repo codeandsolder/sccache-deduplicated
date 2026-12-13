@@ -1068,17 +1068,26 @@ impl ToolchainRoots {
     }
 }
 
-/// Coordinates that the physical input planner must retain verbatim for a
-/// literal path, including intermediate symlinks and parent traversals.
+/// A literal path needs its endpoint and symlink spellings, plus the
+/// directories entered before a parent step. The latter only need directory
+/// entries: unrelated descendants can still be placed in relocated roots.
 #[cfg(target_os = "linux")]
-pub(crate) fn literal_input_coordinates(path: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) struct LiteralInputCoordinates {
+    pub paths: Vec<PathBuf>,
+    pub traversal_directories: std::collections::BTreeSet<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn literal_input_coordinates(path: &Path) -> Result<LiteralInputCoordinates> {
     let mut layout = PhysicalInputLayout::new();
     let resolved = layout.resolve(path)?;
-    Ok(std::iter::once(path.to_owned())
-        .chain(std::iter::once(resolved))
-        .chain(layout.links.into_keys())
-        .chain(layout.directories)
-        .collect())
+    Ok(LiteralInputCoordinates {
+        paths: std::iter::once(path.to_owned())
+            .chain(std::iter::once(resolved))
+            .chain(layout.links.into_keys())
+            .collect(),
+        traversal_directories: layout.directories,
+    })
 }
 
 /// Physical-layout Rust inputs must retain the paths by which the compiler

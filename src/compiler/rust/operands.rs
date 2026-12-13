@@ -185,6 +185,43 @@ pub(super) fn standalone_source_projection(
         })
 }
 
+/// Preserve the actual geometry of typed operands before projecting
+/// any other consumer. An escaped source path or explicit remap is not
+/// a reason to discard independent output leases and toolchain mappings.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn constrain_layout(
+    arguments: &[Argument<ArgData>],
+    paths: &mut CanonicalRustPaths,
+    cwd: &Path,
+) -> bool {
+    for argument in arguments {
+        if matches!(argument.get_data(), Some(ArgData::Unstable(option)) if option_is(&option.opt, "remap-cwd-prefix") && option.value.is_some())
+            && !paths.constrain_remap_prefix(cwd)
+        {
+            return false;
+        }
+        let mut candidate = argument.clone();
+        if map_paths(&mut candidate, |role, path| {
+            let compatible = if role == Role::Prefix {
+                paths.constrain_remap_prefix(path)
+            } else if prepare_path(role, path, paths, cwd).is_some() {
+                true
+            } else {
+                let physical = cwd.join(path);
+                paths.preserve_literal_namespaces(
+                    std::iter::once(physical.as_path()).chain(path.is_relative().then_some(cwd)),
+                ) && prepare_path(role, path, paths, cwd).is_some()
+            };
+            compatible.then(|| path.to_owned())
+        })
+        .is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Resolve relative physical inputs before independent output/input roots
 /// are installed. Preserve source spelling if the relocated cwd still
 /// reaches exactly the same mapped file.
@@ -193,7 +230,6 @@ pub(super) fn prepare(
     canonical: &CanonicalRustPaths,
     cwd: &Path,
 ) -> Option<()> {
-    use super::super::canonical_paths::physical_operand;
     for argument in arguments {
         if matches!(argument.get_data(), Some(ArgData::Unstable(option)) if option_is(&option.opt, "remap-cwd-prefix") && option.value.is_some())
             && !canonical.remap_prefix_is_relocatable(cwd)
@@ -201,29 +237,44 @@ pub(super) fn prepare(
             return None;
         }
         map_paths(argument, |role, path| {
-            if role == Role::Prefix {
-                return canonical
-                    .remap_prefix_is_relocatable(path)
-                    .then(|| path.to_owned());
-            }
-            if path.is_absolute() && !path.components().any(|c| c == Component::ParentDir) {
-                return Some(path.to_owned());
-            }
-            let physical = physical_operand(cwd, path)?;
-            if role == Role::Source {
-                if path.is_absolute() {
-                    return None;
-                }
-                let mapped = canonical.to_canonical(&physical);
-                let normalized = super::super::canonical_paths::lexical_path(
-                    &canonical.canonical_cwd(cwd).join(path),
-                );
-                return (normalized == mapped).then(|| path.to_owned());
-            }
-            canonical.root_is_known(&physical).then_some(physical)
+            prepare_path(role, path, canonical, cwd)
         })?;
     }
     Some(())
+}
+
+fn prepare_path(
+    role: Role,
+    path: &Path,
+    canonical: &CanonicalRustPaths,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    use super::super::canonical_paths::{lexical_path, physical_operand};
+    if role == Role::Prefix {
+        return canonical
+            .remap_prefix_is_relocatable(path)
+            .then(|| path.to_owned());
+    }
+    if path.is_absolute() && !path.components().any(|c| c == Component::ParentDir) {
+        return Some(path.to_owned());
+    }
+    physical_operand(cwd, path)
+        .and_then(|physical| {
+            if role == Role::Source {
+                (!path.is_absolute()
+                    && lexical_path(&canonical.canonical_cwd(cwd).join(path))
+                        == canonical.to_canonical(&physical))
+                .then(|| path.to_owned())
+            } else {
+                canonical.root_is_known(&physical).then_some(physical)
+            }
+        })
+        .or_else(|| {
+            let literal = cwd.join(path);
+            (canonical.literal_input_is_visible(&literal)
+                && (path.is_absolute() || canonical.literal_input_is_visible(cwd)))
+            .then(|| path.to_owned())
+        })
 }
 
 #[cfg(all(test, unix))]
@@ -355,5 +406,27 @@ fn remap_scope_must_survive_independent_output_roots() -> anyhow::Result<()> {
     };
     assert!(prepare(&mut [remap(&source)], &paths, root).is_some());
     assert!(prepare(&mut [remap(root)], &paths, root).is_none());
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    {
+        let external = tempfile::tempdir()?;
+        let lease = external.path().join("lease");
+        let output = lease.join("debug/deps");
+        std::fs::create_dir_all(&output)?;
+        std::fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+        let mut paths =
+            CanonicalRustPaths::from_env_with_output_dir(&env, root, &rust, Some(&output), None)
+                .context("canonical paths unavailable")?;
+        paths.allow_literal_inputs();
+        let mut args = [remap(root)];
+        assert!(constrain_layout(&args, &mut paths, root));
+        assert!(prepare(&mut args, &paths, root).is_some());
+        // The root remap still covers the nested target, while the
+        // unrelated intermediate lease remains independently relocated.
+        assert_eq!(
+            paths.to_canonical(&target),
+            paths.to_canonical(root).join("target")
+        );
+        assert_eq!(paths.to_canonical(&lease), Path::new("/intermediate"));
+    }
     Ok(())
 }
