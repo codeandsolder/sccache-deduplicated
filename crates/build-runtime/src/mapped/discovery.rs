@@ -227,6 +227,13 @@ impl RestrictedProbeInputs {
     }
 }
 
+/// Exact physical identity of a file in a projected compiler query.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct DiscoveryFileIdentity {
+    observation: crate::FileObservation,
+    bind: bool,
+}
+
 impl MappedTree {
     /// Combine the exact inventories for a discovery-only sandbox. Unlike
     /// action tree composition, a probe requires identical local provenance
@@ -251,15 +258,23 @@ impl MappedTree {
     ///
     /// # Errors
     /// A physical input is unavailable, not regular, or too recently mutated.
-    pub fn discovery_versions(&self) -> Result<BTreeMap<crate::TreePath, (FileVersion, bool)>> {
+    pub fn discovery_versions(&self) -> Result<BTreeMap<crate::TreePath, DiscoveryFileIdentity>> {
         probe_file_placements(self, &mut ProbeAccess::new()?)?
             .into_iter()
             .map(|(path, placement)| {
-                ensure!(
-                    placement.version.is_mature(),
-                    "unsettled probe input {path:?}"
-                );
-                Ok((path, (placement.version, placement.bind)))
+                let Source::File { path: source, .. } = &self.entries[&path] else {
+                    unreachable!("only file placements are returned");
+                };
+                let observation =
+                    crate::FileObservation::capture(source, placement.version, false)?
+                        .with_context(|| format!("unsettled probe input {path:?}"))?;
+                Ok((
+                    path,
+                    DiscoveryFileIdentity {
+                        observation,
+                        bind: placement.bind,
+                    },
+                ))
             })
             .collect()
     }

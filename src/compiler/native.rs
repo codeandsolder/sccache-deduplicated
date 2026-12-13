@@ -163,11 +163,49 @@ impl NativePreparation {
         true
     }
 
+    /// One resolver for installed-file fingerprints and compiler dependency
+    /// hashing; batch only local inputs and preserve retained leases.
+    fn installed_file_identities(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<Vec<(BlobRef, Option<IntermediateReference>)>> {
+        let mut identities = vec![None; paths.len()];
+        let mut pending = Vec::new();
+        let mut positions = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            if let Some((_, observation)) =
+                crate::build_runtime::intermediate_fs::intermediate_path_observation(path, true)?
+            {
+                let reference = observation.reference;
+                identities[index] = Some((reference.blob, Some(reference)));
+            } else {
+                positions.push(index);
+                pending.push(path.clone());
+            }
+        }
+        for (index, blob) in positions.into_iter().zip(
+            self.client
+                .toolchain_digests
+                .file_digests(&pending, Some(&self.observed))?,
+        ) {
+            identities[index] = Some((blob, None));
+        }
+        identities
+            .into_iter()
+            .map(|identity| identity.context("missing installed digest"))
+            .collect()
+    }
+
     pub(super) fn installed_file_digests(&self, paths: &[PathBuf]) -> Result<Vec<BlobRef>> {
-        let digests = self
-            .client
-            .toolchain_digests
-            .file_digests(paths, Some(&self.observed))?;
+        let identities = self.installed_file_identities(paths)?;
+        self.client.authorize_references_with_connection(
+            identities.iter().filter_map(|(_, reference)| *reference),
+            self.live_link,
+        )?;
+        let digests = identities
+            .into_iter()
+            .map(|(blob, _)| blob)
+            .collect::<Vec<_>>();
         #[cfg(all(
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -205,7 +243,12 @@ impl NativePreparation {
     }
 
     pub(super) fn prepare_toolchain_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
-        mapping.prepare_with_cache(&self.client.toolchain_digests, Some(&self.observed))
+        self.client.prepare_mapping(
+            mapping,
+            &self.observed,
+            self.live_link,
+            Some(&self.client.toolchain_digests),
+        )
     }
 
     #[cfg(all(
@@ -218,7 +261,7 @@ impl NativePreparation {
 
     pub(super) fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
         self.client
-            .prepare_mapping(mapping, &self.observed, self.live_link)
+            .prepare_mapping(mapping, &self.observed, self.live_link, None)
     }
 }
 
@@ -687,25 +730,29 @@ impl NativeCompilerClient {
     /// The mapping reads reference attributes from pinned descriptors, but
     /// does not read their data. Authenticate every observed identity before
     /// returning the finished tree to any cache or execution caller.
-    pub(super) fn prepare_mapping(
+    fn prepare_mapping(
         &self,
         mapping: MappedTree,
         observed: &InvocationDigests,
         live_link: bool,
+        cache: Option<&SourceDigestCache>,
     ) -> Result<PreparedTree> {
         let references = RefCell::new(Vec::new());
         let capture = TraceInterval::new(IntervalKind::MappedInputCapture);
-        let tree = mapping.prepare_with_references(
-            &|file, _| {
-                let Some(reference) = intermediate_reference(file)? else {
-                    return Ok(None);
-                };
-                let provider = self.reference_provider(reference)?;
-                references.borrow_mut().push(reference);
-                Ok(Some((reference.blob, provider)))
-            },
-            Some(observed),
-        )?;
+        let resolve = |file: &crate::build_runtime::PinnedInput, _: &Path| {
+            let Some(reference) = intermediate_reference(file)? else {
+                return Ok(None);
+            };
+            let provider = self.reference_provider(reference)?;
+            references.borrow_mut().push(reference);
+            Ok(Some((reference.blob, provider)))
+        };
+        let tree = match cache {
+            Some(cache) => {
+                mapping.prepare_with_cache_and_references(cache, &resolve, Some(observed))
+            }
+            None => mapping.prepare_with_references(&resolve, Some(observed)),
+        }?;
         drop(capture);
         self.authorize_references_with_connection(references.into_inner(), live_link)?;
         Ok(tree)
@@ -757,12 +804,12 @@ impl NativePreparation {
                     digests.push(None);
                 }
             }
-            for (position, blob) in positions.into_iter().zip(
-                self.client
-                    .toolchain_digests
-                    .file_digests(&toolchain, Some(&self.observed))?,
-            ) {
-                digests[position] = Some(InputIdentity::Digest(blob.id));
+            for (position, (blob, reference)) in positions
+                .into_iter()
+                .zip(self.installed_file_identities(&toolchain)?)
+            {
+                digests[position] =
+                    Some(reference.map_or(InputIdentity::Digest(blob.id), InputIdentity::Retained));
             }
             return digests
                 .into_iter()
@@ -4772,6 +4819,10 @@ mod tests {
         replay: Box<crate::build_runtime::wire::WorkingRuntimeReplay>,
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise a complete split-link execution and dependency replay"
+    )]
     fn verify_fixture_link(
         link: &NativeLink,
         plan: &CompilerPlan,
@@ -7045,6 +7096,10 @@ pub fn value() -> u32 { 42 }
         .map(OsString::from)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise the complete incremental producer and link lifecycle"
+    )]
     fn verify_native_incremental(split_link: bool) -> Result<()> {
         let rustc = fixture_rustc()?;
         let fixture = CompilerPlanFixture::new()?;
@@ -7219,7 +7274,7 @@ pub fn value() -> u32 { 42 }
         };
         candidate.spec.resolve_dependencies(Some(evidence))?;
         verify_fixture_replay_identity(&candidate, &warm_linked.verified)?;
-        let mut changed = cold_linked.provisional.clone();
+        let mut changed = cold_linked.provisional;
         changed.spec.working_producer = Some(crate::build_runtime::ActionKey([0; 32]));
         assert!(
             changed

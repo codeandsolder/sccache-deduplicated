@@ -182,6 +182,10 @@ fn prepare_outputs(
     Ok((outputs, destinations))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "prepare one complete declared action transaction"
+)]
 fn prepare(
     declaration: Declaration,
     base: &Path,

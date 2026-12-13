@@ -30,6 +30,7 @@ pub use digest_cache::{
     DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, FileDigestEvidence,
     InvocationDigests, SourceDigestCache, hash_descriptor,
 };
+pub use discovery::DiscoveryFileIdentity;
 pub use installation::{InstallationCatalog, InstallationReport};
 pub use installed_tree::InstalledTreeRecord;
 pub use projection::ReferenceReplacement;
@@ -362,6 +363,19 @@ impl MappedTree {
         self.prepare_inner(None, Some(resolver), observed, &mut || Ok(()))
     }
 
+    /// Capture installed files in batches while retaining immutable producer
+    /// references without opening their bytes.
+    /// # Errors
+    /// Invalid inputs, lost references, or unavailable installed content.
+    pub fn prepare_with_cache_and_references(
+        self,
+        cache: &SourceDigestCache,
+        resolver: &ReferenceResolver<'_>,
+        observed: Option<&InvocationDigests>,
+    ) -> Result<PreparedTree> {
+        self.prepare_inner(Some(cache), Some(resolver), observed, &mut || Ok(()))
+    }
+
     fn prepare_inner(
         mut self,
         cache: Option<&SourceDigestCache>,
@@ -413,7 +427,9 @@ impl MappedTree {
                     path: source,
                     metadata: policy,
                 } => {
-                    if let Some(cache) = cache {
+                    if let Some(cache) = cache
+                        && !has_retained_input(&source, resolver)?
+                    {
                         cached_files.push((path, source, policy));
                         if cached_files.len() == MAX_DESCRIPTOR_BATCH {
                             prepare_cached_files(
@@ -464,6 +480,18 @@ impl MappedTree {
             content: sources.finish(&blobs)?,
             hardlink_sources: Arc::new(hardlink_sources),
         })
+    }
+}
+
+fn has_retained_input(path: &Path, resolver: Option<&ReferenceResolver<'_>>) -> Result<bool> {
+    #[cfg(feature = "store")]
+    {
+        Ok(resolver.is_some() && crate::intermediate_fs::reference_candidate(path, false)?)
+    }
+    #[cfg(not(feature = "store"))]
+    {
+        let _ = (path, resolver);
+        Ok(false)
     }
 }
 

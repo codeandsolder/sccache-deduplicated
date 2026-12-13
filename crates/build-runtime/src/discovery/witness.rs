@@ -1,9 +1,10 @@
 //! A bounded filesystem witness for deterministic compiler probes.
 //!
 //! Record both followed and unfollowed identities, including absent paths.
-//! The existing installed-file race window also applies to lookup witnesses:
-//! a recently mutated inode cannot establish a reusable observation.
-use crate::file_version::{FileVersion, version_is_mature};
+//! Mutable observations retain the installed-file race window. A retained
+//! producer attachment instead carries the mount-issued content incarnation,
+//! independently of timestamp age. Consumers authenticate its lease.
+use crate::file_version::{FileObservation, FileVersion};
 use rustix::{
     fs::{Access, AtFlags, CWD, Stat, accessat, lstat, stat},
     io::Errno,
@@ -39,26 +40,45 @@ impl Budget {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Stamp {
-    Present(FileVersion),
+    Present(FileObservation),
     Absent(i32),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CaptureFailure {
+    Unsettled,
+    Unavailable,
+}
+
 impl Stamp {
-    fn capture(result: rustix::io::Result<Stat>) -> Option<Self> {
+    const fn version(&self) -> Option<FileVersion> {
+        match self {
+            Self::Present(observation) => Some(observation.version()),
+            Self::Absent(_) => None,
+        }
+    }
+
+    fn capture(
+        path: &Path,
+        result: rustix::io::Result<Stat>,
+        follow: bool,
+    ) -> Result<Self, CaptureFailure> {
         match result {
             Ok(stat)
-                if version_is_mature(&stat)
-                    && matches!(
-                        rustix::fs::FileType::from_raw_mode(stat.st_mode),
-                        rustix::fs::FileType::RegularFile
-                            | rustix::fs::FileType::Directory
-                            | rustix::fs::FileType::Symlink
-                    ) =>
+                if matches!(
+                    rustix::fs::FileType::from_raw_mode(stat.st_mode),
+                    rustix::fs::FileType::RegularFile
+                        | rustix::fs::FileType::Directory
+                        | rustix::fs::FileType::Symlink
+                ) =>
             {
-                Some(Self::Present(FileVersion::from(&stat)))
+                FileObservation::capture(path, FileVersion::from(&stat), follow)
+                    .map_err(|_| CaptureFailure::Unsettled)?
+                    .map(Self::Present)
+                    .ok_or(CaptureFailure::Unsettled)
             }
-            Err(error @ (Errno::NOENT | Errno::NOTDIR)) => Some(Self::Absent(error.raw_os_error())),
-            _ => None,
+            Err(error @ (Errno::NOENT | Errno::NOTDIR)) => Ok(Self::Absent(error.raw_os_error())),
+            _ => Err(CaptureFailure::Unavailable),
         }
     }
 }
@@ -73,7 +93,7 @@ struct Lookup {
 }
 
 impl Lookup {
-    fn capture(path: &Path) -> Option<Self> {
+    fn capture(path: &Path) -> Result<Self, CaptureFailure> {
         // A final component that is not a symlink has the same
         // followed and unfollowed identity. Use one observation for both
         // instead of resolving the entire pathname twice. This also covers
@@ -82,13 +102,13 @@ impl Lookup {
         let symlink = result.as_ref().is_ok_and(|metadata| {
             rustix::fs::FileType::from_raw_mode(metadata.st_mode) == rustix::fs::FileType::Symlink
         });
-        let lexical = Stamp::capture(result)?;
+        let lexical = Stamp::capture(path, result, false)?;
         let followed = if symlink {
-            Stamp::capture(stat(path))?
+            Stamp::capture(path, stat(path), true)?
         } else {
             lexical.clone()
         };
-        Some(Self {
+        Ok(Self {
             followed,
             lexical,
             accesses: BTreeMap::new(),
@@ -100,7 +120,7 @@ impl Lookup {
     }
 
     fn is_current(&self, path: &Path) -> bool {
-        Self::capture(path).is_some_and(|current| self.same_identity(&current))
+        Self::capture(path).is_ok_and(|current| self.same_identity(&current))
             && self.resolved_name.as_ref().is_none_or(|name| {
                 std::fs::canonicalize(path).is_ok_and(|resolved| resolved.as_os_str() == name)
             })
@@ -169,10 +189,19 @@ impl WorkingDirectory {
     }
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+enum WitnessState {
+    #[default]
+    Collecting,
+    Unsettled,
+    Volatile,
+}
+
 /// Physical filesystem evidence of one compiler query.
 ///
 /// A witness is reusable only if every observed path still denotes the same
-/// mature inode or absence. Unreconstructible or mutable inputs disqualify it.
+/// mature inode, retained attachment or absence. Unreconstructible or
+/// unsettled mutable inputs disqualify it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ProbeWitness {
     budget: Budget,
@@ -182,7 +211,7 @@ pub struct ProbeWitness {
     paths: BTreeMap<OsString, Lookup>,
     proc_descriptor_accesses: BTreeMap<(u32, u32), i32>,
     path_bytes: usize,
-    volatile: bool,
+    state: WitnessState,
 }
 
 impl ProbeWitness {
@@ -207,7 +236,7 @@ impl ProbeWitness {
     }
 
     pub(super) fn verify_launch(&mut self, program: &Path, cwd: &Path) {
-        if self.volatile {
+        if !self.viable() {
             return;
         }
         if !self
@@ -271,28 +300,50 @@ impl ProbeWitness {
     #[must_use = "output aliases cannot be replayed as independent files"]
     pub fn contains_inode(&self, version: FileVersion) -> bool {
         self.paths.values().any(|lookup| {
-            [&lookup.followed, &lookup.lexical].into_iter().any(|stamp| {
-                matches!(stamp, Stamp::Present(observed) if observed.inode_identity() == version.inode_identity())
-            })
+            [&lookup.followed, &lookup.lexical]
+                .into_iter()
+                .any(|stamp| {
+                    stamp.version().is_some_and(|observed| {
+                        observed.inode_identity() == version.inode_identity()
+                    })
+                })
         })
     }
 
+    /// Transient mutable inputs must not install a capture-only policy.
+    #[must_use = "transient input state determines whether the query should be retried"]
+    pub const fn unsettled(&self) -> bool {
+        matches!(self.state, WitnessState::Unsettled)
+    }
+
     pub(super) const fn viable(&self) -> bool {
-        !self.volatile
+        matches!(self.state, WitnessState::Collecting)
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.volatile = true;
+        if self.viable() {
+            self.state = WitnessState::Volatile;
+        }
         self.paths.clear();
     }
 
+    fn capture_failed(&mut self, failure: CaptureFailure) {
+        if matches!(failure, CaptureFailure::Unsettled) {
+            self.state = WitnessState::Unsettled;
+        }
+        self.invalidate();
+    }
+
     pub(super) fn observe(&mut self, path: &Path) {
-        if self.volatile {
+        if !self.viable() {
             return;
         }
-        let Some(observation) = Lookup::capture(path) else {
-            self.invalidate();
-            return;
+        let observation = match Lookup::capture(path) {
+            Ok(observation) => observation,
+            Err(failure) => {
+                self.capture_failed(failure);
+                return;
+            }
         };
         if let Some(previous) = self.paths.get(path.as_os_str()) {
             if !previous.same_identity(&observation) {
@@ -313,13 +364,24 @@ impl ProbeWitness {
     }
 
     pub(super) fn verify_open(&mut self, path: &Path, descriptor: &Path) {
-        let version = stat(descriptor).ok().map(|stat| FileVersion::from(&stat));
-        self.verify_version(path, version);
+        if !self.viable() {
+            return;
+        }
+        let Some(lookup) = self.paths.get(path.as_os_str()) else {
+            self.invalidate();
+            return;
+        };
+        match Stamp::capture(descriptor, stat(descriptor), true) {
+            Ok(observed @ Stamp::Present(_))
+                if observed == lookup.followed || observed == lookup.lexical => {}
+            Err(failure) => self.capture_failed(failure),
+            _ => self.invalidate(),
+        }
     }
 
     pub(super) fn verify_descriptor_name(&mut self, path: &Path, descriptor: &Path, name: PathBuf) {
         self.verify_open(path, descriptor);
-        if self.volatile {
+        if !self.viable() {
             return;
         }
         if !name.is_absolute() || std::fs::canonicalize(path).ok().as_ref() != Some(&name) {
@@ -342,13 +404,13 @@ impl ProbeWitness {
     }
 
     pub(super) fn verify_version(&mut self, path: &Path, version: Option<FileVersion>) {
-        if self.volatile {
+        if !self.viable() {
             return;
         }
         let consistent = version.is_some_and(|version| {
             self.paths.get(path.as_os_str()).is_some_and(|lookup| {
-                lookup.followed == Stamp::Present(version)
-                    || lookup.lexical == Stamp::Present(version)
+                lookup.followed.version() == Some(version)
+                    || lookup.lexical.version() == Some(version)
             })
         });
         if !consistent {
@@ -357,7 +419,7 @@ impl ProbeWitness {
     }
 
     pub(super) fn verify_access(&mut self, path: &Path, mode: u64, flags: u64, result: i64) {
-        if self.volatile {
+        if !self.viable() {
             return;
         }
         let key = u32::try_from(mode).ok().zip(u32::try_from(flags).ok());
@@ -392,7 +454,7 @@ impl ProbeWitness {
     /// Procfs self-descriptor directory metadata is intentionally volatile.
     /// The compiler's availability check is nevertheless a real input.
     pub(super) fn verify_proc_descriptor_access(&mut self, mode: u64, flags: u64, result: i64) {
-        if self.volatile {
+        if !self.viable() {
             return;
         }
         let key = u32::try_from(mode).ok().zip(u32::try_from(flags).ok());
@@ -421,7 +483,7 @@ impl ProbeWitness {
     }
 
     pub(super) fn verify_failure(&mut self, path: &Path, result: i64) {
-        if self.volatile {
+        if !self.viable() {
             return;
         }
         let consistent = self.paths.get(path.as_os_str()).is_some_and(|lookup| {
@@ -441,7 +503,7 @@ impl ProbeWitness {
     pub fn validate(&self, control: &crate::QueryControl<'_>) -> anyhow::Result<bool> {
         control.check()?;
         let (max_paths, max_path_bytes) = self.budget.limits();
-        if self.volatile
+        if !self.viable()
             || (self.cwd_sensitive && !self.cwd.as_ref().is_some_and(WorkingDirectory::is_current))
             || self.paths.is_empty()
             || self.proc_descriptor_accesses.len() > 16
@@ -540,7 +602,7 @@ mod tests {
             .iter()
             .map(|path| {
                 Lookup::capture(path)
-                    .ok_or_else(|| anyhow::anyhow!("missing lookup for {}", path.display()))
+                    .map_err(|_| anyhow::anyhow!("missing lookup for {}", path.display()))
             })
             .collect::<Result<Vec<_>>>()?;
         for (path, observation) in paths.iter().zip(&observations) {
@@ -549,11 +611,11 @@ mod tests {
             // unfollowed observations, including failed lookups.
             assert_eq!(
                 Some(&observation.followed),
-                Stamp::capture(stat(*path)).as_ref()
+                Stamp::capture(path, stat(*path), true).as_ref().ok()
             );
             assert_eq!(
                 Some(&observation.lexical),
-                Stamp::capture(lstat(*path)).as_ref()
+                Stamp::capture(path, lstat(*path), false).as_ref().ok()
             );
         }
 
@@ -579,6 +641,104 @@ mod tests {
         fs::write(&same_size, b"after!")?;
         fs::File::open(&same_size)?.set_times(fs::FileTimes::new().set_modified(modified))?;
         assert!(!observations[6].is_current(&same_size));
+        Ok(())
+    }
+
+    #[cfg(feature = "store")]
+    #[test]
+    #[ignore = "requires a real /dev/fuse mount and fusermount3"]
+    fn fresh_producer_attachments_are_reusable_without_fetching() -> Result<()> {
+        use crate::intermediate_fs::{
+            IntermediateContent, IntermediateReference, attach_intermediate, create_intermediate,
+            mount_intermediates,
+        };
+        use std::{
+            fs,
+            io::Write,
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+        struct Content;
+        impl IntermediateContent for Content {
+            fn authorize(&self, _: IntermediateReference) -> Result<()> {
+                Ok(())
+            }
+            fn fetch(&self, _: IntermediateReference, _: &mut dyn Write) -> Result<()> {
+                anyhow::bail!("witness must not fetch content")
+            }
+        }
+        let root = tempfile::tempdir()?;
+        let mount = root.path().join("mount");
+        let backing = root.path().join("backing");
+        let scratch = root.path().join("scratch");
+        for path in [&mount, &backing, &scratch] {
+            fs::create_dir(path)?;
+        }
+        let session = crate::wire::Ticket([41; 32]);
+        let _mount = mount_intermediates(&mount, &backing, &scratch, session, Arc::new(Content))?;
+        let file = mount.join("artifact");
+        let reference = IntermediateReference {
+            session,
+            blob: crate::BlobRef {
+                id: crate::ContentId::of(b"producer"),
+                size: 8,
+            },
+        };
+        let writer = fs::File::create(&file)?;
+        let mut unsettled = ProbeWitness::default();
+        unsettled.observe(&file);
+        assert!(unsettled.unsettled());
+        let descriptor = fs::File::open(&file)?;
+        assert!(attach_intermediate(&descriptor, reference).is_err());
+        drop(writer);
+        attach_intermediate(&descriptor, reference)?;
+        drop(descriptor);
+        let control = crate::QueryControl {
+            deadline: Instant::now() + Duration::from_secs(10),
+            output_limit: 0,
+            cancelled: &|| false,
+        };
+        let mut witness = ProbeWitness::default();
+        witness.observe(&file);
+        assert!(witness.validate(&control)?);
+        assert!(witness.validate(&control)?);
+        let original = crate::intermediate_fs::intermediate_path_observation(&file, false)?
+            .ok_or_else(|| anyhow::anyhow!("missing producer observation"))?;
+
+        // A new hardlink changes observable metadata even if bytes are unchanged.
+        let alias = mount.join("alias");
+        fs::hard_link(&file, &alias)?;
+        assert_eq!(
+            crate::intermediate_fs::intermediate_path_observation(&alias, false)?,
+            Some((crate::FileVersion::from(&fs::metadata(&alias)?), original.1))
+        );
+        assert!(!witness.validate(&control)?);
+        fs::remove_file(alias)?;
+        let mut witness = ProbeWitness::default();
+        witness.observe(&file);
+        assert!(witness.validate(&control)?);
+
+        // Republish identical bytes on the same inode. The attachment must
+        // change even if the backing filesystem has not advanced its clock.
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&file)?;
+        let descriptor = fs::File::open(&file)?;
+        attach_intermediate(&descriptor, reference)?;
+        drop(descriptor);
+        let republished = crate::intermediate_fs::intermediate_path_observation(&file, false)?
+            .ok_or_else(|| anyhow::anyhow!("missing republished observation"))?;
+        assert_eq!(original.1.reference, republished.1.reference);
+        assert_ne!(original.1, republished.1);
+        assert!(!witness.validate(&control)?);
+        let mut witness = ProbeWitness::default();
+        witness.observe(&file);
+        assert!(witness.validate(&control)?);
+        let replacement = mount.join("replacement");
+        create_intermediate(&replacement, reference)?;
+        fs::rename(replacement, &file)?;
+        assert!(!witness.validate(&control)?);
         Ok(())
     }
 

@@ -130,7 +130,7 @@ impl IntermediateState {
         }
         if name == REFERENCE_XATTR {
             return node
-                .reference()?
+                .reference_observation()?
                 .map(|r| r.encode().to_vec())
                 .ok_or_else(|| rustix::io::Errno::NODATA.into());
         }
@@ -473,6 +473,7 @@ impl Filesystem for IntermediateFs {
                     ino,
                     file: Arc::new(file.into()),
                     spool: None,
+                    writable: flags & libc::O_ACCMODE != libc::O_RDONLY,
                 },
             )?;
             Ok((attr, fh))

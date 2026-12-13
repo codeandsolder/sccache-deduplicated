@@ -1446,7 +1446,22 @@ where
         let script_driver =
             crate::build_runtime::executable::script_interpreter(&executable)?.is_some();
 
-        Ok(Self {
+        Ok(Self::with_identity(
+            compiler,
+            executable,
+            digest,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            script_driver,
+        ))
+    }
+
+    pub(super) fn with_identity(
+        compiler: I,
+        executable: PathBuf,
+        digest: ContentId,
+        #[cfg(all(feature = "dist-client", target_os = "linux"))] script_driver: bool,
+    ) -> Self {
+        Self {
             executable,
             executable_digest: compiler.version().map_or(digest, |version| {
                 let mut m = CompilerKeyHasher::new();
@@ -1457,7 +1472,7 @@ where
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             script_driver,
             compiler,
-        })
+        }
     }
 
     fn extract_rocm_arg(args: &ParsedArguments, flag: &str) -> Option<PathBuf> {

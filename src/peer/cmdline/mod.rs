@@ -103,6 +103,12 @@ pub enum Command {
         jobs: std::num::NonZeroUsize,
     },
     #[cfg(target_os = "linux")]
+    NativeComposeInstallation {
+        store: std::path::PathBuf,
+        specification: std::path::PathBuf,
+        output: std::path::PathBuf,
+    },
+    #[cfg(target_os = "linux")]
     NativeSyncRust {
         root: std::path::PathBuf,
         client_config: std::path::PathBuf,

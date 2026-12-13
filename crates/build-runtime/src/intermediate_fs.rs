@@ -25,11 +25,11 @@ const TTL: Duration = Duration::ZERO;
 const INTERNAL: &str = "user.sccache.internal-reference";
 /// The synthetic session attribute on directories of a Cargo mount.
 pub const SESSION_XATTR: &str = "user.sccache.session";
-/// A synthetic immutable reference, readable without fetching its data.
+/// Publication writes the content reference; reading returns the mount-issued attachment.
 pub const REFERENCE_XATTR: &str = "user.sccache.reference";
 
 /// Exact session and content identity, independently of inode metadata.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IntermediateReference {
     pub session: Ticket,
     pub blob: BlobRef,
@@ -54,6 +54,42 @@ impl IntermediateReference {
                 id: ContentId(bytes[32..64].try_into()?),
                 size: u64::from_le_bytes(bytes[64..].try_into()?),
             },
+        })
+    }
+}
+
+/// A particular immutable attachment, not merely its content. A truncate
+/// followed by republication of the same blob must not preserve a query witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReferenceObservation {
+    pub reference: IntermediateReference,
+    generation: [u8; 16],
+}
+
+impl ReferenceObservation {
+    pub(crate) const fn generation(self) -> [u8; 16] {
+        self.generation
+    }
+
+    fn new(reference: IntermediateReference) -> Self {
+        Self {
+            reference,
+            generation: rand::random(),
+        }
+    }
+
+    fn encode(self) -> [u8; 88] {
+        let mut bytes = [0; 88];
+        bytes[..72].copy_from_slice(&self.reference.encode());
+        bytes[72..].copy_from_slice(&self.generation);
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        ensure!(bytes.len() == 88, "invalid reference observation length");
+        Ok(Self {
+            reference: IntermediateReference::decode(&bytes[..72])?,
+            generation: bytes[72..].try_into()?,
         })
     }
 }
@@ -115,17 +151,23 @@ impl Node {
     fn open(&self, flags: OFlags) -> Result<File> {
         Ok(rfs::open(self.path(), flags | OFlags::CLOEXEC, Mode::empty())?.into())
     }
-    fn reference(&self) -> Result<Option<IntermediateReference>> {
+    fn reference_observation(&self) -> Result<Option<ReferenceObservation>> {
         if !self.kind.is_file() {
             return Ok(None);
         }
-        let mut bytes = [0; 72];
+        let mut bytes = [0; 88];
         match rfs::getxattr(self.path(), INTERNAL, &mut bytes[..]) {
-            Ok(n) => Ok(Some(IntermediateReference::decode(&bytes[..n])?)),
+            Ok(n) => Ok(Some(ReferenceObservation::decode(&bytes[..n])?)),
             Err(rustix::io::Errno::NODATA) => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
+    fn reference(&self) -> Result<Option<IntermediateReference>> {
+        Ok(self
+            .reference_observation()?
+            .map(|observed| observed.reference))
+    }
+
     fn attr(&self, ino: INodeNo) -> Result<FileAttr> {
         Self::observed_attr(ino, &self.fd.metadata()?)
     }
@@ -164,12 +206,14 @@ struct Entry {
     node: Arc<Node>,
     lookups: u64,
     opens: usize,
+    writers: usize,
 }
 enum Handle {
     File {
         ino: INodeNo,
         file: Arc<File>,
         spool: Option<Arc<Spool>>,
+        writable: bool,
     },
     Directory {
         ino: INodeNo,
@@ -199,6 +243,7 @@ impl Namespace {
             node: Arc::new(Node::new(fd, metadata.file_type())),
             lookups: 0,
             opens: 0,
+            writers: 0,
         });
         entry.lookups = entry
             .lookups
@@ -227,6 +272,9 @@ impl Namespace {
         let next = self.next.checked_add(1).context("handle overflow")?;
         let entry = self.nodes.get_mut(&ino).context("unknown inode")?;
         entry.opens = entry.opens.checked_add(1).context("open count overflow")?;
+        if matches!(&handle, Handle::File { writable: true, .. }) {
+            entry.writers += 1;
+        }
         self.next = next;
         self.handles.insert(id, handle);
         Ok(id)
@@ -259,6 +307,7 @@ impl Namespace {
             node,
             lookups: 0,
             opens: 0,
+            writers: 0,
         });
         let result = self.handle(ino, handle);
         if result.is_err() {
@@ -268,11 +317,13 @@ impl Namespace {
     }
     fn release(&mut self, handle: FileHandle) {
         if let Some(handle) = self.handles.remove(&handle) {
-            let ino = match handle {
-                Handle::File { ino, .. } | Handle::Directory { ino, .. } => ino,
+            let (ino, writable) = match handle {
+                Handle::File { ino, writable, .. } => (ino, writable),
+                Handle::Directory { ino, .. } => (ino, false),
             };
             if let Some(entry) = self.nodes.get_mut(&ino) {
                 entry.opens -= 1;
+                entry.writers -= usize::from(writable);
             }
             self.prune(ino);
         }
@@ -568,7 +619,12 @@ impl IntermediateState {
         lock(&self.namespace)?.handle_with_node(
             ino,
             Arc::clone(node),
-            Handle::File { ino, file, spool },
+            Handle::File {
+                ino,
+                file,
+                spool,
+                writable: flags & libc::O_ACCMODE != libc::O_RDONLY,
+            },
         )
     }
     fn attach(&self, node: &Node, reference: IntermediateReference) -> Result<()> {
@@ -586,13 +642,26 @@ impl IntermediateState {
                 && node.reference()?.is_none(),
             "reference publication requires a fresh empty file"
         );
+        // A producer attachment is immutable only if no pre-existing
+        // writable handle (including a surviving shared mmap) can change it.
+        // Lock order matches open_file: inode mutation, then namespace.
+        let namespace = lock(&self.namespace)?;
+        let ino = namespace.inode(&metadata)?;
+        ensure!(
+            namespace
+                .nodes
+                .get(&ino)
+                .is_none_or(|entry| entry.writers == 0),
+            "cannot publish through an inode with a writable handle"
+        );
+        drop(namespace);
         let destination = node.open(OFlags::WRONLY)?;
         // Marker first. A failed length update cannot expose zero-filled
         // bytes, and the staging inode is never published on failure.
         rfs::setxattr(
             node.path(),
             INTERNAL,
-            &reference.encode(),
+            &ReferenceObservation::new(reference).encode(),
             rfs::XattrFlags::CREATE,
         )?;
         if let Err(error) = destination.set_len(reference.blob.size) {
@@ -663,6 +732,7 @@ fn mount_with_limits(
                     node: Arc::new(Node::new(fd, metadata.file_type())),
                     lookups: 1,
                     opens: 0,
+                    writers: 0,
                 },
             )]),
             handles: BTreeMap::new(),
@@ -730,10 +800,57 @@ pub fn intermediate_session(directory: &Path) -> Result<Option<Ticket>> {
 /// # Errors
 /// Returns an error on malformed attributes or failed filesystem access.
 pub fn intermediate_reference(input: &crate::PinnedInput) -> Result<Option<IntermediateReference>> {
+    Ok(intermediate_observation(input)?.map(|observed| observed.reference))
+}
+
+/// Check whether the filesystem advertises a retained reference, without
+/// opening data. An advertised reference still requires pinned observation.
+pub(crate) fn reference_candidate(path: &Path, follow_symlinks: bool) -> Result<bool> {
+    let candidate = if follow_symlinks {
+        rfs::getxattr_query(path, REFERENCE_XATTR)
+    } else {
+        rfs::lgetxattr_query(path, REFERENCE_XATTR)
+    };
+    match candidate {
+        Ok(_) => Ok(true),
+        Err(
+            rustix::io::Errno::NODATA
+            | rustix::io::Errno::NOTSUP
+            | rustix::io::Errno::NOSYS
+            | rustix::io::Errno::ACCESS
+            | rustix::io::Errno::PERM,
+        ) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Inspect a selected pathname without opening ordinary file data. Only a
+/// candidate reference needs a pinned descriptor and filesystem-type check.
+/// # Errors
+/// Invalid or inaccessible reference metadata.
+pub fn intermediate_path_observation(
+    path: &Path,
+    follow_symlinks: bool,
+) -> Result<Option<(crate::FileVersion, ReferenceObservation)>> {
+    if !reference_candidate(path, follow_symlinks)? {
+        return Ok(None);
+    }
+    let input = crate::PinnedInput::open(path, follow_symlinks)?;
+    let version = crate::FileVersion::from(&input.file().metadata()?);
+    Ok(intermediate_observation(&input)?.map(|reference| (version, reference)))
+}
+
+/// Read the mount-issued attachment identity without fetching the data.
+/// The caller must still authenticate the retained reference.
+/// # Errors
+/// Invalid or inaccessible reference metadata.
+pub fn intermediate_observation(
+    input: &crate::PinnedInput,
+) -> Result<Option<ReferenceObservation>> {
     if !is_fuse(input.file())? {
         return Ok(None);
     }
-    let mut bytes = [0; 72];
+    let mut bytes = [0; 88];
     // fgetxattr rejects O_PATH; its procfd magic link resolves the
     // same pinned inode without opening the data.
     let path = crate::source::descriptor_path(input.file());
@@ -743,13 +860,13 @@ pub fn intermediate_reference(input: &crate::PinnedInput) -> Result<Option<Inter
             // rustix::accessat does not accept AT_EMPTY_PATH.
             rfs::accessat(rfs::CWD, &path, rfs::Access::READ_OK, AtFlags::EACCESS)
                 .context("check read access to retained intermediate descriptor")?;
-            let reference = IntermediateReference::decode(&bytes[..n])?;
+            let observation = ReferenceObservation::decode(&bytes[..n])?;
             ensure!(
-                reference.blob.size == input.size()?,
+                observation.reference.blob.size == input.size()?,
                 "intermediate inode length changed"
             );
             input.verify()?;
-            Ok(Some(reference))
+            Ok(Some(observation))
         }
         Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP | rustix::io::Errno::NOSYS) => {
             Ok(None)

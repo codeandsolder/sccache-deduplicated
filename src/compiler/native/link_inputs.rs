@@ -256,6 +256,87 @@ printf '%s' '{"linker-flavor":"gnu-lld","os":"linux","arch":"x86_64"}'
     Ok(())
 }
 
+#[test]
+#[ignore = "requires installed GCC and Linux filesystem tracing"]
+fn gcc_link_plugin_selection_reuses_captured_driver_plan() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let cwd = scratch.path().canonicalize()?;
+    let gcc = which::which("gcc")?;
+    let environment = BTreeMap::from([
+        (
+            "PATH".into(),
+            std::env::var_os("PATH").context("missing PATH")?,
+        ),
+        ("LC_ALL".into(), "C".into()),
+    ]);
+    let transformer = PathTransformer::new();
+    // Rust has already selected GCC as the linker. The original Rust
+    // compiler must never be invoked to determine GCC's installed plugin.
+    let mut input = LinkInputs::new(
+        cwd.join("unavailable-rustc"),
+        cwd.clone(),
+        environment.clone().into_iter().collect(),
+        &transformer,
+    );
+    input.rust_target = Some(RustLinkTarget {
+        name: gcc.into_os_string(),
+        flavor: "gnu-cc".into(),
+        native: true,
+        expected: 1,
+    });
+    let object = cwd.join("worker.o");
+    let generated = BTreeSet::from([object.clone()]);
+    let mut capture = super::link_capture::CapturedInvocation {
+        arguments: vec![
+            "-fuse-ld=bfd".into(),
+            object.into_os_string(),
+            "-o".into(),
+            "program".into(),
+        ],
+        cwd,
+        environment,
+        responses: BTreeMap::new(),
+        live: None,
+        existing_paths: BTreeMap::new(),
+    };
+    let plan = driver::DriverPlan::discover(&input, &capture, &generated)?;
+    let mut closure =
+        input.discover_link_closure(&plan, &capture, plan.search.clone(), &|path| {
+            generated.contains(path)
+        })?;
+    assert_eq!(closure.plugins.len(), 1);
+    let implicit = closure.plugins[0].clone();
+    assert!(LinkInputs::relocatable_plugin_selection(&plan, &closure));
+    // Repeated relocation checks consume the existing plan, even when
+    // the original compiler cannot execute a query.
+    assert!(LinkInputs::relocatable_plugin_selection(&plan, &closure));
+    closure.plugins.push(implicit.clone());
+    assert!(!LinkInputs::relocatable_plugin_selection(&plan, &closure));
+    closure.plugins = vec!["/other/liblto_plugin.so".into()];
+    assert!(!LinkInputs::relocatable_plugin_selection(&plan, &closure));
+
+    // Explicit injection is not an implicit driver role, even for the
+    // same DSO. Disabling GCC's own plugin leaves exactly this request.
+    capture.arguments.extend([
+        "-fno-use-linker-plugin".into(),
+        "-Xlinker".into(),
+        "-plugin".into(),
+        "-Xlinker".into(),
+        implicit.clone(),
+    ]);
+    let explicit = driver::DriverPlan::discover(&input, &capture, &generated)?;
+    let closure =
+        input.discover_link_closure(&explicit, &capture, explicit.search.clone(), &|path| {
+            generated.contains(path)
+        })?;
+    assert_eq!(closure.plugins, [implicit]);
+    assert!(!LinkInputs::relocatable_plugin_selection(
+        &explicit, &closure
+    ));
+    assert!(!capture.cwd.join("program").exists());
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(super) struct DirectDriverReplay {
     pub inputs: MappedTree,
@@ -834,7 +915,7 @@ impl LinkInputs {
         if closure.information_exit
             || closure.paths.opaque
             || !self.ordinary_link_inputs(&closure)
-            || !self.relocatable_plugin_selection(driver, &closure, capture)
+            || !Self::relocatable_plugin_selection(driver, &closure)
         {
             return None;
         }
@@ -1073,61 +1154,25 @@ impl LinkInputs {
         }
     }
 
-    /// GCC's implicit LTO plugin can participate in the ordinary ELF proof
-    /// only when it is the driver's own selected installed plugin. Arbitrary
-    /// explicit extensions and unknown host plugins retain their namespace.
+    /// The actual GCC driver already selected its implicit plugin in the
+    /// collect2 plan. Explicit plugin extensions remain in their namespace.
+    /// No secondary compiler query (or filesystem revalidation) is needed.
     fn relocatable_plugin_selection(
-        &self,
         driver: &driver::DriverPlan,
         closure: &closure::LinkClosure,
-        capture: &super::link_capture::CapturedInvocation,
     ) -> bool {
-        use std::os::unix::ffi::OsStrExt;
         if closure.plugins.is_empty() || driver.plugin_loader == driver::PluginLoader::Ignored {
             return true;
         }
         let [plugin] = closure.plugins.as_slice() else {
             return false;
         };
-        let Ok(path) = self.physical(Path::new(plugin)) else {
-            return false;
-        };
-        if !path.is_absolute()
-            || !path.is_file()
-            || driver.plugin_loader == driver::PluginLoader::Deferred
-        {
-            return false;
-        }
-        let Ok(cwd) = self.physical(&capture.cwd) else {
-            return false;
-        };
-        let Ok(environment) = driver::environment(self, capture) else {
-            return false;
-        };
-        let arguments = driver::driver_search_arguments(&capture.arguments)
-            .into_iter()
-            .chain(std::iter::once(OsString::from(
-                "-print-file-name=liblto_plugin.so",
-            )))
-            .collect();
-        let Ok(output) = super::super::compiler_query::run_sync(
-            &self.compiler,
-            &cwd,
-            environment,
-            arguments,
-            None,
-            super::super::compiler_query::Reuse::CaptureOnly,
-        ) else {
-            return false;
-        };
-        if !output.status.success() {
-            return false;
-        }
-        let selected = Path::new(OsStr::from_bytes(output.stdout.trim_ascii()));
-        selected.is_absolute()
-            && selected
-                .canonicalize()
-                .is_ok_and(|selected| path.canonicalize().is_ok_and(|path| path == selected))
+        !driver.opaque_driver
+            && driver.plugin_loader != driver::PluginLoader::Deferred
+            && driver
+                .gcc_lto
+                .as_ref()
+                .is_some_and(|lto| lto.selects_plugin(plugin))
     }
 
     fn relative_link_root(
@@ -1143,7 +1188,7 @@ impl LinkInputs {
         if !driver.compilation.auxiliary.files.is_empty()
             || !driver.compilation.auxiliary.generated_dirs.is_empty()
             || driver.compilation.auxiliary.fresh
-            || !self.relocatable_plugin_selection(driver, closure, capture)
+            || !Self::relocatable_plugin_selection(driver, closure)
         {
             return None;
         }
@@ -1256,7 +1301,6 @@ impl LinkInputs {
     /// arbitrary files. Only project it after a recognized driver/linker
     /// selection; the complete captured file closure always takes priority.
     fn metadata_projection_allowed(
-        &self,
         driver: &driver::DriverPlan,
         closure: &closure::LinkClosure,
         capture: &super::link_capture::CapturedInvocation,
@@ -1286,7 +1330,7 @@ impl LinkInputs {
                         .any(|tool| tool.canonicalize().is_ok_and(|tool| path == tool))
                 })
             })
-            && self.relocatable_plugin_selection(driver, closure, capture)
+            && Self::relocatable_plugin_selection(driver, closure)
     }
 
     fn ordinary_link_inputs(&self, closure: &closure::LinkClosure) -> bool {
@@ -1488,7 +1532,7 @@ impl LinkInputs {
             generated_paths.contains(path) || driver.compilation.generated.contains(path)
         };
         let compatible = (projection.metadata || projection.archives)
-            && self.metadata_projection_allowed(&driver, &closure, capture);
+            && Self::metadata_projection_allowed(&driver, &closure, capture);
         let metadata_projection = projection.metadata && compatible;
         let tools =
             self.prepare_link_toolchain(&driver, &closure, capture, &generated, preserve_search)?;
