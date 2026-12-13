@@ -3151,13 +3151,15 @@ impl DirectUploadFixture<'_> {
         invalid.missing.insert(ContentId::of(b"not an output"), 10);
         assert!(client.quote_recompute(&invalid).is_err());
         assert!(self.worker_client.quote_recompute(&comparison).is_err());
-        let RecomputeQuoteReply::Quote(quote) = client.quote_recompute(&comparison)? else {
+        let RecomputeQuoteReply::Quote { token, quote } = client.quote_recompute(&comparison)?
+        else {
             anyhow::bail!("expected a read-only alternate worker quote");
         };
         assert_eq!(quote.worker, ServerId::from_digest([9; 32]));
         assert_ne!(quote.worker, quote.witness.producer());
         let mut reservation = RecomputeReserveRequest {
-            comparison,
+            hit,
+            token,
             quote,
             max_cost: quote.cost,
             trace: None,
@@ -3191,6 +3193,16 @@ impl DirectUploadFixture<'_> {
         slot.transfer(recompute)?;
         client.close(recompute)?;
         let mut slot = Reservation::open(client, timeout)?;
+        assert_eq!(
+            slot.reserve_recompute(&reservation, timeout)?,
+            RecomputeReserveReply::Unavailable
+        );
+        let RecomputeQuoteReply::Quote { token, quote } = client.quote_recompute(&comparison)?
+        else {
+            anyhow::bail!("closing the unused ticket must permit a fresh comparison");
+        };
+        reservation.token = token;
+        reservation.quote = quote;
         let RecomputeReserveReply::Reserved(retry) =
             slot.reserve_recompute(&reservation, timeout)?
         else {

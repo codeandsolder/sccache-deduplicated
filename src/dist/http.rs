@@ -1459,17 +1459,13 @@ mod server {
                     native::PublicationCallbacks {
                         scheduler: maintenance_handler,
                         replicate,
-                        quote: move |assignment,
+                        quote: move |assignment: &crate::dist::NativeAssignment,
                                      snapshot,
                                      packages: Arc<crate::build_runtime::PackageCatalog>,
                                      witness,
                                      fraction| {
                             quote_handler.quote_native_job(
-                                &assignment,
-                                &snapshot,
-                                &packages,
-                                witness,
-                                fraction,
+                                assignment, &snapshot, &packages, witness, fraction,
                             )
                         },
                         source_plan: move |blob, recipient, producer| {

@@ -385,7 +385,7 @@ pub(super) async fn package_response(
 }
 
 pub(super) type QuotePlanner = dyn Fn(
-        crate::dist::NativeAssignment,
+        &crate::dist::NativeAssignment,
         NetworkSnapshot,
         Arc<PackageCatalog>,
         RecomputeWitness,
@@ -425,7 +425,7 @@ pub(super) fn spawn<Fut>(
         + Sync
         + 'static,
         impl Fn(
-            crate::dist::NativeAssignment,
+            &crate::dist::NativeAssignment,
             NetworkSnapshot,
             Arc<PackageCatalog>,
             RecomputeWitness,
@@ -885,7 +885,7 @@ where
                     reserve_recompute_response(
                         request,
                         Arc::clone(&recompute_sessions),
-                        metadata_limit,
+                        SMALL_CONTROL_BODY_LIMIT,
                     )
                 },
             ),
@@ -1839,7 +1839,6 @@ async fn reserve_recompute_response(
             .context("native recompute reservation body")?;
         let (ticket, reservation): (Ticket, RecomputeReserveRequest) =
             decode_metadata(&data, limit)?;
-        sessions.check_action_origin(reservation.comparison.ticket, requester)?;
         encode(
             &sessions
                 .reserve_recompute(ticket, reservation, requester)
@@ -1887,13 +1886,14 @@ async fn quote_response(
         let prepared = sessions
             .prepare_recompute_quote(
                 ticket,
+                requester,
                 spec.action_request()?,
-                selection.outputs,
+                selection,
                 missing,
                 declared,
             )
             .await?;
-        let prepared = match prepared {
+        let mut prepared = match prepared {
             RecomputePreparation::Ready(prepared) => prepared,
             RecomputePreparation::MissingInputs { trees } => {
                 return encode(&RecomputeQuoteReply::MissingInputs { trees }, limit);
@@ -1909,7 +1909,7 @@ async fn quote_response(
             .collect();
         let mut packages = sessions.placement_package_catalog(&blobs).await;
         packages.restrict_to_trees(prepared.trees.iter().map(AsRef::as_ref));
-        let reply = tokio::task::spawn_blocking(move || {
+        let (reply, prepared) = tokio::task::spawn_blocking(move || {
             let mut snapshot = network.snapshot();
             snapshot.interfaces = crate::dist::cluster::interface_report();
             let assignment = crate::dist::NativeAssignment {
@@ -1917,26 +1917,31 @@ async fn quote_response(
                 trace: None,
                 ticket,
                 spec,
-                input_blobs: prepared.blobs,
-                input_closure: crate::dist::NativeInputClosure::from_trees(prepared.trees),
+                input_blobs: std::mem::take(&mut prepared.blobs),
+                input_closure: crate::dist::NativeInputClosure::from_trees(prepared.trees.clone()),
                 estimated_result_bytes: None,
                 receiver: Some((requester, receiver)),
                 delivery_profile: Some(profile),
                 recompute: None,
             };
-            quote(
-                assignment,
+            let reply = quote(
+                &assignment,
                 snapshot,
                 Arc::new(packages),
                 prepared.witness,
                 prepared.remote_fraction,
-            )
+            )?;
+            prepared.blobs = assignment.input_blobs;
+            Ok::<_, anyhow::Error>((reply, prepared))
         })
         .await??;
-        encode(
-            &reply.map_or(RecomputeQuoteReply::Unavailable, RecomputeQuoteReply::Quote),
-            limit,
-        )
+        let reply = if let Some(quote) = reply {
+            let token = sessions.retain_recompute_quote(prepared, quote)?;
+            RecomputeQuoteReply::Quote { token, quote }
+        } else {
+            RecomputeQuoteReply::Unavailable
+        };
+        encode(&reply, limit)
     }
     .await;
     native_response("quote_recompute", result)

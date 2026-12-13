@@ -17,8 +17,8 @@ use crate::{
     wire::{
         ActionRequest, ArchiveSelection, ClientDeliveryObservation, DeliverySelection, InputDemand,
         InputPoll, MAX_PACKAGE_OWNER_ASSOCIATIONS, MAX_PACKAGE_PINS, NativeAdmission, NativeStatus,
-        PackageDiscovery, Publisher, RecomputeConstraint, RecomputeWitness, ScheduleReply, Ticket,
-        TreeRead, WorkerAllocation,
+        PackageDiscovery, Publisher, RecomputeConstraint, RecomputeQuote, RecomputeWitness,
+        ScheduleReply, Ticket, TreeRead, WorkerAllocation,
     },
 };
 
@@ -86,10 +86,21 @@ pub struct PreparedRecompute {
     pub trees: Vec<Arc<BTreeMap<ContentId, u64>>>,
     pub remote_fraction: u64,
     inputs: ResolvedInputs,
+    request: ActionRequest,
+    selection: DeliverySelection,
+    ticket: Ticket,
+    requester: crate::PeerId,
+}
+
+struct StoredRecomputeQuote {
+    token: Ticket,
+    quote: RecomputeQuote,
+    expires: Instant,
+    prepared: Box<PreparedRecompute>,
 }
 
 pub enum RecomputePreparation {
-    Ready(PreparedRecompute),
+    Ready(Box<PreparedRecompute>),
     MissingInputs { trees: BTreeSet<TreeId> },
     Unavailable,
 }
@@ -153,6 +164,14 @@ impl SessionLimits {
 type TreeBlobClosure = Arc<BTreeMap<ContentId, u64>>;
 
 type InputManifest = VerifiedOwnerManifest<TreeManifest>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct InputPreparationCounts {
+    root_compositions: std::sync::atomic::AtomicUsize,
+    root_identities: std::sync::atomic::AtomicUsize,
+    placement_closures: std::sync::atomic::AtomicUsize,
+}
 
 struct PlacementInputs {
     blobs: BTreeMap<ContentId, u64>,
@@ -461,6 +480,7 @@ struct Session {
     admission_claimed: bool,
     admission_wait: Option<crate::FlightObservation>,
     recompute_identity: Option<ContentId>,
+    recompute_quote: Option<Box<StoredRecomputeQuote>>,
     replica_offered: bool,
     worker_lost: bool,
     allocating: Option<Arc<AllocationIntent>>,
@@ -624,6 +644,8 @@ pub struct NativeSessions {
     backfills: Mutex<HashMap<(crate::PeerId, ContentId), Weak<Backfill>>>,
     manifests: Mutex<ManifestCatalog>,
     live_traces: live::LiveTraces,
+    #[cfg(test)]
+    preparation_counts: InputPreparationCounts,
 }
 
 /// A definitive lease rejection, distinct from a busy or unavailable service.
@@ -754,6 +776,8 @@ impl NativeSessions {
             backfills: Mutex::new(HashMap::new()),
             manifests: Mutex::new(ManifestCatalog::default()),
             live_traces: live::LiveTraces::default(),
+            #[cfg(test)]
+            preparation_counts: InputPreparationCounts::default(),
         })
     }
 
@@ -876,6 +900,7 @@ impl NativeSessions {
                 admission_claimed: false,
                 admission_wait: None,
                 recompute_identity: None,
+                recompute_quote: None,
                 replica_offered: false,
                 worker_lost: false,
                 allocating: None,
@@ -998,6 +1023,7 @@ impl NativeSessions {
     /// Returns an error if the session map is poisoned.
     pub fn reap(&self) -> Result<usize> {
         let now = Instant::now();
+        let mut expired_quotes = Vec::new();
         let (count, expired) = {
             let mut map = self.sessions()?;
             let before = map.len();
@@ -1005,6 +1031,13 @@ impl NativeSessions {
             // Never wait on another session's I/O while holding the global map.
             map.retain(|_, shared| match shared.try_lock() {
                 Ok(mut state) => {
+                    if state
+                        .recompute_quote
+                        .as_ref()
+                        .is_some_and(|quote| quote.expires <= now || state.expires <= now)
+                    {
+                        expired_quotes.extend(state.recompute_quote.take());
+                    }
                     if state.expires <= now
                         && state.allocating.is_none()
                         && !matches!(state.phase, Phase::Publishing(_))
@@ -1022,6 +1055,7 @@ impl NativeSessions {
                 Err(std::sync::TryLockError::WouldBlock) => true,
                 Err(std::sync::TryLockError::Poisoned(error)) => {
                     let mut state = error.into_inner();
+                    expired_quotes.extend(state.recompute_quote.take());
                     state.capacity.take();
                     expired.push(std::mem::replace(&mut state.phase, Phase::Failed));
                     state.changes.send_replace(());
@@ -1032,6 +1066,7 @@ impl NativeSessions {
         };
         // Release permits even if an expired upload still owns a session Arc.
         drop(expired);
+        drop(expired_quotes);
         self.reap_backfills(now)?;
         Ok(count + self.retained.reap(now)? + self.tree_offers.reap()?)
     }
@@ -1188,7 +1223,15 @@ impl NativeSessions {
             .iter()
             .map(|(&id, input)| (id, input.manifest()))
             .collect();
+        #[cfg(test)]
+        self.preparation_counts
+            .root_compositions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let composed = request.root.recipe.compose_verified(&packages)?;
+        #[cfg(test)]
+        self.preparation_counts
+            .root_identities
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (root_id, blobs) = composed.identity_and_blobs()?;
         request.root.verify(root_id)?;
         self.limits.check_blobs(Kind::Tree, &blobs)?;
@@ -1206,8 +1249,9 @@ impl NativeSessions {
     pub async fn prepare_recompute_quote(
         self: &Arc<Self>,
         ticket: Ticket,
+        requester: crate::PeerId,
         request: ActionRequest,
-        selected: BTreeSet<String>,
+        selection: DeliverySelection,
         missing: BTreeMap<ContentId, u64>,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<RecomputePreparation> {
@@ -1215,6 +1259,10 @@ impl NativeSessions {
         let lease = {
             let session = self.get(ticket)?;
             let mut state = Self::lock(&session)?;
+            ensure!(
+                state.admission_owner == Some(requester),
+                NativeLeaseRejected::Unauthorized
+            );
             self.authorize_reader(&mut state, Publisher::Client)?;
             ensure!(
                 state.hit_action == Some(key),
@@ -1228,17 +1276,18 @@ impl NativeSessions {
             lease
         };
         ensure!(
-            selected
+            selection
+                .outputs
                 .iter()
                 .all(|name| request.required_outputs.contains_key(name)
                     || request.optional_outputs.contains_key(name)),
             "undeclared selected output"
         );
-        let selection = lease.manifest().selected_blobs(&selected)?;
+        let selected_blobs = lease.manifest().selected_blobs(&selection.outputs)?;
         ensure!(
             missing
                 .iter()
-                .all(|(id, size)| selection.get(id) == Some(size)),
+                .all(|(id, size)| selected_blobs.get(id) == Some(size)),
             "recomputation missing closure exceeds selected result"
         );
         if missing.is_empty() {
@@ -1247,7 +1296,7 @@ impl NativeSessions {
         let Some(witness) = self.results.recompute_witness(key, &lease).await? else {
             return Ok(RecomputePreparation::Unavailable);
         };
-        let selected_bytes = selection.values().copied().sum::<u64>();
+        let selected_bytes = selected_blobs.values().copied().sum::<u64>();
         let result_bytes = lease.blobs().values().copied().sum::<u64>();
         // Lease closures were already checked against max_result_bytes.
         let remote_fraction = if result_bytes == 0 {
@@ -1261,16 +1310,71 @@ impl NativeSessions {
                 Ok(inputs) => inputs,
                 Err(trees) => return Ok(RecomputePreparation::MissingInputs { trees }),
             };
+            #[cfg(test)]
+            sessions
+                .preparation_counts
+                .placement_closures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let PlacementInputs { blobs, trees } = PlacementInputs::prepare(&inputs)?;
-            Ok(RecomputePreparation::Ready(PreparedRecompute {
+            Ok(RecomputePreparation::Ready(Box::new(PreparedRecompute {
                 witness,
                 blobs,
                 trees,
                 remote_fraction,
                 inputs,
-            }))
+                request,
+                selection,
+                ticket,
+                requester,
+            })))
         })
         .await?
+    }
+
+    /// Install at most one short-lived comparison on its authenticated hit.
+    /// No compile permit is held by a quote. A newer quote supersedes it.
+    ///
+    /// # Errors
+    /// The original hit disappeared, its owner changed, or the prediction
+    /// does not describe the verified comparison.
+    pub fn retain_recompute_quote(
+        &self,
+        prepared: Box<PreparedRecompute>,
+        quote: RecomputeQuote,
+    ) -> Result<Ticket> {
+        ensure!(
+            quote.witness == prepared.witness && quote.worker != quote.witness.producer(),
+            "prediction differs from verified comparison"
+        );
+        let session = self.get(prepared.ticket)?;
+        let mut state = Self::lock(&session)?;
+        ensure!(
+            state.admission_owner == Some(prepared.requester),
+            NativeLeaseRejected::Unauthorized
+        );
+        self.authorize_reader(&mut state, Publisher::Client)?;
+        ensure!(
+            matches!(state.phase, Phase::Ready(Ready::Result(_)))
+                && state.hit_action == Some(prepared.witness.action),
+            NativeLeaseRejected::Expired
+        );
+        let token = Ticket(rand::random());
+        let expires = Instant::now()
+            + self
+                .limits
+                .idle_timeout
+                .min(sccache_timing::timeouts().scheduler_placement_freshness());
+        let previous = state
+            .recompute_quote
+            .replace(Box::new(StoredRecomputeQuote {
+                token,
+                quote,
+                expires,
+                prepared,
+            }));
+        drop(state);
+        drop(previous);
+        Ok(token)
     }
 
     /// Allocate one scheduler job for a pending action, or replay the
@@ -1357,7 +1461,13 @@ impl NativeSessions {
         };
         let PlacementInputs { blobs, trees } = match prepared {
             Some(placement) => placement,
-            None => PlacementInputs::prepare(&inputs)?,
+            None => {
+                #[cfg(test)]
+                self.preparation_counts
+                    .placement_closures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                PlacementInputs::prepare(&inputs)?
+            }
         };
         Ok(SchedulePreparation::Dispatch(ScheduleReservation {
             recompute,
@@ -2820,7 +2930,7 @@ impl NativeSessions {
         authorize: impl FnOnce(&mut Session) -> Result<bool>,
     ) -> Result<bool> {
         let session = self.get(ticket)?;
-        let previous = {
+        let (previous, quote) = {
             let mut state = Self::lock(&session)?;
             if !authorize(&mut state)? {
                 return Ok(false);
@@ -2834,11 +2944,12 @@ impl NativeSessions {
             state.capacity.take();
             let previous = std::mem::replace(&mut state.phase, Phase::Failed);
             state.changes.send_replace(());
-            previous
+            (previous, state.recompute_quote.take())
         };
         let removed = self.sessions()?.remove(&ticket);
         drop(removed);
         drop(previous);
+        drop(quote);
         Ok(true)
     }
 

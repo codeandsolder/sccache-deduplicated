@@ -6,13 +6,13 @@
 use super::{
     AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, Kind, NativeLeaseRejected,
     NativeServiceBusy, NativeSessions, PendingAction, Phase, PlacementInputs, Ready,
-    RecomputePreparation, ResolvedInputs, SharedSession,
+    ResolvedInputs, SharedSession,
 };
 use crate::{
     ActionKey, ContentId, OwnerAdmission, OwnerCompilePermit, TreeId, TreeManifest,
     wire::{
-        ActionRequest, AdmissionPolicy, DeliverySelection, NativeAdmission, Publisher,
-        RecomputeConstraint, RecomputeReserveReply, RecomputeReserveRequest, Ticket,
+        ActionRequest, AdmissionPolicy, NativeAdmission, Publisher, RecomputeConstraint,
+        RecomputeReserveReply, RecomputeReserveRequest, Ticket,
     },
 };
 use anyhow::{Result, bail, ensure};
@@ -416,7 +416,7 @@ impl NativeSessions {
             return Ok(RecomputeReserveReply::Reserved(ticket));
         }
         ensure!(
-            ticket != reservation.comparison.ticket,
+            ticket != reservation.hit,
             "alternate must own a distinct ticket"
         );
         self.claim_admission(ticket, requester, None)?
@@ -436,7 +436,8 @@ impl NativeSessions {
     ) -> Result<RecomputeReserveReply> {
         let started = Instant::now();
         let RecomputeReserveRequest {
-            comparison,
+            hit,
+            token,
             quote,
             max_cost,
             trace,
@@ -445,34 +446,34 @@ impl NativeSessions {
             trace.is_none_or(crate::wire::TraceContext::valid),
             "invalid recomputation trace context"
         );
-        ensure!(
-            comparison.receiver.valid(),
-            "invalid client delivery telemetry"
-        );
-        if quote.cost >= max_cost || quote.worker == quote.witness.producer() {
-            return Ok(RecomputeReserveReply::Unavailable);
-        }
-        let request = comparison.spec.action_request()?;
-        let selection = DeliverySelection::new(&comparison.spec, comparison.selected)?;
-        let prepared = self
-            .prepare_recompute_quote(
-                comparison.ticket,
-                request.clone(),
-                selection.outputs,
-                comparison.missing,
-                comparison.declared,
-            )
-            .await?;
-        let prepared = match prepared {
-            RecomputePreparation::Ready(prepared) => prepared,
-            RecomputePreparation::MissingInputs { trees } => {
-                return Ok(RecomputeReserveReply::MissingInputs { trees });
+        let session = self.get(hit)?;
+        let stored = {
+            let mut state = Self::lock(&session)?;
+            ensure!(
+                state.admission_owner == Some(requester),
+                NativeLeaseRejected::Unauthorized
+            );
+            self.authorize_reader(&mut state, Publisher::Client)?;
+            ensure!(
+                matches!(state.phase, Phase::Ready(Ready::Result(_))),
+                NativeLeaseRejected::Expired
+            );
+            if quote.cost >= max_cost {
+                return Ok(RecomputeReserveReply::Unavailable);
             }
-            RecomputePreparation::Unavailable => return Ok(RecomputeReserveReply::Unavailable),
+            // One comparison can create at most one child. Exact replays
+            // of a published child are handled by recompute_replay above.
+            let Some(stored) = state.recompute_quote.take_if(|stored| {
+                stored.token == token && stored.quote == quote && stored.expires > Instant::now()
+            }) else {
+                return Ok(RecomputeReserveReply::Unavailable);
+            };
+            stored
         };
-        if prepared.witness != quote.witness {
-            return Ok(RecomputeReserveReply::Unavailable);
-        }
+        let quote_expires = stored.expires;
+        let prepared = *stored.prepared;
+        let request = prepared.request;
+        let selection = prepared.selection;
         let Some(permit) = self
             .results
             .reserve_recompute(
@@ -487,7 +488,6 @@ impl NativeSessions {
         };
         // Keep the original hit live until the child commits. No map lock is
         // held while locking either session; the child is a distinct ticket.
-        let session = self.get(comparison.ticket)?;
         let mut state = Self::lock(&session)?;
         self.authorize_reader(&mut state, Publisher::Client)?;
         ensure!(
@@ -496,7 +496,10 @@ impl NativeSessions {
         );
         let Some(deadline) = started
             .checked_add(max_cost)
-            .filter(|deadline| *deadline > Instant::now())
+            .filter(|deadline| {
+                let now = Instant::now();
+                *deadline > now && quote_expires > now
+            })
         else {
             return Ok(RecomputeReserveReply::Unavailable);
         };
