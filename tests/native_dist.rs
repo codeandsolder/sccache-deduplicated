@@ -6128,6 +6128,195 @@ fn native_staged_linker_runtime() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, GCC and nonrandomized worker address layout"]
+fn native_staged_gcc_pch_coordinates() -> Result<()> {
+    direct_compiler_stages_with_inputs(
+        FixtureInputs::DiscoveredOnDemand,
+        &[("GCC PCH source coordinates", native_gcc_pch_coordinates)],
+    )
+}
+
+fn native_gcc_pch_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    for explicit_map in [false, true] {
+        let root = fixture
+            .cwd
+            .join(if explicit_map { "mapped" } else { "unmapped" });
+        let roots = [root.join("first"), root.join("other/deep/second")];
+        write_gcc_pch_fixture(&roots)?;
+        verify_relative_gcc_pch(fixture, &roots, explicit_map)?;
+    }
+    let roots = [
+        fixture.cwd.join("absolute/first"),
+        fixture.cwd.join("absolute/other/deep/second"),
+    ];
+    write_gcc_pch_fixture(&roots)?;
+    verify_absolute_gcc_pch(fixture, &roots)
+}
+
+fn write_gcc_pch_fixture(roots: &[PathBuf; 2]) -> Result<()> {
+    for root in roots {
+        for directory in ["include", "src", "build"] {
+            fs::create_dir_all(root.join(directory))?;
+        }
+        fs::write(root.join("src/value.h"), "#define VALUE 42\n")?;
+        fs::write(
+            root.join("include/pch.h"),
+            "#include \"../src/value.h\"\nstatic inline int value(void){return VALUE;}\nstatic inline const char *name(void){return __FILE__;}\nstatic inline const char *builtin_name(void){return __builtin_FILE();}\n",
+        )?;
+        fs::write(
+            root.join("build/main.c"),
+            "#include \"../include/pch.h\"\nextern int puts(const char *); int main(void){puts(name());puts(builtin_name());return value();}\n",
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_relative_gcc_pch(
+    fixture: &DirectCompilerFixture<'_>,
+    roots: &[PathBuf; 2],
+    explicit_map: bool,
+) -> Result<()> {
+    let compiler = Path::new("/usr/bin/gcc");
+    let produce = |root: &Path, refresh: bool| -> Result<_> {
+        let map = format!("-ffile-prefix-map={}=/project", root.display());
+        let mut args = vec![
+            "-nostdinc",
+            "-O2",
+            "-g",
+            "-x",
+            "c-header",
+            "-c",
+            "../include/pch.h",
+            "-o",
+            "../include/pch.h.gch",
+            "-MD",
+            "-MF",
+            "pch.d",
+        ];
+        if explicit_map {
+            args.push(&map);
+        }
+        fixture.run_configured(compiler, &args, None, |command| {
+            command.current_dir(root.join("build"));
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })
+    };
+    let (key, origin) = action_report(&produce(&roots[0], false)?)?;
+    assert_eq!(origin, "worker");
+    let bytes = fs::read(roots[0].join("include/pch.h.gch"))?;
+    for refresh in [false, true] {
+        fixture.verify_action(
+            &produce(&roots[1], refresh)?,
+            (&key, if refresh { "worker" } else { "hit" }),
+        )?;
+        assert_eq!(fs::read(roots[1].join("include/pch.h.gch"))?, bytes);
+        let deps = fs::read_to_string(roots[1].join("build/pch.d"))?;
+        assert!(deps.contains("../include/pch.h"), "{deps}");
+        assert!(deps.contains("../src/value.h"), "{deps}");
+    }
+    fs::remove_dir_all(&roots[0])?;
+    verify_gcc_pch_consumer(fixture, &roots[1], explicit_map, 42)?;
+    fs::write(roots[1].join("src/value.h"), "#define VALUE 43\n")?;
+    assert_ne!(action_report(&produce(&roots[1], false)?)?.0, key);
+    verify_gcc_pch_consumer(fixture, &roots[1], explicit_map, 43)?;
+
+    Ok(())
+}
+
+fn verify_absolute_gcc_pch(
+    fixture: &DirectCompilerFixture<'_>,
+    roots: &[PathBuf; 2],
+) -> Result<()> {
+    let compiler = Path::new("/usr/bin/gcc");
+    // GCC's serialized line table retains literal absolute diagnostic names
+    // even when a file-prefix map makes source-observed values equal.
+    // These are not interchangeable independent-root PCH artifacts.
+    let mut keys = Vec::new();
+    for root in roots {
+        let source = root.join("include/pch.h");
+        let source = source.to_str().context("non-UTF8 fixture source")?;
+        let mapping = format!("-ffile-prefix-map={}=/project", root.display());
+        let produce = |refresh| {
+            fixture.run_configured(
+                compiler,
+                &[
+                    "-nostdinc",
+                    "-O2",
+                    "-g",
+                    &mapping,
+                    "-x",
+                    "c-header",
+                    "-c",
+                    source,
+                    "-o",
+                    "../include/pch.h.gch",
+                ],
+                None,
+                |command| {
+                    command.current_dir(root.join("build"));
+                    if refresh {
+                        command.env("SCCACHE_RECACHE", "1");
+                    }
+                },
+            )
+        };
+        let (key, origin) = action_report(&produce(false)?)?;
+        assert_eq!(origin, "worker");
+        let artifact = root.join("include/pch.h.gch");
+        let first = fs::read(&artifact)?;
+        fixture.verify_action(&produce(true)?, (&key, "worker"))?;
+        assert_eq!(fs::read(&artifact)?, first);
+        keys.push(key);
+    }
+    assert_ne!(keys[0], keys[1]);
+    Ok(())
+}
+
+fn verify_gcc_pch_consumer(
+    fixture: &DirectCompilerFixture<'_>,
+    root: &Path,
+    explicit_map: bool,
+    expected: i32,
+) -> Result<()> {
+    let compiler = Path::new("/usr/bin/gcc");
+    let cwd = root.join("build");
+    let map = format!("-ffile-prefix-map={}=/project", root.display());
+    let mut args = vec![
+        "-nostdinc",
+        "-O2",
+        "-g",
+        "-fpch-preprocess",
+        "-H",
+        "-c",
+        "main.c",
+        "-o",
+        "main.o",
+    ];
+    if explicit_map {
+        args.push(&map);
+    }
+    let output = fixture.run_configured(compiler, &args, None, |command| {
+        command.current_dir(&cwd);
+    })?;
+    ensure!(
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line.starts_with('!') && line.ends_with("pch.h.gch")),
+        "actual GCC reader did not load PCH: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fixture.run_configured(compiler, &["main.o", "-o", "program"], None, |command| {
+        command.current_dir(&cwd);
+    })?;
+    let result = Command::new(cwd.join("program")).output()?;
+    assert_eq!(result.status.code(), Some(expected));
+    assert_eq!(result.stdout, b"../include/pch.h\n../include/pch.h\n");
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_staged_serialized_driver_outputs() -> Result<()> {
     direct_compiler_stages_with_inputs(
@@ -14143,6 +14332,7 @@ fn assembler_fixture_spec(
         )?,
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            address_space: sccache::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             umask: 0o022,
             stdin: None,
@@ -15968,6 +16158,7 @@ fn exact_script_spec(
 ) -> Result<ExecutionSpec> {
     let mut spec = assembler_fixture_spec(root, source)?;
     spec.command = CommandSpec {
+        address_space: sccache::build_runtime::AddressSpaceLayout::Inherited,
         argv0: None,
         umask: 0o027,
         stdin: None,

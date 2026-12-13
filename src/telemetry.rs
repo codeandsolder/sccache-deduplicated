@@ -537,6 +537,7 @@ mod tests {
         publisher.update_dist(&DistInfo::SchedulerStatus(
             None,
             SchedulerStatusResult {
+                nonrandomized_address_space_platforms: std::collections::BTreeSet::new(),
                 num_servers: 3,
                 num_cpus: 24,
                 in_progress: 8,

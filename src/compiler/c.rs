@@ -1256,6 +1256,8 @@ struct CCompilation<I: CCompilerImpl> {
     eligibility: NativeEligibility,
     native_resolution: Option<NativeCodegenResolution>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    address_space: crate::build_runtime::AddressSpaceLayout,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     relocate_native_object: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     relocate_split_dwarf: bool,
@@ -2186,6 +2188,20 @@ where
                 &parsed_args,
             )
         };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let fixed_pch_layout = if native_identity
+            && super::c_reproducibility::gcc_pch_layout_eligible(self.compiler.kind(), &parsed_args)
+            && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+            && validate_automatic_c_toolchain(&self.executable, &env_vars).is_ok()
+            && let Some(preparation) = &native
+        {
+            preparation.supports_nonrandomized_address_space().await
+        } else {
+            false
+        };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let canonical_native =
+            canonical_native.filter(|paths| !paths.gcc_pch_projection() || fixed_pch_layout);
         let source_projection_required = canonical_native
             .as_ref()
             .is_some_and(NativeSourcePaths::requires_projection);
@@ -2950,7 +2966,7 @@ where
         let projection = if (gcov_candidate
             || canonical_native
                 .as_ref()
-                .is_some_and(NativeSourcePaths::declared_ast_projection)
+                .is_some_and(NativeSourcePaths::serialized_ast_projection)
             || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args))
             || ((relocate_native_object || project_split_dwarf)
                 && !super::canonical_native::serialized_compiler_paths(&parsed_args)))
@@ -2985,10 +3001,10 @@ where
                     native_source: true,
                 })
                 .and_then(|mut command| {
-                    if gcov_candidate {
+                    if gcov_candidate || paths.gcc_pch_projection() {
                         anyhow::ensure!(
-                            projection.gcov_source_names_match(&preprocessor_output, &cwd),
-                            "projection changes a GCC profile source identity"
+                            projection.serialized_source_names_match(&preprocessor_output, &cwd),
+                            "projection changes a serialized GCC source filename"
                         );
                     }
                     projection.command(&mut command)?;
@@ -3058,6 +3074,16 @@ where
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let projected = projection.is_some();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let address_space = if fixed_pch_layout
+            && source_observation
+                .as_ref()
+                .is_some_and(|(_, _, absolute)| !absolute)
+        {
+            crate::build_runtime::AddressSpaceLayout::NonRandomized
+        } else {
+            crate::build_runtime::AddressSpaceLayout::Inherited
+        };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let gcov_delivery = projection
             .as_ref()
@@ -3473,6 +3499,8 @@ where
                 parsed_args,
                 eligibility,
                 native_resolution,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                address_space,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 relocate_native_object,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -4434,6 +4462,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let command = {
             let mut command = command;
+            command.address_space = self.address_space;
             if let Some(projection) = self.source.projection() {
                 projection.command(&mut command)?;
             }
@@ -4464,7 +4493,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         use super::packaging::CPackagingPolicy;
         validate_automatic_c_toolchain(&self.executable, &self.env_vars)?;
         let policy = if self.source.projection().is_some() {
-            let physical = self.compiler.generate_native_command(CCompileContext {
+            let mut physical = self.compiler.generate_native_command(CCompileContext {
                 path_transformer: &mut dist::PathTransformer::new(),
                 executable: &self.executable,
                 parsed_args: &self.parsed_args,
@@ -4473,6 +4502,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
                 native_resolution: self.native_resolution.as_ref(),
                 native_source: matches!(self.source, CSourceInput::Replay { .. }),
             })?;
+            physical.address_space = self.address_space;
             let physical = Box::new(physical.into_spec()?);
             if matches!(self.source, CSourceInput::Replay { .. }) {
                 CPackagingPolicy::ProjectedSourceReplay(physical)
@@ -5282,6 +5312,7 @@ mod reachable_stage_tests {
         extra: &[&str],
     ) -> Result<CommandSpec> {
         crate::compiler::NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: packager
                 .executable
@@ -5456,6 +5487,7 @@ mod reachable_stage_tests {
             b"#include <limits.h>\nint answer = CHAR_BIT;\n",
         )?;
         let command = crate::compiler::NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: packager
                 .executable

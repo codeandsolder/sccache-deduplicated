@@ -401,6 +401,7 @@ mod tests {
             stderr: path("stderr")?,
         };
         let command = CommandSpec {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             umask: 0o022,
             stdin: None,

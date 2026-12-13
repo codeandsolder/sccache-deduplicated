@@ -28,6 +28,7 @@ mod executable;
 
 fn spec(root: &Path, body: &str) -> Result<CommandSpec> {
     Ok(CommandSpec {
+        address_space: sccache::build_runtime::AddressSpaceLayout::Inherited,
         argv0: None,
         umask: 0o077,
         executable: BuildPath::new(b"/bin/sh".to_vec())?,

@@ -31,6 +31,8 @@ use crate::{
 struct Declaration {
     // An explicit semantic promise, not inferred from a shell command.
     reproducible: bool,
+    #[serde(default)]
+    address_space: crate::build_runtime::AddressSpaceLayout,
     platform_contract: String,
     executable: String,
     argv0: Option<String>,
@@ -249,6 +251,7 @@ fn prepare(
         root: ExecutionRoot::resolve_prepared(recipe, &inputs)?,
         mounts,
         command: CommandSpec {
+            address_space: declaration.address_space,
             argv0: declaration.argv0.map(String::into_bytes),
             executable: sandbox_path(declaration.executable)?,
             arguments: declaration

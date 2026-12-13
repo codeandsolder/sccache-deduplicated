@@ -81,10 +81,22 @@ pub fn validate_umask(umask: u32) -> Result<()> {
     Ok(())
 }
 
+/// Address-space randomization policy for an isolated process and its
+/// descendants. Fixed layouts are used only by qualified serializers
+/// that persist virtual addresses, such as GCC's precompiled headers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddressSpaceLayout {
+    #[default]
+    Inherited,
+    NonRandomized,
+}
+
 /// Exact process inputs. Environment values are included in the action
 /// fingerprint but not persisted in the scheduler's action index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
+    pub address_space: AddressSpaceLayout,
     pub umask: u32,
     pub executable: BuildPath,
     /// Explicit process name, independently of the executable coordinate.
@@ -140,6 +152,12 @@ impl CommandSpec {
                 ContentId::of(&self.umask.to_le_bytes()),
             ),
         ]);
+        if self.address_space == AddressSpaceLayout::NonRandomized {
+            components.insert(
+                "command/address-space".into(),
+                ContentId::of(b"linux-addr-no-randomize-v1"),
+            );
+        }
         if let Some(argv0) = &self.argv0 {
             components.insert("command/argv0".into(), ContentId::of(argv0));
         }
@@ -283,6 +301,7 @@ pub struct CompilerResultIdentity {
 /// #         )?,
 /// #         mounts: BTreeMap::new(),
 /// #         command: CommandSpec {
+/// #             address_space: sccache_build::AddressSpaceLayout::Inherited,
 /// #             argv0: None,
 /// #             umask: 0o022, stdin: None, executable: BuildPath::new(b"/compiler".to_vec())?,
 /// #             arguments: vec![], cwd: BuildPath::new(b"/".to_vec())?, environment: BTreeMap::new(),
@@ -720,6 +739,9 @@ impl ExecutionSpec {
                         .map(|(name, digest)| (name.clone(), *digest)),
                 );
             }
+            if let Some(layout) = components.get("command/address-space") {
+                result_components.insert("command/address-space".into(), *layout);
+            }
             if let Some(argv0) = components.get("command/argv0") {
                 result_components.insert("command/argv0".into(), *argv0);
             }
@@ -861,6 +883,7 @@ mod tests {
             },
             mounts: BTreeMap::from([(BuildPath::new(b"/src".to_vec())?, TreeId([2; 32]))]),
             command: CommandSpec {
+                address_space: crate::AddressSpaceLayout::Inherited,
                 argv0: None,
                 umask: 0o022,
                 stdin: None,
@@ -1440,6 +1463,28 @@ mod tests {
             .scratch
             .insert(BuildPath::new(b"/src/nested".to_vec())?);
         assert!(scratch.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn address_space_policy_separates_exact_and_compiler_result_keys() -> Result<()> {
+        for semantic in [
+            None,
+            Some(CompilerResultIdentity {
+                semantic: ContentId::of(b"qualified compiler inputs"),
+            }),
+        ] {
+            let mut inherited = spec()?;
+            inherited.compiler_result = semantic;
+            let mut fixed = inherited.clone();
+            fixed.command.address_space = AddressSpaceLayout::NonRandomized;
+            let request = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
+            assert_ne!(request(&inherited)?, request(&fixed)?);
+            assert_ne!(
+                inherited.command.input_components()?,
+                fixed.command.input_components()?
+            );
+        }
         Ok(())
     }
 

@@ -34,6 +34,7 @@ struct Sample {
     jwt_key: Vec<u8>,
     cpu_capacity: f64,
     native_platform: Option<crate::build_runtime::ContentId>,
+    nonrandomized_address_space: bool,
     native_placement: NativePlacement,
     routes: RouteSet,
     worker_name: Option<String>,
@@ -225,6 +226,7 @@ impl<S: ServerIncoming> Publisher<S> {
     fn sample(&self, capacity: &mut LoadAwareCapacity) -> (Payload, NativeQueueSnapshot) {
         let WorkerCapabilities {
             native_platform,
+            nonrandomized_address_space,
             native_placement,
         } = self.handler.capabilities();
         let cpu_capacity = if native_platform.is_some() {
@@ -239,6 +241,7 @@ impl<S: ServerIncoming> Publisher<S> {
             jwt_key: self.jwt_key.clone(),
             cpu_capacity,
             native_platform,
+            nonrandomized_address_space,
             native_placement,
             routes: crate::dist::cluster_routes::advertise(
                 self.public_addr,
