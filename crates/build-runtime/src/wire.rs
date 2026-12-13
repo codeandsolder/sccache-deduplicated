@@ -839,7 +839,7 @@ pub struct InputWatch {
 }
 
 impl InputWatch {
-    #[must_use]
+    #[must_use = "the watch tracks the staging milestone across polls"]
     pub const fn new(ticket: Ticket) -> Self {
         Self {
             ticket,
