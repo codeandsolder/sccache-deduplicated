@@ -15,7 +15,7 @@ use tempfile::TempDir;
 
 /// Resolve an output parent without creating anything. Preserve the existing
 /// kernel-resolved prefix and append only normal, absent path components.
-pub(crate) fn resolve_output_parent(parent: &Path) -> Result<(&Path, PathBuf)> {
+pub fn resolve_output_parent(parent: &Path) -> Result<(&Path, PathBuf)> {
     ensure!(parent.is_absolute(), "output parent is not absolute");
     let mut existing = parent;
     let mut missing = Vec::new();

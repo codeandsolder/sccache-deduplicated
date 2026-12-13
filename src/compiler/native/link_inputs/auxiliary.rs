@@ -55,6 +55,14 @@ impl AuxiliaryOutputs {
             })
             .or_insert(file);
     }
+    pub fn append_files(&self) -> BTreeSet<PathBuf> {
+        self.files
+            .iter()
+            .filter(|(_, file)| file.append)
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
     pub fn merge(&mut self, other: Self) {
         for (path, file) in other.files {
             self.declare(path, file);

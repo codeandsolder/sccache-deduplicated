@@ -171,12 +171,7 @@ impl LinkCompilation {
             },
             arguments,
         ) = inputs.prepare_direct(&capture, stdin.as_deref(), native)?;
-        let append_files = outputs
-            .files
-            .iter()
-            .filter(|(_, file)| file.append)
-            .map(|(path, _)| path.clone())
-            .collect();
+        let append_files = outputs.append_files();
         let files = outputs
             .files
             .into_iter()

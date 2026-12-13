@@ -1149,11 +1149,7 @@ impl InputTreePaths {
         use crate::build_runtime::lexical_path;
         let (existing, resolved) = crate::output_staging::resolve_output_parent(path)?;
         let existing_resolved = existing.canonicalize()?;
-        if existing_resolved != lexical_path(existing) {
-            // Preserve a caller-provided symlink and its existing target.
-            // Projected module actions qualify only nonaliased parents.
-            self.directory(existing)?;
-        } else {
+        if existing_resolved == lexical_path(existing) {
             // Select a stable writable anchor independent of the presence
             // of intermediate generated directories. Actual observed
             // directories are separately captured by the input discovery.
@@ -1174,6 +1170,10 @@ impl InputTreePaths {
             // Resolve existing lexical traversal and record any directories
             // that must be entered before a parent step.
             self.physical.resolve(existing)?;
+        } else {
+            // Preserve a caller-provided symlink and its existing target.
+            // Projected module actions qualify only nonaliased parents.
+            self.directory(existing)?;
         }
         self.tree_path(&resolved)
     }
