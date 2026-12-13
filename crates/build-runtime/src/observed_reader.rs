@@ -170,7 +170,7 @@ mod tests {
                 .poll_read(&mut cx, &mut buffer)
                 .is_pending()
         );
-        assert!(reader.observer().0.is_empty());
+        assert_eq!(reader.observer().0, []);
         writer.write_all(b"abc").await?;
         assert!(matches!(
             Pin::new(&mut reader).poll_read(&mut cx, &mut buffer),
