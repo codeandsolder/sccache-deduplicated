@@ -51,7 +51,7 @@ enum CaptureFailure {
 }
 
 impl Stamp {
-    fn version(&self) -> Option<FileVersion> {
+    const fn version(&self) -> Option<FileVersion> {
         match self {
             Self::Present(observation) => Some(observation.version()),
             Self::Absent(_) => None,
@@ -311,7 +311,7 @@ impl ProbeWitness {
     }
 
     /// Transient mutable inputs must not install a capture-only policy.
-    #[must_use]
+    #[must_use = "transient input state determines whether the query should be retried"]
     pub const fn unsettled(&self) -> bool {
         matches!(self.state, WitnessState::Unsettled)
     }

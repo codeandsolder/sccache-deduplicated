@@ -118,9 +118,10 @@ impl FileVersion {
     }
 }
 
-/// A reusable filesystem observation. Mutable metadata and immutable
-/// producer attachments are two ways to establish the same local identity.
-/// The attachment generation is observation-only, never an action-cache key.
+/// A reusable filesystem observation.
+///
+/// Mutable metadata and immutable producer attachments establish the same
+/// local identity. The attachment generation never enters an action key.
 #[cfg(all(
     target_os = "linux",
     any(feature = "mapping", feature = "normalized-discovery")
@@ -129,7 +130,7 @@ impl FileVersion {
 pub struct FileObservation {
     version: FileVersion,
     #[cfg(feature = "store")]
-    attachment: Option<crate::intermediate_fs::ReferenceObservation>,
+    attachment: Option<[u8; 16]>,
 }
 
 #[cfg(all(
@@ -155,7 +156,7 @@ impl FileObservation {
                         actual == version,
                         "retained inode changed during observation"
                     );
-                    Some(reference)
+                    Some(reference.generation())
                 }
                 None => None,
             }
@@ -179,7 +180,7 @@ impl FileObservation {
     }
 
     /// The physical inode metadata, including observable mode and link count.
-    #[must_use]
+    #[must_use = "physical metadata is part of the observed identity"]
     pub const fn version(self) -> FileVersion {
         self.version
     }

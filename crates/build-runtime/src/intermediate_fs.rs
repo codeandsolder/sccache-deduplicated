@@ -67,6 +67,10 @@ pub struct ReferenceObservation {
 }
 
 impl ReferenceObservation {
+    pub(crate) const fn generation(self) -> [u8; 16] {
+        self.generation
+    }
+
     fn new(reference: IntermediateReference) -> Self {
         Self {
             reference,

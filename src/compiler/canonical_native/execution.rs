@@ -926,7 +926,7 @@ fn projected_launcher_identity(
     preparation: &super::super::native::NativePreparation,
     cwd: &Path,
 ) -> Result<crate::build_runtime::ContentId> {
-    use crate::build_runtime::{ContentId, FileVersion};
+    use crate::build_runtime::{ContentId, FileObservation, FileVersion};
     let launcher = Path::new("/usr/bin/bwrap");
     let mut files = vec![launcher.to_owned()];
     files.extend(super::super::dynamic_dependencies::selected_libraries(
@@ -941,11 +941,12 @@ fn projected_launcher_identity(
                 let metadata = std::fs::metadata(path)?;
                 let version = FileVersion::from(&metadata);
                 ensure!(
-                    metadata.is_file() && version.is_mature(),
-                    "unsettled sandbox launcher input {}",
+                    metadata.is_file(),
+                    "invalid sandbox launcher input {}",
                     path.display()
                 );
-                Ok(version)
+                FileObservation::capture(path, version, true)?
+                    .with_context(|| format!("unsettled sandbox launcher input {}", path.display()))
             })
             .collect()
     };
@@ -953,7 +954,7 @@ fn projected_launcher_identity(
     let digests = preparation.installed_file_digests(&files)?;
     ensure!(before == versions()?, "sandbox launcher inputs changed");
     Ok(ContentId(sccache_binary_codec::encoding().digest(
-        b"c-projected-launcher-identity-v1",
+        b"c-projected-launcher-identity-v2",
         &(&files, before, digests),
     )?))
 }

@@ -427,14 +427,8 @@ impl MappedTree {
                     path: source,
                     metadata: policy,
                 } => {
-                    #[cfg(feature = "store")]
-                    let retained = cache.is_some()
-                        && resolver.is_some()
-                        && crate::intermediate_fs::reference_candidate(&source, false)?;
-                    #[cfg(not(feature = "store"))]
-                    let retained = false;
                     if let Some(cache) = cache
-                        && !retained
+                        && !has_retained_input(&source, resolver)?
                     {
                         cached_files.push((path, source, policy));
                         if cached_files.len() == MAX_DESCRIPTOR_BATCH {
@@ -486,6 +480,18 @@ impl MappedTree {
             content: sources.finish(&blobs)?,
             hardlink_sources: Arc::new(hardlink_sources),
         })
+    }
+}
+
+fn has_retained_input(path: &Path, resolver: Option<&ReferenceResolver<'_>>) -> Result<bool> {
+    #[cfg(feature = "store")]
+    {
+        Ok(resolver.is_some() && crate::intermediate_fs::reference_candidate(path, false)?)
+    }
+    #[cfg(not(feature = "store"))]
+    {
+        let _ = (path, resolver);
+        Ok(false)
     }
 }
 

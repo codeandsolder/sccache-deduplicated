@@ -31,6 +31,8 @@ use super::{
 
 mod allocation;
 mod integrity;
+#[cfg(target_os = "linux")]
+mod read_leases;
 mod regret;
 pub use regret::EvictionRegret;
 // This is an application-level page cache, in addition to the filesystem
@@ -973,6 +975,8 @@ where
 struct Publication {
     // Drop newly installed but unindexed files before their staging charges.
     uncommitted: UncommittedFiles,
+    #[cfg(target_os = "linux")]
+    fresh_leases: Vec<read_leases::PendingLease>,
     directories: BTreeSet<PathBuf>,
     reservations: Vec<space::StagingReservation>,
     changed: Vec<ContentId>,
@@ -1023,6 +1027,10 @@ impl Publication {
         // Leave the files in place for exclusive startup recovery in that case.
         self.uncommitted.0.clear();
         write.commit()?;
+        #[cfg(target_os = "linux")]
+        for lease in self.fresh_leases.drain(..) {
+            lease.commit();
+        }
         if !self.retired_results.is_empty() {
             let mut pins = inner.lock_pins()?;
             for &result in &self.retired_results {
@@ -1175,6 +1183,7 @@ impl Inner {
     // The index selects one representation. Never open an alternate path
     // using the selected encoding, including from an older read snapshot.
     fn remove_alternate_blob(&self, id: ContentId, encoding: BlobEncoding) -> Result<()> {
+        self.integrity.forget_lease(id);
         let alternate = match encoding {
             BlobEncoding::Raw => BlobEncoding::ZstdChunks,
             BlobEncoding::ZstdChunks => BlobEncoding::Raw,
@@ -1370,6 +1379,12 @@ impl Inner {
         // unavailable. Unlink the invalid (or orphaned) alternate before
         // installing the new path, so one resident allocation remains.
         self.remove_alternate_blob(blob.reference.id, blob.encoding)?;
+        // The sealed private stage already carries its verified content ID.
+        // Keep the kernel lease through rename and durable publication.
+        #[cfg(target_os = "linux")]
+        if let Some(lease) = self.integrity.protect_staged(&blob) {
+            publication.fresh_leases.push(lease);
+        }
         let StagedBlob {
             path: staged_path,
             reservation,
@@ -1403,6 +1418,7 @@ impl Inner {
         // by a failed commit. The mutation lock excludes new publication.
         Self::unlink_blob_path(&raw)?;
         Self::unlink_blob_path(&encoded)?;
+        self.integrity.forget_lease(id);
         Ok(encoded
             .parent()
             .context("invalid blob storage path")?
@@ -2621,7 +2637,7 @@ impl NativeStore {
         mode: ActionMode,
     ) -> Result<Published> {
         let _mutation = self.inner.lock_mutations()?;
-        self.publish_locked(fingerprint, manifest, staged, mode)
+        Ok(self.publish_locked(fingerprint, manifest, staged, mode)?.0)
     }
 
     /// Publish and pin the resulting action before eviction can remove it.
@@ -2636,18 +2652,17 @@ impl NativeStore {
         mode: ActionMode,
     ) -> Result<ResultLease> {
         let _mutation = self.inner.lock_mutations()?;
-        let published = self.publish_locked(fingerprint, manifest, staged, mode)?;
-        self.lookup(published.action)?
-            .context("committed result missing")
+        let (_, prepared) = self.publish_locked(fingerprint, manifest, staged, mode)?;
+        prepared.lease(self)
     }
 
-    fn publish_locked(
+    fn publish_locked<'a>(
         &self,
-        fingerprint: &ActionFingerprint,
-        manifest: &ResultManifest,
+        fingerprint: &'a ActionFingerprint,
+        manifest: &'a ResultManifest,
         staged: Vec<StagedBlob>,
         mode: ActionMode,
-    ) -> Result<Published> {
+    ) -> Result<(Published, results::PreparedResult<'a>)> {
         use std::borrow::Cow;
         let mut prepared = results::PreparedResult::new(
             self,
@@ -2667,7 +2682,7 @@ impl NativeStore {
         self.inner
             .lock_pins()?
             .touch(space::UsageRoot::Result(published.result));
-        Ok(published)
+        Ok((published, prepared))
     }
 
     fn blobs_present(&self, blobs: &BTreeMap<ContentId, u64>) -> Result<bool> {
