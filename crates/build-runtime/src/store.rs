@@ -50,11 +50,11 @@ const DEMAND_GENERATION_KEY: u8 = 4;
 const STORE_EPOCH: TableDefinition<'static, u8, u64> = TableDefinition::new("store_epoch_v1");
 const STORE_PATH_FORMAT: TableDefinition<'static, u8, u8> =
     TableDefinition::new("store_path_format");
-const ACTIONS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("actions_v1");
-const LEGACY_RESULTS: TableDefinition<'static, &[u8; 32], &[u8]> =
-    TableDefinition::new("results_v1");
-const RESULTS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("results_v2");
-const PACKAGES: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("packages_v1");
+type ResultRecordTable = TableDefinition<'static, &'static [u8; 32], &'static [u8]>;
+const ACTIONS: ResultRecordTable = TableDefinition::new("actions_v1");
+const LEGACY_RESULTS: ResultRecordTable = TableDefinition::new("results_v1");
+const RESULTS: ResultRecordTable = TableDefinition::new("results_v2");
+const PACKAGES: ResultRecordTable = TableDefinition::new("packages_v1");
 const PACKAGE_ORIGINS: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("package_origins_v1");
 const BLOB_PACKAGES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =

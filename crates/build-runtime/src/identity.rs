@@ -417,6 +417,7 @@ impl ResultManifest {
     }
 
     fn validate_outcome(&self) -> Result<()> {
+        ensure!(self.exit_code <= 125, "non-cacheable process status");
         ensure!(
             self.success() || self.outputs.is_empty(),
             "failed result contains producer artifacts"

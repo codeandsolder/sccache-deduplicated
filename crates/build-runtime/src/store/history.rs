@@ -15,7 +15,9 @@ use redb::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{ACTIONS, ActionRecord, NativeStore, RESULTS, duplicate_results, encoding};
+use super::{
+    ACTIONS, ActionRecord, NativeStore, RESULTS, ResultRecordTable, duplicate_results, encoding,
+};
 use crate::{
     ActionFingerprint, ActionKey, ActionMode, PeerId, ResultCatalogStats, ResultId, ResultManifest,
     VerifiedOwnerManifest,
@@ -30,14 +32,10 @@ mod verified;
 pub use incremental::Retirement;
 use verified::VerifiedReceipts;
 
-const LEGACY_CATALOG: TableDefinition<'static, &[u8; 32], &[u8]> =
-    TableDefinition::new("evicted_result_manifests_v2");
-const LEGACY_WORKER: TableDefinition<'static, &[u8; 32], &[u8]> =
-    TableDefinition::new("evicted_result_manifests_v1");
-const MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
-    TableDefinition::new("evicted_result_manifests_v3");
-const WORKER_MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
-    TableDefinition::new("worker_result_history_v2");
+const LEGACY_CATALOG: ResultRecordTable = TableDefinition::new("evicted_result_manifests_v2");
+const LEGACY_WORKER: ResultRecordTable = TableDefinition::new("evicted_result_manifests_v1");
+const MANIFESTS: ResultRecordTable = TableDefinition::new("evicted_result_manifests_v3");
+const WORKER_MANIFESTS: ResultRecordTable = TableDefinition::new("worker_result_history_v2");
 const AGE: TableDefinition<'static, u64, &[u8; 32]> = TableDefinition::new("evicted_result_age_v1");
 const STATE: TableDefinition<'static, u8, u64> = TableDefinition::new("evicted_result_state_v1");
 const BYTES: u8 = 0;
@@ -172,7 +170,7 @@ pub(super) enum HistoryKind {
 }
 
 impl HistoryKind {
-    const fn table(self) -> TableDefinition<'static, &'static [u8; 32], &'static [u8]> {
+    const fn table(self) -> ResultRecordTable {
         match self {
             Self::Worker => WORKER_MANIFESTS,
             Self::Catalog => MANIFESTS,
