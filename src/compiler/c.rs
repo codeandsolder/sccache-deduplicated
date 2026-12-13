@@ -23,10 +23,9 @@ use crate::compiler::{NativePackaging, packaging::CToolchainScope};
 use crate::dist;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
-use crate::mock_command::{CommandCreatorSync, RunCommand};
+use crate::mock_command::CommandCreatorSync;
 use crate::util::{
-    CompilerKeyHasher, decode_path, hash_all, run_input_output, strip_basedirs,
-    strip_basedirs_from_arg,
+    CompilerKeyHasher, decode_path, hash_all, strip_basedirs, strip_basedirs_from_arg,
 };
 use async_trait::async_trait;
 use fs_err as fs;
@@ -801,7 +800,7 @@ async fn direct_native_target_queries_respect_admitted_output_limit() -> Result<
     let directory = tempfile::tempdir()?;
     let compiler = directory.path().join("compiler");
     fs::write(&compiler, "#!/bin/sh\nprintf 12345678901234567 >&2\n")?;
-    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o700))?;
     let policy = crate::protocol::NativeNamespacePolicy {
         platform: crate::build_runtime::ContentId::of(b"direct-target-query"),
         build_timeout_secs: 5,
