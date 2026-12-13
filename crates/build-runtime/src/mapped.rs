@@ -1396,6 +1396,17 @@ impl ContentSources {
 }
 
 impl PreparedContent {
+    fn local_sources(&self) -> Option<&BTreeMap<ContentId, PreparedBlob>> {
+        match self {
+            Self::Mixed(sources) => Some(sources),
+            Self::Retained { .. } => None,
+        }
+    }
+
+    fn local_source(&self, id: ContentId) -> Option<&PreparedSource> {
+        self.local_sources()?.get(&id)?.local.as_ref()
+    }
+
     fn size(&self, id: ContentId) -> Option<u64> {
         match self {
             Self::Mixed(sources) => sources.get(&id).map(|source| source.size),
@@ -1486,11 +1497,9 @@ impl PreparedContent {
     /// # Errors
     /// Returns an error for unknown, nonlocal or changed content.
     fn open_local_source(&self, id: ContentId) -> Result<OpenedBlob> {
-        let source = match self {
-            Self::Mixed(sources) => sources.get(&id).and_then(|source| source.local.as_ref()),
-            Self::Retained { .. } => None,
-        }
-        .context("no local source for declared content")?;
+        let source = self
+            .local_source(id)
+            .context("no local source for declared content")?;
         match source {
             PreparedSource::File(files) => files.open().map(OpenedBlob::File),
             PreparedSource::Bytes(bytes) => {
