@@ -120,11 +120,13 @@ impl MappedTree {
         let mut versions = BTreeMap::new();
         for (destination, source) in &self.entries {
             if let Source::File { path, .. } = source {
-                let metadata = fs::symlink_metadata(path)?;
+                let metadata = fs::symlink_metadata(path)
+                    .with_context(|| format!("inspect projected input {}", path.display()))?;
                 let version = FileVersion::from(&metadata);
                 ensure!(
                     metadata.is_file() && version.is_mature(),
-                    "unsettled probe input"
+                    "unsettled probe input {}",
+                    path.display()
                 );
                 versions.insert(destination.clone(), version);
             }

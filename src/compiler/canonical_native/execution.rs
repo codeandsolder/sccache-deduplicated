@@ -720,27 +720,40 @@ impl ExecutionProjection {
                     )?;
                     Ok((key, tree, versions, launcher))
                 })();
-                if let Ok((key, tree, versions, launcher)) = qualify {
-                    return memo.qualify_projection(key, |candidate| {
-                        let current = || -> Result<bool> {
-                            Ok(witness.validate_in(physical_cwd, control)?
-                                && mapping.discovery_versions()? == versions
-                                && projected_launcher_identity(preparation, physical_cwd)?
-                                    == launcher
-                                && preparation.prepare_mapping(mapping.clone())?.id() == tree)
-                        };
-                        if candidate && current().unwrap_or(false) {
-                            control.check()?;
-                            return Ok((before.id(), true));
-                        }
-                        verify(mapping.clone(), control)?;
-                        let after = capture()?.id();
-                        ensure!(
-                            before.id() == after,
-                            "projected source tree changed during verification"
-                        );
-                        Ok((after, current().unwrap_or(false)))
-                    });
+                match qualify {
+                    Ok((key, tree, versions, launcher)) => {
+                        return memo.qualify_projection(key, |candidate| {
+                            let current = || -> Result<()> {
+                                ensure!(witness.validate_in(physical_cwd, control)?, "physical witness changed");
+                                ensure!(mapping.discovery_versions()? == versions, "mapped input versions changed");
+                                ensure!(projected_launcher_identity(preparation, physical_cwd)? == launcher, "sandbox launcher changed");
+                                ensure!(preparation.prepare_mapping(mapping.clone())?.id() == tree, "mapped input tree changed");
+                                Ok(())
+                            };
+                            let reusable = || match current() {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    log::debug!("projected proof revalidation failed: {error:#}");
+                                    false
+                                }
+                            };
+                            if candidate && reusable() {
+                                control.check()?;
+                                log::debug!("projected proof reused {}", ContentId(key));
+                                return Ok((before.id(), true));
+                            }
+                            verify(mapping.clone(), control)?;
+                            let after = capture()?.id();
+                            ensure!(
+                                before.id() == after,
+                                "projected source tree changed during verification"
+                            );
+                            let retain = reusable();
+                            log::debug!("projected proof qualified {} (previous={candidate}, retained={retain})", ContentId(key));
+                            Ok((after, retain))
+                        });
+                    }
+                    Err(error) => log::debug!("projected proof unavailable: {error:#}"),
                 }
             }
             verify(mapping, control)?;
@@ -783,7 +796,8 @@ fn projected_launcher_identity(
                 let version = FileVersion::from(&metadata);
                 ensure!(
                     metadata.is_file() && version.is_mature(),
-                    "unsettled sandbox launcher input"
+                    "unsettled sandbox launcher input {}",
+                    path.display()
                 );
                 Ok(version)
             })
