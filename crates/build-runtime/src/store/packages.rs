@@ -303,12 +303,13 @@ impl NativeStore {
             None
         };
         if let Some(package) = package {
-            if let ArchiveLength::Exact(size) = length {
-                ensure!(
-                    package.source().size == size,
-                    "original package length differs from verified source"
-                );
-            }
+            package.source().verify(
+                identity,
+                match length {
+                    ArchiveLength::Exact(size) => Some(size),
+                    ArchiveLength::AtMost(_) => None,
+                },
+            )?;
             return Ok(PackagePreparation::Cached(Box::new(package)));
         }
         ensure!(

@@ -93,6 +93,21 @@ pub struct PackageSource {
 }
 
 impl PackageSource {
+    /// Verify the requested original checksum, compression and optional length.
+    /// # Errors
+    /// The observed source differs from the requested provenance.
+    pub fn verify(self, identity: PackageIdentity, expected_size: Option<u64>) -> Result<()> {
+        ensure!(
+            self.identity == identity,
+            "incorrect original package provenance"
+        );
+        ensure!(
+            expected_size.is_none_or(|size| self.size == size),
+            "incorrect original package length"
+        );
+        Ok(())
+    }
+
     /// Size of the fixed header preceding the original archive bytes.
     pub const SIZE: usize = 44;
 
@@ -228,14 +243,11 @@ impl<'a> VerifiedRegistryPackage<'a> {
 }
 
 impl RetainedPackage {
-    fn verified_blobs(
+    pub(crate) fn verified_blobs(
         &self,
         identity: PackageIdentity,
     ) -> Result<std::collections::BTreeMap<crate::ContentId, u64>> {
-        ensure!(
-            self.receipt.source.identity == identity,
-            "retained package provenance mismatch"
-        );
+        self.receipt.source.verify(identity, None)?;
         let (tree, blobs) = self.manifest.identity_and_blobs()?;
         ensure!(tree == self.receipt.tree, "retained package tree mismatch");
         Ok(blobs)

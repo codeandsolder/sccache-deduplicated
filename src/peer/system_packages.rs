@@ -261,6 +261,7 @@ async fn provision_one(
                     identity: locator.identity,
                     size,
                 };
+                source.verify(locator.identity, locator.expected_size)?;
                 let receipt = client.import_package(source, file).await?;
                 (receipt, false, "local-original")
             } else {
@@ -268,10 +269,9 @@ async fn provision_one(
                 (acquired.package, acquired.reused, "named-upstream")
             }
         };
-    ensure!(
-        receipt.source.identity == locator.identity,
-        "incorrect release provenance"
-    );
+    receipt
+        .source
+        .verify(locator.identity, locator.expected_size)?;
     Ok(Provisioned {
         name: candidate.name.clone(),
         version: candidate.version.clone(),

@@ -3734,6 +3734,39 @@ async fn admission_watch_survives_idle_expiry_and_observes_exact_producer() -> R
     Ok(())
 }
 
+#[tokio::test]
+async fn cancelled_admission_watch_cannot_succeed_after_producer_releases() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let worker = Publisher::Worker {
+        peer: test_peer(1),
+        job: 42,
+    };
+    let NativeAdmission::Compile { ticket: producer } =
+        service.admit(None, request()?, worker, ActionMode::Reuse, BTreeMap::new())?
+    else {
+        bail!("expected compilation");
+    };
+    let waiter = service.open_admission(owner)?;
+    let watch = observe_producer(&service, waiter, owner).await?;
+    let mut waiting = Box::pin(service.wait_admission(owner, watch));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    // Both branches become ready before the watch gets polled again.
+    service.close(producer, Publisher::Client)?;
+    service.cancel_admission(waiter, owner)?;
+    let error = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await?
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Expired)
+    );
+    assert!(!service.abandon_admission(waiter, owner)?);
+    drop(service);
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[expect(

@@ -8,11 +8,13 @@ use sccache_peer_identity::RouteSet;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(all(unix, feature = "native-store"))]
-use {crate::build_runtime::PackageSource, std::fs::File};
+use std::fs::File;
 
 use super::NativeCacheClient;
 pub use crate::build_runtime::validate_upstream_name;
-use crate::build_runtime::{InstallationManifest, PackageIdentity, PackageOrigin, PackageReceipt};
+use crate::build_runtime::{
+    InstallationManifest, PackageIdentity, PackageOrigin, PackageReceipt, PackageSource,
+};
 
 /// An original archive checksum and a relative path within a named,
 /// administrator-configured repository. Never a caller-supplied download URL.
@@ -138,6 +140,19 @@ trait PackageView: DeserializeOwned + Send + 'static {
     #[cfg(all(unix, feature = "native-store"))]
     const IMPORT: Option<&'static str>;
 
+    fn source(&self) -> PackageSource;
+
+    // Metadata-specific checks are independent of the transport that
+    // produced this view. A receipt has no attached tree to validate.
+    fn validate_metadata(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn verify(&self, identity: PackageIdentity, expected_size: Option<u64>) -> Result<()> {
+        self.source().verify(identity, expected_size)?;
+        self.validate_metadata()
+    }
+
     #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
     fn project(
         service: &crate::dist::http::PackageService,
@@ -150,6 +165,10 @@ impl PackageView for PackageReceipt {
     const ACQUIRE: &'static str = "package_acquire";
     #[cfg(all(unix, feature = "native-store"))]
     const IMPORT: Option<&'static str> = Some("package_import");
+
+    fn source(&self) -> PackageSource {
+        self.source
+    }
 
     #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
     fn project(
@@ -166,6 +185,14 @@ impl PackageView for crate::build_runtime::RetainedPackage {
     #[cfg(all(unix, feature = "native-store"))]
     const IMPORT: Option<&'static str> = None;
 
+    fn source(&self) -> PackageSource {
+        self.receipt.source
+    }
+
+    fn validate_metadata(&self) -> Result<()> {
+        self.validate(self.receipt.source.identity)
+    }
+
     #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
     fn project(
         _service: &crate::dist::http::PackageService,
@@ -180,6 +207,14 @@ impl PackageView for InstallationManifest {
     const ACQUIRE: &'static str = "rust_package_acquire";
     #[cfg(all(unix, feature = "native-store"))]
     const IMPORT: Option<&'static str> = Some("rust_package_import");
+
+    fn source(&self) -> PackageSource {
+        self.source
+    }
+
+    fn validate_metadata(&self) -> Result<()> {
+        self.validate()
+    }
 
     #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
     fn project(
@@ -353,14 +388,28 @@ impl NativeCacheClient {
         &self,
         locator: &PackageLocator,
     ) -> Result<PackageAcquisition<R>> {
+        locator.validate()?;
         let (cached, available) = self.find_original(locator.identity).await?;
-        if let Some(package) = cached {
-            return Ok(PackageAcquisition {
+        let result: PackageAcquisition<R> = if let Some(package) = cached {
+            PackageAcquisition {
                 package,
                 reused: true,
-            });
-        }
-        let worker = available.first().context("no package worker available")?;
+            }
+        } else {
+            let worker = available.first().context("no package worker available")?;
+            self.acquire_from_worker(worker, locator).await?
+        };
+        result
+            .package
+            .verify(locator.identity, locator.expected_size)?;
+        Ok(result)
+    }
+
+    async fn acquire_from_worker<R: PackageView>(
+        &self,
+        worker: &PackageWorker,
+        locator: &PackageLocator,
+    ) -> Result<PackageAcquisition<R>> {
         #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
         if let Some((local, sender)) = self.local_worker(worker.0)? {
             let service = local.package(sender)?;
@@ -380,9 +429,11 @@ impl NativeCacheClient {
         &self,
         identity: PackageIdentity,
     ) -> Result<Option<R>> {
-        self.find_original(identity)
-            .await
-            .map(|(package, _)| package)
+        let (package, _) = self.find_original::<R>(identity).await?;
+        if let Some(package) = &package {
+            package.verify(identity, None)?;
+        }
+        Ok(package)
     }
 
     /// Acquire verified package tree metadata from its worker owner.
@@ -393,16 +444,8 @@ impl NativeCacheClient {
         &self,
         locator: &PackageLocator,
     ) -> Result<crate::build_runtime::RetainedPackage> {
-        locator.validate()?;
         let result: PackageAcquisition<crate::build_runtime::RetainedPackage> =
             self.acquire_original(locator).await?;
-        result.package.validate(locator.identity)?;
-        ensure!(
-            locator
-                .expected_size
-                .is_none_or(|size| size == result.package.receipt.source.size),
-            "incorrect original package length"
-        );
         Ok(result.package)
     }
 
@@ -413,12 +456,7 @@ impl NativeCacheClient {
         &self,
         identity: PackageIdentity,
     ) -> Result<Option<crate::build_runtime::RetainedPackage>> {
-        let result: Option<crate::build_runtime::RetainedPackage> =
-            self.lookup_original(identity).await?;
-        if let Some(package) = &result {
-            package.validate(identity)?;
-        }
-        Ok(result)
+        self.lookup_original(identity).await
     }
 
     /// Resolve a verified package or let a worker download its original
@@ -429,17 +467,7 @@ impl NativeCacheClient {
         &self,
         locator: &PackageLocator,
     ) -> Result<PackageAcquisition<InstallationManifest>> {
-        locator.validate()?;
-        let result: PackageAcquisition<InstallationManifest> =
-            self.acquire_original(locator).await?;
-        validate_installation_manifest(locator.identity, &result.package)?;
-        ensure!(
-            locator
-                .expected_size
-                .is_none_or(|size| size == result.package.source.size),
-            "incorrect original package length"
-        );
-        Ok(result)
+        self.acquire_original(locator).await
     }
 
     /// Acquire a generic original archive from a configured repository.
@@ -449,16 +477,7 @@ impl NativeCacheClient {
         &self,
         locator: &PackageLocator,
     ) -> Result<PackageAcquisition<PackageReceipt>> {
-        locator.validate()?;
-        let result: PackageAcquisition<PackageReceipt> = self.acquire_original(locator).await?;
-        ensure!(
-            result.package.source.identity == locator.identity
-                && locator
-                    .expected_size
-                    .is_none_or(|size| size == result.package.source.size),
-            "incorrect original package provenance"
-        );
-        Ok(result)
+        self.acquire_original(locator).await
     }
 
     /// Resolve portable installation metadata from an already verified
@@ -469,11 +488,7 @@ impl NativeCacheClient {
         &self,
         identity: PackageIdentity,
     ) -> Result<Option<InstallationManifest>> {
-        let manifest: Option<InstallationManifest> = self.lookup_original(identity).await?;
-        if let Some(manifest) = &manifest {
-            validate_installation_manifest(identity, manifest)?;
-        }
-        Ok(manifest)
+        self.lookup_original(identity).await
     }
 
     /// Resolve an already indexed original archive, without re-uploading it.
@@ -483,14 +498,7 @@ impl NativeCacheClient {
         &self,
         identity: PackageIdentity,
     ) -> Result<Option<PackageReceipt>> {
-        let receipt: Option<PackageReceipt> = self.lookup_original(identity).await?;
-        if let Some(receipt) = receipt {
-            ensure!(
-                receipt.source.identity == identity,
-                "incorrect original package provenance"
-            );
-        }
-        Ok(receipt)
+        self.lookup_original(identity).await
     }
 
     /// Upload the exact original archive for generic compressed transport.
@@ -502,12 +510,7 @@ impl NativeCacheClient {
         source: PackageSource,
         archive: File,
     ) -> Result<PackageReceipt> {
-        let receipt: PackageReceipt = self.import_original(source, archive).await?;
-        ensure!(
-            receipt.source == source,
-            "incorrect original package provenance"
-        );
-        Ok(receipt)
+        self.import_original(source, archive).await
     }
 
     /// Upload a Rust installer and resolve its component installation metadata.
@@ -519,13 +522,7 @@ impl NativeCacheClient {
         source: PackageSource,
         archive: File,
     ) -> Result<InstallationManifest> {
-        let manifest: InstallationManifest = self.import_original(source, archive).await?;
-        validate_installation_manifest(source.identity, &manifest)?;
-        ensure!(
-            manifest.source == source,
-            "incorrect original package length"
-        );
-        Ok(manifest)
+        self.import_original(source, archive).await
     }
 
     #[cfg(all(unix, feature = "native-store"))]
@@ -535,10 +532,23 @@ impl NativeCacheClient {
         archive: File,
     ) -> Result<R> {
         let (cached, available) = self.find_original(source.identity).await?;
-        if let Some(package) = cached {
-            return Ok(package);
-        }
-        let worker = available.first().context("no package worker available")?;
+        let package: R = if let Some(package) = cached {
+            package
+        } else {
+            let worker = available.first().context("no package worker available")?;
+            self.import_from_worker(worker, source, archive).await?
+        };
+        package.verify(source.identity, Some(source.size))?;
+        Ok(package)
+    }
+
+    #[cfg(all(unix, feature = "native-store"))]
+    async fn import_from_worker<R: PackageView>(
+        &self,
+        worker: &PackageWorker,
+        source: PackageSource,
+        archive: File,
+    ) -> Result<R> {
         let operation = R::IMPORT.context("unsupported package import view")?;
         #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
         if let Some((local, sender)) = self.local_worker(worker.0)? {
@@ -567,20 +577,73 @@ impl NativeCacheClient {
     }
 }
 
-fn validate_installation_manifest(
-    identity: PackageIdentity,
-    manifest: &InstallationManifest,
-) -> Result<()> {
-    ensure!(
-        manifest.source.identity == identity,
-        "incorrect original package provenance"
-    );
-    manifest.validate()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_source(view: &impl PackageView, source: PackageSource) -> Result<()> {
+        use crate::build_runtime::PackageCompression;
+        view.verify(source.identity, None)?;
+        view.verify(source.identity, Some(source.size))?;
+        for identity in [
+            PackageIdentity {
+                sha256: [2; 32],
+                ..source.identity
+            },
+            PackageIdentity {
+                compression: PackageCompression::Tar,
+                ..source.identity
+            },
+        ] {
+            assert!(view.verify(identity, None).is_err());
+        }
+        assert!(view.verify(source.identity, Some(source.size + 1)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn package_views_require_exact_provenance_and_valid_attached_metadata() -> Result<()> {
+        use crate::build_runtime::{
+            PackageCompression, RetainedPackage, TreeId, TreeManifest, TreeMetadata,
+        };
+        let source = PackageSource {
+            identity: PackageIdentity {
+                sha256: [1; 32],
+                compression: PackageCompression::Gzip,
+            },
+            size: 12,
+        };
+        let tree = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::new(),
+        };
+        let receipt = PackageReceipt {
+            source,
+            tree: tree.id()?,
+        };
+        let mut retained = RetainedPackage {
+            receipt,
+            manifest: tree.clone(),
+        };
+        let mut installation = InstallationManifest {
+            source,
+            package: receipt.tree,
+            components: BTreeMap::from([("rustc".into(), tree)]),
+        };
+        check_source(&receipt, source)?;
+        check_source(&retained, source)?;
+        check_source(&installation, source)?;
+
+        retained.receipt.tree = TreeId([0; 32]);
+        assert!(retained.verify(source.identity, Some(source.size)).is_err());
+        installation.components.clear();
+        assert!(
+            installation
+                .verify(source.identity, Some(source.size))
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn package_path_cannot_escape_configured_distribution_origin() -> Result<()> {
