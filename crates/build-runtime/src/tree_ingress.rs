@@ -929,6 +929,47 @@ mod tests {
         Ok(())
     }
 
+    fn single_blob_capacity_store(
+        dir: &std::path::Path,
+        payload: &[u8],
+    ) -> Result<(NativeStore, u64)> {
+        let probe_dir = tempfile::tempdir_in(dir)?;
+        let probe = NativeStore::open(probe_dir.path())?;
+        let footprint = probe.stage(payload)?.allocated_bytes();
+        drop(probe);
+        probe_dir.close()?;
+        let store = NativeStore::open_managed(
+            1,
+            dir,
+            dir,
+            crate::SpacePolicy {
+                min_available_bytes: 1,
+                target_available_bytes: 1,
+                max_resident_bytes: Some(footprint),
+                target_resident_bytes: Some(footprint),
+                max_evictions_per_pass: 8,
+                gc_batch: 8,
+            },
+        )?;
+        Ok((store, footprint))
+    }
+
+    fn large_ingress_service(store: &NativeStore, metadata_mib: usize) -> Result<Arc<TreeIngress>> {
+        Ok(Arc::new(TreeIngress::new(
+            store.clone(),
+            TreeIngressLimits {
+                metadata_bytes: metadata_mib * 1024 * 1024,
+                ..limits()
+            },
+        )?))
+    }
+
+    fn repeated_payloads(count: u32, repeats: usize) -> Vec<Vec<u8>> {
+        (0..count)
+            .map(|i| i.to_le_bytes().repeat(repeats))
+            .collect()
+    }
+
     fn repeated_tree(entries: usize, payloads: &[Vec<u8>]) -> Result<TreeManifest> {
         let names = (0..entries)
             .map(|i| format!("file-{i:08}"))
@@ -949,17 +990,9 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let store = NativeStore::open(dir.path())?;
-        let service = Arc::new(TreeIngress::new(
-            store.clone(),
-            TreeIngressLimits {
-                metadata_bytes: 8 * 1024 * 1024,
-                ..limits()
-            },
-        )?);
+        let service = large_ingress_service(&store, 8)?;
         let owner = PeerId::from_digest([1; 32]);
-        let payloads = (0..16_u32)
-            .map(|i| i.to_le_bytes().repeat(32))
-            .collect::<Vec<_>>();
+        let payloads = repeated_payloads(16, 32);
         let tree = repeated_tree(512, &payloads)?;
         let id = tree.id()?;
         let ticket = Ticket(rand::random());
@@ -1048,13 +1081,7 @@ mod tests {
         // A cold reopened store must independently check the durable record
         // and every physical member, but needs no second manifest digest.
         let store = NativeStore::open(dir.path())?;
-        let service = Arc::new(TreeIngress::new(
-            store.clone(),
-            TreeIngressLimits {
-                metadata_bytes: 8 * 1024 * 1024,
-                ..limits()
-            },
-        )?);
+        let service = large_ingress_service(&store, 8)?;
         let offer = service.offer(ticket, owner, tree.clone())?;
         assert_eq!(offer.id, id);
         assert!(offer.missing.is_empty());
@@ -1181,24 +1208,7 @@ mod tests {
     #[tokio::test]
     async fn retryable_resident_pressure_preserves_verified_ingress_stages() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let probe_dir = tempfile::tempdir_in(dir.path())?;
-        let probe = NativeStore::open(probe_dir.path())?;
-        let footprint = probe.stage(&b"first"[..])?.allocated_bytes();
-        drop(probe);
-        probe_dir.close()?;
-        let store = NativeStore::open_managed(
-            1,
-            dir.path(),
-            dir.path(),
-            crate::SpacePolicy {
-                min_available_bytes: 1,
-                target_available_bytes: 1,
-                max_resident_bytes: Some(footprint),
-                target_resident_bytes: Some(footprint),
-                max_evictions_per_pass: 8,
-                gc_batch: 8,
-            },
-        )?;
+        let (store, footprint) = single_blob_capacity_store(dir.path(), b"first")?;
         let service = Arc::new(TreeIngress::new(store.clone(), limits())?);
         let owner = PeerId::from_digest([1; 32]);
         let a = Ticket(rand::random());
@@ -1240,17 +1250,9 @@ mod tests {
     async fn benchmark_verified_tree_ingress() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = NativeStore::open(dir.path())?;
-        let service = Arc::new(TreeIngress::new(
-            store.clone(),
-            TreeIngressLimits {
-                metadata_bytes: 128 * 1024 * 1024,
-                ..limits()
-            },
-        )?);
+        let service = large_ingress_service(&store, 128)?;
         let owner = PeerId::from_digest([1; 32]);
-        let payloads = (0..256_u32)
-            .map(|i| i.to_le_bytes().repeat(1024))
-            .collect::<Vec<_>>();
+        let payloads = repeated_payloads(256, 1024);
         let tree = repeated_tree(20_000, &payloads)?;
         let id = tree.id()?;
         let ticket = Ticket(rand::random());
@@ -1337,24 +1339,7 @@ mod tests {
     #[tokio::test]
     async fn duplicate_ingress_admits_only_actual_resident_allocation() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let probe_dir = tempfile::tempdir_in(dir.path())?;
-        let probe = NativeStore::open(probe_dir.path())?;
-        let footprint = probe.stage(&b"object"[..])?.allocated_bytes();
-        drop(probe);
-        probe_dir.close()?;
-        let store = NativeStore::open_managed(
-            1,
-            dir.path(),
-            dir.path(),
-            crate::SpacePolicy {
-                min_available_bytes: 1,
-                target_available_bytes: 1,
-                max_resident_bytes: Some(footprint),
-                target_resident_bytes: Some(footprint),
-                max_evictions_per_pass: 8,
-                gc_batch: 8,
-            },
-        )?;
+        let (store, footprint) = single_blob_capacity_store(dir.path(), b"object")?;
         let service = Arc::new(TreeIngress::new(store.clone(), limits())?);
         let owner = PeerId::from_digest([1; 32]);
         let first = manifest(&[("first", b"object")])?;
