@@ -752,10 +752,16 @@ mod tests {
         );
         assert!(witness.validate(&control)?);
         assert!(witness.validate(&control)?);
+        let original = crate::intermediate_fs::intermediate_path_observation(&file, false)?
+            .ok_or_else(|| anyhow::anyhow!("missing producer observation"))?;
 
         // A new hardlink changes observable metadata even if bytes are unchanged.
         let alias = mount.join("alias");
         fs::hard_link(&file, &alias)?;
+        assert_eq!(
+            crate::intermediate_fs::intermediate_path_observation(&alias, false)?,
+            Some(original)
+        );
         assert!(!witness.validate(&control)?);
         fs::remove_file(alias)?;
         let mut witness = ProbeWitness::default();
@@ -771,6 +777,10 @@ mod tests {
         let descriptor = fs::File::open(&file)?;
         attach_intermediate(&descriptor, reference)?;
         drop(descriptor);
+        let republished = crate::intermediate_fs::intermediate_path_observation(&file, false)?
+            .ok_or_else(|| anyhow::anyhow!("missing republished observation"))?;
+        assert_eq!(original.reference, republished.reference);
+        assert_ne!(original, republished);
         assert!(!witness.validate(&control)?);
         let mut witness = ProbeWitness::default();
         witness.observe(&file);

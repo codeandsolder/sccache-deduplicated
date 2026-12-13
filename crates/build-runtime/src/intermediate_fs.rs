@@ -626,6 +626,24 @@ impl IntermediateState {
                 && node.reference()?.is_none(),
             "reference publication requires a fresh empty file"
         );
+        // A producer attachment is immutable only if no pre-existing
+        // writable handle (including a surviving shared mmap) can change it.
+        // Lock order matches open_file: inode mutation, then namespace.
+        let namespace = lock(&self.namespace)?;
+        let ino = namespace.inode(&metadata)?;
+        for handle in namespace.handles.values() {
+            if let Handle::File {
+                ino: owner, file, ..
+            } = handle
+                && *owner == ino
+            {
+                ensure!(
+                    rfs::fcntl_getfl(file.as_ref())? & OFlags::ACCMODE == OFlags::RDONLY,
+                    "cannot publish through an inode with a writable handle"
+                );
+            }
+        }
+        drop(namespace);
         let destination = node.open(OFlags::WRONLY)?;
         // Marker first. A failed length update cannot expose zero-filled
         // bytes, and the staging inode is never published on failure.

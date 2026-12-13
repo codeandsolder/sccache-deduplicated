@@ -133,18 +133,24 @@ pub(super) fn probe_memo() -> Option<Arc<super::probe_memo::ProbeMemo>> {
 ))]
 pub(super) fn authorize_probe_references(
     witness: &crate::build_runtime::discovery::ProbeWitness,
-) -> bool {
+    control: &crate::build_runtime::QueryControl<'_>,
+) -> anyhow::Result<bool> {
     let references = witness.retained_references().collect::<Vec<_>>();
-    references.is_empty()
-        || ADMISSION
-            .try_with(|admission| {
-                admission.client.as_ref().is_some_and(|client| {
-                    client
-                        .authorize_references_with_connection(references, true)
-                        .is_ok()
-                })
+    if references.is_empty() {
+        return Ok(true);
+    }
+    let authorized = ADMISSION
+        .try_with(|admission| {
+            admission.client.as_ref().is_some_and(|client| {
+                client
+                    .authorize_references_with_connection(references, true)
+                    .is_ok()
             })
-            .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    // Authorization can wait on another broker; recheck attachment identities
+    // afterwards instead of extending the observation across that wait.
+    Ok(authorized && witness.validate(control)?)
 }
 
 pub(super) fn is_active() -> bool {

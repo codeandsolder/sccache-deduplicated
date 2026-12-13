@@ -231,7 +231,7 @@ impl Entry {
             return Ok(false);
         }
         Ok(self.witness.validate_in(cwd, control)?
-            && super::preparation::authorize_probe_references(&self.witness))
+            && super::preparation::authorize_probe_references(&self.witness, control)?)
     }
 
     fn output(self) -> Output {
@@ -271,7 +271,7 @@ impl Record {
         let record = match witness {
             Some(witness)
                 if witness.validate(control)?
-                    && super::preparation::authorize_probe_references(&witness) =>
+                    && super::preparation::authorize_probe_references(&witness, control)? =>
             {
                 Self::Observed(Entry {
                     stdout: output.stdout.clone(),
