@@ -38,6 +38,7 @@ pub struct ReclamationPlan {
 }
 
 /// Allocation with recorded foreground-input or authorized-source demand.
+///
 /// Input and delivery can overlap; either counts the distinct union once.
 /// All fields count allocated bytes. No observation is not evidence that
 /// a blob is useless.
@@ -75,7 +76,7 @@ impl ReclamationDemand {
         }
     }
 
-    fn merge(&mut self, other: Self) {
+    const fn merge(&mut self, other: Self) {
         self.input = self.input.saturating_add(other.input);
         self.delivery = self.delivery.saturating_add(other.delivery);
         self.either = self.either.saturating_add(other.either);

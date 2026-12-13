@@ -36,6 +36,12 @@ enum ObjectPins {
     },
 }
 
+enum AcquisitionPlan {
+    New,
+    Extend(BTreeMap<ContentId, u64>),
+    Replay,
+}
+
 struct Group {
     expires: Instant,
     objects: BTreeMap<OwnerObjectId, ObjectPins>,
@@ -273,7 +279,7 @@ impl OwnerLeases {
         let _gate = self.acquisition_gates[usize::from(ticket.0[0])]
             .lock()
             .map_err(|_| anyhow!("owner acquisition gate poisoned"))?;
-        let (existing, replay, difference) = {
+        let plan = {
             let state = self.lock()?;
             if let Some(group) = state.groups.get(&ticket) {
                 if group.expires <= Instant::now() {
@@ -298,7 +304,7 @@ impl OwnerLeases {
                             return Ok(OwnerLeaseReply::Unavailable);
                         }
                     }
-                    (true, true, None)
+                    AcquisitionPlan::Replay
                 } else {
                     let mut difference = BTreeMap::new();
                     for (&id, &size) in &blobs {
@@ -308,23 +314,24 @@ impl OwnerLeases {
                             difference.insert(id, size);
                         }
                     }
-                    (true, false, Some(difference))
+                    AcquisitionPlan::Extend(difference)
                 }
             } else {
                 if !create {
                     return Ok(OwnerLeaseReply::Expired);
                 }
-                (false, false, None)
+                AcquisitionPlan::New
             }
         };
         // A live group is append-only. The acquisition gate prevents a
         // concurrent acquisition from changing or recreating it; release
         // and expiry may destroy it, which the commit below detects.
         // No CAS access relies on the skipped content before that commit.
-        let pins = if replay {
-            None
-        } else {
-            self.pin_object(object, difference.as_ref().unwrap_or(&blobs))?
+        let replay = matches!(plan, AcquisitionPlan::Replay);
+        let pins = match &plan {
+            AcquisitionPlan::Replay => None,
+            AcquisitionPlan::New => self.pin_object(object, &blobs)?,
+            AcquisitionPlan::Extend(difference) => self.pin_object(object, difference)?,
         };
         if replay || pins.is_some() {
             match object {
@@ -341,6 +348,17 @@ impl OwnerLeases {
                 _ => {}
             }
         }
+        self.commit_acquisition(ticket, id, blobs, plan, pins)
+    }
+
+    fn commit_acquisition(
+        &self,
+        ticket: Ticket,
+        id: OwnerObjectId,
+        blobs: BTreeMap<ContentId, u64>,
+        plan: AcquisitionPlan,
+        pins: Option<ObjectPins>,
+    ) -> Result<OwnerLeaseReply> {
         let mut state = self.lock()?;
         let State {
             groups,
@@ -350,14 +368,14 @@ impl OwnerLeases {
         } = &mut *state;
         // A missing formerly live group must not be recreated even for
         // create=true: its skipped pins may have been released and collected.
-        if existing
-            && !groups
+        if !matches!(plan, AcquisitionPlan::New)
+            && groups
                 .get(&ticket)
-                .is_some_and(|group| group.expires > Instant::now())
+                .is_none_or(|group| group.expires <= Instant::now())
         {
             return Ok(OwnerLeaseReply::Expired);
         }
-        if replay {
+        if matches!(plan, AcquisitionPlan::Replay) {
             let group = groups
                 .get_mut(&ticket)
                 .context("missing replay owner group")?;
@@ -393,7 +411,9 @@ impl OwnerLeases {
         let group = groups
             .get_mut(&ticket)
             .context("missing existing owner group")?;
-        let difference = difference.context("missing existing owner difference")?;
+        let AcquisitionPlan::Extend(difference) = plan else {
+            return Err(anyhow!("missing existing owner difference"));
+        };
         let new_blobs = difference.len();
         let charge = new_blobs
             .checked_mul(BLOB_BYTES)
