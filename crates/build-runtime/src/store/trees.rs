@@ -146,7 +146,7 @@ fn tree_exists(
 impl NativeStore {
     #[cfg_attr(
         not(test),
-        allow(
+        expect(
             clippy::unused_self,
             reason = "Store-local verification work accounting is test-only"
         )
@@ -165,7 +165,7 @@ impl NativeStore {
 
     #[cfg_attr(
         not(test),
-        allow(
+        expect(
             clippy::unused_self,
             reason = "Store-local verification work accounting is test-only"
         )

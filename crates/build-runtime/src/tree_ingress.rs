@@ -1207,7 +1207,7 @@ mod tests {
 
     #[tokio::test]
     async fn retryable_resident_pressure_preserves_verified_ingress_stages() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::store::immediate_allocation_tempdir()?;
         let (store, footprint) = single_blob_capacity_store(dir.path(), b"first")?;
         let service = Arc::new(TreeIngress::new(store.clone(), limits())?);
         let owner = PeerId::from_digest([1; 32]);
@@ -1225,7 +1225,7 @@ mod tests {
             .commit(b)
             .await
             .expect_err("pinned resident quota must prevent publication");
-        assert!(error.is::<crate::StageSpaceExhausted>() || error.is::<NativeServiceBusy>());
+        assert!(error.is::<crate::StageSpaceExhausted>());
         assert!(
             service.refresh(b)?.missing.is_empty(),
             "stage lost on retryable pressure"
@@ -1234,7 +1234,11 @@ mod tests {
             store.take_tree_work(),
             crate::store::reservation_observation::TreeWork::default()
         );
+        assert_eq!(store.evict_tree(first.id()?)?, crate::Eviction::Pinned);
         service.release(a)?;
+        let reclaimed = store.maintain_space()?.context("missing space policy")?;
+        assert_eq!(reclaimed.evicted_roots, 1);
+        assert!(reclaimed.target_satisfied);
         assert_eq!(service.commit(b).await?, second.id()?);
         assert_eq!(
             store.take_tree_work(),
@@ -1338,7 +1342,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_ingress_admits_only_actual_resident_allocation() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::store::immediate_allocation_tempdir()?;
         let (store, footprint) = single_blob_capacity_store(dir.path(), b"object")?;
         let service = Arc::new(TreeIngress::new(store.clone(), limits())?);
         let owner = PeerId::from_digest([1; 32]);
