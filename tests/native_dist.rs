@@ -3,7 +3,7 @@
 #![cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
@@ -3448,6 +3448,27 @@ fn main() { println!("{}", unsafe { native_value() }); }"#,
         b"#[test] fn answer(){assert_eq!(7 * 7,49);}",
     )?;
     Ok(())
+}
+
+/// Count actual scheduler allocations, independently of the client's
+/// stage reports. The isolated fixture has no unrelated compile traffic.
+fn native_worker_assignments(root: &Path) -> Result<BTreeSet<u64>> {
+    let contents = fs::read_to_string(root.join("scheduler.log"))?;
+    contents
+        .lines()
+        .filter(|line| line.contains("native_placement_replay"))
+        .filter_map(|line| line.find('{').map(|start| &line[start..]))
+        .try_fold(BTreeSet::new(), |mut jobs, json| {
+            let event: serde_json::Value = serde_json::from_str(json)?;
+            if event["kind"] == "assigned" {
+                jobs.insert(
+                    event["job"]
+                        .as_u64()
+                        .context("missing worker assignment ID")?,
+                );
+            }
+            Ok(jobs)
+        })
 }
 
 fn action_reports(output: &std::process::Output) -> Result<Vec<(String, String)>> {
@@ -7263,7 +7284,8 @@ fn native_rust_unused_extern_replay(fixture: &DirectCompilerFixture<'_>) -> Resu
     let second = compile()?;
     let a = action_reports(&first)?;
     let b = action_reports(&second)?;
-    ensure!(a.len() >= 2 && b.len() >= 2, "expected split-link actions");
+    assert_eq!(a.len(), 2, "cold split link: {a:?}");
+    assert_eq!(b.len(), 2, "warm split link: {b:?}");
     assert_eq!(a[0].0, b[0].0, "unused extern invalidated codegen");
     assert_eq!(b[0].1, "hit");
     assert_eq!(
@@ -9477,9 +9499,32 @@ fn verify_elf_companion_mode(
             command.current_dir(&cwd).env("RUSTC_BOOTSTRAP", bootstrap);
         })
     };
+    let jobs_before = native_worker_assignments(fixture.root)?;
+    let cold_start = Instant::now();
+    let before = fixture
+        .service
+        .stats()?
+        .dist_compiles
+        .values()
+        .sum::<usize>();
     let result = run().with_context(|| format!("{mode}: compile/link"))?;
     let reports = action_reports(&result)?;
-    assert_eq!(reports.len() > 1, mode == "split", "{mode}");
+    let expected = if mode == "split" { 2 } else { 1 };
+    assert_eq!(reports.len(), expected, "{mode}: {reports:?}");
+    let after = fixture
+        .service
+        .stats()?
+        .dist_compiles
+        .values()
+        .sum::<usize>();
+    assert_eq!(after - before, expected, "{mode}: worker actions");
+    let cold_jobs = native_worker_assignments(fixture.root)?;
+    assert_eq!(
+        cold_jobs.difference(&jobs_before).count(),
+        expected,
+        "{mode}: scheduler jobs"
+    );
+    let cold_elapsed = cold_start.elapsed();
     let (key, origin) = reports.last().context("missing link report")?;
     assert_eq!(origin, "worker", "{mode}");
     let names = [
@@ -9497,6 +9542,63 @@ fn verify_elf_companion_mode(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    verify_elf_companion_outputs(&cwd, &originals, archive_bytes, mode)?;
+    for name in names {
+        fs::remove_file(cwd.join(name)).with_context(|| format!("{mode}: remove {name}"))?;
+    }
+    let before = fixture.service.stats()?;
+    let warm_start = Instant::now();
+    let result = run().with_context(|| format!("{mode}: replay"))?;
+    let replay = action_reports(&result)?;
+    assert_eq!(replay.len(), expected, "{mode}: {replay:?}");
+    let (restored, origin) = replay.last().context("missing replay report")?;
+    assert_eq!((restored, origin.as_str()), (key, "hit"), "{mode}");
+    assert!(replay.iter().all(|(_, origin)| origin == "hit"), "{mode}");
+    verify_elf_companion_replay(&cwd, &names, &originals, mode)?;
+    let after = fixture.service.stats()?;
+    assert_eq!(after.dist_errors, 0);
+    assert_eq!(after.dist_compiles, before.dist_compiles);
+    assert_eq!(
+        native_worker_assignments(fixture.root)?,
+        cold_jobs,
+        "{mode}: replay allocated a worker"
+    );
+    eprintln!(
+        "{mode} live-link qualification: cold={cold_elapsed:.2?}, warm={:.2?}, cold jobs={expected}",
+        warm_start.elapsed()
+    );
+    assert_eq!(
+        fs::read(cwd.join("companions/unrelated"))?,
+        b"keep this file"
+    );
+    assert_eq!(fs::read_dir(cwd.join("companions"))?.count(), 3);
+    Ok(())
+}
+
+fn verify_elf_companion_replay(
+    cwd: &Path,
+    names: &[&str],
+    originals: &[Vec<u8>],
+    mode: &str,
+) -> Result<()> {
+    assert_eq!(names.len(), originals.len());
+    for (name, expected) in names.iter().zip(originals) {
+        assert_eq!(
+            fs::read(cwd.join(name))
+                .with_context(|| format!("{mode}: missing {name} on replay"))?,
+            *expected,
+            "{mode}: {name}"
+        );
+    }
+    Ok(())
+}
+
+fn verify_elf_companion_outputs(
+    cwd: &std::path::Path,
+    originals: &[Vec<u8>],
+    archive_bytes: &[u8],
+    mode: &str,
+) -> Result<()> {
     assert!(originals[0].starts_with(b"\x7fELF"));
     assert!(
         originals[1]
@@ -9510,31 +9612,6 @@ fn verify_elf_companion_mode(
         .with_context(|| format!("{mode}: execute published program"))?;
     assert!(executed.status.success());
     assert_eq!(executed.stdout, b"linker companion 42\n");
-    for name in names {
-        fs::remove_file(cwd.join(name)).with_context(|| format!("{mode}: remove {name}"))?;
-    }
-    let before = fixture.service.stats()?;
-    let result = run().with_context(|| format!("{mode}: replay"))?;
-    let replay = action_reports(&result)?;
-    let (restored, origin) = replay.last().context("missing replay report")?;
-    assert_eq!((restored, origin.as_str()), (key, "hit"), "{mode}");
-    assert!(replay.iter().all(|(_, origin)| origin == "hit"), "{mode}");
-    for (name, expected) in names.into_iter().zip(originals) {
-        assert_eq!(
-            fs::read(cwd.join(name))
-                .with_context(|| format!("{mode}: missing {name} on replay"))?,
-            expected,
-            "{mode}: {name}"
-        );
-    }
-    let after = fixture.service.stats()?;
-    assert_eq!(after.dist_errors, 0);
-    assert_eq!(after.dist_compiles, before.dist_compiles);
-    assert_eq!(
-        fs::read(cwd.join("companions/unrelated"))?,
-        b"keep this file"
-    );
-    assert_eq!(fs::read_dir(cwd.join("companions"))?.count(), 3);
     Ok(())
 }
 
@@ -9573,11 +9650,76 @@ fn native_rust_linker_companions() -> Result<()> {
             "Rust ELF linker-selected companion delivery and replay",
             native_rust_linker_companion_contract,
         ),
+        ("Rust actual linker failure", native_rust_live_link_failure),
         (
             "Rust COFF linker-selected companion delivery and replay",
             native_rust_uefi_coff_link_and_replay,
         ),
     ])
+}
+
+/// A genuine failing linker must return its diagnostics, not publish a
+/// partial executable or turn a retry into a distinct planning job.
+fn native_rust_live_link_failure(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    fs::write(fixture.cwd.join("failure.rs"), b"unsafe extern \"C\" { fn missing_live_link_symbol(); } fn main() { unsafe { missing_live_link_symbol() } }")?;
+    for (mode, bootstrap, jobs) in [("split", "1", 2), ("whole", "-1", 1)] {
+        let output = fixture.cwd.join(mode);
+        fs::create_dir(&output)?;
+        let binary = output.join("program");
+        let args = [
+            "--crate-name=link_failure",
+            "--edition=2024",
+            "--emit=link",
+            "-Clinker=/usr/bin/clang",
+            "-Clink-arg=-fuse-ld=lld",
+            "-o",
+            "program",
+            "../failure.rs",
+        ];
+        let run = || {
+            fixture.run_raw(&fixture.rustc, &args, None, |command| {
+                command
+                    .current_dir(&output)
+                    .env("RUSTC_BOOTSTRAP", bootstrap);
+            })
+        };
+        let before = native_worker_assignments(fixture.root)?;
+        let failed = run()?;
+        assert_eq!(
+            failed.status.code(),
+            Some(1),
+            "{mode}: {}",
+            String::from_utf8_lossy(&failed.stderr)
+        );
+        let diagnostic = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            diagnostic.contains("undefined symbol")
+                && diagnostic.contains("missing_live_link_symbol"),
+            "{mode}: {diagnostic}"
+        );
+        assert!(
+            !binary.exists(),
+            "{mode}: failed linker published an output"
+        );
+        let after = native_worker_assignments(fixture.root)?;
+        assert_eq!(
+            after.difference(&before).count(),
+            jobs,
+            "{mode}: failed link scheduler jobs"
+        );
+        let failed = run()?;
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("missing_live_link_symbol"));
+        assert!(!binary.exists());
+        assert_eq!(
+            native_worker_assignments(fixture.root)?
+                .difference(&after)
+                .count(),
+            1,
+            "{mode}: retry should allocate only the failing link action"
+        );
+    }
+    Ok(())
 }
 
 /// Rust's UEFI target uses the COFF flavor of rust-lld even on a Linux host.

@@ -2204,6 +2204,7 @@ where
         util::spawn_on(&self.rt, activity::inherit(async move {
             #[cfg(all(feature = "dist-client", target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
             let selected = selected_driver.clone();
+            let mut reports = Vec::new();
             let compile = hasher.get_cached_or_compile(
                 CacheCompileContext {
                     service: &me,
@@ -2214,6 +2215,7 @@ where
                     env_vars,
                     cache_control,
                     pool: me.rt.clone(),
+                    reports: &mut reports,
                     #[cfg(all(feature = "dist-client", target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
                     selected_driver,
                 },
@@ -2244,10 +2246,12 @@ where
             activity::phase(Phase::RecordResult);
             let mut res = CompileFinished {
                 color_mode,
+                native: reports,
                 ..Default::default()
             };
 
             let mut stats = ServerStats::default();
+            stats.record_native_reports(&res.native, &kind, lang);
 
             match result {
                 Ok((compile_result, out)) => {
@@ -2255,35 +2259,12 @@ where
                         CompileResult::Error => {
                             stats.compile_fails = stats.compile_fails.saturating_add(1);
                         }
-                        CompileResult::Native(reports, duration) => {
-                            use crate::protocol::NativeBuildSource;
-                            // Each stage has its own cache result and placement.
-                            for report in &reports {
-                                match report.source {
-                                    NativeBuildSource::Hit => {
-                                        stats.cache_hits.increment(&kind, lang);
-                                        stats.cache_read_hit_duration = stats.cache_read_hit_duration.saturating_add(report.duration);
-                                    }
-                                    NativeBuildSource::Worker(peer) => {
-                                        if report.mode == crate::build_runtime::ActionMode::Refresh {
-                                            stats.forced_recaches = stats.forced_recaches.saturating_add(1);
-                                        }
-                                        stats.compilations = stats.compilations.saturating_add(1);
-                                        stats.cache_misses.increment(&kind, lang);
-                                        stats.compiler_write_duration = stats.compiler_write_duration.saturating_add(report.duration);
-                                        if report.successful {
-                                            stats.cache_writes = stats.cache_writes.saturating_add(1);
-                                        }
-                                        stats_ingest::record_peer(&mut stats.dist_compiles, &activity::worker_name(peer), 1);
-                                    }
-                                }
-                            }
+                        CompileResult::Native(duration) => {
                             debug!("[{out_pretty}]: native pipeline took {duration:?}");
                             if !out.status.success() {
                                 stats.compile_fails = stats.compile_fails.saturating_add(1);
                                 warn!("[{out_pretty}]: compiler exited {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
                             }
-                            res.native = reports;
                         }
                     }
 
@@ -2597,6 +2578,43 @@ fn write_count_breakdown<T: ServerStatsWriter>(
 }
 
 impl ServerStats {
+    /// Account for every completed stage, including work preceding a
+    /// successful namespace replan or a later terminal failure.
+    fn record_native_reports(
+        &mut self,
+        reports: &[crate::protocol::NativeCompileReport],
+        kind: &CompilerKind,
+        lang: Language,
+    ) {
+        use crate::protocol::NativeBuildSource;
+        for report in reports {
+            match report.source {
+                NativeBuildSource::Hit => {
+                    self.cache_hits.increment(kind, lang);
+                    self.cache_read_hit_duration =
+                        self.cache_read_hit_duration.saturating_add(report.duration);
+                }
+                NativeBuildSource::Worker(peer) => {
+                    if report.mode == crate::build_runtime::ActionMode::Refresh {
+                        self.forced_recaches = self.forced_recaches.saturating_add(1);
+                    }
+                    self.compilations = self.compilations.saturating_add(1);
+                    self.cache_misses.increment(kind, lang);
+                    self.compiler_write_duration =
+                        self.compiler_write_duration.saturating_add(report.duration);
+                    if report.successful {
+                        self.cache_writes = self.cache_writes.saturating_add(1);
+                    }
+                    stats_ingest::record_peer(
+                        &mut self.dist_compiles,
+                        &activity::worker_name(peer),
+                        1,
+                    );
+                }
+            }
+        }
+    }
+
     fn record_not_cacheable(&mut self, why: &str, extra_info: Option<&str>) {
         self.requests_not_cacheable = self.requests_not_cacheable.saturating_add(1);
         stats_ingest::add_count(

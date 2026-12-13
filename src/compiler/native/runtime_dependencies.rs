@@ -879,7 +879,7 @@ fn refine(
     let mut marker = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
     let mut downgraded = BTreeSet::new();
     for layer in &recipe.layers {
-        if !layer.kind.is_runtime() {
+        if !layer.kind.is_runtime() || layer.kind.is_link_source() {
             layers.push(layer.clone());
             continue;
         }
@@ -1528,6 +1528,41 @@ impl ReplayEvidence {
     }
 }
 
+/// Refine the next attempt only after the current receipt is fully verified.
+fn refine_verified_attempt(
+    plan: &mut CompilerPlan,
+    namespace: &RuntimeNamespace,
+    mut used_content: BTreeSet<BuildPath>,
+    used_metadata: BTreeSet<BuildPath>,
+    used_topology: BTreeSet<BuildPath>,
+    retained_links: Option<BTreeSet<TreePath>>,
+) -> Result<bool> {
+    // Metadata observations require the actual file attributes on the
+    // next attempt, not a zero-size directory membership marker.
+    used_content.extend(used_metadata);
+    if let Some(prior) = &retained_links {
+        for path in prior {
+            used_content.insert(BuildPath::new([b"/", path.as_bytes()].concat())?);
+        }
+    }
+    if plan.live_link_source.is_some() {
+        let mut actual = plan.runtime_link_required.clone();
+        if let Some(prior) = retained_links {
+            actual.extend(prior);
+        }
+        let observed = used_content
+            .iter()
+            .chain(&used_topology)
+            .filter(|path| path.as_bytes() != b"/")
+            .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
+            .collect::<Result<BTreeSet<_>>>()?;
+        if plan.finish_live_link_source(&actual, &observed)? {
+            return Ok(true);
+        }
+    }
+    refine(plan, namespace, used_content, used_topology)
+}
+
 fn resolve_attempt(
     plan: &mut CompilerPlan,
     native: Option<&NativePreparation>,
@@ -1605,20 +1640,20 @@ fn resolve_attempt(
             );
             return Ok(scope.unverified(DependencyDecision::RetryCold));
         }
-        let mut used_content = std::mem::take(&mut capture.used_content);
+        let used_content = std::mem::take(&mut capture.used_content);
         let used_metadata = std::mem::take(&mut capture.used_metadata);
         let used_topology = std::mem::take(&mut capture.used_topology);
         drop(capture);
-        // Metadata observations require the actual file attributes on the
-        // next attempt, not a zero-size directory membership marker.
-        used_content.extend(used_metadata);
-        if let Some(prior) = retained {
-            for path in &prior.link_required {
-                used_content.insert(BuildPath::new([b"/", path.as_bytes()].concat())?);
-            }
-        }
+        let retained_links = retained.map(|prior| prior.link_required.clone());
         if scope == ValidationScope::Complete
-            && refine(plan, &immutable, used_content, used_topology)?
+            && refine_verified_attempt(
+                plan,
+                &immutable,
+                used_content,
+                used_metadata,
+                used_topology,
+                retained_links,
+            )?
         {
             return Ok(DependencyDecision::Retry);
         }
@@ -1629,6 +1664,49 @@ fn resolve_attempt(
     }
     let (members, tree) = capture.prepare_trees(native)?;
     extend_discovered_inputs(plan, members, tree)
+}
+
+/// Assert that the completed receipt would require a full caller input even
+/// if the candidate had been admitted only as a directory member. This
+/// exercises reconciliation of the actual namespace (including aliases,
+/// failed lookups, and descriptor operations), not a pathname text search.
+#[cfg(test)]
+pub(super) fn verify_requires_content(
+    plan: &mut CompilerPlan,
+    receipt: &RuntimeReceipt,
+    path: &TreePath,
+) -> Result<()> {
+    let immutable = plan.runtime_namespace()?;
+    let response =
+        crate::build_runtime::runtime_response_tree(&plan.spec, immutable.prepared.manifest())?;
+    let namespace =
+        ManifestNamespace::new_prepared(&immutable.prepared, manifest_mounts(plan)?, response)?
+            .with_execution_layout(&plan.spec)?;
+    let private = authorized_private_mounts(&plan.spec)?;
+    let mut baseline = Capture::new(plan);
+    assert!(matches!(
+        reconcile(
+            &namespace,
+            &mut baseline,
+            receipt,
+            &private,
+            &immutable.members
+        )?,
+        Validation::Verified(_)
+    ));
+    let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
+    let mut members = immutable.members.clone();
+    assert!(members.insert(path.clone()));
+    let mut candidate = Capture::new(plan);
+    let validation = reconcile(&namespace, &mut candidate, receipt, &private, &members)?;
+    assert!(
+        validation == Validation::Retry && candidate.content_paths.contains(&path),
+        "retained metadata did not require materialization during the final receipt: {path:?}; validation={validation:?}; observed content={:?}; metadata={:?}; topology={:?}",
+        baseline.used_content.contains(&path),
+        baseline.used_metadata.contains(&path),
+        baseline.used_topology.contains(&path)
+    );
+    Ok(())
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 /// An explicitly authorized replacement of one selected input file.
 /// The caller establishes the semantic role and authorizes the new provider.
+#[derive(Clone)]
 pub struct ReferenceReplacement {
     pub original: BlobRef,
     pub projected: BlobRef,

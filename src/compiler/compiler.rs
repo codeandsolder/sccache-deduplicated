@@ -418,6 +418,8 @@ pub struct CacheCompileContext<'a, T: CommandCreatorSync> {
     pub env_vars: Vec<(OsString, OsString)>,
     pub cache_control: CacheControl,
     pub pool: tokio::runtime::Handle,
+    /// Completed stages belong to the caller request, not one namespace attempt.
+    pub reports: &'a mut Vec<crate::protocol::NativeCompileReport>,
     #[cfg(all(
         feature = "dist-client",
         target_os = "linux",
@@ -492,6 +494,7 @@ where
                 env_vars,
                 cache_control,
                 pool,
+                reports,
                 #[cfg(all(
                     target_env = "gnu",
                     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -514,6 +517,7 @@ where
             ))]
             let invocation = invocation.with_selected_driver(selected_driver)?;
             let mut invocation = invocation;
+            let mut elapsed = Duration::ZERO;
             loop {
                 let preparation = native.acquire_preparation().await?;
                 let start = Instant::now();
@@ -541,6 +545,7 @@ where
                         };
                     }
                 };
+                let start = Instant::now();
                 let result = Box::pin(super::native::compile(
                     invocation.clone(),
                     preparation,
@@ -548,8 +553,10 @@ where
                     compilation,
                     (mode, &key),
                     &pool,
+                    reports,
                 ))
                 .await;
+                elapsed += start.elapsed();
                 if let Err(error) = &result
                     && let Some(conflict) =
                         error.downcast_ref::<super::native::RuntimeLiteralConflict>()
@@ -558,7 +565,7 @@ where
                     debug!("[{out_pretty}]: replanning Rust namespace for {conflict}");
                     continue;
                 }
-                return result;
+                return result.map(|output| (CompileResult::Native(elapsed), output));
             }
         }
     }
@@ -756,8 +763,8 @@ macro_rules! try_or_cannot_cache {
 pub enum CompileResult {
     /// Input discovery failed.
     Error,
-    /// Native action results, in dependency order.
-    Native(Vec<crate::protocol::NativeCompileReport>, Duration),
+    /// Native pipeline duration; completed stages are retained by the request.
+    Native(Duration),
 }
 
 /// The state of `--color` options passed to a compiler.
@@ -2792,6 +2799,7 @@ LLVM version: 6.0",
                     selected_driver: None,
                     cache_control: CacheControl::Default,
                     pool: pool.clone(),
+                    reports: &mut Vec::new(),
                 }))
                 .expect_err("compile must require native configuration");
             assert!(format!("{error:#}").contains("Native"));

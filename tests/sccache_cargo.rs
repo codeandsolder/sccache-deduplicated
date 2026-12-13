@@ -411,13 +411,13 @@ fn rust_cargo_dep_info_from_other_checkout(fleet: &mut WarmDistFixture) -> Resul
     let test_info = SccacheTest::new(fleet)?;
 
     let target_a = build_checkout(&test_info, "a")?;
-    assert_rust_stages(0, 5);
+    assert_rust_stages(0, 4);
     let target_b = build_checkout(&test_info, "b")?;
 
     // Both rlib actions are shared: the native compiler remaps the source
     // cwd and identifies dependencies by content. The binary's split
     // output contract differs between physical checkout destinations.
-    assert_rust_stages(2, 8);
+    assert_rust_stages(2, 6);
 
     let dep_info = read_itoa_dep_info(&target_b)?;
     assert!(

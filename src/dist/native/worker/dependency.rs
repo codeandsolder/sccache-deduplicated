@@ -106,6 +106,7 @@ impl<'a> DependencyExecution<'a> {
             self.attempt_root,
             &self.outputs,
             &self.attempt_outputs,
+            self.context.spec.runtime_dependencies.observes(),
         )?;
         if self.outputs != resolution.outputs {
             self.context.spec.with_link_outputs(&resolution.outputs)?;

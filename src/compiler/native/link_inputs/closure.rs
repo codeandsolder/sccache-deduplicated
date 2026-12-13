@@ -1679,6 +1679,9 @@ impl Resolver<'_> {
             self.add_search(&directory, SearchOrigin::Script)?;
         }
         self.infer_target(&operands)?;
+        if self.configuration.missing == MissingInputPolicy::Observed {
+            self.preflight_libraries(&operands)?;
+        }
         for response in response_files {
             self.record_opaque(&self.cwd.join(response))?;
         }
@@ -1889,7 +1892,7 @@ impl Resolver<'_> {
         Ok(Compatibility::Match)
     }
 
-    fn library_visit(&self, name: &OsStr, mode: LibraryMode) -> Result<Visit> {
+    fn library_candidates(&self, name: &OsStr, mode: LibraryMode) -> Result<Vec<PathBuf>> {
         let bytes = name.as_bytes();
         ensure!(!bytes.is_empty(), "empty linker library name");
         let names = bytes.strip_prefix(b":").map_or_else(
@@ -1903,16 +1906,43 @@ impl Resolver<'_> {
             },
             |exact| vec![OsString::from_vec(exact.to_vec())],
         );
-        let candidates = self
+        Ok(self
             .search
             .iter()
             .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
-            .collect::<Vec<_>>()
-            .into_iter();
+            .collect())
+    }
+
+    fn library_visit(&self, name: &OsStr, mode: LibraryMode) -> Result<Visit> {
         Ok(Visit::Search {
             name: name.to_owned(),
-            candidates,
+            candidates: self.library_candidates(name, mode)?.into_iter(),
             mode,
+        })
+    }
+
+    /// The established search list is an ordered prefix of any later
+    /// script-extended list. Batch only the first unresolved candidate of
+    /// each independent explicit library. Never select a candidate here,
+    /// probe past a known hit, or guess dependencies inside linker scripts.
+    fn preflight_libraries(&self, operands: &[Operand]) -> Result<()> {
+        use super::super::link_capture::{NeedLinkProbe, collect_probes};
+        collect_probes(operands, |operand| {
+            let Operand::Library(name, mode) = operand else {
+                return Ok(());
+            };
+            for path in self.library_candidates(name, *mode)? {
+                match self.exists(&path) {
+                    Ok(false) => {}
+                    Err(error) if error.downcast_ref::<NeedLinkProbe>().is_some() => {
+                        return Err(error);
+                    }
+                    // Compatibility, permission errors, and all later
+                    // search decisions belong to the actual ordered resolver.
+                    Ok(true) | Err(_) => break,
+                }
+            }
+            Ok(())
         })
     }
 
@@ -2999,6 +3029,82 @@ mod tests {
             )?;
             assert!(closure.files.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_library_searches_batch_only_their_first_unknown_candidate() -> Result<()> {
+        use super::super::super::link_capture::NeedLinkProbe;
+        use crate::build_runtime::{
+            runtime_receipt::ObservedPath,
+            wire::{LinkProbe, LinkProbeKind},
+        };
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for name in ["first", "second"] {
+            fs::create_dir(root.join(name))?;
+        }
+        fs::write(root.join("first/liba.so"), b"!<arch>\n")?;
+        fs::write(root.join("first/liba.a"), b"!<arch>\n")?;
+        fs::write(root.join("first/libb.a"), b"!<arch>\n")?;
+        let probe = |name: &str| -> Result<LinkProbe> {
+            Ok(LinkProbe {
+                path: ObservedPath::new(root.join(name).as_os_str().as_bytes().to_vec())?,
+                kind: LinkProbeKind::RegularFile,
+            })
+        };
+        let discover = |known: &BTreeSet<LinkProbe>| {
+            LinkClosure::discover_prepared(
+                words(&["-Lfirst", "-Lsecond", "-la", "-lb", "-o", "result"]),
+                root,
+                LinkerSearch {
+                    missing: MissingInputPolicy::Observed,
+                    ..Default::default()
+                },
+                BTreeSet::new(),
+                &|path| Ok(path.to_owned()),
+                &|path| {
+                    let demand = LinkProbe {
+                        path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
+                        kind: LinkProbeKind::RegularFile,
+                    };
+                    if !known.contains(&demand) {
+                        return Err(NeedLinkProbe(BTreeSet::from([demand])).into());
+                    }
+                    // A worker-side mutation hides the caller's first a.so.
+                    Ok(if path == root.join("first/liba.so") {
+                        LinkFileState::Shadowed
+                    } else {
+                        LinkFileState::Caller
+                    })
+                },
+                &|path, budget| budget.read(path),
+            )
+        };
+        let mut known = BTreeSet::new();
+        for names in [
+            ["first/liba.so", "first/libb.so"],
+            ["first/liba.a", "first/libb.a"],
+        ] {
+            let error = discover(&known).expect_err("unobserved library candidates");
+            let pending = &error
+                .downcast_ref::<NeedLinkProbe>()
+                .context("missing library batch")?
+                .0;
+            assert_eq!(
+                pending,
+                &names
+                    .into_iter()
+                    .map(probe)
+                    .collect::<Result<BTreeSet<_>>>()?
+            );
+            known.extend(pending.iter().cloned());
+        }
+        let closure = discover(&known)?;
+        assert_eq!(
+            closure.files,
+            BTreeSet::from([root.join("first/liba.a"), root.join("first/libb.a")])
+        );
         Ok(())
     }
 

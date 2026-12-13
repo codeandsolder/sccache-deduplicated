@@ -28,6 +28,10 @@ pub enum TreeLayerKind {
     RuntimeContent,
     /// Names and types only; actual lookup requires content promotion.
     RuntimeMembership,
+    /// Exact compiler-selected candidates admitted by a live split link.
+    RuntimeLinkSource,
+    /// Role-qualified Rust archive representations, not arbitrary caller bytes.
+    RuntimeLinkProjection,
 }
 
 impl TreeLayerKind {
@@ -35,6 +39,12 @@ impl TreeLayerKind {
     #[must_use = "runtime layers may be refined between attempts"]
     pub const fn is_runtime(self) -> bool {
         !matches!(self, Self::Immutable)
+    }
+
+    /// Compiler-owned link source layers are refined together by their origin.
+    #[must_use = "link source layers require coordinated representation refinement"]
+    pub const fn is_link_source(self) -> bool {
+        matches!(self, Self::RuntimeLinkSource | Self::RuntimeLinkProjection)
     }
 
     /// Regular entries are provisional directory-membership witnesses.
@@ -379,6 +389,16 @@ impl TreeRecipe {
     ) -> Result<()> {
         if layer.source.is_none() && layer.destination.is_none() {
             for (path, entry) in &package.entries {
+                ensure!(
+                    !layer.kind.is_link_source()
+                        || matches!(
+                            entry,
+                            TreeEntry::Directory(_)
+                                | TreeEntry::File { .. }
+                                | TreeEntry::Hardlink(_)
+                        ),
+                    "link source layer contains a non-file input"
+                );
                 let entry = match entry {
                     TreeEntry::Directory(_) => TreeEntry::Directory(output.root),
                     other => other.clone(),

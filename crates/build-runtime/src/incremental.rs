@@ -419,7 +419,7 @@ impl ExecutionSpec {
             disambiguator
         } else {
             ContentId(typed_digest(
-                b"sccache-rust-incremental-observed-source-proof-v1\0",
+                b"sccache-rust-incremental-observed-source-proof-v2\0",
                 &(disambiguator, &self.source_driver),
             )?)
         };

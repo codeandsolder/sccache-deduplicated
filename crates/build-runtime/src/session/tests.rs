@@ -6007,6 +6007,7 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
         root.id,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        true,
     )?;
     let guard = receipt.incremental_guard.context("missing proof")?;
     for (proof, valid) in [(guard, true), (ContentId::of(b"different proof"), false)] {
@@ -6025,7 +6026,8 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
                     &root,
                     root.id,
                     &BTreeMap::new(),
-                    &BTreeMap::new()
+                    &BTreeMap::new(),
+                    true,
                 )
                 .is_ok(),
             valid
@@ -6039,7 +6041,8 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
                 &root,
                 root.id,
                 &BTreeMap::new(),
-                &BTreeMap::new()
+                &BTreeMap::new(),
+                true,
             )
             .is_err()
     );
@@ -6250,6 +6253,76 @@ fn runtime_output_only_link_preserves_staging_and_final_identity() -> Result<()>
 }
 
 #[test]
+fn live_link_refinement_is_only_allowed_for_observed_runtime_layers() -> Result<()> {
+    use crate::{
+        BuildPath, CommandSpec, TreeLayer, TreeLayerKind,
+        wire::{
+            DependencyDecision, DependencyDemand, DependencyRequest, DependencyResolution,
+            LinkRequest,
+        },
+    };
+    let mut previous = request()?.root;
+    let layer = TreeLayer {
+        tree: TreeId([11; 32]),
+        kind: TreeLayerKind::RuntimeContent,
+        source: None,
+        destination: None,
+    };
+    previous.recipe.layers.push(layer);
+    let command = CommandSpec {
+        argv0: None,
+        executable: BuildPath::new(b"/cc".to_vec())?,
+        arguments: vec![b"object.o".to_vec()],
+        cwd: BuildPath::new(b"/".to_vec())?,
+        environment: BTreeMap::new(),
+        stdin: None,
+        umask: 0o022,
+        address_space: crate::AddressSpaceLayout::Inherited,
+    };
+    let demand = DependencyDemand {
+        sequence: 1,
+        request: DependencyRequest::Link(Box::new(LinkRequest {
+            arguments: command.arguments.clone(),
+            cwd: command.cwd.clone(),
+            environment: BTreeMap::new(),
+            responses: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
+            existing_paths: BTreeMap::new(),
+        })),
+    };
+    let mut next = previous.clone();
+    next.recipe
+        .layers
+        .last_mut()
+        .context("missing speculative layer")?
+        .tree = TreeId([12; 32]);
+    next.id = TreeId([13; 32]);
+    let mut resolution = DependencyResolution {
+        root: next,
+        outputs: BTreeMap::new(),
+        decision: DependencyDecision::Link(Box::new(command)),
+    };
+    let empty = BTreeMap::new();
+    assert!(
+        resolution
+            .validate(&demand, &previous, previous.id, &empty, &empty, true)
+            .is_ok()
+    );
+    assert!(
+        resolution
+            .validate(&demand, &previous, previous.id, &empty, &empty, false)
+            .is_err()
+    );
+    resolution.root.recipe.layers[0].tree = TreeId([14; 32]);
+    assert!(
+        resolution
+            .validate(&demand, &previous, previous.id, &empty, &empty, true)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "exercise one complete scheduler refinement transaction"
@@ -6421,7 +6494,7 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
         BTreeMap::from([(retained.id()?, retained.clone())]),
     )?;
     let (request, decision) = link(b"selected")?;
-    submit(request, decision, &expanded, BTreeMap::new())?;
+    submit(request, decision, &refined, BTreeMap::new())?;
     submit(
         observation(1)?,
         DependencyDecision::Retry,
