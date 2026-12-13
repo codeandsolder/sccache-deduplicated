@@ -1,16 +1,17 @@
 //! Query rustc's own output-name resolution without publishing caller files.
 //! Redirect directory roots, not individual basenames, so single/multiple
 //! emit semantics (including -o precedence) are exactly those of rustc.
+use super::super::compiler_query::{CompilerQuery, QueryArguments, Reuse};
 use super::{
     ArgData, ArgDisposition, Argument, BTreeSet, CommandCreatorSync, Context, Emit, OsString,
-    OutDir, OutputFile, ParsedArguments, Path, PathBuf, Result, RunCommand, WalkDir,
-    decode_make_prerequisite, fs, run_input_output,
+    OutDir, OutputFile, ParsedArguments, Path, PathBuf, Result, WalkDir, decode_make_prerequisite,
+    fs,
 };
 use anyhow::ensure;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 struct Probe {
-    scratch: tempfile::TempDir,
+    scratch: Arc<tempfile::TempDir>,
     roots: BTreeMap<PathBuf, PathBuf>,
     arguments: Vec<Argument<ArgData>>,
     artificial: Option<PathBuf>,
@@ -20,9 +21,11 @@ struct Probe {
 
 impl Probe {
     fn new(parsed: &ParsedArguments, cwd: &Path) -> Result<Self> {
-        let scratch = tempfile::Builder::new()
-            .prefix("sccache-rust-outputs-")
-            .tempdir()?;
+        let scratch = Arc::new(
+            tempfile::Builder::new()
+                .prefix("sccache-rust-outputs-")
+                .tempdir()?,
+        );
         let mut roots = BTreeMap::new();
         let mut relocate_directory = |directory: &Path| -> Result<PathBuf> {
             let physical = cwd.join(directory).canonicalize().with_context(|| {
@@ -265,14 +268,23 @@ pub(super) async fn discover<T: CommandCreatorSync>(
         .iter()
         .flat_map(Argument::iter_os_strings)
         .collect::<Vec<_>>();
-    let prepared = super::super::rust_response::prepare(executable, &arguments)?;
-    let mut command = creator.clone().new_command_sync(executable);
-    command
-        .args(&prepared.args)
-        .env_clear()
-        .envs(env.to_vec())
-        .current_dir(cwd);
-    let output = run_input_output(command, stdin.map(<[u8]>::to_vec)).await?;
+    let mut prepared = QueryArguments::from(super::super::rust_response::prepare(
+        executable, &arguments,
+    )?);
+    prepared.retain(Arc::clone(&probe.scratch));
+    let output = CompilerQuery {
+        executable,
+        cwd,
+        environment: env,
+        pool: &tokio::runtime::Handle::current(),
+    }
+    .run_checked(
+        creator,
+        prepared,
+        stdin.map(<[u8]>::to_vec),
+        Reuse::CaptureOnly,
+    )
+    .await?;
     if let Some(path) = &probe.artificial {
         ensure!(
             path.is_file(),

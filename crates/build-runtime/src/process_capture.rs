@@ -163,6 +163,28 @@ impl Drop for RunningChild {
     }
 }
 
+// A seekable anonymous input avoids blocking on a full pipe before the
+// output-draining loop starts. The traced path supplies its private root.
+pub(crate) fn prepare_stdin(
+    command: &mut std::process::Command,
+    bytes: Option<&[u8]>,
+    private: Option<&std::path::Path>,
+) -> Result<()> {
+    use std::io::{Seek as _, Write as _};
+    if let Some(bytes) = bytes {
+        let mut input = match private {
+            Some(path) => tempfile::tempfile_in(path)?,
+            None => tempfile::tempfile()?,
+        };
+        input.write_all(bytes)?;
+        input.rewind()?;
+        command.stdin(input);
+    } else {
+        command.stdin(std::process::Stdio::piped());
+    }
+    Ok(())
+}
+
 /// Capture a directly owned metadata query under the shared deadline,
 /// cancellation, and combined stream-size limits.
 ///
@@ -171,16 +193,16 @@ impl Drop for RunningChild {
 #[cfg(feature = "mapping")]
 pub fn capture_command(
     mut command: std::process::Command,
+    stdin: Option<&[u8]>,
     control: &QueryControl<'_>,
 ) -> Result<std::process::Output> {
     use rustix::process::{Pid, PidfdFlags, pidfd_open};
     use std::process::{Output, Stdio};
 
     control.check()?;
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    prepare_stdin(&mut command, stdin, None)?;
+    control.check()?;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = RunningChild(crate::process_spawn::spawn(command)?);
     drop(child.0.stdin.take());
     let pidfd = pidfd_open(Pid::from_child(&child.0), PidfdFlags::empty())?;
@@ -225,14 +247,41 @@ mod tests {
             output_limit: limit,
             cancelled: &|| false,
         };
-        let output = capture_command(shell("printf abc; printf def >&2"), &control(6))?;
+        let output = capture_command(shell("printf abc; printf def >&2"), None, &control(6))?;
         assert!(output.status.success());
         assert_eq!(output.stdout, b"abc");
         assert_eq!(output.stderr, b"def");
-        let error = capture_command(shell("printf abc; printf def >&2"), &control(5))
+        let error = capture_command(shell("printf abc; printf def >&2"), None, &control(5))
             .err()
             .context("combined budget was not enforced")?;
         assert!(error.to_string().contains("exceeded its budget"));
+        Ok(())
+    }
+
+    #[test]
+    fn captured_stdin_is_complete_and_eof_terminated_without_pipe_deadlock() -> Result<()> {
+        let data = b"query input with binary bytes\0\xff".repeat(8192);
+        let limit = u64::try_from(data.len())? + 3;
+        let control = QueryControl {
+            deadline: Instant::now() + Duration::from_secs(5),
+            output_limit: limit,
+            cancelled: &|| false,
+        };
+        let output = capture_command(
+            shell("/bin/cat; printf err >&2; exit 7"),
+            Some(&data),
+            &control,
+        )?;
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, data);
+        assert_eq!(output.stderr, b"err");
+        let error = capture_command(shell("/bin/cat; printf err! >&2"), Some(&data), &control)
+            .err()
+            .context("combined output limit must reject one extra byte")?;
+        assert!(error.to_string().contains("exceeded its budget"));
+        let empty = capture_command(shell("/bin/cat"), None, &control)?;
+        assert!(empty.status.success());
+        assert!(empty.stdout.is_empty());
         Ok(())
     }
 
@@ -250,9 +299,10 @@ mod tests {
                 output_limit: 0,
                 cancelled: &|| cancel && Instant::now() >= abort,
             };
-            let error = capture_command(shell("exec 1>&- 2>&-; exec /bin/sleep 30"), &control)
-                .err()
-                .context("running query escaped control")?;
+            let error =
+                capture_command(shell("exec 1>&- 2>&-; exec /bin/sleep 30"), None, &control)
+                    .err()
+                    .context("running query escaped control")?;
             assert!(
                 error
                     .to_string()

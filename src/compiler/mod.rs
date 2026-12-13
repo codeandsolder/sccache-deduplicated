@@ -54,6 +54,7 @@ pub mod wrapper;
 #[path = "compiler.rs"]
 #[macro_use]
 mod core;
+mod compiler_query;
 mod cudafe;
 mod diab;
 #[cfg(target_os = "linux")]
@@ -64,8 +65,6 @@ mod input_evidence;
 mod msvc;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod native;
-#[cfg(target_os = "linux")]
-mod native_query;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub mod preparation;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -96,7 +95,6 @@ mod rust_key_cfg;
 #[cfg(target_os = "linux")]
 pub mod rust_link;
 mod rust_native_library;
-mod rust_query;
 mod rust_response;
 mod rust_target;
 mod tasking_vx;

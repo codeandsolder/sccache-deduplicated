@@ -178,12 +178,13 @@ fn resolve_loader(
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        super::native_query::run_sync(
+        super::compiler_query::run_sync(
             interpreter,
             cwd,
             environment,
             arguments,
-            super::native_query::Reuse::Verified,
+            None,
+            super::compiler_query::Reuse::Verified,
         )
     }
     #[cfg(not(all(
@@ -198,7 +199,7 @@ fn resolve_loader(
             .env_clear()
             .envs(environment)
             .args(arguments);
-        super::native_query::capture(command, cwd)
+        super::compiler_query::capture(command, cwd, None)
     }
 }
 

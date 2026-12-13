@@ -302,14 +302,15 @@ fn query_information(
     environment: &BTreeMap<OsString, OsString>,
     arguments: Vec<OsString>,
 ) -> Result<std::process::Output> {
-    crate::compiler::native_query::run_sync(
+    crate::compiler::compiler_query::run_sync(
         program,
         cwd,
         environment
             .iter()
             .map(|(key, value)| (key.clone(), value.clone())),
         arguments,
-        crate::compiler::native_query::Reuse::Verified,
+        None,
+        crate::compiler::compiler_query::Reuse::Verified,
     )
 }
 

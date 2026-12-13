@@ -217,24 +217,18 @@ async fn target_information<T: CommandCreatorSync>(
                 .iter()
                 .any(|(key, value)| key == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
         {
-            super::native_query::Reuse::CaptureOnly
+            super::compiler_query::Reuse::CaptureOnly
         } else {
-            super::native_query::Reuse::Verified
+            super::compiler_query::Reuse::Verified
         };
-        let output = super::native_query::run(
-            creator,
+        super::compiler_query::CompilerQuery {
             executable,
             cwd,
             environment,
-            arguments,
-            &tokio::runtime::Handle::current(),
-            reuse,
-        )
-        .await?;
-        if !output.status.success() {
-            return Err(crate::errors::ProcessError(output).into());
+            pool: &tokio::runtime::Handle::current(),
         }
-        Ok(output)
+        .run_checked(creator, arguments, None, reuse)
+        .await
     }
     #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
     {

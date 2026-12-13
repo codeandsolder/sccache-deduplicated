@@ -207,12 +207,13 @@ async fn effective_codeview(
     let environment =
         super::c_driver_environment::link_environment(&query, environment.to_vec(), false);
     let result = super::preparation::blocking(pool, move || {
-        super::native_query::run_sync(
+        super::compiler_query::run_sync(
             &executable,
             &cwd,
             environment,
             query,
-            super::native_query::Reuse::Verified,
+            None,
+            super::compiler_query::Reuse::Verified,
         )
     })
     .await;
@@ -461,14 +462,17 @@ mod target {
         arguments: Vec<OsString>,
         pool: &tokio::runtime::Handle,
     ) -> anyhow::Result<std::process::Output> {
-        super::super::native_query::run(
-            creator,
+        super::super::compiler_query::CompilerQuery {
             executable,
             cwd,
             environment,
-            arguments,
             pool,
-            super::super::native_query::Reuse::Verified,
+        }
+        .run(
+            creator,
+            arguments,
+            None,
+            super::super::compiler_query::Reuse::Verified,
         )
         .await
     }

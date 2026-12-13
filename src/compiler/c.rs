@@ -4834,23 +4834,25 @@ impl CToolchainPackager {
                 false,
             );
             arguments.push(argument);
-            return super::native_query::run_sync(
+            return super::compiler_query::run_sync(
                 &self.executable,
                 &self.cwd,
                 environment,
                 arguments,
-                super::native_query::Reuse::Verified,
+                None,
+                super::compiler_query::Reuse::Verified,
             );
         }
 
         let mut arguments = self.driver_args.clone();
         arguments.push(argument);
-        super::native_query::run_sync(
+        super::compiler_query::run_sync(
             &self.executable,
             &self.cwd,
             self.env_vars.iter().cloned(),
             arguments,
-            super::native_query::Reuse::CaptureOnly,
+            None,
+            super::compiler_query::Reuse::CaptureOnly,
         )
     }
 

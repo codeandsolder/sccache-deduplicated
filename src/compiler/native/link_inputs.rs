@@ -575,12 +575,13 @@ impl LinkInputs {
         // This is a print-only metadata query, not source compilation.
         let mut environment = self.environment.clone();
         environment.push(("RUSTC_BOOTSTRAP".into(), "1".into()));
-        let output = super::super::native_query::run_sync(
+        let output = super::super::compiler_query::run_sync(
             &self.compiler,
             &self.cwd,
             environment,
             query,
-            super::super::native_query::Reuse::Verified,
+            None,
+            super::super::compiler_query::Reuse::Verified,
         )?;
         ensure!(
             output.status.success(),
