@@ -4547,7 +4547,10 @@ fn normalized_witness_preserves_preprocessing_and_rejects_header_shadowing() -> 
     fs::write(second.join("value.h"), b"#define VALUE 123\n")?;
     // The existing filesystem witness deliberately declines recently written
     // inputs. Age the fixture across the same timestamp race window.
-    std::thread::sleep(Duration::from_secs(3));
+    let depfile = cwd.join("source.d");
+    fs::write(&depfile, b"old dependency output")?;
+    let excluded = BTreeSet::from([depfile.clone()]);
+    std::thread::sleep(Duration::from_secs(4));
     let run = |mode| {
         let mut command = Command::new("/usr/bin/gcc");
         command
@@ -4557,11 +4560,29 @@ fn normalized_witness_preserves_preprocessing_and_rejects_header_shadowing() -> 
             .env("LC_ALL", "C")
             .env("TZ", "UTC")
             .env("SOURCE_DATE_EPOCH", "0")
-            .args(["-E", "-P", "-nostdinc", "-Ifirst", "-Isecond", "source.c"]);
-        test_query(command, &private, &BTreeSet::new(), None, mode)
+            .args([
+                "-E",
+                "-P",
+                "-nostdinc",
+                "-Ifirst",
+                "-Isecond",
+                "-MD",
+                "-MF",
+                "source.d",
+                "-MT",
+                "source.o",
+                "source.c",
+            ]);
+        test_query(command, &private, &excluded, None, mode)
     };
     let (ordinary, paths) = run(DiscoveryMode::NormalizeAndObserve)?;
+    let expected_depfile = fs::read(&depfile)?;
     let (combined, witnessed) = run(DiscoveryMode::NormalizeAndWitness)?;
+    assert_eq!(
+        witnessed.output_writes.get(&depfile),
+        Some(&expected_depfile)
+    );
+    assert_eq!(fs::read(&depfile)?, expected_depfile);
     assert!(ordinary.status.success(), "{ordinary:?}");
     assert_eq!(combined.status, ordinary.status);
     assert_eq!(combined.stdout, ordinary.stdout);

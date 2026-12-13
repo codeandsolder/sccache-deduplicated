@@ -813,6 +813,64 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
+    fn large_artifact_reuses_only_authenticated_scope_across_connections() -> Result<()> {
+        use crate::server::shared::probe_artifact::{self, ArtifactUpdate};
+        let root = tempfile::tempdir()?;
+        let store = crate::build_runtime::NativeStore::open(root.path())?;
+        let probes = Arc::new(ProbeStore::with_store(Some(store)));
+        let scope = ContentId::of(b"authenticated artifact owner");
+        let other = ContentId::of(b"different caller namespace");
+        let key = [93; 32];
+        let payload = serde_bytes::ByteBuf::from(vec![42; 9 * 1024 * 1024]);
+        let (first, broker) = test_transport(scope, Arc::clone(&probes))?;
+        first.artifact(key, |candidate| {
+            assert!(candidate.is_none());
+            Ok((
+                (),
+                ArtifactUpdate::Publish(probe_artifact::encode(&payload)?),
+            ))
+        })?;
+        drop(first);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        let (second, broker) = test_transport(scope, Arc::clone(&probes))?;
+        second.probe(key, |candidate| {
+            assert!(
+                candidate.is_none(),
+                "artifact reference must not appear in inline memo"
+            );
+            Ok(((), Update::Publish(vec![1, 2, 3])))
+        })?;
+        second.artifact(key, |candidate| {
+            let data: serde_bytes::ByteBuf = candidate.context("missing CAS artifact")?.decode()?;
+            assert_eq!(data, payload);
+            Ok(((), ArtifactUpdate::Keep))
+        })?;
+        drop(second);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        let (third, broker) = test_transport(other, probes)?;
+        third.artifact(key, |candidate| {
+            assert!(
+                candidate.is_none(),
+                "cross-scope retained observation disclosed"
+            );
+            Ok(((), ArtifactUpdate::Discard))
+        })?;
+        drop(third);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
     fn probe_records_survive_private_connection_and_interleave_with_descriptors() -> Result<()> {
         let probes = Arc::new(ProbeStore::default());
         let scope = ContentId::of(b"authenticated caller");
