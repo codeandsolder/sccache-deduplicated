@@ -1301,7 +1301,6 @@ impl LinkInputs {
     /// arbitrary files. Only project it after a recognized driver/linker
     /// selection; the complete captured file closure always takes priority.
     fn metadata_projection_allowed(
-        &self,
         driver: &driver::DriverPlan,
         closure: &closure::LinkClosure,
         capture: &super::link_capture::CapturedInvocation,
@@ -1533,7 +1532,7 @@ impl LinkInputs {
             generated_paths.contains(path) || driver.compilation.generated.contains(path)
         };
         let compatible = (projection.metadata || projection.archives)
-            && self.metadata_projection_allowed(&driver, &closure, capture);
+            && Self::metadata_projection_allowed(&driver, &closure, capture);
         let metadata_projection = projection.metadata && compatible;
         let tools =
             self.prepare_link_toolchain(&driver, &closure, capture, &generated, preserve_search)?;
