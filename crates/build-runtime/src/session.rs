@@ -1755,17 +1755,32 @@ impl NativeSessions {
         Ok(())
     }
 
+    /// Reserve an explicit ingress ticket before accepting its manifest.
+    /// # Errors
+    /// Exhausted reservation capacity.
+    pub fn reserve_remote_tree(&self, sender: crate::PeerId) -> Result<Ticket> {
+        self.tree_offers.reserve(sender)
+    }
+
+    /// Retire an abandoned explicit ingress reservation.
+    /// # Errors
+    /// Unauthorized ticket or registry failure.
+    pub fn abandon_remote_tree(&self, ticket: Ticket, sender: crate::PeerId) -> Result<()> {
+        self.tree_offers.abandon(ticket, sender)
+    }
+
     /// Negotiate worker-owned explicit tree ingestion, not scheduler storage.
     /// # Errors
     /// Invalid or oversized manifest, worker unavailability or storage pressure.
     pub async fn offer_remote_tree(
         &self,
+        ticket: Ticket,
         sender: crate::PeerId,
         manifest: TreeManifest,
     ) -> Result<crate::wire::RoutedTreeOffer> {
         let verified = InputManifest::new(manifest)?;
         self.limits.check_blobs(Kind::Tree, verified.blobs())?;
-        self.tree_offers.offer(sender, verified).await
+        self.tree_offers.offer(ticket, sender, verified).await
     }
 
     /// # Errors

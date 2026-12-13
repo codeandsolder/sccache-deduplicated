@@ -1324,12 +1324,10 @@ async fn remote_tree_response(
                     .await?;
                 encode(&(), limit)
             }
-            "tree_offer" => encode(
-                &sessions
-                    .offer_remote_tree(sender, decode_metadata(&data, limit)?)
-                    .await?,
-                limit,
-            ),
+            "tree_offer" => {
+                let (ticket, manifest) = decode_metadata(&data, limit)?;
+                offer_tree_response(&sessions, sender, ticket, manifest, limit).await
+            }
             "tree_commit" => encode(
                 &sessions
                     .commit_remote_tree(decode_metadata(&data, limit)?, sender)
@@ -1347,6 +1345,23 @@ async fn remote_tree_response(
     }
     .await;
     native_response(operation, result)
+}
+
+async fn offer_tree_response(
+    sessions: &NativeSessions,
+    sender: crate::build_runtime::PeerId,
+    ticket: Ticket,
+    manifest: TreeManifest,
+    limit: usize,
+) -> Result<Response> {
+    let offer = sessions.offer_remote_tree(ticket, sender, manifest).await?;
+    let reply = encode(&offer, limit);
+    if reply.is_err()
+        && let Err(error) = sessions.close_remote_tree(ticket, sender).await
+    {
+        debug!("unencodable explicit tree offer cleanup failed: {error:#}");
+    }
+    reply
 }
 
 /// Metadata-only control is exclusively available to the authenticated scheduler.

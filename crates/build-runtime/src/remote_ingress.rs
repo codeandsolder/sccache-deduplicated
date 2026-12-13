@@ -108,12 +108,13 @@ impl Drop for RemoteTicket {
 
 struct Entry {
     remote: RemoteTicket,
+    routes: RouteSet,
     sender: PeerId,
     manifest: Arc<VerifiedOwnerManifest<TreeManifest>>,
     window: Mutex<Option<LeaseWindow>>,
     lifetime: Duration,
     committed: AtomicBool,
-    _session: OwnedSemaphorePermit,
+    _session: Arc<OwnedSemaphorePermit>,
     _metadata: OwnedSemaphorePermit,
 }
 
@@ -319,7 +320,74 @@ pub struct RemoteTreeOffers {
     sessions: Arc<Semaphore>,
     metadata: Arc<Semaphore>,
     metadata_capacity: usize,
-    entries: Mutex<BTreeMap<Ticket, Arc<Entry>>>,
+    entries: Mutex<BTreeMap<Ticket, Arc<Reservation>>>,
+}
+
+// The origin learns this capability before any worker ingress is opened.
+// The registry owns the slot from reservation until close, including while
+// manifest admission is in flight. One attempt may install worker state.
+struct Reservation {
+    sender: PeerId,
+    expires: Instant,
+    session: Arc<OwnedSemaphorePermit>,
+    admission: tokio::sync::Mutex<()>,
+    active: Mutex<Option<Arc<Entry>>>,
+}
+
+impl Reservation {
+    fn active(&self) -> Result<Option<Arc<Entry>>> {
+        Ok(self
+            .active
+            .lock()
+            .map_err(|_| anyhow!("remote tree reservation poisoned"))?
+            .clone())
+    }
+
+    fn live(&self) -> bool {
+        self.active.lock().is_ok_and(|active| {
+            active
+                .as_ref()
+                .map_or_else(|| self.expires > Instant::now(), |entry| entry.live())
+        })
+    }
+
+    fn retire(&self) -> Option<Arc<Entry>> {
+        let entry = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(entry) = &entry {
+            entry.invalidate();
+        }
+        entry
+    }
+}
+
+// An interrupted first admission must not leave a reusable ticket: a late
+// worker release from that attempt could otherwise revoke its replacement.
+struct PendingOffer<'a> {
+    offers: &'a RemoteTreeOffers,
+    ticket: Ticket,
+    reservation: &'a Arc<Reservation>,
+    armed: bool,
+}
+
+impl Drop for PendingOffer<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut entries) = self.offers.entries()
+            && entries
+                .get(&self.ticket)
+                .is_some_and(|entry| Arc::ptr_eq(entry, self.reservation))
+        {
+            let removed = entries.remove(&self.ticket);
+            drop(entries);
+            if let Some(removed) = removed {
+                drop(removed.retire());
+            }
+        }
+    }
 }
 
 const fn retirement_request(retirement: &crate::store::Retirement) -> TreeIngressRequest {
@@ -795,50 +863,141 @@ impl RemoteTreeOffers {
             .await
     }
 
-    fn entries(&self) -> Result<MutexGuard<'_, BTreeMap<Ticket, Arc<Entry>>>> {
+    fn entries(&self) -> Result<MutexGuard<'_, BTreeMap<Ticket, Arc<Reservation>>>> {
         self.entries
             .lock()
             .map_err(|_| anyhow!("remote tree offers poisoned"))
     }
 
-    fn get(&self, ticket: Ticket, sender: PeerId) -> Result<Arc<Entry>> {
-        let entry = self
+    fn reservation(&self, ticket: Ticket, sender: PeerId) -> Result<Arc<Reservation>> {
+        let reservation = self
             .entries()?
             .get(&ticket)
             .cloned()
             .ok_or(NativeLeaseRejected::Expired)?;
+        ensure!(
+            reservation.sender == sender,
+            NativeLeaseRejected::Unauthorized
+        );
+        Ok(reservation)
+    }
+
+    fn current_reservation(
+        &self,
+        ticket: Ticket,
+        reservation: &Arc<Reservation>,
+    ) -> Result<MutexGuard<'_, BTreeMap<Ticket, Arc<Reservation>>>> {
+        let entries = self.entries()?;
+        ensure!(
+            entries
+                .get(&ticket)
+                .is_some_and(|current| Arc::ptr_eq(current, reservation))
+                && reservation.live(),
+            NativeLeaseRejected::Expired
+        );
+        Ok(entries)
+    }
+
+    fn get(&self, ticket: Ticket, sender: PeerId) -> Result<Arc<Entry>> {
+        let entry = self
+            .reservation(ticket, sender)?
+            .active()?
+            .ok_or(NativeLeaseRejected::Expired)?;
         entry.authorize(sender)?;
         Ok(entry)
+    }
+
+    /// Reserve a sender-bound ticket before accepting an explicit manifest.
+    /// # Errors
+    /// Exhausted reservation capacity or registry failure.
+    pub fn reserve(&self, sender: PeerId) -> Result<Ticket> {
+        self.reap()?;
+        let session = Arc::new(
+            Arc::clone(&self.sessions)
+                .try_acquire_owned()
+                .map_err(|_| NativeServiceBusy)?,
+        );
+        let reservation = Arc::new(Reservation {
+            sender,
+            expires: Instant::now() + self.lifetime,
+            session,
+            admission: tokio::sync::Mutex::new(()),
+            active: Mutex::default(),
+        });
+        let mut entries = self.entries()?;
+        let ticket = Ticket(rand::random());
+        ensure!(
+            !entries.contains_key(&ticket),
+            "remote tree ticket collision"
+        );
+        entries.insert(ticket, reservation);
+        Ok(ticket)
     }
 
     /// # Errors
     /// Invalid or oversized metadata, unavailable worker, or storage pressure.
     pub async fn offer(
         &self,
+        ticket: Ticket,
         sender: PeerId,
         verified: Arc<VerifiedOwnerManifest<TreeManifest>>,
     ) -> Result<RoutedTreeOffer> {
         self.reap()?;
-        let id = verified.id();
-        let mut candidates = crate::ranked_worker_routes(self.transport.workers()?, &id.0);
-        ensure!(!candidates.is_empty(), NativeServiceBusy);
-        // Prefer a complete verified owner, even if it has no local tree alias.
-        // Otherwise use the common cold content-affinity order.
-        let warm = self.owners.discover(None, &verified).await?.into_lease();
-        if let Some(owner) = warm.as_ref()
-            && let Some(index) = candidates
-                .iter()
-                .position(|(peer, _)| *peer == owner.worker())
-        {
-            candidates[..=index].rotate_right(1);
+        let reservation = self.reservation(ticket, sender)?;
+        let _admission = reservation.admission.lock().await;
+        drop(self.current_reservation(ticket, &reservation)?);
+        if let Some(entry) = reservation.active()? {
+            ensure!(
+                entry.manifest.id() == verified.id(),
+                NativeLeaseRejected::Unauthorized
+            );
+            let missing = entry.refresh().await?;
+            drop(self.current_entry(ticket, &entry)?);
+            return Ok(RoutedTreeOffer {
+                ticket,
+                id: verified.id(),
+                missing,
+                worker: entry.remote.worker,
+                routes: entry.routes.clone(),
+            });
         }
-        let (routed, entry) = self.create_offer(sender, verified, candidates).await?;
-        let mut entries = self.entries()?;
-        ensure!(
-            !entries.contains_key(&routed.ticket),
-            "remote tree ticket collision"
-        );
-        entries.insert(routed.ticket, entry);
+        let mut pending = PendingOffer {
+            offers: self,
+            ticket,
+            reservation: &reservation,
+            armed: true,
+        };
+        let (routed, entry) = {
+            let id = verified.id();
+            let mut candidates = crate::ranked_worker_routes(self.transport.workers()?, &id.0);
+            ensure!(!candidates.is_empty(), NativeServiceBusy);
+            let warm = self.owners.discover(None, &verified).await?.into_lease();
+            if let Some(owner) = warm.as_ref()
+                && let Some(index) = candidates
+                    .iter()
+                    .position(|(peer, _)| *peer == owner.worker())
+            {
+                candidates[..=index].rotate_right(1);
+            }
+            // Do not cancel a transmitted worker open on origin cancellation:
+            // a release must not overtake that open. The membership check
+            // below fences installation and releases any late worker lease.
+            drop(self.current_reservation(ticket, &reservation)?);
+            self.create_offer(
+                sender,
+                verified,
+                candidates,
+                Some((ticket, &reservation)),
+                Arc::clone(&reservation.session),
+            )
+            .await?
+        };
+        let entries = self.current_reservation(ticket, &reservation)?;
+        *reservation
+            .active
+            .lock()
+            .map_err(|_| anyhow!("remote tree reservation poisoned"))? = Some(entry);
+        pending.armed = false;
         drop(entries);
         Ok(routed)
     }
@@ -863,6 +1022,12 @@ impl RemoteTreeOffers {
                 sender,
                 VerifiedOwnerManifest::new(manifest)?,
                 vec![(worker, worker_routes)],
+                None,
+                Arc::new(
+                    Arc::clone(&self.sessions)
+                        .try_acquire_owned()
+                        .map_err(|_| NativeServiceBusy)?,
+                ),
             )
             .await?;
         Ok(RemoteInputOffer { entry, routed })
@@ -873,6 +1038,8 @@ impl RemoteTreeOffers {
         sender: PeerId,
         manifest: Arc<VerifiedOwnerManifest<TreeManifest>>,
         candidates: Vec<(PeerId, RouteSet)>,
+        reservation: Option<(Ticket, &Arc<Reservation>)>,
+        session: Arc<OwnedSemaphorePermit>,
     ) -> Result<(RoutedTreeOffer, Arc<Entry>)> {
         let id = manifest.id();
         let blobs = manifest.blobs();
@@ -886,17 +1053,17 @@ impl RemoteTreeOffers {
             charge as usize <= self.metadata_capacity,
             "remote tree metadata exceeds capacity"
         );
-        let session = Arc::clone(&self.sessions)
-            .try_acquire_owned()
-            .map_err(|_| NativeServiceBusy)?;
         let metadata = Arc::clone(&self.metadata)
             .try_acquire_many_owned(charge)
             .map_err(|_| NativeServiceBusy)?;
         let mut last = None;
         for (worker, routes) in candidates {
+            if let Some((ticket, reservation)) = reservation {
+                drop(self.current_reservation(ticket, reservation)?);
+            }
             let remote = RemoteTicket {
                 worker,
-                ticket: Ticket(rand::random()),
+                ticket: reservation.map_or_else(|| Ticket(rand::random()), |(ticket, _)| ticket),
                 transport: Arc::clone(&self.transport),
                 runtime: tokio::runtime::Handle::try_current()?,
                 release_on_drop: AtomicBool::new(true),
@@ -929,10 +1096,11 @@ impl RemoteTreeOffers {
                 id,
                 missing: offer.missing,
                 worker,
-                routes,
+                routes: routes.clone(),
             };
             let entry = Arc::new(Entry {
                 remote,
+                routes,
                 sender,
                 manifest,
                 window: Mutex::new(Some(window)),
@@ -967,12 +1135,13 @@ impl RemoteTreeOffers {
         &self,
         ticket: Ticket,
         entry: &Arc<Entry>,
-    ) -> Result<MutexGuard<'_, BTreeMap<Ticket, Arc<Entry>>>> {
+    ) -> Result<MutexGuard<'_, BTreeMap<Ticket, Arc<Reservation>>>> {
         let entries = self.entries()?;
         ensure!(
             entries
                 .get(&ticket)
-                .is_some_and(|current| Arc::ptr_eq(current, entry)),
+                .and_then(|current| current.active().ok().flatten())
+                .is_some_and(|current| Arc::ptr_eq(&current, entry)),
             NativeLeaseRejected::Expired
         );
         Ok(entries)
@@ -990,13 +1159,38 @@ impl RemoteTreeOffers {
         Ok(renewal)
     }
 
+    fn remove(&self, ticket: Ticket, sender: PeerId) -> Result<Option<Arc<Reservation>>> {
+        let mut entries = self.entries()?;
+        if let Some(reservation) = entries.get(&ticket) {
+            ensure!(
+                reservation.sender == sender,
+                NativeLeaseRejected::Unauthorized
+            );
+        }
+        Ok(entries.remove(&ticket))
+    }
+
+    /// Cancel an unclaimed or abandoned reservation without blocking the
+    /// reliable control lane on worker I/O. The remote ticket owns cleanup.
     /// # Errors
-    /// Unauthorized or unknown ticket.
+    /// Unauthorized ticket or registry failure.
+    pub fn abandon(&self, ticket: Ticket, sender: PeerId) -> Result<()> {
+        if let Some(reservation) = self.remove(ticket, sender)? {
+            drop(reservation.retire());
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Unauthorized ticket or failed worker release.
     pub async fn close(&self, ticket: Ticket, sender: PeerId) -> Result<()> {
-        let entry = self.get(ticket, sender)?;
-        let removed = self.entries()?.remove(&ticket);
-        drop(removed);
-        entry.invalidate();
+        let reservation = self
+            .remove(ticket, sender)?
+            .ok_or(NativeLeaseRejected::Expired)?;
+        let Some(entry) = reservation.retire() else {
+            return Ok(());
+        };
+        drop(reservation);
         let reply = entry
             .request(TreeIngressRequest::Release { ticket })
             .await?;
@@ -1005,7 +1199,6 @@ impl RemoteTreeOffers {
             "unexpected worker ingress release"
         );
         entry.remote.release_on_drop.store(false, Ordering::Release);
-        drop(entry);
         Ok(())
     }
 
@@ -1017,6 +1210,7 @@ impl RemoteTreeOffers {
         let entries = self.entries()?;
         Ok(entries
             .values()
+            .filter_map(|reservation| reservation.active().ok().flatten())
             .find(|entry| {
                 entry.manifest.id() == id && entry.committed.load(Ordering::Acquire) && entry.live()
             })
@@ -1040,7 +1234,9 @@ impl RemoteTreeOffers {
             .filter_map(|ticket| entries.remove(ticket))
             .collect();
         drop(entries);
-        drop(removed);
+        for reservation in removed {
+            drop(reservation.retire());
+        }
         Ok(expired.len())
     }
 }

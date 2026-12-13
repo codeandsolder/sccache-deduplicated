@@ -152,6 +152,8 @@ pub enum ReservationControl {
         job: u64,
         target: TreeDeliveryTarget,
     },
+    OpenTreeOffer,
+    CancelTreeOffer(Ticket),
 }
 
 /// A reservation authorizes one declared input or one optional seed selection.

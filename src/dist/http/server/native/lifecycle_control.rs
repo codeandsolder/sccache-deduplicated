@@ -53,6 +53,27 @@ pub(super) fn register_reservation(
                         },
                     );
                 }
+                ReservationControl::OpenTreeOffer => {
+                    let ticket = sessions.reserve_remote_tree(peer)?;
+                    let sessions = Arc::downgrade(&sessions);
+                    return PreparedReply::owned(
+                        encode(&Ok::<_, LeaseRenewalFailure>(Some(ticket))),
+                        move || {
+                            if let Some(sessions) = sessions.upgrade()
+                                && let Err(error) = sessions.abandon_remote_tree(ticket, peer)
+                            {
+                                debug!(
+                                    "abandoned explicit tree reservation cleanup failed: {error:#}"
+                                );
+                            }
+                        },
+                    );
+                }
+                ReservationControl::CancelTreeOffer(ticket) => {
+                    sessions.abandon_remote_tree(ticket, peer)?;
+                    return encode(&Ok::<Option<Ticket>, LeaseRenewalFailure>(None))
+                        .map(Into::into);
+                }
                 ReservationControl::CancelAdmission(ticket) => {
                     sessions.cancel_admission(ticket, peer)?;
                     return encode(&Ok::<Option<Ticket>, LeaseRenewalFailure>(None))
