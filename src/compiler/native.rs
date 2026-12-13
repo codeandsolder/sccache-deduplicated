@@ -2475,7 +2475,7 @@ impl CompilerPlan {
 
     /// A historical linker invocation may seed bytes, but not output roles,
     /// link evidence, or incremental work-product authority.
-    fn seed_cold_runtime(&mut self, candidate: CompilerPlan) -> bool {
+    fn seed_cold_runtime(&mut self, candidate: Self) -> bool {
         let mut spec = self.spec.clone();
         spec.root = candidate.spec.root;
         if let Err(error) = spec.validate() {
@@ -5813,8 +5813,14 @@ pub mod stable;
             candidate.preflight_runtime(None, Some(proof), replay)?,
             DependencyDecision::Preflight { reuse: false }
         );
+        // Re-observation can partition the same physical namespace into
+        // different content and membership layers. Compare the resolved root
+        // identity, not its particular construction recipe, while requiring
+        // every other execution field to remain exactly as declared.
+        assert_eq!(candidate.spec.root.id, expected.id);
+        candidate.spec.validate()?;
         let mut expected_spec = plan.spec.clone();
-        expected_spec.root = expected.clone();
+        expected_spec.root = candidate.spec.root.clone();
         assert_eq!(candidate.spec, expected_spec);
         assert_eq!(candidate.runtime_link_contexts, plan.runtime_link_contexts);
         assert_eq!(candidate.runtime_link_required, plan.runtime_link_required);
@@ -5855,7 +5861,12 @@ pub mod stable;
         assert_ne!(resolution.root.id, plan.spec.root.id);
         assert!(!trees.is_empty());
         assert!(outputs.is_empty());
-        assert!(resolved.lock().unwrap().is_none());
+        assert!(
+            resolved
+                .lock()
+                .map_err(|_| anyhow::anyhow!("resolved cold plan mutex poisoned"))?
+                .is_none()
+        );
         resolution.validate(
             &demand,
             &plan.spec.root,
@@ -5921,7 +5932,7 @@ pub mod stable;
         assert!(!result.incremental_seed_used());
         let complete = resolved
             .lock()
-            .unwrap()
+            .map_err(|_| anyhow::anyhow!("resolved cold plan mutex poisoned"))?
             .take()
             .context("missing resolved cold plan")?;
         assert!(complete.retained_runtime.is_none());
@@ -5983,6 +5994,21 @@ pub fn value() -> u32 { 42 }
             .context("missing retained incremental successor")?;
 
         verify_warm_incremental_successors(&fixture, &first, &policy, &baseline, &cold_plan)?;
+        verify_runtime_mutation_cases(
+            &fixture, &policy, &first, &cold_plan, plan, &source, dual_role,
+        )
+    }
+
+    fn verify_runtime_mutation_cases(
+        fixture: &CompilerPlanFixture,
+        policy: &ExecutionPolicy,
+        first: &CompilerPlan,
+        cold_plan: &CompilerPlan,
+        plan: impl Fn(&str) -> Result<CompilerPlan>,
+        source: &str,
+        dual_role: bool,
+    ) -> Result<()> {
+        let payload = policy.scratch.join("payload.bin");
         std::fs::write(&payload, b"changed-incremental-assembly")?;
         let proof = crate::build_runtime::ObservedIncrementalSeed::select(
             &first.spec,
@@ -5993,15 +6019,15 @@ pub fn value() -> u32 { 42 }
         .proof()
         .clone();
         let fingerprint = |plan: &CompilerPlan| plan.spec.action_request()?.action_fingerprint();
-        let initial_key = fingerprint(&first)?;
-        let original_exact = fingerprint(&cold_plan)?;
+        let initial_key = fingerprint(first)?;
+        let original_exact = fingerprint(cold_plan)?;
         // Runtime-only byte changes need not change the provisional key.
         // A simultaneous Rust source edit does, without changing the family.
         let edited = source.replace("{ 42 }", "{ 43 }");
         let cases = if dual_role {
-            vec![source.as_str()]
+            vec![source]
         } else {
-            vec![source.as_str(), edited.as_str()]
+            vec![source, edited.as_str()]
         };
         let reference_dir = tempfile::tempdir_in(fixture.root.path())?;
         let reference_store = NativeStore::open(&reference_dir.path().join("store"))?;
@@ -6031,8 +6057,7 @@ pub fn value() -> u32 { 42 }
                 mount,
             );
             assert_unverified_preflight_isolation(&second, &invalid)?;
-            let (result, complete) =
-                execute_guard_mismatch_cold(&fixture, &second, &proof, &policy)?;
+            let (result, complete) = execute_guard_mismatch_cold(fixture, &second, &proof, policy)?;
             check_incremental_assembly_payload(&result, b"changed-incremental-assembly")?;
             if index == 0 {
                 // Both copies of an identical verified receipt must give the
@@ -6052,7 +6077,7 @@ pub fn value() -> u32 { 42 }
             }
             let started = std::time::Instant::now();
             let (reference, reference_plan, reference_receipts) =
-                execute_observed_fixture(&second, &reference_store, &policy)?;
+                execute_observed_fixture(&second, &reference_store, policy)?;
             assert_eq!(result.successful_result(), reference.successful_result());
             let exact = fingerprint(&complete)?;
             assert_ne!(exact, original_exact);
@@ -6064,46 +6089,71 @@ pub fn value() -> u32 { 42 }
             );
         }
         if !dual_role {
-            // Different current selection: the old path can still exist and
-            // verify, but a discovery receipt scoped to this source is better.
-            std::fs::write(cwd.join("replacement.bin"), b"replacement-assembly")?;
-            let changed_selection = plan(&source.replace("payload.bin", "replacement.bin"))?;
-            let (reference, reference_plan, reference_receipts) =
-                execute_observed_fixture(&changed_selection, &reference_store, &policy)?;
-            let discovery = cold_fixture_runtime_replay(&reference_plan, reference_receipts)?;
-            let (result, complete, receipts) =
-                execute_observed_fixture(&changed_selection, &fixture.store, &policy)?;
-            assert!(!result.incremental_seed_used());
-            assert!(
-                receipts
-                    .iter()
-                    .all(|receipt| receipt.incremental_guard.is_none())
-            );
-            check_incremental_assembly_payload(&result, b"replacement-assembly")?;
-            assert_eq!(fingerprint(&complete)?, fingerprint(&reference_plan)?);
-            assert_eq!(result.successful_result(), reference.successful_result());
-            assert_cold_replay_preference(
-                &changed_selection,
+            verify_changed_runtime_selection(
+                fixture,
+                policy,
+                &plan,
+                &reference_store,
                 &proof,
-                Some(&discovery),
-                &reference_plan.spec.root,
+                source,
+                &payload,
             )?;
-
-            // The actual retained file disappears. Its proof must remain
-            // isolated, and actual observation still finds the replacement.
-            std::fs::remove_file(&payload)?;
-            let changed_selection = plan(&source.replace("payload.bin", "replacement.bin"))?;
-            assert_unverified_preflight_isolation(&changed_selection, &proof)?;
-            let (result, _, receipts) =
-                execute_observed_fixture(&changed_selection, &fixture.store, &policy)?;
-            assert!(!result.incremental_seed_used());
-            assert!(
-                receipts
-                    .iter()
-                    .all(|receipt| receipt.incremental_guard.is_none())
-            );
-            check_incremental_assembly_payload(&result, b"replacement-assembly")?;
         }
+        Ok(())
+    }
+
+    fn verify_changed_runtime_selection(
+        fixture: &CompilerPlanFixture,
+        policy: &ExecutionPolicy,
+        plan: impl Fn(&str) -> Result<CompilerPlan>,
+        reference_store: &NativeStore,
+        proof: &crate::build_runtime::wire::IncrementalProof,
+        source: &str,
+        payload: &std::path::Path,
+    ) -> Result<()> {
+        let fingerprint = |plan: &CompilerPlan| plan.spec.action_request()?.action_fingerprint();
+        // Different current selection: the old path can still exist and
+        // verify, but a discovery receipt scoped to this source is better.
+        std::fs::write(
+            policy.scratch.join("replacement.bin"),
+            b"replacement-assembly",
+        )?;
+        let changed_selection = plan(&source.replace("payload.bin", "replacement.bin"))?;
+        let (reference, reference_plan, reference_receipts) =
+            execute_observed_fixture(&changed_selection, reference_store, policy)?;
+        let discovery = cold_fixture_runtime_replay(&reference_plan, reference_receipts)?;
+        let (result, complete, receipts) =
+            execute_observed_fixture(&changed_selection, &fixture.store, policy)?;
+        assert!(!result.incremental_seed_used());
+        assert!(
+            receipts
+                .iter()
+                .all(|receipt| receipt.incremental_guard.is_none())
+        );
+        check_incremental_assembly_payload(&result, b"replacement-assembly")?;
+        assert_eq!(fingerprint(&complete)?, fingerprint(&reference_plan)?);
+        assert_eq!(result.successful_result(), reference.successful_result());
+        assert_cold_replay_preference(
+            &changed_selection,
+            proof,
+            Some(&discovery),
+            &reference_plan.spec.root,
+        )?;
+
+        // The actual retained file disappears. Its proof must remain
+        // isolated, and actual observation still finds the replacement.
+        std::fs::remove_file(payload)?;
+        let changed_selection = plan(&source.replace("payload.bin", "replacement.bin"))?;
+        assert_unverified_preflight_isolation(&changed_selection, proof)?;
+        let (result, _, receipts) =
+            execute_observed_fixture(&changed_selection, &fixture.store, policy)?;
+        assert!(!result.incremental_seed_used());
+        assert!(
+            receipts
+                .iter()
+                .all(|receipt| receipt.incremental_guard.is_none())
+        );
+        check_incremental_assembly_payload(&result, b"replacement-assembly")?;
         Ok(())
     }
 
