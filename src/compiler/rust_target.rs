@@ -48,6 +48,7 @@ fn search_path_spec(
 pub(super) struct TargetQuery<'a, T> {
     pub creator: &'a T,
     pub query: CompilerQuery<'a>,
+    pub compiler_identity: crate::build_runtime::ContentId,
     pub target: &'a str,
     pub sysroot: Option<&'a Path>,
     pub crate_name: &'a str,
@@ -71,8 +72,21 @@ impl<T: CommandCreatorSync> TargetQuery<'_, T> {
     }
 
     async fn builtin_targets(&self) -> Result<BTreeSet<String>> {
-        let output = self.print(&["--print", "target-list"]).await?;
-        let targets = output.lines().map(str::to_owned).collect::<BTreeSet<_>>();
+        // Built-in target membership is a property of the installed
+        // compiler, not the crate, sysroot override or custom target path.
+        let output = self
+            .query
+            .target_fact(
+                self.creator,
+                &["--print".into(), "target-list".into()],
+                None,
+                Some(self.compiler_identity),
+            )
+            .await?;
+        let targets = String::from_utf8(output.stdout)?
+            .lines()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
         anyhow::ensure!(!targets.is_empty(), "rustc reported no built-in targets");
         Ok(targets)
     }
@@ -219,6 +233,7 @@ mod tests {
                     environment: &[],
                     pool: runtime.handle(),
                 },
+                compiler_identity: crate::build_runtime::ContentId::of(b"test compiler"),
                 target: "custom",
                 sysroot: None,
                 crate_name: "test",

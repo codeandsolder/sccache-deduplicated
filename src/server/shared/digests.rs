@@ -9,7 +9,7 @@ use super::{
 use crate::build_runtime::descriptor_wire::{self, Mode};
 use crate::build_runtime::{
     BlobRef, ContentId, DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, FileVersion,
-    MAX_DESCRIPTOR_BATCH, SourceDigestCache,
+    MAX_DESCRIPTOR_BATCH, MetadataClock, SourceDigestCache,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -43,6 +43,7 @@ impl CatalogVersion {
 }
 
 struct CatalogSnapshot {
+    clock: MetadataClock,
     versions: Vec<CatalogVersion>,
     cache: Arc<SourceDigestCache>,
 }
@@ -75,6 +76,7 @@ impl Catalogs {
             .current
             .lock()
             .map_err(|_| anyhow::anyhow!("catalog snapshot lock poisoned"))?;
+        let clock = MetadataClock::capture();
         let (versions, files): (Vec<_>, Vec<_>) = self
             .paths
             .iter()
@@ -94,16 +96,21 @@ impl Catalogs {
         // metadata memo, even if a later observation would make it mature.
         let reusable = versions.iter().all(|version| version.inode.is_mature());
         if reusable
+            && let Some(clock) = clock
             && let Some(snapshot) = current.as_ref()
+            && clock.accepts(snapshot.clock)
             && snapshot.versions == versions
         {
             return Ok(Arc::clone(&snapshot.cache));
         }
         let cache = Arc::new(SourceDigestCache::default().with_catalog_files(files));
-        *current = reusable.then(|| CatalogSnapshot {
-            versions,
-            cache: Arc::clone(&cache),
-        });
+        *current = clock
+            .filter(|clock| reusable && clock.is_current())
+            .map(|clock| CatalogSnapshot {
+                clock,
+                versions,
+                cache: Arc::clone(&cache),
+            });
         drop(current);
         Ok(cache)
     }
@@ -411,7 +418,7 @@ pub(super) fn serve(
                     lease.complete(update)
                 } else if let Some(lease) = artifacts.remove(&ticket) {
                     ensure!(
-                        !matches!(update, Update::Publish(_)),
+                        !matches!(update, Update::Publish(_) | Update::PublishImmutable(_)),
                         "inline publication for artifact ticket"
                     );
                     lease.complete(update)

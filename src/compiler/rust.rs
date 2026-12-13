@@ -887,7 +887,7 @@ where
     Ok(outstr.lines().map(std::borrow::ToOwned::to_owned).collect())
 }
 
-const STATIC_ARCHIVE_PROBE_SUFFIX: &str = "-sccache_native_archive_probe";
+const STATIC_ARCHIVE_PROBE_NAME: &str = "sccache_native_archive_probe";
 
 #[derive(Debug)]
 struct StaticArchiveNaming {
@@ -975,6 +975,7 @@ impl ParsedArguments {
         cwd: &Path,
         env: &[(OsString, OsString)],
         requests: &[ArchiveRequest],
+        builtin_identity: Option<ContentId>,
     ) -> Result<Vec<Option<SelectedArchive>>> {
         if requests.is_empty() {
             return Ok(Vec::new());
@@ -985,34 +986,26 @@ impl ParsedArguments {
             "--print".into(),
             "target-libdir".into(),
             "--crate-name".into(),
-            self.crate_name.clone().into(),
-            format!("-Cextra-filename={STATIC_ARCHIVE_PROBE_SUFFIX}").into(),
+            STATIC_ARCHIVE_PROBE_NAME.into(),
             "--crate-type".into(),
             "staticlib".into(),
             "-".into(),
         ];
-        arguments.extend(
-            self.arguments
-                .iter()
-                .filter(|argument| match argument.get_data() {
-                    Some(Target(_) | Sysroot(_)) => true,
-                    Some(Unstable(ArgAssignment { key: opt, .. })) => {
-                        option_is(opt, "unstable-options")
-                    }
-                    _ => false,
-                })
-                .flat_map(|argument| argument.iter_os_strings()),
-        );
+        arguments.extend(target_fact_arguments(&self.arguments, cwd));
+        if self.arguments.iter().any(|argument| {
+            matches!(argument.get_data(), Some(Unstable(ArgAssignment { key: opt, .. })) if option_is(opt, "unstable-options"))
+        }) {
+            arguments.push("-Zunstable-options".into());
+        }
         let output = CompilerQuery {
             executable,
             cwd,
             environment: env,
             pool: &tokio::runtime::Handle::current(),
         }
-        .run_rust(creator, &arguments, Some(&[]), Reuse::Verified)
+        .target_fact(creator, &arguments, Some(&[]), builtin_identity)
         .await?;
-        let probe_name = format!("{}{STATIC_ARCHIVE_PROBE_SUFFIX}", self.crate_name);
-        let naming = StaticArchiveNaming::parse(&output.stdout, &probe_name)?;
+        let naming = StaticArchiveNaming::parse(&output.stdout, STATIC_ARCHIVE_PROBE_NAME)?;
         Ok(requests
             .iter()
             .map(|request| {
@@ -1340,7 +1333,7 @@ fn native_unstable_permission<'a>(
 }
 
 /// The same ordered compiler closure already used by the compilation key.
-fn cpu_query_identity(digests: &[ContentId]) -> ContentId {
+fn compiler_query_identity(digests: &[ContentId]) -> ContentId {
     let mut hash = blake3::Hasher::new_derive_key("sccache rust CPU query compiler v1");
     for digest in digests {
         hash.update(digest.as_bytes());
@@ -1370,6 +1363,50 @@ fn cpu_query_environment(env: &[(OsString, OsString)]) -> Vec<(OsString, OsStrin
         })
         .cloned()
         .collect()
+}
+
+/// Target facts use only the last effective target and sysroot, with path
+/// operands anchored before a query can be reused across directories.
+fn target_fact_arguments(arguments: &[Argument<ArgData>], cwd: &Path) -> Vec<OsString> {
+    let target = arguments.iter().rev().find_map(|arg| match arg.get_data() {
+        Some(Target(ArgTarget::Name(target))) => Some(OsString::from(target)),
+        Some(Target(ArgTarget::Path(path))) => Some(cwd.join(path).into_os_string()),
+        _ => None,
+    });
+    let sysroot = arguments.iter().rev().find_map(|arg| match arg.get_data() {
+        Some(Sysroot(path)) => Some(cwd.join(path).into_os_string()),
+        _ => None,
+    });
+    [("--target", target), ("--sysroot", sysroot)]
+        .into_iter()
+        .filter_map(|(flag, value)| Some([OsString::from(flag), value?]))
+        .flatten()
+        .collect()
+}
+
+/// Target facts do not observe Cargo metadata, caller source or arbitrary
+/// project-defined environment. Preserve the loader and custom-target context.
+fn synthetic_query_environment(
+    env: &[(OsString, OsString)],
+    custom: bool,
+) -> Vec<(OsString, OsString)> {
+    let mut result = env
+        .iter()
+        .filter(|(name, _)| {
+            name.starts_with("LD_")
+                || matches!(
+                    name.to_str(),
+                    Some(
+                        "PATH" | "DYLD_LIBRARY_PATH" | "DYLD_FALLBACK_LIBRARY_PATH" | "CLIPPY_ARGS"
+                    )
+                )
+                || (custom && name == "RUST_TARGET_PATH")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    // This is private compiler introspection, not the caller's compilation.
+    result.push(("RUSTC_BOOTSTRAP".into(), "1".into()));
+    result
 }
 
 /// Internal compiler introspection may use unstable print-only options.
@@ -2183,6 +2220,28 @@ impl CompilerQuery<'_> {
         let prepared = super::rust_response::prepare(self.executable, arguments)?;
         trace!("rustc query: {:?}", prepared.args);
         self.run_checked(creator, prepared, stdin.map(<[u8]>::to_vec), reuse)
+            .await
+    }
+
+    pub(super) async fn target_fact<T: CommandCreatorSync>(
+        &self,
+        creator: &T,
+        arguments: &[OsString],
+        stdin: Option<&[u8]>,
+        builtin_identity: Option<ContentId>,
+    ) -> Result<process::Output> {
+        let environment = synthetic_query_environment(self.environment, builtin_identity.is_none());
+        let query = CompilerQuery {
+            environment: &environment,
+            ..*self
+        };
+        query
+            .run_rust(
+                creator,
+                arguments,
+                stdin,
+                builtin_identity.map_or(Reuse::Verified, Reuse::Immutable),
+            )
             .await
     }
 
@@ -3703,6 +3762,7 @@ where
                 });
         let target = compilation_target(&effective_arguments, &self.host, &cwd)?;
         crate::server::activity::compiler_details(&self.version, &self.host, &target);
+        let compiler_identity = compiler_query_identity(&compiler_shlibs_digests);
         let named_target = if explicit_target.is_none() && target != self.host {
             let unstable_options = effective_arguments.iter().any(|arg| {
                 matches!(arg.get_data(), Some(Unstable(ArgAssignment { key: opt, .. })) if opt == "unstable-options")
@@ -3715,6 +3775,7 @@ where
                     environment: &env_vars,
                     pool,
                 },
+                compiler_identity,
                 target: &target,
                 sysroot: explicit_sysroot.as_deref(),
                 crate_name: &self.parsed_args.crate_name,
@@ -3775,7 +3836,7 @@ where
 
         // Synthetic CPU queries do not compile caller source or execute its
         // macros. Cargo package metadata and orchestration are not inputs.
-        let cpu_identity = cpu_query_identity(&compiler_shlibs_digests);
+        let cpu_identity = compiler_identity;
         let cpu_environment = cpu_query_environment(&env_vars);
         let cpu_queries = CompilerQuery {
             executable: &self.executable,
@@ -3911,6 +3972,7 @@ where
                         environment: &query_env,
                         pool,
                     },
+                    (target_spec.is_none()).then_some(compiler_identity),
                 )
                 .await?;
                 self.parsed_args.crate_types = types.archives();
@@ -4564,6 +4626,7 @@ where
                 &cwd,
                 &env_vars,
                 &archive_requests,
+                (target_spec.is_none()).then_some(compiler_identity),
             )
             .await?;
         let archive_inputs = selected_staticlibs
@@ -7644,7 +7707,7 @@ mod test {
             environment: &environment,
             pool: &pool,
         };
-        let identity = cpu_query_identity(&[ContentId::of(b"installed compiler fixture")]);
+        let identity = compiler_query_identity(&[ContentId::of(b"installed compiler fixture")]);
         let other_directory = tempfile::tempdir()?;
         let other_query = CompilerQuery {
             cwd: other_directory.path(),
@@ -7673,7 +7736,8 @@ mod test {
                     features
                 );
                 assert_eq!(memo.hits() - hits, 2, "native CPU probes executed again");
-                let changed_identity = cpu_query_identity(&[ContentId::of(b"another compiler")]);
+                let changed_identity =
+                    compiler_query_identity(&[ContentId::of(b"another compiler")]);
                 assert_eq!(
                     other_query
                         .profile(creator, Some("native"), changed_identity)
@@ -7685,6 +7749,117 @@ mod test {
                     2,
                     "changed compiler identity reused old result"
                 );
+                Ok(())
+            })
+            .await
+    }
+
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test]
+    #[ignore = "requires installed rustc and Linux ptrace"]
+    async fn target_facts_reuse_across_crates_and_workspaces() -> Result<()> {
+        let rustc = process::Command::new("rustup")
+            .args(["which", "rustc"])
+            .output()?;
+        assert!(rustc.status.success());
+        let rustc = PathBuf::from(std::str::from_utf8(&rustc.stdout)?.trim());
+        let creator = new_creator();
+        let pool = tokio::runtime::Handle::current();
+        let memo = Arc::new(super::super::probe_memo::ProbeMemo::default());
+        let admission =
+            super::super::preparation::Admission::default().with_probes(Arc::clone(&memo));
+        let identity = ContentId::of(b"installed compiler fixture");
+        let target = "x86_64-unknown-linux-gnu";
+        admission
+            .scope(async {
+                for (name, opt) in [("first", "0"), ("second", "3")] {
+                    let root = tempfile::tempdir()?;
+                    let cwd = root.path();
+                    // Built-in targets take precedence over a same-named local spec.
+                    fs::write(cwd.join(format!("{target}.json")), b"not a target spec")?;
+                    let archive = cwd.join("libprobe.a");
+                    fs::write(&archive, b"archive")?;
+                    let env = [("CARGO_PKG_NAME".into(), name.into())];
+                    let query = || CompilerQuery {
+                        executable: &rustc,
+                        cwd,
+                        environment: &env,
+                        pool: &pool,
+                    };
+                    let parsed = parse_arguments(
+                        &[
+                            "--crate-name",
+                            name,
+                            "--crate-type",
+                            "staticlib",
+                            "--target",
+                            target,
+                            "-C",
+                            &format!("opt-level={opt}"),
+                            "--emit=link",
+                            "--out-dir",
+                            "out",
+                            "-L",
+                            "native=.",
+                            "-l",
+                            "static=probe",
+                            "lib.rs",
+                        ]
+                        .map(OsString::from),
+                        cwd,
+                        NativeLinkPolicy::Split,
+                    );
+                    let CompilerArguments::Ok(parsed) = parsed else {
+                        anyhow::bail!("fixture compilation was not parsed");
+                    };
+                    assert!(
+                        super::super::rust_target::TargetQuery {
+                            creator: &creator,
+                            query: query(),
+                            compiler_identity: identity,
+                            target,
+                            sysroot: None,
+                            crate_name: name,
+                            unstable_options: false,
+                        }
+                        .discover()
+                        .await?
+                        .is_none()
+                    );
+                    let types = crate_types::discover(
+                        &parsed.arguments,
+                        None,
+                        &creator,
+                        &query(),
+                        Some(identity),
+                    )
+                    .await?;
+                    assert!(types.archives().staticlib);
+                    let selected = parsed
+                        .selected_staticlibs(
+                            &creator,
+                            &rustc,
+                            cwd,
+                            &env,
+                            &parsed.archive_requests(Vec::new()),
+                            Some(identity),
+                        )
+                        .await?;
+                    assert_eq!(
+                        selected
+                            .first()
+                            .and_then(Option::as_ref)
+                            .map(|archive| archive.path.canonicalize())
+                            .transpose()?,
+                        Some(archive.canonicalize()?)
+                    );
+                    assert_eq!(memo.hits(), if name == "first" { 0 } else { 3 });
+                }
                 Ok(())
             })
             .await
@@ -8843,8 +9018,8 @@ LLVM version: 15.0.2
             fs::write(root.join(file), b"archive")?;
         }
         let naming = StaticArchiveNaming::parse(
-            format!("foo{STATIC_ARCHIVE_PROBE_SUFFIX}.lib\ntarget\n").as_bytes(),
-            &format!("foo{STATIC_ARCHIVE_PROBE_SUFFIX}"),
+            format!("{STATIC_ARCHIVE_PROBE_NAME}.lib\ntarget\n").as_bytes(),
+            STATIC_ARCHIVE_PROBE_NAME,
         )?;
         let request = ArchiveRequest {
             name: "probe".into(),
@@ -10426,10 +10601,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             mock_file_names(
                 &creator,
                 &[
-                    &format!(
-                        "lib{}{STATIC_ARCHIVE_PROBE_SUFFIX}.a",
-                        hasher.parsed_args.crate_name
-                    ),
+                    &format!("lib{STATIC_ARCHIVE_PROBE_NAME}.a"),
                     "/toolchain/lib",
                 ],
             );

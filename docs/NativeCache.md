@@ -2445,9 +2445,7 @@ mounts, explicit output and scratch directories, and stdin remain separate
 action inputs. The base selection path is not a cache input: the actual
 immutable tree is. The caller does not capture or hash its installed files.
 The mount must have been provisioned and admitted by the managed daemon.
-This is also the foundation for using the same fixed environment in
-automatic compiler actions; ordinary compiler preparation still performs
-its existing toolchain selection until that path is migrated.
+Automatic compiler actions also use the selected fixed environment.
 
 Payload projection uses the already verified file blobs and preserves
 hardlinks; it does not execute package installation scripts. Driver
