@@ -14,9 +14,10 @@ output=$3
     exit 64
 }
 here=$(dirname -- "$(realpath -- "$0")")
-# The installed sysroot is the complete, selected toolchain layer. Do not
-# install components into it while building the image.
-sysroot=$(rustup run "$toolchain" rustc --print sysroot)
+# Rustup acquires the exact selected channel if it is not installed yet.
+# The path follows Rustup's installation layout; no rustc probe is needed.
+rustup toolchain install "$toolchain" --profile minimal --no-self-update >&2
+sysroot=${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$toolchain
 [[ -d $sysroot/bin && -d $sysroot/lib ]] || exit 65
 docker build --pull=false --provenance=false --sbom=false \
     -t "$base" -f "$here/Dockerfile.base" "$here"

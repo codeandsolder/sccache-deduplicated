@@ -94,10 +94,33 @@ head -c 65537 > "$scratch/manifest"
 [[ $(wc -c < "$scratch/manifest") -le 65536 ]] || fail 'Runtime package manifest exceeds 64 KiB'
 "$profile" canonical "$scratch/manifest" > "$scratch/request"
 key=$("$profile" key "$scratch/request")
-[[ $key =~ ^[0-9a-f]{64}$ ]] || fail 'Expected a nonempty profile request'
+[[ -z $key || $key =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid profile request'
 request=$scratch/request
 
+ensure_base() (
+    local directory lockfd actual
+    directory=$catalog/${base#sha256:}
+    mkdir -p -- "$directory/.locks"
+    exec {lockfd}>"$directory/.locks/base"
+    flock -x "$lockfd"
+    if ! docker image inspect "$base" >/dev/null 2>&1; then
+        [[ $authority == ssh ]] || fail 'Selected authoritative runtime image is missing'
+        local -a remote=(ssh -F "$site/runtime-profile-ssh.conf" -T sccache-runtime-authority)
+        "${remote[@]}" export "$base" < /dev/null | zstd -d -q | docker image load >&2
+        docker image tag "$base" "local/sccache-runtime-base:sha256-${base#sha256:}"
+    fi
+    : > "$scratch/empty"
+    actual=$("$profile" verify "$base" "$scratch/empty")
+    [[ $actual == "$base|" ]] || fail 'Configured runtime base is not a base image'
+    printf '%s\n' "$base"
+)
+
+
 resolve() {
+    if [[ -z $key ]]; then
+        ensure_base
+        return
+    fi
     if [[ $authority == local ]]; then
         local result image
         result=$("$profile" provision "$base" "$catalog" "$request")
@@ -137,7 +160,11 @@ resolve() {
 }
 
 if [[ $operation == export ]]; then
-    image=$("$profile" select "$base" "$request" "$catalog")
+    if [[ -z $key ]]; then
+        image=$(ensure_base)
+    else
+        image=$("$profile" select "$base" "$request" "$catalog")
+    fi
     docker image save "$image" | zstd -q -T2 -3
 elif [[ $mode == socket ]]; then
     # Complete validation, provisioning and catalog registration independently

@@ -226,8 +226,15 @@ ensure_image() (
     valid_image "$base"
     if [[ -e $manifest || -L $manifest ]]; then request=$(normalize "$manifest"); fi
     if [[ -z $request ]]; then
-        actual=$(inspect_runtime_image "$base")
-        printf '%s|%s\n' "$base" "${actual%%|*}"
+        if ! metadata=$(read_image_metadata "$base" 2>/dev/null); then
+            [[ -S $socket ]] || fail "Runtime profile broker is unavailable: $socket"
+            reply=$(printf '%s\n' "$base" | socat -t 3600 - "UNIX-CONNECT:$socket")
+            [[ $reply == "$base" ]] || fail "Runtime base provisioning failed: $reply"
+            metadata=$(read_image_metadata "$base")
+        fi
+        actual=$(validate_image_metadata "$base" "$metadata")
+        [[ -z ${actual%%|*} ]] || fail 'Configured runtime base is a derived profile'
+        printf '%s|\n' "$base"
         return
     fi
     key=$(request_key "$request")

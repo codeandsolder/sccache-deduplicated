@@ -1,12 +1,20 @@
-# Build once; select and distribute the resulting content ID, never a floating tag.
+# Build once from a signed archive snapshot and distribute the resulting content ID.
 ARG BASE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 FROM ${BASE}
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends \
-    ca-certificates build-essential clang lld cmake ninja-build pkg-config git \
-    bubblewrap fuse3 rustup strace \
- && mkdir -p /usr/share/sccache-runtime \
+# Use the bootstrap archive keyring and signed snapshot metadata from the
+# first package resolution; no floating package source is involved.
+RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*
+COPY stable.sources /etc/apt/sources.list.d/sccache-stable.sources
+COPY stable.preferences /etc/apt/preferences.d/sccache-stable
+COPY stable-packages.txt /usr/share/sccache-runtime/stable-packages.txt
+RUN apt-get update -o APT::Update::Error-Mode=any \
+ && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends dist-upgrade \
+ && sed '/^#/d; /^$/d' /usr/share/sccache-runtime/stable-packages.txt | xargs env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+ && test "$(dpkg-query -W -f='${Version}' gcc-16)" = 16.2.0-8 \
+ && test "$(dpkg-query -W -f='${Version}' libc6)" = 2.44-4 \
+ && test "$(dpkg-query -W -f='${Version}' binutils)" = 2.47-6 \
+ && case "$(dpkg-query -W -f='${Version}' clang-23)" in 1:23.1.7-1*) true;; *) false;; esac \
  && dpkg-query -W -f='${binary:Package}=${Version}\n' | sort > /usr/share/sccache-runtime/packages.txt \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 

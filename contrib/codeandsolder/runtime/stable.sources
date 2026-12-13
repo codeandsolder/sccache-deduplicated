@@ -1,0 +1,15 @@
+# Immutable upstream binary package inputs for the 2026-12-13 generation.
+# Archive snapshots are historic signed Release files, not live suites.
+Types: deb
+URIs: http://snapshot.debian.org/archive/debian/20261213T120000Z/
+Suites: sid experimental
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+Check-Valid-Until: no
+
+Types: deb
+URIs: http://snapshot.debian.org/archive/debian/20261015T000000Z/
+Suites: sid
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+Check-Valid-Until: no
