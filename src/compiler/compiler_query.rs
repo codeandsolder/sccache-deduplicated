@@ -127,6 +127,23 @@ pub(super) fn run_sync(
         .env_clear()
         .envs(environment)
         .args(arguments);
+    #[cfg(not(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let _ = reuse;
+    capture_bounded(command, cwd, stdin.as_deref())
+}
+
+/// Bounded capture for an explicitly constructed command which needs no
+/// reusable filesystem witness. Keep the traced ABI's descendant ownership,
+/// and use direct capture on other Linux ABIs.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn capture_bounded(
+    command: Command,
+    cwd: &Path,
+    stdin: Option<&[u8]>,
+) -> Result<Output> {
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -142,7 +159,7 @@ pub(super) fn run_sync(
         capture(
             command,
             private.as_ref().map_or(cwd, tempfile::TempDir::path),
-            stdin.as_deref(),
+            stdin,
         )
     }
     #[cfg(not(all(
@@ -150,9 +167,9 @@ pub(super) fn run_sync(
         any(target_arch = "x86_64", target_arch = "aarch64")
     )))]
     {
-        let _ = reuse;
+        let _ = cwd;
         super::preparation::with_discovery_control(|control| {
-            crate::build_runtime::capture_command(command, stdin.as_deref(), control)
+            crate::build_runtime::capture_command(command, stdin, control)
         })
     }
 }

@@ -475,7 +475,7 @@ fn verify_gcc_frontend_state(
                 .current_dir(cwd)
                 .env_clear()
                 .envs(environment.iter().cloned());
-            let output = sccache_build::process_spawn::output(command)?;
+            let output = super::compiler_query::capture_bounded(command, cwd, None)?;
             ensure!(
                 output.status.success() && !output.stdout.is_empty(),
                 "GCC effective target query failed: {}",
@@ -712,19 +712,19 @@ pub(super) fn lower_direct_native_target(
         return Ok(parsed.original);
     }
     let dry_run = |args: &[OsString]| {
-        let mut command = crate::compiler::process_command(executable);
-        command
-            .arg("-###")
-            .args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(environment.iter().cloned());
-        sccache_build::process_spawn::output(command)
+        let arguments = std::iter::once(OsString::from("-###"))
+            .chain(args.iter().cloned())
+            .collect();
+        super::compiler_query::run_sync(
+            executable,
+            cwd,
+            environment.iter().cloned(),
+            arguments,
+            None,
+            super::compiler_query::Reuse::CaptureOnly,
+        )
     };
-    let output = dry_run(&parsed.original)?;
-    if !output.status.success() {
-        return Err(ProcessError(output).into());
-    }
+    let output = crate::util::successful_output(dry_run(&parsed.original)?)?;
     let transcript = String::from_utf8_lossy(&output.stderr);
     let expected = direct_native_target_flags(&transcript, kind, &parsed.native)?;
     let expected_flags = expected.driver_flags()?;
@@ -785,6 +785,49 @@ pub(super) fn lower_direct_native_target(
         })?;
     }
     Ok(lowered)
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+#[ignore = "requires Linux ptrace and seccomp support"]
+async fn direct_native_target_queries_respect_admitted_output_limit() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = tempfile::tempdir()?;
+    let compiler = directory.path().join("compiler");
+    fs::write(&compiler, "#!/bin/sh\nprintf 12345678901234567 >&2\n")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700))?;
+    let policy = crate::protocol::NativeNamespacePolicy {
+        platform: crate::build_runtime::ContentId::of(b"direct-target-query"),
+        build_timeout_secs: 5,
+        renewal_interval_secs: 1,
+        max_metadata_bytes: 4096,
+        max_result_bytes: 16,
+    };
+    let admission = super::preparation::Admission::new(None, &policy);
+    let pool = tokio::runtime::Handle::current();
+    let error = admission
+        .scope(super::preparation::blocking(&pool, move || {
+            lower_direct_native_target(
+                &compiler,
+                ["-S", "-march=native", "source.c"]
+                    .map(OsString::from)
+                    .to_vec(),
+                directory.path(),
+                &[],
+                CCompilerKind::Gcc,
+            )
+        }))
+        .await?
+        .err()
+        .context("direct target query exceeded output budget")?;
+    assert!(format!("{error:#}").contains("output"), "{error:#}");
+    Ok(())
 }
 
 #[cfg(all(test, feature = "dist-client", target_os = "linux"))]
@@ -1054,18 +1097,31 @@ where
     // Probe once using the entire ordered target-relevant driver argument
     // sequence, including any named CPU and feature masks interleaved with
     // native. The observed cc1 target state is the authoritative expansion.
-    let mut cmd = creator.clone().new_command_sync(executable);
-    cmd.arg("-###")
-        .arg("-E")
-        .arg("-x")
-        .arg(native_probe_language(parsed_args.language))
-        .arg("-")
-        .args(&parsed_args.common_args)
-        .args(&parsed_args.arch_args)
-        .env_clear()
-        .envs(env_vars.to_vec())
-        .current_dir(cwd);
-    let output = run_input_output(cmd, Some(Vec::new())).await?;
+    let arguments = [
+        "-###",
+        "-E",
+        "-x",
+        native_probe_language(parsed_args.language),
+        "-",
+    ]
+    .map(OsString::from)
+    .into_iter()
+    .chain(parsed_args.common_args.iter().cloned())
+    .chain(parsed_args.arch_args.iter().cloned())
+    .collect::<Vec<_>>();
+    let output = super::compiler_query::CompilerQuery {
+        executable,
+        cwd,
+        environment: env_vars,
+        pool: &tokio::runtime::Handle::current(),
+    }
+    .run_checked(
+        creator,
+        arguments,
+        Some(Vec::new()),
+        super::compiler_query::Reuse::CaptureOnly,
+    )
+    .await?;
     let mut driver_line = None;
     for record in super::driver_transcript::records(&output.stderr) {
         let record = record?;
