@@ -336,6 +336,32 @@ unsafe fn run(command: Command) -> Result<i32> {
             local_paths,
             output,
         } => attest_installation(&root, &manifests, recipe, &local_paths, &output),
+        management @ (Command::NativeAudit { .. }
+        | Command::ClusterInit { .. }
+        | Command::ClusterId { .. }
+        | Command::EnrollmentDirectory(_)
+        | Command::ClusterMigrateRegistry { .. }
+        | Command::ClusterRevoke { .. }
+        | Command::ClusterStatus { .. }
+        | Command::MigrateConfig { .. }
+        | Command::Auth(_)) => run_management(management),
+        // SAFETY: this is executable startup; activation owns the preserved
+        // inherited descriptors, and no runtime exists yet.
+        Command::Scheduler(config, fds) => unsafe {
+            start_scheduler(*config, inherited_listeners(&fds)?)
+        },
+        // SAFETY: the startup contract transfers exclusive listener ownership.
+        Command::Server(config, fds) => unsafe {
+            start_activated_worker(*config, inherited_listeners(&fds)?)
+        },
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        // SAFETY: fresh executable startup transfers the inherited descriptors.
+        Command::Node(command) => unsafe { node::run(command) },
+    }
+}
+
+fn run_management(command: Command) -> Result<i32> {
+    match command {
         Command::NativeAudit {
             index,
             schema,
@@ -360,18 +386,7 @@ unsafe fn run(command: Command) -> Result<i32> {
         } => cluster_status(&client_config, maintenance),
         Command::MigrateConfig { config, role } => migrate_config(&config, role),
         Command::Auth(auth) => run_auth(auth),
-        // SAFETY: this is executable startup; activation owns the preserved
-        // inherited descriptors, and no runtime exists yet.
-        Command::Scheduler(config, fds) => unsafe {
-            start_scheduler(*config, inherited_listeners(&fds)?)
-        },
-        // SAFETY: the startup contract transfers exclusive listener ownership.
-        Command::Server(config, fds) => unsafe {
-            start_activated_worker(*config, inherited_listeners(&fds)?)
-        },
-        #[cfg(all(target_os = "linux", feature = "dist-client"))]
-        // SAFETY: fresh executable startup transfers the inherited descriptors.
-        Command::Node(command) => unsafe { node::run(command) },
+        _ => anyhow::bail!("not a management command"),
     }
 }
 
