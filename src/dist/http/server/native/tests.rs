@@ -101,6 +101,7 @@ struct TestEndpoint {
     maintenance: Arc<MaintenanceGate>,
     maintenance_marker: std::path::PathBuf,
     prefetch_requests: Arc<std::sync::atomic::AtomicUsize>,
+    tree_open_fault: Arc<std::sync::atomic::AtomicUsize>,
 }
 fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient> {
     let peer = match token {
@@ -451,6 +452,7 @@ struct FixtureWorkerState {
     pause_schedule: Arc<FixturePause>,
     pause_owner: Arc<OwnerPause>,
     prefetch_requests: Arc<std::sync::atomic::AtomicUsize>,
+    tree_open_fault: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
@@ -579,6 +581,7 @@ fn fixture_worker_state(
             pause_schedule: Arc::default(),
             pause_owner,
             prefetch_requests: Arc::default(),
+            tree_open_fault: Arc::default(),
         },
         sessions,
     ))
@@ -751,6 +754,7 @@ fn with_native_service_timeout(
             maintenance: Arc::clone(&maintenance),
             maintenance_marker,
             prefetch_requests: worker_state.prefetch_requests,
+            tree_open_fault: worker_state.tree_open_fault,
         };
         let outcome = operation(&endpoint, &sessions, &network, &observations);
         drop(endpoint);
@@ -850,6 +854,7 @@ fn fixture_native_router(
     let observe_result = fixture_result_observer(observations);
     let source_plan = fixture_source_plan(sources, worker_state);
     let prefetch_requests = Arc::clone(&worker_state.prefetch_requests);
+    let tree_open_fault = Arc::clone(&worker_state.tree_open_fault);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
         worker_name: Arc::new(move |peer| (peer == worker).then(|| "fixture-worker".into())),
@@ -862,7 +867,12 @@ fn fixture_native_router(
             if operation == "input_prefetch" {
                 prefetch_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            respond(
+            let fault = if operation == "tree_open" {
+                tree_open_fault.swap(0, std::sync::atomic::Ordering::AcqRel)
+            } else {
+                0
+            };
+            let response = respond(
                 request,
                 role,
                 operation,
@@ -871,8 +881,15 @@ fn fixture_native_router(
                     source_plan: source_plan.as_ref(),
                     observe_result: observe_result.as_ref(),
                 },
-                1024 * 1024,
-            )
+                // The ticket fits, but its nonempty manifest cannot be encoded.
+                if fault == 2 { 32 } else { 1024 * 1024 },
+            );
+            if fault == 1 && response.status().is_success() {
+                // Lose the response after the real scheduler has opened it.
+                StatusCode::GATEWAY_TIMEOUT.into_response()
+            } else {
+                response
+            }
         },
         move |request| {
             let reject = reject_schedule.load(std::sync::atomic::Ordering::Acquire);
@@ -4179,6 +4196,71 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         assert_eq!(client.wait_input_for_test(ticket)?, InputPoll::Complete);
         worker.fail(ticket)?;
         client.close(ticket)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn tree_open_replays_lost_reply_and_retires_failed_encoding() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    with_native_service(|endpoint, sessions, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let blob = BlobRef {
+            id: ContentId::of(b"input"),
+            size: 5,
+        };
+        let unused = BlobRef {
+            id: ContentId::of(b"unused"),
+            size: 6,
+        };
+        let (ticket, id, spec) = admit_lazy_input_fixture(&client, blob, unused)?;
+        assert!(matches!(
+            client.schedule(ticket, spec)?,
+            ScheduleReply::Assigned(_)
+        ));
+        endpoint.tree_open_fault.store(1, Ordering::Release);
+        let read = worker.open_tree(ticket, id)?;
+        assert_eq!(read.manifest.id()?, id);
+        assert_eq!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("busy telemetry")?
+                .tree,
+            1
+        );
+        worker.close_tree_delivery(read.ticket)?;
+        endpoint.tree_open_fault.store(2, Ordering::Release);
+        assert!(worker.open_tree(ticket, id).is_err());
+        assert_eq!(endpoint.tree_open_fault.load(Ordering::Acquire), 0);
+        // Guard cleanup uses the same authenticated mesh as real workers.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if sessions
+                .telemetry()?
+                .tickets
+                .is_some_and(|tickets| tickets.tree == 0 && tickets.busy == 0)
+            {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "failed encoding left a live tree reservation"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let read = worker.open_tree(ticket, id)?;
+        assert_eq!(read.manifest.id()?, id);
+        client.close(ticket)?;
+        assert!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("busy telemetry")?
+                .tree
+                == 0
+        );
         Ok(())
     })
 }
