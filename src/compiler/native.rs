@@ -1004,7 +1004,10 @@ impl NativeCompilerClient {
         resolved: &Arc<std::sync::Mutex<Option<CompilerPlan>>>,
     ) -> Option<crate::dist::native::OriginDependencyResolver> {
         plan.spec.discovers_dependencies().then(|| {
-            let initial = plan.clone();
+            let mut initial = plan.clone();
+            initial.runtime_closure_audit = runtime_dependencies::ClosureAudit::for_request(
+                initial.spec.runtime_dependencies,
+            );
             let mut current = initial.clone();
             let mut attempt_root = initial.spec.root.id;
             let mut attempt_outputs = initial.live_companions.clone();
@@ -1255,6 +1258,7 @@ fn verified_action_key(
             crate::server::activity::observe_action_fingerprint(&fingerprint, verified_key);
         }
         record_native_argument_evidence(plan, verified_key);
+        plan.runtime_closure_audit.emit(&request, plan.spec.runtime_dependencies, verified_key);
         let key = verified_key;
         debug!(
             "Verified native action {key:?}: result={:?}; command={:?}; scratch={:?}; outputs={:?}; root={:?}",
@@ -1728,6 +1732,7 @@ struct CompilerPlan {
     runtime_coordinates: Vec<dist::PathLayout>,
     runtime_link_required: BTreeSet<TreePath>,
     runtime_link_contexts: Vec<ContentId>,
+    runtime_closure_audit: runtime_dependencies::ClosureAudit,
     live_companions: crate::build_runtime::wire::LinkOutputs,
     seen_live_companions: crate::build_runtime::wire::LinkOutputs,
     retained_runtime: Option<Box<runtime_dependencies::RetainedRuntimeProof>>,
@@ -2897,6 +2902,10 @@ impl CompilerPlan {
         Ok(changed)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "construct and validate the complete compiler plan in one preparation transaction"
+    )]
     fn prepare(
         command: crate::compiler::NativeCommand,
         cwd: &Path,
@@ -2986,6 +2995,7 @@ impl CompilerPlan {
             runtime_coordinates: vec![source_coordinates, toolchain.coordinates],
             runtime_link_required: BTreeSet::new(),
             runtime_link_contexts: Vec::new(),
+            runtime_closure_audit: runtime_dependencies::ClosureAudit::default(),
             live_companions: BTreeMap::new(),
             seen_live_companions: BTreeMap::new(),
             retained_runtime: None,

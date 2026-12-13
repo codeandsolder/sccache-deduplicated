@@ -19,14 +19,22 @@ pub(super) fn bounded_role(
     role: &str,
     records: BTreeMap<String, ContentId>,
 ) -> Vec<(String, ContentId)> {
-    if records.len() <= MAX_PER_ROLE {
+    bounded_role_with_limit(role, records, MAX_PER_ROLE)
+}
+
+pub(super) fn bounded_role_with_limit(
+    role: &str,
+    records: BTreeMap<String, ContentId>,
+    limit: usize,
+) -> Vec<(String, ContentId)> {
+    if records.len() <= limit {
         return records.into_iter().collect();
     }
     // A deterministic partition, not a truncated sample: every selected
-    // input contributes even when there are more than 128 distinct names.
-    let mut buckets = BTreeMap::<u8, CompilerKeyHasher>::new();
+    // input contributes even when the role exceeds its field budget.
+    let mut buckets = BTreeMap::<usize, CompilerKeyHasher>::new();
     for (name, digest) in records {
-        let bucket = blake3::hash(name.as_bytes()).as_bytes()[0] % 128;
+        let bucket = usize::from(blake3::hash(name.as_bytes()).as_bytes()[0]) % limit;
         let target = buckets.entry(bucket).or_default();
         target.delimiter(name.as_bytes());
         target.delimiter(digest.as_bytes());

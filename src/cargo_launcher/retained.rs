@@ -130,16 +130,6 @@ impl Retention {
     }
 }
 
-/// Install the current scope as an invocation-only CLI selection. Raw
-/// recursive Cargo inherits a distinct workspace-partitioned tree, so it
-/// cannot mutate or lock the caller's current fingerprint state.
-fn install_scope(args: &mut Vec<OsString>, end: usize, root: &Path) -> Result<PathBuf> {
-    let current = root.join(WORKSPACE);
-    let config = config_value("build.build-dir", current.as_os_str())?;
-    insert_config(args, end, config, ConfigPriority::Override);
-    Ok(root.join("nested").join(WORKSPACE))
-}
-
 /// Resolve the original retention root using Cargo, before replacing the
 /// final target selector. The new target determines the fingerprint scope,
 /// not where the caller's persistent storage is allocated.
@@ -154,11 +144,9 @@ pub(super) fn prepare(
     // mounts do not make a shared retained test binary invocation-owned.
     if let Some(roots) = execution {
         let queries = directory_queries(args)?.context("missing execution directory selectors")?;
-        return Ok(Retention::nested(Some(install_scope(
-            args,
-            queries.end,
-            &roots.build,
-        )?)));
+        let config = config_value("build.build-dir", roots.build.as_os_str())?;
+        insert_config(args, queries.end, config, ConfigPriority::Override);
+        return Ok(Retention::nested(Some(roots.nested.clone())));
     }
     // A genuinely invocation-owned lease has no earlier freshness state.
     if leased
@@ -271,6 +259,70 @@ mod tests {
         );
         let metadata: Metadata = serde_json::from_slice(&output.stdout)?;
         Ok(metadata.build_directory)
+    }
+
+    #[test]
+    fn exclusive_execution_uses_compile_only_build_coordinate() -> Result<()> {
+        use super::super::{ScratchLayout, ScratchLease};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let lease = ScratchLease::create(root, ScratchLayout::RuntimePrimary)?;
+        let roots = lease.execution_roots();
+        let mut nested_dirs = Vec::new();
+        for name in ["first", "relocated"] {
+            let workspace = root.join(name);
+            fs::create_dir_all(workspace.join("src"))?;
+            fs::write(
+                workspace.join("Cargo.toml"),
+                "[package]\nname='execution-coordinate-oracle'\nversion='0.1.0'\nedition='2024'\n[workspace]\n",
+            )?;
+            fs::write(workspace.join("src/lib.rs"), "pub fn example() {}")?;
+            let args = || {
+                vec![
+                    "metadata".into(),
+                    "--offline".into(),
+                    "--no-deps".into(),
+                    "--format-version=1".into(),
+                ]
+            };
+            let query = |mut command: Command| -> Result<Metadata> {
+                let output = command.current_dir(&workspace).output()?;
+                ensure!(
+                    output.status.success(),
+                    "Cargo metadata: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(serde_json::from_slice(&output.stdout)?)
+            };
+            let build = query(cargo_command(args(), Some(&lease))?)?;
+            let mut execution_args = args();
+            let retained = root.join("caller-retained");
+            execution_args.extend([
+                "--config".into(),
+                config_value("build.build-dir", retained.as_os_str())?,
+            ]);
+            let retention = prepare(
+                &mut execution_args,
+                true,
+                Some(retained.as_os_str()),
+                Some(&roots),
+            )?;
+            let mut execution = cargo_command(execution_args, Some(&lease))?;
+            retention.configure(&mut execution);
+            let execution = query(execution)?;
+            assert_eq!(execution.build_directory, build.build_directory);
+            assert!(!execution.build_directory.starts_with(&retained));
+            assert_ne!(roots.target, execution.build_directory);
+            assert!(retention.publication.is_none());
+            let mut nested = cargo_command(args(), None)?;
+            retention.configure(&mut nested);
+            let nested = query(nested)?;
+            assert_ne!(nested.build_directory, execution.build_directory);
+            nested_dirs.push(nested.build_directory);
+        }
+        assert_ne!(nested_dirs[0], nested_dirs[1]);
+        Ok(())
     }
 
     #[test]

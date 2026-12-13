@@ -29,7 +29,7 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    assert!(output.starts_with("/tmp/sccache-cargo/lease-primary/intermediates/execution/"));
+    assert!(output.starts_with("/tmp/sccache-cargo/lease-primary/intermediates/primary/"));
     let filesystem = Command::new("stat").args(["-f", "-c", "%T"]).arg(&output).output().unwrap();
     assert!(filesystem.status.success());
     assert!(String::from_utf8_lossy(&filesystem.stdout).starts_with("fuse"));
@@ -44,7 +44,7 @@ fn main() {
         .output().unwrap();
     assert!(nested.status.success(), "{}", String::from_utf8_lossy(&nested.stderr));
     let nested_output = PathBuf::from(fs::read_to_string("../nested/observed-out-dir").unwrap());
-    assert!(nested_output.starts_with("/tmp/sccache-cargo/lease-primary/intermediates/execution/nested/"));
+    assert!(nested_output.starts_with("/tmp/sccache-cargo/lease-primary/intermediates/nested/"));
     assert_ne!(nested_output, output);
     assert!(nested_output.join("witness").is_file());
 
@@ -128,7 +128,19 @@ third="$scratch/concurrent-different"
 prepare "$first" 705
 prepare "$second" 705
 prepare "$third" 706
+# Compile-only and executing commands must agree on the actual generated
+# source coordinate. The private final target does not need a different
+# build-script output namespace in an independently owned runtime.
+(
+    cd "$first/primary"
+    "$here/run" --image "$image" --project-dir "$first" --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" \
+        build --locked --offline --lib
+) > "$root/build-only.log" 2>&1 || { tail -60 "$root/build-only.log"; exit 1; }
+cp "$first/primary/observed-out-dir" "$root/build-only.out-dir"
+cp "$first/nested/observed-out-dir" "$root/build-only.nested-out-dir"
 run first "$first"
+cmp "$root/build-only.out-dir" "$first/primary/observed-out-dir"
+cmp "$root/build-only.nested-out-dir" "$first/nested/observed-out-dir"
 run relocated "$second"
 cmp "$first/primary/observed-out-dir" "$second/primary/observed-out-dir"
 # Independent runtime sessions can use the same path simultaneously; their
@@ -197,7 +209,7 @@ test -f "$observed/generated.rs"
 ) > "$root/explicit-private.log" 2>&1 || { tail -60 "$root/explicit-private.log"; exit 1; }
 rg -Fq 'test result: ok. 1 passed' "$root/explicit-private.log"
 private=$(cat "$explicit/primary/observed-out-dir")
-[[ $private == /tmp/sccache-cargo/lease-primary/intermediates/execution/* ]]
+[[ $private == /tmp/sccache-cargo/lease-primary/intermediates/primary/* ]]
 test ! -e "$private"
 test -f "$observed/generated.rs"
 # Cargo's persistent check and link fingerprints have different lifetimes.

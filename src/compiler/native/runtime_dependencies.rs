@@ -1127,15 +1127,195 @@ enum SourceProjection {
     MetadataObserved,
 }
 
-fn projected_runtime_evidence(
-    root: &TreeManifest,
+struct RuntimeProjection<'a> {
+    root: TreeMetadata,
+    entries: BTreeMap<&'a TreePath, RuntimeInputEvidence<'a>>,
+    negative: ContentId,
+    live_links: &'a [ContentId],
+    mount_layout: Option<ContentId>,
+    external: bool,
+}
+
+impl RuntimeProjection<'_> {
+    fn identity(&self) -> Result<ContentId> {
+        let mut digest = crate::util::CompilerKeyHasher::new();
+        if self.external {
+            digest.delimiter(b"native-observed-external-closure-v1");
+        } else {
+            digest.delimiter(b"native-observed-runtime-closure-v4");
+        }
+        digest.update(self.negative.as_bytes());
+        if let Some(layout) = self.mount_layout {
+            digest.delimiter(b"observed-mount-layout");
+            digest.update(layout.as_bytes());
+        }
+        digest.update(&sccache_binary_codec::encoding().encode(&(
+            self.root,
+            &self.entries,
+            self.live_links,
+        ))?);
+        Ok(digest.finish())
+    }
+
+    /// The trace compares the exact projected values, not the unprojected
+    /// tree or the order of the compiler's syscalls.
+    fn trace_fields(
+        &self,
+        negative_paths: &BTreeSet<BuildPath>,
+    ) -> Result<Vec<(String, ContentId)>> {
+        use crate::compiler::input_evidence::bounded_role_with_limit;
+        use crate::util::CompilerKeyHasher;
+        let codec = sccache_binary_codec::encoding();
+        let mut fields = vec![
+            (
+                "closure/root-metadata".into(),
+                ContentId::of(&codec.encode(&self.root)?),
+            ),
+            ("closure/absence".into(), self.negative),
+            (
+                "closure/live-links".into(),
+                ContentId::of(&codec.encode(&self.live_links)?),
+            ),
+        ];
+        if let Some(layout) = self.mount_layout {
+            fields.push(("closure/mount-layout".into(), layout));
+        }
+        let mut roles = BTreeMap::<&str, CompilerKeyHasher>::new();
+        let mut entries = BTreeMap::<&str, BTreeMap<String, ContentId>>::new();
+        for (path, entry) in &self.entries {
+            let role = match entry {
+                RuntimeInputEvidence::Content(TreeEntry::File { .. }) => "content",
+                RuntimeInputEvidence::Content(_) => "topology",
+                RuntimeInputEvidence::Metadata { .. } => "metadata",
+                RuntimeInputEvidence::Member => "member",
+                RuntimeInputEvidence::CompilerSource { .. } => "compiler-source",
+            };
+            let value = ContentId::of(&codec.encode(entry)?);
+            let digest = roles.entry(role).or_default();
+            digest.delimiter(path.as_bytes());
+            digest.delimiter(value.as_bytes());
+            entries.entry(role).or_default().insert(
+                format!("entry/{role}/{}", ContentId::of(path.as_bytes()).to_hex()),
+                value,
+            );
+        }
+        fields.extend(
+            roles
+                .into_iter()
+                .map(|(role, digest)| (format!("closure/role/{role}"), digest.finish())),
+        );
+        // Separate budgets keep sparse metadata-only probes identifiable
+        // even when the toolchain contains thousands of unrelated names.
+        for (role, entries) in entries {
+            fields.extend(bounded_role_with_limit(
+                &format!("entry/{role}"),
+                entries,
+                if role == "content" { 128 } else { 64 },
+            ));
+        }
+        fields.extend(bounded_role_with_limit(
+            "absence",
+            negative_paths
+                .iter()
+                .map(|path| {
+                    let id = ContentId::of(path.as_bytes());
+                    (format!("absence/{}", id.to_hex()), id)
+                })
+                .collect(),
+            64,
+        ));
+        Ok(fields)
+    }
+}
+
+/// Diagnostic state is local to the origin and is never part of a request,
+/// result receipt, or cache key. Only the ultimately approved plan is emitted.
+#[derive(Clone, Default)]
+pub(super) enum ClosureAudit {
+    #[default]
+    Disabled,
+    Requested,
+    Verified {
+        identity: ContentId,
+        fields: Vec<(String, ContentId)>,
+    },
+}
+
+impl ClosureAudit {
+    pub(super) fn for_request(dependencies: RuntimeDependencies) -> Self {
+        if dependencies.observes() && crate::server::activity::trace_context().is_some() {
+            Self::Requested
+        } else {
+            Self::Disabled
+        }
+    }
+
+    const fn enabled(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    fn approve(&mut self, audit: Option<Self>, decision: &DependencyDecision) {
+        if matches!(decision, DependencyDecision::Verified { .. })
+            && let Some(audit) = audit
+        {
+            *self = audit;
+        }
+    }
+
+    pub(super) fn emit(
+        &self,
+        request: &crate::build_runtime::wire::ActionRequest,
+        dependencies: RuntimeDependencies,
+        key: crate::build_runtime::ActionKey,
+    ) {
+        let Self::Verified { identity, fields } = self else {
+            return;
+        };
+        if dependencies
+            != (RuntimeDependencies::Verified {
+                evidence: *identity,
+            })
+        {
+            return;
+        }
+        let mut fields = fields.clone();
+        fields.push(("closure/digest".into(), *identity));
+        // A semantic result key hashes the exact execution context into
+        // one component. Retain independently comparable context fields.
+        fields.extend(crate::compiler::input_evidence::bounded_role_with_limit(
+            "context",
+            request
+                .execution_context_fingerprint()
+                .components
+                .iter()
+                .map(|(name, id)| {
+                    let name = if name.is_ascii() && name.len() <= 248 {
+                        format!("context/{name}")
+                    } else {
+                        format!("context-digest/{}", ContentId::of(name.as_bytes()).to_hex())
+                    };
+                    (name, *id)
+                })
+                .collect(),
+            64,
+        ));
+        crate::compiler::input_evidence::emit(
+            crate::server::activity::NATIVE_CLOSURE_EVIDENCE_KIND,
+            ContentId(key.0),
+            fields,
+        );
+    }
+}
+
+fn projected_runtime_evidence<'a>(
+    root: &'a TreeManifest,
     inodes: &ObservableInodes,
     [content, metadata, topology]: [&BTreeSet<BuildPath>; 3],
     negative: ContentId,
-    live_links: &[ContentId],
+    live_links: &'a [ContentId],
     mount_layout: Option<ContentId>,
     sources: Option<&BTreeMap<TreePath, SourceProjection>>,
-) -> Result<ContentId> {
+) -> Result<RuntimeProjection<'a>> {
     let mut content = content
         .iter()
         .filter(|path| path.as_bytes() != b"/")
@@ -1200,19 +1380,14 @@ fn projected_runtime_evidence(
         };
         entries.insert(path, entry);
     }
-    let mut digest = crate::util::CompilerKeyHasher::new();
-    if sources.is_some() {
-        digest.delimiter(b"native-observed-external-closure-v1");
-    } else {
-        digest.delimiter(b"native-observed-runtime-closure-v4");
-    }
-    digest.update(negative.as_bytes());
-    if let Some(layout) = mount_layout {
-        digest.delimiter(b"observed-mount-layout");
-        digest.update(layout.as_bytes());
-    }
-    digest.update(&sccache_binary_codec::encoding().encode(&(root.root, entries, live_links))?);
-    Ok(digest.finish())
+    Ok(RuntimeProjection {
+        root: root.root,
+        entries,
+        negative,
+        live_links,
+        mount_layout,
+        external: sources.is_some(),
+    })
 }
 
 /// Candidate compiler-owned file projection. Use the canonical inode, not
@@ -1439,6 +1614,9 @@ pub(super) fn resolve(
     let RuntimeDependencies::Observe { max_attempts } = plan.spec.runtime_dependencies else {
         anyhow::bail!("runtime capture requires an observed action");
     };
+    if plan.runtime_closure_audit.enabled() {
+        plan.runtime_closure_audit = ClosureAudit::Requested;
+    }
     retry_capture(max_attempts, || {
         resolve_attempt(plan, native, receipt, ValidationScope::Complete)
     })
@@ -1468,6 +1646,7 @@ pub(super) fn resolve_early(
 struct ReplayEvidence {
     full: ContentId,
     external: Option<ContentId>,
+    audit: Option<ClosureAudit>,
 }
 
 impl ReplayEvidence {
@@ -1477,6 +1656,7 @@ impl ReplayEvidence {
         receipt: &RuntimeReceipt,
         live_links: &[ContentId],
         mount_layout: ContentId,
+        audit: bool,
     ) -> Result<Self> {
         let root = namespace.prepared.manifest();
         let negative = absence_identity(&capture.negative)?;
@@ -1485,7 +1665,7 @@ impl ReplayEvidence {
             &capture.used_metadata,
             &capture.used_topology,
         ];
-        let full = projected_runtime_evidence(
+        let projection = projected_runtime_evidence(
             root,
             &namespace.inodes,
             roles,
@@ -1494,6 +1674,21 @@ impl ReplayEvidence {
             Some(mount_layout),
             None,
         )?;
+        let full = projection.identity()?;
+        let audit = if audit {
+            match projection.trace_fields(&capture.negative) {
+                Ok(fields) => Some(ClosureAudit::Verified {
+                    identity: full,
+                    fields,
+                }),
+                Err(error) => {
+                    debug!("Could not audit verified runtime closure: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let external =
             if capture.spec.source_driver.is_some() && receipt.analyzed_sources().is_some() {
                 let sources = source_projection(
@@ -1502,19 +1697,26 @@ impl ReplayEvidence {
                     &capture.opaque_content,
                     &capture.opaque_metadata,
                 )?;
-                Some(projected_runtime_evidence(
-                    root,
-                    &namespace.inodes,
-                    roles,
-                    negative,
-                    live_links,
-                    Some(mount_layout),
-                    Some(&sources),
-                )?)
+                Some(
+                    projected_runtime_evidence(
+                        root,
+                        &namespace.inodes,
+                        roles,
+                        negative,
+                        live_links,
+                        Some(mount_layout),
+                        Some(&sources),
+                    )?
+                    .identity()?,
+                )
             } else {
                 None
             };
-        Ok(Self { full, external })
+        Ok(Self {
+            full,
+            external,
+            audit,
+        })
     }
 
     fn guard(&self, spec: &ExecutionSpec) -> Result<ContentId> {
@@ -1631,8 +1833,14 @@ fn resolve_attempt(
         if scope == ValidationScope::Early && retained.is_none() {
             return Ok(DependencyDecision::EarlyArtifact { approved: true });
         }
-        let proof =
-            ReplayEvidence::capture(&capture, &immutable, receipt, link_contexts, mount_layout)?;
+        let proof = ReplayEvidence::capture(
+            &capture,
+            &immutable,
+            receipt,
+            link_contexts,
+            mount_layout,
+            scope == ValidationScope::Complete && plan.runtime_closure_audit.enabled(),
+        )?;
         let incremental_guard = proof.guard(&plan.spec)?;
         if retained.is_some_and(|prior| prior.evidence != proof.full) {
             debug!(
@@ -1657,7 +1865,9 @@ fn resolve_attempt(
         {
             return Ok(DependencyDecision::Retry);
         }
-        return Ok(scope.verified(receipt, proof.full, incremental_guard));
+        let decision = scope.verified(receipt, proof.full, incremental_guard);
+        plan.runtime_closure_audit.approve(proof.audit, &decision);
+        return Ok(decision);
     }
     if scope == ValidationScope::Early {
         return Ok(DependencyDecision::EarlyArtifact { approved: false });
@@ -1784,7 +1994,8 @@ mod tests {
                 &[],
                 None,
                 None,
-            )
+            )?
+            .identity()
         };
         let before = key(&root, negative)?;
         root.entries.insert(
@@ -1811,6 +2022,176 @@ mod tests {
             entry(b"selected changed"),
         );
         assert_ne!(before, key(&root, negative)?);
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_closure_trace_explains_actual_projected_identity() -> Result<()> {
+        use crate::build_runtime::BlobRef;
+        let file = |bytes: &[u8]| TreeEntry::File {
+            blob: BlobRef {
+                id: ContentId::of(bytes),
+                size: bytes.len() as u64,
+            },
+            metadata: TreeMetadata::compiler_file(0o644),
+        };
+        let path = |name: &str| TreePath::new(name.as_bytes().to_vec());
+        let absolute = |name: &str| BuildPath::new(format!("/{name}").into_bytes());
+        let mut root = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([
+                (path("selected")?, file(b"one")),
+                (path("metadata")?, file(b"old")),
+                (path("unobserved")?, file(b"unused")),
+            ]),
+        };
+        let selected = BTreeSet::from([absolute("selected")?]);
+        let metadata = BTreeSet::from([absolute("metadata")?]);
+        let topology = BTreeSet::new();
+        let absent = BTreeSet::from([absolute("missing")?]);
+        let links = [ContentId::of(b"linker context")];
+        let layout = ContentId::of(b"mount layout");
+        let project = |root: &TreeManifest,
+                       absent: &BTreeSet<BuildPath>,
+                       links: &[ContentId],
+                       layout|
+         -> Result<_> {
+            let projection = projected_runtime_evidence(
+                root,
+                &ObservableInodes::new(root),
+                [&selected, &metadata, &topology],
+                absence_identity(absent)?,
+                links,
+                Some(layout),
+                None,
+            )?;
+            Ok((
+                projection.identity()?,
+                projection
+                    .trace_fields(absent)?
+                    .into_iter()
+                    .collect::<BTreeMap<_, _>>(),
+            ))
+        };
+        let original = project(&root, &absent, &links, layout)?;
+        root.entries
+            .insert(path("unobserved")?, file(b"arbitrary unobserved content"));
+        root.entries.insert(path("metadata")?, file(b"new"));
+        assert_eq!(original, project(&root, &absent, &links, layout)?);
+        let changed = |after: (ContentId, BTreeMap<String, ContentId>), field: &str| {
+            assert_ne!(original.0, after.0);
+            assert_ne!(original.1.get(field), after.1.get(field), "{field}");
+        };
+        root.entries.insert(path("selected")?, file(b"two"));
+        changed(
+            project(&root, &absent, &links, layout)?,
+            "closure/role/content",
+        );
+        root.entries.insert(path("selected")?, file(b"one"));
+        root.entries.insert(path("metadata")?, file(b"longer"));
+        changed(
+            project(&root, &absent, &links, layout)?,
+            "closure/role/metadata",
+        );
+        root.entries.insert(path("metadata")?, file(b"new"));
+        root.entries
+            .insert(path("directory")?, TreeEntry::Directory(root.root));
+        changed(
+            project(&root, &absent, &links, layout)?,
+            "closure/role/topology",
+        );
+        root.entries.remove(&path("directory")?);
+        changed(
+            project(
+                &root,
+                &BTreeSet::from([absolute("different")?]),
+                &links,
+                layout,
+            )?,
+            "closure/absence",
+        );
+        changed(
+            project(&root, &absent, &[ContentId::of(b"different")], layout)?,
+            "closure/live-links",
+        );
+        changed(
+            project(&root, &absent, &links, ContentId::of(b"different"))?,
+            "closure/mount-layout",
+        );
+        assert_eq!(original, project(&root, &absent, &links, layout)?);
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_closure_trace_preserves_sparse_probes_in_large_namespaces() -> Result<()> {
+        let mut root = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::new(),
+        };
+        for index in 0..300 {
+            root.entries.insert(
+                TreePath::new(format!("member{index}").into_bytes())?,
+                TreeEntry::File {
+                    blob: crate::build_runtime::BlobRef {
+                        id: ContentId::of(b"member"),
+                        size: 6,
+                    },
+                    metadata: TreeMetadata::compiler_file(0o644),
+                },
+            );
+        }
+        let absent = BTreeSet::new();
+        let path = TreePath::new(b"probe".to_vec())?;
+        let probe = BuildPath::new(b"/probe".to_vec())?;
+        let metadata = BTreeSet::from([probe]);
+        let empty = BTreeSet::new();
+        let fields = |root: &TreeManifest| -> Result<_> {
+            let projection = projected_runtime_evidence(
+                root,
+                &ObservableInodes::new(root),
+                [&empty, &metadata, &empty],
+                absence_identity(&absent)?,
+                &[],
+                None,
+                None,
+            )?;
+            Ok(projection
+                .trace_fields(&absent)?
+                .into_iter()
+                .collect::<BTreeMap<_, _>>())
+        };
+        root.entries.insert(
+            path.clone(),
+            TreeEntry::File {
+                blob: crate::build_runtime::BlobRef {
+                    id: ContentId::of(b"a"),
+                    size: 1,
+                },
+                metadata: TreeMetadata::compiler_file(0o644),
+            },
+        );
+        let before = fields(&root)?;
+        let label = format!("entry/metadata/{}", ContentId::of(b"probe").to_hex());
+        assert!(before.contains_key(&label));
+        assert!(before.len() <= 80);
+        root.entries.insert(
+            path,
+            TreeEntry::File {
+                blob: crate::build_runtime::BlobRef {
+                    id: ContentId::of(b"aa"),
+                    size: 2,
+                },
+                metadata: TreeMetadata::compiler_file(0o644),
+            },
+        );
+        let after = fields(&root)?;
+        assert_ne!(before[&label], after[&label]);
+        for (name, digest) in before
+            .iter()
+            .filter(|(name, _)| name.starts_with("entry/member-bucket/"))
+        {
+            assert_eq!(after.get(name), Some(digest));
+        }
         Ok(())
     }
 
@@ -1852,7 +2233,8 @@ mod tests {
                 &[],
                 None,
                 Some(&sources),
-            )
+            )?
+            .identity()
         };
         let no_metadata = BTreeSet::new();
         let alias_metadata = BTreeSet::from([absolute(b"alias")?]);
