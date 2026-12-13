@@ -315,7 +315,18 @@ fn dist_c_native_target_codegen_and_cache(fixture: &mut WarmDistFixture) -> Resu
                 );
                 Ok::<_, anyhow::Error>(std::fs::read(&output)?)
             };
+            let before = read_stats()?.stats;
             let first = compile_object()?;
+            let cold = read_stats()?.stats;
+            let misses = cold.cache_misses.all() - before.cache_misses.all();
+            let hits = cold.cache_hits.all() - before.cache_hits.all();
+            assert!(misses > 0, "cold {compiler} {case} did not execute");
+            assert_eq!(cold.dist_errors, before.dist_errors);
+            assert_eq!(
+                cold.dist_compiles.values().sum::<usize>()
+                    - before.dist_compiles.values().sum::<usize>(),
+                misses as usize
+            );
             ensure!(!first.is_empty(), "distributed compile produced no object");
             // Native is whatever the *requesting compiler* considers its CPU.
             // Different hosted runner CPUs, compiler versions, or ISA feature
@@ -349,14 +360,22 @@ fn dist_c_native_target_codegen_and_cache(fixture: &mut WarmDistFixture) -> Resu
             );
             std::fs::remove_file(&output)?;
             assert_eq!(compile_object()?, first);
+            let warm = read_stats()?.stats;
+            assert_eq!(
+                warm.cache_misses.all(),
+                cold.cache_misses.all(),
+                "warm {compiler} {case} executed a worker"
+            );
+            assert_eq!(warm.dist_compiles, cold.dist_compiles);
+            assert_eq!(warm.cache_hits.all() - cold.cache_hits.all(), misses + hits);
+            assert_eq!(warm.dist_errors, cold.dist_errors);
         }
     }
     get_stats(|info| {
-        assert_eq!(8, info.stats.dist_compiles.values().sum::<usize>());
         assert_eq!(0, info.stats.dist_errors);
         assert_eq!(16, info.stats.compile_requests);
-        assert_eq!(8, info.stats.cache_hits.all());
-        assert_eq!(8, info.stats.cache_misses.all());
+        assert_eq!(16, info.stats.requests_executed);
+        assert_eq!(0, info.stats.compile_fails);
     });
     Ok(())
 }
