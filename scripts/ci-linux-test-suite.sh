@@ -54,6 +54,7 @@ case "$tier" in
       execution::tests::source_loader_and_opaque_reads_of_same_inode_remain_distinct
       execution::tests::distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays
       compiler::native::tests::native_substituted_assembler_observation_replays_and_invalidates
+      compiler::native::tests::native_runtime_loader_bootstrap_executes_once
       compiler::native::tests::native_runtime_incremental_external_input_mutation
       compiler::native::tests::native_runtime_incremental_dual_role_input_mutation
       execution::tests::incremental_split_link_capture_has_identical_complete_results

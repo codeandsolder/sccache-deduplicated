@@ -71,12 +71,12 @@ impl DependencyState {
 
     fn authorized_incremental_guard(&self) -> Option<ContentId> {
         let (first, resolution) = self.requests.first()?;
-        let DependencyRequest::Incremental(proof) = &first.request else {
+        let DependencyRequest::Preflight(Some(proof)) = &first.request else {
             return None;
         };
         if !matches!(
             resolution.as_ref()?.decision,
-            DependencyDecision::Incremental { reuse: true }
+            DependencyDecision::Preflight { reuse: true }
         ) || self.requests.iter().any(|(_, resolution)| {
             resolution.as_ref().is_some_and(|resolution| {
                 matches!(
@@ -242,7 +242,7 @@ impl NativeSessions {
         link.validate_link_round(&demand.request)?;
         let next_sequence = link.sequence.advance(limits, sequence, &demand.request)?;
         let size = sccache_binary_codec::encoding().encoded_size(&demand.request)?;
-        let preflight = matches!(&demand.request, DependencyRequest::Incremental(_));
+        let preflight = matches!(&demand.request, DependencyRequest::Preflight(_));
         let early = matches!(&demand.request, DependencyRequest::EarlyArtifact(_));
         let request_bytes = if early {
             link.early_request_bytes
@@ -401,7 +401,7 @@ impl NativeSessions {
         let validate_root = |next: &crate::TreeManifest| {
             if matches!(
                 supply.resolution.decision,
-                DependencyDecision::Incremental { .. } | DependencyDecision::Retry
+                DependencyDecision::Preflight { .. } | DependencyDecision::Retry
             ) && (!previous_recipe.hardlinks.is_empty()
                 || !request.root.recipe.hardlinks.is_empty())
             {
@@ -426,7 +426,7 @@ impl NativeSessions {
         action.inputs_staged = false;
         if matches!(
             supply.resolution.decision,
-            DependencyDecision::Incremental { .. }
+            DependencyDecision::Preflight { .. }
                 | DependencyDecision::Retry
                 | DependencyDecision::RetryCold
         ) {

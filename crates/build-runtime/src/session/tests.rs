@@ -4640,12 +4640,12 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
             RuntimeReplay, RuntimeSeed,
         },
     };
-    for reuse in [false, true] {
+    for (offer, reuse) in [(false, false), (true, false), (true, true)] {
         let dir = tempfile::tempdir()?;
         let service = service(dir.path())?;
         let sender = test_peer(3);
         let mut initial = request()?;
-        initial.incremental = Some(IncrementalIdentity {
+        initial.incremental = offer.then_some(IncrementalIdentity {
             family: ContentId::of(b"family"),
             disambiguator: ContentId::of(b"disambiguator"),
         });
@@ -4686,9 +4686,11 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
             seed: RuntimeSeed::default(),
             receipt: observation(b"/cold", None)?,
         };
-        let prior = DependencyRequest::Incremental(Box::new(IncrementalProof {
-            guard,
-            replay: replay.clone(),
+        let prior = DependencyRequest::Preflight(offer.then(|| {
+            Box::new(IncrementalProof {
+                guard,
+                replay: replay.clone(),
+            })
         }));
         let runtime = |sequence, guard| -> Result<DependencyDemand> {
             Ok(DependencyDemand {
@@ -4725,7 +4727,10 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
                 request: prior.clone(),
             },
         )?;
-        supply(0, DependencyDecision::Incremental { reuse })?;
+        if !offer {
+            assert!(supply(0, DependencyDecision::Preflight { reuse: true }).is_err());
+        }
+        supply(0, DependencyDecision::Preflight { reuse })?;
         assert!(
             service
                 .begin(ticket, worker, manifest(b"premature"))

@@ -36,6 +36,7 @@ pub struct NativeToolchain {
     pub mapping: crate::build_runtime::MappedTree,
     pub search: Option<NativeSearchEnvironment>,
     pub(crate) coordinates: super::PathLayout,
+    pub(crate) runtime_bootstrap: std::collections::BTreeSet<PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -113,6 +114,7 @@ mod toolchain_imp {
         helper_aliases: BTreeMap<PathBuf, PathBuf>,
         roots: super::ToolchainRoots,
         native_search: Option<super::NativeSearchEnvironment>,
+        runtime_bootstrap: BTreeSet<PathBuf>,
     }
 
     impl ToolchainPackageBuilder {
@@ -125,6 +127,7 @@ mod toolchain_imp {
                 helper_aliases: BTreeMap::new(),
                 roots: super::ToolchainRoots::new(),
                 native_search: None,
+                runtime_bootstrap: BTreeSet::new(),
             }
         }
 
@@ -185,7 +188,7 @@ mod toolchain_imp {
                     executable.display()
                 )
             })?;
-            self.add_resolved_executable(&executable, &libraries)?;
+            self.add_resolved_executable(&executable, &libraries, cwd)?;
             self.probed_executables
                 .entry(context)
                 .or_default()
@@ -202,7 +205,13 @@ mod toolchain_imp {
             &mut self,
             executable: &Path,
             libraries: &[PathBuf],
+            cwd: &Path,
         ) -> Result<()> {
+            if self.runtime_bootstrap.is_empty() {
+                self.runtime_bootstrap.extend(
+                    crate::compiler::dynamic_dependencies::runtime_bootstrap_file(executable, cwd)?,
+                );
+            }
             self.add_file(executable.to_owned())?;
             for library in libraries {
                 self.add_file(library.clone())?;
@@ -247,10 +256,12 @@ mod toolchain_imp {
         pub fn into_native_toolchain(mut self) -> Result<super::NativeToolchain> {
             let search = self.native_search.take();
             let coordinates = self.roots.runtime_layout()?;
+            let runtime_bootstrap = std::mem::take(&mut self.runtime_bootstrap);
             Ok(super::NativeToolchain {
                 mapping: self.into_native_mapping()?,
                 search,
                 coordinates,
+                runtime_bootstrap,
             })
         }
 

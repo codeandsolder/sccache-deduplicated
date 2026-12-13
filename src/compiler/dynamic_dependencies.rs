@@ -280,6 +280,23 @@ pub(super) fn selected_libraries(
     selection_files(selected)
 }
 
+/// Known literal loader inputs that must be established before an observed
+/// worker attempt. This does not make them immutable toolchain members:
+/// the actual execution still determines whether they belong in the closure.
+/// # Errors
+/// An unsupported or unavailable executable cannot be inspected.
+pub fn runtime_bootstrap_file(executable: &Path, cwd: &Path) -> Result<Option<PathBuf>> {
+    let (_, loader) = ElfLoader::chain(executable, cwd)?;
+    Ok(loader.interpreter.as_ref().and_then(|interpreter| {
+        // Supported GNU host ABIs use the ELF loader's literal cache path.
+        // Do not seed this file for a static executable or a musl loader.
+        interpreter
+            .file_name()
+            .filter(|name| name.as_encoded_bytes().starts_with(b"ld-linux"))
+            .map(|_| PathBuf::from("/etc/ld.so.cache"))
+    }))
+}
+
 /// Discover runtime files required by the executable, including its
 /// kernel shebang chain, ELF interpreter, selected DSOs and loader config.
 /// # Errors
