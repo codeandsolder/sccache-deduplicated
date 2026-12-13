@@ -2040,6 +2040,23 @@ impl NativeStore {
         Ok(())
     }
 
+    fn initialize_worker_result_epoch(db: &Database, result_epoch: u64) -> Result<u64> {
+        let write = db.begin_write()?;
+        Self::initialize_result_epoch(
+            &write,
+            result_epoch,
+            history::HistoryKind::Worker,
+            Self::retire_worker_results,
+        )?;
+        let demand_generation = write
+            .open_table(STORE_EPOCH)?
+            .get(DEMAND_GENERATION_KEY)?
+            .context("missing demand generation")?
+            .value();
+        write.commit()?;
+        Ok(demand_generation)
+    }
+
     fn retire_worker_results(write: &WriteTransaction) -> Result<()> {
         {
             let results = write.open_table(RESULTS)?;
@@ -2128,19 +2145,7 @@ impl NativeStore {
         // Validate the physical directories before changing durable cache state.
         Self::initialize_epoch(&db, managed.map(|(_, epoch)| epoch))?;
         Self::initialize_index(&db)?;
-        let write = db.begin_write()?;
-        Self::initialize_result_epoch(
-            &write,
-            result_epoch,
-            history::HistoryKind::Worker,
-            Self::retire_worker_results,
-        )?;
-        let demand_generation = write
-            .open_table(STORE_EPOCH)?
-            .get(DEMAND_GENERATION_KEY)?
-            .context("missing demand generation")?
-            .value();
-        write.commit()?;
+        let demand_generation = Self::initialize_worker_result_epoch(&db, result_epoch)?;
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
         let allocation_policy = allocation::AllocationPolicy::new(&root.join("staging"))?;

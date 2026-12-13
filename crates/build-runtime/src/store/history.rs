@@ -109,7 +109,7 @@ struct Receipt<'a> {
 impl<'a> Receipt<'a> {
     fn parse(bytes: &'a [u8]) -> Result<Self> {
         ensure!(
-            bytes.len() as u64 <= sccache_binary_codec::MAX_METADATA_BYTES,
+            bytes.len() as u64 <= sccache_binary_codec::MAX_METADATA_BYTES + 72,
             "oversize result receipt"
         );
         let (prefix, payload) = bytes
@@ -145,9 +145,9 @@ impl ReceiptHeader {
         bytes.extend_from_slice(&self.sequence.to_le_bytes());
         bytes.extend_from_slice(&self.result.0);
         bytes.extend_from_slice(self.producer.digest());
-        encoding()
-            .with_limit(sccache_binary_codec::MAX_METADATA_BYTES - bytes.len() as u64)
-            .encode_append(&mut bytes, manifest)?;
+        // The metadata codec bounds the manifest itself. A formerly valid
+        // receipt must not fail migration because its fixed header grew.
+        encoding().encode_append(&mut bytes, manifest)?;
         Ok(bytes)
     }
 }
@@ -1054,6 +1054,55 @@ mod tests {
                 .result(),
             manifest.id()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_catalog_snapshots_and_trim_never_reuse_stale_aliases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = action("first");
+        let second = action("second");
+        let key = first.key()?;
+        let old = VerifiedOwnerManifest::new(result(b"old"))?;
+        let new = VerifiedOwnerManifest::new(result(b"new"))?;
+        let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        catalog.publish(&first, &old, peer(1), None, ActionMode::Reuse)?;
+        let limit = catalog.stats()?.metadata_bytes;
+        drop(catalog);
+        let catalog = ResultCatalog::open(dir.path(), 17, limit)?;
+        let snapshot = catalog.db.begin_read()?;
+        let manifests = snapshot.open_table(MANIFESTS)?;
+        let before = catalog
+            .load_receipt(&manifests, key)?
+            .context("missing receipt")?;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    catalog.publish(&first, &new, peer(2), Some(old.id()), ActionMode::Refresh)
+                })
+                .join()
+                .map_err(|_| anyhow::anyhow!("publisher panicked"))?
+        })?;
+        let after = catalog.lookup(key)?.context("missing replacement")?;
+        assert_eq!(after.result(), new.id());
+        assert_eq!(after.producer, peer(2));
+        assert!(after.generation > before.generation);
+        assert!(Arc::ptr_eq(
+            &before.manifest,
+            &catalog
+                .load_receipt(&manifests, key)?
+                .context("missing snapshot receipt")?
+                .manifest
+        ));
+        catalog.publish(&second, &new, peer(3), None, ActionMode::Reuse)?;
+        assert!(catalog.lookup(key)?.is_none());
+        assert_eq!(catalog.previous(key)?, None);
+        let other = catalog
+            .lookup(second.key()?)?
+            .context("missing surviving alias")?;
+        assert!(Arc::ptr_eq(&after.manifest, &other.manifest));
+        assert_eq!(other.producer, peer(3));
+        assert_eq!(catalog.stats()?.entries, 1);
         Ok(())
     }
 
