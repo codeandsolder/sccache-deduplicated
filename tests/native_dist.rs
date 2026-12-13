@@ -2824,7 +2824,17 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
             fs::create_dir_all(cwd.join(directory))?;
         }
         let source = format!("probe.{extension}");
-        fs::write(cwd.join(&source), b"#include <value.h>\n#warning source-proof-diagnostic\nint value(void) { return VALUE; }\n")?;
+        let ordinary = b"#include <value.h>\n#warning source-proof-diagnostic\nint value(void) { return VALUE; }\n";
+        let mut contents = ordinary.to_vec();
+        if caller_owned {
+            contents.extend_from_slice(b"#ifdef PROOF_OPTION\nint proof_option(void) { return PROOF_OPTION; }\n#endif\n#ifdef PROOF_CLOCK\nconst char proof_clock[] = __DATE__ \" \" __TIME__;\n#endif\n");
+            fs::create_dir(cwd.join("environment"))?;
+            fs::write(
+                cwd.join("environment/proof-env.h"),
+                b"int proof_env(void) { return 73; }\n",
+            )?;
+        }
+        fs::write(cwd.join(&source), contents)?;
         fs::write(
             cwd.join("second/value.h"),
             if caller_owned {
@@ -2845,11 +2855,9 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
             .context("missing local daemon")?
             .child
             .id();
-        let run = || -> Result<_> {
-            let cpu_before = process_cpu_ticks(pid)?;
-            let started = Instant::now();
-            let output = service
-                .command(executable::sccache())
+        let command = |extra: &[&str], epoch: &str, cpath: Option<&Path>| {
+            let mut command = service.command(executable::sccache());
+            command
                 .arg(&compiler)
                 .args([
                     "-O2",
@@ -2872,10 +2880,19 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
                         &direct
                     },
                 )
-                .env("SOURCE_DATE_EPOCH", "1700000000")
+                .args(extra)
+                .env("SOURCE_DATE_EPOCH", epoch)
                 .env("SCCACHE_LOG", "sccache::native_action=info")
-                .current_dir(&cwd)
-                .output()?;
+                .current_dir(&cwd);
+            if let Some(path) = cpath {
+                command.env("CPATH", path);
+            }
+            command
+        };
+        let run_with = |extra: &[&str], epoch: &str, cpath: Option<&Path>| -> Result<_> {
+            let cpu_before = process_cpu_ticks(pid)?;
+            let started = Instant::now();
+            let output = command(extra, epoch, cpath).output()?;
             let elapsed = started.elapsed();
             let cpu_ticks = process_cpu_ticks(pid)?.saturating_sub(cpu_before);
             let report = action_report(&output)?;
@@ -2895,6 +2912,7 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
                 (elapsed, cpu_ticks),
             ))
         };
+        let run = || run_with(&[], "1700000000", None);
         let (cold, cold_trace, object, dependencies, diagnostics, _) = run()?;
         assert_eq!(cold.1, "worker");
         assert!(cold_trace.1 > 0, "{name}: cold action did not preprocess");
@@ -2920,6 +2938,62 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
             "{name} (caller_owned={caller_owned}): cold preprocessing launches {}, preparation {} ns; warm launches {}, preparation {} ns",
             cold_trace.1, cold_trace.2, warm_trace.1, warm_trace.2
         );
+        if caller_owned {
+            // Different options, observed search environment and clocks
+            // establish independent proofs, each reusable on the next hit.
+            let mut previous_clock = None;
+            for (extra, epoch, cpath) in [
+                (&["-DPROOF_OPTION=53"][..], "1700000000", None),
+                (
+                    &["-include", "proof-env.h"][..],
+                    "1700000000",
+                    Some(cwd.join("environment")),
+                ),
+                (&["-DPROOF_CLOCK"][..], "1700000000", None),
+                (&["-DPROOF_CLOCK"][..], "1800000000", None),
+            ] {
+                let (changed, trace, changed_object, changed_dep, changed_diagnostics, _) =
+                    run_with(extra, epoch, cpath.as_deref())?;
+                assert_ne!(changed.0, cold.0);
+                assert!(trace.1 > 0, "changed compiler query skipped preprocessing");
+                assert_ne!(changed_object, object);
+                if extra == ["-DPROOF_CLOCK"] {
+                    if let Some(previous) = previous_clock.replace(changed_object.clone()) {
+                        assert_ne!(previous, changed_object, "changed clock was not observed");
+                    }
+                }
+                fs::write(cwd.join("out/probe.d"), b"not the compiler's dependencies")?;
+                let (repeat, trace, repeat_object, repeat_dep, repeat_diagnostics, _) =
+                    run_with(extra, epoch, cpath.as_deref())?;
+                assert_eq!(repeat, (changed.0, "hit".into()));
+                assert_eq!(trace.1, 0, "unchanged variant was not reused");
+                assert_eq!(repeat_object, changed_object);
+                assert_eq!(repeat_dep, changed_dep);
+                assert_eq!(repeat_diagnostics, changed_diagnostics);
+            }
+            // A failed compiler query is never retained as a successful proof.
+            let mut failure = None;
+            for _ in 0..2 {
+                let output =
+                    command(&["-include", "missing-proof.h"], "1700000000", None).output()?;
+                assert!(!output.status.success());
+                assert!(String::from_utf8_lossy(&output.stderr).contains("missing-proof.h"));
+                let traces = collector.collect(|spans| {
+                    spans.iter().any(|root| {
+                        root.name == "compile"
+                            && root.parent_span_id.is_empty()
+                            && trace_attribute(root, "sccache.outcome").as_deref() == Some("failed")
+                            && spans.iter().any(|span| {
+                                span.trace_id == root.trace_id && is_c_preprocessing_launch(span)
+                            })
+                    })
+                })?;
+                assert!(traces.iter().any(is_c_preprocessing_launch));
+                if let Some(previous) = failure.replace((output.status, output.stderr.clone())) {
+                    assert_eq!(previous, (output.status, output.stderr));
+                }
+            }
+        }
         // Invalidate only the physical proof, without changing compilation
         // semantics. Compare two actual result hits, rather than a worker
         // execution against a hit.

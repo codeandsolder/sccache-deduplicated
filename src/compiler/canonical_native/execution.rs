@@ -739,7 +739,7 @@ impl ExecutionProjection {
                             };
                             if candidate && reusable() {
                                 control.check()?;
-                                log::debug!("projected proof reused {}", ContentId(key));
+                                log::debug!("projected proof reused {}", ContentId(key).to_hex());
                                 return Ok((before.id(), true));
                             }
                             verify(mapping.clone(), control)?;
@@ -749,7 +749,7 @@ impl ExecutionProjection {
                                 "projected source tree changed during verification"
                             );
                             let retain = reusable();
-                            log::debug!("projected proof qualified {} (previous={candidate}, retained={retain})", ContentId(key));
+                            log::debug!("projected proof qualified {} (previous={candidate}, retained={retain})", ContentId(key).to_hex());
                             Ok((after, retain))
                         });
                     }
