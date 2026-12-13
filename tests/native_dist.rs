@@ -86,26 +86,27 @@ impl Process {
         role: &str,
         config: &impl serde::Serialize,
         listeners: &[TcpListener],
+        profile: bool,
     ) -> Result<Self> {
         let file = root.join(format!("{role}.json"));
         fs::write(&file, serde_json::to_vec(config)?)?;
         let log = root.join(format!("{role}.log"));
         let output = File::create(&log)?;
         let mut command = seed::service_command(executable::sccache());
+        let mut filter = if role == "node" {
+            "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_command_arguments=trace,native_placement_replay=trace,native_body_transfer=trace".to_owned()
+        } else {
+            "info,native_placement_replay=trace,native_body_transfer=trace,native_runtime_observation=debug".to_owned()
+        };
+        if profile {
+            filter.push_str(",native_digest_read=trace,sccache::compiler::probe_memo=trace");
+        }
         command
             .arg("--peer")
             .args([role, "--config"])
             .arg(file)
-            // Existing foreground control of the subprocess under test.
             .env("SCCACHE_NO_DAEMON", "1")
-            .env(
-                "SCCACHE_LOG",
-                if role == "node" {
-                    "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_command_arguments=trace,native_placement_replay=trace,native_body_transfer=trace"
-                } else {
-                    "info,native_placement_replay=trace,native_body_transfer=trace,native_runtime_observation=debug"
-                },
-            )
+            .env("SCCACHE_LOG", filter)
             .env("RUST_BACKTRACE", "1")
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
@@ -467,7 +468,13 @@ impl Fleet {
         drop(old_worker);
         let config: server::Config = serde_json::from_slice(&fs::read(root.join("server.json"))?)?;
         let listener = TcpListener::bind(self.worker_address)?;
-        self.worker = Some(Process::start(root, "server", &config, &[listener])?);
+        self.worker = Some(Process::start(
+            root,
+            "server",
+            &config,
+            &[listener],
+            config.traces.is_some(),
+        )?);
         Ok(())
     }
 
@@ -483,6 +490,7 @@ impl Fleet {
             "scheduler",
             &config,
             &[scheduler_listener, cache_listener],
+            config.traces.is_some(),
         )?;
         wait_for(|| {
             self.scheduler.check()?;
@@ -527,7 +535,13 @@ impl Fleet {
         let native = &mut config.native_worker;
         native.execution = None;
         native.package_import = None;
-        let mut peer = Process::start(root, "server", &config, std::slice::from_ref(&listener))?;
+        let mut peer = Process::start(
+            root,
+            "server",
+            &config,
+            std::slice::from_ref(&listener),
+            config.traces.is_some(),
+        )?;
         drop(listener);
         let after = wait_for(|| {
             peer.check()?;
@@ -2272,6 +2286,7 @@ impl LocalService {
         let socket = root.join("client.sock");
         let caller_config = root.join("caller.toml");
         let cached_config = root.join("caller-cached.toml");
+        let profile = traces.is_some();
         let mut config = FileConfig {
             traces,
             compiler_aliases,
@@ -2324,7 +2339,13 @@ impl LocalService {
             &mut storage,
             space(),
         )?;
-        let process = Process::start(root, "node", &node, std::slice::from_ref(&listener))?;
+        let process = Process::start(
+            root,
+            "node",
+            &node,
+            std::slice::from_ref(&listener),
+            profile,
+        )?;
         drop(listener);
         let mut service = Self {
             socket,
@@ -4788,6 +4809,7 @@ fn cargo_fixture_service(
     fleet: &Fleet,
     provenance: Option<PathBuf>,
     connection_limits: ConnectionLimits,
+    traces: Option<sccache::latency_trace::TraceConfig>,
 ) -> Result<LocalService> {
     use std::os::unix::fs::PermissionsExt;
     let launchers = root.join("linker-launchers");
@@ -4803,7 +4825,7 @@ fn cargo_fixture_service(
             blake3: blake3::hash(script).to_hex().to_string(),
         },
     )]));
-    LocalService::start_configured(root, fleet, None, aliases, provenance, connection_limits)
+    LocalService::start_configured(root, fleet, traces, aliases, provenance, connection_limits)
 }
 
 fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result<()> {
@@ -4829,9 +4851,14 @@ fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result
 
 /// Exercise the actual launcher, Cargo fingerprints, an intermediate Rust
 /// library, the broker, a scheduler cache hit and final executable delivery.
-fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Path) -> Result<()> {
+fn cargo_leased_intermediates_recreate_target(
+    service: &LocalService,
+    root: &Path,
+    data_root: &Path,
+    profile: Option<(&Path, &TraceCollector)>,
+) -> Result<()> {
     let before = service.stats()?;
-    let workspace = root.join("simple-workspace");
+    let workspace = data_root.join("simple-workspace");
     fs::create_dir_all(workspace.join("src"))?;
     fs::create_dir_all(workspace.join("dep/src"))?;
     fs::write(
@@ -4852,7 +4879,19 @@ fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Pat
     )?;
     let binary = workspace.join("target/debug/leased-app");
     let direct_config = root.join("direct.toml");
+    let mut previous_traffic = cargo_traffic::Traffic::read(root)?;
+    let mut previous_stats = before.clone();
+    let mut log_offsets = [0; 3];
+    if profile.is_some() {
+        for (role, offset) in ["node", "server", "scheduler"]
+            .into_iter()
+            .zip(&mut log_offsets)
+        {
+            *offset = usize::try_from(fs::metadata(root.join(format!("{role}.log")))?.len())?;
+        }
+    }
     for round in 0..2 {
+        let started = Instant::now();
         let mut command = service.command(executable::sccache());
         command
             .current_dir(&workspace)
@@ -4871,9 +4910,43 @@ fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Pat
             "Cargo leased build {round} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let result = Command::new(&binary).output()?;
+        // The workspace may be on a non-executable data mount. Run the
+        // actual delivered artifact from the executable control filesystem.
+        let runnable = root.join("leased-app-check");
+        fs::copy(&binary, &runnable)?;
+        let result = Command::new(&runnable).output()?;
+        fs::remove_file(runnable)?;
         assert!(result.status.success());
         assert_eq!(result.stdout, b"42\n");
+        let stats = service.stats()?;
+        let traffic = cargo_traffic::Traffic::read(root)?;
+        let phase = if round == 0 { "cold" } else { "warm" };
+        eprintln!(
+            "{} {phase}: {:?}, {} cache hits, {} cache misses",
+            data_root.display(),
+            started.elapsed(),
+            stats.cache_hits.all() - previous_stats.cache_hits.all(),
+            stats.cache_misses.all() - previous_stats.cache_misses.all()
+        );
+        traffic.report(phase, &previous_traffic);
+        if let Some((provenance, collector)) = profile {
+            if round == 0 {
+                cargo_traffic::verify_retained_dependency(
+                    provenance.to_owned(),
+                    &binary,
+                    &traffic,
+                )?;
+            }
+            report_cargo_chain_profile(
+                root,
+                collector,
+                phase,
+                usize::try_from(stats.requests_executed - previous_stats.requests_executed)?,
+                &mut log_offsets,
+            )?;
+        }
+        previous_stats = stats;
+        previous_traffic = traffic;
         // Force Cargo to consult the action cache again with a fresh
         // intermediate tree, keeping the workspace and compiler inputs.
         fs::remove_dir_all(workspace.join("target"))?;
@@ -4885,6 +4958,134 @@ fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Pat
     assert!(executed(&stats) >= executed(&before) + 2);
     assert!(stats.cache_hits.all() >= before.cache_hits.all() + 2);
     verify_expired_cargo_leases(root)?;
+    Ok(())
+}
+
+fn report_cargo_chain_profile(
+    root: &Path,
+    collector: &TraceCollector,
+    phase: &str,
+    requests: usize,
+    log_offsets: &mut [usize; 3],
+) -> Result<()> {
+    let spans = collector.collect(|spans| {
+        spans
+            .iter()
+            .filter(|span| {
+                span.name == "compile"
+                    && span.parent_span_id.is_empty()
+                    && spans.iter().any(|stage| {
+                        stage.trace_id == span.trace_id && stage.name == "native_stage"
+                    })
+            })
+            .count()
+            >= requests
+    })?;
+    for request in spans
+        .iter()
+        .filter(|span| span.name == "compile" && span.parent_span_id.is_empty())
+    {
+        if let Some(lookup) = spans
+            .iter()
+            .filter(|span| span.trace_id == request.trace_id && span.name == "cache_lookup")
+            .map(|span| span.start_time_unix_nano)
+            .min()
+        {
+            eprintln!(
+                "Cargo {phase} pre-lookup {:?}: {:.3} ms",
+                trace_attribute(request, "sccache.output"),
+                Duration::from_nanos(lookup.saturating_sub(request.start_time_unix_nano))
+                    .as_secs_f64()
+                    * 1000.0
+            );
+        }
+    }
+    for (role, offset) in ["node", "server", "scheduler"].into_iter().zip(log_offsets) {
+        let log = fs::read_to_string(root.join(format!("{role}.log")))?;
+        let mut source = 0_u64;
+        let mut cas = 0_u64;
+        let mut queries = 0_usize;
+        let mut hits = 0_usize;
+        for line in log.get(*offset..).context("profile log changed")?.lines() {
+            if let Some((_, rest)) = line.split_once("native_digest_read] ") {
+                let (kind, rest) = rest.split_once(" bytes=").context("digest trace format")?;
+                let bytes: u64 = rest
+                    .split_whitespace()
+                    .next()
+                    .context("missing digest bytes")?
+                    .parse()?;
+                match kind {
+                    "source" => source += bytes,
+                    "cas" => cas += bytes,
+                    _ => {}
+                }
+            } else if line.contains("compiler query execution") {
+                queries += 1;
+            } else if line.contains("immutable compiler query memo hit")
+                || line.contains("verified compiler probe memo hit")
+            {
+                hits += 1;
+            }
+        }
+        *offset = log.len();
+        eprintln!(
+            "Cargo {phase} {role}: source hash bytes={source}, CAS verification bytes={cas}, compiler query executions={queries}, memo hits={hits}"
+        );
+    }
+    Ok(())
+}
+
+/// Run the actual producer/consumer graph without the unrelated mixed-graph tests.
+#[test]
+#[ignore = "requires Linux FUSE, stock Cargo and an isolated distributed test fleet"]
+fn cargo_fresh_producer_chain_reuses_verified_outputs() -> Result<()> {
+    for parent in [Path::new("/tmp"), Path::new("/dev/shm")] {
+        if !parent.is_dir() {
+            continue;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("native-fresh-chain-")
+            .tempdir_in(parent)?;
+        let data_root = temp.path().canonicalize()?;
+        // Control sockets, FUSE mountpoints and executable launchers are independent
+        // of the filesystem under test, including noexec tmpfs mounts.
+        let control = tempfile::Builder::new()
+            .prefix("native-fresh-control-")
+            .tempdir_in("/tmp")?;
+        let root = control.path().canonicalize()?;
+        let collector = TraceCollector::start()?;
+        let fleet = Fleet::start_isolated(
+            &root,
+            BTreeMap::new(),
+            sccache::build_runtime::PackageTransferCost::default(),
+            Some(&collector.endpoint),
+            120,
+            Some(seed::fixture_storage()?),
+        )?;
+        let provenance = root.join("provenance");
+        let mut service = cargo_fixture_service(
+            &root,
+            &fleet,
+            Some(provenance.clone()),
+            ConnectionLimits::default(),
+            Some(trace_config(&root, &collector.endpoint, "client")),
+        )?;
+        fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
+        let start = Instant::now();
+        cargo_leased_intermediates_recreate_target(
+            &service,
+            &root,
+            &data_root,
+            Some((&provenance, &collector)),
+        )?;
+        eprintln!(
+            "{}: cold and warm producer/consumer builds took {:?}",
+            parent.display(),
+            start.elapsed()
+        );
+        service.stop()?;
+        fleet.finish()?;
+    }
     Ok(())
 }
 
@@ -4910,6 +5111,7 @@ fn cargo_intermediate_leases_survive_idle_and_overlapping_builds() -> Result<()>
             idle_request_timeout_secs: idle,
             ..Default::default()
         },
+        None,
     )?;
     let config = root.join("direct.toml");
     fs::write(&config, "client_side_mode = false\n")?;
@@ -5344,7 +5546,8 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         120,
         Some(seed::fixture_storage()?),
     )?;
-    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default(), None)?;
     let workspace = root.join("workspace");
     let (git_upstreams, git_url, commit) = frontend_git_source(&root)?;
     write_registry_frontend_workspace(&workspace, &checksum, &git_url, &commit)?;
@@ -5501,7 +5704,8 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default(), None)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let fixture = Path::new(".").join("tests/fixtures/native-plan");
     let workspace = root.join("workspace");
@@ -5776,6 +5980,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         &fleet,
         Some(provenance.clone()),
         ConnectionLimits::default(),
+        None,
     )?;
     let workspace = root.join("workspace");
     write_mixed_cargo_graph(&workspace)?;
@@ -5860,7 +6065,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     )?;
     assert_eq!(service.stats()?.dist_errors, 0);
     let start = Instant::now();
-    cargo_leased_intermediates_recreate_target(&service, &root)?;
+    cargo_leased_intermediates_recreate_target(&service, &root, &root, None)?;
     eprintln!(
         "pure Rust target recreation elapsed {:.2?}",
         start.elapsed()
@@ -6020,7 +6225,8 @@ fn direct_compiler_fixture_with_inputs(
             1200,
         )?,
     };
-    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default(), None)?;
     // /tmp is always writable in the worker sandbox and would mask missing
     // private scratch declarations. The project directory is writable in
     // both the managed read-only build image and ordinary CI environments.
@@ -16788,7 +16994,13 @@ fn start_fixture_scheduler(
     sccache_cluster_identity::ClusterHttpClient,
 )> {
     let address = listeners[0].local_addr()?;
-    let mut process = Process::start(root, "scheduler", config, &listeners)?;
+    let mut process = Process::start(
+        root,
+        "scheduler",
+        config,
+        &listeners,
+        config.traces.is_some(),
+    )?;
     drop(listeners);
     let peer = wait_for(|| {
         process.check()?;
@@ -16822,6 +17034,7 @@ fn start_fixture_worker(
         "server",
         worker_config,
         std::slice::from_ref(&worker_listener),
+        worker_config.traces.is_some(),
     )?;
     drop(worker_listener);
     wait_for(|| {

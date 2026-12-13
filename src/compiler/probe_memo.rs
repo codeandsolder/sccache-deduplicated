@@ -197,6 +197,7 @@ impl Invocation {
         let _interval = self
             .interval
             .map(crate::server::activity::TraceInterval::new);
+        trace!("compiler query execution");
         let (output, observed) = crate::build_runtime::discovery::query(
             command,
             private.path(),
