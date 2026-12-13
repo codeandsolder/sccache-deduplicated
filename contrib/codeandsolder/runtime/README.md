@@ -16,9 +16,11 @@ image label.
 
 ## Build and distribute
 
-Install the intended complete Rustup toolchain on the image-building host
-using the normal verified installation process, with all selected targets
-and components. Do not modify that installation during the image build.
+The builder acquires the exact selected Rustup toolchain and required
+Clippy/rustfmt components when absent, preserving the existing selected
+targets and installed components. It does not interrogate rustc to select
+its sysroot. The checked-in bootstrap digest is the tested amd64 image;
+a different host architecture needs its own pinned bootstrap generation.
 The base starts with a pinned Debian 13 bootstrap, then installs the
 selected stable upstream toolchains using the signed December 2026
 archive snapshots in `stable.sources` and `stable.preferences`.
@@ -55,8 +57,8 @@ chmod 0644 /etc/sccache/runtime-image
 ```
 
 The runner accepts an explicit `--image sha256:...` as the first option
-for testing a different local image. It never pulls an image during a
-build. This initial implementation is for Linux rootful Docker and the
+for testing a different local image. A missing configured base is recovered automatically from the existing
+profile authority, as are missing approved derived images. This initial implementation is for Linux rootful Docker and the
 existing shared Unix-socket daemon. A remapped user namespace is not
 supported.
 

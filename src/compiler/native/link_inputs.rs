@@ -1555,6 +1555,10 @@ impl LinkInputs {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one driver planning transaction shares its selected closure and coordinate state"
+    )]
     fn prepare_mappings(
         &self,
         mut driver: driver::DriverPlan,

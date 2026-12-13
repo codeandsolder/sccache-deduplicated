@@ -16,8 +16,10 @@ output=$3
 here=$(dirname -- "$(realpath -- "$0")")
 # Rustup acquires the exact selected channel if it is not installed yet.
 # The path follows Rustup's installation layout; no rustc probe is needed.
-rustup toolchain install "$toolchain" --profile minimal --no-self-update >&2
 sysroot=${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$toolchain
+if [[ ! -x $sysroot/bin/rustc || ! -x $sysroot/bin/cargo || ! -x $sysroot/bin/clippy-driver || ! -x $sysroot/bin/rustfmt ]]; then
+    rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt --no-self-update >&2
+fi
 [[ -d $sysroot/bin && -d $sysroot/lib ]] || exit 65
 docker build --pull=false --provenance=false --sbom=false \
     -t "$base" -f "$here/Dockerfile.base" "$here"
