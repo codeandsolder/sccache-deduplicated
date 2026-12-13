@@ -109,7 +109,12 @@ impl NativeStore {
             for id in ids.by_ref().take(256) {
                 // The supplied tree or its constituent leases keep the
                 // content live throughout this observation and checkpoint.
-                pins.touch_blob(id, observed, self.inner.demand_generation);
+                pins.touch_blob(
+                    id,
+                    super::space::DemandKind::Input,
+                    observed,
+                    self.inner.demand_generation,
+                );
             }
         }
         Ok(())
@@ -495,19 +500,19 @@ mod demand_tests {
             let b = store
                 .lookup_tree(second)?
                 .context("missing ordinary tree")?;
-            assert_eq!(store.cache_distribution()?.demanded_in_epoch.objects, 0);
+            assert_eq!(store.cache_distribution()?.input_demand.in_epoch.objects, 0);
             store.record_input_demand([&a, &b])?;
             let report = store.cache_distribution()?;
-            assert_eq!(report.demanded_in_epoch.objects, 1);
-            assert_eq!(report.demanded_in_epoch.touches, 1);
+            assert_eq!(report.input_demand.in_epoch.objects, 1);
+            assert_eq!(report.input_demand.in_epoch.touches, 1);
             assert_eq!(report.shared_objects, 1);
             assert_eq!(report.owner_references, 2);
             store.checkpoint_usage()?;
         }
         let store = NativeStore::open(root)?;
-        assert_eq!(store.cache_distribution()?.demanded_in_epoch.touches, 1);
+        assert_eq!(store.cache_distribution()?.input_demand.in_epoch.touches, 1);
         assert!(matches!(store.evict_tree(first)?, Eviction::Removed { .. }));
-        assert_eq!(store.cache_distribution()?.demanded_in_epoch.touches, 1);
+        assert_eq!(store.cache_distribution()?.input_demand.in_epoch.touches, 1);
         let pins = store.reserve_blobs(&BTreeMap::from([(blob.id, blob.size)]))?;
         assert!(matches!(
             store.evict_tree(second)?,
@@ -529,19 +534,76 @@ mod demand_tests {
             .publish(&fingerprint, &manifest, vec![], ActionMode::Reuse)?
             .action;
         drop(pins);
-        assert_eq!(store.cache_distribution()?.demanded_in_epoch.touches, 1);
+        assert_eq!(store.cache_distribution()?.input_demand.in_epoch.touches, 1);
         store.evict(action)?;
         assert_eq!(store.collect_garbage(16)?.blobs, 1);
         let stage = store.stage(&b"foreground demand"[..])?;
         store.publish_tree(&NativeStore::blob_retention_manifest(blob)?, vec![stage])?;
-        assert_eq!(store.cache_distribution()?.demanded_in_epoch.objects, 0);
+        assert_eq!(store.cache_distribution()?.input_demand.in_epoch.objects, 0);
         store.checkpoint_usage()?;
         drop(store);
         assert_eq!(
             NativeStore::open(root)?
                 .cache_distribution()?
-                .demanded_in_epoch
+                .input_demand
+                .in_epoch
                 .objects,
+            0
+        );
+        Ok(())
+    }
+    #[test]
+    fn source_delivery_observations_follow_pending_content_lifetime() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let store = NativeStore::open(root)?;
+        let staged = store.stage(&b"retained delivery source"[..])?;
+        let blob = staged.reference();
+        let manifest = NativeStore::blob_retention_manifest(blob)?;
+        let tree = store.publish_tree(&manifest, vec![staged])?;
+        assert!(store.open_available_physical(blob)?.is_some());
+        assert_eq!(
+            store.cache_distribution()?.delivery_demand.in_epoch.objects,
+            0
+        );
+        let absent = BlobRef {
+            id: ContentId::of(b"missing"),
+            size: 7,
+        };
+        assert!(store.open_delivery_physical(absent)?.is_none());
+        assert_eq!(
+            store.cache_distribution()?.delivery_demand.in_epoch.objects,
+            0
+        );
+        assert!(store.open_delivery_physical(blob)?.is_some());
+        let report = store.cache_distribution()?;
+        assert_eq!(report.delivery_demand.in_epoch.touches, 1);
+        assert_eq!(report.input_demand.in_epoch.objects, 0);
+
+        let pins = store.reserve_blobs(&BTreeMap::from([(blob.id, blob.size)]))?;
+        assert!(matches!(store.evict_tree(tree)?, Eviction::Removed { .. }));
+        assert!(store.open_delivery_physical(blob)?.is_some());
+        assert_eq!(store.collect_garbage(16)?.blobs, 0);
+        assert_eq!(store.publish_tree(&manifest, vec![])?, tree);
+        drop(pins);
+        assert_eq!(
+            store.cache_distribution()?.delivery_demand.in_epoch.touches,
+            2
+        );
+        store.checkpoint_usage()?;
+        drop(store);
+
+        let store = NativeStore::open(root)?;
+        assert_eq!(
+            store.cache_distribution()?.delivery_demand.in_epoch.touches,
+            2
+        );
+        assert!(matches!(store.evict_tree(tree)?, Eviction::Removed { .. }));
+        assert_eq!(store.collect_garbage(16)?.blobs, 1);
+        let staged = store.stage(&b"retained delivery source"[..])?;
+        store.publish_tree(&manifest, vec![staged])?;
+        assert_eq!(
+            store.cache_distribution()?.delivery_demand.in_epoch.objects,
             0
         );
         Ok(())

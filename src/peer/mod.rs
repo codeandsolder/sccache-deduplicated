@@ -336,23 +336,15 @@ unsafe fn run(command: Command) -> Result<i32> {
             local_paths,
             output,
         } => attest_installation(&root, &manifests, recipe, &local_paths, &output),
-        Command::NativeAudit {
-            index,
-            schema,
-            without,
-            action_key,
-        } => audit_index(&index, schema.as_deref(), &without, action_key.as_deref()),
-        Command::ClusterInit { directory } => cluster_init(&directory),
-        Command::ClusterId { directory } => cluster_id(&directory),
-        Command::EnrollmentDirectory(directory) => print_enrollment_directory(&directory),
-        Command::ClusterMigrateRegistry { directory } => migrate_registry(&directory),
-        Command::ClusterRevoke { directory, peer } => cluster_revoke(&directory, peer),
-        Command::ClusterStatus {
-            client_config,
-            maintenance,
-        } => cluster_status(&client_config, maintenance),
-        Command::MigrateConfig { config, role } => migrate_config(&config, role),
-        Command::Auth(auth) => run_auth(auth),
+        management @ (Command::NativeAudit { .. }
+        | Command::ClusterInit { .. }
+        | Command::ClusterId { .. }
+        | Command::EnrollmentDirectory(_)
+        | Command::ClusterMigrateRegistry { .. }
+        | Command::ClusterRevoke { .. }
+        | Command::ClusterStatus { .. }
+        | Command::MigrateConfig { .. }
+        | Command::Auth(_)) => run_management(management),
         // SAFETY: this is executable startup; activation owns the preserved
         // inherited descriptors, and no runtime exists yet.
         Command::Scheduler(config, fds) => unsafe {
@@ -365,6 +357,36 @@ unsafe fn run(command: Command) -> Result<i32> {
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
         // SAFETY: fresh executable startup transfers the inherited descriptors.
         Command::Node(command) => unsafe { node::run(command) },
+    }
+}
+
+fn run_management(command: Command) -> Result<i32> {
+    match command {
+        Command::NativeAudit {
+            index,
+            schema,
+            without,
+            action_key,
+            reclaim_roots,
+        } => audit_index(
+            &index,
+            schema.as_deref(),
+            &without,
+            action_key.as_deref(),
+            reclaim_roots,
+        ),
+        Command::ClusterInit { directory } => cluster_init(&directory),
+        Command::ClusterId { directory } => cluster_id(&directory),
+        Command::EnrollmentDirectory(directory) => print_enrollment_directory(&directory),
+        Command::ClusterMigrateRegistry { directory } => migrate_registry(&directory),
+        Command::ClusterRevoke { directory, peer } => cluster_revoke(&directory, peer),
+        Command::ClusterStatus {
+            client_config,
+            maintenance,
+        } => cluster_status(&client_config, maintenance),
+        Command::MigrateConfig { config, role } => migrate_config(&config, role),
+        Command::Auth(auth) => run_auth(auth),
+        _ => anyhow::bail!("not a management command"),
     }
 }
 
@@ -684,9 +706,15 @@ fn audit_index(
     schema: Option<&str>,
     without: &[String],
     action_key: Option<&str>,
+    reclaim_roots: Option<u64>,
 ) -> Result<i32> {
     let audit = sccache::build_runtime::NativeIndexAudit::open(index)?;
-    if let Some(key) = action_key {
+    if let Some(limit) = reclaim_roots {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&audit.preview_reclamation(usize::try_from(limit)?)?)?
+        );
+    } else if let Some(key) = action_key {
         let digest = blake3::Hash::from_hex(key)?;
         let result = audit.action_result(sccache::build_runtime::ActionKey(*digest.as_bytes()))?;
         println!(
@@ -3830,7 +3858,7 @@ mod scheduler_tests {
             trace: None,
             ticket: Ticket([42; 32]),
             input_closure: input_blobs.clone().into(),
-            input_blobs,
+            input_blobs: Arc::new(input_blobs),
             estimated_result_bytes: None,
             receiver: None,
             delivery_profile: None,

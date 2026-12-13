@@ -83,6 +83,19 @@ pub(super) fn selected_child_executable(
 }
 
 impl DiscoveryPaths {
+    /// Combine actual frontend observations from complementary metadata
+    /// queries. Neither query alone describes the complete AST producer.
+    pub(super) fn extend(&mut self, other: Self) {
+        self.files.extend(other.files);
+        self.opened_files.extend(other.opened_files);
+        self.directories.extend(other.directories);
+        self.executed_files.extend(other.executed_files);
+        self.interpreter_files.extend(other.interpreter_files);
+        if self.first_followup_exec.is_none() {
+            self.first_followup_exec = other.first_followup_exec;
+        }
+    }
+
     pub(super) fn query(
         executable: &Path,
         arguments: &[OsString],

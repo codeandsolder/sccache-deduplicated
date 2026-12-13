@@ -8,7 +8,7 @@ use std::{
         Arc, OnceLock, TryLockError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -31,13 +31,34 @@ pub(super) enum Root {
     Tree(TreeId),
 }
 
-/// Root accesses and verified foreground input demand share the same batched
-/// persistence machinery, but are separate populations.
+/// Distinct sources of content-level reuse evidence. Delivery means an
+/// authorized source open, including replication, not a completed transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DemandKind {
+    Input,
+    Delivery,
+}
+
+impl DemandKind {
+    pub(super) const ALL: [Self; 2] = [Self::Input, Self::Delivery];
+
+    pub(super) const fn table(
+        self,
+    ) -> redb::TableDefinition<'static, &'static [u8; 32], &'static [u8]> {
+        match self {
+            Self::Input => super::BLOB_DEMAND,
+            Self::Delivery => super::BLOB_DELIVERY,
+        }
+    }
+}
+
+/// Root accesses and distinct content demand share batched persistence,
+/// but their populations and observation semantics remain separate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum UsageRoot {
     Result(ResultId),
     Tree(TreeId),
-    Blob(ContentId),
+    Blob(ContentId, DemandKind),
 }
 
 impl UsageRoot {
@@ -49,8 +70,11 @@ impl UsageRoot {
                 out[0] = 1;
                 out[1..].copy_from_slice(&id.0);
             }
-            Self::Blob(id) => {
-                out[0] = 2;
+            Self::Blob(id, kind) => {
+                out[0] = match kind {
+                    DemandKind::Input => 2,
+                    DemandKind::Delivery => 3,
+                };
                 out[1..].copy_from_slice(&id.0);
             }
         }
@@ -204,8 +228,27 @@ fn pressure_delay(deficit: u64, buffer: u64) -> Duration {
     Duration::from_millis(millis)
 }
 
+/// Monotonic elapsed times for the actual work in a maintenance pass.
+/// Total also includes policy observation, locking, and trace callbacks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpaceMaintenanceTiming {
+    pub total: Duration,
+    pub preparation: Duration,
+    pub planning: Duration,
+    pub retirement: Duration,
+    pub garbage_collection: Duration,
+    pub compaction: Duration,
+}
+
+fn timed<T>(elapsed: &mut Duration, operation: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = operation();
+    *elapsed = elapsed.saturating_add(started.elapsed());
+    result
+}
+
 /// Result of a bounded physical-space and resident-content maintenance pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceReport {
     pub available_bytes: u64,
     /// Verified allocation reserved for publication.
@@ -217,6 +260,11 @@ pub struct SpaceReport {
     /// Allocated live and pending-GC content; excludes staging forecasts.
     pub resident_bytes: u64,
     pub evicted_roots: usize,
+    /// Atomic retirement batches committed during this pass, including partial-owner selections.
+    pub evicted_groups: usize,
+    /// A planned group was no longer claimable; remaining groups were not applied.
+    pub plan_invalidated: bool,
+    pub timing: SpaceMaintenanceTiming,
     /// Advisory batch estimate; concurrent pins/publications can change actual reclaim.
     pub reclamation: Option<ReclamationPlan>,
     /// Redundant singleton metadata removed without unreferencing any blob.
@@ -378,23 +426,49 @@ impl NativeStore {
         self.record_indexed_usage(root)
     }
 
+    // A caller has already opened a verified physical source. Usage is
+    // advisory: never fail a delivery because its observation failed.
+    pub(crate) fn record_delivery_open(&self, id: ContentId) {
+        if let Err(error) = self.record_indexed_usage(UsageRoot::Blob(id, DemandKind::Delivery)) {
+            log::warn!("could not observe native CAS source delivery: {error:#}");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tree_usage_hits(&self, id: crate::TreeId) -> Result<u64> {
+        Ok(self
+            .inner
+            .lock_pins()?
+            .usage
+            .get(&UsageRoot::Tree(id))
+            .map_or(0, |record| record.hits))
+    }
+
     pub(super) fn record_indexed_usage(&self, root: UsageRoot) -> Result<()> {
         let mut pins = self.inner.lock_pins()?;
         // A known score belongs to a committed root; retirement removes
         // the score under this same lock after the index transaction.
         // This fast path avoids a database read on ordinary reuse.
         if pins.usage.contains_key(&root) {
-            pins.touch(root);
+            pins.touch_indexed(root, self.inner.demand_generation);
             return Ok(());
         }
         let read = self.inner.db.begin_read()?;
         let exists = match root {
             UsageRoot::Result(id) => read.open_table(RESULTS)?.get(&id.0)?.is_some(),
             UsageRoot::Tree(id) => read.open_table(TREES)?.get(&id.0)?.is_some(),
-            UsageRoot::Blob(id) => read.open_table(super::BLOBS)?.get(&id.0)?.is_some(),
+            UsageRoot::Blob(id, _) => {
+                // Pending content can still serve an authorized reader. Its
+                // record survives resurrection but is retired with GC.
+                read.open_table(super::BLOBS)?.get(&id.0)?.is_some()
+                    || read
+                        .open_table(super::PENDING_DELETIONS)?
+                        .get(&id.0)?
+                        .is_some()
+            }
         };
         if exists {
-            pins.touch(root);
+            pins.touch_indexed(root, self.inner.demand_generation);
         }
         drop(pins);
         Ok(())
@@ -444,7 +518,7 @@ impl NativeStore {
     /// consuming the ready buffer can wake an otherwise idle pass immediately.
     /// If reclaiming is stalled (for example all roots are pinned), ignore
     /// further wakeups until the next regular observation.
-    pub async fn wait_for_space_maintenance(&self, previous: Option<SpaceReport>) {
+    pub async fn wait_for_space_maintenance(&self, previous: Option<&SpaceReport>) {
         let delay = previous.map_or(IDLE_MAINTENANCE, |report| report.next_pass_after);
         if previous.is_some_and(|report| report.target_satisfied) {
             let _ = tokio::time::timeout(delay, self.inner.space_wakeup.notified()).await;
@@ -479,6 +553,7 @@ impl NativeStore {
                 return Err(anyhow!("native maintenance lock poisoned"));
             }
         };
+        let started = Instant::now();
         self.reconcile_allocations(4096)?;
         self.inner.checkpoint_integrity(true)?;
         #[cfg(target_os = "linux")]
@@ -502,6 +577,7 @@ impl NativeStore {
             drop(state);
             incoming
         };
+        let preparation = started.elapsed();
         let mut report = self.reclaim(
             policy,
             || {
@@ -517,10 +593,13 @@ impl NativeStore {
             || self.available_bytes(),
             observe_eviction,
         )?;
+        report.timing.preparation = preparation;
         if report.target_satisfied && report.evicted_roots == 0 {
-            report.compacted_retention_roots =
-                self.compact_retention(policy.max_evictions_per_pass)?;
+            report.compacted_retention_roots = timed(&mut report.timing.compaction, || {
+                self.compact_retention(policy.max_evictions_per_pass)
+            })?;
         }
+        report.timing.total = started.elapsed();
         Ok(Some(report))
     }
 
@@ -532,82 +611,71 @@ impl NativeStore {
         mut available: impl FnMut() -> Result<u64>,
         mut observe_eviction: impl FnMut(EvictionObservation),
     ) -> Result<SpaceReport> {
-        // A forecast consumes filesystem headroom only. A verified,
-        // admitted publication consumes resident headroom only: its staging
-        // files already occupy filesystem blocks.
-        let staging_limit = self.staging_limit(policy)?;
-        let resident_target = policy.target_resident_bytes.map_or(u64::MAX, |target| {
-            target.min(policy.resident_limit().saturating_sub(incoming.resident))
-        });
-        let available_target = policy
-            .target_available_bytes
-            .max(policy.min_available_bytes.saturating_add(incoming.forecast));
-        let mut collected = self.collect_garbage(policy.gc_batch)?;
+        let targets = ReclaimTargets::new(self, policy, incoming)?;
+        let mut timing = SpaceMaintenanceTiming::default();
+        let mut collected = timed(&mut timing.garbage_collection, || {
+            self.collect_garbage(policy.gc_batch)
+        })?;
         let mut progress = collected.blobs != 0;
         let mut observe = || -> Result<(u64, u64, SpaceCharges)> {
             let charges = reservations()?;
             Ok((available()?, self.resident_bytes()?, charges))
         };
-        let needs_reclaim = |free: u64, resident: u64, charges: SpaceCharges| -> Result<bool> {
-            Ok(
-                (charges.forecast <= staging_limit.saturating_sub(incoming.forecast)
-                    && free.saturating_sub(charges.forecast) < available_target)
-                    || (charges.admitted
-                        <= policy.resident_limit().saturating_sub(incoming.resident)
-                        && self.confirmed_resident(resident)?.saturating_add(
-                            if self.inner.allocation_policy.deferred() {
-                                0
-                            } else {
-                                charges.admitted
-                            },
-                        ) > resident_target),
-            )
-        };
         let (mut free, mut resident, mut charges) = observe()?;
         let mut evicted_roots = 0;
+        let mut evicted_groups = 0;
+        let mut plan_invalidated = false;
         let mut reclamation = None;
-        if needs_reclaim(free, resident, charges)? {
-            #[cfg(target_os = "linux")]
-            self.drop_idle_views(None)?;
-            let plan = self.plan_evictions(policy.max_evictions_per_pass)?;
+        if targets.needs_reclaim(self, free, resident, charges)? {
+            let plan = timed(&mut timing.planning, || {
+                #[cfg(target_os = "linux")]
+                self.drop_idle_views(None)?;
+                self.plan_evictions(policy.max_evictions_per_pass)
+            })?;
             reclamation = Some(plan.report);
             let previous_free = free;
             (free, resident, charges) = observe()?;
             progress |= free > previous_free;
             let mut start = 0;
             for end in plan.batch_ends {
-                if !needs_reclaim(free, resident, charges)? {
+                if !targets.needs_reclaim(self, free, resident, charges)? {
                     break;
                 }
-                let observations = self.evict_batch(&plan.targets[start..end])?;
+                let observations = timed(&mut timing.retirement, || {
+                    self.evict_batch(&plan.targets[start..end])
+                })?;
                 if observations.is_empty() {
                     // A concurrent lease may have blocked an earlier group.
                     // Later selections can depend on that group, so replan.
+                    plan_invalidated = true;
                     break;
                 }
                 start = end;
                 evicted_roots += observations.len();
+                evicted_groups += 1;
                 for event in observations {
                     observe_eviction(event);
                 }
                 progress = true;
-                collected.merge(self.collect_garbage(policy.gc_batch)?);
+                collected.merge(timed(&mut timing.garbage_collection, || {
+                    self.collect_garbage(policy.gc_batch)
+                })?);
                 (free, resident, charges) = observe()?;
             }
         }
         let net_available = free.saturating_sub(charges.forecast);
         let projected_resident = resident.saturating_add(charges.admitted);
-        let physical_deficit = available_target.saturating_sub(net_available);
-        let resident_deficit = projected_resident.saturating_sub(resident_target);
+        let physical_deficit = targets.available.saturating_sub(net_available);
+        let resident_deficit = projected_resident.saturating_sub(targets.resident);
         let target_satisfied = physical_deficit == 0 && resident_deficit == 0;
         let next_pass_after = if progress {
             pressure_delay(
                 physical_deficit,
-                available_target.saturating_sub(policy.min_available_bytes),
+                targets.available.saturating_sub(policy.min_available_bytes),
             )
             .min(pressure_delay(
                 resident_deficit,
-                policy.resident_limit().saturating_sub(resident_target),
+                policy.resident_limit().saturating_sub(targets.resident),
             ))
         } else {
             IDLE_MAINTENANCE
@@ -619,6 +687,9 @@ impl NativeStore {
             staged_bytes: charges.staged,
             resident_bytes: resident,
             evicted_roots,
+            evicted_groups,
+            plan_invalidated,
+            timing,
             reclamation,
             compacted_retention_roots: 0,
             collected_blobs: collected.blobs,
@@ -638,8 +709,61 @@ impl NativeStore {
     }
 }
 
+/// Admission-aware pressure targets shared by every observation in a pass.
+struct ReclaimTargets {
+    policy: SpacePolicy,
+    incoming: SpaceDemand,
+    staging_limit: u64,
+    available: u64,
+    resident: u64,
+}
+
+impl ReclaimTargets {
+    fn new(store: &NativeStore, policy: SpacePolicy, incoming: SpaceDemand) -> Result<Self> {
+        // Forecasts consume filesystem headroom; verified admitted files
+        // already occupy filesystem blocks and consume resident headroom.
+        Ok(Self {
+            policy,
+            incoming,
+            staging_limit: store.staging_limit(policy)?,
+            available: policy
+                .target_available_bytes
+                .max(policy.min_available_bytes.saturating_add(incoming.forecast)),
+            resident: policy.target_resident_bytes.map_or(u64::MAX, |target| {
+                target.min(policy.resident_limit().saturating_sub(incoming.resident))
+            }),
+        })
+    }
+
+    fn needs_reclaim(
+        &self,
+        store: &NativeStore,
+        free: u64,
+        resident: u64,
+        charges: SpaceCharges,
+    ) -> Result<bool> {
+        Ok(
+            (charges.forecast <= self.staging_limit.saturating_sub(self.incoming.forecast)
+                && free.saturating_sub(charges.forecast) < self.available)
+                || (charges.admitted
+                    <= self
+                        .policy
+                        .resident_limit()
+                        .saturating_sub(self.incoming.resident)
+                    && store.confirmed_resident(resident)?.saturating_add(
+                        if store.inner.allocation_policy.deferred() {
+                            0
+                        } else {
+                            charges.admitted
+                        },
+                    ) > self.resident),
+        )
+    }
+}
+
 mod eviction;
-pub use eviction::ReclamationPlan;
+pub(super) use eviction::preview_reclamation;
+pub use eviction::{ReclamationDemand, ReclamationPlan};
 mod retention;
 pub(super) use retention::RetentionSweep;
 
@@ -703,8 +827,22 @@ impl super::Pins {
         self.dirty_usage.insert(root);
     }
 
-    pub(super) fn touch_blob(&mut self, id: ContentId, observed: u64, generation: u64) {
-        let root = UsageRoot::Blob(id);
+    fn touch_indexed(&mut self, root: UsageRoot, generation: u64) {
+        if let UsageRoot::Blob(id, kind) = root {
+            self.touch_blob(id, kind, now_ms(), generation);
+        } else {
+            self.touch(root);
+        }
+    }
+
+    pub(super) fn touch_blob(
+        &mut self,
+        id: ContentId,
+        kind: DemandKind,
+        observed: u64,
+        generation: u64,
+    ) {
+        let root = UsageRoot::Blob(id, kind);
         self.touch_at(root, observed);
         self.usage.entry(root).or_default().demand_generation = generation;
     }

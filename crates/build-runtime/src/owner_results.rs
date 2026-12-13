@@ -9,7 +9,7 @@ use crate::{
     OwnerLeaseTransport, OwnerMissEvidence, PeerId, RemoteResult, ResultCatalog,
     ResultCatalogStats, ResultId, ResultManifest, ResultReceipt, VerifiedOwnerManifest,
     analytics::{DuplicateMisses, DuplicatePublication},
-    coordinator::{ActionFlight, ActionFlights, FlightAdmission},
+    coordinator::{ActionFlight, ActionFlights, FlightAdmission, ReuseSelection},
     wire::{RecomputeWitness, TraceContext},
 };
 
@@ -252,7 +252,25 @@ impl OwnerResults {
         rejected_discoveries: Option<&BTreeSet<u64>>,
     ) -> Result<(OwnerAdmission, Option<u64>)> {
         let key = fingerprint.key()?;
-        let reservation = self.flights.reserve(key, trace)?;
+        let selection = if mode == ActionMode::Reuse {
+            Some(match rejected_discoveries {
+                None => ReuseSelection::Exact,
+                Some(rejected) => ReuseSelection::Discovery(crate::ContentId(
+                    crate::identity::typed_digest(b"sccache-discovery-selection-v1\0", rejected)?,
+                )),
+            })
+        } else {
+            None
+        };
+        let reservation = self.flights.reserve(key, trace, selection)?;
+        if let FlightAdmission::InFlight(producer) = &reservation
+            && producer.confirmed_miss
+        {
+            // The identical lookup has already proved that no receipt is
+            // usable for this generation. In particular, do not probe the
+            // same unavailable owner while its producer negotiates inputs.
+            return Ok((OwnerAdmission::InFlight(producer.clone()), None));
+        }
         let (previous, owner_miss) = if mode == ActionMode::Reuse {
             let (lookup, generation) = if let Some(rejected) = rejected_discoveries {
                 self.lookup_discovery(key, rejected).await?
@@ -294,6 +312,9 @@ impl OwnerResults {
         let admission = match reservation {
             FlightAdmission::InFlight(producer) => OwnerAdmission::InFlight(producer),
             FlightAdmission::Reserved(flight) => {
+                if let Some(selection) = selection {
+                    flight.confirm_miss(selection)?;
+                }
                 OwnerAdmission::Compile(Box::new(OwnerCompilePermit {
                     flight,
                     fingerprint,
@@ -357,7 +378,7 @@ impl OwnerResults {
         if target == witness.producer {
             return Ok(None);
         }
-        let FlightAdmission::Reserved(flight) = self.flights.reserve(key, trace)? else {
+        let FlightAdmission::Reserved(flight) = self.flights.reserve(key, trace, None)? else {
             return Ok(None);
         };
         let Some(receipt) = self.receipt(key).await? else {

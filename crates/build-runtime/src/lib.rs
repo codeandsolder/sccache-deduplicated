@@ -220,7 +220,8 @@ pub use coordinator::FlightObservation;
 mod remote_ingress;
 #[cfg(all(unix, feature = "store"))]
 pub use remote_ingress::{
-    PackageCatalogFuture, RemoteTreeOffers, TreeIngressFuture, TreeIngressTransport,
+    PackageCatalogFuture, PackageCatalogQuery, RemoteTreeOffers, TreeIngressFuture,
+    TreeIngressTransport,
 };
 #[cfg(all(unix, feature = "store"))]
 mod transfer;
@@ -234,8 +235,8 @@ mod session;
 pub use session::{
     AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, DeliveryReceipt, MaintenanceLeases,
     NativeInputRejected, NativeInputSource, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
-    NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation, SchedulePreparation,
-    ScheduleReservation, SessionLimits,
+    NativeUploadAlreadyStaged, PlacementInputs, PreparedRecompute, RecomputePreparation,
+    SchedulePreparation, ScheduleReservation, SessionLimits,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;
@@ -244,9 +245,10 @@ pub use store::{
     BlobAcquisition, CacheAnalyticsSampler, CacheStats, ComponentAudit, Eviction,
     EvictionObservation, EvictionTarget, GarbageCollected, LeasedContent, NativeIndexAudit,
     NativeStore, PackageArchiveLease, PackageDecoder, PackageImport, PackageImportLimits,
-    PackagePolicy, PackagePreparation, PackageSlot, PhysicalStager, Published, ReclamationPlan,
-    ResultCatalog, ResultLease, ResultReceipt, SchemaInventory, SpaceReport, SpaceStatus,
-    StageBudget, StageSpaceExhausted, StageSpaceTooLarge, StagedBlob, TreeLease, UploadReservation,
+    PackagePolicy, PackagePreparation, PackageSlot, PhysicalStager, Published, ReclamationDemand,
+    ReclamationPlan, ReclamationPreview, ResultCatalog, ResultLease, ResultReceipt,
+    SchemaInventory, SpaceMaintenanceTiming, SpaceReport, SpaceStatus, StageBudget,
+    StageSpaceExhausted, StageSpaceTooLarge, StagedBlob, TreeLease, UploadReservation,
     VerifiedPackage, decode_package_process,
 };
 

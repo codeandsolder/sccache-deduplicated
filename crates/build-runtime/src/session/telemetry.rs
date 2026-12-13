@@ -103,6 +103,12 @@ impl NativeSessions {
         });
         Ok(SessionStatus {
             max_sessions: self.limits.max_sessions,
+            admission_in_use: self.limits.max_sessions - self.admission_slots.available_permits(),
+            action_in_use: self.limits.max_sessions - self.session_slots.available_permits(),
+            required_delivery_in_use: self.limits.max_sessions
+                - self.required_delivery_slots.available_permits(),
+            advisory_delivery_in_use: self.limits.max_sessions
+                - self.advisory_delivery_slots.available_permits(),
             manifest_budget_bytes: self.limits.max_manifest_cache_bytes,
             tickets,
             manifests,
@@ -132,7 +138,7 @@ impl NativeSessions {
                     }
                     match session.phase {
                         Phase::Admitting(_) => status.admitting += 1,
-                        Phase::Pending(_) => status.pending += 1,
+                        Phase::TreeOpening(_) | Phase::Pending(_) => status.pending += 1,
                         Phase::Publishing(_) => status.publishing += 1,
                         Phase::Ready(_) => status.ready += 1,
                         Phase::Failed => status.failed += 1,

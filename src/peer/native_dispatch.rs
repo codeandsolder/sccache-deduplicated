@@ -330,7 +330,7 @@ impl Shared {
                 &self.queue,
                 WorkerPreparation {
                     cancelled: job.cancelled.clone(),
-                    input_blobs: assignment.input_blobs,
+                    input_blobs: Arc::unwrap_or_clone(assignment.input_blobs),
                     on_progress: &mut on_progress,
                     on_authorized: || async {
                         match job
@@ -525,7 +525,7 @@ fn spawn_maintenance(
             tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
-                () = shared.worker.wait_for_local_maintenance(previous) => {}
+                () = shared.worker.wait_for_local_maintenance(previous.as_ref()) => {}
             }
             previous =
                 match tokio::task::spawn_blocking(move || shared.worker.maintain_local_store())
