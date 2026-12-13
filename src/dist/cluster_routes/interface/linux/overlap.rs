@@ -24,7 +24,7 @@ impl Record {
     fn new(now: Instant) -> Self {
         Self {
             counters: Arc::default(),
-            previous: FlowFlowSample::default(),
+            previous: FlowSample::default(),
             isolated: 0,
             isolated_at: now,
             seen: now,
@@ -200,7 +200,7 @@ impl Learner {
         self.flows
             .iter()
             .filter_map(|(&key, record)| {
-                let count = record.counters.active.load(Ordering::Relaxed);
+                let count = record.counters.active_count();
                 (count != 0).then_some((key, count))
             })
             .collect()

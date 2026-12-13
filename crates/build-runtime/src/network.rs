@@ -130,6 +130,15 @@ impl FlowCounters {
         }
     }
 
+    /// Number of currently registered transfers.
+    #[must_use = "active flows describe current traffic"]
+    pub fn active_count(&self) -> u64 {
+        self.activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active as u64
+    }
+
     /// Snapshot the byte total and active-transfer epoch.
     #[must_use = "use the observation to measure a complete window"]
     pub fn sample(&self) -> FlowSample {
