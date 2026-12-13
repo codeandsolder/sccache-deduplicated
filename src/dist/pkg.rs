@@ -32,6 +32,7 @@ pub(crate) use inputs::{CompilerInputs, InputRole};
 /// Native package and the execution search environment selected by its
 /// discovery. No caller path list is used as the compiler's runtime contract.
 #[cfg(target_os = "linux")]
+#[derive(Clone)]
 pub struct NativeToolchain {
     pub mapping: crate::build_runtime::MappedTree,
     pub search: Option<NativeSearchEnvironment>,
@@ -40,6 +41,7 @@ pub struct NativeToolchain {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone)]
 pub struct NativeSearchEnvironment {
     pub path: Option<Vec<u8>>,
     pub libraries: Option<Vec<u8>>,
@@ -80,6 +82,7 @@ mod toolchain_imp {
     use crate::errors::{Context, Result, bail};
 
     /// One discovered physical file and its optional normalized content.
+    #[derive(Clone)]
     struct ToolchainFile {
         source: super::InputSource,
         generated: Option<Vec<u8>>,
@@ -98,12 +101,13 @@ mod toolchain_imp {
         }
     }
 
-    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     struct LoaderContext {
         cwd: PathBuf,
         environment: BTreeMap<OsString, OsString>,
     }
 
+    #[derive(Clone)]
     pub struct ToolchainPackageBuilder {
         // Put dirs and file in a deterministic order (map from logical path to physical path)
         file_set: BTreeMap<PathBuf, ToolchainFile>,
@@ -133,6 +137,29 @@ mod toolchain_imp {
 
         pub fn add_root_mapping(&mut self, local_root: PathBuf, logical_root: PathBuf) {
             self.roots.add(local_root, logical_root);
+        }
+
+        /// Realize a new coordinate using the already observed physical graph.
+        /// Re-index file placements without rediscovering the filesystem.
+        pub(crate) fn with_root_mapping(
+            mut self,
+            local: PathBuf,
+            logical: PathBuf,
+        ) -> Result<Self> {
+            self.add_root_mapping(local, logical);
+            for (_, file) in std::mem::take(&mut self.file_set) {
+                let destination =
+                    relative_tree_path(self.roots.map(&file.source.resolved).into_owned());
+                match self.file_set.entry(destination) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(file);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        entry.get_mut().merge(file)?;
+                    }
+                }
+            }
+            Ok(self)
         }
 
         /// Add paths that every packaged toolchain requires.
@@ -800,6 +827,7 @@ mod toolchain_imp {
 /// An unaliased file needs no separate spelling allocation. All declarations
 /// of a logical file must select the same physical path, and every observed
 /// alias must still select it when the inventory is consumed.
+#[derive(Clone)]
 struct InputSource {
     resolved: PathBuf,
     aliases: Vec<PathBuf>,
@@ -987,6 +1015,7 @@ impl InputTreePaths {
 
 /// Toolchain root relocation is independent of observed filesystem topology.
 #[cfg(target_os = "linux")]
+#[derive(Clone)]
 struct ToolchainRoots {
     mappings: super::roots::RootTable<PathBuf>,
     // Declared installation aliases are resolved before walking physical paths;
@@ -1107,7 +1136,7 @@ pub(crate) fn literal_input_coordinates(path: &Path) -> Result<LiteralInputCoord
 /// traversed directories and symlink entries along the way. No tree entry
 /// contains a parent component, and no file is emitted beneath a symlink.
 #[cfg(unix)]
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PhysicalInputLayout {
     directories: std::collections::BTreeSet<PathBuf>,
     links: std::collections::BTreeMap<PathBuf, PathBuf>,

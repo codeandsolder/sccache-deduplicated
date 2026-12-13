@@ -16,6 +16,10 @@ use crate::compiler::{
 use anyhow::{Context, Result, ensure};
 
 const DEP_TARGET: &str = "__sccache_compound_input__";
+const DEP_PREFIX: [&str; 5] = ["-M", "-MF", "-", "-MT", DEP_TARGET];
+
+mod projection;
+pub(super) use projection::{ProjectedSource, SourceObservation, SourceProbe};
 
 #[derive(Default)]
 pub(super) struct CompileGraph {
@@ -25,6 +29,7 @@ pub(super) struct CompileGraph {
     pub inputs: BTreeSet<PathBuf>,
     pub tools: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
+    pub source_probe: Option<SourceProbe>,
 }
 
 fn gcc_frontend(program: &Path) -> bool {
@@ -353,13 +358,7 @@ fn dependency_arguments(
     clang_sources: Option<&BTreeSet<PathBuf>>,
 ) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
     let (arguments, inputs) = strip_arguments(arguments, cwd, gcc, clang_sources)?;
-    let mut result = vec![
-        "-M".into(),
-        "-MF".into(),
-        "-".into(),
-        "-MT".into(),
-        DEP_TARGET.into(),
-    ];
+    let mut result = DEP_PREFIX.map(OsString::from).to_vec();
     result.extend(arguments);
     Ok((result, inputs))
 }
@@ -587,6 +586,14 @@ impl CompileGraph {
         });
         let (query, inputs) = dependency_arguments(arguments, cwd, gcc, clang_sources.as_ref())?;
         graph.inputs.extend(inputs);
+        graph.source_probe = SourceProbe::new(
+            stages,
+            arguments,
+            &query[DEP_PREFIX.len()..],
+            &graph.generated,
+            cwd,
+            gcc,
+        )?;
         if stages
             .iter()
             .any(|(program, args)| preprocesses(program, args))
