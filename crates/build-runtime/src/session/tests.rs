@@ -1188,6 +1188,78 @@ fn unassigned_origin_cannot_execute_or_publish_an_action() -> Result<()> {
 }
 
 #[test]
+fn worker_replacement_revokes_only_exact_unfinished_allocations() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let worker = test_peer(1);
+    let action = request()?;
+    let assign = |ticket, job| -> Result<()> {
+        service.schedule(ticket, &action, test_peer(9), selection(), |_, _| {
+            Ok(ScheduleReply::Assigned(WorkerAllocation {
+                worker_name: Some("fixture-worker".into()),
+                peer: worker,
+                routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
+                job,
+                auth: "proof".into(),
+            }))
+        })?;
+        Ok(())
+    };
+    let admit = || {
+        service.admit(
+            None,
+            action.clone(),
+            Publisher::Client,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+    };
+    let NativeAdmission::Compile { ticket } = admit()? else {
+        bail!("expected compilation");
+    };
+    assign(ticket, 42)?;
+    let claim = crate::wire::ReceiptClaim { ticket, job: 42 };
+    service.revoke_worker_job(test_peer(2), claim)?;
+    service.revoke_worker_job(worker, crate::wire::ReceiptClaim { ticket, job: 43 })?;
+    assert_eq!(service.status(ticket)?, NativeStatus::Compiling);
+    service.revoke_worker_job(worker, claim)?;
+    assert_eq!(
+        service
+            .status(ticket)
+            .unwrap_err()
+            .downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Expired)
+    );
+    let NativeAdmission::Compile {
+        ticket: replacement,
+    } = admit()?
+    else {
+        bail!("lost allocation must release single-flight ownership");
+    };
+    assign(replacement, 43)?;
+    service.revoke_worker_job(worker, claim)?;
+    assert_eq!(service.status(replacement)?, NativeStatus::Compiling);
+    let publisher = Publisher::Worker {
+        peer: worker,
+        job: 43,
+    };
+    let result = manifest(b"object");
+    let blob = result.outputs["obj"].test_file_blob();
+    service.begin(replacement, publisher, result.clone())?;
+    service.publish_worker(replacement, &result, &[(blob, b"object")])?;
+    assert_eq!(service.commit(replacement, publisher)?, result);
+    service.revoke_worker_job(
+        worker,
+        crate::wire::ReceiptClaim {
+            ticket: replacement,
+            job: 43,
+        },
+    )?;
+    assert_eq!(service.status(replacement)?, NativeStatus::Ready(result));
+    Ok(())
+}
+
+#[test]
 fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let service = service(dir.path())?;

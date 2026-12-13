@@ -782,6 +782,9 @@ pub struct HeartbeatServerResult {
     pub is_new: bool,
     // Includes accepted jobs and assignment RPC reservations.
     pub assigned_job_ids: Vec<JobId>,
+    // Scheduler-local exact capabilities invalidated by worker replacement.
+    #[serde(skip)]
+    pub lost_jobs: Vec<crate::build_runtime::wire::ReceiptClaim>,
 }
 
 // Status

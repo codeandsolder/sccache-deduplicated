@@ -1029,6 +1029,7 @@ struct JobDetail {
     #[cfg(feature = "scheduler-dashboard")]
     trace: Option<sccache::latency_trace::TraceContext>,
     server_id: ServerId,
+    ticket: sccache::build_runtime::wire::Ticket,
     state: JobState,
     // Time spent in the current phase, not the total time since allocation.
     state_since: Instant,
@@ -1368,6 +1369,7 @@ impl Scheduler {
         Ok(HeartbeatServerResult {
             is_new: false,
             assigned_job_ids,
+            lost_jobs: Vec::new(),
         })
     }
 
@@ -1465,6 +1467,7 @@ struct Reservation {
     trace: Option<sccache::latency_trace::TraceContext>,
     job_id: JobId,
     server_id: ServerId,
+    ticket: sccache::build_runtime::wire::Ticket,
     auth: String,
     prediction: Option<placement::PlacementEstimate>,
     estimated_result_bytes: Option<u64>,
@@ -1903,6 +1906,7 @@ impl Scheduler {
             trace: assignment.trace,
             job_id,
             server_id,
+            ticket: assignment.ticket,
             auth,
             prediction,
             estimated_result_bytes,
@@ -2019,6 +2023,7 @@ impl Scheduler {
             trace,
             job_id,
             server_id,
+            ticket,
             auth,
             prediction,
             ..
@@ -2038,7 +2043,9 @@ impl Scheduler {
             let Some(details) = servers.get_mut(&server_id) else {
                 let msg = format!("Job {job_id} assignment completed after server disappeared");
                 warn!("{msg}");
-                return Ok(AllocJobResult::Fail { msg });
+                return Err(
+                    anyhow::Error::new(sccache::build_runtime::NativeServiceBusy).context(msg),
+                );
             };
             if !details.jobs_assigned.contains_key(&job_id)
                 || !details.jobs_assigning.contains_key(&job_id)
@@ -2047,7 +2054,9 @@ impl Scheduler {
                     "Job {job_id} assignment reservation was cleaned up before allocation completed"
                 );
                 warn!("{msg}");
-                return Ok(AllocJobResult::Fail { msg });
+                return Err(
+                    anyhow::Error::new(sccache::build_runtime::NativeServiceBusy).context(msg),
+                );
             }
 
             // Publish the job and retire its reservation under both locks.
@@ -2059,6 +2068,7 @@ impl Scheduler {
                         #[cfg(feature = "scheduler-dashboard")]
                         trace,
                         server_id,
+                        ticket,
                         state,
                         state_since: Instant::now(),
                         missing_since: None,
@@ -2730,6 +2740,7 @@ impl SchedulerIncoming for Scheduler {
 
         Self::prune_servers(&mut servers, &mut jobs);
 
+        let mut lost_jobs = Vec::new();
         match servers.get_mut(&server_id) {
             Some(ref mut details) if details.server_nonce == server_nonce => {
                 let now = Instant::now();
@@ -2757,8 +2768,11 @@ impl SchedulerIncoming for Scheduler {
             Some(ref mut details) if details.server_nonce != server_nonce => {
                 for job_id in details.jobs_assigned.keys() {
                     log_lost_job(*job_id, server_id, "worker_restarted", jobs.get(job_id));
-                    if jobs.remove(job_id).is_none() {
-                        warn!("Unknown job found when replacing server {server_id}: {job_id}");
+                    if let Some(job) = jobs.remove(job_id) {
+                        lost_jobs.push(sccache::build_runtime::wire::ReceiptClaim {
+                            job: job_id.0,
+                            ticket: job.ticket,
+                        });
                     }
                 }
             }
@@ -2790,6 +2804,7 @@ impl SchedulerIncoming for Scheduler {
         Ok(HeartbeatServerResult {
             is_new: true,
             assigned_job_ids: Vec::new(),
+            lost_jobs,
         })
     }
 
@@ -5636,7 +5651,7 @@ mod scheduler_tests {
     }
 
     #[tokio::test]
-    async fn allocation_fails_if_assignment_is_cleaned_up() {
+    async fn cleaned_assignment_releases_capacity_and_allows_fresh_allocation() -> Result<()> {
         let scheduler = Arc::new(Scheduler::new());
         let server_id: ServerId = ServerId::from_digest([1; 32]);
         let server_nonce = ServerNonce::new();
@@ -5648,11 +5663,15 @@ mod scheduler_tests {
             server_id,
             server_nonce,
         };
-        let allocation = test_allocate(Arc::clone(&scheduler), &requester, 'c')
-            .await
-            .unwrap();
-
-        assert!(matches!(allocation, AllocJobResult::Fail { .. }));
+        let result = test_allocate(Arc::clone(&scheduler), &requester, 'c').await;
+        assert!(matches!(
+            result,
+            Err(error) if error.is::<sccache::build_runtime::NativeServiceBusy>()
+        ));
         assert_no_assigned_jobs(&scheduler, &server_id);
+        let allocation = test_allocate(Arc::clone(&scheduler), &AcceptAssign, 'c').await?;
+        assert!(matches!(allocation, AllocJobResult::Success { .. }));
+        assert_eq!(scheduler.handle_status()?.in_progress, 1);
+        Ok(())
     }
 }

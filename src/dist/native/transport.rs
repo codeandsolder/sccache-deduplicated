@@ -627,19 +627,23 @@ impl NativeCacheClient {
         let super::ActionRole::Worker(job) = self.role else {
             anyhow::bail!("dependency observation requires worker identity");
         };
-        self.mesh_watch(
-            self.peer.scheduler_id(),
-            sccache_cluster_identity::Role::Scheduler,
-            &self.cache_routes(),
-            MESH_WAIT_DEPENDENCY,
-            &DependencyWatch {
-                ticket,
-                job: job.0,
-                sequence,
-            },
-            RequestDeadline::new(deadline.saturating_duration_since(std::time::Instant::now()))?,
-        )
-        .await
+        let result: std::result::Result<_, crate::build_runtime::wire::LeaseRenewalFailure> = self
+            .mesh_watch(
+                self.peer.scheduler_id(),
+                sccache_cluster_identity::Role::Scheduler,
+                &self.cache_routes(),
+                MESH_WAIT_DEPENDENCY,
+                &DependencyWatch {
+                    ticket,
+                    job: job.0,
+                    sequence,
+                },
+                RequestDeadline::new(
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                )?,
+            )
+            .await?;
+        result.map_err(control_failure)
     }
 
     pub(super) async fn watch_publication(
@@ -649,15 +653,17 @@ impl NativeCacheClient {
         deadline: RequestDeadline,
     ) -> Result<crate::build_runtime::wire::PublicationState> {
         use crate::build_runtime::wire::{MESH_WATCH_PUBLICATION, PublicationWatch};
-        self.mesh_watch(
-            self.peer.scheduler_id(),
-            sccache_cluster_identity::Role::Scheduler,
-            &self.cache_routes(),
-            MESH_WATCH_PUBLICATION,
-            &PublicationWatch { ticket, preview },
-            deadline,
-        )
-        .await
+        let result: std::result::Result<_, crate::build_runtime::wire::LeaseRenewalFailure> = self
+            .mesh_watch(
+                self.peer.scheduler_id(),
+                sccache_cluster_identity::Role::Scheduler,
+                &self.cache_routes(),
+                MESH_WATCH_PUBLICATION,
+                &PublicationWatch { ticket, preview },
+                deadline,
+            )
+            .await?;
+        result.map_err(control_failure)
     }
 
     /// A bounded unary lifecycle operation is one logical exchange across
@@ -746,9 +752,20 @@ impl NativeCacheClient {
         timeout: Duration,
     ) -> Result<crate::build_runtime::wire::LeaseRenewal> {
         use crate::build_runtime::wire::{LeaseRenewal, LeaseRenewalFailure, MESH_RENEW_LEASE};
-        self.reliable_scheduler_control::<_, std::result::Result<LeaseRenewal, LeaseRenewalFailure>>(
+        let reply = self.reliable_scheduler_control::<_, std::result::Result<LeaseRenewal, LeaseRenewalFailure>>(
             MESH_RENEW_LEASE, &request, timeout,
-        ).await?.map_err(Into::into)
+        ).await?;
+        let result = reply.map_err(Into::into);
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        if matches!(
+            request,
+            crate::build_runtime::wire::LeaseRenewalRequest::Retention { .. }
+        ) {
+            // A background loss of build-owned content must invalidate the
+            // attempt even when Cargo is not currently calling the wrapper.
+            return result.map_err(|error| self.recover_error(error));
+        }
+        result
     }
 
     pub(super) async fn control_with_timeout_async<T: Serialize + Sync, R: DeserializeOwned>(

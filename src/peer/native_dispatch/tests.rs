@@ -618,11 +618,15 @@ fn verify_cancelled_delegation(
 
     for id in [first, second] {
         let failure = terminal(dispatcher, id)?;
-        assert!(
-            matches!(&failure, NativeRunResult::InfrastructureFailure { message }
-                if !message.is_empty()
-                    && message.contains("native worker assignment cancelled") == (id == second))
-        );
+        if id == second {
+            assert!(
+                matches!(&failure, NativeRunResult::LeaseLost { message } if !message.is_empty())
+            );
+        } else {
+            assert!(
+                matches!(&failure, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
+            );
+        }
         assert_eq!(dispatcher.poll(id, NativeRunRequest::Poll)?, failure);
     }
     assert_eq!(active_jobs(dispatcher), [] as [sccache::dist::JobId; 0]);
@@ -678,7 +682,7 @@ fn verify_stale_heartbeat_delegation(
         (third, JobState::Complete)
     );
     assert!(
-        matches!(terminal(dispatcher, third)?, NativeRunResult::InfrastructureFailure { message } if message.contains("native worker action lease revoked by scheduler"))
+        matches!(terminal(dispatcher, third)?, NativeRunResult::LeaseLost { message } if !message.is_empty())
     );
     assert!(states.try_recv().is_err());
     assert_eq!(queue.active(), 0);
@@ -697,7 +701,7 @@ fn verify_scheduler_replacement(
 ) -> Result<()> {
     assert!(matches!(
         dispatcher.poll(JobId(3), NativeRunRequest::Poll)?,
-        NativeRunResult::InfrastructureFailure { .. }
+        NativeRunResult::LeaseLost { .. }
     ));
     let active = JobId(4);
     dispatcher.assign(active, assignment(4)?, Arc::clone(requester))?;
@@ -725,9 +729,7 @@ fn verify_terminal_ownership(
     release: &tokio::sync::watch::Sender<HashSet<JobId>>,
 ) -> Result<()> {
     let failure = terminal(dispatcher, completed)?;
-    assert!(
-        matches!(&failure, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
-    );
+    assert!(matches!(&failure, NativeRunResult::LeaseLost { message } if !message.is_empty()));
     let old = Instant::now()
         .checked_sub(sccache_timing::timeouts().worker_result_replay() + Duration::from_secs(1))
         .context("retention timestamp")?;

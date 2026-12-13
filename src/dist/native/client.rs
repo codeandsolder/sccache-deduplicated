@@ -847,7 +847,9 @@ impl NativeCacheClient {
             self.clone()
                 .for_action(super::action::ActionControl::new(selection.build.timeout)?)
         };
-        client.run_action_scoped(spec, inputs, destinations, selection, retention, delivery)
+        client
+            .run_action_scoped(spec, inputs, destinations, selection, retention, delivery)
+            .map_err(|error| client.recover_error(error))
     }
 
     fn run_action_scoped(
@@ -1457,9 +1459,14 @@ impl NativeCacheClient {
             Ok(failure @ NativeRunResult::Failed { .. }) => {
                 return Ok(Outcome::Failed { source, failure });
             }
-            Ok(NativeRunResult::JobNotFound) => {
-                Some(anyhow::anyhow!("native worker lost its assigned job"))
-            }
+            Ok(NativeRunResult::JobNotFound) => Some(
+                anyhow::Error::new(crate::build_runtime::NativeLeaseRejected::Expired)
+                    .context("native worker lost its assigned job"),
+            ),
+            Ok(NativeRunResult::LeaseLost { message }) => Some(
+                anyhow::Error::new(crate::build_runtime::NativeLeaseRejected::Expired)
+                    .context(message),
+            ),
             Ok(NativeRunResult::InfrastructureFailure { message }) => Some(anyhow::anyhow!(
                 "native worker could not execute its assigned job: {message}"
             )),
@@ -1480,6 +1487,7 @@ impl NativeCacheClient {
                 source,
                 manifest,
             }),
+            (Err(error), _) if super::lease_revoked(&error) => Err(error),
             (_, Some(error)) | (Err(error), None) => Err(error),
             (Ok(_), None) => bail!("native worker did not publish its result"),
         }

@@ -17,9 +17,10 @@ use anyhow::{Result, ensure};
 
 use super::{super::SchedulerIncarnation, NativeCacheClient};
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Observation {
     sequence: u64,
+    generation: u64,
     epoch: Option<u64>,
     available: bool,
     connected: bool,
@@ -64,10 +65,42 @@ impl Recovery {
             |file| {
                 file.as_file()
                     .set_permissions(std::fs::Permissions::from_mode(0o644))?;
-                writeln!(file, "{phase} {:016x}-{epoch}", self.local)?;
+                writeln!(
+                    file,
+                    "{phase} {:016x}-{epoch}-{:016x}",
+                    self.local, observation.generation
+                )?;
                 Ok(())
             },
         )
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.observation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
+
+    /// A live build lost a job or an indispensable lease. Re-enter the
+    /// existing managed attempt supervisor without changing scheduler identity.
+    /// Late failures from the interrupted attempt must not interrupt its successor.
+    pub(super) fn lost(&self, generation: u64) -> Result<()> {
+        let mut current = self
+            .observation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current.generation == generation {
+            let updated = Observation {
+                generation: current.generation.wrapping_add(1),
+                ..*current
+            };
+            self.publish(&updated)?;
+            *current = updated;
+            drop(current);
+            info!("Native build ownership lost; replay required");
+        }
+        Ok(())
     }
 
     fn start(&self) -> u64 {
@@ -98,9 +131,13 @@ impl Recovery {
             // cannot move the generation backward.
             return Ok(());
         }
+        let next_epoch = epoch.map(|reply| reply.epoch).or(current.epoch);
         let updated = Observation {
             sequence,
-            epoch: epoch.map(|reply| reply.epoch).or(current.epoch),
+            generation: current
+                .generation
+                .wrapping_add(u64::from(next_epoch != current.epoch)),
+            epoch: next_epoch,
             available: epoch.is_some_and(|reply| reply.compute_registered),
             connected: epoch.is_some(),
         };
@@ -157,6 +194,40 @@ impl Recovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_ownership_replays_once_without_changing_scheduler_incarnation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("scheduler-state");
+        let state = Recovery::new(path.clone())?;
+        let registered = Some(SchedulerIncarnation {
+            epoch: 41,
+            compute_registered: true,
+        });
+        state.record(state.start(), registered)?;
+        let old = state.generation();
+        let before = std::fs::read_to_string(&path)?;
+        state.lost(old)?;
+        let after = std::fs::read_to_string(&path)?;
+        assert!(after.starts_with("ready "));
+        assert_ne!(before, after);
+        assert_eq!(state.known().map(|value| value.epoch), Some(41));
+        state.lost(old)?;
+        state.record(state.start(), registered)?;
+        assert_eq!(std::fs::read_to_string(&path)?, after);
+        let current = state.generation();
+        state.record(
+            state.start(),
+            Some(SchedulerIncarnation {
+                epoch: 42,
+                compute_registered: true,
+            }),
+        )?;
+        let replacement = std::fs::read_to_string(&path)?;
+        state.lost(current)?;
+        assert_eq!(std::fs::read_to_string(&path)?, replacement);
+        Ok(())
+    }
 
     #[test]
     fn late_observation_cannot_restore_an_old_incarnation() -> Result<()> {

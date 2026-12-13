@@ -1494,6 +1494,10 @@ pub enum NativeRunResult {
         stderr: Vec<u8>,
     },
     JobNotFound,
+    /// The scheduler revoked ownership before execution/publication finished.
+    LeaseLost {
+        message: String,
+    },
 }
 
 #[cfg(test)]

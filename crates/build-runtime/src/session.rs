@@ -462,6 +462,7 @@ struct Session {
     admission_wait: Option<crate::FlightObservation>,
     recompute_identity: Option<ContentId>,
     replica_offered: bool,
+    worker_lost: bool,
     allocating: Option<Arc<AllocationIntent>>,
     allocation: Option<DelegatedAllocation>,
     expires: Instant,
@@ -876,6 +877,7 @@ impl NativeSessions {
                 admission_wait: None,
                 recompute_identity: None,
                 replica_offered: false,
+                worker_lost: false,
                 allocating: None,
                 allocation: None,
                 expires: if admission_owner.is_some() {
@@ -1916,7 +1918,12 @@ impl NativeSessions {
             }
             Err(error) => {
                 state.phase = Phase::Failed;
-                Err(error)
+                if state.worker_lost {
+                    state.expires = Instant::now();
+                    Err(error.context(NativeLeaseRejected::Expired))
+                } else {
+                    Err(error)
+                }
             }
         };
         state.changes.send_replace(());
@@ -2002,7 +2009,7 @@ impl NativeSessions {
         } else if !matches!(state.phase, Phase::Publishing(_)) {
             ensure!(
                 state.allocating.is_some() || state.expires > Instant::now(),
-                "native ticket expired"
+                NativeLeaseRejected::Expired
             );
         }
         Ok(match &state.phase {
@@ -2759,6 +2766,40 @@ impl NativeSessions {
         };
         drop(state);
         Ok(Some(receipt))
+    }
+
+    /// Revoke the exact pending action whose assigned worker was replaced.
+    /// A completed receipt or an in-progress durable publication owns its
+    /// own closure and must not be discarded by placement reconciliation.
+    /// # Errors
+    /// Session registry or state access failed.
+    pub fn revoke_worker_job(
+        &self,
+        worker: crate::PeerId,
+        claim: crate::wire::ReceiptClaim,
+    ) -> Result<()> {
+        let publisher = Publisher::Worker {
+            peer: worker,
+            job: claim.job,
+        };
+        match self.close_checked(claim.ticket, |state| {
+            if state.publisher != publisher {
+                return Ok(false);
+            }
+            if matches!(state.phase, Phase::Publishing(_)) {
+                state.worker_lost = true;
+            }
+            Ok(matches!(state.phase, Phase::Pending(_)))
+        }) {
+            Ok(_) => Ok(()),
+            Err(error)
+                if error.downcast_ref::<NativeLeaseRejected>()
+                    == Some(&NativeLeaseRejected::Expired) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Release a delivery ticket, or cancel an unfinished action.

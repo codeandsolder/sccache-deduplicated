@@ -295,6 +295,8 @@ pub struct NativeCacheClient {
     retained_reads: std::sync::Arc<peer_delivery::RetainedReads>,
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     recovery: Option<std::sync::Arc<recovery::Recovery>>,
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    recovery_generation: Option<u64>,
 
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
     local_content: Option<LocalContent>,
@@ -332,6 +334,8 @@ impl NativeCacheClient {
             retained_reads: std::sync::Arc::default(),
             #[cfg(all(target_os = "linux", feature = "dist-client"))]
             recovery: None,
+            #[cfg(all(target_os = "linux", feature = "dist-client"))]
+            recovery_generation: None,
 
             #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
             local_content: None,
@@ -393,7 +397,33 @@ impl NativeCacheClient {
     #[must_use = "the returned client owns this action lifetime"]
     pub(crate) fn for_action(mut self, action: action::ActionControl) -> Self {
         self.action = Some(action);
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        {
+            self.recovery_generation = self.recovery.as_ref().map(|state| state.generation());
+        }
         self
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    fn for_recovery_generation(mut self) -> Self {
+        self.recovery_generation = self.recovery.as_ref().map(|state| state.generation());
+        self
+    }
+
+    /// Publish authoritative ownership loss before the supervisor sees a
+    /// failing compiler or retained-artifact operation. Transport failures
+    /// and authorization rejections never advance this generation.
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    fn recover_error(&self, error: anyhow::Error) -> anyhow::Error {
+        if lease_revoked(&error)
+            && let (Some(recovery), Some(generation)) = (&self.recovery, self.recovery_generation)
+            && let Err(recovery_error) = recovery.lost(generation)
+        {
+            return error.context(format!(
+                "could not publish build recovery: {recovery_error:#}"
+            ));
+        }
+        error
     }
 
     fn unscoped(&self) -> Self {
@@ -590,15 +620,17 @@ impl NativeCacheClient {
         ticket: Ticket,
         deadline: transport::RequestDeadline,
     ) -> Result<InputPoll> {
-        self.mesh_watch(
-            self.peer.scheduler_id(),
-            sccache_cluster_identity::Role::Scheduler,
-            &self.cache_routes(),
-            crate::build_runtime::wire::MESH_WAIT_INPUT,
-            &ticket,
-            deadline,
-        )
-        .await
+        let result: std::result::Result<_, crate::build_runtime::wire::LeaseRenewalFailure> = self
+            .mesh_watch(
+                self.peer.scheduler_id(),
+                sccache_cluster_identity::Role::Scheduler,
+                &self.cache_routes(),
+                crate::build_runtime::wire::MESH_WAIT_INPUT,
+                &ticket,
+                deadline,
+            )
+            .await?;
+        result.map_err(Into::into)
     }
 
     #[cfg(all(
