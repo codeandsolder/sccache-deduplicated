@@ -4,6 +4,8 @@ mod bootstrap;
 #[cfg(feature = "dist-client")]
 pub mod digests;
 mod executor;
+#[cfg(feature = "dist-client")]
+pub(crate) mod installations;
 mod peer;
 #[cfg(feature = "dist-client")]
 pub mod probe_artifact;

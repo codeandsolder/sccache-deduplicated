@@ -258,10 +258,19 @@ pub struct DistConfig {
     pub scheduler_url: Option<String>,
     pub native: Option<NativeClientConfig>,
     pub native_installation_catalogs: Vec<PathBuf>,
+    /// Administrator-provisioned immutable CAS installation generations.
+    pub native_installation_mounts: Vec<InstallationMountConfig>,
     /// Explicit, caller-owned directory for one native provenance observation run.
     pub native_provenance_directory: Option<PathBuf>,
     /// Absolute path to an administrator-owned measured CAS codec profile.
     pub cas_codec: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationMountConfig {
+    pub root: PathBuf,
+    pub recipe: PathBuf,
 }
 
 /// Initialize the optional process-wide file encoder after daemonization.
@@ -2116,6 +2125,7 @@ token = "secrettoken"
                 scheduler_url: Some("http://1.2.3.4:10600".to_owned()),
                 native: None,
                 native_installation_catalogs: Vec::new(),
+                native_installation_mounts: Vec::new(),
                 native_provenance_directory: None,
                 cas_codec: None,
             },

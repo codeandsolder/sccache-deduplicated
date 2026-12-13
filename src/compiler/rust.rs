@@ -7208,6 +7208,20 @@ impl RustToolchainPackager {
         #[cfg(target_env = "gnu")]
         if let Some(native) = native {
             let alias = self.installation_alias();
+            if let Some(root) = self.verified_installation(native)? {
+                let installed = self.managed_libraries(scope, alias.as_deref(), &root, native)?;
+                let runtime = self
+                    .runtime_builder(scope, source_driver, alias.as_deref(), None)?
+                    .into_native_toolchain_with(|file, mapping, destination| {
+                        root.add_reference(file, mapping, destination)
+                    })?;
+                root.validate()?;
+                anyhow::ensure!(
+                    self.sysroot.canonicalize()? == root.path(),
+                    "installation root alias changed during preparation"
+                );
+                return Ok((runtime, installed));
+            }
             let (installed, files) = self.installed_libraries(scope, alias.as_deref(), native)?;
             let runtime = self
                 .runtime_builder(

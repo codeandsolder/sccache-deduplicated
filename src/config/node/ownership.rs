@@ -169,6 +169,9 @@ impl WorkerStoragePlan {
             &worker.cluster.ca_certificate,
         ];
         protected.extend(submission.dist.native_installation_catalogs.iter());
+        for mount in &submission.dist.native_installation_mounts {
+            protected.extend([&mount.root, &mount.recipe]);
+        }
         protected.extend(submission.dist.native_provenance_directory.iter());
         protected.extend(submission.dist.cas_codec.iter());
         protected.extend(worker.cas_codec.iter());

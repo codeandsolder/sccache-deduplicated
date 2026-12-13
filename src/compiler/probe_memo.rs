@@ -314,6 +314,16 @@ impl ProbeMemo {
         }
     }
 
+    pub(super) fn installation(
+        &self,
+        root: &std::fs::File,
+    ) -> Result<Option<crate::server::shared::installations::Proof>> {
+        match &self.backend {
+            Backend::Local(memo) => memo.installation(root),
+            Backend::Shared(transport) => transport.installation(root),
+        }
+    }
+
     pub(super) fn artifact<T>(
         &self,
         key: [u8; 32],

@@ -689,9 +689,9 @@ mod capture;
 #[cfg(target_os = "linux")]
 mod mount;
 #[cfg(target_os = "linux")]
-pub use mount::MountedTree;
-#[cfg(target_os = "linux")]
 pub use mount::ReadOnlyView;
+#[cfg(target_os = "linux")]
+pub use mount::{InstallationMount, MountedTree};
 #[cfg(target_os = "linux")]
 mod overlay;
 #[cfg(target_os = "linux")]

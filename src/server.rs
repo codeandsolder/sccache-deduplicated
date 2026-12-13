@@ -567,10 +567,11 @@ pub fn prepare_managed_submission(
     let client = NativeClient::configured_compiler(config)
         .context("node requires native compiler client")?;
     let client = client.with_node(peer, local_content)?;
-    let memo_broker = Arc::new(shared::digests::Broker::new(
+    let memo_broker = Arc::new(shared::digests::Broker::managed(
         config.dist.native_installation_catalogs.clone(),
-        Some(observation_store),
-    ));
+        observation_store,
+        &config.dist.native_installation_mounts,
+    )?);
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")

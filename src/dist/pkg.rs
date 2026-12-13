@@ -291,12 +291,23 @@ mod toolchain_imp {
         ///
         /// # Errors
         /// Returns an error if the mapped inventory cannot be constructed.
-        pub fn into_native_toolchain(mut self) -> Result<super::NativeToolchain> {
+        pub fn into_native_toolchain(self) -> Result<super::NativeToolchain> {
+            self.into_native_toolchain_with(|_, _, _| Ok(false))
+        }
+
+        pub(crate) fn into_native_toolchain_with(
+            mut self,
+            reference: impl FnMut(
+                &Path,
+                &mut crate::build_runtime::MappedTree,
+                crate::build_runtime::TreePath,
+            ) -> Result<bool>,
+        ) -> Result<super::NativeToolchain> {
             let search = self.native_search.take();
             let coordinates = self.roots.runtime_layout()?;
             let runtime_bootstrap = std::mem::take(&mut self.runtime_bootstrap);
             Ok(super::NativeToolchain {
-                mapping: self.into_native_mapping()?,
+                mapping: self.into_native_mapping_with(reference)?,
                 search,
                 coordinates,
                 runtime_bootstrap,
@@ -504,6 +515,27 @@ mod toolchain_imp {
         /// # Errors
         /// Returns an error for conflicting paths or a source that cannot be resolved.
         pub fn into_native_mapping(self) -> Result<crate::build_runtime::MappedTree> {
+            self.into_native_mapping_with(|_, _, _| Ok(false))
+        }
+
+        pub(crate) fn native_path(&self, path: &Path) -> Result<crate::build_runtime::TreePath> {
+            use std::os::unix::ffi::OsStrExt;
+            crate::build_runtime::TreePath::new(
+                relative_tree_path(self.roots.map(path).into_owned())
+                    .as_os_str()
+                    .as_bytes()
+                    .to_vec(),
+            )
+        }
+
+        pub(crate) fn into_native_mapping_with(
+            self,
+            mut reference: impl FnMut(
+                &Path,
+                &mut crate::build_runtime::MappedTree,
+                crate::build_runtime::TreePath,
+            ) -> Result<bool>,
+        ) -> Result<crate::build_runtime::MappedTree> {
             use crate::build_runtime::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
             use std::os::unix::ffi::OsStrExt;
 
@@ -542,7 +574,7 @@ mod toolchain_imp {
                     use std::os::unix::fs::MetadataExt;
                     let metadata = fs::metadata(&file.source.resolved)?;
                     mapping.add_bytes(path, bytes, TreeMetadata::compiler_file(metadata.mode()))?;
-                } else {
+                } else if !reference(&file.source.resolved, &mut mapping, path.clone())? {
                     mapping.add_file(
                         path,
                         file.source.resolved,

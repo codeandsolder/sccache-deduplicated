@@ -242,3 +242,224 @@ impl RustToolchainPackager {
 
 #[cfg(test)]
 mod tests;
+
+impl RustToolchainPackager {
+    /// Recognize only a live managed generation in this executor's namespace.
+    /// A read-only bind of an ordinary installation supplies no such proof.
+    pub(super) fn verified_installation(
+        &self,
+        native: &NativePreparation,
+    ) -> Result<Option<crate::server::shared::installations::VerifiedRoot>> {
+        use crate::server::shared::installations::{VerifiedRoot, unobscured};
+        let root = self.sysroot.canonicalize()?;
+        // Avoid an RPC for ordinary filesystem installations.
+        let descriptor = std::fs::File::open(&root)?;
+        if rustix::fs::fstatfs(&descriptor)?.f_type != libc::FUSE_SUPER_MAGIC {
+            return Ok(None);
+        }
+        if !unobscured(&root)? {
+            return Ok(None);
+        }
+        native
+            .installed_tree_memo()
+            .installation(&descriptor)?
+            .map(|proof| VerifiedRoot::new(root, descriptor, proof))
+            .transpose()
+    }
+
+    /// The common and target-specific inventories are separate CAS layers.
+    /// Enumerate verified metadata rather than opening every installed file.
+    pub(super) fn managed_libraries(
+        &self,
+        scope: RustToolchainScope,
+        alias: Option<&Path>,
+        root: &crate::server::shared::installations::VerifiedRoot,
+        native: &NativePreparation,
+    ) -> Result<Vec<PreparedTree>> {
+        let _memo = TraceInterval::new(IntervalKind::InstalledToolchainMemo);
+        let mut common = ManagedLibrarySelection::new(self.base_builder(alias), root);
+        let mut target = ManagedLibrarySelection::new(self.base_builder(alias), root);
+        let lib = self.sysroot.join(LIBS_DIR);
+        common.builder.add_dir(&lib)?;
+        let lib = lib.canonicalize()?;
+        if !lib.starts_with(root.path()) {
+            // A symlink out of the installation is not an immutable input.
+            // Keep its ordinary dependency semantics.
+            self.add_libraries(scope, &self.target, &mut common.builder, |_, _| {})?;
+        } else {
+            for path in common.children(&lib)? {
+                if path.file_name() == Some(OsStr::new("rustlib")) && path.is_dir() {
+                    common.builder.add_dir(&path)?;
+                    let rustlib = path.canonicalize()?;
+                    if !rustlib.starts_with(root.path()) {
+                        let (entries, _) = rustlib_entries_for_target(
+                            &rustlib,
+                            &self.host,
+                            &self.target,
+                            self.virtual_source_locations && scope == RustToolchainScope::Compiler,
+                            |_| {},
+                        )?;
+                        for entry in entries {
+                            common.select_root(&entry)?;
+                        }
+                        continue;
+                    }
+                    for entry in common.children(&rustlib)? {
+                        let name = entry.file_name().context("missing rustlib entry name")?;
+                        if rustup_installation_ledger(name)
+                            || matches!(name.to_str(), Some("src" | "etc"))
+                            || (self.virtual_source_locations
+                                && scope == RustToolchainScope::Compiler
+                                && name == "rustc-src")
+                        {
+                            continue;
+                        }
+                        if name
+                            .to_str()
+                            .is_some_and(|name| root.proof.manifest.targets.contains(name))
+                            && entry.is_dir()
+                            && name != self.host.as_str()
+                        {
+                            if name == self.target.as_str() {
+                                target.builder.add_dir(&path)?;
+                                target.select_root(&entry)?;
+                            }
+                        } else {
+                            common.select_root(&entry)?;
+                        }
+                    }
+                } else {
+                    common.select_root(&path)?;
+                }
+            }
+        }
+        let mut trees = vec![common.prepare(native)?];
+        if !target.files.is_empty() || target.special {
+            trees.push(target.prepare(native)?);
+            trees[0].validate_installation_overlap(&trees[1])?;
+        }
+        root.validate()?;
+        Ok(trees)
+    }
+}
+
+/// A selected regular file from the manifest never needs a local descriptor.
+/// Only selected symlink topology (and any external target) is discovered
+/// through the same physical resolver as an ordinary toolchain.
+struct ManagedLibrarySelection<'a> {
+    builder: pkg::ToolchainPackageBuilder,
+    root: &'a crate::server::shared::installations::VerifiedRoot,
+    files: BTreeSet<PathBuf>,
+    special: bool,
+}
+
+impl<'a> ManagedLibrarySelection<'a> {
+    fn new(
+        builder: pkg::ToolchainPackageBuilder,
+        root: &'a crate::server::shared::installations::VerifiedRoot,
+    ) -> Self {
+        Self {
+            builder,
+            root,
+            files: BTreeSet::new(),
+            special: false,
+        }
+    }
+
+    fn entries_below(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<(PathBuf, crate::build_runtime::TreeEntry)>> {
+        use std::ops::Bound;
+        let relative = path.strip_prefix(self.root.path())?;
+        let mut prefix = relative.as_os_str().as_bytes().to_vec();
+        prefix.push(b'/');
+        let entries = &self.root.proof.manifest.tree.entries;
+        Ok(entries
+            .range::<[u8], _>((Bound::Included(prefix.as_slice()), Bound::Unbounded))
+            .take_while(|(path, _)| path.as_bytes().starts_with(&prefix))
+            .map(|(path, entry)| {
+                (
+                    self.root.path().join(OsStr::from_bytes(path.as_bytes())),
+                    entry.clone(),
+                )
+            })
+            .collect())
+    }
+
+    fn children(&self, path: &Path) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .entries_below(path)?
+            .into_iter()
+            .filter_map(|(child, _)| (child.parent() == Some(path)).then_some(child))
+            .collect())
+    }
+
+    fn select_root(&mut self, path: &Path) -> Result<()> {
+        use crate::build_runtime::TreeEntry;
+        if path.is_dir() {
+            let resolved = path.canonicalize()?;
+            if !resolved.starts_with(self.root.path()) {
+                self.builder.add_dir_contents(path)?;
+                self.special = true;
+                return Ok(());
+            }
+            if resolved != path {
+                self.builder.add_dir(path)?;
+                self.special = true;
+            }
+            for (file, entry) in self.entries_below(&resolved)? {
+                match entry {
+                    TreeEntry::Directory(_) => {}
+                    TreeEntry::File { .. } => {
+                        self.files.insert(file);
+                    }
+                    TreeEntry::Hardlink(target) => {
+                        if matches!(
+                            self.root.proof.manifest.tree.entries.get(&target),
+                            Some(TreeEntry::File { .. })
+                        ) {
+                            self.files.insert(file);
+                        } else if file.is_file() {
+                            self.builder.add_file(file)?;
+                            self.special = true;
+                        }
+                    }
+                    TreeEntry::Symlink { .. } => {
+                        // Match the ordinary non-following directory walk:
+                        // a nested link to a directory is not selected.
+                        if std::fs::metadata(&file)?.is_file() {
+                            self.builder.add_file(file)?;
+                            self.special = true;
+                        }
+                    }
+                }
+            }
+        } else if path.is_file() {
+            // The top-level entry may itself be a symlink.
+            self.builder.add_file(path.to_owned())?;
+            self.special = true;
+        }
+        Ok(())
+    }
+
+    fn prepare(self, native: &NativePreparation) -> Result<PreparedTree> {
+        let placements = self
+            .files
+            .iter()
+            .map(|file| Ok((file, self.builder.native_path(file)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut mapping = self
+            .builder
+            .into_native_mapping_with(|file, mapping, destination| {
+                self.root.add_reference(file, mapping, destination)
+            })?;
+        for (file, destination) in placements {
+            anyhow::ensure!(
+                self.root.add_reference(file, &mut mapping, destination)?,
+                "verified installed file escaped its generation"
+            );
+        }
+        native.prepare_toolchain_mapping(mapping)
+    }
+}
