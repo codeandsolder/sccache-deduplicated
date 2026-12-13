@@ -283,21 +283,21 @@ mod retained {
             policy: &Policy,
             control: &QueryControl<'_>,
         ) -> Result<bool> {
-            if !self.effects_match(
-                &observation.writes,
-                std::process::ExitStatus::from_raw(observation.status).success(),
-            ) || !match (&observation.destination, &self.depfile) {
+            let destination_matches = match (&observation.destination, &self.depfile) {
                 (Some(destination), Some(path)) => destination.matches(path),
                 (None, None) => true,
                 _ => false,
-            } || !known(&observation.paths, policy)
-                || (observation.stdout.len() as u64).saturating_add(observation.stderr.len() as u64)
-                    > control.output_limit
-                || !observation.witness.validate_in(self.cwd, control)?
-            {
-                return Ok(false);
-            }
-            Ok(true)
+            };
+            Ok(destination_matches
+                && self.effects_match(
+                    &observation.writes,
+                    std::process::ExitStatus::from_raw(observation.status).success(),
+                )
+                && known(&observation.paths, policy)
+                && (observation.stdout.len() as u64)
+                    .saturating_add(observation.stderr.len() as u64)
+                    <= control.output_limit
+                && observation.witness.validate_in(self.cwd, control)?)
         }
 
         fn reuse(
