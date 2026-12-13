@@ -7436,7 +7436,7 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
     fs::copy("/bin/true", bins.join("rustdoc"))?;
     let tree = |scope| -> Result<_> {
         fixture_rust_toolchain(sysroot, host, host, bins.join("rustc"))
-            .package_builder(scope, None)?
+            .package_builder(scope)?
             .into_native_toolchain()?
             .mapping
             .prepare()
@@ -7448,7 +7448,7 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
         packager.virtual_source_locations = true;
         packager.declared_inputs = declared_inputs;
         packager
-            .package_builder(scope, None)?
+            .package_builder(scope)?
             .into_native_toolchain()?
             .mapping
             .prepare()
