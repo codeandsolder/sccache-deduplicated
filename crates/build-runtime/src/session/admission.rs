@@ -157,8 +157,7 @@ impl NativeSessions {
                 state.admission_owner == Some(owner),
                 NativeLeaseRejected::Unauthorized
             );
-            Ok(!only_unclaimed
-                || !state.admission_claimed && matches!(state.phase, Phase::Admitting(None)))
+            Ok(!only_unclaimed || !state.claimed && matches!(state.phase, Phase::Admitting(None)))
         }) {
             Err(error)
                 if error.downcast_ref::<NativeLeaseRejected>()
@@ -199,7 +198,7 @@ impl NativeSessions {
             };
             ensure!(attempt.is_none(), NativeServiceBusy);
             *attempt = Some(sender);
-            state.admission_claimed = true;
+            state.claimed = true;
             if generation.is_none() {
                 state.admission_wait = None;
             }

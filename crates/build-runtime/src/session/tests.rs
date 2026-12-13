@@ -256,7 +256,12 @@ impl TestService {
         action: Ticket,
         reader: Publisher,
     ) -> Result<Option<TreeRead>> {
-        let ticket = self.reserve_tree_delivery(action, reader, TreeDeliveryTarget::Incremental)?;
+        let ticket =
+            match self.reserve_tree_delivery(action, reader, TreeDeliveryTarget::Incremental) {
+                Ok(ticket) => ticket,
+                Err(error) if error.is::<NativeServiceBusy>() => return Ok(None),
+                Err(error) => return Err(error),
+            };
         let result = self.sessions.open_incremental(ticket, reader).await;
         if !matches!(result, Ok(Some(_))) {
             self.close_tree_delivery(ticket, reader)?;
@@ -348,6 +353,14 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
 }
 
 fn service_with_owner_budget(dir: &std::path::Path, budget: usize) -> Result<TestService> {
+    service_with_limits(dir, budget, 8)
+}
+
+fn service_with_limits(
+    dir: &std::path::Path,
+    budget: usize,
+    max_sessions: usize,
+) -> Result<TestService> {
     let catalog_directory = dir.join("catalog");
     let directory = tempfile::tempdir()?;
     let worker = NativeStore::open(&directory.path().join("worker"))?;
@@ -362,7 +375,7 @@ fn service_with_owner_budget(dir: &std::path::Path, budget: usize) -> Result<Tes
         stalled_retirement: Mutex::default(),
         paused_owner: Mutex::default(),
     });
-    let sessions = test_sessions(&catalog_directory, &transport)?;
+    let sessions = test_sessions_with_limit(&catalog_directory, &transport, max_sessions)?;
     Ok(TestService {
         sessions,
         worker,
@@ -372,9 +385,18 @@ fn service_with_owner_budget(dir: &std::path::Path, budget: usize) -> Result<Tes
     })
 }
 
+#[cfg(target_os = "linux")]
 fn test_sessions(
     catalog_directory: &std::path::Path,
     transport: &Arc<TestWorker>,
+) -> Result<Arc<NativeSessions>> {
+    test_sessions_with_limit(catalog_directory, transport, 8)
+}
+
+fn test_sessions_with_limit(
+    catalog_directory: &std::path::Path,
+    transport: &Arc<TestWorker>,
+    max_sessions: usize,
 ) -> Result<Arc<NativeSessions>> {
     let results = OwnerResults::new(
         crate::ResultCatalog::open(catalog_directory, 11, 1024 * 1024)?,
@@ -387,7 +409,7 @@ fn test_sessions(
         transport.clone(),
         SessionLimits {
             idle_timeout: Duration::from_secs(10),
-            max_sessions: 8,
+            max_sessions,
             max_result_bytes: 1024,
             max_result_blobs: 8,
             max_tree_bytes: 1024 * 1024,
@@ -2950,7 +2972,7 @@ async fn admission_waiters_cannot_starve_active_session_capacity() -> Result<()>
         .map(|_| service.open_admission(owner))
         .collect::<Result<Vec<_>>>()?;
     let active = (0..service.limits.max_sessions)
-        .map(|_| service.register(Kind::Tree, Publisher::Client, Phase::Failed, None, None))
+        .map(|_| service.register(Kind::Action, Publisher::Client, Phase::Failed, None, None))
         .collect::<Result<Vec<_>>>()?;
     let reserved = waiting[0];
     let request = request()?;
@@ -2988,6 +3010,452 @@ async fn admission_waiters_cannot_starve_active_session_capacity() -> Result<()>
     assert!(service.open_admission(owner).is_ok());
     drop(old);
     drop(service);
+    Ok(())
+}
+
+// Real admissions, scheduler assignments, worker ingress and publication. Keep
+// every parent active until all required transfers have finished.
+#[test]
+fn saturated_cold_actions_stage_and_publish_without_releasing_parent_slots() -> Result<()> {
+    for with_hit in [false, true] {
+        let directory = tempfile::tempdir()?;
+        let limit = if with_hit { 3 } else { 2 };
+        let service = service_with_limits(directory.path(), 1024 * 1024, limit)?;
+        let origin = test_peer(3);
+        let hit = if with_hit {
+            Some(admit_saturated_hit(&service, origin)?)
+        } else {
+            None
+        };
+        let actions = (1..=2)
+            .map(|job| admit_cold_stage_action(&service, origin, job))
+            .collect::<Result<Vec<_>>>()?;
+        let waiting = (0..limit)
+            .map(|_| service.open_admission(origin))
+            .collect::<Result<Vec<_>>>()?;
+        let full = service.telemetry()?;
+        assert_eq!((full.action_in_use, full.admission_in_use), (limit, limit));
+        assert_eq!(full.required_delivery_in_use, 0);
+
+        let pins = stage_cold_actions(&service, &actions)?;
+        let staged = service.telemetry()?;
+        assert_eq!(staged.action_in_use, limit);
+        assert_eq!(staged.required_delivery_in_use, 0);
+        if let Some((ticket, blob)) = hit {
+            assert_eq!(
+                service.authorize_blob_sources(ticket, Publisher::Client, &[blob])?,
+                vec![Some(test_peer(1))]
+            );
+        }
+        for (ticket, worker, _) in &actions {
+            let output = manifest(b"compiled object");
+            let blob = output.outputs["obj"].test_file_blob();
+            service.begin(*ticket, *worker, output.clone())?;
+            service.publish_worker(*ticket, &output, &[(blob, b"compiled object")])?;
+            assert_eq!(service.commit(*ticket, *worker)?, output);
+        }
+        assert_eq!(service.telemetry()?.action_in_use, limit);
+        for (ticket, _, _) in actions {
+            service.close(ticket, Publisher::Client)?;
+        }
+        if let Some((ticket, _)) = hit {
+            service.close(ticket, Publisher::Client)?;
+        }
+        for ticket in waiting {
+            service.cancel_admission(ticket, origin)?;
+        }
+        let empty = service.telemetry()?;
+        assert_eq!(
+            (
+                empty.action_in_use,
+                empty.admission_in_use,
+                empty.required_delivery_in_use,
+                empty.advisory_delivery_in_use
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(
+            empty.tickets.context("missing ticket counts")?.registered,
+            0
+        );
+        drop(pins);
+    }
+    Ok(())
+}
+
+fn admit_saturated_hit(service: &TestService, origin: crate::PeerId) -> Result<(Ticket, BlobRef)> {
+    let req = request()?;
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        req.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("missing warm producer")
+    };
+    let worker = delegate_input(service, ticket, &req, origin, 100)?;
+    service.inputs_staged(ticket, worker)?;
+    let output = manifest(b"warm object");
+    let blob = output.outputs["obj"].test_file_blob();
+    service.begin(ticket, worker, output.clone())?;
+    service.publish_worker(ticket, &output, &[(blob, b"warm object")])?;
+    assert_eq!(service.commit(ticket, worker)?, output);
+    service.close(ticket, Publisher::Client)?;
+    let NativeAdmission::Hit { ticket, .. } = service.admit(
+        None,
+        req,
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("missing warm hit")
+    };
+    Ok((ticket, blob))
+}
+
+type ColdStageAction = (Ticket, Publisher, [(TreeId, String); 2]);
+
+fn admit_cold_stage_action(
+    service: &TestService,
+    origin: crate::PeerId,
+    job: u64,
+) -> Result<ColdStageAction> {
+    let first_bytes = format!("cold source {job}");
+    let second_bytes = format!("cold header {job}");
+    let first = input_tree(&[("source", first_bytes.as_bytes())])?;
+    let second = input_tree(&[("header", second_bytes.as_bytes())])?;
+    let a = first.id()?;
+    let b = second.id()?;
+    let recipe = TreeRecipe::union(first.root, [a, b]);
+    let composed = recipe.compose(&BTreeMap::from([(a, &first), (b, &second)]))?;
+    let mut req = request()?;
+    req.root = ExecutionRoot {
+        id: composed.id()?,
+        recipe,
+    };
+    req.input_trees = BTreeSet::from([a, b]);
+    req.fingerprint
+        .components
+        .insert("unique".into(), ContentId::of(first_bytes.as_bytes()));
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        req.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::from([(a, first), (b, second)]),
+    )?
+    else {
+        bail!("missing cold producer")
+    };
+    let worker = delegate_input(service, ticket, &req, origin, job)?;
+    assert!(matches!(
+        service.admit(
+            None,
+            req,
+            Publisher::Client,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )?,
+        NativeAdmission::InFlight { .. }
+    ));
+    Ok((ticket, worker, [(a, first_bytes), (b, second_bytes)]))
+}
+
+fn stage_cold_actions(
+    service: &TestService,
+    actions: &[ColdStageAction],
+) -> Result<Vec<crate::TreeLease>> {
+    let mut reads = Vec::new();
+    for (ticket, worker, trees) in actions {
+        let (id, _) = &trees[0];
+        let read = service.open_tree(*id, *worker, *ticket)?;
+        assert_eq!(read.manifest.id()?, *id);
+        reads.push(read);
+    }
+    assert_eq!(service.telemetry()?.required_delivery_in_use, actions.len());
+
+    // Stage every first tree, deliberately retain its read ticket, then
+    // open each next tree before any parent is completed or closed.
+    let mut pins = Vec::new();
+    for ((ticket, worker, trees), read) in actions.iter().zip(&reads) {
+        let (_, bytes) = &trees[0];
+        pins.push(stage_saturated_input(
+            service,
+            *ticket,
+            *worker,
+            read,
+            bytes.as_bytes(),
+        )?);
+    }
+    for (index, (ticket, worker, trees)) in actions.iter().enumerate() {
+        let (id, bytes) = &trees[1];
+        let Publisher::Worker { peer, job } = *worker else {
+            bail!("missing worker")
+        };
+        let stale = Publisher::Worker {
+            peer,
+            job: job + 100,
+        };
+        assert!(service.open_tree(*id, stale, *ticket).is_err());
+        let next = service.open_tree(*id, *worker, *ticket)?;
+        let old_blob = BlobRef {
+            id: ContentId::of(trees[0].1.as_bytes()),
+            size: trees[0].1.len() as u64,
+        };
+        assert!(
+            service
+                .authorize_blob_sources(reads[index].ticket, *worker, &[old_blob])
+                .is_err()
+        );
+        service.close_tree_delivery(reads[index].ticket, *worker)?; // delayed close cannot revoke the new read
+        let blob = BlobRef {
+            id: ContentId::of(bytes.as_bytes()),
+            size: bytes.len() as u64,
+        };
+        assert!(
+            service
+                .authorize_blob_sources(next.ticket, stale, &[blob])
+                .is_err()
+        );
+        assert!(service.close_tree_delivery(next.ticket, stale).is_err());
+        pins.push(stage_saturated_input(
+            service,
+            *ticket,
+            *worker,
+            &next,
+            bytes.as_bytes(),
+        )?);
+        service.inputs_staged(*ticket, *worker)?;
+        assert!(
+            service
+                .authorize_blob_sources(next.ticket, *worker, &[blob])
+                .is_err()
+        );
+        service.close_tree_delivery(next.ticket, *worker)?;
+    }
+    Ok(pins)
+}
+
+fn stage_saturated_input(
+    service: &TestService,
+    action: Ticket,
+    worker: Publisher,
+    read: &TreeRead,
+    bytes: &[u8],
+) -> Result<crate::TreeLease> {
+    let tree = read.manifest.id()?;
+    let blob = BlobRef {
+        id: ContentId::of(bytes),
+        size: bytes.len() as u64,
+    };
+    assert!(service.worker.open_available_physical(blob)?.is_none());
+    service.request_inputs(read.ticket, worker, vec![blob])?;
+    let origin = test_peer(3);
+    let InputPoll::Demand { input, offer } = run(service.poll_input(action, origin))? else {
+        bail!("cold input never requested")
+    };
+    assert_eq!(input, InputDemand { tree, blob });
+    upload_encoded(&service.ingress, offer.ticket, origin, blob, bytes)?;
+    run(service.complete_input(action, origin, input, offer.ticket))?;
+    let pin = service.worker.publish_tree_pinned(&read.manifest, vec![])?;
+    assert_eq!(pin.id(), tree);
+    service.input_received(read.ticket, worker, blob)?;
+    Ok(pin)
+}
+
+#[test]
+fn parent_termination_releases_required_delivery_even_with_live_child_reference() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let service = service_with_limits(directory.path(), 1024 * 1024, 1)?;
+    let origin = test_peer(3);
+    let tree = input_tree(&[("source", b"cold")])?;
+    let id = tree.id()?;
+    let blob = BlobRef {
+        id: ContentId::of(b"cold"),
+        size: 4,
+    };
+    let mut req = request()?;
+    req.root = ExecutionRoot {
+        id,
+        recipe: TreeRecipe::union(tree.root, [id]),
+    };
+    req.input_trees = BTreeSet::from([id]);
+    for job in 1..=4 {
+        let NativeAdmission::Compile { ticket } = service.admit(
+            None,
+            req.clone(),
+            Publisher::Client,
+            ActionMode::Reuse,
+            BTreeMap::from([(id, tree.clone())]),
+        )?
+        else {
+            bail!("previous producer not released")
+        };
+        let worker = delegate_input(&service, ticket, &req, origin, job)?;
+        let read = service.open_tree(id, worker, ticket)?;
+        let child = service.get(read.ticket)?;
+        let Publisher::Worker { peer, job } = worker else {
+            bail!("missing worker")
+        };
+        service.revoke_worker_job(
+            peer,
+            crate::wire::ReceiptClaim {
+                ticket,
+                job: job + 1,
+            },
+        )?;
+        assert_eq!(
+            service.authorize_blob_sources(read.ticket, worker, &[blob])?,
+            vec![None]
+        );
+        match job {
+            1 => service.cancel_admission(ticket, origin)?,
+            2 => service.revoke_worker_job(peer, crate::wire::ReceiptClaim { ticket, job })?,
+            3 => {
+                NativeSessions::lock(&service.get(ticket)?)?.expires = Instant::now();
+                assert_eq!(service.reap()?, 2);
+            }
+            _ => {
+                service.fail(ticket, worker)?;
+                service.close(ticket, Publisher::Client)?;
+            }
+        }
+        assert!(
+            service
+                .authorize_blob_sources(read.ticket, worker, &[blob])
+                .is_err()
+        );
+        assert!(service.open_tree(id, worker, ticket).is_err());
+        let status = service.telemetry()?;
+        assert_eq!(
+            (status.action_in_use, status.required_delivery_in_use),
+            (0, 0)
+        );
+        assert!(NativeSessions::lock(&child)?.capacity.is_none());
+        drop(child);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn advisory_delivery_is_independent_of_required_staging_and_reclaimed_on_worker_loss() -> Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let service = service_with_limits(directory.path(), 1024 * 1024, 2)?;
+    let origin = test_peer(3);
+    let identity = crate::IncrementalIdentity {
+        family: ContentId::of(b"seed family"),
+        disambiguator: ContentId::of(b"seed compatibility"),
+    };
+    let root = directory.path().join("seed");
+    std::fs::create_dir(&root)?;
+    std::fs::write(root.join("query-cache"), b"seed")?;
+    let seed = service.worker.capture_tree(&root)?;
+    let seed_id = seed.id();
+    service
+        .worker
+        .remember_incremental(identity, service.worker.begin_incremental()?, seed)?;
+    let mut advisory = request()?;
+    advisory.incremental = Some(identity);
+    let NativeAdmission::Compile { ticket: parent } = service.admit(
+        None,
+        advisory.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("missing advisory action")
+    };
+    let peer = test_peer(2);
+    let job = 20;
+    service.schedule(parent, &advisory, origin, selection(), |_, _| {
+        Ok(ScheduleReply::Assigned(WorkerAllocation {
+            worker_name: Some("seed receiver".into()),
+            peer,
+            job,
+            routes: sccache_peer_identity::RouteSet::new("127.0.0.1:12345".parse()?, []),
+            auth: "test".into(),
+        }))
+    })?;
+    let receiver = Publisher::Worker { peer, job };
+    service.inputs_staged(parent, receiver)?;
+    let tree = input_tree(&[("source", b"cold source independent")])?;
+    let id = tree.id()?;
+    let mut cold = request()?;
+    cold.root = ExecutionRoot {
+        id,
+        recipe: TreeRecipe::union(tree.root, [id]),
+    };
+    cold.input_trees = BTreeSet::from([id]);
+    cold.fingerprint
+        .components
+        .insert("unique".into(), ContentId::of(b"cold"));
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        cold.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::from([(id, tree)]),
+    )?
+    else {
+        bail!("missing cold action")
+    };
+    let worker = delegate_input(&service, ticket, &cold, origin, 21)?;
+    assert_eq!(service.telemetry()?.action_in_use, 2);
+    let (a, b, read) = run(async {
+        tokio::join!(
+            service.open_incremental(parent, receiver),
+            service.open_incremental(parent, receiver),
+            async { service.open_tree(id, worker, ticket) },
+        )
+    });
+    let (a, b) = (a?, b?);
+    let seed = match (a, b) {
+        (Some(seed), None) | (None, Some(seed)) => seed,
+        _ => bail!("expected exactly one advisory ticket"),
+    };
+    assert_eq!(seed.manifest.id()?, seed_id);
+    let read = read?;
+    let stats = service.telemetry()?;
+    assert_eq!(
+        (
+            stats.advisory_delivery_in_use,
+            stats.required_delivery_in_use
+        ),
+        (1, 1)
+    );
+    let pin = stage_saturated_input(&service, ticket, worker, &read, b"cold source independent")?;
+    service.inputs_staged(ticket, worker)?;
+    let result = manifest(b"object");
+    let blob = result.outputs["obj"].test_file_blob();
+    service.begin(ticket, worker, result.clone())?;
+    service.publish_worker(ticket, &result, &[(blob, b"object")])?;
+    assert_eq!(service.commit(ticket, worker)?, result);
+    service.revoke_worker_job(
+        peer,
+        crate::wire::ReceiptClaim {
+            ticket: parent,
+            job,
+        },
+    )?;
+    let blob = BlobRef {
+        id: ContentId::of(b"seed"),
+        size: 4,
+    };
+    assert!(
+        service
+            .authorize_blob_sources(seed.ticket, receiver, &[blob])
+            .is_err()
+    );
+    assert_eq!(service.telemetry()?.advisory_delivery_in_use, 0);
+    service.close(ticket, Publisher::Client)?;
+    assert_eq!(service.telemetry()?.action_in_use, 0);
+    drop(pin);
     Ok(())
 }
 

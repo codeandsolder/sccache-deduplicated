@@ -1389,7 +1389,8 @@ mod tests {
         let ticket = crate::build_runtime::wire::Ticket([7; 32]);
         let guard = super::super::TreeReadGuard {
             client,
-            ticket: Some(ticket),
+            ticket,
+            armed: true,
         };
         control.cancellation().cancel();
         drop(guard);

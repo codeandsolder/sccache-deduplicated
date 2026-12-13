@@ -59,24 +59,26 @@ pub use package::{PackageUpstreams, ResolvedPackageOrigin};
 
 struct TreeReadGuard {
     client: NativeCacheClient,
-    ticket: Option<Ticket>,
+    ticket: Ticket,
+    armed: bool,
 }
 
 impl TreeReadGuard {
-    fn ticket(&self) -> Ticket {
-        self.ticket.expect("live tree delivery guard")
+    const fn ticket(&self) -> Ticket {
+        self.ticket
     }
 
     fn transfer(mut self) {
-        self.ticket = None;
+        self.armed = false;
     }
 }
 
 impl Drop for TreeReadGuard {
     fn drop(&mut self) {
-        let Some(ticket) = self.ticket.take() else {
+        if !self.armed {
             return;
-        };
+        }
+        let ticket = self.ticket;
         let client = self.client.clone();
         if let Ok(runtime) = crate::http_client::io_runtime() {
             runtime.spawn(async move {
@@ -781,10 +783,14 @@ impl NativeCacheClient {
         crate::http_client::io_runtime()?.block_on(async {
             let deadline = Instant::now() + self.timeout;
             let guard = self
-                .reserve_tree_read(action, TreeDeliveryTarget::Required(tree), deadline)
+                .reserve_tree_read(
+                    action,
+                    TreeDeliveryTarget::Required(tree),
+                    (deadline, &|| Ok(())),
+                )
                 .await?;
             let read = self
-                .read_reserved_tree("tree_open", guard.ticket(), deadline)
+                .read_reserved_tree("tree_open", guard.ticket(), (deadline, &|| Ok(())))
                 .await?;
             guard.transfer();
             Ok(read)
@@ -795,8 +801,9 @@ impl NativeCacheClient {
         &self,
         action: Ticket,
         target: TreeDeliveryTarget,
-        deadline: Instant,
+        (deadline, check): (Instant, &LeaseCheck<'_>),
     ) -> Result<TreeReadGuard> {
+        check()?;
         use crate::build_runtime::wire::ReservationControl;
         let ActionRole::Worker(job) = self.role else {
             anyhow::bail!("tree delivery requires a worker");
@@ -813,18 +820,26 @@ impl NativeCacheClient {
         };
         // The reliable reservation service owns abandoned replies; an explicit
         // busy refusal is the only reason to start a new logical reservation.
-        let ticket = retry_busy(remaining, || {
+        let attempt = || async {
+            check()?;
             self.reservation_control(
                 request,
                 self.timeout
                     .min(deadline.saturating_duration_since(Instant::now())),
             )
-        })
-        .await?
+            .await
+        };
+        let ticket = if matches!(target, TreeDeliveryTarget::Incremental) {
+            // Advisory pressure never delays required staging or compilation.
+            attempt().await?
+        } else {
+            retry_busy(remaining, attempt).await?
+        }
         .context("tree delivery returned no reservation")?;
         Ok(TreeReadGuard {
             client: self.clone(),
-            ticket: Some(ticket),
+            ticket,
+            armed: true,
         })
     }
 
@@ -832,9 +847,9 @@ impl NativeCacheClient {
         &self,
         operation: &str,
         ticket: Ticket,
-        deadline: Instant,
+        staging: (Instant, &LeaseCheck<'_>),
     ) -> Result<TreeRead> {
-        let read: TreeRead = self.read_tree_metadata(operation, ticket, deadline).await?;
+        let read: TreeRead = self.read_tree_metadata(operation, ticket, staging).await?;
         ensure!(
             read.ticket == ticket,
             "tree delivery returned a different reservation"
@@ -846,7 +861,7 @@ impl NativeCacheClient {
         &self,
         operation: &str,
         ticket: Ticket,
-        deadline: Instant,
+        (deadline, check): (Instant, &LeaseCheck<'_>),
     ) -> Result<R> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(
@@ -856,13 +871,15 @@ impl NativeCacheClient {
         // Manifest opens are idempotent on this already-known reservation.
         retry_native(
             remaining,
-            || {
+            || async {
+                check()?;
                 self.control_with_timeout_async(
                     operation,
                     &ticket,
                     self.timeout
                         .min(deadline.saturating_duration_since(Instant::now())),
                 )
+                .await
             },
             retryable_transport_error,
         )
@@ -968,11 +985,11 @@ impl NativeCacheClient {
         let (deadline, action_check) = staging;
         action_check()?;
         let guard = self
-            .reserve_tree_read(action, TreeDeliveryTarget::Required(id), deadline)
+            .reserve_tree_read(action, TreeDeliveryTarget::Required(id), staging)
             .await?;
         let ticket = guard.ticket();
         let read = self
-            .read_reserved_tree("tree_open", ticket, deadline)
+            .read_reserved_tree("tree_open", ticket, staging)
             .await?;
         let renewals = renewal::Renewal::start(self.clone(), ticket, delivery.renewal_interval)?;
         let work = async {
@@ -1053,11 +1070,15 @@ impl NativeCacheClient {
     ) -> Result<Option<crate::build_runtime::TreeLease>> {
         action_check()?;
         let guard = self
-            .reserve_tree_read(action, TreeDeliveryTarget::Incremental, deadline)
+            .reserve_tree_read(
+                action,
+                TreeDeliveryTarget::Incremental,
+                (deadline, action_check),
+            )
             .await?;
         let ticket = guard.ticket();
         let Some(read): Option<TreeRead> = self
-            .read_tree_metadata("incremental_open", ticket, deadline)
+            .read_tree_metadata("incremental_open", ticket, (deadline, action_check))
             .await?
         else {
             return Ok(None);
