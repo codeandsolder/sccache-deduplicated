@@ -16516,7 +16516,7 @@ impl AssemblerExecution<'_> {
         let cold = client.run_action(&invalid, inputs, destinations, policy)?;
         assert_eq!(cold.source, NativeBuildSource::Worker(fleet.worker_id));
         assert!(!cold.output.status.success());
-        assert!(!cold.output.stderr.is_empty());
+        assert_ne!(cold.output.stderr, [] as [u8; 0]);
         assert!(cold.manifest.is_none());
         assert!(!self.delivered.exists());
         let warm = client.run_action(&invalid, inputs, destinations, policy)?;

@@ -276,9 +276,8 @@ impl Shared {
     fn finish(&self, job: &Job, result: Result<CapturedExecution>) {
         let result = Terminal::from_result(job.id, result, job.cancelled.is_cancelled());
         let (failed, outcome) = match &result {
-            Terminal::Stored { failed: true } => (true, "compiler_failed"),
             Terminal::Stored { failed: false } => (false, "stored"),
-            Terminal::Failed(_) => (true, "compiler_failed"),
+            Terminal::Stored { failed: true } | Terminal::Failed(_) => (true, "compiler_failed"),
             Terminal::InfrastructureFailure(_) => (true, "infrastructure_failed"),
             Terminal::LeaseRevoked {
                 cancelled: true, ..
