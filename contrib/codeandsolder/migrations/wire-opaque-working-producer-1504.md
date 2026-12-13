@@ -14,4 +14,4 @@ change; old normalized incremental split-link results and previous link keys
 are isolated by the changed key components. Provenance journals use format 2;
 start a fresh journal rather than reopening an older run.
 
-Schema-change: ca00a6e24a5668d6b506885be6164b6a2e7eec4346c812d991a2b4cf29ef7b30
+Schema-change: 7f78a55f6293d557b01bb6a7e13da47680bc0d22730a9ded7300e8707fc37a26
