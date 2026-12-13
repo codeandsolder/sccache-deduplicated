@@ -32,6 +32,104 @@ fn result(blob: BlobRef) -> ResultManifest {
 }
 
 #[test]
+fn fresh_publication_returns_verified_result_and_tree_leases_directly() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let first = store.stage(&b"fresh result"[..])?;
+    let second = store.stage(&b"fresh tree"[..])?;
+    let first_blob = first.reference();
+    let second_blob = second.reference();
+    let fingerprint = action("fresh publication");
+    let manifest = NativeStore::blob_retention_manifest(second_blob)?;
+    let result = store.publish_pinned(
+        &fingerprint,
+        &result(first_blob),
+        vec![first],
+        ActionMode::Reuse,
+    )?;
+    let tree = store.publish_tree_pinned(&manifest, vec![second])?;
+    assert_eq!(
+        store.take_reservation_work().probes,
+        0,
+        "verified publication must not perform an ordinary CAS availability lookup"
+    );
+    assert_eq!(result.blobs().get(&first_blob.id), Some(&first_blob.size));
+    assert_eq!(tree.blobs().get(&second_blob.id), Some(&second_blob.size));
+    let mut bytes = Vec::new();
+    result.open_blob(first_blob.id)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"fresh result");
+    bytes.clear();
+    tree.open_blob(second_blob.id)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"fresh tree");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fresh_published_content_reuses_kernel_lease_until_write_break() -> Result<()> {
+    for parent in [std::env::temp_dir(), PathBuf::from("/dev/shm")] {
+        if !parent.is_dir() {
+            continue;
+        }
+        let directory = tempfile::tempdir_in(&parent)?;
+        let store = NativeStore::open(directory.path())?;
+        let original = vec![b'a'; 128 * 1024];
+        let alternate = vec![b'b'; original.len()];
+        let staged = stage_raw(&store, &original)?;
+        let blob = staged.reference();
+        // Exercise every supported filesystem, without assuming that an
+        // overlay/network test environment can acquire local file leases.
+        let probe = super::read_leases::StoreLeases::default();
+        let Some(support) = probe.protect(
+            staged.open_file()?,
+            blob,
+            staged.encoding,
+            crate::FileVersion::from(&staged.metadata),
+        ) else {
+            eprintln!("kernel read leases unavailable on {}", parent.display());
+            continue;
+        };
+        drop(support);
+        let fingerprint = action("fresh retained producer");
+        let producer =
+            store.publish_pinned(&fingerprint, &result(blob), vec![staged], ActionMode::Reuse)?;
+        let start = Instant::now();
+        let consumer =
+            store.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, Vec::new())?;
+        let mut bytes = Vec::new();
+        for _ in 0..4 {
+            assert!(store.lookup(fingerprint.key()?)?.is_some());
+            bytes.clear();
+            consumer.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+            assert_eq!(bytes, original);
+        }
+        let hashed = store.inner.integrity.take_digest_bytes();
+        eprintln!(
+            "{}: fresh producer/consumer lookups and reads took {:?}, {hashed} logical digest bytes",
+            parent.display(),
+            start.elapsed(),
+        );
+        assert_eq!(hashed, 0, "fresh retained CAS content must not be rehashed");
+        let path = store.inner.physical_blob_path(blob.id, BlobEncoding::Raw);
+        let alias = directory.path().join("alias");
+        fs::hard_link(&path, &alias)?;
+        assert!(store.lookup(fingerprint.key()?)?.is_some());
+        assert_eq!(store.inner.integrity.take_digest_bytes(), 0);
+        let start = Instant::now();
+        rewrite_resident_payload(&alias, &alternate)?;
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "write waited for lease timeout"
+        );
+        assert!(store.lookup(fingerprint.key()?)?.is_none());
+        assert!(producer.open_blob(blob.id).is_err());
+        assert!(consumer.open_blob(blob.id).is_err());
+        assert!(store.inner.integrity.take_digest_bytes() >= blob.size);
+    }
+    Ok(())
+}
+
+#[test]
 fn local_filesystem_policy_and_cross_format_ingest_preserve_logical_content() -> Result<()> {
     use std::{
         io::{Seek, SeekFrom},

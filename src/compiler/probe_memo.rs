@@ -112,7 +112,7 @@ impl Invocation {
             hash.update(&(bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
         }
-        let mut hash = blake3::Hasher::new_derive_key("sccache physical compiler probe v4");
+        let mut hash = blake3::Hasher::new_derive_key("sccache physical compiler probe v5");
         hash.update(&[u8::from(include_cwd)]);
         field(&mut hash, self.executable.as_os_str().as_encoded_bytes());
         if let Some(argv0) = &self.argv0 {
@@ -272,6 +272,9 @@ impl Record {
                 stderr: output.stderr.clone(),
                 witness,
             }),
+            // A transient mutable input may become a retained producer
+            // attachment before the next request. Do not suppress observation.
+            Some(witness) if witness.unsettled() => return Ok(Update::Discard),
             _ => Self::CaptureSince(SystemTime::now()),
         };
         Ok(match crate::ipc::encode(&record) {

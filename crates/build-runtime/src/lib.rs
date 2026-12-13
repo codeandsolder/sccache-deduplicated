@@ -288,6 +288,11 @@ pub use tree_fs::{MaterializationStats, MaterializedTree, TreeStaging, materiali
 
 #[cfg(any(target_os = "linux", all(unix, feature = "store")))]
 mod file_version;
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "mapping", feature = "normalized-discovery")
+))]
+pub use file_version::FileObservation;
 #[cfg(any(target_os = "linux", all(unix, feature = "store")))]
 pub use file_version::FileVersion;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
@@ -296,11 +301,11 @@ mod mapped;
 mod source;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use mapped::{
-    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, FileDigestEvidence,
-    InstallationCatalog, InstallationReport, InstalledTreeRecord, InvocationDigests,
-    MappedMetadata, MappedTree, OpenedBlob, PinnedInput, PreparedScriptResult, PreparedTree,
-    ReferenceBlobProvider, ReferenceReplacement, ReferenceResolver, SourceDigestCache,
-    hash_descriptor,
+    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, DiscoveryFileIdentity,
+    FileDigestEvidence, InstallationCatalog, InstallationReport, InstalledTreeRecord,
+    InvocationDigests, MappedMetadata, MappedTree, OpenedBlob, PinnedInput, PreparedScriptResult,
+    PreparedTree, ReferenceBlobProvider, ReferenceReplacement, ReferenceResolver,
+    SourceDigestCache, hash_descriptor,
 };
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]

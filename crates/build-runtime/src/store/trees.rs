@@ -321,7 +321,7 @@ impl NativeStore {
     /// Returns an error for an invalid manifest, missing content or storage failure.
     pub fn publish_tree(&self, manifest: &TreeManifest, staged: Vec<StagedBlob>) -> Result<TreeId> {
         let _mutation = self.inner.lock_mutations()?;
-        self.publish_tree_locked(manifest, staged, None)
+        Ok(self.publish_tree_locked(manifest, staged, None)?.id)
     }
 
     /// Publish a tree and acquire its delivery lease atomically with respect
@@ -344,22 +344,22 @@ impl NativeStore {
         package: Option<PackagePublication>,
     ) -> Result<TreeLease> {
         let _mutation = self.inner.lock_mutations()?;
-        let id = self.publish_tree_locked(manifest, staged, package)?;
-        self.lookup_tree(id)?.context("committed tree missing")
+        self.publish_tree_locked(manifest, staged, package)?
+            .lease(self)
     }
 
-    fn publish_tree_locked(
+    fn publish_tree_locked<'a>(
         &self,
-        manifest: &TreeManifest,
+        manifest: &'a TreeManifest,
         staged: Vec<StagedBlob>,
         package: Option<PackagePublication>,
-    ) -> Result<TreeId> {
+    ) -> Result<PreparedTree<'a>> {
         let mut prepared = PreparedTree::new(self, manifest, staged)?;
         let id = prepared.id;
         let complete = prepared.preflight(self, &self.inner.db.begin_read()?)?;
         if package.is_none() && complete {
             self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
-            return Ok(id);
+            return Ok(prepared);
         }
         let write = self.inner.db.begin_write()?;
         let mut publication = Publication::default();
@@ -376,7 +376,7 @@ impl NativeStore {
         }
         publication.commit(&self.inner, write)?;
         self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
-        Ok(id)
+        Ok(prepared)
     }
 
     pub(super) fn attach_tree(
