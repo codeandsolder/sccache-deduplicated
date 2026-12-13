@@ -98,8 +98,8 @@ impl crate::OwnerLeaseTransport for TestWorker {
         request: crate::wire::OwnerLeaseRequest,
     ) -> crate::OwnerLeaseFuture<'_> {
         Box::pin(async move {
-            ensure!(worker == self.peer, "unknown test worker");
             use crate::wire::{OwnerLeaseReply, OwnerLeaseRequest};
+            ensure!(worker == self.peer, "unknown test worker");
             let pause = self.paused_owner.lock().unwrap().clone();
             let acquire = match &request {
                 OwnerLeaseRequest::Acquire {
@@ -3079,6 +3079,7 @@ fn saturated_cold_actions_stage_and_publish_without_releasing_parent_slots() -> 
             0
         );
         drop(pins);
+        drop(service);
     }
     Ok(())
 }
@@ -3313,7 +3314,7 @@ fn parent_termination_releases_required_delivery_even_with_live_child_reference(
         );
         match job {
             1 => service.cancel_admission(ticket, origin)?,
-            2 => service.revoke_worker_job(peer, crate::wire::ReceiptClaim { ticket, job })?,
+            2 => service.revoke_worker_job(peer, crate::wire::ReceiptClaim { job, ticket })?,
             3 => {
                 NativeSessions::lock(&service.get(ticket)?)?.expires = Instant::now();
                 assert_eq!(service.reap()?, 2);
@@ -3337,21 +3338,21 @@ fn parent_termination_releases_required_delivery_even_with_live_child_reference(
         assert!(NativeSessions::lock(&child)?.capacity.is_none());
         drop(child);
     }
+    drop(service);
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn advisory_delivery_is_independent_of_required_staging_and_reclaimed_on_worker_loss() -> Result<()>
-{
-    let directory = tempfile::tempdir()?;
-    let service = service_with_limits(directory.path(), 1024 * 1024, 2)?;
-    let origin = test_peer(3);
+fn admit_advisory_seed(
+    service: &TestService,
+    directory: &std::path::Path,
+    origin: crate::PeerId,
+) -> Result<(Ticket, Publisher, TreeId)> {
     let identity = crate::IncrementalIdentity {
         family: ContentId::of(b"seed family"),
         disambiguator: ContentId::of(b"seed compatibility"),
     };
-    let root = directory.path().join("seed");
+    let root = directory.join("seed");
     std::fs::create_dir(&root)?;
     std::fs::write(root.join("query-cache"), b"seed")?;
     let seed = service.worker.capture_tree(&root)?;
@@ -3384,6 +3385,20 @@ fn advisory_delivery_is_independent_of_required_staging_and_reclaimed_on_worker_
     })?;
     let receiver = Publisher::Worker { peer, job };
     service.inputs_staged(parent, receiver)?;
+    Ok((parent, receiver, seed_id))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn advisory_delivery_is_independent_of_required_staging_and_reclaimed_on_worker_loss() -> Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let service = service_with_limits(directory.path(), 1024 * 1024, 2)?;
+    let origin = test_peer(3);
+    let (parent, receiver, seed_id) = admit_advisory_seed(&service, directory.path(), origin)?;
+    let Publisher::Worker { peer, job } = receiver else {
+        bail!("missing seed worker");
+    };
     let tree = input_tree(&[("source", b"cold source independent")])?;
     let id = tree.id()?;
     let mut cold = request()?;
@@ -3415,9 +3430,8 @@ fn advisory_delivery_is_independent_of_required_staging_and_reclaimed_on_worker_
         )
     });
     let (a, b) = (a?, b?);
-    let seed = match (a, b) {
-        (Some(seed), None) | (None, Some(seed)) => seed,
-        _ => bail!("expected exactly one advisory ticket"),
+    let ((Some(seed), None) | (None, Some(seed))) = (a, b) else {
+        bail!("expected exactly one advisory ticket");
     };
     assert_eq!(seed.manifest.id()?, seed_id);
     let read = read?;
@@ -6159,7 +6173,7 @@ fn tree_delivery_children_follow_parent_lifecycle() -> Result<()> {
                 let Publisher::Worker { peer, job } = worker else {
                     unreachable!()
                 };
-                service.revoke_worker_job(peer, crate::wire::ReceiptClaim { ticket, job })?;
+                service.revoke_worker_job(peer, crate::wire::ReceiptClaim { job, ticket })?;
             }
             _ => {
                 service.inputs_staged(ticket, worker)?;
@@ -6183,6 +6197,7 @@ fn tree_delivery_children_follow_parent_lifecycle() -> Result<()> {
             service.close(ticket, Publisher::Client)?;
         }
     }
+    drop(service);
     Ok(())
 }
 
@@ -6298,5 +6313,6 @@ fn tree_reservation_racing_parent_close_cannot_outlive_parent() -> Result<()> {
         );
         assert_eq!(status.tickets.context("busy telemetry")?.tree, 0);
     }
+    drop(service);
     Ok(())
 }

@@ -4253,13 +4253,13 @@ fn tree_open_replays_lost_reply_and_retires_failed_encoding() -> Result<()> {
         let read = worker.open_tree(ticket, id)?;
         assert_eq!(read.manifest.id()?, id);
         client.close(ticket)?;
-        assert!(
+        assert_eq!(
             sessions
                 .telemetry()?
                 .tickets
                 .context("busy telemetry")?
-                .tree
-                == 0
+                .tree,
+            0
         );
         Ok(())
     })

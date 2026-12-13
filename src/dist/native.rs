@@ -803,8 +803,8 @@ impl NativeCacheClient {
         target: TreeDeliveryTarget,
         (deadline, check): (Instant, &LeaseCheck<'_>),
     ) -> Result<TreeReadGuard> {
-        check()?;
         use crate::build_runtime::wire::ReservationControl;
+        check()?;
         let ActionRole::Worker(job) = self.role else {
             anyhow::bail!("tree delivery requires a worker");
         };
@@ -1102,18 +1102,7 @@ impl NativeCacheClient {
             };
             // Even a perfectly reusable seed cannot save more than a cold
             // compile. Compare missing bytes, not its logical full size.
-            let cost = delivery.transport.estimate();
-            let missing = reserved.missing();
-            let bytes: u128 = missing.iter().map(|blob| u128::from(blob.size)).sum();
-            let batches = (missing.len() as u128).div_ceil(u128::from(cost.raw_parallelism));
-            let nanos = bytes.saturating_mul(1_000_000_000)
-                / u128::from(cost.download_bytes_per_second)
-                + batches.saturating_mul(u128::from(cost.raw_request_nanoseconds));
-            if nanos
-                >= deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_nanos()
-            {
+            if !Self::seed_fits_deadline(reserved.missing(), delivery, deadline) {
                 return Ok(None);
             }
             let mut acquired = Vec::new();
@@ -1174,6 +1163,24 @@ impl NativeCacheClient {
             log::debug!("incremental source renewal ended after import: {error:#}");
         }
         Ok(tree)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    fn seed_fits_deadline(
+        missing: &[BlobRef],
+        delivery: worker::WorkerDelivery<'_>,
+        deadline: Instant,
+    ) -> bool {
+        let cost = delivery.transport.estimate();
+        let bytes: u128 = missing.iter().map(|blob| u128::from(blob.size)).sum();
+        let batches = (missing.len() as u128).div_ceil(u128::from(cost.raw_parallelism));
+        let nanos = bytes.saturating_mul(1_000_000_000)
+            / u128::from(cost.download_bytes_per_second)
+            + batches.saturating_mul(u128::from(cost.raw_request_nanoseconds));
+        nanos
+            < deadline
+                .saturating_duration_since(Instant::now())
+                .as_nanos()
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
