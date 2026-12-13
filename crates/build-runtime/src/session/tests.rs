@@ -3761,7 +3761,14 @@ async fn cancelled_admission_watch_cannot_succeed_after_producer_releases() -> R
     let waiter = service.open_admission(owner)?;
     let watch = observe_producer(&service, waiter, owner).await?;
     let mut waiting = Box::pin(service.wait_admission(owner, watch));
-    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(
+            waiting.as_mut(),
+            cx
+        )))
+        .await
+        .is_pending()
+    );
     // Both branches become ready before the watch gets polled again.
     service.close(producer, Publisher::Client)?;
     service.cancel_admission(waiter, owner)?;
