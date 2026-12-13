@@ -588,8 +588,7 @@ Explicit single-action eviction still removes only the requested alias.
 The rank combines root reuse and blob demand. Local foreground admission
 and successful authorized source opens are independently observed; the
 stronger content score is used rather than summing overlapping signals.
-Logical lengths
-represent transfer cost; the denominator uses the allocation ledger rather
+Logical lengths represent transfer cost; the denominator uses the allocation ledger rather
 than logical length. Snapshots and block clones may retain filesystem blocks:
 only post-GC statvfs establishes free space. A healthy pass also performs a
 bounded, opportunistic sweep of synthetic singleton retention roots. It can
@@ -603,7 +602,9 @@ Foreground staging records distinct admitted content IDs, separate from tree
 lookups, publication, speculative replication and integrity checks. These are
 demand observations, not proof every input byte was read by a compiler.
 Authorized source opens also observe the actual served content ID, regardless
-of which immutable root owns the blob. Availability probes do not count.
+of which immutable root owns the blob. A projected archive read credits its
+physical original, not the virtual projected digest. Availability and recipe
+discovery probes do not count.
 The delivery population may include replica pulls and abandoned or retried
 transfers; it is not a successful compiler-use or transfer-completion count.
 The retained-reused cohort is the distinct union of local and delivery demand.

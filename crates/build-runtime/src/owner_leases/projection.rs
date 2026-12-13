@@ -399,7 +399,12 @@ impl OwnerLeases {
             ensure!(recipe.projected() == blob, "projected blob length mismatch");
             let original = recipe.original();
             if let Some(source) = self.store.open_available_blob(original)? {
-                return Ok(Some(recipe.reader(original, source)?));
+                let reader = recipe.reader(original, source)?;
+                // Credit the physical original, not the virtual projected
+                // digest which has never needed storage. Recipe discovery
+                // and availability probes do not count as delivery.
+                self.store.record_delivery_open(original.id);
+                return Ok(Some(reader));
             }
         }
         Ok(None)

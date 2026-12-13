@@ -128,13 +128,8 @@ impl NativeStore {
         blob: BlobRef,
     ) -> Result<Option<(File, crate::BlobEncoding)>> {
         let source = self.open_available_physical(blob)?;
-        if source.is_some()
-            && let Err(error) = self.record_indexed_usage(super::space::UsageRoot::Blob(
-                blob.id,
-                super::space::DemandKind::Delivery,
-            ))
-        {
-            log::warn!("could not observe native CAS source delivery: {error:#}");
+        if source.is_some() {
+            self.record_delivery_open(blob.id);
         }
         Ok(source)
     }

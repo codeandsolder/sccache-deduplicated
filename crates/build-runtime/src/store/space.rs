@@ -402,6 +402,14 @@ impl NativeStore {
         self.record_indexed_usage(root)
     }
 
+    // A caller has already opened a verified physical source. Usage is
+    // advisory: never fail a delivery because its observation failed.
+    pub(crate) fn record_delivery_open(&self, id: ContentId) {
+        if let Err(error) = self.record_indexed_usage(UsageRoot::Blob(id, DemandKind::Delivery)) {
+            log::warn!("could not observe native CAS source delivery: {error:#}");
+        }
+    }
+
     pub(super) fn record_indexed_usage(&self, root: UsageRoot) -> Result<()> {
         let mut pins = self.inner.lock_pins()?;
         // A known score belongs to a committed root; retirement removes
