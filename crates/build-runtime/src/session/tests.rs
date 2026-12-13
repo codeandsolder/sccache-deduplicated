@@ -5640,6 +5640,10 @@ async fn publish_negotiated_result(
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verify a single unavailable-owner flight across partial declarations, replay and both waiting clients"
+)]
 async fn cold_manifest_negotiation_preserves_unavailable_owner_and_producer() -> Result<()> {
     use std::{
         future::{Future, poll_fn},

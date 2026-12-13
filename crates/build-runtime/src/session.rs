@@ -1187,7 +1187,7 @@ impl NativeSessions {
         validate_root: impl FnOnce(&TreeManifest) -> Result<()>,
     ) -> Result<InputResolution> {
         let mut inputs = BTreeMap::new();
-        let missing = self.collect_action_inputs(request, declared, &mut inputs)?;
+        let missing = self.collect_action_inputs(request, declared, &mut inputs, |_| {})?;
         if !missing.is_empty() {
             return Ok(Err(missing));
         }
@@ -1203,6 +1203,7 @@ impl NativeSessions {
         request: &ActionRequest,
         mut declared: BTreeMap<TreeId, TreeManifest>,
         inputs: &mut BTreeMap<TreeId, Arc<InputManifest>>,
+        mut accepted: impl FnMut(TreeId),
     ) -> Result<BTreeSet<TreeId>> {
         ensure!(
             declared.keys().all(|id| request.input_trees.contains(id)),
@@ -1221,6 +1222,7 @@ impl NativeSessions {
                 );
             } else if let Some(input) = self.input_manifest(id, declared.remove(&id))? {
                 inputs.insert(id, input);
+                accepted(id);
             } else {
                 missing.insert(id);
             }
@@ -1501,10 +1503,14 @@ impl NativeSessions {
         } else {
             self.authorize(&mut state, publisher)
         }?;
+        let valid_for = if matches!(&state.phase, Phase::Admitting(admission) if admission.negotiating())
+        {
+            state.expires.saturating_duration_since(Instant::now())
+        } else {
+            self.limits.idle_timeout
+        };
         drop(state);
-        Ok(crate::wire::LeaseRenewal {
-            valid_for: self.limits.idle_timeout,
-        })
+        Ok(crate::wire::LeaseRenewal { valid_for })
     }
 
     // The closure must come from this exact validated manifest, either at

@@ -554,8 +554,11 @@ impl NativeSessions {
         // never in a blocking job that may outlive its admission claim.
         let prepared = tokio::task::spawn_blocking(move || {
             let mut partial = partial;
+            let mut added = Vec::new();
             let missing =
-                sessions.collect_action_inputs(&request, declared, &mut partial.inputs)?;
+                sessions.collect_action_inputs(&request, declared, &mut partial.inputs, |id| {
+                    added.push(id)
+                })?;
             if missing.is_empty() {
                 let inputs =
                     sessions.validate_action_inputs(&request, partial.inputs, |_| Ok(()))?;
@@ -568,7 +571,7 @@ impl NativeSessions {
                         // the final manifest is large. Complete actions
                         // that can promote immediately need no idle budget.
                         charge.resize(
-                            negotiation_bytes(&request, &policy, &inputs)?,
+                            negotiation_bytes(&request, &policy, &inputs, &added, charge.bytes)?,
                             sessions.limits.max_manifest_cache_bytes,
                         )?;
                         None
@@ -578,7 +581,13 @@ impl NativeSessions {
                 Ok((request, policy, Ok((inputs, charge, capacity))))
             } else {
                 partial.charge.resize(
-                    negotiation_bytes(&request, &policy, &partial.inputs)?,
+                    negotiation_bytes(
+                        &request,
+                        &policy,
+                        &partial.inputs,
+                        &added,
+                        partial.charge.bytes,
+                    )?,
                     sessions.limits.max_manifest_cache_bytes,
                 )?;
                 Ok::<_, anyhow::Error>((request, policy, Err((partial, missing))))
@@ -794,12 +803,80 @@ fn negotiation_bytes(
     request: &ActionRequest,
     policy: &AdmissionPolicy,
     inputs: &BTreeMap<TreeId, Arc<InputManifest>>,
+    added: &[TreeId],
+    existing: usize,
 ) -> Result<usize> {
-    let metadata =
+    let metadata = if existing == 0 {
+        // Charge the owned request, policy and the permit's copy of the
+        // fingerprint, including allocation overhead for their collections.
+        let fingerprint_entries = request.fingerprint.components.len().saturating_add(
+            request
+                .result_fingerprint
+                .as_ref()
+                .map_or(0, |f| f.components.len()),
+        );
+        let nodes = fingerprint_entries
+            .saturating_mul(4 * size_of::<(String, ContentId)>())
+            .saturating_add(
+                request
+                    .input_trees
+                    .len()
+                    .saturating_mul(2 * size_of::<TreeId>()),
+            )
+            .saturating_add(
+                request
+                    .root
+                    .recipe
+                    .layers
+                    .len()
+                    .saturating_mul(2 * size_of::<crate::recipe::TreeLayer>()),
+            )
+            .saturating_add(
+                request
+                    .root
+                    .recipe
+                    .hardlinks
+                    .len()
+                    .saturating_mul(2 * size_of::<(crate::TreePath, crate::TreePath)>()),
+            )
+            .saturating_add(
+                request
+                    .required_outputs
+                    .len()
+                    .saturating_add(request.optional_outputs.len())
+                    .saturating_mul(2 * size_of::<(String, crate::OutputKind)>()),
+            )
+            .saturating_add(
+                request
+                    .early_outputs
+                    .len()
+                    .saturating_mul(2 * size_of::<String>()),
+            )
+            .saturating_add(
+                policy
+                    .rejected_discoveries
+                    .len()
+                    .saturating_mul(2 * size_of::<u64>()),
+            )
+            .saturating_add(request.late_link.as_ref().map_or(0, |link| {
+                link.relay_arguments
+                    .len()
+                    .saturating_mul(2 * size_of::<Vec<u8>>())
+            }));
         usize::try_from(sccache_binary_codec::encoding().encoded_size(&(request, policy))?)?
             .saturating_mul(2)
-            .saturating_add(size_of::<Negotiation>());
-    inputs.values().try_fold(metadata, |sum, input| {
+            .saturating_add(nodes)
+            .saturating_add(size_of::<Negotiation>())
+            .saturating_add(size_of::<OwnerCompilePermit>())
+    } else {
+        existing
+    };
+    // Already retained immutable manifests have been charged in an earlier
+    // round. Replays neither reserialize them nor consume additional budget.
+    added.iter().try_fold(metadata, |sum, id| {
+        let input = inputs
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("newly collected manifest missing"))?;
         Ok(sum
             .saturating_add(input_manifest_bytes(input)?)
             .saturating_add(4 * size_of::<(TreeId, Arc<InputManifest>)>()))
