@@ -989,15 +989,20 @@ struct MeasuredExecution {
 
 fn compile(
     context: ExecutionContext<'_>,
-    queue: Option<&crate::dist::execution_queue::ExecutionQueue>,
-    transport: Option<&PackageTransportTracker>,
     inputs: &[Arc<TreeLease>],
     check: &LeaseCheck<'_>,
-    observer: crate::build_runtime::ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
+    observer: crate::build_runtime::ExecutionObserver<'_, impl FnMut(WorkerExecutionEvent)>,
     continuation: (&WorkerLease, WorkerDelivery<'_>),
 ) -> Result<MeasuredExecution> {
-    let _permit = queue.map(|queue| queue.acquire(check)).transpose()?;
+    let (_, delivery) = continuation;
+    let _permit = delivery.execution_queue.acquire(check)?;
     let started = Instant::now();
+    let crate::build_runtime::ExecutionObserver { mut phase, early } = observer;
+    phase(WorkerExecutionEvent::Admitted);
+    let observer = crate::build_runtime::ExecutionObserver {
+        phase: |event| phase(WorkerExecutionEvent::Sandbox(event)),
+        early,
+    };
     let (captured, link) = if context.spec.discovers_dependencies() {
         let (captured, discovery) =
             dependency::DependencyExecution::new(context, continuation, inputs, check, started)?
@@ -1020,10 +1025,8 @@ fn compile(
         )
     };
     let duration = started.elapsed();
-    if captured.successful_result().is_some()
-        && let Some(transport) = transport
-    {
-        transport.observe_execution(duration);
+    if captured.successful_result().is_some() {
+        delivery.transport.observe_execution(duration);
     }
     Ok(MeasuredExecution {
         link,
@@ -1182,6 +1185,14 @@ pub struct WorkerPreparation<'a, A> {
     pub on_authorized: A,
 }
 
+/// The worker holds one compiler slot from admission through all sandbox
+/// attempts, including dependency negotiation and final output capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerExecutionEvent {
+    Admitted,
+    Sandbox(ExecutionPhase),
+}
+
 /// A ready action owns its verified input closure and scheduler lease.
 pub struct PreparedWorker {
     prepared: PreparedExecution,
@@ -1197,7 +1208,7 @@ impl PreparedWorker {
         store: &NativeStore,
         policy: &ExecutionPolicy,
         delivery: WorkerDelivery<'_>,
-        on_phase: impl FnMut(ExecutionPhase),
+        on_phase: impl FnMut(WorkerExecutionEvent),
     ) -> CompletedWorker {
         let inputs = std::mem::take(&mut self.prepared.inputs);
         let context = ExecutionContext {
@@ -1223,8 +1234,6 @@ impl PreparedWorker {
         );
         let captured = compile(
             context,
-            Some(delivery.execution_queue),
-            Some(delivery.transport),
             &inputs,
             &|| self.lease.check(),
             crate::build_runtime::ExecutionObserver {

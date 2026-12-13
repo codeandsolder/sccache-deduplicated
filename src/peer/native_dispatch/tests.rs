@@ -789,3 +789,55 @@ fn verify_terminal_ownership(
     );
     Ok(())
 }
+
+#[test]
+fn compound_execution_age_includes_preflight_and_all_sandbox_attempts() {
+    use WorkerExecutionEvent::{Admitted, Sandbox};
+    let now = Instant::now();
+    let (changes, mut observed) = tokio::sync::watch::channel(NativeJobPhase::Ready);
+    let mut reservation = Reservation {
+        ticket: Ticket([0; 32]),
+        scheduler_incarnation: 1,
+        orphaned: false,
+        declaration: ContentId::of(b"compound action"),
+        accepted_at: now,
+        phase_since: now,
+        remaining: RemainingInputs::default(),
+        cancelled: CancellationToken::new(),
+        phase: NativeJobPhase::Ready,
+        changes,
+        trace: None,
+    };
+    let at = |seconds| now + Duration::from_secs(seconds);
+    assert!(reservation.execution_event(Admitted, at(2)));
+    assert_eq!(*observed.borrow_and_update(), NativeJobPhase::Executing);
+    // Dependency preflight already owns a compiler slot before the first sandbox.
+    assert_eq!(reservation.progress(at(4)).phase_nanoseconds, 2_000_000_000);
+    for (second, event) in [
+        (4, Sandbox(ExecutionPhase::Preparation)),
+        (5, Sandbox(ExecutionPhase::Process)),
+        (8, Sandbox(ExecutionPhase::Preparation)),
+        (9, Sandbox(ExecutionPhase::Process)),
+        (12, Sandbox(ExecutionPhase::Capture)),
+    ] {
+        assert!(!reservation.execution_event(event, at(second)));
+        assert_eq!(
+            reservation.progress(at(second)).phase,
+            NativeJobPhase::Executing
+        );
+        assert_eq!(
+            reservation.progress(at(second)).phase_nanoseconds,
+            (second - 2) * 1_000_000_000
+        );
+        assert!(!observed.has_changed().unwrap());
+    }
+    assert!(reservation.transition(NativeJobPhase::AwaitingPublication, at(13)));
+    assert_eq!(
+        *observed.borrow_and_update(),
+        NativeJobPhase::AwaitingPublication
+    );
+    assert_eq!(
+        reservation.progress(at(14)).phase_nanoseconds,
+        1_000_000_000
+    );
+}

@@ -385,7 +385,7 @@ impl NativeWorker {
         &self,
         prepared: PreparedWorker,
         queue: &sccache::dist::execution_queue::ExecutionQueue,
-        on_phase: impl FnMut(sccache::build_runtime::ExecutionPhase),
+        on_phase: impl FnMut(sccache::dist::native::WorkerExecutionEvent),
     ) -> Result<CompletedWorker> {
         let execution = self.execution()?;
         Ok(prepared.execute(

@@ -1180,6 +1180,9 @@ struct ServerDetails {
     // the state and unclaimed timeout are owned exclusively by JobDetail.
     jobs_assigning: HashMap<JobId, Instant>,
     last_seen: Instant,
+    // Phase ages in the queue share this local monotonic origin. Scheduler
+    // milestones may advance it without refreshing worker liveness.
+    queue_clock: Instant,
     visibility: Option<(ServerId, Arc<sccache_cluster_identity::mesh::Mesh>)>,
     last_error: Option<Instant>,
     cpu_capacity: f64,
@@ -1211,6 +1214,18 @@ impl ServerDetails {
         assert!(self.jobs_assigning.insert(job_id, Instant::now()).is_none());
     }
 
+    fn advance_queue_clock(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.queue_clock);
+        if elapsed.is_zero() {
+            return;
+        }
+        let nanoseconds = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        for progress in self.capabilities.native_placement.queue.jobs.values_mut() {
+            progress.phase_nanoseconds = progress.phase_nanoseconds.saturating_add(nanoseconds);
+        }
+        self.queue_clock = now;
+    }
+
     fn apply_milestones(&mut self, now: Instant) {
         let queue = &mut self.capabilities.native_placement.queue;
         for (&id, job) in &mut self.jobs_assigned {
@@ -1233,6 +1248,9 @@ impl ServerDetails {
             placement::Milestone::advance(&mut assigned.milestone, phase, now);
             assigned.release_staging_catalog(phase);
             if let Some(milestone) = assigned.milestone {
+                // All existing ages must be rebased before inserting a
+                // scheduler-observed transition at this newer instant.
+                self.advance_queue_clock(now);
                 milestone.apply(&mut self.capabilities.native_placement.queue, id, now);
             }
         }
@@ -1590,6 +1608,16 @@ impl CandidateSet {
     }
 }
 
+fn age_placement_snapshot(
+    mut servers: HashMap<ServerId, ServerDetails>,
+    now: Instant,
+) -> HashMap<ServerId, ServerDetails> {
+    for details in servers.values_mut() {
+        details.advance_queue_clock(now);
+    }
+    servers
+}
+
 fn collect_candidates(
     servers: &HashMap<ServerId, ServerDetails>,
     native: &NativeAssignment,
@@ -1754,6 +1782,7 @@ impl Scheduler {
         // The placement slot still serializes forecasts through reservation.
         // Heartbeats, completions and other registry readers can progress
         // while we traverse immutable input closures and model shared links.
+        let snapshot = age_placement_snapshot(snapshot, Instant::now());
         let costs = self.forecast_costs(&snapshot, assignment, class, assigned_at);
         let transfer_plan = NativeTransferPlan::new(
             network,
@@ -2427,7 +2456,9 @@ impl SchedulerIncoming for Scheduler {
             .lock()
             .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?
             .clone();
-        let costs = self.forecast_costs(&snapshot, assignment, class, Instant::now());
+        let now = Instant::now();
+        let snapshot = age_placement_snapshot(snapshot, now);
+        let costs = self.forecast_costs(&snapshot, assignment, class, now);
         let plan = NativeTransferPlan::new(
             network,
             &snapshot,
@@ -2745,6 +2776,7 @@ impl SchedulerIncoming for Scheduler {
             Some(ref mut details) if details.server_nonce == server_nonce => {
                 let now = Instant::now();
                 details.last_seen = now;
+                details.queue_clock = now;
                 details.cpu_capacity = cpu_capacity;
                 if details.capabilities.native_platform == capabilities.native_platform {
                     capabilities
@@ -2779,10 +2811,12 @@ impl SchedulerIncoming for Scheduler {
             _ => (),
         }
         info!("Registered new server {server_id:?}");
+        let now = Instant::now();
         servers.insert(
             server_id,
             ServerDetails {
-                last_seen: Instant::now(),
+                last_seen: now,
+                queue_clock: now,
                 visibility: self
                     .worker_mesh
                     .get()
@@ -2843,6 +2877,7 @@ impl SchedulerIncoming for Scheduler {
         details.capabilities.native_placement.queue = queue;
         let now = Instant::now();
         details.last_seen = now;
+        details.queue_clock = now;
         let result = self.reconcile_worker_report(details, &mut jobs, server_id, &active, now)?;
         drop(servers);
         drop(jobs);
@@ -3300,6 +3335,70 @@ mod scheduler_tests {
                 test_capabilities(),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn placement_ages_worker_observations_and_scheduler_milestones_once() {
+        use sccache::build_runtime::wire::NativeJobPhase;
+        let scheduler = Scheduler::new();
+        let peer = ServerId::from_digest([9; 32]);
+        register_test_server(&scheduler, peer, ServerNonce::new());
+        let mut details = scheduler.servers.lock().unwrap()[&peer].clone();
+        let origin = details.queue_clock;
+        let running = JobId(1);
+        let ready = JobId(2);
+        details.capabilities.native_placement.queue.jobs.insert(
+            running,
+            dist::NativeJobProgress {
+                phase: NativeJobPhase::Executing,
+                phase_nanoseconds: 2_000_000_000,
+                remaining_input_bytes: 0,
+                remaining_input_blobs: 0,
+            },
+        );
+        details.capabilities.native_placement.queue.compiler_active = 1;
+        details.jobs_assigned.insert(
+            ready,
+            placement::AssignedNative {
+                #[cfg(feature = "scheduler-dashboard")]
+                dashboard: None,
+                packages: None,
+                inputs: dist::NativeInputClosure::default(),
+                class: None,
+                cost: None,
+                milestone: None,
+                local_write_rate: None,
+            },
+        );
+        let at = |seconds| origin + Duration::from_secs(seconds);
+        // A forecast three seconds after the last report sees five seconds
+        // of execution, without modifying the live observation or liveness.
+        let forecast = age_placement_snapshot(HashMap::from([(peer, details.clone())]), at(3));
+        assert_eq!(
+            forecast[&peer].capabilities.native_placement.queue.jobs[&running].phase_nanoseconds,
+            5_000_000_000,
+        );
+        assert_eq!(
+            details.capabilities.native_placement.queue.jobs[&running].phase_nanoseconds,
+            2_000_000_000,
+        );
+        // A later authenticated event advances another job. Its phase age
+        // begins at the event, not at the older worker report.
+        details.native_milestone(ready, NativeJobPhase::Ready, at(4));
+        let forecast = age_placement_snapshot(HashMap::from([(peer, details)]), at(6));
+        let worker = &forecast[&peer];
+        let jobs = &worker.capabilities.native_placement.queue.jobs;
+        assert_eq!(jobs[&running].phase_nanoseconds, 8_000_000_000);
+        assert_eq!(jobs[&ready].phase, NativeJobPhase::Ready);
+        assert_eq!(jobs[&ready].phase_nanoseconds, 2_000_000_000);
+        assert_eq!(worker.last_seen, origin);
+        // Multiple forecasts from an already-aged snapshot cannot double
+        // count the interval.
+        let forecast = age_placement_snapshot(forecast, at(6));
+        assert_eq!(
+            forecast[&peer].capabilities.native_placement.queue.jobs[&running].phase_nanoseconds,
+            8_000_000_000,
+        );
     }
 
     #[tokio::test]
