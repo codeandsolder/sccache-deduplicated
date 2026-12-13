@@ -219,12 +219,15 @@ impl StoreLeases {
         let lease = state.leases.get(&key)?;
         if !lease.matches(version.inode_identity(), blob, encoding) {
             state.remove(&key);
+            drop(state);
             return None;
         }
-        lease
+        let hit = lease
             .verified
             .load(Ordering::Acquire)
-            .then(|| Arc::clone(lease))
+            .then(|| Arc::clone(lease));
+        drop(state);
+        hit
     }
 
     // Register before any content verification. Even a pending lease must
@@ -264,6 +267,7 @@ impl StoreLeases {
         if let Some((_, evicted)) = state.leases.push(key, Arc::clone(&lease)) {
             evicted.release();
         }
+        drop(state);
         Some(PendingReadLease {
             key,
             lease: Arc::downgrade(&lease),
