@@ -7161,7 +7161,7 @@ impl RustToolchainPackager {
         else {
             bail!("managed Rust source companion has an incompatible compiler role");
         };
-        ensure!(
+        anyhow::ensure!(
             stock == source,
             "managed Rust source companion version mismatch"
         );
