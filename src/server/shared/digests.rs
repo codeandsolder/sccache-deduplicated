@@ -2,7 +2,7 @@
 //! credential-isolated executor. The root supervisor inspects only duplicated
 //! open file descriptors, never a requester-supplied pathname.
 use super::{
-    frame, peer,
+    frame, peer, probe_artifact,
     probe_store::{MAX_ENTRY_BYTES, MAX_PENDING_PROBES, ProbeLease, ProbeStore, Update},
     read_sync_frame,
 };
@@ -130,7 +130,7 @@ fn open_trusted_catalog(path: &Path) -> Result<(CatalogVersion, File)> {
     Ok((CatalogVersion::new(canonical, &metadata), file))
 }
 
-pub(super) fn scope(peer: &peer::Peer) -> Result<ContentId> {
+fn scope(peer: &peer::PeerContext) -> Result<ContentId> {
     let mount = peer.mount.metadata()?;
     let root = peer.root.metadata()?;
     let pid = peer.pid_namespace.metadata()?;
@@ -151,6 +151,72 @@ pub(super) fn scope(peer: &peer::Peer) -> Result<ContentId> {
     )?))
 }
 
+/// One bounded broker index and CAS retention backend for all authenticated
+/// preparation scopes on the managed daemon, including its own local memo.
+pub(in crate::server) struct Broker {
+    memo: DescriptorMemo,
+    catalogs: Catalogs,
+    probes: Arc<ProbeStore>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::server) struct Scope {
+    files: ContentId,
+    probes: ContentId,
+}
+
+impl Scope {
+    pub(super) fn capture(peer: &peer::PeerContext) -> Result<Self> {
+        let files = scope(peer)?;
+        let probes = ContentId::of(
+            &sccache_binary_codec::encoding().encode(&(files, peer.credentials.umask))?,
+        );
+        Ok(Self { files, probes })
+    }
+
+    /// The ordinary daemon serves caller-owned preparation only for its
+    /// own effective UID. The kernel supplies namespace and group identity;
+    /// never accept caller-supplied scope data or an unauthenticated TCP peer.
+    pub(in crate::server) fn ordinary(socket: &tokio::net::UnixStream) -> Result<Self> {
+        let peer =
+            peer::PeerContext::capture(socket, |uid| uid == rustix::process::geteuid().as_raw())?;
+        Self::capture(&peer)
+    }
+}
+
+impl Broker {
+    pub(in crate::server) fn new(
+        catalogs: Vec<PathBuf>,
+        store: Option<crate::build_runtime::NativeStore>,
+    ) -> Self {
+        Self {
+            memo: DescriptorMemo::default(),
+            catalogs: Catalogs::new(catalogs),
+            probes: Arc::new(ProbeStore::with_store(store)),
+        }
+    }
+
+    #[cfg(all(
+        feature = "dist-server",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(in crate::server) fn local_probes(&self) -> Arc<ProbeStore> {
+        Arc::clone(&self.probes)
+    }
+
+    pub(in crate::server) fn serve(&self, stream: UnixStream, scope: Scope) -> Result<()> {
+        serve(
+            stream,
+            scope.files,
+            &self.memo,
+            || self.catalogs.snapshot(),
+            scope.probes,
+            &self.probes,
+        )
+    }
+}
+
 fn send_descriptors(stream: &UnixStream, files: &[&File]) -> Result<()> {
     let count = u8::try_from(files.len())?;
     descriptor_wire::send(stream, &[count], files, Mode::Blocking)
@@ -162,6 +228,8 @@ fn send_descriptors(stream: &UnixStream, files: &[&File]) -> Result<()> {
 enum ProbeRequest {
     Begin([u8; 32]),
     Complete { ticket: u64, update: Update },
+    BeginArtifact([u8; 32]),
+    PublishArtifact { ticket: u64 },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -250,6 +318,7 @@ pub(super) fn serve(
         snapshot: None,
     };
     let mut pending = BTreeMap::new();
+    let mut artifacts: BTreeMap<u64, ProbeLease<'_>> = BTreeMap::new();
     let mut next_ticket = 0_u64;
     while let Some(request) = receive_request(&mut stream)? {
         match request {
@@ -264,13 +333,50 @@ pub(super) fn serve(
                     key,
                     &mut pending,
                     &mut next_ticket,
+                    artifacts.len(),
                 )?;
             }
             MemoRequest::Probe(ProbeRequest::Complete { ticket, update }) => {
-                let result = pending
-                    .remove(&ticket)
-                    .ok_or_else(|| anyhow::anyhow!("unknown probe publication ticket"))
-                    .and_then(|lease| lease.complete(update));
+                let result = if let Some(lease) = pending.remove(&ticket) {
+                    lease.complete(update)
+                } else if let Some(lease) = artifacts.remove(&ticket) {
+                    ensure!(
+                        !matches!(update, Update::Publish(_)),
+                        "inline publication for artifact ticket"
+                    );
+                    lease.complete(update)
+                } else {
+                    Err(anyhow::anyhow!("unknown probe publication ticket"))
+                };
+                reply(&mut stream, result)?;
+            }
+            MemoRequest::Probe(ProbeRequest::BeginArtifact(key)) => {
+                offer_artifact(
+                    &mut stream,
+                    probes,
+                    probe_scope,
+                    key,
+                    &mut artifacts,
+                    &mut next_ticket,
+                    pending.len(),
+                )?;
+            }
+            MemoRequest::Probe(ProbeRequest::PublishArtifact { ticket }) => {
+                // Consume exactly one passed descriptor before replying.
+                let file = receive_artifact_file(&stream)?;
+                let result = (|| {
+                    let lease = artifacts
+                        .remove(&ticket)
+                        .ok_or_else(|| anyhow::anyhow!("unknown artifact ticket"))?;
+                    let store = probes
+                        .artifact_store()
+                        .ok_or_else(|| anyhow::anyhow!("artifact store unavailable"))?;
+                    let update = probe_artifact::publish(store, &file).unwrap_or_else(|error| {
+                        debug!("could not retain compiler observation: {error:#}");
+                        Update::Discard
+                    });
+                    lease.complete(update)
+                })();
                 reply(&mut stream, result)?;
             }
         }
@@ -289,11 +395,12 @@ fn offer_probe<'a>(
     key: [u8; 32],
     pending: &mut BTreeMap<u64, ProbeLease<'a>>,
     next_ticket: &mut u64,
+    other_pending: usize,
 ) -> Result<()> {
     // All outstanding leases are charged against the same global store.
     // Bound per-connection metadata as well, including producer-only leases.
-    let lease = if pending.len() < MAX_PENDING_PROBES {
-        match probes.begin(scope, key, pending.is_empty()) {
+    let lease = if pending.len().saturating_add(other_pending) < MAX_PENDING_PROBES {
+        match probes.begin(scope, key, pending.is_empty() && other_pending == 0) {
             Ok(lease) => lease,
             Err(error) => return reply::<ProbeOffer<&serde_bytes::Bytes>>(stream, Err(error)),
         }
@@ -320,6 +427,78 @@ fn offer_probe<'a>(
             candidate: lease.candidate().map(serde_bytes::Bytes::new),
         }),
     )?;
+    pending.insert(ticket, lease);
+    Ok(())
+}
+
+fn receive_artifact_file(stream: &UnixStream) -> Result<File> {
+    let mut marker = [0];
+    let (bytes, mut files) = descriptor_wire::receive(stream, &mut marker, Mode::Blocking)?;
+    ensure!(
+        bytes == 1 && marker[0] == 1 && files.len() == 1,
+        "invalid observation descriptor"
+    );
+    files
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("missing observation descriptor"))
+}
+
+fn offer_artifact<'a>(
+    stream: &mut UnixStream,
+    probes: &'a ProbeStore,
+    scope: ContentId,
+    key: [u8; 32],
+    pending: &mut BTreeMap<u64, ProbeLease<'a>>,
+    next_ticket: &mut u64,
+    other_pending: usize,
+) -> Result<()> {
+    let Some(store) = probes.artifact_store() else {
+        return reply(
+            stream,
+            Ok(ProbeOffer::<probe_artifact::Reference> {
+                ticket: None,
+                candidate: None,
+            }),
+        );
+    };
+    let lease = if pending.len().saturating_add(other_pending) < MAX_PENDING_PROBES {
+        probes.begin(
+            probe_artifact::scope(scope),
+            key,
+            pending.is_empty() && other_pending == 0,
+        )?
+    } else {
+        None
+    };
+    let Some(lease) = lease else {
+        return reply(
+            stream,
+            Ok(ProbeOffer::<probe_artifact::Reference> {
+                ticket: None,
+                candidate: None,
+            }),
+        );
+    };
+    let candidate = lease.candidate().and_then(|bytes| {
+        probe_artifact::load(store, bytes).unwrap_or_else(|error| {
+            debug!("retained compiler observation unavailable: {error:#}");
+            None
+        })
+    });
+    let ticket = *next_ticket;
+    *next_ticket = next_ticket
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("probe publication ticket exhausted"))?;
+    reply(
+        stream,
+        Ok(ProbeOffer {
+            ticket: Some(ticket),
+            candidate: candidate.as_ref().map(|artifact| artifact.reference),
+        }),
+    )?;
+    if let Some(artifact) = candidate {
+        send_descriptors(stream, &[&artifact.file])?;
+    }
     pending.insert(ticket, lease);
     Ok(())
 }
@@ -444,6 +623,31 @@ impl MemoTransport {
         }
     }
 
+    /// Reuse the private executor's exact descriptor protocol on a separate
+    /// authenticated ordinary Unix connection. The handshake is framed;
+    /// after readiness, no ordinary RPCs or buffered reads touch the socket.
+    pub(crate) fn connect(addr: &crate::net::SocketAddr) -> Result<Option<Self>> {
+        use crate::protocol::{NAMESPACE_PROTOCOL_VERSION, Request, Response};
+        let timeout = sccache_timing::timeouts().ipc_inactivity();
+        let Some(mut stream) = crate::net::connect_local_unix(addr, timeout)? else {
+            return Ok(None);
+        };
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        stream.write_all(&frame(&Request::CompilerMemo {
+            namespace_protocol: NAMESPACE_PROTOCOL_VERSION,
+        })?)?;
+        match read_sync_frame::<Response>(&mut stream)? {
+            Response::CompilerMemoUnavailable => Ok(None),
+            Response::CompilerMemoReady => {
+                stream.set_read_timeout(None)?;
+                stream.set_write_timeout(None)?;
+                Ok(Some(Self::new(stream)))
+            }
+            other => anyhow::bail!("unexpected compiler memo handshake: {other:?}"),
+        }
+    }
+
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -451,6 +655,21 @@ impl MemoTransport {
     fn probe_exchange<T: serde::de::DeserializeOwned>(
         &self,
         request: &ProbeRequest,
+    ) -> Result<Option<T>> {
+        self.exchange(request, |stream| {
+            let reply: Reply<T> = read_sync_frame(stream)?;
+            reply.map_err(anyhow::Error::msg)
+        })
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn exchange<T>(
+        &self,
+        request: &ProbeRequest,
+        exchange: impl FnOnce(&mut UnixStream) -> Result<T>,
     ) -> Result<Option<T>> {
         let mut guard = self
             .stream
@@ -462,8 +681,7 @@ impl MemoTransport {
         let exchange = (|| {
             stream.write_all(&[0])?;
             stream.write_all(&frame(request)?)?;
-            let reply: Reply<T> = read_sync_frame(stream)?;
-            reply.map_err(anyhow::Error::msg)
+            exchange(stream)
         })();
         match exchange {
             Ok(reply) => Ok(Some(reply)),
@@ -510,6 +728,65 @@ impl MemoTransport {
             update.validate(false)?;
         }
         pending.complete(update);
+        Ok(result)
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn artifact<T>(
+        &self,
+        key: [u8; 32],
+        work: impl FnOnce(probe_artifact::Offer) -> Result<(T, probe_artifact::ArtifactUpdate)>,
+    ) -> Result<T> {
+        use probe_artifact::{ArtifactUpdate, Offer};
+        let offer = self.exchange(&ProbeRequest::BeginArtifact(key), |stream| {
+            let offer: Reply<ProbeOffer<probe_artifact::Reference>> = read_sync_frame(stream)?;
+            let offer = offer.map_err(anyhow::Error::msg)?;
+            let artifact = offer
+                .candidate
+                .map(|reference| {
+                    Ok::<_, anyhow::Error>(probe_artifact::Artifact {
+                        reference,
+                        file: receive_artifact_file(stream)?,
+                    })
+                })
+                .transpose()?;
+            Ok((offer.ticket, artifact))
+        })?;
+        let Some((ticket, candidate)) = offer else {
+            return work(Offer::Unavailable).map(|(result, _)| result);
+        };
+        let mut pending = PendingProbe {
+            transport: self,
+            ticket,
+            has_candidate: candidate.is_some(),
+        };
+        ensure!(
+            !pending.has_candidate || pending.ticket.is_some(),
+            "unowned artifact offer"
+        );
+        if pending.ticket.is_none() {
+            return work(Offer::Unavailable).map(|(result, _)| result);
+        }
+        let (result, update) = work(Offer::Retained(candidate))?;
+        match update {
+            ArtifactUpdate::Keep => pending.complete(Update::Keep),
+            ArtifactUpdate::Discard => pending.complete(Update::Discard),
+            ArtifactUpdate::Publish(file) => {
+                if let Some(ticket) = pending.ticket.take()
+                    && let Err(error) =
+                        self.exchange(&ProbeRequest::PublishArtifact { ticket }, |stream| {
+                            send_descriptors(stream, &[&file])?;
+                            let reply: Reply<()> = read_sync_frame(stream)?;
+                            reply.map_err(anyhow::Error::msg)
+                        })
+                {
+                    warn!("shared compiler artifact publication unavailable: {error:#}");
+                }
+            }
+        }
         Ok(result)
     }
 
@@ -624,6 +901,67 @@ mod tests {
             .map(|file| (Path::new("/test"), *file))
             .collect::<Vec<_>>();
         provider(&inputs, &mut |index| hash_descriptor(files[index]))
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn large_artifact_reuses_only_authenticated_scope_across_connections() -> Result<()> {
+        use crate::server::shared::probe_artifact::{self, ArtifactUpdate, Offer};
+        let root = tempfile::tempdir()?;
+        let store = crate::build_runtime::NativeStore::open(root.path())?;
+        let probes = Arc::new(ProbeStore::with_store(Some(store)));
+        let scope = ContentId::of(b"authenticated artifact owner");
+        let other = ContentId::of(b"different caller namespace");
+        let key = [93; 32];
+        let payload = serde_bytes::ByteBuf::from(vec![42; 9 * 1024 * 1024]);
+        let (first, broker) = test_transport(scope, Arc::clone(&probes))?;
+        first.artifact(key, |offer| {
+            assert!(matches!(offer, Offer::Retained(None)));
+            Ok((
+                (),
+                ArtifactUpdate::Publish(probe_artifact::encode(&payload)?),
+            ))
+        })?;
+        drop(first);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        let (second, broker) = test_transport(scope, Arc::clone(&probes))?;
+        second.probe(key, |candidate| {
+            assert!(
+                candidate.is_none(),
+                "artifact reference must not appear in inline memo"
+            );
+            Ok(((), Update::Publish(vec![1, 2, 3])))
+        })?;
+        second.artifact(key, |offer| {
+            let Offer::Retained(Some(candidate)) = offer else {
+                anyhow::bail!("missing CAS artifact");
+            };
+            let data: serde_bytes::ByteBuf = candidate.decode(&mut || Ok(()))?;
+            assert_eq!(data, payload);
+            Ok(((), ArtifactUpdate::Keep))
+        })?;
+        drop(second);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        let (third, broker) = test_transport(other, probes)?;
+        third.artifact(key, |offer| {
+            assert!(
+                matches!(offer, Offer::Retained(None)),
+                "cross-scope retained observation disclosed"
+            );
+            Ok(((), ArtifactUpdate::Discard))
+        })?;
+        drop(third);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        Ok(())
     }
 
     #[cfg(all(

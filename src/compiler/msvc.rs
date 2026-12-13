@@ -1272,6 +1272,9 @@ pub(super) fn trace_source_preprocessing(
         .collect();
     environment.insert("TMPDIR".into(), private.path().as_os_str().to_owned());
     let args = preprocessing_arguments(parsed_args, PreprocessMode::PreserveSourceLocations, true);
+    let interval = crate::server::activity::TraceInterval::new(
+        crate::server::activity::IntervalKind::CPreprocessor,
+    );
     let (output, mut paths) = super::discovery::DiscoveryPaths::query_native(
         executable,
         &args,
@@ -1282,6 +1285,7 @@ pub(super) fn trace_source_preprocessing(
         None,
         crate::build_runtime::DiscoveryMode::NormalizeAndObserve,
     )?;
+    drop(interval);
     paths.files.insert(cwd.join(&parsed_args.input));
     let output = if output.status.success() {
         process_preprocessor_output(output, parsed_args, cwd, includes_prefix)?

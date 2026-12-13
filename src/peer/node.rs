@@ -231,6 +231,7 @@ fn start_services(
                 &runtime,
                 worker.peer(),
                 worker.local_content(),
+                worker.observation_store(),
             )
         })
         .transpose()?;

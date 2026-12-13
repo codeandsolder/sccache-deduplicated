@@ -72,6 +72,9 @@ pub struct DiscoveryPaths {
     pub exec_boundary: Option<ExecBoundary>,
     /// Optional physical lookup evidence, populated only in witness mode.
     pub probe_witness: Option<ProbeWitness>,
+    /// Successful ordinary truncating opens of declared outputs. Source
+    /// proof consumers must capture and replay these effects, not omit them.
+    pub output_writes: BTreeMap<PathBuf, Vec<u8>>,
 }
 
 /// The kernel-installed invocation at a successful exec event.
@@ -1040,24 +1043,56 @@ impl DiscoveryMode {
     }
 
     const fn traces_syscalls(self) -> bool {
-        matches!(self, Self::Witness | Self::GuardedSelectExecutable)
+        self.witnesses() || matches!(self, Self::GuardedSelectExecutable)
+    }
+
+    const fn witnesses(self) -> bool {
+        matches!(self, Self::Witness | Self::NormalizeAndWitness)
     }
 
     const fn observes(self) -> bool {
         matches!(
             self,
-            Self::Observe | Self::NormalizeAndObserve | Self::Witness
+            Self::Observe | Self::NormalizeAndObserve | Self::Witness | Self::NormalizeAndWitness
         )
     }
 
     const fn normalizes(self) -> bool {
-        matches!(self, Self::NormalizeAndObserve | Self::NormalizeOnly)
+        matches!(
+            self,
+            Self::NormalizeAndObserve | Self::NormalizeAndWitness | Self::NormalizeOnly
+        )
     }
 }
 
 const fn writable_open(flags: u64) -> bool {
     flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) as u64 != 0
         || flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64
+}
+
+const fn ordinary_output_flags(flags: u64) -> bool {
+    let required = (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) as u64;
+    let optional = (libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_LARGEFILE) as u64;
+    flags & !optional == required
+}
+
+fn ordinary_output_open(number: u64, arguments: [u64; 6], flags: u64) -> bool {
+    if !ordinary_output_flags(flags) {
+        return false;
+    }
+    let Ok(number) = libc::c_long::try_from(number) else {
+        return false;
+    };
+    #[cfg(target_arch = "x86_64")]
+    if number == libc::SYS_open || number == libc::SYS_creat {
+        let mode = if number == libc::SYS_creat {
+            arguments[1]
+        } else {
+            arguments[2]
+        };
+        return mode == 0o666;
+    }
+    number == libc::SYS_openat && arguments[3] == 0o666
 }
 
 #[expect(
@@ -1115,7 +1150,10 @@ fn filter(mode: DiscoveryMode, runtime: bool) -> Result<Vec<libc::sock_filter>> 
     // execveat operand before its descriptor disappears).
     if matches!(
         mode,
-        DiscoveryMode::SelectExecutable | DiscoveryMode::CaptureOnly | DiscoveryMode::Witness
+        DiscoveryMode::SelectExecutable
+            | DiscoveryMode::CaptureOnly
+            | DiscoveryMode::Witness
+            | DiscoveryMode::NormalizeAndWitness
     ) {
         if mode == DiscoveryMode::SelectExecutable {
             rules.push(equal(u32::try_from(libc::SYS_execveat)?));
@@ -1611,7 +1649,7 @@ impl<'a> Tracees<'a> {
     // Command::spawn returns and PTRACE_O_TRACESECCOMP is installed.
     // Instead start syscall tracing at the initial successful exec stop.
     fn witness_syscall(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
-        if observations.resume_mode() != DiscoveryMode::Witness {
+        if !observations.resume_mode().witnesses() {
             self.pending.clear();
             self.resume(pid, None, false)?;
             return Ok(());
@@ -1627,85 +1665,124 @@ impl<'a> Tracees<'a> {
             libc::PTRACE_SYSCALL_INFO_ENTRY => {
                 // SAFETY: kernel discriminant identifies the entry member.
                 let event = unsafe { info.u.entry };
-                observations
-                    .descriptor_origins
-                    .syscall(event.nr, event.args);
-                if let Some(operation) = Operation::decode(event.nr, event.args) {
-                    let path = operation
-                        .path()
-                        .resolve_with_origin(pid)
-                        .map(|(path, origin)| {
-                            if origin.is_some_and(|fd| {
-                                fd == libc::AT_FDCWD
-                                    || (path.is_some()
-                                        && !observations
-                                            .descriptor_origins
-                                            .opened
-                                            .contains_key(&fd))
-                            }) {
-                                observations.observe_cwd();
-                            }
-                            path
-                        });
-                    let flags = operation.open_flags(pid);
-                    // openat2 can interpret an absolute name relative to a
-                    // directory descriptor; the ordinary path witness cannot.
-                    if let Operation::OpenAt2 { how, .. } = operation
-                        && how
-                            .checked_add(16)
-                            .and_then(|address| read_bytes::<8>(pid, address).ok())
-                            .is_none_or(|bytes| {
-                                u64::from_ne_bytes(bytes) & libc::RESOLVE_IN_ROOT != 0
-                            })
-                    {
-                        observations.invalidate_witness();
-                    }
-                    observations.witness_pending(pid, operation, &path, &flags);
-                    self.pending.insert(
-                        pid,
-                        Pending {
-                            #[cfg(feature = "mapping")]
-                            runtime: None,
-                            operation,
-                            path,
-                            flags,
-                        },
-                    );
-                } else if matches!(
-                    libc::c_long::try_from(event.nr).ok(),
-                    Some(
-                        libc::SYS_connect
-                            | libc::SYS_recvfrom
-                            | libc::SYS_recvmsg
-                            | libc::SYS_io_uring_enter
-                    )
-                ) {
-                    // External communication is not a filesystem witness.
-                    observations.invalidate_witness();
-                } else if !independent_probe_syscall(event.nr) {
-                    observations.observe_cwd();
-                }
+                self.witness_entry(pid, observations, event.nr, event.args);
             }
             libc::PTRACE_SYSCALL_INFO_EXIT => {
+                // SAFETY: kernel discriminant identifies the exit member.
+                let exit = unsafe { info.u.exit };
+                observations.output_syscall_exit(pid, exit.sval, exit.is_error != 0);
                 if let Some(pending) = self.pending.remove(&pid) {
-                    // SAFETY: kernel discriminant identifies the exit member.
-                    let exit = unsafe { info.u.exit };
                     observations.witness_pending(
                         pid,
                         pending.operation,
                         &pending.path,
                         &pending.flags,
                     );
-                    observations.verify_witness_exit(pid, pending, exit.sval, exit.is_error != 0);
+                    observations.verify_witness_exit(pid, &pending, exit.sval, exit.is_error != 0);
+                    // Verify the actual kernel metadata before replacing it with
+                    // the worker's logical metadata. An invalid witness must not
+                    // stop normalized source discovery or change compiler output.
+                    if observations.mode.normalizes() {
+                        observations.syscall(pid, pending, exit.sval, exit.is_error != 0)?;
+                    }
                 }
             }
             _ => anyhow::bail!("unexpected witness syscall stop"),
         }
-        if observations.resume_mode() != DiscoveryMode::Witness {
+        if !observations.resume_mode().witnesses() {
             self.pending.clear();
         }
         self.resume_mode(pid, None, observations.resume_mode())?;
         Ok(())
+    }
+
+    fn witness_entry(
+        &mut self,
+        pid: Pid,
+        observations: &mut Observations<'_>,
+        number: u64,
+        arguments: [u64; 6],
+    ) {
+        observations.descriptor_origins.syscall(number, arguments);
+        if observations.mode == DiscoveryMode::NormalizeAndWitness {
+            observations.output_syscall_entry(pid, number, arguments);
+        }
+        if let Some(operation) = Operation::decode(number, arguments) {
+            let path = operation
+                .path()
+                .resolve_with_origin(pid)
+                .map(|(path, origin)| {
+                    if origin.is_some_and(|fd| {
+                        fd == libc::AT_FDCWD
+                            || (path.is_some()
+                                && !observations.descriptor_origins.opened.contains_key(&fd))
+                    }) {
+                        observations.observe_cwd();
+                    }
+                    path
+                });
+            let flags = operation.open_flags(pid);
+            // openat2 can interpret an absolute name relative to a
+            // directory descriptor; the ordinary path witness cannot.
+            if let Operation::OpenAt2 { how, .. } = operation
+                && how
+                    .checked_add(16)
+                    .and_then(|address| read_bytes::<8>(pid, address).ok())
+                    .is_none_or(|bytes| u64::from_ne_bytes(bytes) & libc::RESOLVE_IN_ROOT != 0)
+            {
+                observations.invalidate_witness();
+            }
+            if observations.mode == DiscoveryMode::NormalizeAndWitness
+                && let Ok(Some(path)) = &path
+                && observations.excluded.contains(path)
+                && let Ok(Some(flags)) = &flags
+                && writable_open(*flags)
+                && !ordinary_output_open(number, arguments, *flags)
+            {
+                observations.invalidate_witness();
+            }
+            observations.witness_pending(pid, operation, &path, &flags);
+            self.pending.insert(
+                pid,
+                Pending {
+                    #[cfg(feature = "mapping")]
+                    runtime: None,
+                    operation,
+                    path,
+                    flags,
+                },
+            );
+        } else if matches!(
+            libc::c_long::try_from(number).ok(),
+            Some(
+                libc::SYS_connect
+                    | libc::SYS_recvfrom
+                    | libc::SYS_recvmsg
+                    | libc::SYS_io_uring_enter
+            )
+        ) {
+            // External communication is not a filesystem witness.
+            observations.invalidate_witness();
+        } else if !independent_probe_syscall(number) {
+            observations.observe_cwd();
+            if observations.mode == DiscoveryMode::NormalizeAndWitness
+                && !matches!(
+                    libc::c_long::try_from(number).ok(),
+                    Some(libc::SYS_clone | libc::SYS_clone3 | libc::SYS_getcwd | libc::SYS_sysinfo)
+                )
+            {
+                #[cfg(target_arch = "x86_64")]
+                let allowed = matches!(
+                    libc::c_long::try_from(number).ok(),
+                    Some(libc::SYS_fork | libc::SYS_vfork)
+                );
+                #[cfg(not(target_arch = "x86_64"))]
+                let allowed = false;
+                if !allowed {
+                    observations.invalidate_witness();
+                }
+            }
+        }
     }
 
     fn guarded_syscall(&mut self, pid: Pid, observations: &Observations<'_>) -> Result<()> {
@@ -2104,6 +2181,8 @@ struct Observations<'a> {
     // metadata-only aliases of files written by the query.
     physical_metadata: BTreeMap<PathBuf, PathBuf>,
     descriptor_origins: DescriptorOrigins,
+    output_descriptors: BTreeMap<(Pid, i32), PathBuf>,
+    output_pending: BTreeMap<Pid, (PathBuf, Vec<u8>)>,
     paths: DiscoveryPaths,
     incomplete: Option<anyhow::Error>,
     mode: DiscoveryMode,
@@ -2150,6 +2229,10 @@ impl Observations<'_> {
             || self.excluded.iter().any(|root| path.starts_with(root))
     }
 
+    fn excludes_witness_path(&self, path: &Path) -> bool {
+        path.starts_with(self.private) || self.excluded.iter().any(|root| path.starts_with(root))
+    }
+
     fn resume_mode(&self) -> DiscoveryMode {
         if self.mode == DiscoveryMode::Witness
             && self
@@ -2176,6 +2259,130 @@ impl Observations<'_> {
         }
     }
 
+    fn output_syscall_entry(&mut self, pid: Pid, number: u64, arguments: [u64; 6]) {
+        const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+        let Ok(number) = libc::c_long::try_from(number) else {
+            return;
+        };
+        let fd = SyscallArguments(arguments).descriptor(0);
+        let path = self.output_descriptors.get(&(pid, fd)).cloned();
+        if number == libc::SYS_close {
+            self.output_descriptors.remove(&(pid, fd));
+            return;
+        }
+        if matches!(
+            number,
+            libc::SYS_clone
+                | libc::SYS_clone3
+                | libc::SYS_execve
+                | libc::SYS_execveat
+                | libc::SYS_close_range
+        ) && !self.output_descriptors.is_empty()
+        {
+            self.invalidate_witness();
+        }
+        // A file-backed mapping of a dependency output could read its
+        // physical metadata/content or alter it without a captured write.
+        if number == libc::SYS_mmap
+            && arguments[3] & libc::MAP_ANONYMOUS as u64 == 0
+            && self
+                .output_descriptors
+                .contains_key(&(pid, SyscallArguments(arguments).descriptor(4)))
+        {
+            self.invalidate_witness();
+        }
+        // A dup into an output descriptor can replace the stream even if
+        // its source is not an output. It cannot be replayed as one truncation.
+        #[cfg(target_arch = "x86_64")]
+        let dup_to = number == libc::SYS_dup2 || number == libc::SYS_dup3;
+        #[cfg(not(target_arch = "x86_64"))]
+        let dup_to = number == libc::SYS_dup3;
+        if dup_to
+            && self
+                .output_descriptors
+                .contains_key(&(pid, SyscallArguments(arguments).descriptor(1)))
+        {
+            self.invalidate_witness();
+        }
+        // Unrelated address, PID and flags arguments can happen to have
+        // the same numeric value as an open descriptor.
+        if !matches!(
+            number,
+            libc::SYS_write
+                | libc::SYS_writev
+                | libc::SYS_pwrite64
+                | libc::SYS_read
+                | libc::SYS_readv
+                | libc::SYS_pread64
+                | libc::SYS_lseek
+                | libc::SYS_ftruncate
+                | libc::SYS_fchmod
+                | libc::SYS_fchown
+                | libc::SYS_fcntl
+                | libc::SYS_ioctl
+                | libc::SYS_dup
+                | libc::SYS_dup3
+                | libc::SYS_fstat
+                | libc::SYS_newfstatat
+                | libc::SYS_statx
+                | libc::SYS_fsync
+                | libc::SYS_fdatasync
+        ) && !dup_to
+        {
+            return;
+        }
+        let Some(path) = path else { return };
+        if number == libc::SYS_write {
+            let count = usize::try_from(arguments[2]).ok();
+            let size = self.paths.output_writes.get(&path).map_or(0, Vec::len);
+            let Some(count) = count.filter(|count| size.saturating_add(*count) <= MAX_OUTPUT)
+            else {
+                self.invalidate_witness();
+                return;
+            };
+            let mut bytes = vec![0; count];
+            if count != 0
+                && !process_vm_readv(
+                    pid,
+                    &mut [IoSliceMut::new(&mut bytes)],
+                    &[RemoteIoVec {
+                        base: SyscallArguments(arguments).address(1),
+                        len: count,
+                    }],
+                )
+                .is_ok_and(|read| read == count)
+            {
+                self.invalidate_witness();
+                return;
+            }
+            self.output_pending.insert(pid, (path, bytes));
+        } else if number == libc::SYS_lseek
+            && arguments[1] == 0
+            && arguments[2] == libc::SEEK_CUR as u64
+        {
+            // Clang's output stream asks for its current position.
+        } else if !matches!(
+            number,
+            libc::SYS_fstat | libc::SYS_newfstatat | libc::SYS_statx | libc::SYS_ioctl
+        ) {
+            self.invalidate_witness();
+        }
+    }
+
+    fn output_syscall_exit(&mut self, pid: Pid, result: i64, failed: bool) {
+        let Some((path, bytes)) = self.output_pending.remove(&pid) else {
+            return;
+        };
+        let count = usize::try_from(result).ok();
+        if failed || count.is_none_or(|count| count > bytes.len()) {
+            self.invalidate_witness();
+            return;
+        }
+        if let Some(output) = self.paths.output_writes.get_mut(&path) {
+            output.extend_from_slice(&bytes[..count.unwrap_or(0)]);
+        }
+    }
+
     fn witness_pending(
         &mut self,
         pid: Pid,
@@ -2183,6 +2390,44 @@ impl Observations<'_> {
         path: &Result<Option<PathBuf>>,
         flags: &Result<Option<u64>>,
     ) {
+        if self.mode == DiscoveryMode::NormalizeAndWitness
+            && let Ok(Some(path)) = path
+            && self.excluded.iter().any(|root| path.starts_with(root))
+        {
+            let allowed = self.excluded.contains(path)
+                && match (operation, flags) {
+                    (Operation::Open { .. }, Ok(Some(flags))) => ordinary_output_flags(*flags),
+                    (Operation::Metadata { .. }, Ok(None))
+                        if self.paths.output_writes.contains_key(path) =>
+                    {
+                        match operation.path() {
+                            PathArgument::Descriptor(fd) => {
+                                self.output_descriptors.get(&(pid, fd)) == Some(path)
+                            }
+                            PathArgument::Name { dir, address } => {
+                                self.output_descriptors.get(&(pid, dir)) == Some(path)
+                                    && (address == 0
+                                        || read_path(pid, address)
+                                            .is_ok_and(|name| name.as_os_str().is_empty()))
+                            }
+                        }
+                    }
+                    _ => false,
+                };
+            if !allowed {
+                self.invalidate_witness();
+            }
+            return;
+        }
+        // Clang checks that procfs descriptor aliases are available before
+        // using individually verified descriptor readlinks.
+        if self.mode == DiscoveryMode::NormalizeAndWitness
+            && matches!(operation, Operation::Access { .. })
+            && let Ok(Some(path)) = path
+            && path == Path::new("/proc/self/fd")
+        {
+            return;
+        }
         match (path, flags) {
             (Ok(Some(path)), Ok(_))
                 if matches!(operation, Operation::Readlink { .. })
@@ -2192,14 +2437,23 @@ impl Observations<'_> {
         }
     }
 
-    fn verify_witness_exit(&mut self, pid: Pid, pending: Pending, result: i64, failed: bool) {
-        let Ok(Some(path)) = pending.path else {
+    fn verify_witness_exit(&mut self, pid: Pid, pending: &Pending, result: i64, failed: bool) {
+        let Ok(Some(path)) = &pending.path else {
             return;
         };
+        if self.mode == DiscoveryMode::NormalizeAndWitness
+            && path == Path::new("/proc/self/fd")
+            && let Operation::Access { mode, flags, .. } = pending.operation
+        {
+            if let Some(witness) = &mut self.paths.probe_witness {
+                witness.verify_proc_descriptor_access(mode, flags, result);
+            }
+            return;
+        }
         if let Operation::Readlink {
             buffer, capacity, ..
         } = pending.operation
-            && let Some((fd, original)) = self.descriptor_origins.origin(&path)
+            && let Some((fd, original)) = self.descriptor_origins.origin(path)
         {
             let descriptor = PathBuf::from(format!("/proc/{pid}/fd/{fd}"));
             if let Some(witness) = &mut self.paths.probe_witness {
@@ -2214,8 +2468,32 @@ impl Observations<'_> {
             }
             return;
         }
-        if self.excludes_path(&path)
-            || (virtual_path(&path) && path != Path::new("/etc/ld.so.cache"))
+        if self.mode == DiscoveryMode::NormalizeAndWitness
+            && self.excluded.contains(path)
+            && matches!(&pending.flags, Ok(Some(flags)) if ordinary_output_flags(*flags))
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let descriptor = PathBuf::from(format!("/proc/{pid}/fd/{result}"));
+            let valid = !failed
+                && fs::symlink_metadata(path).is_ok_and(|metadata| {
+                    metadata.is_file()
+                        && metadata.nlink() == 1
+                        && fs::metadata(&descriptor).is_ok_and(|actual| {
+                            actual.dev() == metadata.dev() && actual.ino() == metadata.ino()
+                        })
+                });
+            if !valid || self.paths.output_writes.contains_key(path) {
+                self.invalidate_witness();
+            } else if let Ok(fd) = i32::try_from(result) {
+                self.paths.output_writes.insert(path.clone(), Vec::new());
+                self.output_descriptors.insert((pid, fd), path.clone());
+            } else {
+                self.invalidate_witness();
+            }
+            return;
+        }
+        if self.excludes_witness_path(path)
+            || (virtual_path(path) && path != Path::new("/etc/ld.so.cache"))
         {
             return;
         }
@@ -2224,26 +2502,26 @@ impl Observations<'_> {
         };
         match pending.operation {
             Operation::Access { mode, flags, .. } => {
-                witness.verify_access(&path, mode, flags, result);
+                witness.verify_access(path, mode, flags, result);
             }
             Operation::Readlink {
                 buffer, capacity, ..
             } => {
-                if !readlink_result_matches(pid, &path, buffer, capacity, result, failed) {
+                if !readlink_result_matches(pid, path, buffer, capacity, result, failed) {
                     witness.invalidate();
                 }
             }
-            _ if failed => witness.verify_failure(&path, result),
+            _ if failed => witness.verify_failure(path, result),
             Operation::Metadata { result, .. } => {
                 witness.verify_version(
-                    &path,
+                    path,
                     result.read(pid).ok().and_then(|buffer| buffer.version()),
                 );
             }
             Operation::Open { .. } | Operation::OpenAt2 { .. } => {
-                witness.verify_open(&path, &PathBuf::from(format!("/proc/{pid}/fd/{result}")));
+                witness.verify_open(path, &PathBuf::from(format!("/proc/{pid}/fd/{result}")));
                 if witness.viable() {
-                    self.descriptor_origins.opened(result, path);
+                    self.descriptor_origins.opened(result, path.clone());
                 }
             }
             Operation::Execute(_) => {}
@@ -2254,7 +2532,13 @@ impl Observations<'_> {
 
     fn witness_lookup(&mut self, pid: Pid, path: Option<&Path>, flags: Option<u64>) {
         let Some(path) = path else { return };
-        if self.excludes_path(path) {
+        if self.mode == DiscoveryMode::NormalizeAndWitness
+            && self.excluded.iter().any(|root| path.starts_with(root))
+        {
+            self.invalidate_witness();
+            return;
+        }
+        if self.excludes_witness_path(path) {
             return;
         }
         let Some(witness) = &mut self.paths.probe_witness else {
@@ -2458,9 +2742,7 @@ impl Observations<'_> {
         flags: Option<u64>,
     ) -> Result<()> {
         let Some(path) = path else { return Ok(()) };
-        // Non-exec operands have already passed the lexical exclusion check
-        // at entry. Only aliases need a second check.
-        if matches!(operation, Operation::Execute(_)) && self.excludes_path(&path) {
+        if self.excludes_path(&path) {
             return Ok(());
         }
         let resolved = ResolvedPath::new(&path);
@@ -2542,6 +2824,26 @@ fn start_trace(
             &PathBuf::from(format!("/proc/{root}/cwd")),
         );
     }
+    if observations.mode == DiscoveryMode::NormalizeAndWitness {
+        // Unlike the explicitly captured stdin and diagnostic streams, an
+        // inherited open description may contain bytes or offsets unrelated
+        // to any observed pathname. Do not retain such a query. Preserve
+        // the ordinary compiler execution and do not close caller FDs.
+        let stdio_only = fs::read_dir(format!("/proc/{root}/fd")).is_ok_and(|mut descriptors| {
+            descriptors.all(|entry| {
+                entry.is_ok_and(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|name| name.parse::<u32>().ok())
+                        .is_some_and(|fd| fd <= 2)
+                })
+            })
+        });
+        if !stdio_only {
+            observations.invalidate_witness();
+        }
+    }
     if observations.mode == DiscoveryMode::GuardedSelectExecutable {
         observations
             .initial_launcher
@@ -2582,8 +2884,17 @@ fn tracee_exited(
     {
         observations.interrupted(pending);
     }
-    #[cfg(not(feature = "mapping"))]
-    let _ = observations;
+    if observations.mode == DiscoveryMode::NormalizeAndWitness {
+        if let Some(pending) = tracees.pending.remove(&pid) {
+            observations.interrupted(pending);
+        }
+        if observations.output_pending.remove(&pid).is_some() {
+            observations.invalidate_witness();
+        }
+        observations
+            .output_descriptors
+            .retain(|(owner, _), _| *owner != pid);
+    }
     tracees.remove(pid);
     Ok(())
 }
@@ -2693,7 +3004,7 @@ fn trace(
             WaitStatus::PtraceSyscall(pid) => {
                 if observations.mode == DiscoveryMode::GuardedSelectExecutable {
                     tracees.guarded_syscall(pid, observations)?;
-                } else if observations.mode == DiscoveryMode::Witness {
+                } else if observations.mode.witnesses() {
                     tracees.witness_syscall(pid, observations)?;
                 } else {
                     tracees.leave_syscall(pid, observations)?;
@@ -2794,6 +3105,31 @@ pub(crate) fn projected_filter() -> Result<fs::File> {
     Ok(file)
 }
 
+/// Close inherited non-stdio descriptors at exec for declared queries.
+///
+/// A declared source query receives only explicit stdin and captured
+/// diagnostic streams, like the managed worker action. Mark descriptors
+/// close-on-exec without closing the spawn error pipe or changing the
+/// parent’s descriptor flags.
+pub fn close_inherited_on_exec(command: &mut Command) {
+    // SAFETY: close_range with CLOEXEC only marks descriptor flags in
+    // the forked child, and requires no allocations or userspace pointers.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 fn configure_tracer(
     command: &mut Command,
     mode: DiscoveryMode,
@@ -2804,6 +3140,9 @@ fn configure_tracer(
     } else {
         (None, None)
     };
+    if sender.is_some() {
+        close_inherited_on_exec(command);
+    }
     let rules = filter(mode, false)?;
     let count = u16::try_from(rules.len())?;
     // SAFETY: the pre-exec closure only invokes kernel syscalls; the filter
@@ -2819,18 +3158,6 @@ fn configure_tracer(
                 return Err(io::Error::last_os_error());
             }
             if let Some(sender) = &sender {
-                // Cargo's jobserver and other inherited descriptors are not
-                // part of the worker invocation. Mark them close-on-exec
-                // without closing the listener transport or exec-error pipe.
-                if libc::syscall(
-                    libc::SYS_close_range,
-                    3_u32,
-                    u32::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC,
-                ) < 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
                 launcher::install_listener(&program, sender)?;
             } else if libc::prctl(
                 libc::PR_SET_SECCOMP,
@@ -2889,10 +3216,17 @@ fn query_observations<'a>(
     excluded: &BTreeSet<PathBuf>,
     mode: DiscoveryMode,
 ) -> Result<Observations<'a>> {
-    let probe_witness = (mode == DiscoveryMode::Witness).then(|| {
-        let mut witness = ProbeWitness::default();
+    let probe_witness = mode.witnesses().then(|| {
+        let mut witness = if mode == DiscoveryMode::NormalizeAndWitness {
+            ProbeWitness::source()
+        } else {
+            ProbeWitness::default()
+        };
         if let Some(cwd) = command.get_current_dir() {
             witness.bind_launch(Path::new(command.get_program()), cwd);
+            if mode == DiscoveryMode::NormalizeAndWitness {
+                witness.observe_cwd();
+            }
         } else {
             witness.invalidate();
         }
@@ -2916,6 +3250,8 @@ fn query_observations<'a>(
         writable: BTreeSet::new(),
         physical_metadata: BTreeMap::new(),
         descriptor_origins: DescriptorOrigins::default(),
+        output_descriptors: BTreeMap::new(),
+        output_pending: BTreeMap::new(),
         paths: DiscoveryPaths {
             probe_witness,
             ..DiscoveryPaths::default()
@@ -3641,6 +3977,16 @@ fn normalization_only_preserves_writable_and_excluded_metadata() -> Result<()> {
         test_query(command, &private, &excluded, None, mode)
     };
     let (observed, paths) = run(DiscoveryMode::NormalizeAndObserve)?;
+    let (combined, witnessed) = run(DiscoveryMode::NormalizeAndWitness)?;
+    assert_eq!(combined.status, observed.status);
+    assert_eq!(combined.stdout, observed.stdout);
+    assert_eq!(combined.stderr, observed.stderr);
+    assert_eq!(witnessed.files, paths.files);
+    assert_eq!(witnessed.opened_files, paths.opened_files);
+    assert_eq!(witnessed.directories, paths.directories);
+    assert_eq!(witnessed.executed_files, paths.executed_files);
+    assert_eq!(witnessed.interpreter_files, paths.interpreter_files);
+    assert!(!witnessed.probe_witness.context("missing witness")?.viable());
     let (only, omitted) = run(DiscoveryMode::NormalizeOnly)?;
     assert!(
         observed.status.success(),
@@ -4279,6 +4625,8 @@ fn interrupted_exit_retains_inputs_without_inventing_writes() -> Result<()> {
         writable: BTreeSet::new(),
         physical_metadata: BTreeMap::new(),
         descriptor_origins: DescriptorOrigins::default(),
+        output_descriptors: BTreeMap::new(),
+        output_pending: BTreeMap::new(),
         paths: DiscoveryPaths::default(),
         incomplete: None,
         mode: DiscoveryMode::Observe,
@@ -4393,5 +4741,123 @@ int main(int argc, char **argv) {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed GCC and Linux ptrace"]
+fn normalized_witness_preserves_preprocessing_and_rejects_header_shadowing() -> Result<()> {
+    verify_normalized_source_witness("/usr/bin/gcc")
+}
+
+#[test]
+#[ignore = "requires installed Clang and Linux ptrace"]
+fn normalized_witness_preserves_clang_preprocessing() -> Result<()> {
+    verify_normalized_source_witness("/usr/bin/clang")
+}
+
+#[cfg(test)]
+fn verify_normalized_source_witness(compiler: &str) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cwd = root.path().canonicalize()?;
+    let private = cwd.join("private");
+    let first = cwd.join("first");
+    let second = cwd.join("second");
+    for path in [&private, &first, &second] {
+        fs::create_dir(path)?;
+    }
+    fs::write(
+        cwd.join("source.c"),
+        b"#include <value.h>\nVALUE __TIMESTAMP__\n",
+    )?;
+    fs::write(second.join("value.h"), b"#define VALUE 123\n")?;
+    // The existing filesystem witness deliberately declines recently written
+    // inputs. Age the fixture across the same timestamp race window.
+    let depfile = cwd.join("source.d");
+    fs::write(&depfile, b"old dependency output")?;
+    let excluded = BTreeSet::from([depfile.clone()]);
+    std::thread::sleep(Duration::from_secs(4));
+    let run = |mode, inherited: Option<&fs::File>| {
+        use std::os::{fd::AsRawFd as _, unix::process::CommandExt as _};
+        let mut command = Command::new(compiler);
+        command
+            .current_dir(&cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("SOURCE_DATE_EPOCH", "0")
+            .args([
+                "-E",
+                "-P",
+                "-nostdinc",
+                "-Ifirst",
+                "-Isecond",
+                "-MD",
+                "-MF",
+                "source.d",
+                "-MT",
+                "source.o",
+                "source.c",
+            ]);
+        close_inherited_on_exec(&mut command);
+        if let Some(inherited) = inherited {
+            let fd = inherited.as_raw_fd();
+            // SAFETY: the source remains open through spawn; fcntl is
+            // async-signal-safe and creates a child-only inherited copy.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_DUPFD, 100) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        test_query(command, &private, &excluded, None, mode)
+    };
+    let (ordinary, paths) = run(DiscoveryMode::NormalizeAndObserve, None)?;
+    let expected_depfile = fs::read(&depfile)?;
+    let (combined, witnessed) = run(DiscoveryMode::NormalizeAndWitness, None)?;
+    assert_eq!(
+        witnessed.output_writes.get(&depfile),
+        Some(&expected_depfile)
+    );
+    assert_eq!(fs::read(&depfile)?, expected_depfile);
+    assert!(ordinary.status.success(), "{ordinary:?}");
+    assert_eq!(combined.status, ordinary.status);
+    assert_eq!(combined.stdout, ordinary.stdout);
+    assert_eq!(combined.stderr, ordinary.stderr);
+    assert_eq!(witnessed.files, paths.files);
+    assert_eq!(witnessed.opened_files, paths.opened_files);
+    assert_eq!(witnessed.directories, paths.directories);
+    assert_eq!(witnessed.executed_files, paths.executed_files);
+    assert_eq!(witnessed.interpreter_files, paths.interpreter_files);
+    let witness = witnessed.probe_witness.context("missing source witness")?;
+    let control = QueryControl {
+        deadline: Instant::now() + Duration::from_secs(60),
+        output_limit: 1 << 30,
+        cancelled: &|| false,
+    };
+    assert!(
+        witness.validate_in(&cwd, &control)?,
+        "unchanged source witness rejected: {witness:?}"
+    );
+    let inherited = fs::File::open(cwd.join("source.c"))?;
+    let (extra_fd, unproven) = run(DiscoveryMode::NormalizeAndWitness, Some(&inherited))?;
+    assert_eq!(extra_fd.status, ordinary.status);
+    assert_eq!(extra_fd.stdout, ordinary.stdout);
+    assert_eq!(extra_fd.stderr, ordinary.stderr);
+    assert!(
+        !unproven
+            .probe_witness
+            .context("missing inherited-FD witness")?
+            .viable()
+    );
+    fs::write(first.join("value.h"), b"#define VALUE 456\n")?;
+    assert!(!witness.validate_in(&cwd, &control)?);
+    let (shadowed, _) = run(DiscoveryMode::NormalizeAndWitness, None)?;
+    assert!(shadowed.status.success(), "{shadowed:?}");
+    assert_ne!(shadowed.stdout, ordinary.stdout);
     Ok(())
 }

@@ -9,11 +9,18 @@ use std::path::Path;
 use tokio::net::UnixStream;
 
 pub struct Peer {
+    pub(super) context: PeerContext,
+    pub(super) stdin: OwnedFd,
+}
+
+/// Authenticated filesystem and credential scope shared by compiler
+/// executors and ordinary caller-owned preparation. Capturing this
+/// scope does not duplicate caller stdin or require `CAP_SYS_PTRACE`.
+pub(super) struct PeerContext {
     pub(super) credentials: Credentials,
     pub(super) mount: File,
     pub(super) pid_namespace: File,
     pub(super) root: File,
-    pub(super) stdin: OwnedFd,
     pub(super) pidfd: OwnedFd,
     pub(super) pid: u32,
 }
@@ -131,23 +138,33 @@ fn read_umask(proc: &Path) -> Result<u32> {
 
 impl Peer {
     pub(crate) const fn uid(&self) -> u32 {
-        self.credentials.uid
+        self.context.credentials.uid
     }
     pub(crate) const fn pid(&self) -> u32 {
-        self.pid
+        self.context.pid
     }
 
     pub(crate) fn capture(
         socket: &UnixStream,
         allowed_uids: &std::collections::BTreeSet<u32>,
     ) -> Result<Self> {
+        use std::os::fd::AsFd as _;
+        let context = PeerContext::capture(socket, |uid| uid == 0 || allowed_uids.contains(&uid))?;
+        let stdin = stdin_fd(context.pidfd.as_fd())?;
+        ensure!(
+            alive(context.pidfd.as_fd())?,
+            "peer exited while capturing stdin"
+        );
+        Ok(Self { context, stdin })
+    }
+}
+
+impl PeerContext {
+    pub(super) fn capture(socket: &UnixStream, allowed: impl FnOnce(u32) -> bool) -> Result<Self> {
         use std::os::fd::AsFd;
         let identity = socket.peer_cred()?;
         let uid = identity.uid();
-        ensure!(
-            uid == 0 || allowed_uids.contains(&uid),
-            "unauthorized shared daemon UID"
-        );
+        ensure!(allowed(uid), "unauthorized compiler daemon UID");
         let pid = u32::try_from(identity.pid().context("peer PID unavailable")?)?;
         ensure!(pid != 0, "peer PID is outside the daemon PID namespace");
         let pidfd = peer_pidfd(socket.as_fd())?;
@@ -178,7 +195,6 @@ impl Peer {
             join_pid,
             parent_pid: std::process::id(),
         };
-        let stdin = stdin_fd(pidfd.as_fd())?;
         // If /proc/PID was reused while opening the handles, the original
         // pidfd is now readable. Never use a replacement process's namespace.
         ensure!(
@@ -190,7 +206,6 @@ impl Peer {
             mount,
             pid_namespace,
             root,
-            stdin,
             pidfd,
             pid,
         })

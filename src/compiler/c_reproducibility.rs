@@ -486,6 +486,7 @@ mod target {
         environment: &[(OsString, OsString)],
         arguments: Vec<OsString>,
         pool: &tokio::runtime::Handle,
+        reuse: super::super::compiler_query::Reuse,
     ) -> anyhow::Result<std::process::Output> {
         super::super::compiler_query::CompilerQuery {
             executable,
@@ -493,12 +494,7 @@ mod target {
             environment,
             pool,
         }
-        .run(
-            creator,
-            arguments,
-            None,
-            super::super::compiler_query::Reuse::Verified,
-        )
+        .run(creator, arguments, None, reuse)
         .await
     }
 
@@ -732,6 +728,7 @@ mod target {
                 self.environment,
                 arguments.clone(),
                 self.pool,
+                super::super::compiler_query::Reuse::Verified,
             )
             .await
             .ok()?;
@@ -1089,6 +1086,7 @@ mod target {
                 self.environment,
                 arguments,
                 self.pool,
+                super::super::compiler_query::Reuse::Verified,
             )
             .await
             .ok()?;
@@ -1139,6 +1137,7 @@ mod target {
                 self.environment,
                 syntax,
                 self.pool,
+                super::super::compiler_query::Reuse::VerifiedTokenlessSyntax,
             )
             .await
             .ok()?;
@@ -1201,6 +1200,7 @@ mod target {
                 self.environment,
                 syntax,
                 self.pool,
+                super::super::compiler_query::Reuse::VerifiedTokenlessSyntax,
             )
             .await
             .ok()?;
@@ -1299,6 +1299,7 @@ mod target {
                 self.environment,
                 arguments,
                 self.pool,
+                super::super::compiler_query::Reuse::Verified,
             )
             .await
             .ok()?;

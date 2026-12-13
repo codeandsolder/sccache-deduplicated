@@ -134,6 +134,12 @@ pub struct TreeIngress {
 }
 
 impl TreeIngress {
+    /// The co-resident submission service shares this exact managed store.
+    #[must_use = "use the existing store rather than opening another instance"]
+    pub fn store(&self) -> NativeStore {
+        self.store.clone()
+    }
+
     /// # Errors
     /// Invalid resource limits.
     pub fn new(store: NativeStore, limits: TreeIngressLimits) -> Result<Self> {

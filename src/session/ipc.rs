@@ -75,6 +75,30 @@ impl IpcSession {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(crate) async fn compiler_memos(
+        &self,
+    ) -> Option<crate::server::shared::digests::MemoTransport> {
+        if !self.handshake.compiler_memos {
+            return None;
+        }
+        match tokio::task::spawn_blocking(|| {
+            crate::server::shared::digests::MemoTransport::connect(&crate::commands::get_addr())
+        })
+        .await
+        {
+            Ok(Ok(memo)) => memo,
+            Ok(Err(error)) => {
+                debug!("caller-owned compiler memo unavailable: {error:#}");
+                None
+            }
+            Err(error) => {
+                debug!("caller-owned compiler memo task failed: {error}");
+                None
+            }
+        }
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub(crate) fn native_client(
         &self,
         catalogs: &[std::path::PathBuf],

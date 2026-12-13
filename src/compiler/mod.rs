@@ -68,6 +68,8 @@ mod native;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub mod preparation;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod source_preprocessing;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub use native::NativeCompilerClient;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod packaging;

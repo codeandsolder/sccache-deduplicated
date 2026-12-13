@@ -637,6 +637,26 @@ impl ExecutionProjection {
         Ok(inputs)
     }
 
+    fn probe_mapping(
+        &self,
+        paths: &super::super::discovery::DiscoveryPaths,
+        additional: &[PathBuf],
+        physical_cwd: &Path,
+    ) -> Result<crate::build_runtime::MappedTree> {
+        let mut inputs = self.source_inputs(paths, additional)?;
+        inputs.directory(physical_cwd)?;
+        verify_file_placements(
+            &mut inputs,
+            paths
+                .files
+                .iter()
+                .chain(additional)
+                .chain(&paths.executed_files)
+                .chain(&paths.interpreter_files),
+        )?;
+        inputs.into_native_mapping()
+    }
+
     /// Qualify the original-source replay using its complete captured
     /// content identity before and after the probe. The actual action must
     /// consume the same tree. This follows the mapped-tree quiescence
@@ -650,7 +670,9 @@ impl ExecutionProjection {
         (query, expected): (gcc::SourceQuery, &[u8]),
         preparation: &super::super::native::NativePreparation,
     ) -> Result<Self> {
-        use crate::build_runtime::sandbox::SandboxInvocation;
+        let _proof_interval = crate::server::activity::TraceInterval::new(
+            crate::server::activity::IntervalKind::CProjectionProof,
+        );
         let capture = || {
             preparation.prepare_mapping(
                 self.source_inputs(paths, additional)?
@@ -658,69 +680,293 @@ impl ExecutionProjection {
             )
         };
         let before = capture()?;
-        let mut inputs = self.source_inputs(paths, additional)?;
-        inputs.directory(physical_cwd)?;
-        verify_file_placements(
-            &mut inputs,
-            paths
-                .files
-                .iter()
-                .chain(additional)
-                .chain(&paths.executed_files)
-                .chain(&paths.interpreter_files),
-        )?;
-        let scratch = tempfile::tempdir()?;
-        let root = scratch.path().join("root");
-        std::fs::create_dir(&root)?;
-        let plan = inputs.discovery_sandbox(&root)?;
-        for &action in query.actions() {
-            let mut arguments = Vec::new();
-            for argument in ArgsIter::new(
-                command.arguments.iter().map(OsString::from),
-                (gcc::ARGS, clang::ARGS),
-            )
-            .with_double_dashes()
-            {
-                let argument = argument?;
-                match argument.flag_str() {
-                    Some("-c") => arguments.push(action.into()),
-                    Some("-o") => {}
-                    _ => arguments.extend(argument.iter_os_strings()),
+        let mapping = self.probe_mapping(paths, additional, physical_cwd)?;
+        let invocations = query
+            .actions()
+            .iter()
+            .map(|&action| {
+                preprocessing_invocation(command, self.kind, action)
+                    .map(|invocation| (action, invocation))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let verify = |mapping: crate::build_runtime::MappedTree,
+                      control: &crate::build_runtime::QueryControl<'_>| {
+            let scratch = tempfile::tempdir()?;
+            let root = scratch.path().join("root");
+            std::fs::create_dir(&root)?;
+            let plan = mapping.discovery_sandbox(&root)?;
+            for (action, invocation) in &invocations {
+                let _interval = crate::server::activity::TraceInterval::new(
+                    crate::server::activity::IntervalKind::CProjectedPreprocessor,
+                );
+                let output = plan
+                    .discovery_output(Path::new("/usr/bin/bwrap"), invocation, control)
+                    .context("projected source frontend query failed")?;
+                if *action == "-E" {
+                    ensure!(
+                        output.stdout == expected,
+                        "projected preprocessing changed compiler-observed source"
+                    );
                 }
             }
-            if self.kind == CCompilerKind::Clang {
-                arguments = clang::metadata_query_options(arguments)?;
-            }
-            let invocation = SandboxInvocation::new(
-                command.executable.clone().into(),
-                arguments,
-                Path::new(&command.cwd),
-                command
-                    .env_vars
-                    .iter()
-                    .map(|(name, value)| (name.into(), value.into())),
-                0o022,
-            )?
-            .with_argv0(command.argv0.clone())?;
-            let output = super::super::preparation::with_discovery_control(|control| {
-                plan.discovery_output(Path::new("/usr/bin/bwrap"), &invocation, control)
-            })
-            .context("projected source frontend query failed")?;
-            if action == "-E" {
+            Ok(())
+        };
+        let verified = super::super::preparation::with_discovery_control(|control| {
+            let qualify = || -> Result<TreeId> {
+                if let Err(error) = verify(mapping.clone(), control) {
+                    log::debug!("projected proof query rejected: {error:#}");
+                    return Err(error);
+                }
+                let after = capture()?.id();
                 ensure!(
-                    output.stdout == expected,
-                    "projected preprocessing changed compiler-observed source"
+                    before.id() == after,
+                    "projected source tree changed during verification"
                 );
+                Ok(after)
+            };
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            if query == gcc::SourceQuery::Preprocessor
+                && let Some(result) = ProjectedProof::reuse(
+                    paths,
+                    &mapping,
+                    preparation,
+                    physical_cwd,
+                    command,
+                    expected,
+                    before.id(),
+                    control,
+                    &qualify,
+                )?
+            {
+                return Ok(result);
             }
-        }
-        let after = capture()?;
-        ensure!(
-            before.id() == after.id(),
-            "projected source tree changed during verification"
-        );
-        self.verified_tree = Some(after.id());
+            qualify()
+        })?;
+        self.verified_tree = Some(verified);
         Ok(self)
     }
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct ProjectedProof<'a> {
+    mapping: &'a crate::build_runtime::MappedTree,
+    preparation: &'a super::super::native::NativePreparation,
+    physical_cwd: &'a Path,
+    witness: &'a crate::build_runtime::discovery::ProbeWitness,
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[derive(PartialEq, Eq, serde::Serialize)]
+struct ProjectedIdentity {
+    tree: TreeId,
+    versions: BTreeMap<crate::build_runtime::TreePath, (crate::build_runtime::FileVersion, bool)>,
+    launcher: crate::build_runtime::ContentId,
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl ProjectedProof<'_> {
+    fn identity(&self) -> Result<ProjectedIdentity> {
+        Ok(ProjectedIdentity {
+            versions: self.mapping.discovery_versions()?,
+            tree: self.preparation.prepare_mapping(self.mapping.clone())?.id(),
+            launcher: projected_launcher_identity(self.preparation, self.physical_cwd)?,
+        })
+    }
+
+    fn current(
+        &self,
+        identity: &ProjectedIdentity,
+        control: &crate::build_runtime::QueryControl<'_>,
+    ) -> bool {
+        let validate = || -> Result<()> {
+            ensure!(
+                self.witness.validate_in(self.physical_cwd, control)?,
+                "physical witness changed"
+            );
+            ensure!(
+                &self.identity()? == identity,
+                "projected input or launcher identity changed"
+            );
+            Ok(())
+        };
+        match validate() {
+            Ok(()) => true,
+            Err(error) => {
+                log::debug!("projected proof revalidation failed: {error:#}");
+                false
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "query certificate binds the exact tree, invocation, expected stream and query lifetime"
+    )]
+    fn reuse(
+        paths: &super::super::discovery::DiscoveryPaths,
+        mapping: &crate::build_runtime::MappedTree,
+        preparation: &super::super::native::NativePreparation,
+        physical_cwd: &Path,
+        command: &NativeCommand,
+        expected: &[u8],
+        before: TreeId,
+        control: &crate::build_runtime::QueryControl<'_>,
+        qualify: &impl Fn() -> Result<TreeId>,
+    ) -> Result<Option<TreeId>> {
+        use crate::build_runtime::ContentId;
+        let Some(witness) = &paths.proof else {
+            log::debug!("projected proof unavailable: no physical source certificate");
+            return Ok(None);
+        };
+        let Some(memo) = super::super::preparation::probe_memo() else {
+            log::debug!("projected proof unavailable: no scoped memo");
+            return Ok(None);
+        };
+        if !witness.validate_in(physical_cwd, control)? {
+            log::debug!("projected proof unavailable: physical source certificate became stale");
+            return Ok(None);
+        }
+        let proof = ProjectedProof {
+            mapping,
+            preparation,
+            physical_cwd,
+            witness,
+        };
+        let identity = match proof.identity() {
+            Ok(identity) => identity,
+            Err(error) => {
+                log::debug!("projected proof unavailable: {error:#}");
+                return Ok(None);
+            }
+        };
+        let key = sccache_binary_codec::encoding().digest(
+            b"c-projected-preprocessing-proof-v7",
+            &(
+                before,
+                &identity,
+                command.address_space,
+                &command.executable,
+                &command.argv0,
+                &command.arguments,
+                &command.cwd,
+                &command.env_vars,
+                ContentId::of(expected),
+            ),
+        );
+        let key = match key {
+            Ok(key) => key,
+            Err(error) => {
+                log::debug!("projected proof key unavailable: {error:#}");
+                return Ok(None);
+            }
+        };
+        let verified = memo.qualify_projection(key, |candidate| {
+            if candidate && proof.current(&identity, control) {
+                control.check()?;
+                log::debug!("projected proof reused {}", ContentId(key).to_hex());
+                return Ok((before, true));
+            }
+            let after = qualify()?;
+            let retain = proof.current(&identity, control);
+            log::debug!(
+                "projected proof qualified {} (previous={candidate}, retained={retain})",
+                ContentId(key).to_hex()
+            );
+            Ok((after, retain))
+        })?;
+        Ok(Some(verified))
+    }
+}
+
+/// Qualify the exact sandbox launcher and its selected ELF implementation
+/// rather than assuming that a stable bwrap executable means stable code.
+/// The actual sandbox command clears the launcher environment.
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn projected_launcher_identity(
+    preparation: &super::super::native::NativePreparation,
+    cwd: &Path,
+) -> Result<crate::build_runtime::ContentId> {
+    use crate::build_runtime::{ContentId, FileVersion};
+    let launcher = Path::new("/usr/bin/bwrap");
+    let mut files = vec![launcher.to_owned()];
+    files.extend(super::super::dynamic_dependencies::selected_libraries(
+        launcher,
+        &[],
+        cwd,
+    )?);
+    let versions = || -> Result<Vec<_>> {
+        files
+            .iter()
+            .map(|path| {
+                let metadata = std::fs::metadata(path)?;
+                let version = FileVersion::from(&metadata);
+                ensure!(
+                    metadata.is_file() && version.is_mature(),
+                    "unsettled sandbox launcher input {}",
+                    path.display()
+                );
+                Ok(version)
+            })
+            .collect()
+    };
+    let before = versions()?;
+    let digests = preparation.installed_file_digests(&files)?;
+    ensure!(before == versions()?, "sandbox launcher inputs changed");
+    Ok(ContentId(sccache_binary_codec::encoding().digest(
+        b"c-projected-launcher-identity-v1",
+        &(&files, before, digests),
+    )?))
+}
+
+fn preprocessing_invocation(
+    command: &NativeCommand,
+    kind: CCompilerKind,
+    action: &str,
+) -> Result<crate::build_runtime::sandbox::SandboxInvocation> {
+    use crate::build_runtime::sandbox::SandboxInvocation;
+    let mut arguments = Vec::new();
+    for argument in ArgsIter::new(
+        command.arguments.iter().map(OsString::from),
+        (gcc::ARGS, clang::ARGS),
+    )
+    .with_double_dashes()
+    {
+        let argument = argument?;
+        match argument.flag_str() {
+            Some("-c") => arguments.push(action.into()),
+            Some("-o") => {}
+            _ => arguments.extend(argument.iter_os_strings()),
+        }
+    }
+    if kind == CCompilerKind::Clang {
+        arguments = clang::metadata_query_options(arguments)?;
+    }
+    SandboxInvocation::new(
+        command.executable.clone().into(),
+        arguments,
+        Path::new(&command.cwd),
+        command
+            .env_vars
+            .iter()
+            .map(|(name, value)| (name.into(), value.into())),
+        0o022,
+    )?
+    .with_argv0(command.argv0.clone())
 }
 
 /// Qualify inode equivalence against actual normalized input placements.
