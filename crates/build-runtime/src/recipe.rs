@@ -533,8 +533,9 @@ impl<'a> PreparedPathLookup<'a> {
     }
 }
 
-/// Verified immutable origin namespace, including the distinction between
-/// membership witnesses and content. The sparse undo records preserve the
+/// Verified immutable origin namespace.
+///
+/// Distinguishes membership witnesses from content. The sparse undo records preserve the
 /// pre-binding representation needed by the authoritative layer composer
 /// when actual inputs are appended.
 #[cfg(all(target_os = "linux", feature = "mapping"))]
@@ -549,25 +550,25 @@ pub struct PreparedNamespace {
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 impl PreparedNamespace {
     /// The verified declaration, including membership layer roles.
-    #[must_use]
+    #[must_use = "the verified root declaration must be used"]
     pub const fn root(&self) -> &crate::ExecutionRoot {
         &self.root
     }
 
     /// The final manifest with composed inode equivalences.
-    #[must_use]
+    #[must_use = "the verified manifest must be used"]
     pub const fn manifest(&self) -> &TreeManifest {
         &self.manifest
     }
 
     /// Directory-only entries that still require materialization.
-    #[must_use]
+    #[must_use = "the membership entries must be used"]
     pub const fn members(&self) -> &BTreeSet<TreePath> {
         &self.members
     }
 
     /// The same pre-binding entry used by incremental layer composition.
-    #[must_use]
+    #[must_use = "the pre-binding entry must be inspected"]
     pub fn entry(&self, path: &TreePath) -> Option<&TreeEntry> {
         self.unbound
             .get(path)
@@ -575,7 +576,7 @@ impl PreparedNamespace {
     }
 
     /// Test a provisional membership entry without reconstructing the root.
-    #[must_use]
+    #[must_use = "the membership classification must be used"]
     pub fn is_membership(&self, path: &TreePath) -> bool {
         self.members.contains(path)
     }
@@ -620,7 +621,7 @@ impl PreparedNamespace {
 
     /// Reopen the verified namespace for actual layer changes. Restore only
     /// entries rewritten by cross-layer hardlink canonicalization.
-    #[must_use]
+    #[must_use = "the reopened composition must be used"]
     pub fn composition(&self) -> PreparedComposition {
         log::trace!(target: "sccache_namespace", "reopen entries={} unbound={}", self.manifest.entries.len(), self.unbound.len());
         let mut manifest = self.manifest.clone();
