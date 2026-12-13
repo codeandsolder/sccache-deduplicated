@@ -1118,7 +1118,7 @@ mod tests {
         let initial = VerifiedOwnerManifest::new(fixture(b"initial")?.manifest()?)?;
         catalog.publish(&provisional, &initial, peer(1), None, ActionMode::Reuse)?;
         let initial_receipt = catalog.lookup(group)?.context("missing provisional")?;
-        for index in 0..16_u8 {
+        for index in b'a'..=b'p' {
             let next = VerifiedOwnerManifest::new(fixture(&[index])?.manifest()?)?;
             catalog.publish_discovery(group, &next, peer(2))?;
         }
