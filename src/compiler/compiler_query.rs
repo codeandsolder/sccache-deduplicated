@@ -6,9 +6,9 @@ use std::process::Command;
 use std::{ffi::OsString, path::Path, process::Output, sync::Arc};
 
 use crate::{
-    errors::{ProcessError, Result},
+    errors::Result,
     mock_command::{CommandCreatorSync, RunCommand},
-    util::run_input_output,
+    util::{capture_input_output, successful_output},
 };
 
 /// Whether the query's result may be reused from a verified witness.
@@ -51,7 +51,7 @@ pub(super) struct CompilerQuery<'a> {
 
 impl CompilerQuery<'_> {
     /// Native admission governs capture even if no memo is installed.
-    /// The non-native/mock path retains ordinary checked process semantics.
+    /// Both native and ordinary/mock capture preserve the actual exit status.
     pub(super) async fn run<T: CommandCreatorSync>(
         &self,
         creator: &T,
@@ -79,7 +79,7 @@ impl CompilerQuery<'_> {
             .current_dir(self.cwd)
             .env_clear()
             .envs(self.environment.iter().cloned());
-        let result = run_input_output(command, stdin).await;
+        let result = capture_input_output(command, stdin).await;
         drop(scratch);
         result
     }
@@ -91,15 +91,7 @@ impl CompilerQuery<'_> {
         stdin: Option<Vec<u8>>,
         reuse: Reuse,
     ) -> Result<Output> {
-        successful(self.run(creator, arguments, stdin, reuse).await?)
-    }
-}
-
-pub(super) fn successful(output: Output) -> Result<Output> {
-    if output.status.success() {
-        Ok(output)
-    } else {
-        Err(ProcessError(output).into())
+        successful_output(self.run(creator, arguments, stdin, reuse).await?)
     }
 }
 
@@ -196,6 +188,7 @@ pub(super) fn capture(command: Command, private: &Path, stdin: Option<&[u8]>) ->
 #[cfg(test)]
 mod ordinary_tests {
     use super::*;
+    use crate::errors::ProcessError;
     use crate::mock_command::{MockChild, exit_status};
     use crate::test::utils::{
         new_creator, next_command, next_command_calls, single_threaded_runtime,
@@ -231,6 +224,14 @@ mod ordinary_tests {
             &creator,
             Ok(MockChild::new(exit_status(7), "stdout", "stderr")),
         );
+        let raw = runtime.block_on(query.run(&creator, Vec::new(), None, Reuse::Verified))?;
+        assert_eq!(raw.status.code(), Some(7));
+        assert_eq!(raw.stdout, b"stdout");
+        assert_eq!(raw.stderr, b"stderr");
+        next_command(
+            &creator,
+            Ok(MockChild::new(exit_status(7), "stdout", "stderr")),
+        );
         let error = runtime
             .block_on(query.run_checked(&creator, Vec::new(), None, Reuse::Verified))
             .err()
@@ -252,6 +253,7 @@ mod ordinary_tests {
 ))]
 mod tests {
     use super::*;
+    use crate::errors::ProcessError;
     use crate::{build_runtime::ContentId, protocol::NativeNamespacePolicy};
 
     #[tokio::test]

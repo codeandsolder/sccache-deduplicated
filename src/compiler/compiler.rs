@@ -965,13 +965,14 @@ impl CompilerDiscovery {
         env: &[(OsString, OsString)],
         pool: &tokio::runtime::Handle,
     ) -> Result<PathBuf> {
-        use super::compiler_query::{CompilerQuery, Reuse, successful};
+        use super::compiler_query::{CompilerQuery, Reuse};
+        use crate::util::successful_output;
         let arguments = vec!["--print=sysroot".into()];
         let output = if let Some(output) = self
             .native_probe(executable, cwd, env, arguments.clone(), None, pool)
             .await?
         {
-            successful(output)?
+            successful_output(output)?
         } else {
             CompilerQuery {
                 executable,

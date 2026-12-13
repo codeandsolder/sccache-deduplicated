@@ -677,11 +677,11 @@ where
     Ok(output)
 }
 
-/// Run `command`, writing `input` to its stdin if it is `Some` and return the exit status and output.
-///
-/// If the command returns a non-successful exit status, an error of `SccacheError::ProcessError`
-/// will be returned containing the process output.
-pub async fn run_input_output<C>(mut command: C, input: Option<Vec<u8>>) -> Result<process::Output>
+/// Capture a command's exit status and streams without interpreting the status.
+pub(crate) async fn capture_input_output<C>(
+    mut command: C,
+    input: Option<Vec<u8>>,
+) -> Result<process::Output>
 where
     C: RunCommand,
 {
@@ -695,16 +695,24 @@ where
         .stderr(Stdio::piped())
         .spawn()
         .await?;
+    wait_with_input_output(child, input).await
+}
 
-    wait_with_input_output(child, input)
-        .await
-        .and_then(|output| {
-            if output.status.success() {
-                Ok(output)
-            } else {
-                Err(ProcessError(output).into())
-            }
-        })
+pub(crate) fn successful_output(output: process::Output) -> Result<process::Output> {
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(ProcessError(output).into())
+    }
+}
+
+/// Run `command`, writing `input` to stdin when present.
+/// Non-successful exit status returns a ProcessError containing both streams.
+pub async fn run_input_output<C>(command: C, input: Option<Vec<u8>>) -> Result<process::Output>
+where
+    C: RunCommand,
+{
+    successful_output(capture_input_output(command, input).await?)
 }
 
 /// Convert an ordinary numeric process exit code into an `ExitStatus`.

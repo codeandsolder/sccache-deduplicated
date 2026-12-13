@@ -510,9 +510,7 @@ where
         {
             let (output, paths, temp_dir) =
                 normalized_dependency_query(&request, prepared, temp_dir).await?;
-            if !output.status.success() {
-                return Err(crate::errors::ProcessError(output).into());
-            }
+            let output = crate::util::successful_output(output)?;
             if trace_reads {
                 (output, paths.files, paths.directories, temp_dir)
             } else {
