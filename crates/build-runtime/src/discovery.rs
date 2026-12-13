@@ -3105,10 +3105,12 @@ pub(crate) fn projected_filter() -> Result<fs::File> {
     Ok(file)
 }
 
-/// A declared source query receives only its explicit stdin and captured
-/// diagnostic streams, like the managed worker action. Mark inherited
-/// non-stdio descriptors close-on-exec without closing the spawn error pipe.
-/// The child alone changes its descriptor flags.
+/// Close inherited non-stdio descriptors at exec for declared queries.
+///
+/// A declared source query receives only explicit stdin and captured
+/// diagnostic streams, like the managed worker action. Mark descriptors
+/// close-on-exec without closing the spawn error pipe or changing the
+/// parent’s descriptor flags.
 pub fn close_inherited_on_exec(command: &mut Command) {
     // SAFETY: close_range with CLOEXEC only marks descriptor flags in
     // the forked child, and requires no allocations or userspace pointers.
