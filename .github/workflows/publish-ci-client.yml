@@ -191,14 +191,20 @@ jobs:
           scripts/ci-linux-test-suite.sh archive "$RUNNER_TEMP/release-tests.tar.zst"
 
       - name: Preserve optimized test inventory
+        id: upload_release_tests
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
+        with: &release_tests_artifact
           name: release-tests-${{ needs.prepare.outputs.sha }}
           path: ${{ runner.temp }}/release-tests.tar.zst
           if-no-files-found: error
           overwrite: true
           compression-level: 0
           retention-days: 2
+      - name: Retry optimized test inventory upload
+        if: ${{ !cancelled() && steps.upload_release_tests.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: *release_tests_artifact
 
       - name: Finalize mandatory sccache before transferring binaries
         if: always()
@@ -316,14 +322,21 @@ jobs:
         if: always()
         uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@366daa3cd9126c4c532ad4e43ac52eb538a96b69 # ci-release
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
+      - name: Upload native executable
+        id: upload_native_binary
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: &native_binary_artifact
           name: native-sccache-${{ needs.prepare.outputs.sha }}
           path: dist/
           if-no-files-found: error
           overwrite: true
           compression-level: 0
           retention-days: 2
+      - name: Retry native executable upload
+        if: ${{ !cancelled() && steps.upload_native_binary.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: *native_binary_artifact
 
   dashboard-assets:
     needs: prepare
@@ -409,14 +422,21 @@ jobs:
         if: always()
         uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@366daa3cd9126c4c532ad4e43ac52eb538a96b69 # ci-release
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
+      - name: Upload dashboard assets
+        id: upload_dashboard_assets
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: &dashboard_assets_artifact
           name: dashboard-assets-${{ needs.prepare.outputs.sha }}
           path: ${{ runner.temp }}/cargo-target/scheduler-dashboard/pkg/
           if-no-files-found: error
           overwrite: true
           compression-level: 0
           retention-days: 2
+      - name: Retry dashboard asset upload
+        if: ${{ !cancelled() && steps.upload_dashboard_assets.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: *dashboard_assets_artifact
 
   package:
     needs: [prepare, build, dashboard-assets]
@@ -471,8 +491,10 @@ jobs:
         uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@366daa3cd9126c4c532ad4e43ac52eb538a96b69 # ci-release
 
       - name: Preserve verified build bundle
+        id: upload_verified_bundle
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
+        with: &verified_bundle_artifact
           name: verified-sccache-${{ needs.prepare.outputs.sha }}
           path: |
             dist/sccache-linux-x86_64-v2
@@ -482,6 +504,10 @@ jobs:
           overwrite: true
           compression-level: 0
           retention-days: 2
+      - name: Retry verified build bundle upload
+        if: ${{ !cancelled() && steps.upload_verified_bundle.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: *verified_bundle_artifact
 
   required-gates:
     name: Exact main CI gate
