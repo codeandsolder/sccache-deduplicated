@@ -1414,6 +1414,65 @@ mod tests {
     };
 
     #[test]
+    fn environment_omission_preserves_generated_and_relocated_inputs() -> Result<()> {
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let file_metadata = TreeMetadata::compiler_file(0o644);
+        let path = |name: &str| TreePath::new(name.as_bytes().to_vec());
+        let mut base = MappedTree::new(metadata);
+        base.add_bytes(
+            path("usr/lib/managed-only")?,
+            b"base".to_vec(),
+            file_metadata,
+        )?;
+        base.add_bytes(
+            path("usr/lib/generated")?,
+            b"original".to_vec(),
+            file_metadata,
+        )?;
+        let base = base.prepare()?;
+        let temp = tempfile::tempdir()?;
+        let physical = temp.path().join("relocated");
+        fs::write(&physical, b"project")?;
+        let mut inputs = MappedTree::new(metadata);
+        inputs.add_file(
+            path("usr/lib/managed-only")?,
+            PathBuf::from("/usr/lib/managed-only"),
+            MappedMetadata::Normalize(file_metadata.modified),
+        )?;
+        inputs.add_bytes(
+            path("usr/lib/generated")?,
+            b"replacement".to_vec(),
+            file_metadata,
+        )?;
+        inputs.add_file(
+            path("project/relocated")?,
+            physical,
+            MappedMetadata::Preserve,
+        )?;
+        inputs.omit_environment(base.manifest());
+        let inputs = inputs.prepare()?;
+        assert!(
+            !inputs
+                .manifest()
+                .entries
+                .contains_key(b"usr/lib/managed-only".as_slice())
+        );
+        assert!(
+            inputs
+                .manifest()
+                .entries
+                .contains_key(b"usr/lib/generated".as_slice())
+        );
+        assert!(
+            inputs
+                .manifest()
+                .entries
+                .contains_key(b"project/relocated".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
     fn covering_projection_retains_ancestors_and_aliases() -> Result<()> {
         let temp = tempfile::tempdir()?;
         fs::create_dir(temp.path().join("dir"))?;

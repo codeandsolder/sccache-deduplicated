@@ -2426,6 +2426,16 @@ executable bytes are identical. Daemon mounts retain that same indexed tree;
 the existing immutable generation broker serves its complete manifest as
 well as the smaller selected library trees.
 
+Automatic native compilation can select a registered immutable build environment
+from the exact OCI image selected by the runtime launcher. The administrator
+registers the image digest (without the `sha256:` prefix) in
+`/etc/sccache/runtime-environments/<digest>`: a root-owned mode-0644 file
+containing the absolute path of its admitted CAS installation mount. The
+mount is exposed read-only at `/run/sccache-environment`. Register only images
+built from the corresponding immutable compiler filesystem; do not include
+mutable project data or session-specific mount overlays in that generation.
+An unregistered image is not treated as an immutable managed compiler base.
+
 A declared native action can specify `"environment_root": "/path/to/managed-mount"`
 to use this tree as its read-only sandbox root layer. Its usual project
 mounts, explicit output and scratch directories, and stdin remain separate
