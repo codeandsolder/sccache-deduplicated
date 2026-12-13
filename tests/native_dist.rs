@@ -1641,8 +1641,11 @@ fn scheduler_only_restart_replays_active_managed_build_and_retains_committed_res
     let first = client.run_action(&spec, &inputs, &destinations, &policy)?;
     assert_eq!(first.source, NativeBuildSource::Worker(fleet.worker_id));
     let retention = client.open_retention()?;
-    let NativeAdmission::Hit { ticket, manifest } =
-        client.admit(None, &spec, ActionMode::Reuse, &BTreeMap::new())?
+    let NativeAdmission::Hit {
+        ticket,
+        manifest,
+        discovery_generation: None,
+    } = client.admit(None, &spec, ActionMode::Reuse, &BTreeMap::new())?
     else {
         anyhow::bail!("missing committed receipt");
     };
@@ -12584,6 +12587,7 @@ fn verify_assembler_recipe_identity(
     let NativeAdmission::Hit {
         ticket: hit,
         manifest: cached,
+        discovery_generation: None,
     } = client.admit(
         None,
         spec,
@@ -12603,6 +12607,7 @@ fn verify_assembler_recipe_identity(
     let NativeAdmission::Hit {
         ticket: flattened_hit,
         manifest: cached,
+        discovery_generation: None,
     } = client.admit(
         None,
         &flattened,
@@ -12619,6 +12624,7 @@ fn verify_assembler_recipe_identity(
     let NativeAdmission::Hit {
         ticket: reordered_hit,
         manifest: cached,
+        discovery_generation: None,
     } = client.admit(
         None,
         &reordered,

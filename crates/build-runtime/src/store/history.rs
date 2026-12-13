@@ -465,23 +465,35 @@ impl ResultCatalog {
             .transpose()
     }
 
-    /// Enumerate distinct retained discovery roots, newest publication first.
-    /// The original provisional key can also hold a receipt from before
-    /// alternate roots were introduced. It competes for the same budget.
-    pub(crate) fn discovery_candidates(
+    /// Select the newest eligible receipt and its metadata in one read
+    /// transaction. The original provisional alias is an ordinary retained
+    /// receipt too; it competes for the same budget.
+    pub(crate) fn next_discovery(
         &self,
         group: ActionKey,
         rejected: &BTreeSet<u64>,
-    ) -> Result<Vec<ActionKey>> {
+        before: Option<u64>,
+    ) -> Result<Option<(ActionKey, ResultReceipt)>> {
         let read = self.db.begin_read()?;
-        let mut keys = discovery::candidates(&read, group, rejected)?;
+        let candidate = discovery::next(&read, group, rejected, before)?;
         let manifests = read.open_table(MANIFESTS)?;
         if let Some(receipt) = lookup_receipt(&manifests, group)?
+            && before.is_none_or(|generation| receipt.sequence < generation)
             && !rejected.contains(&receipt.sequence)
+            && candidate.is_none_or(|(_, generation)| receipt.sequence > generation)
         {
-            keys.push(group);
+            return Ok(Some((group, ResultReceipt::try_from(receipt)?)));
         }
-        Ok(keys)
+        let Some((action, generation)) = candidate else {
+            return Ok(None);
+        };
+        let receipt =
+            lookup_receipt(&manifests, action)?.context("missing indexed discovery receipt")?;
+        ensure!(
+            receipt.sequence == generation,
+            "discovery index generation mismatch"
+        );
+        Ok(Some((action, ResultReceipt::try_from(receipt)?)))
     }
 
     /// The provisional action's single-flight permit is held by the caller.
@@ -957,6 +969,16 @@ mod tests {
         };
         let first_key = key(group, &first)?;
         let second_key = key(group, &second)?;
+        let candidates =
+            |catalog: &ResultCatalog, group, rejected: &BTreeSet<u64>| -> Result<Vec<ActionKey>> {
+                let mut keys = Vec::new();
+                let mut before = None;
+                while let Some((key, receipt)) = catalog.next_discovery(group, rejected, before)? {
+                    keys.push(key);
+                    before = Some(receipt.generation);
+                }
+                Ok(keys)
+            };
         let empty = BTreeSet::new();
         let catalog = ResultCatalog::open(dir.path(), 11, 4096)?;
         catalog.publish_discovery(group, &first, peer(1))?;
@@ -968,25 +990,21 @@ mod tests {
             .context("missing receipt")?
             .generation;
         assert_eq!(
-            catalog.discovery_candidates(group, &empty)?,
+            candidates(&catalog, group, &empty)?,
             vec![second_key, first_key]
         );
         assert_eq!(
-            catalog.discovery_candidates(group, &BTreeSet::from([second_generation]))?,
+            candidates(&catalog, group, &BTreeSet::from([second_generation]))?,
             vec![first_key]
         );
-        assert!(
-            catalog
-                .discovery_candidates(other_group, &empty)?
-                .is_empty()
-        );
+        assert!(candidates(&catalog, other_group, &empty)?.is_empty());
         let charge = catalog.stats()?.metadata_bytes;
         assert_eq!(charge, 2 * first_charge);
         catalog.publish_discovery(group, &second, peer(2))?;
         assert_eq!(catalog.stats()?.metadata_bytes, charge);
         assert_eq!(catalog.stats()?.entries, 2);
         assert_eq!(
-            catalog.discovery_candidates(group, &BTreeSet::from([second_generation]))?,
+            candidates(&catalog, group, &BTreeSet::from([second_generation]))?,
             vec![second_key, first_key]
         );
         drop(catalog);
@@ -995,18 +1013,12 @@ mod tests {
         // index in the same transaction as the result receipt.
         let catalog = ResultCatalog::open(dir.path(), 11, first_charge)?;
         assert_eq!(catalog.stats()?.metadata_bytes, first_charge);
-        assert_eq!(
-            catalog.discovery_candidates(group, &empty)?,
-            vec![second_key]
-        );
+        assert_eq!(candidates(&catalog, group, &empty)?, vec![second_key]);
         assert!(catalog.lookup(first_key)?.is_none());
         let other_key = key(other_group, &first)?;
         catalog.publish_discovery(other_group, &first, peer(1))?;
-        assert!(catalog.discovery_candidates(group, &empty)?.is_empty());
-        assert_eq!(
-            catalog.discovery_candidates(other_group, &empty)?,
-            vec![other_key]
-        );
+        assert!(candidates(&catalog, group, &empty)?.is_empty());
+        assert_eq!(candidates(&catalog, other_group, &empty)?, vec![other_key]);
         assert!(catalog.lookup(second_key)?.is_none());
         assert_eq!(catalog.stats()?.metadata_bytes, first_charge);
         drop(catalog);
@@ -1014,17 +1026,10 @@ mod tests {
         // Result epoch retirement must clear the group indexes too.
         let catalog =
             ResultCatalog::open_inner(dir.path(), 11, crate::RESULT_EPOCH + 1, first_charge)?;
-        assert!(
-            catalog
-                .discovery_candidates(other_group, &empty)?
-                .is_empty()
-        );
+        assert!(candidates(&catalog, other_group, &empty)?.is_empty());
         assert_eq!(catalog.stats()?.metadata_bytes, 0);
         catalog.publish_discovery(group, &first, peer(1))?;
-        assert_eq!(
-            catalog.discovery_candidates(group, &empty)?,
-            vec![first_key]
-        );
+        assert_eq!(candidates(&catalog, group, &empty)?, vec![first_key]);
         Ok(())
     }
 

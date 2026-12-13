@@ -412,21 +412,23 @@ impl OwnerResults {
         group: ActionKey,
         rejected: &BTreeSet<u64>,
     ) -> Result<(OwnerLookup, Option<u64>)> {
-        let candidates = {
-            let catalog = Arc::clone(&self.catalog);
-            let rejected = rejected.clone();
-            tokio::task::spawn_blocking(move || catalog.discovery_candidates(group, &rejected))
-                .await??
-        };
+        let mut before = None;
         let mut miss = OwnerLookup::MissingReceipt;
-        for action in candidates {
-            let Some(receipt) = self.receipt(action).await? else {
-                continue;
+        // A single catalog seek obtains both the candidate and its manifest.
+        // Never hold a read transaction open during network owner probes.
+        let rejected = Arc::new(rejected.clone());
+        loop {
+            let catalog = Arc::clone(&self.catalog);
+            let rejected = Arc::clone(&rejected);
+            let Some((action, receipt)) = tokio::task::spawn_blocking(move || {
+                catalog.next_discovery(group, &rejected, before)
+            })
+            .await??
+            else {
+                break;
             };
             let generation = receipt.generation;
-            if rejected.contains(&generation) {
-                continue;
-            }
+            before = Some(generation);
             match self.acquire_receipt(action, receipt).await? {
                 hit @ OwnerLookup::Hit(_) => return Ok((hit, Some(generation))),
                 unavailable @ OwnerLookup::Unavailable { .. }
@@ -668,8 +670,10 @@ mod tests {
         )?;
         let provisional = action("provisional");
         let empty = BTreeSet::new();
-        let admit = |mode, rejected| {
-            results.admit_selected(None, provisional.clone(), mode, Some(rejected))
+        let admit = async |mode, rejected: &BTreeSet<u64>| {
+            results
+                .admit_selected(None, provisional.clone(), mode, Some(rejected))
+                .await
         };
         let (OwnerAdmission::Compile(first), None) = admit(ActionMode::Reuse, &empty).await? else {
             anyhow::bail!("cold discovery must compile");

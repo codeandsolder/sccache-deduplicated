@@ -4,7 +4,7 @@ Native admission now carries a policy including rejected discovery receipt
 catalog generations. A discovery hit returns the corresponding generation;
 ordinary exact hits carry no generation. Clients and schedulers must agree
 on the new admission request and response shape. Drain in-flight jobs and
-transition scheduler, worker and client binaries together; rollback likewise
+transition scheduler, worker and client binaries together to wire 35; rollback likewise
 requires a coordinated fleet transition.
 
 Discovery receipt manifests remain unchanged. Workers retain each verified
