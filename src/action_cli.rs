@@ -214,6 +214,27 @@ fn prepare_mounts(
     Ok(mounts)
 }
 
+fn prepare_layout(
+    directories: Vec<String>,
+    scratch: Vec<String>,
+) -> Result<(MappedTree, BTreeSet<BuildPath>)> {
+    let mut skeleton = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+    for path in ["/tmp", "/proc", "/dev"] {
+        directory(&mut skeleton, &sandbox_path(path.into())?)?;
+    }
+    for path in directories {
+        directory(&mut skeleton, &sandbox_path(path)?)?;
+    }
+    let scratch = scratch
+        .into_iter()
+        .map(sandbox_path)
+        .collect::<Result<BTreeSet<_>>>()?;
+    for path in &scratch {
+        directory(&mut skeleton, path)?;
+    }
+    Ok((skeleton, scratch))
+}
+
 fn prepare(
     declaration: Declaration,
     base: &Path,
@@ -225,21 +246,7 @@ fn prepare(
         declaration.reproducible && !declaration.platform_contract.is_empty(),
         "native action requires an explicit reproducibility and platform declaration"
     );
-    let mut skeleton = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
-    for path in ["/tmp", "/proc", "/dev"] {
-        directory(&mut skeleton, &sandbox_path(path.into())?)?;
-    }
-    for path in declaration.directories {
-        directory(&mut skeleton, &sandbox_path(path)?)?;
-    }
-    let scratch = declaration
-        .scratch
-        .into_iter()
-        .map(sandbox_path)
-        .collect::<Result<BTreeSet<_>>>()?;
-    for path in &scratch {
-        directory(&mut skeleton, path)?;
-    }
+    let (mut skeleton, scratch) = prepare_layout(declaration.directories, declaration.scratch)?;
     let mut inputs = Vec::new();
     let mut physical_inputs = Vec::new();
     let mut base_layers = Vec::new();
