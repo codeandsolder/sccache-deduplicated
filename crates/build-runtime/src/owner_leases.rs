@@ -524,6 +524,7 @@ mod tests {
                         calls: 1,
                         probes: 1,
                         pins: 1,
+                        tree_pins: 0,
                     }
                 } else {
                     Work::default()
@@ -832,6 +833,7 @@ mod tests {
                     calls: 1,
                     probes: newly_pinned,
                     pins: newly_pinned,
+                    tree_pins: 0,
                 }
             );
             let start = Instant::now();
@@ -917,7 +919,8 @@ mod tests {
             Work {
                 calls: 1,
                 probes: 0,
-                pins: 0
+                pins: 0,
+                tree_pins: 0,
             }
         );
         overlapping.outputs.remove("missing");
@@ -972,7 +975,8 @@ mod tests {
             Work {
                 calls: 2,
                 probes: 2,
-                pins: 2
+                pins: 2,
+                tree_pins: 0,
             }
         );
         assert_eq!(store.tree_usage_hits(original_id)?, original_hits + 2);
@@ -1016,7 +1020,8 @@ mod tests {
             Work {
                 calls: 1,
                 probes: 1,
-                pins: 1
+                pins: 1,
+                tree_pins: 0,
             }
         );
         assert_eq!(
@@ -1074,134 +1079,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn package_and_blob_owners_share_content_but_preserve_package_root_pin() -> Result<()> {
+    fn import_fixture_package(
+        store: &NativeStore,
+        builder: tar::Builder<Vec<u8>>,
+    ) -> Result<(crate::RetainedPackage, PackagePolicy)> {
         use crate::{ArchiveLength, PackageCompression, PackageDecoder, PackageIdentity};
         use sha2::{Digest, Sha256};
-        for package_first in [false, true] {
-            let dir = tempfile::tempdir()?;
-            let store = NativeStore::open(dir.path())?;
-            let payload = b"package payload";
-            let (action, result) = publish(&store, "package-alias", payload)?;
-            let blob = result.outputs["obj"].test_file_blob();
-            let modified = TreeTimestamp {
-                seconds: 1,
-                nanoseconds: 0,
-            };
-            let policy = PackagePolicy {
-                retain_original: false,
-                directory: TreeMetadata {
-                    mode: 0o755,
-                    modified,
-                },
-                modified,
-                max_entries: 1024,
-                max_expanded_bytes: 1 << 20,
-                max_tar_bytes: 2 << 20,
-                max_metadata_bytes: 1 << 20,
-            };
-            let mut builder = tar::Builder::new(Vec::new());
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(tar::EntryType::Regular);
-            header.set_mode(0o644);
-            header.set_size(u64::try_from(payload.len())?);
-            header.set_cksum();
-            builder.append_data(&mut header, "component/file", &payload[..])?;
-            let archive = builder.into_inner()?;
-            let identity = PackageIdentity {
-                sha256: Sha256::digest(&archive).into(),
-                compression: PackageCompression::Tar,
-            };
-            let package = store.import_package(
-                identity,
-                ArchiveLength::Exact(u64::try_from(archive.len())?),
-                policy,
-                &archive[..],
-                PackageDecoder::InProcess,
-            )?;
-            let retained = package.retained_package();
-            let tree = retained.receipt.tree;
-            assert_eq!(
-                retained.manifest.blobs()?,
-                BTreeMap::from([(blob.id, blob.size)])
-            );
-            drop(package);
-            let leases = OwnerLeases::new(
-                store.clone(),
-                Duration::from_secs(60),
-                GROUP_BYTES + 2 * OBJECT_BYTES + BLOB_BYTES,
-            )?
-            .with_package_policy(Some(policy));
-            let group = Ticket(rand::random());
-            let package = OwnerObject::Package(Arc::new(retained));
-            let result = OwnerObject::Result {
-                id: result.id()?,
-                manifest: Arc::new(result),
-            };
-            let order = if package_first {
-                [&package, &result]
-            } else {
-                [&result, &package]
-            };
-            for (index, object) in order.into_iter().enumerate() {
-                store.take_reservation_work();
-                assert!(matches!(
-                    leases.handle(OwnerLeaseRequest::Acquire {
-                        group,
-                        create: index == 0,
-                        object: object.clone(),
-                    })?,
-                    OwnerLeaseReply::Acquired(_)
-                ));
-                let expected = match object {
-                    OwnerObject::Package(_) if index == 0 => Work {
-                        calls: 0,
-                        probes: 1,
-                        pins: 0,
-                    },
-                    OwnerObject::Package(_) => Work::default(),
-                    _ if index == 0 => Work {
-                        calls: 1,
-                        probes: 1,
-                        pins: 1,
-                    },
-                    _ => Work::default(),
-                };
-                assert_eq!(store.take_reservation_work(), expected);
-            }
-            let hits = store.tree_usage_hits(tree)?;
-            assert!(matches!(
-                leases.handle(OwnerLeaseRequest::Acquire {
-                    group,
-                    create: false,
-                    object: package,
-                })?,
-                OwnerLeaseReply::Acquired(_)
-            ));
-            assert_eq!(store.tree_usage_hits(tree)?, hits + 1);
-            assert_eq!(store.take_reservation_work(), Work::default());
-            assert_eq!(
-                leases.lock()?.bytes,
-                GROUP_BYTES + 2 * OBJECT_BYTES + BLOB_BYTES
-            );
-            assert_eq!(store.evict_tree(tree)?, Eviction::Pinned);
-            store.evict(action.key()?)?;
-            store.collect_garbage(32)?;
-            assert!(store.open_available_physical(blob)?.is_some());
-            leases.handle(OwnerLeaseRequest::Release { group })?;
-            assert!(matches!(store.evict_tree(tree)?, Eviction::Removed { .. }));
-            store.collect_garbage(32)?;
-            assert!(store.open_available_physical(blob)?.is_none());
-        }
-        Ok(())
-    }
 
-    #[test]
-    fn directory_only_package_retains_indexed_root_without_manifest() -> Result<()> {
-        use crate::{ArchiveLength, PackageCompression, PackageDecoder, PackageIdentity};
-        use sha2::{Digest, Sha256};
-        let dir = tempfile::tempdir()?;
-        let store = NativeStore::open(dir.path())?;
         let modified = TreeTimestamp {
             seconds: 1,
             nanoseconds: 0,
@@ -1218,6 +1102,133 @@ mod tests {
             max_tar_bytes: 2 << 20,
             max_metadata_bytes: 1 << 20,
         };
+        let archive = builder.into_inner()?;
+        let identity = PackageIdentity {
+            sha256: Sha256::digest(&archive).into(),
+            compression: PackageCompression::Tar,
+        };
+        let package = store.import_package(
+            identity,
+            ArchiveLength::Exact(u64::try_from(archive.len())?),
+            policy,
+            &archive[..],
+            PackageDecoder::InProcess,
+        )?;
+        Ok((package.retained_package(), policy))
+    }
+
+    #[test]
+    fn package_and_blob_owners_share_content_but_preserve_package_root_pin() -> Result<()> {
+        for covered in 0..=2 {
+            let dir = tempfile::tempdir()?;
+            let store = NativeStore::open(dir.path())?;
+            let shared = b"package payload";
+            let unique = b"additional package file";
+            let (action, mut result) = publish(&store, "package-alias", shared)?;
+            let blob = result.outputs["obj"].test_file_blob();
+            let unique_blob = crate::BlobRef {
+                id: ContentId::of(unique),
+                size: u64::try_from(unique.len())?,
+            };
+            let mut builder = tar::Builder::new(Vec::new());
+            for (path, data) in [
+                ("component/shared", &shared[..]),
+                ("component/unique", &unique[..]),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_mode(0o644);
+                header.set_size(u64::try_from(data.len())?);
+                header.set_cksum();
+                builder.append_data(&mut header, path, data)?;
+            }
+            let (retained, policy) = import_fixture_package(&store, builder)?;
+            let tree = retained.receipt.tree;
+            assert_eq!(
+                retained.manifest.blobs()?,
+                BTreeMap::from([(blob.id, blob.size), (unique_blob.id, unique_blob.size)])
+            );
+            let limit = GROUP_BYTES + 2 * OBJECT_BYTES + 2 * BLOB_BYTES;
+            let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), limit)?
+                .with_package_policy(Some(policy));
+            let group = Ticket(rand::random());
+            if covered == 2 {
+                result.outputs.insert(
+                    "extra".into(),
+                    crate::Artifact::File {
+                        blob: unique_blob,
+                        mode: None,
+                    },
+                );
+            }
+            let package = OwnerObject::Package(Arc::new(retained));
+            let result = OwnerObject::Result {
+                id: result.id()?,
+                manifest: Arc::new(result),
+            };
+            let order = if covered == 0 {
+                [&package, &result]
+            } else {
+                [&result, &package]
+            };
+            for (index, object) in order.into_iter().enumerate() {
+                store.take_reservation_work();
+                assert!(matches!(
+                    leases.handle(OwnerLeaseRequest::Acquire {
+                        group,
+                        create: index == 0,
+                        object: object.clone(),
+                    })?,
+                    OwnerLeaseReply::Acquired(_)
+                ));
+                let expected = match object {
+                    OwnerObject::Package(_) => Work {
+                        probes: 2 - covered,
+                        tree_pins: 1,
+                        ..Work::default()
+                    },
+                    _ if index == 0 => Work {
+                        calls: 1,
+                        probes: covered,
+                        pins: covered,
+                        ..Work::default()
+                    },
+                    _ => Work::default(),
+                };
+                assert_eq!(store.take_reservation_work(), expected);
+            }
+            let hits = store.tree_usage_hits(tree)?;
+            assert!(matches!(
+                leases.handle(OwnerLeaseRequest::Acquire {
+                    group,
+                    create: false,
+                    object: package,
+                })?,
+                OwnerLeaseReply::Acquired(_)
+            ));
+            assert_eq!(store.tree_usage_hits(tree)?, hits + 1);
+            assert_eq!(store.take_reservation_work(), Work::default());
+            assert_eq!(leases.lock()?.bytes, limit);
+            assert_eq!(store.evict_tree(tree)?, Eviction::Pinned);
+            store.evict(action.key()?)?;
+            store.collect_garbage(32)?;
+            for content in [blob, unique_blob] {
+                assert!(store.open_available_physical(content)?.is_some());
+            }
+            leases.handle(OwnerLeaseRequest::Release { group })?;
+            assert!(matches!(store.evict_tree(tree)?, Eviction::Removed { .. }));
+            store.collect_garbage(32)?;
+            for content in [blob, unique_blob] {
+                assert!(store.open_available_physical(content)?.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn directory_only_package_retains_indexed_root_without_manifest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
         let mut builder = tar::Builder::new(Vec::new());
         for index in 0..128 {
             let mut header = tar::Header::new_gnu();
@@ -1231,23 +1242,10 @@ mod tests {
                 std::io::empty(),
             )?;
         }
-        let archive = builder.into_inner()?;
-        let identity = PackageIdentity {
-            sha256: Sha256::digest(&archive).into(),
-            compression: PackageCompression::Tar,
-        };
-        let package = store.import_package(
-            identity,
-            ArchiveLength::Exact(u64::try_from(archive.len())?),
-            policy,
-            &archive[..],
-            PackageDecoder::InProcess,
-        )?;
-        let retained = package.retained_package();
+        let (retained, policy) = import_fixture_package(&store, builder)?;
         let tree = retained.receipt.tree;
         assert!(retained.manifest.entries.len() >= 128);
         assert!(retained.manifest.blobs()?.is_empty());
-        drop(package);
         let limit = GROUP_BYTES + OBJECT_BYTES;
         let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), limit)?
             .with_package_policy(Some(policy));

@@ -15,6 +15,7 @@ pub(crate) struct Work {
     pub calls: usize,
     pub probes: usize,
     pub pins: usize,
+    pub tree_pins: usize,
 }
 
 type Pause = (Sender<()>, Receiver<()>);
@@ -24,6 +25,7 @@ pub(super) struct Observation {
     calls: AtomicUsize,
     probes: AtomicUsize,
     pins: AtomicUsize,
+    tree_pins: AtomicUsize,
     pause: Mutex<Option<Pause>>,
 }
 
@@ -38,6 +40,10 @@ impl Observation {
 
     pub(super) fn pins(&self, count: usize) {
         self.pins.fetch_add(count, Relaxed);
+    }
+
+    pub(super) fn tree_pin(&self) {
+        self.tree_pins.fetch_add(1, Relaxed);
     }
 
     pub(super) fn pause(&self) -> Result<()> {
@@ -61,6 +67,7 @@ impl NativeStore {
             calls: observation.calls.swap(0, Relaxed),
             probes: observation.probes.swap(0, Relaxed),
             pins: observation.pins.swap(0, Relaxed),
+            tree_pins: observation.tree_pins.swap(0, Relaxed),
         }
     }
 

@@ -425,6 +425,8 @@ impl NativeStore {
     ) -> Result<TreePin> {
         let count = pins.trees.entry(id).or_default();
         *count = count.checked_add(1).context("tree pin count overflow")?;
+        #[cfg(test)]
+        self.inner.reservation_observation.tree_pin();
         drop(pins);
         Ok(TreePin {
             inner: Arc::clone(&self.inner),
