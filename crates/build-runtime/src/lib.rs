@@ -222,7 +222,8 @@ pub use coordinator::FlightObservation;
 mod remote_ingress;
 #[cfg(all(unix, feature = "store"))]
 pub use remote_ingress::{
-    PackageCatalogFuture, RemoteTreeOffers, TreeIngressFuture, TreeIngressTransport,
+    PackageCatalogFuture, PackageCatalogQuery, RemoteTreeOffers, TreeIngressFuture,
+    TreeIngressTransport,
 };
 #[cfg(all(unix, feature = "store"))]
 mod transfer;
@@ -236,8 +237,8 @@ mod session;
 pub use session::{
     AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, DeliveryReceipt, MaintenanceLeases,
     NativeInputRejected, NativeInputSource, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
-    NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation, SchedulePreparation,
-    ScheduleReservation, SessionLimits,
+    NativeUploadAlreadyStaged, PlacementInputs, PreparedRecompute, RecomputePreparation,
+    SchedulePreparation, ScheduleReservation, SessionLimits,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;

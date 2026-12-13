@@ -920,13 +920,16 @@ mod job_tests {
 fn ServiceStatus(service: SessionStatus) -> impl IntoView {
     view! {
         <div class=styles::stats>
-            <Stat label="Registered tickets / combined limit" value=format!("{} / {}",service.tickets.map_or_else(||"—".into(),|tickets|tickets.registered.to_string()),service.max_sessions.saturating_mul(2))/>
+            <Stat label="Registered tickets / combined limit" value=format!("{} / {}",service.tickets.map_or_else(||"—".into(),|tickets|tickets.registered.to_string()),service.max_sessions.saturating_mul(4))/>
+            <Stat label="Admission slots" value=format!("{} / {}",service.admission_in_use,service.max_sessions)/>
+            <Stat label="Active action slots" value=format!("{} / {}",service.action_in_use,service.max_sessions)/>
+            <Stat label="Required delivery slots" value=format!("{} / {}",service.required_delivery_in_use,service.max_sessions)/>
+            <Stat label="Advisory delivery slots (including discovery)" value=format!("{} / {}",service.advisory_delivery_in_use,service.max_sessions)/>
             <Stat label="Manifest cache" value=service.manifests.map_or_else(||"—".into(),|manifest| format!("{} / {} · {} entries",bytes(manifest.bytes as u64),bytes(service.manifest_budget_bytes as u64),manifest.entries))/>
         </div>
         {service.tickets.map(|tickets|view!{
             <div class=styles::stats>
                 <Stat label="Action / tree tickets" value=format!("{} / {}",tickets.action,tickets.tree)/>
-                <Stat label="Admission reservations / limit" value=format!("{}/{}",tickets.admitting,service.max_sessions)/>
                 <Stat label="Pending / publishing" value=format!("{} / {}",tickets.pending,tickets.publishing)/>
                 <Stat label="Ready / failed" value=format!("{} / {}",tickets.ready,tickets.failed)/>
                 <Stat label="Expired (not reaped)" value=tickets.expired.to_string()/>

@@ -2140,7 +2140,7 @@ where
         let observes_named_modules = native_identity
             && self.compiler.kind() == CCompilerKind::Clang
             && super::clang::ast_reader_selection(&parsed_args)
-                == super::clang::AstReaderSelection::Explicit;
+                != super::clang::AstReaderSelection::Preprocessor;
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let observes_named_modules = false;
         if !observes_named_modules {
@@ -2330,7 +2330,7 @@ where
             },
         );
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let (source_result, source_observation, env_vars, ast_reader) = if native_source {
+        let (source_result, source_observation, env_vars, source_query) = if native_source {
             let arguments = parsed_args
                 .preprocessor_args
                 .iter()
@@ -2542,7 +2542,7 @@ where
                 Some(output),
                 Some((opaque_executable, paths, absolute_identity)),
                 environment,
-                ast_reader,
+                query,
             )
         } else if let Some(prefix) = self
             .compiler
@@ -2583,7 +2583,7 @@ where
                 Some(output),
                 Some((opaque_executable, paths, true)),
                 env_vars,
-                false,
+                super::gcc::SourceQuery::Preprocessor,
             )
         } else if native_identity
             && self.compiler.kind() == CCompilerKind::Gcc
@@ -2606,12 +2606,19 @@ where
                 )
             })
             .await??;
-            (Some(output), None, env_vars, false)
+            (
+                Some(output),
+                None,
+                env_vars,
+                super::gcc::SourceQuery::Preprocessor,
+            )
         } else {
-            (None, None, env_vars, false)
+            (None, None, env_vars, super::gcc::SourceQuery::Preprocessor)
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_source = native_source || source_observation.is_some();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let ast_reader = source_query == super::gcc::SourceQuery::AstReader;
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let source_result: Option<process::Output> = None;
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
@@ -3050,7 +3057,7 @@ where
                             &additional,
                             &directory,
                             &command,
-                            &expected,
+                            (source_query, &expected),
                             &preparation,
                         )
                     })
@@ -3407,7 +3414,7 @@ where
                                 &additional,
                                 &directory,
                                 &command,
-                                &expected,
+                                (super::gcc::SourceQuery::Preprocessor, &expected),
                                 &preparation,
                             )
                         })

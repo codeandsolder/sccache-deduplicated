@@ -330,7 +330,7 @@ impl Shared {
                 &self.queue,
                 WorkerPreparation {
                     cancelled: job.cancelled.clone(),
-                    input_blobs: assignment.input_blobs,
+                    input_blobs: Arc::unwrap_or_clone(assignment.input_blobs),
                     on_progress: &mut on_progress,
                     on_authorized: || async {
                         match job

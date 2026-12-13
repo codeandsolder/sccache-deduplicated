@@ -660,7 +660,7 @@ impl ExecutionProjection {
         additional: &[PathBuf],
         physical_cwd: &Path,
         command: &NativeCommand,
-        expected: &[u8],
+        (query, expected): (gcc::SourceQuery, &[u8]),
         preparation: &super::super::native::NativePreparation,
     ) -> Result<Self> {
         let _proof_interval = crate::server::activity::TraceInterval::new(
@@ -674,19 +674,34 @@ impl ExecutionProjection {
         };
         let before = capture()?;
         let mapping = self.probe_mapping(paths, additional, physical_cwd)?;
-        let invocation = preprocessing_invocation(command)?;
+        let invocations = query
+            .actions()
+            .iter()
+            .map(|&action| {
+                preprocessing_invocation(command, self.kind, action)
+                    .map(|invocation| (action, invocation))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let verify = |mapping: crate::build_runtime::MappedTree,
                       control: &crate::build_runtime::QueryControl<'_>| {
-            let _interval = crate::server::activity::TraceInterval::new(
-                crate::server::activity::IntervalKind::CProjectedPreprocessor,
-            );
-            let output = mapping
-                .projected_discovery(&invocation, control)
-                .context("projected preprocessing failed")?;
-            ensure!(
-                output.stdout == expected,
-                "projected preprocessing changed compiler-observed source"
-            );
+            let scratch = tempfile::tempdir()?;
+            let root = scratch.path().join("root");
+            std::fs::create_dir(&root)?;
+            let plan = mapping.discovery_sandbox(&root)?;
+            for (action, invocation) in &invocations {
+                let _interval = crate::server::activity::TraceInterval::new(
+                    crate::server::activity::IntervalKind::CProjectedPreprocessor,
+                );
+                let output = plan
+                    .discovery_output(Path::new("/usr/bin/bwrap"), invocation, control)
+                    .context("projected source frontend query failed")?;
+                if *action == "-E" {
+                    ensure!(
+                        output.stdout == expected,
+                        "projected preprocessing changed compiler-observed source"
+                    );
+                }
+            }
             Ok(())
         };
         let verified = super::super::preparation::with_discovery_control(|control| {
@@ -694,7 +709,8 @@ impl ExecutionProjection {
                 target_env = "gnu",
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
-            if let Some(witness) = &paths.proof
+            if query == gcc::SourceQuery::Preprocessor
+                && let Some(witness) = &paths.proof
                 && let Some(memo) = super::super::preparation::probe_memo()
                 && witness.validate_in(physical_cwd, control)?
             {
@@ -704,7 +720,7 @@ impl ExecutionProjection {
                     let tree = preparation.prepare_mapping(mapping.clone())?.id();
                     let launcher = projected_launcher_identity(preparation, physical_cwd)?;
                     let key = sccache_binary_codec::encoding().digest(
-                        b"c-projected-preprocessing-proof-v3",
+                        b"c-projected-preprocessing-proof-v4",
                         &(
                             before.id(),
                             tree,
@@ -814,6 +830,8 @@ fn projected_launcher_identity(
 
 fn preprocessing_invocation(
     command: &NativeCommand,
+    kind: CCompilerKind,
+    action: &str,
 ) -> Result<crate::build_runtime::sandbox::SandboxInvocation> {
     use crate::build_runtime::sandbox::SandboxInvocation;
     let mut arguments = Vec::new();
@@ -825,10 +843,13 @@ fn preprocessing_invocation(
     {
         let argument = argument?;
         match argument.flag_str() {
-            Some("-c") => arguments.push("-E".into()),
-            Some("-o" | "-fmodule-output") => {}
+            Some("-c") => arguments.push(action.into()),
+            Some("-o") => {}
             _ => arguments.extend(argument.iter_os_strings()),
         }
+    }
+    if kind == CCompilerKind::Clang {
+        arguments = clang::metadata_query_options(arguments)?;
     }
     SandboxInvocation::new(
         command.executable.clone().into(),

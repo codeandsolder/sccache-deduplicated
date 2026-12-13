@@ -299,6 +299,10 @@ fn telemetry(phase: u64) -> NativeTelemetry {
         }),
         service: Some(SessionStatus {
             max_sessions: 128,
+            admission_in_use: 1,
+            action_in_use: 1,
+            required_delivery_in_use: 1,
+            advisory_delivery_in_use: 0,
             manifest_budget_bytes: 1 << 20,
             tickets: Some(TicketStatus {
                 registered: 3,
