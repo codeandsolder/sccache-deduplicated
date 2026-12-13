@@ -861,7 +861,7 @@ impl Activity {
 
     // Only the private, daemon-spawned executor pipe calls this. The public
     // observation RPC remains restricted to namespace-owned compilation.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn observe_executor(&self, sample: CompileActivity) -> Result<()> {
         ensure!(self.owner == CompileOwner::Daemon, "not a daemon activity");
         self.apply_observation(sample)

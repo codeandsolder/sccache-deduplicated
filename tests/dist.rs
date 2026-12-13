@@ -792,6 +792,7 @@ impl ServerIncoming for FailingServer {
             native_platform: Some(sccache::build_runtime::ContentId::of(
                 harness::TEST_PLATFORM.as_bytes(),
             )),
+            nonrandomized_address_space: false,
             native_placement: sccache::dist::NativePlacement {
                 queue: sccache::dist::NativeQueueSnapshot {
                     capacity: 4,
