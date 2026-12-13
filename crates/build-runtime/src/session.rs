@@ -2865,6 +2865,7 @@ impl NativeSessions {
         {
             return self.backfills.deadline(ticket);
         }
+        drop(state);
         Ok(None)
     }
 

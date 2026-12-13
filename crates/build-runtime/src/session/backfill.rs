@@ -105,12 +105,13 @@ impl Backfills {
             .get(&id)
             .context("indexed input demand missing")?;
         let (input, flight) = (demand.input, demand.flight);
-        let offer = if let Some(claim) = &registry.flight(flight)?.claim {
-            ensure!(
-                claim.ticket == ticket,
-                "backfill index disagrees with claim owner"
-            );
-            let offer = Arc::clone(&claim.offer);
+        let existing = registry
+            .flight(flight)?
+            .claim
+            .as_ref()
+            .map(|claim| (claim.ticket, Arc::clone(&claim.offer)));
+        let offer = if let Some((owner, offer)) = existing {
+            ensure!(owner == ticket, "backfill index disagrees with claim owner");
             registry.renew(flight, now + lifetime)?;
             offer
         } else {
@@ -570,7 +571,7 @@ impl Registry {
 
     fn refresh(&mut self, id: u64) -> Result<()> {
         let flight = self.flights.get(&id).context("missing input flight")?;
-        for &ticket in &flight.members {
+        flight.members.iter().copied().try_for_each(|ticket| {
             #[cfg(test)]
             {
                 self.index_updates += 1;
@@ -578,21 +579,13 @@ impl Registry {
             self.actions
                 .get_mut(&ticket)
                 .context("flight member has no owner")?
-                .refresh(flight, ticket)?;
-        }
-        Ok(())
+                .refresh(flight, ticket)
+        })
     }
 
     fn claim(&mut self, id: u64, claim: Claim) -> Result<()> {
         let expires = claim.expires;
-        {
-            let flight = self.flight_mut(id)?;
-            ensure!(
-                flight.claim.is_none() && !flight.complete,
-                "input flight is not ready"
-            );
-            flight.claim = Some(claim);
-        }
+        self.flight_mut(id)?.set_claim(claim)?;
         self.expirations.insert((expires, id));
         self.refresh(id)
     }
@@ -691,6 +684,17 @@ impl Registry {
                 self.detach(ticket, demand.flight)?;
             }
         }
+        Ok(())
+    }
+}
+
+impl Flight {
+    fn set_claim(&mut self, claim: Claim) -> Result<()> {
+        ensure!(
+            self.claim.is_none() && !self.complete,
+            "input flight is not ready"
+        );
+        self.claim = Some(claim);
         Ok(())
     }
 }
