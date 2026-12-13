@@ -1426,6 +1426,9 @@ impl LinkInputs {
         let mut environment = execution_environment(capture, &tools, preserve_search);
         let source = relocate_relative
             .and_then(|_| observe_compound_source(&mut driver, &closure, capture, &environment));
+        let generated = |path: &Path| {
+            generated_paths.contains(path) || driver.compilation.generated.contains(path)
+        };
         let mut relative_root = relocate_relative.and_then(|_| {
             self.relative_link_root(
                 &driver,
