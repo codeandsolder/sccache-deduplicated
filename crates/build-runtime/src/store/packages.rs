@@ -707,20 +707,13 @@ impl ArchiveStager {
                 .set_permissions(std::fs::Permissions::from_mode(0o400))?;
             self.file.sync_all()?;
         }
-        let metadata = self.file.metadata()?;
-        let allocation = self.store.inner.allocation_policy.stage(&metadata)?;
-        let reservation = self.budget.finish_verified(allocation.bytes())?;
         let reference = self.digest.finish();
-        let mut staged = StagedBlob {
-            path: self.path,
-            metadata,
-            allocation,
+        let staged = self.budget.admit_verified_file(
+            &self.file,
+            self.path,
             reference,
-            encoding: crate::BlobEncoding::Raw,
-            owner: Arc::clone(&self.store.inner),
-            reservation,
-        };
-        staged.admit_standalone(&self.store)?;
+            crate::BlobEncoding::Raw,
+        )?;
         Ok((
             PackageSource {
                 identity: self.identity,
@@ -791,11 +784,8 @@ impl ImportedTree {
                     self.bytes <= self.policy.max_expanded_bytes,
                     "expanded package size limit exceeded"
                 );
-                let staged = store.stage_compressed_inner(
-                    data.take(size),
-                    Some(size),
-                    super::space::StageBudget::new(store),
-                )?;
+                let staged =
+                    StageBudget::new(store).stage_compressed(data.take(size), Some(size))?;
                 let blob = staged.reference();
                 ensure!(blob.size == size, "archive member size mismatch");
                 self.staged.entry(blob.id).or_insert(staged);

@@ -217,10 +217,9 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
         if size > self.remaining {
             return Ok(());
         }
-        let stage = match self.store.stage_compressed_inner(
+        let stage = match self.store.reserve_staging(0)?.stage_compressed(
             CheckedReader::new(file.take(size.saturating_add(1)), check),
             Some(size),
-            self.store.reserve_staging(0)?,
         ) {
             Ok(stage) => stage,
             Err(error)

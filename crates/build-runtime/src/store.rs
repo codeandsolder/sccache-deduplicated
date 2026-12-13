@@ -270,9 +270,7 @@ impl CapturedStage {
         {
             crate::disk::run(move || async move {
                 crate::disk::sync_all(Arc::clone(&file)).await?;
-                stage.metadata = file.metadata()?;
-                stage.allocation = store.inner.allocation_policy.stage(&stage.metadata)?;
-                stage.reconcile_shared_reservation(&store)?;
+                stage.measure_after_sync(&store, &file)?;
                 Ok(stage)
             })
             .await
@@ -281,9 +279,7 @@ impl CapturedStage {
         {
             tokio::task::spawn_blocking(move || {
                 file.sync_all()?;
-                stage.metadata = file.metadata()?;
-                stage.allocation = store.inner.allocation_policy.stage(&stage.metadata)?;
-                stage.reconcile_shared_reservation(&store)?;
+                stage.measure_after_sync(&store, &file)?;
                 Ok(stage)
             })
             .await?
@@ -566,6 +562,13 @@ impl StagedBlob {
 
     pub(crate) const fn provisional_allocation(&self) -> bool {
         self.allocation.provisional()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn measure_after_sync(&mut self, store: &NativeStore, file: &File) -> Result<()> {
+        self.metadata = file.metadata()?;
+        self.allocation = store.inner.allocation_policy.stage(&self.metadata)?;
+        self.reconcile_shared_reservation(store)
     }
 
     pub(crate) fn reconcile_shared_reservation(&self, store: &NativeStore) -> Result<()> {
@@ -1586,29 +1589,6 @@ impl Drop for Inner {
     }
 }
 
-struct ReservingReader<'a, R> {
-    source: R,
-    budget: &'a mut space::StageBudget,
-    seen: u64,
-    bounded: bool,
-}
-impl<R: Read> Read for ReservingReader<'_, R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.source.read(buffer)?;
-        let next = self
-            .seen
-            .checked_add(count as u64)
-            .ok_or_else(|| io::Error::other("native stage size overflow"))?;
-        if !self.bounded {
-            self.budget
-                .grow_for_blob(next, BlobEncoding::ZstdChunks)
-                .map_err(io::Error::other)?;
-        }
-        self.seen = next;
-        Ok(count)
-    }
-}
-
 #[cfg(target_os = "linux")]
 mod resident;
 #[cfg(target_os = "linux")]
@@ -2072,46 +2052,7 @@ impl NativeStore {
     /// # Errors
     /// Returns an error if the stream or filesystem fails.
     pub fn stage(&self, reader: impl Read) -> Result<StagedBlob> {
-        self.stage_compressed_inner(reader, None, space::StageBudget::new(self))
-    }
-
-    // Reserve the canonical physical extent forecast before the header or data writes.
-    pub(crate) fn stage_compressed_inner(
-        &self,
-        reader: impl Read,
-        bound: Option<u64>,
-        mut budget: space::StageBudget,
-    ) -> Result<StagedBlob> {
-        budget.grow_for_blob(bound.unwrap_or(0), BlobEncoding::ZstdChunks)?;
-        let mut staged = NamedTempFile::new_in(self.inner.root.join("staging"))?;
-        let reference = blob_codec::encode(
-            ReservingReader {
-                source: reader,
-                budget: &mut budget,
-                seen: 0,
-                bounded: bound.is_some(),
-            },
-            staged.as_file_mut(),
-            bound,
-        )?;
-        staged
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o400))?;
-        staged.as_file().sync_all()?;
-        let metadata = staged.as_file().metadata()?;
-        let allocation = self.inner.allocation_policy.stage(&metadata)?;
-        let reservation = budget.finish_verified(allocation.bytes())?;
-        let mut stage = StagedBlob {
-            path: staged.into_temp_path(),
-            metadata,
-            allocation,
-            reference,
-            encoding: BlobEncoding::ZstdChunks,
-            owner: Arc::clone(&self.inner),
-            reservation,
-        };
-        stage.admit_standalone(self)?;
-        Ok(stage)
+        space::StageBudget::new(self).stage_compressed(reader, None)
     }
 
     /// Verify incoming physical content and retain indexed compressed frames.
