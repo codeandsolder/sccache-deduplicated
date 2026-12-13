@@ -169,21 +169,6 @@ fn cargo_stats(test: &SccacheTest<'_>) -> Result<sccache::server::ServerStats> {
     Ok(info.stats)
 }
 
-/// Native statistics count execution stages, not rustc invocations. Check
-/// both misses and hits so accidental stage loss cannot satisfy the oracle.
-fn assert_rust_stages(hits: u64, misses: u64) {
-    harness::get_stats(move |info| {
-        let stats = info.stats;
-        assert_eq!(stats.cache_hits.all(), hits);
-        assert_eq!(stats.cache_misses.all(), misses);
-        assert_eq!(
-            u64::try_from(stats.dist_compiles.values().sum::<usize>()).unwrap(),
-            misses
-        );
-        assert_eq!(stats.dist_errors, 0);
-    });
-}
-
 /// Test that building a simple Rust crate with cargo using sccache results in a cache hit
 /// when built a second time.
 fn test_rust_cargo_cmd(cmd: &str, test_info: &SccacheTest) -> Result<()> {
@@ -222,72 +207,86 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: &SccacheTest) -> Result<()> {
     Ok(())
 }
 
-/// One cold build, one replay, and one environment mutation exercise the
-/// Cargo build, CLI color, stage accounting, artifact replay and invalidation
-/// contracts together. The target directory is fresh; the worker must be cold.
+/// Native statistics count execution stages, not rustc invocations. Check
+/// both hits and misses so accidental stage loss cannot satisfy the oracle.
+fn assert_rust_stages(
+    stats: &sccache::server::ServerStats,
+    hits: u64,
+    misses: u64,
+    output: &assert_cmd::assert::Assert,
+) {
+    let report = || String::from_utf8_lossy(&output.get_output().stderr);
+    assert_eq!(stats.cache_hits.all(), hits, "{stats:?}\n{}", report());
+    assert_eq!(stats.cache_misses.all(), misses, "{stats:?}\n{}", report());
+    assert_eq!(
+        stats.cache_hits.get("Rust").copied().unwrap_or_default(),
+        hits
+    );
+    assert_eq!(
+        stats.cache_misses.get("Rust").copied().unwrap_or_default(),
+        misses
+    );
+    assert_eq!(
+        u64::try_from(stats.dist_compiles.values().sum::<usize>()).unwrap(),
+        misses
+    );
+    assert_eq!(stats.dist_errors, 0);
+}
+
+/// One cold build supplies the reference for same-checkout replay, relocated
+/// dependency files and environment invalidation. The worker must be cold.
 fn rust_cargo_build_cache_contract(fleet: &mut WarmDistFixture) -> Result<()> {
     let test = SccacheTest::new(fleet)?;
-    let run = |subcommand: &str, color: &str, value: &str| {
-        let mut command = harness::cargo_command();
-        command
-            .args([subcommand, color, "-vv"])
-            .envs(test.env.iter().cloned())
-            .env("TEST_ENV_VAR", value)
-            .env("SCCACHE_LOG", "sccache::native_action=info")
-            .env("RUST_LOG_STYLE", "never")
-            .current_dir(CRATE_DIR.as_os_str());
-        command
-    };
-    let cold = run("build", "--color=never", "1")
+    let a = CargoCheckout::new(&test, "a")?;
+    let b = CargoCheckout::new(&test, "b")?;
+
+    let cold = a
+        .compile(&test, "build", "--color=never", "1")
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
         .try_success()?;
-    std::process::Command::new(test.path().join("cargo/debug/mybin"))
-        .current_dir(test.path())
-        .assert()
-        .try_stdout(predicates::str::contains("Env var: 1"))?
-        .try_success()?;
+    a.verify_output("Env var: 1")?;
     let first = cargo_stats(&test)?;
-    assert_eq!(first.cache_hits.all(), 0, "{first:?}");
-    assert_eq!(first.cache_misses.get("Rust"), Some(&4), "{first:?}");
-    assert_eq!(first.dist_compiles.values().sum::<usize>(), 4);
-    assert_eq!(first.dist_errors, 0);
+    assert_rust_stages(&first, 0, 4, &cold);
     verify_text_stats(&test, "0\\.00")?;
 
-    cargo_clean(&test)?;
-    let warm = run("run", "--color=always", "1")
+    a.clean(&test)?;
+    let warm = a
+        .compile(&test, "run", "--color=always", "1")
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_stdout(predicates::str::contains("Env var: 1"))?
         .try_success()?;
     let replay = cargo_stats(&test)?;
-    let report = || {
-        format!(
-            "cold:\n{}\nwarm:\n{}\nstats: {replay:?}",
-            String::from_utf8_lossy(&cold.get_output().stderr),
-            String::from_utf8_lossy(&warm.get_output().stderr),
-        )
-    };
-    assert_eq!(replay.cache_hits.get("Rust"), Some(&4), "{}", report());
-    assert_eq!(replay.cache_misses.get("Rust"), Some(&4), "{}", report());
-    assert_eq!(replay.dist_compiles, first.dist_compiles, "{}", report());
-    assert_eq!(replay.dist_errors, 0);
+    assert_rust_stages(&replay, 4, 4, &warm);
+    assert_eq!(replay.dist_compiles, first.dist_compiles);
     verify_text_stats(&test, "50\\.00")?;
+
+    let relocated = b
+        .compile(&test, "build", "--color=never", "1")
+        .assert()
+        .try_success()?;
+    let relocation = cargo_stats(&test)?;
+    // Both rlib actions are shared across checkouts. The binary's split
+    // output contract differs between physical checkout destinations.
+    assert_rust_stages(&relocation, 6, 6, &relocated);
+    verify_relocated_dep_info(&a.target, &b.target)?;
+    b.verify_output("Env var: 1")?;
 
     // Change only the caller's environment: unchanged dependencies replay,
     // but the affected executable must run with the new compile-time value.
-    cargo_clean(&test)?;
-    run("run", "--color=always", "OTHER_VALUE")
+    a.clean(&test)?;
+    a.compile(&test, "run", "--color=always", "OTHER_VALUE")
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_stdout(predicates::str::contains("Env var: OTHER_VALUE"))?
         .try_success()?;
     let changed = cargo_stats(&test)?;
-    assert!(changed.cache_hits.all() > replay.cache_hits.all());
-    assert!(changed.cache_misses.all() > replay.cache_misses.all());
+    assert!(changed.cache_hits.all() > relocation.cache_hits.all());
+    assert!(changed.cache_misses.all() > relocation.cache_misses.all());
     assert!(
         changed.dist_compiles.values().sum::<usize>()
-            > replay.dist_compiles.values().sum::<usize>()
+            > relocation.dist_compiles.values().sum::<usize>()
     );
     assert_eq!(changed.dist_errors, 0);
     Ok(())
@@ -311,32 +310,65 @@ fn verify_text_stats(test: &SccacheTest<'_>, percentage: &str) -> Result<()> {
     Ok(())
 }
 
-/// Copy the test crate to `name` under the test tempdir
-/// and build it there with its own target directory.
-///
-/// Returns the checkout's target directory.
-fn build_checkout(test_info: &SccacheTest, name: &str) -> Result<PathBuf> {
-    let checkout = test_info.path().join(name);
-    fs::create_dir_all(checkout.join("src"))?;
-    for file in ["Cargo.toml", "Cargo.lock", "src/lib.rs", "src/bin.rs"] {
-        fs::copy(CRATE_DIR.join(file), checkout.join(file))?;
+/// A source checkout and an independent target for relocation tests.
+struct CargoCheckout {
+    path: PathBuf,
+    target: PathBuf,
+}
+
+impl CargoCheckout {
+    fn new(test: &SccacheTest<'_>, name: &str) -> Result<Self> {
+        let path = test.path().join(name);
+        fs::create_dir_all(path.join("src"))?;
+        for file in ["Cargo.toml", "Cargo.lock", "src/lib.rs", "src/bin.rs"] {
+            fs::copy(CRATE_DIR.join(file), path.join(file))?;
+        }
+        let target = path.join("target");
+        Ok(Self { path, target })
     }
 
-    let target_dir = checkout.join("target");
-    harness::cargo_command()
-        // `--target-dir` rather than `CARGO_TARGET_DIR`,
-        // since cargo forwards `CARGO_*` to rustc and sccache hashes them.
-        .args(["build", "--color=never", "--target-dir"])
-        .arg(&target_dir)
-        // Our Cargo fork normally moves intermediates to an ephemeral build root.
-        // Keep them for this test so the dep-info file remains inspectable;
-        // upstream Cargo ignores this unknown environment variable.
-        .env("CARGO_BUILD_EPHEMERAL_INTERMEDIATES", "false")
-        .envs(test_info.env.iter().cloned())
-        .current_dir(&checkout)
-        .assert()
-        .try_success()?;
-    Ok(target_dir)
+    fn command(&self, test: &SccacheTest<'_>, subcommand: &str) -> std::process::Command {
+        let mut command = harness::cargo_command();
+        command
+            .args([subcommand, "--target-dir"])
+            .arg(&self.target)
+            // Keep the environment stable across checkouts and retain the
+            // intermediate dep-info so the receiving path can be inspected.
+            .env("CARGO_BUILD_EPHEMERAL_INTERMEDIATES", "false")
+            .envs(test.env.iter().cloned())
+            .current_dir(&self.path);
+        command
+    }
+
+    fn compile(
+        &self,
+        test: &SccacheTest<'_>,
+        subcommand: &str,
+        color: &str,
+        value: &str,
+    ) -> std::process::Command {
+        let mut command = self.command(test, subcommand);
+        command
+            .args([color, "-vv"])
+            .env("TEST_ENV_VAR", value)
+            .env("SCCACHE_LOG", "sccache::native_action=info")
+            .env("RUST_LOG_STYLE", "never");
+        command
+    }
+
+    fn clean(&self, test: &SccacheTest<'_>) -> Result<()> {
+        self.command(test, "clean").assert().try_success()?;
+        Ok(())
+    }
+
+    fn verify_output(&self, expected: &str) -> Result<()> {
+        std::process::Command::new(self.target.join("debug/mybin"))
+            .current_dir(&self.path)
+            .assert()
+            .try_stdout(predicates::str::contains(expected))?
+            .try_success()?;
+        Ok(())
+    }
 }
 
 /// Read the dep-info file cargo keeps for the `itoa` dependency under `target_dir`.
@@ -445,21 +477,10 @@ fn rust_cargo_generated_out_dir_reuses_cache_across_build_dirs(
     Ok(())
 }
 
-/// The same dependency built from two checkouts, the second one being a cache hit.
-/// Whose paths does the second checkout's dep-info name? (mozilla/sccache#984)
-fn rust_cargo_dep_info_from_other_checkout(fleet: &mut WarmDistFixture) -> Result<()> {
-    let test_info = SccacheTest::new(fleet)?;
-
-    let target_a = build_checkout(&test_info, "a")?;
-    assert_rust_stages(0, 4);
-    let target_b = build_checkout(&test_info, "b")?;
-
-    // Both rlib actions are shared: the native compiler remaps the source
-    // cwd and identifies dependencies by content. The binary's split
-    // output contract differs between physical checkout destinations.
-    assert_rust_stages(2, 6);
-
-    let dep_info = read_itoa_dep_info(&target_b)?;
+/// Replayed dependency files must identify the receiving checkout, not the
+/// original producer's target (mozilla/sccache#984).
+fn verify_relocated_dep_info(target_a: &Path, target_b: &Path) -> Result<()> {
+    let dep_info = read_itoa_dep_info(target_b)?;
     assert!(
         !dep_info.contains(target_a.to_str().unwrap()),
         "dep-info names checkout a:\n{dep_info}"
@@ -476,7 +497,7 @@ fn rust_cargo_dep_info_from_other_checkout(fleet: &mut WarmDistFixture) -> Resul
 fn test_rust_cargo_staged_build_contracts() -> Result<()> {
     run_warm_regressions(&[
         (
-            "Cargo build, replay and environment mutation",
+            "Cargo build, replay, checkout relocation and environment mutation",
             rust_cargo_build_cache_contract,
         ),
         ("Cargo check and replay", |fleet| {
@@ -510,10 +531,6 @@ fn test_rust_cargo_staged_artifact_contracts() -> Result<()> {
         (
             "generated OUT_DIR relocation",
             rust_cargo_generated_out_dir_reuses_cache_across_build_dirs,
-        ),
-        (
-            "dependency file checkout relocation",
-            rust_cargo_dep_info_from_other_checkout,
         ),
     ])
 }
