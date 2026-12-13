@@ -6800,10 +6800,6 @@ pub fn value() -> u32 { 42 }
         .map(OsString::from)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "exercise the complete incremental producer and link lifecycle"
-    )]
     fn verify_native_incremental(split_link: bool) -> Result<()> {
         let rustc = fixture_rustc()?;
         let fixture = CompilerPlanFixture::new()?;
