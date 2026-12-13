@@ -31,7 +31,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
-    io::{self, IoSlice, IoSliceMut, Seek, Write},
+    io::{self, IoSlice, IoSliceMut},
     mem::{offset_of, size_of},
     os::{
         fd::{AsRawFd, OwnedFd},
@@ -2791,15 +2791,7 @@ fn query_on_tracer(
 ) -> Result<(Output, DiscoveryPaths)> {
     control.check()?;
     let monitor = QueryMonitor::new()?;
-    if let Some(bytes) = stdin {
-        let mut input = tempfile::tempfile_in(private)?;
-        input.write_all(bytes)?;
-        input.rewind()?;
-        command.stdin(input);
-    } else {
-        // An empty pipe supplies EOF even in namespaces without /dev/null.
-        command.stdin(Stdio::piped());
-    }
+    crate::process_capture::prepare_stdin(&mut command, stdin, Some(private))?;
     let private = private.canonicalize()?;
     let mut observations = query_observations(&command, &private, excluded, mode)?;
     #[cfg(feature = "mapping")]

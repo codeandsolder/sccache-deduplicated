@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use super::canonical_paths::{CanonicalRustPaths, physical_operand};
-use super::rust_query::RustQuery;
+use super::compiler_query::{CompilerQuery, Reuse};
 use crate::errors::{Context, Result};
 use crate::mock_command::CommandCreatorSync;
 
@@ -47,7 +47,7 @@ fn search_path_spec(
 
 pub(super) struct TargetQuery<'a, T> {
     pub creator: &'a T,
-    pub query: RustQuery<'a>,
+    pub query: CompilerQuery<'a>,
     pub target: &'a str,
     pub sysroot: Option<&'a Path>,
     pub crate_name: &'a str,
@@ -65,7 +65,7 @@ impl<T: CommandCreatorSync> TargetQuery<'_, T> {
         }
         let output = self
             .query
-            .run(self.creator.clone(), arguments, None, false)
+            .run_checked(self.creator, arguments, None, Reuse::Verified)
             .await?;
         String::from_utf8(output.stdout).context("invalid rustc target discovery output")
     }
@@ -213,7 +213,7 @@ mod tests {
         let discover = || {
             TargetQuery {
                 creator: &creator,
-                query: RustQuery {
+                query: CompilerQuery {
                     executable: Path::new("rustc"),
                     cwd: temp.path(),
                     environment: &[],
