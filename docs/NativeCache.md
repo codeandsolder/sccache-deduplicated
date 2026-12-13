@@ -1412,8 +1412,20 @@ installation changes. Catalog format v3 rejects older attestations because
 their digest acquisition could have crossed the maturity boundary. Missing, stale, changed and uncovered files use ordinary content
 hashing. Treat the catalog as trusted local installation metadata and store
 it in root-owned, non-writable directories for shared mode. The command
-publishes it atomically. The compiler still discovers exact
-libraries, executable paths, symlinks, target files and host dependencies.
+publishes it atomically. The compiler still selects exact libraries, executable paths, symlinks,
+target files and host dependencies. Rust installation inventory memos reuse
+the verified common host library tree and independently selected cross-target
+trees across actions in the same authenticated namespace. They validate
+directory membership, symlinks, negative selection lookups and mature local
+file versions before reuse, avoiding repeated file enumeration, hashing
+and descriptor transport on a hit. The ordinary bounded inline memo handles
+small inventories; larger observations use the same scoped CAS-backed
+artifact transport as compiler preprocessing proofs. Eviction invalidates
+the memo, not the action. Common, target-specific and invocation-specific
+trees retain independent CAS identities through execution-root composition.
+Runtime loader selection and explicitly
+declared inputs remain invocation-specific. A read-only bind or a matching
+installation catalog does not establish immutable installation provenance.
 No action identity or sandbox tree identity changes solely because a catalog
 is present. Preseeding the scheduler with original package bytes lets the
 same content-addressed tree negotiation avoid uploads of already-known
@@ -2311,3 +2323,51 @@ The platform string must match the managed native configuration. No fallback
 daemon or local execution is attempted. Input snapshot preparation is part of
 the observed request, including failures before worker admission; it uses the
 ordinary preparation cancellation path and mapped input capture timing.
+
+### Live managed installation generations
+
+A read-only bind of an ordinary Rustup directory does not prove that the
+underlying files cannot be modified elsewhere. A unified node can instead
+expose an administrator-selected installation recipe directly from the
+worker's CAS:
+
+```toml
+[[dist.native_installation_mounts]]
+root = "/opt/sccache/toolchains/example"
+recipe = "/etc/sccache/installations/example.recipe"
+```
+
+The mountpoint must already exist, be empty, canonical, and have root-owned
+non-group/world-writable ancestors. The recipe is root-owned and contains
+normalized public component metadata. Import its exact component trees into
+the **local worker store** before starting the node (for example via
+`native-import-rust` while that store is offline). A remotely provisioned
+recipe alone does not ensure the local node owns every tree. Startup fails
+if a configured generation cannot be leased or mounted. The node retains
+the constituent CAS leases for the lifetime of the read-only FUSE mount;
+use a root with an explicit release identity rather than changing the
+contents behind a running mount. The installation must be visible to the
+compiler's mount namespace. Select its compiler by that root, e.g. in a managed container:
+
+```sh
+sccache-runtime --host-toolchain --bind /opt/sccache/toolchains/example -- \
+  native-rust --toolchain-root /opt/sccache/toolchains/example build --locked
+```
+
+The underlying FUSE mount is intrinsically read-only even through a bind.
+
+The compiler obtains a proof only by transferring the actual root
+descriptor over the authenticated local memo channel. An unrelated FUSE
+root, an ordinary directory, or a root obscured by a nested mount is not
+admitted as this immutable generation. The supervisor precomputes the
+canonical ordinary-file projections of each selectable library component
+once for the mount's lifetime. Sealed manifests supply their exact CAS tree
+identities; the caller selects only the required host, cross-target and
+extension layers, and imports their metadata without reconstructing a
+mapped file inventory. Literal compiler roots relocate those same metadata
+projections. Link-sensitive entries preserve actual caller inode
+provenance and symlink/external target resolution. CAS blob and projected
+tree access is restricted to the admitted generation on the same connection.
+Explicit operands and runtime loader dependencies are discovered for the
+actual invocation. Custom and mutable installations use versioned inventory
+witnesses rather than this proof.

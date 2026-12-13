@@ -562,10 +562,11 @@ pub fn prepare_managed_submission(
     let client = NativeClient::configured_compiler(config)
         .context("node requires native compiler client")?;
     let client = client.with_node(peer, local_content)?;
-    let memo_broker = Arc::new(shared::digests::Broker::new(
+    let memo_broker = Arc::new(shared::digests::Broker::managed(
         config.dist.native_installation_catalogs.clone(),
-        Some(observation_store),
-    ));
+        observation_store,
+        &config.dist.native_installation_mounts,
+    )?);
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -596,8 +597,8 @@ pub fn start_server(
     report_startup_error(
         (|| {
             anyhow::ensure!(
-                config.dist.native.is_none(),
-                "native submission requires a unified node (--peer node)"
+                config.dist.native.is_none() && config.dist.native_installation_mounts.is_empty(),
+                "native submission and managed installations require a unified node (--peer node)"
             );
             info!("start_server: {addr}");
             crate::config::configure_cas_codec(config.dist.cas_codec.as_deref())?;

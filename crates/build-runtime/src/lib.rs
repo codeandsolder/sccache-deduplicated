@@ -280,7 +280,7 @@ pub use execution::{
 };
 
 #[cfg(all(target_os = "linux", feature = "store"))]
-pub use store::{MountedTree, ResidentInputs, mountinfo_path};
+pub use store::{InstallationMount, MountedTree, ResidentInputs, mountinfo_path};
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
@@ -297,9 +297,10 @@ mod source;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use mapped::{
     DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, FileDigestEvidence,
-    InstallationCatalog, InstallationReport, InvocationDigests, MappedMetadata, MappedTree,
-    OpenedBlob, PinnedInput, PreparedScriptResult, PreparedTree, ReferenceBlobProvider,
-    ReferenceReplacement, ReferenceResolver, SourceDigestCache, hash_descriptor,
+    InstallationCatalog, InstallationReport, InstalledTreeRecord, InvocationDigests,
+    MappedMetadata, MappedTree, OpenedBlob, PinnedInput, PreparedScriptResult, PreparedTree,
+    ReferenceBlobProvider, ReferenceReplacement, ReferenceResolver, SourceDigestCache,
+    hash_descriptor,
 };
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]

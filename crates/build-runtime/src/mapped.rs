@@ -18,6 +18,7 @@ use crate::source::{metadata, unchanged};
 mod digest_cache;
 mod discovery;
 mod installation;
+mod installed_tree;
 mod projection;
 mod script_result;
 use crate::{
@@ -30,6 +31,7 @@ pub use digest_cache::{
     InvocationDigests, SourceDigestCache, hash_descriptor,
 };
 pub use installation::{InstallationCatalog, InstallationReport};
+pub use installed_tree::InstalledTreeRecord;
 pub use projection::ReferenceReplacement;
 pub use script_result::PreparedScriptResult;
 
@@ -58,6 +60,7 @@ enum Source {
         blob: BlobRef,
         metadata: TreeMetadata,
         provider: ReferenceBlobProvider,
+        version: Option<FileVersion>,
     },
     Symlink {
         target: Vec<u8>,
@@ -212,12 +215,29 @@ impl MappedTree {
         metadata: TreeMetadata,
         provider: ReferenceBlobProvider,
     ) -> Result<()> {
+        self.add_reference_with_version(destination, blob, metadata, provider, None)
+    }
+
+    /// A reference may carry observed caller hardlink provenance. Content
+    /// identity alone never establishes an inode alias.
+    ///
+    /// # Errors
+    /// Returns an error for conflicting logical entries.
+    pub fn add_reference_with_version(
+        &mut self,
+        destination: TreePath,
+        blob: BlobRef,
+        metadata: TreeMetadata,
+        provider: ReferenceBlobProvider,
+        version: Option<FileVersion>,
+    ) -> Result<()> {
         self.insert(
             destination,
             Source::Reference {
                 blob,
                 metadata,
                 provider,
+                version,
             },
         )
     }
@@ -381,7 +401,11 @@ impl MappedTree {
                     blob,
                     metadata,
                     provider,
+                    version,
                 } => {
+                    if let Some(version) = version {
+                        hardlink_sources.insert(path.clone(), version);
+                    }
                     sources.add_reference(blob, provider)?;
                     TreeEntry::File { blob, metadata }
                 }

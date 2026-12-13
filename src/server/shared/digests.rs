@@ -11,7 +11,7 @@ use crate::build_runtime::{
     BlobRef, ContentId, DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, FileVersion,
     MAX_DESCRIPTOR_BATCH, SourceDigestCache,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -28,7 +28,7 @@ use std::{
 /// A catalog generation is identified by the actual open regular file, not
 /// just its pathname or modification time.
 #[derive(PartialEq, Eq)]
-struct CatalogVersion {
+pub(super) struct CatalogVersion {
     path: PathBuf,
     inode: FileVersion,
 }
@@ -109,7 +109,7 @@ impl Catalogs {
     }
 }
 
-fn open_trusted_catalog(path: &Path) -> Result<(CatalogVersion, File)> {
+pub(super) fn open_trusted_catalog(path: &Path) -> Result<(CatalogVersion, File)> {
     let canonical = path.canonicalize()?;
     for ancestor in canonical.ancestors().skip(1) {
         let metadata = fs::metadata(ancestor)?;
@@ -196,6 +196,20 @@ impl Broker {
         }
     }
 
+    #[cfg(feature = "dist-server")]
+    pub(in crate::server) fn managed(
+        catalogs: Vec<PathBuf>,
+        store: crate::build_runtime::NativeStore,
+        mounts: &[crate::config::InstallationMountConfig],
+    ) -> Result<Self> {
+        let installations = super::installations::Installations::load(&store, mounts)?;
+        Ok(Self {
+            memo: DescriptorMemo::default(),
+            catalogs: Catalogs::new(catalogs),
+            probes: Arc::new(ProbeStore::with_store(Some(store)).with_installations(installations)),
+        })
+    }
+
     #[cfg(all(
         feature = "dist-server",
         target_env = "gnu",
@@ -227,9 +241,23 @@ fn send_descriptors(stream: &UnixStream, files: &[&File]) -> Result<()> {
 #[derive(serde::Serialize, serde::Deserialize)]
 enum ProbeRequest {
     Begin([u8; 32]),
-    Complete { ticket: u64, update: Update },
+    Complete {
+        ticket: u64,
+        update: Update,
+    },
     BeginArtifact([u8; 32]),
-    PublishArtifact { ticket: u64 },
+    PublishArtifact {
+        ticket: u64,
+    },
+    InstallationRoot,
+    InstallationBlob {
+        generation: super::installations::Generation,
+        blob: BlobRef,
+    },
+    InstallationLibraries {
+        generation: super::installations::Generation,
+        trees: Vec<crate::build_runtime::TreeId>,
+    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -320,10 +348,26 @@ pub(super) fn serve(
     let mut pending = BTreeMap::new();
     let mut artifacts: BTreeMap<u64, ProbeLease<'_>> = BTreeMap::new();
     let mut next_ticket = 0_u64;
+    let mut installations = std::collections::BTreeSet::new();
     while let Some(request) = receive_request(&mut stream)? {
         match request {
             MemoRequest::Descriptors(files) => {
                 serve_descriptors(&mut stream, scope, memo, &mut catalogs, files, &mut stats)?;
+            }
+            MemoRequest::Probe(ProbeRequest::InstallationRoot) => {
+                offer_installation(&mut stream, probes, &mut installations)?;
+            }
+            MemoRequest::Probe(ProbeRequest::InstallationBlob { generation, blob }) => {
+                send_installation_blob(&mut stream, probes, &installations, generation, blob)?;
+            }
+            MemoRequest::Probe(ProbeRequest::InstallationLibraries { generation, trees }) => {
+                send_installation_libraries(
+                    &mut stream,
+                    probes,
+                    &installations,
+                    generation,
+                    &trees,
+                )?;
             }
             MemoRequest::Probe(ProbeRequest::Begin(key)) => {
                 offer_probe(
@@ -386,6 +430,78 @@ pub(super) fn serve(
         stats.hits, stats.bytes, stats.attested_hits, stats.attested_bytes
     );
     Ok(())
+}
+
+fn offer_installation(
+    stream: &mut UnixStream,
+    probes: &ProbeStore,
+    admitted: &mut std::collections::BTreeSet<super::installations::Generation>,
+) -> Result<()> {
+    let root = receive_artifact_file(stream)?;
+    let generation = super::installations::identity(&root)?;
+    if let Some(mounted) = probes.installations.get(generation) {
+        admitted.insert(generation);
+        reply(stream, Ok(Some(generation)))?;
+        send_descriptors(stream, &[mounted.encoded()])
+    } else {
+        reply(stream, Ok(None::<super::installations::Generation>))
+    }
+}
+
+fn admitted_installation<'a>(
+    probes: &'a ProbeStore,
+    admitted: &std::collections::BTreeSet<super::installations::Generation>,
+    generation: super::installations::Generation,
+) -> Result<&'a super::installations::Mounted> {
+    ensure!(
+        admitted.contains(&generation),
+        "installation generation not admitted on this connection"
+    );
+    probes
+        .installations
+        .get(generation)
+        .map(Arc::as_ref)
+        .context("installation generation expired")
+}
+
+fn send_installation_blob(
+    stream: &mut UnixStream,
+    probes: &ProbeStore,
+    admitted: &std::collections::BTreeSet<super::installations::Generation>,
+    generation: super::installations::Generation,
+    blob: BlobRef,
+) -> Result<()> {
+    match admitted_installation(probes, admitted, generation).and_then(|mount| mount.open(blob)) {
+        Ok((file, encoding)) => {
+            reply(stream, Ok(encoding as u8))?;
+            send_descriptors(stream, &[&file])
+        }
+        Err(error) => reply::<u8>(stream, Err(error)),
+    }
+}
+
+fn send_installation_libraries(
+    stream: &mut UnixStream,
+    probes: &ProbeStore,
+    admitted: &std::collections::BTreeSet<super::installations::Generation>,
+    generation: super::installations::Generation,
+    trees: &[crate::build_runtime::TreeId],
+) -> Result<()> {
+    let result = (|| {
+        let mount = admitted_installation(probes, admitted, generation)?;
+        ensure!(
+            !trees.is_empty() && trees.len() <= MAX_DESCRIPTOR_BATCH,
+            "invalid installation library batch"
+        );
+        mount.library_files(trees)
+    })();
+    match result {
+        Ok(files) => {
+            reply(stream, Ok(()))?;
+            send_descriptors(stream, &files)
+        }
+        Err(error) => reply::<()>(stream, Err(error)),
+    }
 }
 
 fn offer_probe<'a>(
@@ -621,6 +737,90 @@ impl MemoTransport {
         Self {
             stream: Arc::new(Mutex::new(Some(stream))),
         }
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn installation(&self, root: &File) -> Result<Option<super::installations::Proof>> {
+        use super::installations::{Generation, Manifest, Proof};
+        use crate::build_runtime::{BlobEncoding, BlobReader, ReferenceBlobProvider};
+        let result = self
+            .exchange(&ProbeRequest::InstallationRoot, |stream| {
+                send_descriptors(stream, &[root])?;
+                let generation: Reply<Option<Generation>> = read_sync_frame(stream)?;
+                let Some(generation) = generation.map_err(anyhow::Error::msg)? else {
+                    return Ok(None);
+                };
+                ensure!(
+                    generation == super::installations::identity(root)?,
+                    "installation root changed"
+                );
+                let file = receive_artifact_file(stream)?;
+                let manifest: Manifest = probe_artifact::decode_sealed(&file)?;
+                Ok(Some((generation, manifest)))
+            })?
+            .flatten();
+        Ok(result.map(|(generation, manifest)| {
+            let transport = self.clone();
+            let libraries = self.clone();
+            Proof {
+                manifest,
+                libraries: Arc::new(move |trees| {
+                    let mut manifests = Vec::with_capacity(trees.len());
+                    for batch in trees.chunks(MAX_DESCRIPTOR_BATCH) {
+                        let decoded = libraries
+                            .exchange(
+                                &ProbeRequest::InstallationLibraries {
+                                    generation,
+                                    trees: batch.to_vec(),
+                                },
+                                |stream| {
+                                    let response: Reply<()> = read_sync_frame(stream)?;
+                                    response.map_err(anyhow::Error::msg)?;
+                                    let mut marker = [0];
+                                    let (bytes, files) = descriptor_wire::receive(
+                                        &*stream,
+                                        &mut marker,
+                                        Mode::Blocking,
+                                    )?;
+                                    ensure!(
+                                        bytes == 1
+                                            && usize::from(marker[0]) == batch.len()
+                                            && files.len() == batch.len(),
+                                        "invalid installation library descriptor batch"
+                                    );
+                                    files
+                                        .iter()
+                                        .map(probe_artifact::decode_sealed)
+                                        .collect::<Result<Vec<crate::build_runtime::TreeManifest>>>(
+                                        )
+                                },
+                            )?
+                            .context("installation library lease connection unavailable")?;
+                        manifests.extend(decoded);
+                    }
+                    Ok(manifests)
+                }),
+                provider: ReferenceBlobProvider::new(move |blob| {
+                    let (file, encoding) = transport
+                        .exchange(
+                            &ProbeRequest::InstallationBlob { generation, blob },
+                            |stream| {
+                                let encoding: Reply<u8> = read_sync_frame(stream)?;
+                                let encoding =
+                                    BlobEncoding::try_from(encoding.map_err(anyhow::Error::msg)?)?;
+                                Ok((receive_artifact_file(stream)?, encoding))
+                            },
+                        )?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("installation lease connection unavailable")
+                        })?;
+                    Ok(Box::new(BlobReader::open(file, encoding)?))
+                }),
+            }
+        }))
     }
 
     /// Reuse the private executor's exact descriptor protocol on a separate
@@ -891,7 +1091,6 @@ pub fn test_transport(
 mod tests {
     use super::*;
     use crate::build_runtime::hash_descriptor;
-    use anyhow::Context as _;
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, sendmsg};
     use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
 

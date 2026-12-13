@@ -66,6 +66,13 @@ use input_roles::{
     RustInputRoles, extern_bindings, extern_operands, hash_rust_extern_bindings,
     split_link_coordinate_identity,
 };
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod installed;
 mod outputs;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod workspace;
@@ -6707,16 +6714,6 @@ impl RustRuntimeSearch {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
         let rustc = sysroot.join(BINS_DIR).join("rustc");
-        if canonical
-            && let Some(alias) =
-                super::canonical_paths::verified_toolchain_alias(&self.executable, sysroot)
-        {
-            // rustup can return an executable through a campaign-local
-            // toolchain symlink while --print=sysroot returns the real root.
-            // The canonical invocation uses /rust/bin, so the outer alias is
-            // not an execution dependency. Keep internal symlink topology.
-            builder.add_root_mapping(alias, "/rust".into());
-        }
         let cargo = (is_clippy_driver(&self.executable)
             && self.environment.iter().any(|(name, _)| name == "CARGO"))
         .then(|| rust_dist_cargo_executable(sysroot))
@@ -6762,24 +6759,6 @@ impl RustRuntimeSearch {
     }
 }
 
-// Rustup's installation transaction ledger records all installed components.
-// The ordinary compiler does not consult it. These files are not standard
-// library content, codegen inputs, or executable dependencies. If source code
-// explicitly reads one, input discovery packages that file separately.
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn rustup_installation_ledger(name: &std::ffi::OsStr) -> bool {
-    name.starts_with("manifest-")
-        || matches!(
-            name.to_str(),
-            Some(
-                "components"
-                    | "rust-installer-version"
-                    | "multirust-config.toml"
-                    | "multirust-channel-manifest.toml"
-            )
-        )
-}
-
 // Keep the runtime and unknown rustlib extensions. Only remove directories
 // explicitly identified as standard libraries for other installed targets.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -6788,34 +6767,41 @@ fn rustlib_entries_for_target(
     host: &str,
     target: &str,
     virtual_source_locations: bool,
-) -> Result<Vec<PathBuf>> {
+    mut observe: impl FnMut(&Path),
+) -> Result<(Vec<PathBuf>, BTreeSet<String>)> {
+    observe(rustlib);
     let mut selected = Vec::new();
+    let mut other_targets = BTreeSet::new();
     for entry in fs::read_dir(rustlib)? {
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_str();
 
-        if rustup_installation_ledger(&name)
-            || matches!(name_str, Some("src" | "etc"))
+        if pkg::rustlib_ignored_entry(&name)
             || (virtual_source_locations && name_str == Some("rustc-src"))
         {
             continue;
         }
 
-        let is_other_target = name_str.is_some_and(|name| {
-            name != host
-                && name != target
-                && path.is_dir()
-                && rustlib.join(format!("manifest-rust-std-{name}")).is_file()
-        });
-        if is_other_target {
-            continue;
+        observe(&path);
+        if let Some(name) = name_str
+            && name != host
+            && name != target
+            && path.is_dir()
+            && {
+                let manifest = rustlib.join(format!("manifest-rust-std-{name}"));
+                observe(&manifest);
+                manifest.is_file()
+            }
+        {
+            other_targets.insert(name.to_owned());
+        } else {
+            selected.push(path);
         }
-        selected.push(path);
     }
     selected.sort();
-    Ok(selected)
+    Ok((selected, other_targets))
 }
 
 #[cfg(all(test, feature = "dist-client", target_os = "linux"))]
@@ -6882,7 +6868,7 @@ fn test_rustlib_entries_keep_host_requested_target_and_unknown_extensions() -> R
         )?;
     }
     fs::write(rustlib.join("components"), b"rustc")?;
-    let selected = rustlib_entries_for_target(rustlib, host, target, false)?;
+    let (selected, _) = rustlib_entries_for_target(rustlib, host, target, false, |_| {})?;
     let names: HashSet<_> = selected
         .iter()
         .filter_map(|path| path.file_name().and_then(std::ffi::OsStr::to_str))
@@ -7069,93 +7055,175 @@ impl RustToolchainPackager {
         scope: RustToolchainScope,
         source_driver: Option<&Path>,
     ) -> Result<pkg::ToolchainPackageBuilder> {
-        info!(
-            "Packaging Rust compiler for sysroot {}",
-            self.sysroot.display()
-        );
-        let Self {
-            runtime,
-            sysroot,
-            declared_inputs,
-            virtual_source_locations,
-            canonical,
-            host,
-            target,
-            dlltool_files,
-        } = self;
+        let alias = self.installation_alias();
+        let mut builder = self.runtime_builder(scope, source_driver, alias.as_deref(), None)?;
+        self.add_libraries(scope, &self.target, &mut builder, |_, _| {})?;
+        Ok(builder)
+    }
 
-        let mut package_builder = pkg::ToolchainPackageBuilder::new();
-        if canonical {
-            package_builder.add_root_mapping(sysroot.clone(), PathBuf::from("/rust"));
+    fn installation_alias(&self) -> Option<PathBuf> {
+        if self.canonical {
+            super::canonical_paths::verified_toolchain_alias(
+                &self.runtime.executable,
+                &self.sysroot,
+            )
+            .filter(|alias| alias != &self.sysroot)
+        } else {
+            None
         }
-        package_builder.add_common()?;
+    }
 
-        for dependency in dlltool_files {
-            package_builder.add_file(dependency)?;
+    fn base_builder(&self, alias: Option<&Path>) -> pkg::ToolchainPackageBuilder {
+        let mut builder = pkg::ToolchainPackageBuilder::new();
+        if self.canonical {
+            builder.add_root_mapping(self.sysroot.clone(), PathBuf::from("/rust"));
+            // Both independently prepared layers must suppress the same
+            // verified installation alias and preserve internal symlinks.
+            if let Some(alias) = alias {
+                builder.add_root_mapping(alias.to_owned(), PathBuf::from("/rust"));
+            }
         }
+        builder
+    }
 
-        let bins_path = sysroot.join(BINS_DIR);
-        runtime.prepare(
-            &mut package_builder,
-            &sysroot,
-            canonical,
+    fn runtime_builder(
+        &self,
+        scope: RustToolchainScope,
+        source_driver: Option<&Path>,
+        alias: Option<&Path>,
+        installed: Option<(&[crate::build_runtime::PreparedTree], &pkg::InstalledFiles)>,
+    ) -> Result<pkg::ToolchainPackageBuilder> {
+        let mut builder = self.base_builder(alias);
+        builder.add_common()?;
+        for dependency in &self.dlltool_files {
+            builder.add_file(dependency.clone())?;
+        }
+        self.runtime.prepare(
+            &mut builder,
+            &self.sysroot,
+            self.canonical,
             scope == RustToolchainScope::Opaque,
             source_driver,
         )?;
         if scope == RustToolchainScope::Opaque {
             for executable in [
-                rust_dist_cargo_executable(&sysroot),
-                Some(bins_path.join("rustdoc")),
+                rust_dist_cargo_executable(&self.sysroot),
+                Some(self.sysroot.join(BINS_DIR).join("rustdoc")),
             ]
             .into_iter()
             .flatten()
             {
                 if executable.is_file() {
-                    package_builder.add_executable_and_deps(
+                    builder.add_executable_and_deps(
                         executable,
-                        &runtime.environment,
-                        &runtime.cwd,
+                        &self.runtime.environment,
+                        &self.runtime.cwd,
                     )?;
                 }
             }
         }
-        let libs_path = sysroot.join(LIBS_DIR);
+        for dependency in &self.declared_inputs {
+            if dependency.is_dir() {
+                builder.add_dir_contents(dependency)?;
+            } else {
+                builder.add_file(dependency.clone())?;
+            }
+        }
+        if let Some((tree, installed)) = installed {
+            builder.reuse_installed_files(tree, installed)?;
+        }
+        Ok(builder)
+    }
+
+    // Only the installed library selection is reusable independently of the
+    // invocation. Loader, opaque executable and supplemental input selection
+    // still follow the actual caller environment and declared operands.
+    fn add_libraries(
+        &self,
+        scope: RustToolchainScope,
+        target: &str,
+        builder: &mut pkg::ToolchainPackageBuilder,
+        mut observe: impl FnMut(&Path, pkg::InventoryObservation),
+    ) -> Result<BTreeSet<String>> {
+        let libs_path = self.sysroot.join(LIBS_DIR);
         let rustlib = libs_path.join("rustlib");
+        let mut other_targets = BTreeSet::new();
+        observe(&libs_path, pkg::InventoryObservation::Directory);
         for entry in fs::read_dir(&libs_path)? {
             let path = entry?.path();
-            // The selection depends on the requested target and positively
-            // identified standard-library components, not on whether the
-            // installation happens to include host std.
+            observe(&path, pkg::InventoryObservation::Lookup);
             let entries = if path == rustlib && path.is_dir() {
-                // Compiler source trees are not runtime libraries when the
-                // compiler retains virtual locations. Opaque extensions may
-                // still inspect the installation; preserve their inventory.
-                rustlib_entries_for_target(
+                observe(&rustlib, pkg::InventoryObservation::Directory);
+                let (entries, excluded) = rustlib_entries_for_target(
                     &rustlib,
-                    &host,
-                    &target,
-                    virtual_source_locations && scope == RustToolchainScope::Compiler,
-                )?
+                    &self.host,
+                    target,
+                    self.virtual_source_locations && scope == RustToolchainScope::Compiler,
+                    |path| observe(path, pkg::InventoryObservation::Lookup),
+                )?;
+                other_targets = excluded;
+                entries
             } else {
                 vec![path]
             };
             for path in entries {
                 if path.is_dir() {
-                    package_builder.add_dir_contents(&path)?;
+                    builder.add_dir_contents_observed(&path, &mut observe)?;
                 } else if path.is_file() {
-                    package_builder.add_file(path)?;
+                    builder.add_file(path)?;
                 }
             }
         }
+        Ok(other_targets)
+    }
 
-        for dependency in declared_inputs {
-            if dependency.is_dir() {
-                package_builder.add_dir_contents(&dependency)?;
-            } else {
-                package_builder.add_file(dependency)?;
+    pub(super) fn prepare_package(
+        self,
+        scope: RustToolchainScope,
+        source_driver: Option<&Path>,
+        native: Option<&super::native::NativePreparation>,
+    ) -> Result<(
+        pkg::NativeToolchain,
+        Vec<crate::build_runtime::PreparedTree>,
+    )> {
+        #[cfg(target_env = "gnu")]
+        if let Some(native) = native {
+            let alias = self.installation_alias();
+            if let Some(root) = self.verified_installation(native)? {
+                let installed =
+                    self.managed_libraries(scope, alias.as_deref(), &root, |mapping| {
+                        native.prepare_toolchain_mapping(mapping)
+                    })?;
+                let runtime = self
+                    .runtime_builder(scope, source_driver, alias.as_deref(), None)?
+                    .into_native_toolchain_with(|file, mapping, destination| {
+                        root.add_reference(file, mapping, destination)
+                    })?;
+                root.validate()?;
+                anyhow::ensure!(
+                    self.sysroot.canonicalize()? == root.path(),
+                    "installation root alias changed during preparation"
+                );
+                return Ok((runtime, installed));
             }
+            let (installed, files) = self.installed_libraries(scope, alias.as_deref(), native)?;
+            let runtime = self
+                .runtime_builder(
+                    scope,
+                    source_driver,
+                    alias.as_deref(),
+                    Some((&installed, &files)),
+                )?
+                .into_native_toolchain()?;
+            return Ok((runtime, installed));
         }
-        Ok(package_builder)
+        #[cfg(not(target_env = "gnu"))]
+        let _ = native;
+        Ok((
+            self.package_builder(scope, source_driver)?
+                .into_native_toolchain()?,
+            Vec::new(),
+        ))
     }
 }
 

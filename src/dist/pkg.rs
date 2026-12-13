@@ -26,8 +26,39 @@ use crate::errors::{Context, Result, bail};
 ))]
 pub use self::toolchain_imp::ToolchainPackageBuilder;
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod installed;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) use installed::{InstalledFiles, InventoryObservation, InventoryWitness};
+
 mod inputs;
 pub(crate) use inputs::{CompilerInputs, InputRole};
+
+// Rustup's installation transaction ledger records all installed components.
+// The ordinary compiler does not consult it. These files are not standard
+// library content, codegen inputs, or executable dependencies. If source code
+// explicitly reads one, input discovery packages that file separately.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(crate) fn rustlib_ignored_entry(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"manifest-")
+        || matches!(
+            name.to_str(),
+            Some(
+                "src"
+                    | "etc"
+                    | "components"
+                    | "rust-installer-version"
+                    | "multirust-config.toml"
+                    | "multirust-channel-manifest.toml"
+            )
+        )
+}
 
 /// Native package and the execution search environment selected by its
 /// discovery. No caller path list is used as the compiler's runtime contract.
@@ -280,12 +311,23 @@ mod toolchain_imp {
         ///
         /// # Errors
         /// Returns an error if the mapped inventory cannot be constructed.
-        pub fn into_native_toolchain(mut self) -> Result<super::NativeToolchain> {
+        pub fn into_native_toolchain(self) -> Result<super::NativeToolchain> {
+            self.into_native_toolchain_with(|_, _, _| Ok(false))
+        }
+
+        pub(crate) fn into_native_toolchain_with(
+            mut self,
+            reference: impl FnMut(
+                &Path,
+                &mut crate::build_runtime::MappedTree,
+                crate::build_runtime::TreePath,
+            ) -> Result<bool>,
+        ) -> Result<super::NativeToolchain> {
             let search = self.native_search.take();
             let coordinates = self.roots.runtime_layout()?;
             let runtime_bootstrap = std::mem::take(&mut self.runtime_bootstrap);
             Ok(super::NativeToolchain {
-                mapping: self.into_native_mapping()?,
+                mapping: self.into_native_mapping_with(reference)?,
                 search,
                 coordinates,
                 runtime_bootstrap,
@@ -362,12 +404,21 @@ mod toolchain_imp {
         ///
         /// Returns an error if directory traversal, metadata lookup, or file insertion fails.
         pub fn add_dir_contents(&mut self, dir_path: &Path) -> Result<()> {
+            self.add_dir_contents_observed(dir_path, |_, _| {})
+        }
+
+        pub(crate) fn add_dir_contents_observed(
+            &mut self,
+            dir_path: &Path,
+            mut observe: impl FnMut(&Path, super::InventoryObservation),
+        ) -> Result<()> {
             // Although by not following symlinks we could break a custom
             // constructed toolchain with links everywhere, this is just a
             // best-effort auto packaging
             for entry in WalkDir::new(dir_path).follow_links(false) {
                 let entry = entry?;
                 let file_type = entry.file_type();
+                observe(entry.path(), file_type.into());
                 if file_type.is_dir() {
                     continue;
                 }
@@ -383,6 +434,80 @@ mod toolchain_imp {
                 trace!("walkdir add_file {}", entry.path().display());
                 // It's either a file, or a symlink pointing to a file
                 self.add_file(entry.path().to_owned())?;
+            }
+            Ok(())
+        }
+
+        /// Record actual physical resolution, including intermediate aliases
+        /// that need not occur as entries in the selected directory walk.
+        pub(crate) fn witness_inventory(&self, witness: &mut super::InventoryWitness) {
+            for node in &self.physical.nodes {
+                witness.ancestor(node);
+            }
+            for link in self.physical.links.keys() {
+                witness.observe(link);
+            }
+        }
+
+        /// Record exactly which spellings and logical file placements this
+        /// installation inventory supplies. A later selection may still add
+        /// other aliases or files outside this closure.
+        pub(crate) fn installed_files(&self) -> super::InstalledFiles {
+            use std::os::unix::ffi::OsStrExt;
+            let mut destinations = BTreeMap::new();
+            for (destination, file) in &self.file_set {
+                destinations.insert(
+                    destination.as_os_str().as_bytes().to_vec(),
+                    file.source.resolved.as_os_str().as_bytes().to_vec(),
+                );
+            }
+            super::InstalledFiles { destinations }
+        }
+
+        /// Reuse the exact installed file, not just another file with equal
+        /// bytes. Keep any freshly discovered loader aliases and topology.
+        pub(crate) fn reuse_installed_files(
+            &mut self,
+            trees: &[crate::build_runtime::PreparedTree],
+            installed: &super::InstalledFiles,
+        ) -> Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+            let mut reused = Vec::new();
+            for (destination, file) in &self.file_set {
+                if let Some(expected) = installed
+                    .destinations
+                    .get(destination.as_os_str().as_bytes())
+                {
+                    anyhow::ensure!(
+                        file.source.resolved.as_os_str().as_bytes() == expected,
+                        "conflicting installed toolchain file source"
+                    );
+                    anyhow::ensure!(
+                        file.generated.is_none(),
+                        "generated toolchain file overlaps installed inventory"
+                    );
+                    file.source.validate()?;
+                    anyhow::ensure!(
+                        relative_tree_path(self.roots.map(&file.source.resolved).into_owned())
+                            == *destination,
+                        "toolchain root mapping changed after discovery"
+                    );
+                    // Fresh runtime discovery may have raced a toolchain
+                    // change. Only remove the duplicate capture when it is
+                    // still the admitted mature inode, not just the same path.
+                    let path = crate::build_runtime::TreePath::new(
+                        destination.as_os_str().as_bytes().to_vec(),
+                    )?;
+                    if trees
+                        .iter()
+                        .any(|tree| tree.has_current_local_file(&path, &file.source.resolved))
+                    {
+                        reused.push(destination.clone());
+                    }
+                }
+            }
+            for path in reused {
+                self.file_set.remove(&path);
             }
             Ok(())
         }
@@ -410,6 +535,27 @@ mod toolchain_imp {
         /// # Errors
         /// Returns an error for conflicting paths or a source that cannot be resolved.
         pub fn into_native_mapping(self) -> Result<crate::build_runtime::MappedTree> {
+            self.into_native_mapping_with(|_, _, _| Ok(false))
+        }
+
+        pub(crate) fn native_path(&self, path: &Path) -> Result<crate::build_runtime::TreePath> {
+            use std::os::unix::ffi::OsStrExt;
+            crate::build_runtime::TreePath::new(
+                relative_tree_path(self.roots.map(path).into_owned())
+                    .as_os_str()
+                    .as_bytes()
+                    .to_vec(),
+            )
+        }
+
+        pub(crate) fn into_native_mapping_with(
+            self,
+            mut reference: impl FnMut(
+                &Path,
+                &mut crate::build_runtime::MappedTree,
+                crate::build_runtime::TreePath,
+            ) -> Result<bool>,
+        ) -> Result<crate::build_runtime::MappedTree> {
             use crate::build_runtime::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
             use std::os::unix::ffi::OsStrExt;
 
@@ -448,7 +594,7 @@ mod toolchain_imp {
                     use std::os::unix::fs::MetadataExt;
                     let metadata = fs::metadata(&file.source.resolved)?;
                     mapping.add_bytes(path, bytes, TreeMetadata::compiler_file(metadata.mode()))?;
-                } else {
+                } else if !reference(&file.source.resolved, &mut mapping, path.clone())? {
                     mapping.add_file(
                         path,
                         file.source.resolved,

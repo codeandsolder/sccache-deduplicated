@@ -204,8 +204,16 @@ impl NativePreparation {
         self.observed.restore_tree_evidence(evidence)
     }
 
-    fn prepare_toolchain_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
+    pub(super) fn prepare_toolchain_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
         mapping.prepare_with_cache(&self.client.toolchain_digests, Some(&self.observed))
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn installed_tree_memo(&self) -> Arc<super::probe_memo::ProbeMemo> {
+        self.client.compiler_probes()
     }
 
     pub(super) fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
@@ -1478,6 +1486,7 @@ fn opaque_compiler_extension(command: &CommandSpec, inputs: &TreeManifest) -> bo
 
 struct PreparedToolchain {
     tree: PreparedTree,
+    installed: Vec<PreparedTree>,
     runtime_bootstrap: BTreeSet<PathBuf>,
     additional_identity: Option<ContentId>,
     coordinates: dist::PathLayout,
@@ -1501,7 +1510,8 @@ fn prepare_toolchain(
         additional_code,
         source_driver,
         verified_tree,
-    } = packager.discover(opaque, command)?;
+        installed,
+    } = packager.discover(opaque, command, native)?;
     if let Some(search) = package.search {
         if let Some(path) = search.path {
             command.environment.insert(b"PATH".to_vec(), path);
@@ -1555,27 +1565,35 @@ fn prepare_toolchain(
             package.mapping.prepare_with_cache(digests, None)?
         }
     };
+    for tree in &installed {
+        tree.validate_installation_overlap(&prepared)?;
+    }
     if let Some(verified) = verified_tree {
         ensure!(
-            prepared.id() == verified,
+            installed.is_empty() && prepared.id() == verified,
             "compiler toolchain changed after projection qualification"
         );
     }
+    let manifests = std::iter::once(&prepared)
+        .chain(&installed)
+        .map(PreparedTree::manifest)
+        .collect::<Vec<_>>();
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     if let Some(driver) = native.and_then(|native| native.selected_driver.as_ref()) {
-        driver.verify_toolchain(prepared.manifest(), command.executable.as_bytes())?;
+        driver.verify_toolchain(&manifests, command.executable.as_bytes())?;
     }
     debug!(
         "native toolchain preparation took {:.3}s",
         start.elapsed().as_secs_f64()
     );
     let additional_identity = additional_stage_identity(prepared.manifest(), &additional_code)?;
-    let source_driver = bind_source_driver(prepared.manifest(), command, source_driver)?;
+    let source_driver = bind_source_driver(&manifests, command, source_driver)?;
     Ok(PreparedToolchain {
         tree: prepared,
+        installed,
         additional_identity,
         coordinates: package.coordinates,
         runtime_bootstrap: package.runtime_bootstrap,
@@ -1584,15 +1602,15 @@ fn prepare_toolchain(
 }
 
 fn bind_source_driver(
-    manifest: &TreeManifest,
+    manifests: &[&TreeManifest],
     command: &mut CommandSpec,
     source_driver: Option<BuildPath>,
 ) -> Result<Option<crate::build_runtime::SourceDriver>> {
     source_driver
         .map(|path| -> Result<_> {
-            let entry = manifest
-                .entries
-                .get(&path.as_bytes()[1..])
+            let entry = manifests
+                .iter()
+                .find_map(|manifest| manifest.entries.get(&path.as_bytes()[1..]))
                 .context("missing packaged source driver")?;
             let TreeEntry::File { blob, .. } = entry else {
                 anyhow::bail!("source driver must be an admitted regular file");
@@ -2962,7 +2980,7 @@ impl CompilerPlan {
             (&paths, &private_roots),
             &command,
             observes_runtime,
-            toolchain.tree,
+            (toolchain.tree, toolchain.installed),
             inputs,
         )?;
         let compiler_result = prepare_compiler_identity(
@@ -3025,7 +3043,7 @@ fn prepare_execution_layout(
     outputs: (&BTreeMap<String, OutputSpec>, &BTreeSet<BuildPath>),
     command: &crate::build_runtime::CommandSpec,
     observes_runtime: bool,
-    toolchain: PreparedTree,
+    (toolchain, installed): (PreparedTree, Vec<PreparedTree>),
     inputs: PreparedTree,
 ) -> Result<(
     Vec<PreparedTree>,
@@ -3038,13 +3056,20 @@ fn prepare_execution_layout(
         runtime_dependencies::declare_temp(
             &mut layout,
             scratch,
-            &[toolchain.manifest(), inputs.manifest()],
+            &std::iter::once(&toolchain)
+                .chain(&installed)
+                .chain(std::iter::once(&inputs))
+                .map(PreparedTree::manifest)
+                .collect::<Vec<_>>(),
             paths,
         )?;
     }
     let layout = layout.prepare()?;
     let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
+    // Keep independently verified installation trees as actual CAS layers.
+    // Index 1 remains the source tree used by the link projection.
     let mut inputs = vec![toolchain, inputs, layout];
+    inputs.extend(installed);
     if !private_roots.is_empty() {
         let mut private = MappedTree::new(directories);
         for root in private_roots {

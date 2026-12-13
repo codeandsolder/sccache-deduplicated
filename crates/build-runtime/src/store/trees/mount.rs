@@ -758,6 +758,66 @@ fn copy_time(path: &Path, meta: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
+/// A live, explicitly provisioned installation generation. Keep the root
+/// descriptor and the exact constituent CAS leases for the entire mount lifetime.
+pub struct InstallationMount {
+    _session: crate::fuse_session::FuseSession,
+    root: File,
+    lease: Arc<TreeLease>,
+}
+
+impl InstallationMount {
+    /// Mount a verified tree at an existing dedicated empty directory.
+    /// The administrator is responsible for controlling the mountpoint ancestors.
+    /// Public mounts expose the normalized installation to authenticated callers;
+    /// owner-only mounts require no system-wide FUSE access configuration.
+    ///
+    /// # Errors
+    /// Invalid mountpoint, unavailable FUSE or CAS content.
+    pub fn new(lease: TreeLease, root: &Path, public: bool) -> Result<Self> {
+        ensure!(
+            root.is_absolute() && root.canonicalize()? == root,
+            "installation mountpoint must be a canonical absolute path"
+        );
+        ensure!(
+            fs::read_dir(root)?.next().is_none(),
+            "installation mountpoint is not empty"
+        );
+        let lease = Arc::new(lease);
+        let filesystem = VirtualFs::new(Arc::clone(&lease), &mut || Ok(()))?;
+        let mut config = Config::default();
+        if public {
+            config.acl = fuser::SessionACL::All;
+        }
+        config.mount_options = vec![
+            MountOption::RO,
+            MountOption::DefaultPermissions,
+            MountOption::NoDev,
+            MountOption::NoSuid,
+            MountOption::FSName("sccache-installation".into()),
+        ];
+        let session = crate::fuse_session::FuseSession::mount(filesystem, root, &config)?;
+        let root = File::open(root)?;
+        Ok(Self {
+            _session: session,
+            root,
+            lease,
+        })
+    }
+
+    /// The live filesystem root, never a pathname supplied by an executor.
+    #[must_use = "the root descriptor identifies the live installation"]
+    pub const fn root(&self) -> &File {
+        &self.root
+    }
+
+    /// Exact immutable content retained by the mounted generation.
+    #[must_use = "the lease supplies the verified installation content"]
+    pub fn lease(&self) -> &TreeLease {
+        &self.lease
+    }
+}
+
 impl TreeLease {
     /// Mount a read-only virtual tree directly over the immutable CAS.
     /// The FUSE filesystem owns this lease, preventing eviction while mounted.

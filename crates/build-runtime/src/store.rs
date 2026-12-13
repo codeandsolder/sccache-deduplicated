@@ -3808,9 +3808,9 @@ pub use packages::{
 };
 pub use packages::{PackageImport, PackagePreparation};
 mod trees;
-#[cfg(target_os = "linux")]
-pub use trees::MountedTree;
 pub use trees::{BlobAcquisition, TreeLease, TreePin};
+#[cfg(target_os = "linux")]
+pub use trees::{InstallationMount, MountedTree};
 
 #[cfg(test)]
 pub mod reservation_observation;

@@ -272,6 +272,7 @@ impl Index {
 pub struct ProbeStore {
     index: Mutex<Index>,
     store: Option<crate::build_runtime::NativeStore>,
+    pub(super) installations: super::installations::Installations,
 }
 
 impl Default for ProbeStore {
@@ -288,6 +289,22 @@ impl ProbeStore {
         }
     }
 
+    #[cfg(any(feature = "dist-server", test))]
+    pub(crate) fn with_installations(
+        mut self,
+        installations: super::installations::Installations,
+    ) -> Self {
+        self.installations = installations;
+        self
+    }
+
+    pub(crate) fn installation(
+        &self,
+        root: &std::fs::File,
+    ) -> Result<Option<super::installations::Proof>> {
+        self.installations.local(root)
+    }
+
     pub(crate) const fn artifact_store(&self) -> Option<&crate::build_runtime::NativeStore> {
         self.store.as_ref()
     }
@@ -295,6 +312,7 @@ impl ProbeStore {
     fn with_limits(entries: NonZeroUsize, bytes: usize) -> Self {
         Self {
             store: None,
+            installations: super::installations::Installations::default(),
             index: Mutex::new(Index {
                 slots: LruCache::new(entries),
                 budget: Arc::new(Budget {

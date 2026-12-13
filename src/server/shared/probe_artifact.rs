@@ -137,6 +137,27 @@ impl Read for Positional<'_> {
     }
 }
 
+/// Decode a supervisor-generated sealed manifest at an independent offset.
+pub(super) fn decode_sealed<T: serde::de::DeserializeOwned>(file: &File) -> Result<T> {
+    ensure!(
+        fcntl_get_seals(file)?.contains(SEALS),
+        "unsealed installation manifest"
+    );
+    let size = file.metadata()?.len();
+    ensure!(
+        size > 0 && size <= LIMIT,
+        "invalid installation manifest size"
+    );
+    Ok(sccache_binary_codec::encoding().decode_from(
+        Positional {
+            file,
+            offset: 0,
+            remaining: size,
+        },
+        size,
+    )?)
+}
+
 /// Verify and publish the producer's actual bytes before any reference is
 /// admitted to the scoped memo. The caller cannot select an unrelated blob.
 pub fn publish(store: &NativeStore, file: &File) -> Result<Update> {
