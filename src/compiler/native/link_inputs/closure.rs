@@ -347,11 +347,16 @@ enum ArgumentPhase {
     RawResponse,
 }
 
+struct WordRewrite<'a> {
+    path: &'a dyn Fn(&OsStr) -> OsString,
+    words: Vec<OsString>,
+}
+
 struct LinkWords<'a> {
     phase: ArgumentPhase,
     pending: VecDeque<OsString>,
     next: usize,
-    rewrite: Option<(&'a dyn Fn(&OsStr) -> OsString, Vec<OsString>)>,
+    rewrite: Option<WordRewrite<'a>>,
 }
 
 impl LinkWords<'_> {
@@ -371,7 +376,11 @@ impl LinkWords<'_> {
     }
 
     fn rewrite_path(&mut self, index: usize, prefix: usize, path: &OsStr, list: bool) {
-        let Some((rewrite, words)) = &mut self.rewrite else {
+        let Some(WordRewrite {
+            path: rewrite,
+            words,
+        }) = &mut self.rewrite
+        else {
             return;
         };
         let lowered = if list {
@@ -698,7 +707,10 @@ impl CommandInputs {
         rewrite: Option<&dyn Fn(&OsStr) -> OsString>,
         phase: ArgumentPhase,
     ) -> Result<(Self, Option<Vec<OsString>>)> {
-        let rewrite = rewrite.map(|rewrite| (rewrite, words.clone()));
+        let rewrite = rewrite.map(|path| WordRewrite {
+            path,
+            words: words.clone(),
+        });
         // BFD's get_sysroot runs on the expanded argv before getopt.
         // Only the last joined form matters, even when it is also an
         // operand of another option. The separated form is consumed
@@ -755,7 +767,7 @@ impl CommandInputs {
             "unbalanced linker state stack"
         );
         result.finish_operands(default_script);
-        Ok((result, pending.rewrite.map(|(_, words)| words)))
+        Ok((result, pending.rewrite.map(|rewrite| rewrite.words)))
     }
 
     fn parse_link_option(
@@ -1089,7 +1101,7 @@ impl LinkPaths {
         match operand {
             Operand::File(path, _) | Operand::Script(path, _) => self.observe_command(cwd, path),
             Operand::OpaqueFile(path) | Operand::SymbolsOrDirectory(path, _) => {
-                self.observe(cwd, path)
+                self.observe(cwd, path);
             }
             Operand::Library(..) | Operand::Search(_) | Operand::NoStandardLibraries => {}
             // Plugin lookup belongs to the host loader. Only an absolute

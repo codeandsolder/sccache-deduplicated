@@ -542,6 +542,68 @@ fn collision_free(
     true
 }
 
+/// A projected namespace must account for both rewritable linker operands
+/// and literal references that cannot be changed by the compiler driver.
+fn namespace_operands_match(
+    driver: &DriverPlan,
+    closure: &LinkClosure,
+    capture: &CapturedInvocation,
+    environment: &BTreeMap<OsString, OsString>,
+    root: &Path,
+    mut absolute: std::collections::BTreeSet<PathBuf>,
+    compound: bool,
+) -> Option<bool> {
+    // A caller-selected absolute command operand can move only in a
+    // compound namespace, where the driver's typed arguments are projected.
+    // A symlink spelling outside that namespace must still remain literal.
+    absolute.extend(
+        closure
+            .paths
+            .command_absolute
+            .iter()
+            .filter(|path| !compound || !path.starts_with(root))
+            .cloned(),
+    );
+    if compound
+        && (!crate::compiler::canonical_native::project_coordinate(&root)
+            || root.components().count() <= 2)
+    {
+        return Some(false);
+    }
+    if !collision_free(driver, closure, &absolute, root) {
+        return Some(false);
+    }
+    // A literal path can also occur in a non-path option or environment
+    // string, such as a runpath. Do not silently rewrite those bytes.
+    let root_bytes = root.as_os_str().as_encoded_bytes();
+    let linker_arguments = if compound {
+        super::closure::rewrite_arguments(driver.arguments.clone(), &|path| {
+            projected_operand(root, path)
+        })
+        .ok()?
+    } else {
+        driver.arguments.clone()
+    };
+    if linker_arguments
+        .iter()
+        .chain(
+            capture
+                .arguments
+                .iter()
+                .chain(environment.values())
+                .filter(|_| !compound),
+        )
+        .any(|arg| memchr::memmem::find(arg.as_encoded_bytes(), root_bytes).is_some())
+    {
+        debug!(
+            "link relocation rejected: literal reference to {}",
+            root.display()
+        );
+        return Some(false);
+    }
+    Some(true)
+}
+
 /// The selected anchor includes every relative traversal, even currently
 /// absent search directories. Moving just cwd would break ../ dependencies.
 pub(super) fn discover(
@@ -606,53 +668,15 @@ pub(super) fn discover(
         debug!("link relocation rejected: relative path geometry {relatives:?}");
         None
     })?;
-    let mut absolute = absolute;
-    // A caller-selected absolute command operand can move only in a
-    // compound namespace, where the driver's typed arguments are projected.
-    // A symlink spelling outside that namespace must still remain literal.
-    absolute.extend(
-        closure
-            .paths
-            .command_absolute
-            .iter()
-            .filter(|path| source.is_none() || !path.starts_with(&root))
-            .cloned(),
-    );
-    if source.is_some()
-        && (!crate::compiler::canonical_native::project_coordinate(&root)
-            || root.components().count() <= 2)
-    {
-        return None;
-    }
-    if !collision_free(driver, closure, &absolute, &root) {
-        return None;
-    }
-    // A literal path can also occur in a non-path option or environment
-    // string, such as a runpath. Do not silently rewrite those bytes.
-    let root_bytes = root.as_os_str().as_encoded_bytes();
-    let linker_arguments = if source.is_some() {
-        super::closure::rewrite_arguments(driver.arguments.clone(), &|path| {
-            projected_operand(&root, path)
-        })
-        .ok()?
-    } else {
-        driver.arguments.clone()
-    };
-    if linker_arguments
-        .iter()
-        .chain(
-            capture
-                .arguments
-                .iter()
-                .chain(environment.values())
-                .filter(|_| source.is_none()),
-        )
-        .any(|arg| memchr::memmem::find(arg.as_encoded_bytes(), root_bytes).is_some())
-    {
-        debug!(
-            "link relocation rejected: literal reference to {}",
-            root.display()
-        );
+    if !namespace_operands_match(
+        driver,
+        closure,
+        capture,
+        environment,
+        &root,
+        absolute,
+        source.is_some(),
+    )? {
         return None;
     }
     // The selected backend and its complete input closure must support
