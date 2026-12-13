@@ -91,6 +91,7 @@ fn add(
         )]),
     };
     let result = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "output".into(),
             Artifact::File {

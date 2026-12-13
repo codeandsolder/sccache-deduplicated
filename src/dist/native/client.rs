@@ -980,6 +980,7 @@ impl NativeCacheClient {
                         policy.artifact_delivery(),
                     )?;
                     if source == NativeBuildSource::Hit
+                        && manifest.success()
                         && selection.expected.is_none()
                         && !spec.discovers_dependencies()
                     {
@@ -1018,8 +1019,10 @@ impl NativeCacheClient {
                     };
                     {
                         let _interval = TraceInterval::new(IntervalKind::ResultFinalize);
-                        for group in groups.values() {
-                            delivery.retain(group, &manifest, policy.renewal_interval)?;
+                        if manifest.success() {
+                            for group in groups.values() {
+                                delivery.retain(group, &manifest, policy.renewal_interval)?;
+                            }
                         }
                     }
                     let _interval = TraceInterval::new(IntervalKind::ResultInstall);
@@ -1032,7 +1035,7 @@ impl NativeCacheClient {
                     return Ok(NativeBuildResult {
                         source,
                         output,
-                        manifest: Some(manifest),
+                        manifest: manifest.success().then_some(manifest),
                     });
                 }
                 Outcome::Failed { source, failure } => {
@@ -1973,6 +1976,7 @@ impl StagedIntermediates {
 }
 
 pub(super) struct StagedResult {
+    exit_code: u8,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     files: Vec<(StagedOutput, PathBuf)>,
@@ -1986,6 +1990,9 @@ impl StagedResult {
         manifest: &ResultManifest,
         umask: Option<u32>,
     ) -> Result<Output> {
+        if !manifest.success() {
+            return action.install(|| self.install());
+        }
         let references = destinations.stage(manifest, umask)?;
         action.install(|| {
             let output = self.install()?;
@@ -2000,7 +2007,7 @@ impl StagedResult {
             temp.publish(&path)?;
         }
         Ok(Output {
-            status: crate::util::exit_status_from_code(0),
+            status: crate::util::exit_status_from_code(i32::from(self.exit_code)),
             stdout: self.stdout,
             stderr: self.stderr,
         })
@@ -2336,6 +2343,7 @@ mod result_tests {
             ]),
         };
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([
                 (
                     "final".into(),

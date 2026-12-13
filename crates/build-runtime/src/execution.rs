@@ -198,9 +198,17 @@ impl CapturedExecution {
     }
 
     /// Obtain a publication manifest only for a successful process.
-    #[must_use = "failed execution must not populate the action cache"]
+    #[must_use = "only successful execution produces artifacts"]
     pub fn successful_result(&self) -> Option<&ResultManifest> {
         self.status.success().then_some(&self.manifest)
+    }
+
+    /// Shell-style signal statuses and launch failures are not deterministic
+    /// compiler errors. Bubblewrap's status record carries an exit code, not
+    /// an independent signal bit, so do not retain its reserved range.
+    #[must_use]
+    pub fn cacheable_result(&self) -> Option<&ResultManifest> {
+        matches!(self.status.code(), Some(0..=125)).then_some(&self.manifest)
     }
 
     #[must_use = "the references identify the captured process diagnostics"]
@@ -2510,6 +2518,11 @@ fn capture_process_result(
         (BTreeMap::new(), Vec::new())
     };
     let manifest = ResultManifest {
+        exit_code: status
+            .code()
+            .map(u8::try_from)
+            .transpose()?
+            .unwrap_or_default(),
         outputs,
         stdout,
         stderr,

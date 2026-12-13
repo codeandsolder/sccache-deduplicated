@@ -327,6 +327,7 @@ mod tests {
 
     fn payload_manifest() -> Result<ResultManifest> {
         Ok(ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "object".into(),
                 Artifact::GeneratedTree(TreeManifest {
@@ -365,6 +366,7 @@ mod tests {
         let catalog = history::ResultCatalog::open(dir.path(), 17, 1 << 20)?;
         let payload = payload_manifest()?;
         let empty = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "metadata".into(),
                 Artifact::File {
@@ -376,6 +378,7 @@ mod tests {
             stderr: None,
         };
         let diagnostics = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::new(),
             stdout: None,
             stderr: Some(blob(b"warning")),

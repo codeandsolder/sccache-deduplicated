@@ -30,10 +30,14 @@ mod verified;
 pub use incremental::Retirement;
 use verified::VerifiedReceipts;
 
-const MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
+const LEGACY_CATALOG: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("evicted_result_manifests_v2");
-const WORKER_MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
+const LEGACY_WORKER: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("evicted_result_manifests_v1");
+const MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
+    TableDefinition::new("evicted_result_manifests_v3");
+const WORKER_MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
+    TableDefinition::new("worker_result_history_v2");
 const AGE: TableDefinition<'static, u64, &[u8; 32]> = TableDefinition::new("evicted_result_age_v1");
 const STATE: TableDefinition<'static, u8, u64> = TableDefinition::new("evicted_result_state_v1");
 const BYTES: u8 = 0;
@@ -200,15 +204,17 @@ pub(super) fn initialize(write: &WriteTransaction, kind: HistoryKind) -> Result<
             state.insert(key, 0)?;
         }
     }
-    // One transactional rewrite preserves retained generations and duplicate
-    // telemetry across the storage layout change. No legacy read path remains.
-    if matches!(kind, HistoryKind::Catalog)
-        && write
+    // Rewrite the old success-only payloads once, preserving generations,
+    // identities and accounting. No alternate read format on the hit path.
+    for legacy in [LEGACY_WORKER, LEGACY_CATALOG] {
+        if !write
             .list_tables()?
-            .any(|table| table.name() == WORKER_MANIFESTS.name())
-    {
-        let old = write.open_table(WORKER_MANIFESTS)?;
-        let mut new = write.open_table(MANIFESTS)?;
+            .any(|table| table.name() == legacy.name())
+        {
+            continue;
+        }
+        let old = write.open_table(legacy)?;
+        let mut new = write.open_table(kind.table())?;
         ensure!(new.is_empty()?, "conflicting receipt schemas");
         let mut total = 0_u64;
         let mut old_total = 0_u64;
@@ -217,14 +223,43 @@ pub(super) fn initialize(write: &WriteTransaction, kind: HistoryKind) -> Result<
             old_total = old_total
                 .checked_add(charge(bytes.value().len())?)
                 .context("legacy receipt charge overflow")?;
-            let receipt: WorkerReceipt = encoding().decode(bytes.value())?;
-            receipt.manifest.blobs()?;
-            let header = ReceiptHeader {
-                sequence: receipt.sequence,
-                result: receipt.manifest.id()?,
-                producer: receipt.producer.context("missing result producer")?,
+            let (sequence, producer, manifest) = if legacy.name() == LEGACY_WORKER.name() {
+                let receipt: WorkerReceipt<crate::identity::LegacyResultManifest> =
+                    encoding().decode(bytes.value())?;
+                (
+                    receipt.sequence,
+                    receipt.producer,
+                    ResultManifest::from(receipt.manifest),
+                )
+            } else {
+                let receipt = Receipt::parse(bytes.value())?;
+                let manifest = ResultManifest::from(
+                    encoding().decode::<crate::identity::LegacyResultManifest>(receipt.payload)?,
+                );
+                ensure!(
+                    manifest.id()? == receipt.header.result,
+                    "invalid migrated receipt identity"
+                );
+                (
+                    receipt.header.sequence,
+                    Some(receipt.header.producer),
+                    manifest,
+                )
             };
-            let encoded = header.encode(&receipt.manifest)?;
+            manifest.blobs()?;
+            let encoded = match kind {
+                HistoryKind::Worker => encoding().encode(&WorkerReceipt {
+                    sequence,
+                    manifest,
+                    producer,
+                })?,
+                HistoryKind::Catalog => ReceiptHeader {
+                    sequence,
+                    result: manifest.id()?,
+                    producer: producer.context("missing result producer")?,
+                }
+                .encode(&manifest)?,
+            };
             total = total
                 .checked_add(charge(encoded.len())?)
                 .context("receipt charge overflow")?;
@@ -240,7 +275,7 @@ pub(super) fn initialize(write: &WriteTransaction, kind: HistoryKind) -> Result<
         );
         drop(new);
         drop(old);
-        write.delete_table(WORKER_MANIFESTS)?;
+        write.delete_table(legacy)?;
         state.insert(BYTES, total)?;
     }
     Ok(())
@@ -943,6 +978,7 @@ mod tests {
 
     fn result(data: &[u8]) -> ResultManifest {
         ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {
@@ -1170,7 +1206,11 @@ mod tests {
         #[derive(serde::Serialize)]
         struct OldReceipt<'a> {
             sequence: u64,
-            manifest: &'a ResultManifest,
+            manifest: (
+                &'a BTreeMap<String, crate::Artifact>,
+                Option<crate::BlobRef>,
+                Option<crate::BlobRef>,
+            ),
             producer: Option<PeerId>,
         }
         let dir = tempfile::tempdir()?;
@@ -1183,12 +1223,16 @@ mod tests {
         let write = catalog.db.begin_write()?;
         let bytes = encoding().encode(&OldReceipt {
             sequence: generation,
-            manifest: manifest.manifest(),
+            manifest: (
+                &manifest.manifest().outputs,
+                manifest.manifest().stdout,
+                manifest.manifest().stderr,
+            ),
             producer: Some(peer(1)),
         })?;
         write.delete_table(MANIFESTS)?;
         write
-            .open_table(WORKER_MANIFESTS)?
+            .open_table(LEGACY_WORKER)?
             .insert(&key.0, bytes.as_slice())?;
         write
             .open_table(STATE)?

@@ -76,6 +76,7 @@ fn receipt(inventory: &TestInventory, case: &TestCase, data: &[u8]) -> Result<Te
         case.action(),
         true,
         ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 PROFILE_OUTPUT.into(),
                 Artifact::GeneratedTree(TreeManifest {

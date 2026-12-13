@@ -121,6 +121,7 @@ fn tree_with_blobs(files: u32, blob: impl Fn(u32) -> Result<BlobRef>) -> Result<
 
 fn output_manifest(files: u32) -> Result<ResultManifest> {
     Ok(ResultManifest {
+        exit_code: 0,
         outputs: (1..=4)
             .map(|i| Ok((format!("output-{i}"), Artifact::Tree(tree(i, files)?))))
             .collect::<Result<_>>()?,

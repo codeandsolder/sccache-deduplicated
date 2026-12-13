@@ -61,6 +61,7 @@ mod linux {
             components: BTreeMap::from([("input".into(), blob.id)]),
         };
         let output = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "output".into(),
                 Artifact::File {

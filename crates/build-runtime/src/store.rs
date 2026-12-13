@@ -51,7 +51,9 @@ const STORE_EPOCH: TableDefinition<'static, u8, u64> = TableDefinition::new("sto
 const STORE_PATH_FORMAT: TableDefinition<'static, u8, u8> =
     TableDefinition::new("store_path_format");
 const ACTIONS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("actions_v1");
-const RESULTS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("results_v1");
+const LEGACY_RESULTS: TableDefinition<'static, &[u8; 32], &[u8]> =
+    TableDefinition::new("results_v1");
+const RESULTS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("results_v2");
 const PACKAGES: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("packages_v1");
 const PACKAGE_ORIGINS: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("package_origins_v1");
@@ -1990,7 +1992,30 @@ impl NativeStore {
         history::initialize(&write, history::HistoryKind::Worker)?;
         #[cfg(target_os = "linux")]
         incremental::initialize(&write)?;
-        write.open_table(RESULTS)?;
+        {
+            let mut results = write.open_table(RESULTS)?;
+            if write
+                .list_tables()?
+                .any(|table| table.name() == LEGACY_RESULTS.name())
+            {
+                let old = write.open_table(LEGACY_RESULTS)?;
+                ensure!(results.is_empty()?, "conflicting result schemas");
+                for entry in old.iter()? {
+                    let (id, value) = entry?;
+                    let manifest = ResultManifest::from(
+                        encoding()
+                            .decode::<crate::identity::LegacyResultManifest>(value.value())?,
+                    );
+                    ensure!(
+                        manifest.id()?.0 == *id.value(),
+                        "invalid migrated result identity"
+                    );
+                    results.insert(id.value(), encoding().encode(&manifest)?.as_slice())?;
+                }
+                drop(old);
+                write.delete_table(LEGACY_RESULTS)?;
+            }
+        }
         write.open_table(TREES)?;
         write.open_table(PACKAGES)?;
         write.open_table(PACKAGE_ORIGINS)?;
@@ -2628,11 +2653,11 @@ impl NativeStore {
         }
     }
 
-    /// Atomically publish a successful result. All newly referenced blobs must
+    /// Atomically publish a terminal result. All newly referenced blobs must
     /// be staged; blobs already in the store can be referenced without upload.
     ///
     /// The same action and result is idempotent. A different result requires
-    /// explicit refresh mode; a failed refresh leaves the prior action intact.
+    /// explicit refresh mode; a failed publication leaves the prior action intact.
     ///
     /// # Errors
     /// Returns an error for conflicting actions, missing or inconsistent content,

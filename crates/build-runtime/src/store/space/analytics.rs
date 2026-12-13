@@ -363,6 +363,7 @@ mod tests {
         let stage = store.stage(Cursor::new(b"same"))?;
         let second = store.stage(Cursor::new(b"another"))?;
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([
                 (
                     "out".into(),

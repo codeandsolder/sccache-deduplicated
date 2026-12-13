@@ -1364,6 +1364,7 @@ fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> R
             },
         )]);
         Ok(ResultManifest {
+            exit_code: 0,
             outputs: capture.remaining_outputs(
                 &locations,
                 spec,
@@ -1460,6 +1461,7 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
         status: ExitStatus::from_raw(0),
         timings: ExecutionTimings::default(),
         manifest: ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
             stdout: None,
             stderr: None,
@@ -1649,6 +1651,7 @@ fn publish_capture_blocker(store: &NativeStore) -> Result<crate::ResultLease> {
     use crate::{ActionFingerprint, ActionMode};
     let blocker = store.stage(&b"blocker"[..])?;
     let blocker_manifest = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "obj".into(),
             Artifact::File {
@@ -1720,6 +1723,7 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
         );
     }
     let manifest = ResultManifest {
+        exit_code: 0,
         outputs,
         stdout: None,
         stderr: None,
