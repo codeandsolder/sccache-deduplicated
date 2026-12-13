@@ -34,6 +34,25 @@ pub(super) fn register_reservation(
             let (ticket, admission) = match request {
                 ReservationControl::OpenAdmission => (sessions.open_admission(peer)?, true),
                 ReservationControl::OpenRetention => (sessions.open_retention(peer)?, false),
+                ReservationControl::OpenTreeDelivery {
+                    action,
+                    job,
+                    target,
+                } => {
+                    let reader = Publisher::Worker { peer, job };
+                    let ticket = sessions.reserve_tree_delivery(action, reader, target)?;
+                    let sessions = Arc::downgrade(&sessions);
+                    return PreparedReply::owned(
+                        encode(&Ok::<_, LeaseRenewalFailure>(Some(ticket))),
+                        move || {
+                            if let Some(sessions) = sessions.upgrade()
+                                && let Err(error) = sessions.abandon_tree_delivery(ticket, reader)
+                            {
+                                debug!("abandoned tree reservation cleanup failed: {error:#}");
+                            }
+                        },
+                    );
+                }
                 ReservationControl::CancelAdmission(ticket) => {
                     sessions.cancel_admission(ticket, peer)?;
                     return encode(&Ok::<Option<Ticket>, LeaseRenewalFailure>(None))
@@ -169,6 +188,13 @@ fn execute(
                 ensure!(delivery.is_none(), NativeLeaseRejected::Unauthorized);
             }
             sessions.close(ticket, publisher)
+        }
+        ActionLifecycle::CloseTreeDelivery(ticket) => {
+            ensure!(
+                matches!(publisher, Publisher::Worker { .. }),
+                NativeLeaseRejected::Unauthorized
+            );
+            sessions.close_tree_delivery(ticket, publisher)
         }
         ActionLifecycle::InputsStaged(ticket) => {
             let Publisher::Worker { peer, job } = publisher else {

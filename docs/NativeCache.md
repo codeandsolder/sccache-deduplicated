@@ -462,6 +462,12 @@ are staged serially, and opening the next retires the previous ticket even if
 its asynchronous close was lost. Finishing staging retires the required ticket;
 failure, cancellation, expiry, worker loss, or result publication retires both.
 Advisory saturation is a cold compile, not a required input staging failure.
+The worker reserves its authenticated delivery capability through the reliable
+reservation service before opening metadata. Repeated metadata opens replay
+the same ticket and selected seed (including an absent seed); abandoned
+reservation replies roll back unclaimed tickets. The worker's cleanup guard
+owns the known child throughout transfer. Parent retirement releases both
+delivery slots without invalidating independently acquired local CAS leases.
 The total registered ticket bound is four times `max_sessions`; separate ingress
 and metadata budgets remain in force.
 

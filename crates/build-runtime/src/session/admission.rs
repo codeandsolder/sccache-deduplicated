@@ -313,7 +313,7 @@ impl NativeSessions {
                 NativeLeaseRejected::Unauthorized
             );
             Ok(!only_unclaimed
-                || !state.admission_claimed
+                || !state.claimed
                     && matches!(&state.phase, Phase::Admitting(admission) if !admission.active()))
         }) {
             Err(error)
@@ -357,7 +357,7 @@ impl NativeSessions {
             admission.attempt = Some(sender);
             let deadline = admission.deadline;
             let negotiation = admission.negotiation.take();
-            state.admission_claimed = true;
+            state.claimed = true;
             if generation.is_none() {
                 state.admission_wait = None;
             }

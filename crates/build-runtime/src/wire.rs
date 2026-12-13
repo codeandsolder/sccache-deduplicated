@@ -147,6 +147,18 @@ pub enum ReservationControl {
     CancelAdmission(Ticket),
     OpenRetention,
     CloseRetention(Ticket),
+    OpenTreeDelivery {
+        action: Ticket,
+        job: u64,
+        target: TreeDeliveryTarget,
+    },
+}
+
+/// A reservation authorizes one declared input or one optional seed selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TreeDeliveryTarget {
+    Required(TreeId),
+    Incremental,
 }
 
 /// Small action mutations use the authenticated caller's identity and an
@@ -166,6 +178,7 @@ pub enum ActionLifecycle {
         ticket: Ticket,
         delivery: Option<ClientDeliveryObservation>,
     },
+    CloseTreeDelivery(Ticket),
     InputsStaged(Ticket),
     InputReceived {
         ticket: Ticket,

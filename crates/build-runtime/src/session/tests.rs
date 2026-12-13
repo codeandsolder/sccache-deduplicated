@@ -79,6 +79,14 @@ struct TestWorker {
     other_workers: Mutex<BTreeMap<crate::PeerId, Arc<crate::TreeIngress>>>,
     stalled_retirement: Mutex<Option<crate::PeerId>>,
     result_acquisitions: std::sync::atomic::AtomicUsize,
+    paused_owner: Mutex<Option<Arc<OwnerAcquirePause>>>,
+}
+
+#[derive(Default)]
+struct OwnerAcquirePause {
+    acquired: tokio::sync::Notify,
+    released: tokio::sync::Notify,
+    group: Mutex<Option<Ticket>>,
 }
 
 impl crate::OwnerLeaseTransport for TestWorker {
@@ -91,6 +99,7 @@ impl crate::OwnerLeaseTransport for TestWorker {
         request: crate::wire::OwnerLeaseRequest,
     ) -> crate::OwnerLeaseFuture<'_> {
         Box::pin(async move {
+            use crate::wire::{OwnerLeaseReply, OwnerLeaseRequest};
             ensure!(worker == self.peer, "unknown test worker");
             if matches!(
                 &request,
@@ -102,7 +111,34 @@ impl crate::OwnerLeaseTransport for TestWorker {
                 self.result_acquisitions
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            self.leases.handle(request)
+            let pause = self.paused_owner.lock().unwrap().clone();
+            let acquire = match &request {
+                OwnerLeaseRequest::Acquire {
+                    group,
+                    create: true,
+                    ..
+                } => Some(*group),
+                _ => None,
+            };
+            let release = match &request {
+                OwnerLeaseRequest::Release { group } => Some(*group),
+                _ => None,
+            };
+            let reply = self.leases.handle(request)?;
+            if let Some(pause) = pause {
+                if let Some(group) = acquire
+                    && matches!(reply, OwnerLeaseReply::Acquired(_))
+                {
+                    *pause.group.lock().unwrap() = Some(group);
+                    pause.acquired.notify_one();
+                    // The real CAS group is live, but its response is lost.
+                    std::future::pending::<()>().await;
+                }
+                if release.is_some() && release == *pause.group.lock().unwrap() {
+                    pause.released.notify_one();
+                }
+            }
+            Ok(reply)
         })
     }
 }
@@ -216,6 +252,34 @@ where
 }
 
 impl TestService {
+    fn open_tree(&self, id: TreeId, reader: Publisher, action: Ticket) -> Result<TreeRead> {
+        let ticket =
+            self.reserve_tree_delivery(action, reader, TreeDeliveryTarget::Required(id))?;
+        let result = self.sessions.open_tree(ticket, reader);
+        if result.is_err() {
+            self.close_tree_delivery(ticket, reader)?;
+        }
+        result
+    }
+
+    async fn open_incremental(
+        &self,
+        action: Ticket,
+        reader: Publisher,
+    ) -> Result<Option<TreeRead>> {
+        let ticket =
+            match self.reserve_tree_delivery(action, reader, TreeDeliveryTarget::Incremental) {
+                Ok(ticket) => ticket,
+                Err(error) if error.is::<NativeServiceBusy>() => return Ok(None),
+                Err(error) => return Err(error),
+            };
+        let result = self.sessions.open_incremental(ticket, reader).await;
+        if !matches!(result, Ok(Some(_))) {
+            self.close_tree_delivery(ticket, reader)?;
+        }
+        result
+    }
+
     fn admit(
         &self,
         trace: Option<crate::wire::TraceContext>,
@@ -321,6 +385,7 @@ fn service_with_limits(
         other_workers: Mutex::default(),
         stalled_retirement: Mutex::default(),
         result_acquisitions: std::sync::atomic::AtomicUsize::default(),
+        paused_owner: Mutex::default(),
     });
     let sessions = test_sessions_with_limits(&catalog_directory, &transport, limits)?;
     Ok(TestService {
@@ -2935,6 +3000,18 @@ fn verify_worker_tree_fetch(
         assert!(run(service.incremental_predecessors(ticket, wrong)).is_err());
     }
     let read = service.open_tree(id, worker, ticket)?;
+    let replay = service.sessions.open_tree(read.ticket, worker)?;
+    assert_eq!(replay.ticket, read.ticket);
+    assert_eq!(replay.manifest.id()?, id);
+    service.abandon_tree_delivery(read.ticket, worker)?;
+    assert_eq!(
+        service
+            .sessions
+            .open_tree(read.ticket, worker)?
+            .manifest
+            .id()?,
+        id
+    );
     verify_package_plan_authorization(service, read.ticket, worker, blob)?;
     assert_eq!(
         service.authorize_blob_sources(read.ticket, worker, &[blob])?,
@@ -3806,6 +3883,7 @@ fn saturated_cold_actions_stage_and_publish_without_releasing_parent_slots() -> 
             0
         );
         drop(pins);
+        drop(service);
     }
     Ok(())
 }
@@ -3937,7 +4015,7 @@ fn stage_cold_actions(
                 .authorize_blob_sources(reads[index].ticket, *worker, &[old_blob])
                 .is_err()
         );
-        service.close(reads[index].ticket, *worker)?; // delayed close cannot revoke the new read
+        service.close_tree_delivery(reads[index].ticket, *worker)?; // delayed close cannot revoke the new read
         let blob = BlobRef {
             id: ContentId::of(bytes.as_bytes()),
             size: bytes.len() as u64,
@@ -3947,7 +4025,7 @@ fn stage_cold_actions(
                 .authorize_blob_sources(next.ticket, stale, &[blob])
                 .is_err()
         );
-        assert!(service.close(next.ticket, stale).is_err());
+        assert!(service.close_tree_delivery(next.ticket, stale).is_err());
         pins.push(stage_saturated_input(
             service,
             *ticket,
@@ -3961,7 +4039,7 @@ fn stage_cold_actions(
                 .authorize_blob_sources(next.ticket, *worker, &[blob])
                 .is_err()
         );
-        service.close(next.ticket, *worker)?;
+        service.close_tree_delivery(next.ticket, *worker)?;
     }
     Ok(pins)
 }
@@ -4047,7 +4125,7 @@ fn parent_termination_releases_required_delivery_even_with_live_child_reference(
         );
         match job {
             1 => service.cancel_admission(ticket, origin)?,
-            2 => service.revoke_worker_job(peer, crate::wire::ReceiptClaim { ticket, job })?,
+            2 => service.revoke_worker_job(peer, crate::wire::ReceiptClaim { job, ticket })?,
             3 => {
                 NativeSessions::lock(&service.get(ticket)?)?.expires = Instant::now();
                 assert_eq!(service.reap()?, 2);
@@ -4071,28 +4149,21 @@ fn parent_termination_releases_required_delivery_even_with_live_child_reference(
         assert!(NativeSessions::lock(&child)?.capacity.is_none());
         drop(child);
     }
+    drop(service);
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn advisory_delivery_is_independent_of_required_staging_and_reclaimed_on_worker_loss() -> Result<()>
-{
-    let directory = tempfile::tempdir()?;
-    let service = service_with_limits(
-        directory.path(),
-        1024 * 1024,
-        SessionLimits {
-            max_sessions: 2,
-            ..test_session_limits()
-        },
-    )?;
-    let origin = test_peer(3);
+fn admit_advisory_seed(
+    service: &TestService,
+    directory: &std::path::Path,
+    origin: crate::PeerId,
+) -> Result<(Ticket, Publisher, TreeId)> {
     let identity = crate::IncrementalIdentity {
         family: ContentId::of(b"seed family"),
         disambiguator: ContentId::of(b"seed compatibility"),
     };
-    let root = directory.path().join("seed");
+    let root = directory.join("seed");
     std::fs::create_dir(&root)?;
     std::fs::write(root.join("query-cache"), b"seed")?;
     let seed = service.worker.capture_tree(&root)?;
@@ -4125,6 +4196,27 @@ fn advisory_delivery_is_independent_of_required_staging_and_reclaimed_on_worker_
     })?;
     let receiver = Publisher::Worker { peer, job };
     service.inputs_staged(parent, receiver)?;
+    Ok((parent, receiver, seed_id))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn advisory_delivery_is_independent_of_required_staging_and_reclaimed_on_worker_loss() -> Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let service = service_with_limits(
+        directory.path(),
+        1024 * 1024,
+        SessionLimits {
+            max_sessions: 2,
+            ..test_session_limits()
+        },
+    )?;
+    let origin = test_peer(3);
+    let (parent, receiver, seed_id) = admit_advisory_seed(&service, directory.path(), origin)?;
+    let Publisher::Worker { peer, job } = receiver else {
+        bail!("missing seed worker");
+    };
     let tree = input_tree(&[("source", b"cold source independent")])?;
     let id = tree.id()?;
     let mut cold = request()?;
@@ -4156,9 +4248,8 @@ fn advisory_delivery_is_independent_of_required_staging_and_reclaimed_on_worker_
         )
     });
     let (a, b) = (a?, b?);
-    let seed = match (a, b) {
-        (Some(seed), None) | (None, Some(seed)) => seed,
-        _ => bail!("expected exactly one advisory ticket"),
+    let ((Some(seed), None) | (None, Some(seed))) = (a, b) else {
+        bail!("expected exactly one advisory ticket");
     };
     assert_eq!(seed.manifest.id()?, seed_id);
     let read = read?;
@@ -5163,6 +5254,10 @@ fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result
     sender.remember_incremental(identity, sender.begin_incremental()?, replacement)?;
     assert!(sender.lookup_tree(id)?.is_none());
     sender.collect_garbage(32)?;
+    let replay = run(service.sessions.open_incremental(read.ticket, worker))?
+        .context("lost seed reply must replay the original selection")?;
+    assert_eq!(replay.ticket, read.ticket);
+    assert_eq!(replay.manifest.id()?, id);
     // Owner leases pin the content closure, not the advisory index root.
     let source = sender
         .open_available_blob(blob)?
@@ -5191,10 +5286,11 @@ fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result
     service.close(read.ticket, worker)?;
     service.fail(ticket, worker)?;
     let mut incompatible = self::request()?;
-    incompatible.incremental = Some(crate::IncrementalIdentity {
+    let incompatible_identity = crate::IncrementalIdentity {
         disambiguator: ContentId::of(b"other rustc"),
         ..identity
-    });
+    };
+    incompatible.incremental = Some(incompatible_identity);
     let NativeAdmission::Compile { ticket } = service.admit(
         None,
         incompatible,
@@ -5206,8 +5302,19 @@ fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result
         bail!("expected native compilation")
     };
     service.inputs_staged(ticket, worker)?;
-    assert!(run(service.open_incremental(ticket, worker))?.is_none());
+    let absent = service.reserve_tree_delivery(ticket, worker, TreeDeliveryTarget::Incremental)?;
+    assert!(run(service.sessions.open_incremental(absent, worker))?.is_none());
+    // A formerly missing head becoming available cannot change the
+    // response to a replay of the same selected reservation.
+    let new_head = sender.capture_tree(&root)?;
+    sender.remember_incremental(incompatible_identity, sender.begin_incremental()?, new_head)?;
+    assert!(run(service.sessions.open_incremental(absent, worker))?.is_none());
+    service.close_tree_delivery(absent, worker)?;
+    let read = run(service.open_incremental(ticket, worker))?
+        .context("new reservation did not discover the new head")?;
+    assert_eq!(read.manifest.id()?, replacement_id);
     service.fail(ticket, worker)?;
+    assert!(run(service.sessions.open_incremental(read.ticket, worker)).is_err());
     drop(service);
     Ok(())
 }
@@ -7736,5 +7843,199 @@ async fn manifest_negotiation_budget_is_shared_and_reclaimed() -> Result<()> {
     ));
     service.cancel_admission(third, owner)?;
     assert_eq!(negotiation_usage(&service), 0);
+    Ok(())
+}
+
+#[test]
+fn tree_delivery_children_follow_parent_lifecycle() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let request = request()?;
+    let id = *request.input_trees.iter().next().context("missing input")?;
+    let sender = test_peer(3);
+    let count =
+        || -> Result<usize> { Ok(service.telemetry()?.tickets.context("busy telemetry")?.tree) };
+    for terminal in 0..5 {
+        let NativeAdmission::Compile { ticket } = service.admit(
+            None,
+            request.clone(),
+            Publisher::Client,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )?
+        else {
+            bail!("expected native compilation")
+        };
+        let worker = delegate_input(&service, ticket, &request, sender, 42 + terminal)?;
+        let target = TreeDeliveryTarget::Required(id);
+        let orphan = service.reserve_tree_delivery(ticket, worker, target)?;
+        assert_eq!(count()?, 1);
+        // A reliable reservation reply never reached its caller.
+        service.abandon_tree_delivery(orphan, worker)?;
+        assert_eq!(count()?, 0);
+        let child = service.reserve_tree_delivery(ticket, worker, target)?;
+        let read = service.sessions.open_tree(child, worker)?;
+        // A lost metadata response must not create another child.
+        assert_eq!(service.sessions.open_tree(child, worker)?, read);
+        let wrong = Publisher::Worker {
+            peer: test_peer(1),
+            job: 900,
+        };
+        assert!(service.sessions.open_tree(child, wrong).is_err());
+        assert!(service.close_tree_delivery(child, wrong).is_err());
+        assert!(run(service.sessions.open_incremental(child, worker)).is_err());
+        assert_eq!(count()?, 1);
+        match terminal {
+            0 => service.close(ticket, Publisher::Client)?,
+            1 => service.fail(ticket, worker)?,
+            2 => {
+                NativeSessions::lock(&service.sessions.get(ticket)?)?.expires = Instant::now();
+                service.reap()?;
+            }
+            3 => {
+                let Publisher::Worker { peer, job } = worker else {
+                    unreachable!()
+                };
+                service.revoke_worker_job(peer, crate::wire::ReceiptClaim { job, ticket })?;
+            }
+            _ => {
+                service.inputs_staged(ticket, worker)?;
+                assert!(
+                    service
+                        .reserve_tree_delivery(ticket, worker, target)
+                        .is_err()
+                );
+                service.fail(ticket, worker)?;
+            }
+        }
+        assert_eq!(count()?, 0);
+        assert!(service.sessions.open_tree(child, worker).is_err());
+        service.close_tree_delivery(child, worker)?;
+        assert!(
+            service
+                .reserve_tree_delivery(ticket, worker, target)
+                .is_err()
+        );
+        if matches!(terminal, 1 | 4) {
+            service.close(ticket, Publisher::Client)?;
+        }
+    }
+    drop(service);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn parent_cancel_releases_seed_owner_during_lost_acquire_reply() -> Result<()> {
+    use crate::wire::{OwnerLeaseReply, OwnerLeaseRequest};
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let identity = crate::IncrementalIdentity {
+        family: ContentId::of(b"cancelled crate"),
+        disambiguator: ContentId::of(b"compatible rustc"),
+    };
+    let root = directory.path().join("snapshot");
+    std::fs::create_dir(&root)?;
+    std::fs::write(root.join("query-cache"), b"verified seed")?;
+    let tree = service.worker.capture_tree(&root)?;
+    service
+        .worker
+        .remember_incremental(identity, service.worker.begin_incremental()?, tree)?;
+    let worker = Publisher::Worker {
+        peer: test_peer(2),
+        job: 42,
+    };
+    let mut request = request()?;
+    request.incremental = Some(identity);
+    let NativeAdmission::Compile { ticket } =
+        service.admit(None, request, worker, ActionMode::Reuse, BTreeMap::new())?
+    else {
+        bail!("expected compilation")
+    };
+    service.inputs_staged(ticket, worker)?;
+    let child = service.reserve_tree_delivery(ticket, worker, TreeDeliveryTarget::Incremental)?;
+    let pause = Arc::new(OwnerAcquirePause::default());
+    *service.transport.paused_owner.lock().unwrap() = Some(pause.clone());
+    let sessions = service.sessions.clone();
+    let opening = tokio::spawn(async move { sessions.open_incremental(child, worker).await });
+    tokio::time::timeout(Duration::from_secs(5), pause.acquired.notified()).await?;
+    let group = pause.group.lock().unwrap().context("missing owner group")?;
+    assert!(matches!(
+        service
+            .transport
+            .leases
+            .handle(OwnerLeaseRequest::Renew { group })?,
+        OwnerLeaseReply::Renewed(_)
+    ));
+    service.fail(ticket, worker)?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), opening)
+            .await??
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(5), pause.released.notified()).await?;
+    assert_eq!(
+        service
+            .transport
+            .leases
+            .handle(OwnerLeaseRequest::Renew { group })?,
+        OwnerLeaseReply::Expired
+    );
+    assert_eq!(
+        service.telemetry()?.tickets.context("busy telemetry")?.tree,
+        0
+    );
+    assert!(
+        service
+            .sessions
+            .open_incremental(child, worker)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn tree_reservation_racing_parent_close_cannot_outlive_parent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let request = request()?;
+    let id = *request.input_trees.iter().next().context("missing input")?;
+    for job in 0..16 {
+        let NativeAdmission::Compile { ticket } = service.admit(
+            None,
+            request.clone(),
+            Publisher::Client,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )?
+        else {
+            bail!("expected native compilation")
+        };
+        let worker = delegate_input(&service, ticket, &request, test_peer(3), job)?;
+        let barrier = std::sync::Barrier::new(2);
+        let reservation = std::thread::scope(|scope| -> Result<_> {
+            let opened = scope.spawn(|| {
+                barrier.wait();
+                service.reserve_tree_delivery(ticket, worker, TreeDeliveryTarget::Required(id))
+            });
+            barrier.wait();
+            service.close(ticket, Publisher::Client)?;
+            opened
+                .join()
+                .map_err(|_| anyhow!("reservation thread panicked"))
+        })?;
+        if let Ok(child) = reservation {
+            assert!(service.sessions.open_tree(child, worker).is_err());
+            service.close_tree_delivery(child, worker)?;
+        }
+        let status = service.telemetry()?;
+        assert_eq!(
+            (status.action_in_use, status.required_delivery_in_use),
+            (0, 0)
+        );
+        assert_eq!(status.tickets.context("busy telemetry")?.tree, 0);
+    }
+    drop(service);
     Ok(())
 }
