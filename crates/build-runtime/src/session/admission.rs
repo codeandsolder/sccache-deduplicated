@@ -468,6 +468,7 @@ impl NativeSessions {
             }) else {
                 return Ok(RecomputeReserveReply::Unavailable);
             };
+            drop(state);
             stored
         };
         let quote_expires = stored.expires;
