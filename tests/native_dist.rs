@@ -7621,7 +7621,7 @@ fn native_rust_external_literal_dependency_contract(
     Ok(())
 }
 
-/// A compiler invoked by a build script may write below OUT_DIR, below
+/// A compiler invoked by a build script may write below `OUT_DIR`, below
 /// its source root, or at a separate caller directory. Output delivery is
 /// independent of the namespace of the read-only compiler inputs.
 fn native_rust_output_namespace_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
