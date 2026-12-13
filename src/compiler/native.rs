@@ -2436,15 +2436,15 @@ impl CompilerPlan {
         let coordinates =
             capture_coordinates(native.map(|native| native.client.as_ref()), &transformer)?;
         let source_coordinates = transformer.fork_layout().into_layout();
-        let (
-            layout,
-            PreparedOutputLayout {
-                paths,
-                destinations,
-                private_roots,
-                mut scratch,
-            },
-        ) = prepare_caller_layout(cwd, outputs, transformer)?;
+        let mut layout = pkg::CompilerInputs::new(transformer);
+        layout.directory(cwd)?;
+        let (outputs, scratch_directories) = outputs;
+        let PreparedOutputLayout {
+            paths,
+            destinations,
+            private_roots,
+            mut scratch,
+        } = prepare_output_layout(outputs, &scratch_directories, &mut layout)?;
         let observes_runtime = packagers.observes_runtime();
         let (inputs, toolchain) = packagers.discover_inputs()?;
         let compiler_result = toolchain.compiler_result(identity.1);
@@ -2461,13 +2461,7 @@ impl CompilerPlan {
             compiler_projected_dirs,
         } = inputs;
         let inputs = prepare_verified_inputs(mapped, native, verified_tree)?;
-        let PreparedToolchain {
-            tree: toolchain,
-            additional_identity,
-            coordinates: toolchain_coordinates,
-            runtime_bootstrap,
-            source_driver,
-        } = prepare_toolchain(
+        let toolchain = prepare_toolchain(
             toolchain,
             toolchain_digests,
             native,
@@ -2486,7 +2480,7 @@ impl CompilerPlan {
             (&paths, &private_roots),
             &command,
             observes_runtime,
-            toolchain,
+            toolchain.tree,
             inputs,
         )?;
         let compiler_result = prepare_compiler_identity(
@@ -2494,13 +2488,13 @@ impl CompilerPlan {
             source_prefix_maps,
             identity.1,
             inputs[1].manifest(),
-            additional_identity,
+            toolchain.additional_identity,
         )?;
         let spec = ExecutionSpec {
             late_link: None,
             runtime_dependencies: runtime_dependencies::policy(observes_runtime),
             rust_argument_offset,
-            source_driver,
+            source_driver: toolchain.source_driver,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
             working_inputs: BTreeSet::new(),
@@ -2514,11 +2508,11 @@ impl CompilerPlan {
         spec.validate()?;
         Ok(Self {
             live_link_inputs: None,
-            runtime_coordinates: vec![source_coordinates, toolchain_coordinates],
+            runtime_coordinates: vec![source_coordinates, toolchain.coordinates],
             runtime_link_required: BTreeSet::new(),
             runtime_link_contexts: Vec::new(),
             retained_runtime: None,
-            runtime_bootstrap,
+            runtime_bootstrap: toolchain.runtime_bootstrap,
             runtime_private_outputs: BTreeSet::new(),
             runtime_projected_dirs: compiler_projected_dirs,
             runtime_private_roots: private_roots,
@@ -2535,18 +2529,6 @@ impl CompilerPlan {
             gcov_delivery: None,
         })
     }
-}
-
-/// Construct the caller working directory and output layout together.
-fn prepare_caller_layout(
-    cwd: &Path,
-    (outputs, scratch_directories): (Vec<NativeOutput>, Vec<PathBuf>),
-    transformer: dist::PathTransformer,
-) -> Result<(pkg::CompilerInputs, PreparedOutputLayout)> {
-    let mut layout = pkg::CompilerInputs::new(transformer);
-    layout.directory(cwd)?;
-    let outputs = prepare_output_layout(outputs, &scratch_directories, &mut layout)?;
-    Ok((layout, outputs))
 }
 
 fn prepare_execution_layout(
