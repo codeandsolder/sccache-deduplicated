@@ -141,6 +141,18 @@ change. Do not mix the trace-aware binaries with the previous protocol.
 The database can be installed before the coordinated rollout. No synthetic
 benchmark records should be imported into production.
 
+### C/C++ preparation intervals
+
+The `c_preprocessor`, `c_preprocessor_alternate_clock`,
+`c_preprocessor_tokenless` and `c_preprocessor_projected` intervals denote
+actual frontend query launches, not proof lookups. A fully witnessed warm
+result hit can have none of these. The `c_source_proof`,
+`c_source_proof_decode`, `c_source_proof_validate` and
+`c_projection_proof` intervals describe proof work; they can overlap one
+another and other preparation intervals. Compare the enclosing
+`hash_inputs` phase for wall-clock preparation, and process CPU accounting
+for CPU cost rather than summing overlapping elapsed spans.
+
 ### C/C++ option evidence
 
 The `c-input-details-v4` key-evidence span shares the C frontend key digest.
