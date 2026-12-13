@@ -689,8 +689,16 @@ impl CompileGraph {
                 if let Some(modules) = &modules {
                     let coordinates =
                         modules.record(&result.stdout, cwd, &observed.opened_files, &mut graph)?;
+                    if !result.stderr.is_empty() {
+                        graph.source_probe = None;
+                    }
                     if let Some(probe) = graph.source_probe.as_mut() {
-                        probe.record_module_query(query, result.stdout, coordinates);
+                        probe.record_module_query(
+                            query,
+                            result.stdout,
+                            coordinates,
+                            &graph.auxiliary.create_parent_files,
+                        );
                     }
                 } else {
                     graph.inputs.extend(

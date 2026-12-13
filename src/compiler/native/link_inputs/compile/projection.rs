@@ -1,7 +1,9 @@
 //! Compiler-qualified source coordinates for a compound driver action.
 use super::{architecture_dependency_queries, external_assembler, gcc_frontend, preprocesses};
 use crate::{
-    build_runtime::{DiscoveryMode, MappedTree, TreeId, sandbox::SandboxInvocation},
+    build_runtime::{
+        DiscoveryMode, MappedTree, TreeId, TreePath, lexical_path, sandbox::SandboxInvocation,
+    },
     compiler::{
         CCompilerKind, Language, NativeCommand,
         args::{ArgsIter, Argument},
@@ -37,6 +39,27 @@ pub(in crate::compiler::native::link_inputs) struct SourceProbe {
 struct ModuleQueries {
     queries: Vec<(Vec<OsString>, Vec<u8>)>,
     coordinates: BTreeSet<PathBuf>,
+    outputs: BTreeSet<PathBuf>,
+}
+
+impl ModuleQueries {
+    fn projected_parents(&self, root: &Path) -> Result<BTreeSet<TreePath>> {
+        let mut parents = BTreeSet::new();
+        for output in &self.outputs {
+            let parent = lexical_path(output.parent().context("missing CMI parent")?);
+            if let Ok(relative) = parent.strip_prefix(root) {
+                let logical = Path::new(relocation::LOGICAL_ROOT).join(relative);
+                parents.insert(TreePath::new(
+                    logical
+                        .strip_prefix("/")?
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .to_vec(),
+                )?);
+            }
+        }
+        Ok(parents)
+    }
 }
 
 fn ordinary_frontend(program: &Path, args: &[OsString]) -> bool {
@@ -195,10 +218,12 @@ impl SourceProbe {
         query: Vec<OsString>,
         transcript: Vec<u8>,
         coordinates: BTreeSet<PathBuf>,
+        outputs: &BTreeSet<PathBuf>,
     ) {
         if let Some(modules) = &mut self.modules {
             modules.queries.push((query, transcript));
             modules.coordinates.extend(coordinates);
+            modules.outputs.extend(outputs.iter().cloned());
         }
     }
 
@@ -236,6 +261,10 @@ impl SourceProbe {
             ensure!(
                 output.status.success(),
                 "compound source preprocessing failed"
+            );
+            ensure!(
+                self.modules.is_none() || output.stderr.is_empty(),
+                "GCC module source observation contains diagnostics"
             );
             ensure!(
                 memchr::memmem::find(&output.stdout, b"#pragma GCC pch_preprocess").is_none()
@@ -296,6 +325,8 @@ pub(in crate::compiler::native::link_inputs) struct ProjectedSource {
     cwd: PathBuf,
     executable: PathBuf,
     queries: Vec<(Vec<OsString>, Vec<u8>)>,
+    module_parents: BTreeSet<TreePath>,
+    module: bool,
 }
 
 fn projected_command(
@@ -419,11 +450,27 @@ impl SourceObservation {
             cwd,
             executable: executable.to_owned(),
             queries,
+            module_parents: self
+                .modules
+                .as_ref()
+                .map(|modules| modules.projected_parents(root))
+                .transpose()?
+                .unwrap_or_default(),
+            module: self.is_module(),
         })
     }
 }
 
 impl ProjectedSource {
+    /// A projected producer uses a stable repository topology. Both the
+    /// original frontend and actual AST reader must qualify this inventory.
+    pub fn prepare_generated_parents(&self, inputs: &mut MappedTree) -> Result<()> {
+        for path in &self.module_parents {
+            inputs.add_directory(path.clone())?;
+        }
+        Ok(())
+    }
+
     /// Qualify the exact inventories which will enter native admission.
     /// The caller rechecks both identities during actual dispatch.
     pub fn verify(
@@ -466,7 +513,7 @@ impl ProjectedSource {
                 plan.discovery_output(Path::new("/usr/bin/bwrap"), &invocation, control)
             })?;
             ensure!(
-                result.stdout == *expected,
+                result.stdout == *expected && (!self.module || result.stderr.is_empty()),
                 "projected compound frontend observation differs"
             );
         }

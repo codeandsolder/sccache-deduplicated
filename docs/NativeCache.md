@@ -932,8 +932,10 @@ qualified source namespace only when both the ordinary source filename
 proof and the restricted AST reader reproduce their respective observations.
 Literal serialized source coordinates retain physical execution identity.
 Compiler-selected CMI files carry an explicit parent-creation contract:
-existing directory observations remain inputs, while an absent repository
-may be created by GCC inside the worker's writable ancestor. The caller
+exact execution preserves observed directory topology and permits GCC to
+create missing parents inside the worker's writable ancestor. Projected
+execution uses stable repository directories qualified by preprocessing and
+the actual AST reader, including diagnostic silence. The caller
 does not create directories during discovery or result verification.
 Publication creates missing parents only after all selected bytes have
 been verified, without replacing the repository or unrelated modules.
