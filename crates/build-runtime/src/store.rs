@@ -270,9 +270,7 @@ impl CapturedStage {
         {
             crate::disk::run(move || async move {
                 crate::disk::sync_all(Arc::clone(&file)).await?;
-                stage.metadata = file.metadata()?;
-                stage.allocation = store.inner.allocation_policy.stage(&stage.metadata)?;
-                stage.reconcile_shared_reservation(&store)?;
+                stage.measure_after_sync(&store, &file)?;
                 Ok(stage)
             })
             .await
@@ -281,13 +279,60 @@ impl CapturedStage {
         {
             tokio::task::spawn_blocking(move || {
                 file.sync_all()?;
-                stage.metadata = file.metadata()?;
-                stage.allocation = store.inner.allocation_policy.stage(&stage.metadata)?;
-                stage.reconcile_shared_reservation(&store)?;
+                stage.measure_after_sync(&store, &file)?;
                 Ok(stage)
             })
             .await?
         }
+    }
+}
+
+// A failed codec or destination operation irreversibly invalidates the
+// staging file. Only a verified digest may advance to durable sealing.
+enum PhysicalStageState {
+    Receiving(Box<blob_codec::BlobIngest>),
+    Verified,
+    Sealed,
+    Failed,
+}
+
+impl PhysicalStageState {
+    fn ensure_live(&self) -> Result<()> {
+        ensure!(
+            !matches!(self, Self::Failed),
+            "native staging already failed"
+        );
+        Ok(())
+    }
+
+    fn requires_codec_pool(&self) -> bool {
+        matches!(self, Self::Receiving(ingest) if ingest.requires_codec_pool())
+    }
+
+    fn feed(&mut self, destination: &mut impl Write, bytes: &[u8]) -> Result<()> {
+        self.ensure_live()?;
+        let Self::Receiving(ingest) = self else {
+            anyhow::bail!("native staging codec finalized");
+        };
+        let result = ingest.feed(destination, bytes, &mut io::sink());
+        if result.is_err() {
+            *self = Self::Failed;
+        }
+        result
+    }
+
+    fn verify(&mut self, destination: &mut impl Write) -> Result<()> {
+        self.ensure_live()?;
+        ensure!(
+            matches!(self, Self::Receiving(_)),
+            "native staging codec finalized"
+        );
+        let Self::Receiving(ingest) = std::mem::replace(self, Self::Failed) else {
+            unreachable!("receiving state was checked");
+        };
+        ingest.finish(destination)?;
+        *self = Self::Verified;
+        Ok(())
     }
 }
 
@@ -299,13 +344,11 @@ pub struct PhysicalStager {
     file: Arc<File>,
     path: TempPath,
     written: u64,
-    synced: bool,
     reservation: space::StagingReservation,
     shared_reservation: bool,
-    ingest: Option<Box<blob_codec::BlobIngest>>,
+    state: PhysicalStageState,
     encoded: Vec<u8>,
     expected: BlobRef,
-    failed: bool,
 }
 
 struct StagingWriter<'a> {
@@ -329,34 +372,30 @@ impl Write for StagingWriter<'_> {
 }
 
 impl PhysicalStager {
-    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        ensure!(!self.failed, "native staging already failed");
+    fn ensure_empty_pending(&self) -> Result<()> {
+        self.state.ensure_live()?;
         ensure!(
             self.encoded.is_empty(),
             "encoded native staging bytes not flushed"
         );
-        let result = self
-            .ingest
-            .as_mut()
-            .context("native staging codec finalized")?
-            .feed(
-                &mut StagingWriter {
-                    file: &self.file,
-                    offset: &mut self.written,
-                },
-                bytes,
-                &mut io::sink(),
-            );
-        self.failed = result.is_err();
-        result
+        Ok(())
+    }
+
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+        self.ensure_empty_pending()?;
+        self.state.feed(
+            &mut StagingWriter {
+                file: &self.file,
+                offset: &mut self.written,
+            },
+            bytes,
+        )
     }
 
     /// Whether a batch may perform compression or decompression.
     #[must_use = "determines whether processing requires the codec executor"]
     pub fn requires_codec_pool(&self) -> bool {
-        self.ingest
-            .as_deref()
-            .is_some_and(blob_codec::BlobIngest::requires_codec_pool)
+        self.state.requires_codec_pool()
     }
 
     /// Verify and encode a bounded batch without filesystem I/O.
@@ -364,29 +403,21 @@ impl PhysicalStager {
     /// # Errors
     /// Returns an error for malformed input or an unflushed previous batch.
     pub fn encode_pending(&mut self, bytes: &[u8]) -> Result<()> {
-        ensure!(!self.failed, "native staging already failed");
-        ensure!(
-            self.encoded.is_empty(),
-            "encoded native staging bytes not flushed"
-        );
-        let result = self
-            .ingest
-            .as_mut()
-            .context("native staging codec finalized")?
-            .feed(&mut self.encoded, bytes, &mut io::sink());
-        self.failed = result.is_err();
-        result
+        self.ensure_empty_pending()?;
+        self.state.feed(&mut self.encoded, bytes)
     }
 
-    pub(crate) fn flush_pending(&mut self) -> Result<()> {
-        ensure!(!self.failed, "native staging already failed");
+    fn flush_pending(&mut self) -> Result<()> {
+        self.state.ensure_live()?;
         let result = StagingWriter {
             file: &self.file,
             offset: &mut self.written,
         }
         .write_all(&self.encoded);
-        self.failed = result.is_err();
         self.encoded.clear();
+        if result.is_err() {
+            self.state = PhysicalStageState::Failed;
+        }
         result?;
         Ok(())
     }
@@ -396,18 +427,19 @@ impl PhysicalStager {
         clippy::future_not_send,
         reason = "runs only on the thread-local Compio completion driver"
     )]
-    pub(crate) async fn flush_pending_io(&mut self) -> Result<()> {
-        ensure!(!self.failed, "native staging already failed");
-        let buffer = std::mem::take(&mut self.encoded);
+    async fn flush_pending_io(&mut self) -> Result<()> {
+        self.state.ensure_live()?;
         let end = self
             .written
-            .checked_add(buffer.len() as u64)
+            .checked_add(self.encoded.len() as u64)
             .context("CAS file offset overflow")?;
-        let result = crate::disk::write_all(Arc::clone(&self.file), self.written, buffer).await;
-        self.failed = result.is_err();
-        self.encoded = result?;
+        // Never allow a partially written or cancelled buffer to be reused.
+        let state = std::mem::replace(&mut self.state, PhysicalStageState::Failed);
+        let buffer = std::mem::take(&mut self.encoded);
+        self.encoded = crate::disk::write_all(Arc::clone(&self.file), self.written, buffer).await?;
         self.encoded.clear();
         self.written = end;
+        self.state = state;
         Ok(())
     }
 
@@ -416,11 +448,19 @@ impl PhysicalStager {
         clippy::future_not_send,
         reason = "runs only on the thread-local Compio completion driver"
     )]
-    pub(crate) async fn finalize_io(&mut self) -> Result<()> {
-        ensure!(self.ingest.is_none(), "native staging codec not finalized");
+    async fn finalize_io(&mut self) -> Result<()> {
+        self.state.ensure_live()?;
+        if matches!(self.state, PhysicalStageState::Sealed) {
+            return Ok(());
+        }
+        ensure!(
+            matches!(self.state, PhysicalStageState::Verified),
+            "native staging codec not finalized"
+        );
         self.flush_pending_io().await?;
+        self.state = PhysicalStageState::Failed;
         crate::disk::seal_file(Arc::clone(&self.file)).await?;
-        self.synced = true;
+        self.state = PhysicalStageState::Sealed;
         Ok(())
     }
 
@@ -429,18 +469,8 @@ impl PhysicalStager {
     /// # Errors
     /// Returns an error for invalid content or pending unflushed bytes.
     pub fn finish_encoding(&mut self) -> Result<()> {
-        ensure!(!self.failed, "native staging already failed");
-        ensure!(
-            self.encoded.is_empty(),
-            "encoded native staging bytes not flushed"
-        );
-        let result = self
-            .ingest
-            .take()
-            .context("native staging codec finalized")?
-            .finish(&mut self.encoded);
-        self.failed = result.is_err();
-        result
+        self.ensure_empty_pending()?;
+        self.state.verify(&mut self.encoded)
     }
 
     /// Submit the pending encoded bytes to the completion driver.
@@ -483,11 +513,11 @@ impl PhysicalStager {
     /// # Errors
     /// Returns an error for failed validation or storage errors.
     pub fn finish(mut self) -> Result<StagedBlob> {
-        ensure!(!self.failed, "native staging already failed");
-        if !self.synced {
+        self.state.ensure_live()?;
+        if !matches!(self.state, PhysicalStageState::Sealed) {
             self.flush_pending().context(BlobDestinationError)?;
-            if let Some(ingest) = self.ingest.take() {
-                ingest.finish(&mut StagingWriter {
+            if matches!(self.state, PhysicalStageState::Receiving(_)) {
+                self.state.verify(&mut StagingWriter {
                     file: &self.file,
                     offset: &mut self.written,
                 })?;
@@ -532,6 +562,13 @@ impl StagedBlob {
 
     pub(crate) const fn provisional_allocation(&self) -> bool {
         self.allocation.provisional()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn measure_after_sync(&mut self, store: &NativeStore, file: &File) -> Result<()> {
+        self.metadata = file.metadata()?;
+        self.allocation = store.inner.allocation_policy.stage(&self.metadata)?;
+        self.reconcile_shared_reservation(store)
     }
 
     pub(crate) fn reconcile_shared_reservation(&self, store: &NativeStore) -> Result<()> {
@@ -1552,29 +1589,6 @@ impl Drop for Inner {
     }
 }
 
-struct ReservingReader<'a, R> {
-    source: R,
-    budget: &'a mut space::StageBudget,
-    seen: u64,
-    bounded: bool,
-}
-impl<R: Read> Read for ReservingReader<'_, R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.source.read(buffer)?;
-        let next = self
-            .seen
-            .checked_add(count as u64)
-            .ok_or_else(|| io::Error::other("native stage size overflow"))?;
-        if !self.bounded {
-            self.budget
-                .grow_for_blob(next, BlobEncoding::ZstdChunks)
-                .map_err(io::Error::other)?;
-        }
-        self.seen = next;
-        Ok(count)
-    }
-}
-
 #[cfg(target_os = "linux")]
 mod resident;
 #[cfg(target_os = "linux")]
@@ -2038,46 +2052,7 @@ impl NativeStore {
     /// # Errors
     /// Returns an error if the stream or filesystem fails.
     pub fn stage(&self, reader: impl Read) -> Result<StagedBlob> {
-        self.stage_compressed_inner(reader, None, space::StageBudget::new(self))
-    }
-
-    // Reserve the canonical physical extent forecast before the header or data writes.
-    pub(crate) fn stage_compressed_inner(
-        &self,
-        reader: impl Read,
-        bound: Option<u64>,
-        mut budget: space::StageBudget,
-    ) -> Result<StagedBlob> {
-        budget.grow_for_blob(bound.unwrap_or(0), BlobEncoding::ZstdChunks)?;
-        let mut staged = NamedTempFile::new_in(self.inner.root.join("staging"))?;
-        let reference = blob_codec::encode(
-            ReservingReader {
-                source: reader,
-                budget: &mut budget,
-                seen: 0,
-                bounded: bound.is_some(),
-            },
-            staged.as_file_mut(),
-            bound,
-        )?;
-        staged
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o400))?;
-        staged.as_file().sync_all()?;
-        let metadata = staged.as_file().metadata()?;
-        let allocation = self.inner.allocation_policy.stage(&metadata)?;
-        let reservation = budget.finish_verified(allocation.bytes())?;
-        let mut stage = StagedBlob {
-            path: staged.into_temp_path(),
-            metadata,
-            allocation,
-            reference,
-            encoding: BlobEncoding::ZstdChunks,
-            owner: Arc::clone(&self.inner),
-            reservation,
-        };
-        stage.admit_standalone(self)?;
-        Ok(stage)
+        space::StageBudget::new(self).stage_compressed(reader, None)
     }
 
     /// Verify incoming physical content and retain indexed compressed frames.
@@ -2164,13 +2139,11 @@ impl NativeStore {
             file: Arc::new(file),
             path,
             written,
-            synced: false,
             reservation,
             shared_reservation: true,
-            ingest: Some(Box::new(ingest)),
+            state: PhysicalStageState::Receiving(Box::new(ingest)),
             encoded: Vec::new(),
             expected,
-            failed: false,
         })
     }
 

@@ -725,6 +725,43 @@ fn exact_budget_allows_exact_verified_blob_but_rejects_oversize() -> Result<()> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn captured_output_holds_only_forecast_until_durable_sealing() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open_managed(1, dir.path(), dir.path(), policy())?;
+    let bytes = b"captured output".repeat(10_000);
+    let size = u64::try_from(bytes.len())?;
+    let forecast = store.staging_forecast(size, NativeStore::physical_encoding())?;
+    let captured = store
+        .reserve_staging(0)?
+        .try_stage_capture(size, bytes.as_slice())?
+        .context("capture must fit")?;
+    let before = store.space_status()?;
+    assert_eq!(before.forecast_bytes, Some(forecast));
+    assert_eq!(before.staged_bytes, Some(0));
+    assert_eq!(before.reserved_bytes, Some(0));
+
+    let staged = captured.seal().await?;
+    assert_eq!(
+        staged.reference(),
+        BlobRef {
+            id: ContentId::of(&bytes),
+            size
+        }
+    );
+    let after = store.space_status()?;
+    assert_eq!(after.forecast_bytes, Some(0));
+    assert_eq!(after.staged_bytes, Some(staged.allocated_bytes()));
+    assert_eq!(after.reserved_bytes, Some(0));
+    drop(staged);
+    let released = store.space_status()?;
+    assert_eq!(released.forecast_bytes, Some(0));
+    assert_eq!(released.staged_bytes, Some(0));
+    assert_eq!(released.reserved_bytes, Some(0));
+    Ok(())
+}
+
 #[test]
 fn staged_release_never_waits_for_space_admission_lock() -> Result<()> {
     let temp = tempfile::tempdir()?;

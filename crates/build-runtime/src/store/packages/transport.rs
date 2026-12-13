@@ -481,11 +481,7 @@ mod tests {
         };
         // Force the preexisting encoded representation to test an original
         // package whose content ID was already occupied by that CAS layout.
-        let staged = store.stage_compressed_inner(
-            original.as_slice(),
-            None,
-            crate::StageBudget::new(&store),
-        )?;
+        let staged = crate::StageBudget::new(&store).stage_compressed(original.as_slice(), None)?;
         let reference = staged.reference();
         let tree = TreeManifest {
             root: policy.directory,

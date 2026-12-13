@@ -55,10 +55,9 @@ pub(super) fn capture_regular(
 ) -> Result<StagedBlob> {
     let file = crate::source::open_pinned_data(file, stat)?;
     let size = u64::try_from(stat.st_size)?;
-    let blob = store.stage_compressed_inner(
+    let blob = crate::StageBudget::new(store).stage_compressed(
         crate::checkpoint::CheckedReader::new(&file, check),
         Some(size),
-        crate::store::space::StageBudget::new(store),
     )?;
     unchanged(stat, &fstat(&file)?)?;
     ensure!(
