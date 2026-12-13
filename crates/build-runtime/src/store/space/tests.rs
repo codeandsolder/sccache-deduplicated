@@ -1535,7 +1535,9 @@ async fn late_duplicate_upload_only_admits_new_physical_content() -> Result<()> 
     store.evict(old)?;
     store.evict(late)?;
     assert_eq!(store.collect_garbage(8)?.blobs, 0);
-    let lease = transfer.publish_async(&store, manifest).await?;
+    let lease = transfer
+        .publish_async(&store, crate::VerifiedOwnerManifest::new(manifest)?)
+        .await?;
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     assert_eq!(store.stats()?.blobs, 3);
     for text in payloads {

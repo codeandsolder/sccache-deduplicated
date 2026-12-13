@@ -13,7 +13,10 @@ use crate::store::{
     memo::{Slots, weak_live},
     space::UsageRoot,
 };
-use crate::{BlobRef, NativeStore, StagedBlob, TreeId, TreeLease, UploadReservation};
+use crate::{
+    BlobRef, NativeStore, StagedBlob, TreeId, TreeLease, TreeManifest, UploadReservation,
+    VerifiedOwnerManifest,
+};
 
 type Flight = OnceCell<Arc<TreeLease>>;
 
@@ -45,6 +48,15 @@ impl TreeSlot {
     }
 
     fn lookup(&self, store: &NativeStore, id: TreeId) -> Result<Option<Arc<TreeLease>>> {
+        self.lookup_with(store, id, || store.lookup_tree(id))
+    }
+
+    fn lookup_with(
+        &self,
+        store: &NativeStore,
+        id: TreeId,
+        load: impl FnOnce() -> Result<Option<TreeLease>>,
+    ) -> Result<Option<Arc<TreeLease>>> {
         let mut slot = self
             .lease
             .lock()
@@ -54,7 +66,7 @@ impl TreeSlot {
             store.inner.lock_pins()?.touch(UsageRoot::Tree(id));
             return Ok(Some(lease));
         }
-        let lease = store.lookup_tree(id)?.map(Arc::new);
+        let lease = load()?.map(Arc::new);
         if let Some(lease) = &lease {
             *slot = Arc::downgrade(lease);
         }
@@ -77,6 +89,11 @@ impl TreeSlot {
             .lock()
             .map_err(|_| anyhow!("tree lease lock poisoned"))?;
         if let Some(existing) = slot.upgrade() {
+            ensure!(
+                std::ptr::eq(existing.manifest(), lease.manifest())
+                    || existing.manifest() == lease.manifest(),
+                "conflicting native tree"
+            );
             return Ok(existing);
         }
         let lease = Arc::new(lease);
@@ -113,6 +130,34 @@ impl NativeStore {
             .tree_slots
             .slot(id, TreeSlot::is_live)?
             .lookup(self, id)
+    }
+
+    pub(crate) fn lookup_shared_verified_tree(
+        &self,
+        tree: &VerifiedOwnerManifest<TreeManifest>,
+    ) -> Result<Option<Arc<TreeLease>>> {
+        let id = tree.id();
+        let lease = self
+            .inner
+            .tree_slots
+            .slot(id, TreeSlot::is_live)?
+            .lookup_with(self, id, || self.lookup_verified_tree(tree))?;
+        if let Some(lease) = &lease {
+            ensure!(
+                std::ptr::eq(lease.manifest(), tree.manifest())
+                    || lease.manifest() == tree.manifest(),
+                "conflicting native tree"
+            );
+        }
+        Ok(lease)
+    }
+
+    pub(crate) fn remember_shared_tree(&self, lease: TreeLease) -> Result<Arc<TreeLease>> {
+        let id = lease.id();
+        self.inner
+            .tree_slots
+            .slot(id, TreeSlot::is_live)?
+            .remember(self, id, lease)
     }
 
     /// Acquire an exact blob through the shared per-content tree flight.

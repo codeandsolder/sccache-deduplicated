@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::BTreeMap,
     fs::File,
     sync::{Arc, MutexGuard},
@@ -15,7 +14,7 @@ use super::{
     UploadReservation, encoding, release_pin,
     space::{Root, UsageRoot},
 };
-use crate::{BlobRef, ContentId, TreeId, TreeManifest, TreeRecipe};
+use crate::{BlobRef, ContentId, TreeId, TreeManifest, TreeRecipe, VerifiedOwnerManifest};
 
 #[derive(Clone, Copy)]
 enum TreeEviction {
@@ -36,25 +35,65 @@ mod acquisition;
 pub use acquisition::BlobAcquisition;
 pub(super) use acquisition::TreeSlots;
 
+enum PublicationManifest<'a> {
+    Borrowed(&'a TreeManifest),
+    Shared(Arc<TreeManifest>),
+}
+
+impl PublicationManifest<'_> {
+    fn as_ref(&self) -> &TreeManifest {
+        match self {
+            Self::Borrowed(manifest) => manifest,
+            Self::Shared(manifest) => manifest,
+        }
+    }
+
+    fn into_shared(self) -> Arc<TreeManifest> {
+        match self {
+            Self::Borrowed(manifest) => Arc::new(manifest.clone()),
+            Self::Shared(manifest) => manifest,
+        }
+    }
+}
+
 pub(super) struct PreparedTree<'a> {
     id: TreeId,
-    manifest: Cow<'a, TreeManifest>,
-    blobs: BTreeMap<ContentId, u64>,
+    manifest: PublicationManifest<'a>,
+    blobs: Arc<BTreeMap<ContentId, u64>>,
     staged: BTreeMap<ContentId, StagedBlob>,
 }
 
 impl<'a> PreparedTree<'a> {
     pub(super) fn new(
         store: &NativeStore,
-        manifest: Cow<'a, TreeManifest>,
+        manifest: &'a TreeManifest,
         staged: Vec<StagedBlob>,
     ) -> Result<Self> {
         let (id, blobs) = manifest.identity_and_blobs()?;
+        #[cfg(test)]
+        store
+            .inner
+            .reservation_observation
+            .tree_verification(manifest.entries.len(), blobs.len());
         let staged = store.prepare_staging(&blobs, staged)?;
         Ok(Self {
             id,
-            manifest,
-            blobs,
+            manifest: PublicationManifest::Borrowed(manifest),
+            blobs: Arc::new(blobs),
+            staged,
+        })
+    }
+
+    pub(super) fn from_verified(
+        store: &NativeStore,
+        tree: &VerifiedOwnerManifest<TreeManifest>,
+        staged: Vec<StagedBlob>,
+    ) -> Result<Self> {
+        let staged = store.prepare_staging(tree.blobs(), staged)?;
+        Ok(Self {
+            id: tree.id(),
+            manifest: PublicationManifest::Shared(tree.shared_manifest()),
+            blobs: tree.shared_blobs(),
             staged,
         })
     }
@@ -64,7 +103,7 @@ impl<'a> PreparedTree<'a> {
     // another queued request is not its implicit source of content.
     pub(super) fn preflight(&self, store: &NativeStore, read: &ReadTransaction) -> Result<bool> {
         let trees = read.open_table(TREES)?;
-        let exists = tree_exists(&trees, self.id, &self.manifest)?;
+        let exists = tree_exists(store, &trees, self.id, self.manifest.as_ref())?;
         let complete = store.preflight_blobs(read, &self.blobs, &self.staged, exists)?;
         Ok(exists && complete)
     }
@@ -78,7 +117,7 @@ impl<'a> PreparedTree<'a> {
         store.attach_tree(
             write,
             self.id,
-            &self.manifest,
+            self.manifest.as_ref(),
             &self.blobs,
             std::mem::take(&mut self.staged),
             publication,
@@ -86,11 +125,12 @@ impl<'a> PreparedTree<'a> {
     }
 
     pub(super) fn lease(self, store: &NativeStore) -> Result<TreeLease> {
-        store.lease_prepared_tree(self.id, self.manifest.into_owned(), self.blobs)
+        store.lease_prepared_tree(self.id, self.manifest.into_shared(), self.blobs)
     }
 }
 
 fn tree_exists(
+    store: &NativeStore,
     trees: &impl ReadableTable<&'static [u8; 32], &'static [u8]>,
     id: TreeId,
     manifest: &TreeManifest,
@@ -98,12 +138,47 @@ fn tree_exists(
     let Some(stored) = trees.get(&id.0)? else {
         return Ok(false);
     };
-    let stored: TreeManifest = encoding().decode(stored.value())?;
+    let stored = store.decode_tree_declaration(stored.value())?;
     ensure!(stored == *manifest, "conflicting native tree");
     Ok(true)
 }
 
 impl NativeStore {
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "Store-local verification work accounting is test-only"
+        )
+    )]
+    pub(crate) fn verify_tree_declaration(
+        &self,
+        manifest: TreeManifest,
+    ) -> Result<Arc<VerifiedOwnerManifest<TreeManifest>>> {
+        let tree = VerifiedOwnerManifest::new(manifest)?;
+        #[cfg(test)]
+        self.inner
+            .reservation_observation
+            .tree_verification(tree.manifest().entries.len(), tree.blobs().len());
+        Ok(tree)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "Store-local verification work accounting is test-only"
+        )
+    )]
+    fn decode_tree_declaration(&self, encoded: &[u8]) -> Result<TreeManifest> {
+        let manifest: TreeManifest = encoding().decode(encoded)?;
+        #[cfg(test)]
+        self.inner
+            .reservation_observation
+            .tree_decode(manifest.entries.len());
+        Ok(manifest)
+    }
+
     /// Open indexed content without requiring a complete tree. The open descriptor
     /// remains valid across eviction. The caller must authorize the blob separately.
     ///
@@ -279,7 +354,7 @@ impl NativeStore {
         staged: Vec<StagedBlob>,
         package: Option<PackagePublication>,
     ) -> Result<TreeId> {
-        let mut prepared = PreparedTree::new(self, Cow::Borrowed(manifest), staged)?;
+        let mut prepared = PreparedTree::new(self, manifest, staged)?;
         let id = prepared.id;
         let complete = prepared.preflight(self, &self.inner.db.begin_read()?)?;
         if package.is_none() && complete {
@@ -314,7 +389,7 @@ impl NativeStore {
         publication: &mut Publication,
     ) -> Result<()> {
         let mut trees = write.open_table(TREES)?;
-        let exists = tree_exists(&trees, id, manifest)?;
+        let exists = tree_exists(self, &trees, id, manifest)?;
         self.attach_blobs(write, &id.0, blobs, staged, exists, publication)?;
         if !exists {
             trees.insert(&id.0, encoding().encode(manifest)?.as_slice())?;
@@ -377,10 +452,10 @@ impl NativeStore {
         Ok(TreeLease {
             data: LeasedContent {
                 inner: Arc::clone(&self.inner),
-                blobs,
+                blobs: Arc::new(blobs),
             },
             id,
-            manifest,
+            manifest: Arc::new(manifest),
             pins: Vec::new(),
             constituents: leases.into_values().collect(),
         })
@@ -389,8 +464,8 @@ impl NativeStore {
     pub(super) fn lease_prepared_tree(
         &self,
         id: TreeId,
-        manifest: TreeManifest,
-        blobs: BTreeMap<ContentId, u64>,
+        manifest: Arc<TreeManifest>,
+        blobs: Arc<BTreeMap<ContentId, u64>>,
     ) -> Result<TreeLease> {
         let mut pins = self.inner.lock_pins()?;
         let count = pins.trees.entry(id).or_default();
@@ -422,6 +497,45 @@ impl NativeStore {
         self.lookup_tree_in(id, &read, pins)
     }
 
+    // A verified offered declaration is sufficient to validate an exact
+    // stored manifest, but it does not prove that the local bytes exist.
+    fn lookup_verified_tree(
+        &self,
+        tree: &VerifiedOwnerManifest<TreeManifest>,
+    ) -> Result<Option<TreeLease>> {
+        let pins = self.inner.lock_pins()?;
+        let read = self.inner.db.begin_read()?;
+        Self::lookup_tree_record_in(tree.id(), &read, pins, |encoded, pins| {
+            self.lease_verified_tree_record(tree, encoded, pins)
+        })
+    }
+
+    fn lease_verified_tree_record(
+        &self,
+        tree: &VerifiedOwnerManifest<TreeManifest>,
+        encoded: &[u8],
+        pins: MutexGuard<'_, Pins>,
+    ) -> Result<Option<TreeLease>> {
+        let id = tree.id();
+        let pin = self.pin_indexed_tree(id, pins)?;
+        let stored = self.decode_tree_declaration(encoded)?;
+        ensure!(stored == *tree.manifest(), "conflicting native tree");
+        if !tree.blobs().is_empty() && !self.blobs_present(tree.blobs())? {
+            return Ok(None);
+        }
+        self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
+        Ok(Some(TreeLease {
+            data: LeasedContent {
+                inner: Arc::clone(&self.inner),
+                blobs: tree.shared_blobs(),
+            },
+            id,
+            manifest: tree.shared_manifest(),
+            pins: vec![pin],
+            constituents: Vec::new(),
+        }))
+    }
+
     // Package identity and its tree must be resolved from one index
     // snapshot while eviction cannot remove the root.
     pub(super) fn lookup_tree_in(
@@ -430,6 +544,17 @@ impl NativeStore {
         read: &ReadTransaction,
         pins: MutexGuard<'_, Pins>,
     ) -> Result<Option<TreeLease>> {
+        Self::lookup_tree_record_in(id, read, pins, |encoded, pins| {
+            self.lease_indexed_tree_record(id, encoded, pins)
+        })
+    }
+
+    fn lookup_tree_record_in(
+        id: TreeId,
+        read: &ReadTransaction,
+        pins: MutexGuard<'_, Pins>,
+        lease: impl FnOnce(&[u8], MutexGuard<'_, Pins>) -> Result<Option<TreeLease>>,
+    ) -> Result<Option<TreeLease>> {
         if pins.evicting.contains(&Root::Tree(id)) {
             return Ok(None);
         }
@@ -437,7 +562,7 @@ impl NativeStore {
         let Some(record) = trees.get(&id.0)? else {
             return Ok(None);
         };
-        self.lease_indexed_tree_record(id, record.value(), pins)
+        lease(record.value(), pins)
     }
 
     // The caller has resolved the indexed root and checked eviction under
@@ -470,10 +595,10 @@ impl NativeStore {
             .map(|record| TreeLease {
                 data: LeasedContent {
                     inner: Arc::clone(&self.inner),
-                    blobs: record.blobs,
+                    blobs: Arc::new(record.blobs),
                 },
                 id,
-                manifest: record.manifest,
+                manifest: Arc::new(record.manifest),
                 pins: vec![record.pin],
                 constituents: Vec::new(),
             }))
@@ -504,8 +629,12 @@ impl NativeStore {
         // Pin before validating the manifest and files, without retaining
         // the shared pin mutex during filesystem or digest work.
         let pin = self.pin_indexed_tree(id, pins)?;
-        let manifest: TreeManifest = encoding().decode(encoded)?;
+        let manifest = self.decode_tree_declaration(encoded)?;
         let (actual, blobs) = manifest.identity_and_blobs()?;
+        #[cfg(test)]
+        self.inner
+            .reservation_observation
+            .tree_verification(manifest.entries.len(), blobs.len());
         ensure!(actual == id, "invalid indexed tree");
         let required = if let Some(required) = required {
             ensure!(
@@ -616,7 +745,7 @@ impl NativeStore {
 pub struct TreeLease {
     data: LeasedContent,
     id: TreeId,
-    manifest: TreeManifest,
+    manifest: Arc<TreeManifest>,
     pins: Vec<TreePin>,
     constituents: Vec<Arc<Self>>,
 }
@@ -645,7 +774,7 @@ impl TreeLease {
     }
 
     #[must_use = "the manifest describes the leased tree"]
-    pub const fn manifest(&self) -> &TreeManifest {
+    pub fn manifest(&self) -> &TreeManifest {
         &self.manifest
     }
 }

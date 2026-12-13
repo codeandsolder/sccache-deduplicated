@@ -799,7 +799,12 @@ async fn resident_roots_reject_modified_staging_in_every_publication_path() -> R
             .publish(&fingerprint, &manifest, vec![changed()?], ActionMode::Reuse)
             .is_err()
     );
-    let (bad_tree, bad_result, valid) = tokio::join!(
+    let (bad_tree, bad_verified_tree, bad_result, valid) = tokio::join!(
+        store.publish_verified_tree_pinned_async(
+            crate::VerifiedOwnerManifest::new(tree.clone())?,
+            vec![changed()?],
+            ()
+        ),
         store.publish_tree_pinned_async(tree.clone(), vec![changed()?], ()),
         store.publish_pinned_async(
             fingerprint.clone(),
@@ -817,6 +822,7 @@ async fn resident_roots_reject_modified_staging_in_every_publication_path() -> R
         ),
     );
     assert!(bad_tree.is_err());
+    assert!(bad_verified_tree.is_err());
     assert!(bad_result.is_err());
     let valid = valid?;
     let mut bytes = Vec::new();

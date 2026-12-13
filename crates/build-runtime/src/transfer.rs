@@ -2,10 +2,13 @@
 
 use crate::{
     BlobRef, ContentId, NativeServiceBusy, NativeStore, NativeUploadAlreadyStaged, StagedBlob,
-    TreeLease, TreeManifest, UploadReservation,
+    TreeLease, TreeManifest, UploadReservation, VerifiedOwnerManifest,
 };
 use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Verified worker ingress transfer state for immutable tree publication.
 pub struct Transfer {
@@ -126,7 +129,7 @@ impl Transfer {
     pub(crate) async fn publish_async(
         self,
         store: &NativeStore,
-        manifest: TreeManifest,
+        tree: Arc<VerifiedOwnerManifest<TreeManifest>>,
     ) -> Result<TreeLease> {
         let Self {
             reservation,
@@ -134,7 +137,7 @@ impl Transfer {
             ..
         } = self;
         store
-            .publish_tree_pinned_async(manifest, staged.into_values().collect(), reservation)
+            .publish_verified_tree_pinned_async(tree, staged.into_values().collect(), reservation)
             .await
     }
 }
