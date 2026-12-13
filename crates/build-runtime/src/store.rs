@@ -976,7 +976,7 @@ struct Publication {
     // Drop newly installed but unindexed files before their staging charges.
     uncommitted: UncommittedFiles,
     #[cfg(target_os = "linux")]
-    fresh_leases: Vec<read_leases::PendingLease>,
+    fresh_leases: Vec<read_leases::PendingReadLease>,
     directories: BTreeSet<PathBuf>,
     reservations: Vec<space::StagingReservation>,
     changed: Vec<ContentId>,
@@ -1385,12 +1385,16 @@ impl Inner {
         if let Some(lease) = self.integrity.protect_staged(&blob) {
             publication.fresh_leases.push(lease);
         }
+        #[cfg(target_os = "linux")]
+        let (id, version) = (blob.reference.id, crate::FileVersion::from(&blob.metadata));
         let StagedBlob {
             path: staged_path,
             reservation,
             ..
         } = blob;
         staged_path.persist(&path)?;
+        #[cfg(target_os = "linux")]
+        self.integrity.forget_replaced(id, version);
         publication.uncommitted.0.push(path);
         // Keep this reservation until the durable index accounts for the inode.
         publication.reservations.push(reservation);

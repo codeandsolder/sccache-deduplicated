@@ -6,9 +6,9 @@
 use std::{
     fs::File,
     num::NonZeroUsize,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -17,22 +17,22 @@ use std::{
 use crate::{BlobEncoding, BlobRef, ContentId, FileVersion};
 use lru::LruCache;
 
-type Key = (u64, ContentId);
-type Inode = (i128, i128);
+type ReadLeaseKey = (u64, ContentId);
+type ReadLeaseInode = (i128, i128);
 
-static BROKER: OnceLock<Option<Broker>> = OnceLock::new();
+static BROKER: OnceLock<Option<ReadLeaseBroker>> = OnceLock::new();
 static NEXT_STORE: AtomicU64 = AtomicU64::new(1);
 
-pub(super) struct Lease {
+pub(super) struct CasReadLease {
     file: File,
-    inode: Inode,
+    inode: ReadLeaseInode,
     blob: BlobRef,
     encoding: BlobEncoding,
     held: AtomicBool,
     verified: AtomicBool,
 }
 
-impl Lease {
+impl CasReadLease {
     pub(super) fn current(&self) -> bool {
         self.held.load(Ordering::Acquire)
             // SAFETY: F_GETLEASE takes no variadic argument; the fd is live.
@@ -46,30 +46,30 @@ impl Lease {
         }
     }
 
-    fn matches(&self, inode: Inode, blob: BlobRef, encoding: BlobEncoding) -> bool {
+    fn matches(&self, inode: ReadLeaseInode, blob: BlobRef, encoding: BlobEncoding) -> bool {
         self.inode == inode && self.blob == blob && self.encoding == encoding
     }
 }
 
-impl Drop for Lease {
+impl Drop for CasReadLease {
     fn drop(&mut self) {
         self.release();
     }
 }
 
-struct State {
-    leases: LruCache<Key, Arc<Lease>>,
+struct ReadLeaseState {
+    leases: LruCache<ReadLeaseKey, Arc<CasReadLease>>,
     running: bool,
 }
 
-impl State {
-    fn remove(&mut self, key: &Key) {
+impl ReadLeaseState {
+    fn remove(&mut self, key: &ReadLeaseKey) {
         if let Some(lease) = self.leases.pop(key) {
             lease.release();
         }
     }
 
-    fn release_matching(&mut self, predicate: impl Fn(&Key, &Lease) -> bool) {
+    fn release_matching(&mut self, predicate: impl Fn(&ReadLeaseKey, &CasReadLease) -> bool) {
         let keys = self
             .leases
             .iter()
@@ -81,61 +81,63 @@ impl State {
     }
 }
 
-struct Broker {
-    state: Arc<Mutex<State>>,
+struct ReadLeaseBroker {
+    state: Arc<Mutex<ReadLeaseState>>,
     tid: libc::pid_t,
 }
 
-impl Broker {
+impl ReadLeaseBroker {
     fn start() -> Option<Self> {
         // Leave the overwhelming majority of descriptors for active I/O.
         let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile)
             .current
             .unwrap_or(u64::MAX);
         let capacity = NonZeroUsize::new(usize::try_from((limit / 8).min(4096)).ok()?)?;
-        let state = Arc::new(Mutex::new(State {
+        let state = Arc::new(Mutex::new(ReadLeaseState {
             leases: LruCache::new(capacity),
             running: true,
         }));
         let worker = Arc::clone(&state);
         let (ready, receive) = mpsc::sync_channel(0);
-        std::thread::Builder::new()
-            .name("cas-lease-break".into())
-            .spawn(move || {
-                let Some(signals) = block_break_signal() else {
-                    return;
-                };
-                // SAFETY: gettid has no arguments or preconditions.
-                let tid = unsafe { libc::gettid() };
-                if ready.send(tid).is_err() {
-                    return;
-                }
-                loop {
-                    let mut signal = 0;
-                    // SAFETY: the initialized signal set is blocked on this
-                    // thread, and signal points to writable integer storage.
-                    let result = unsafe { libc::sigwait(&raw const signals, &raw mut signal) };
-                    let mut state = worker
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if result != 0 {
-                        state.running = false;
-                        state.release_matching(|_, _| true);
+        drop(
+            std::thread::Builder::new()
+                .name("cas-lease-break".into())
+                .spawn(move || {
+                    let Some(signals) = block_break_signal() else {
+                        return;
+                    };
+                    // SAFETY: gettid has no arguments or preconditions.
+                    let tid = unsafe { libc::gettid() };
+                    if ready.send(tid).is_err() {
                         return;
                     }
-                    // Ordinary SIGIO can coalesce. Inspect every lease on a
-                    // break, not only the descriptor that triggered it.
-                    state.release_matching(|_, lease| !lease.current());
-                }
-            })
-            .ok()?;
+                    loop {
+                        let mut signal = 0;
+                        // SAFETY: the initialized signal set is blocked on this
+                        // thread, and signal points to writable integer storage.
+                        let result = unsafe { libc::sigwait(&raw const signals, &raw mut signal) };
+                        let mut state = worker
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if result != 0 {
+                            state.running = false;
+                            state.release_matching(|_, _| true);
+                            return;
+                        }
+                        // Ordinary SIGIO can coalesce. Inspect every lease on a
+                        // break, not only the descriptor that triggered it.
+                        state.release_matching(|_, lease| !lease.current());
+                    }
+                })
+                .ok()?,
+        );
         Some(Self {
             state,
             tid: receive.recv().ok()?,
         })
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+    fn state(&self) -> std::sync::MutexGuard<'_, ReadLeaseState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -210,12 +212,12 @@ impl StoreLeases {
         blob: BlobRef,
         encoding: BlobEncoding,
         version: FileVersion,
-    ) -> Option<Arc<Lease>> {
+    ) -> Option<Arc<CasReadLease>> {
         let broker = BROKER.get().and_then(Option::as_ref)?;
         let mut state = broker.state();
         let key = (self.0, blob.id);
         let lease = state.leases.get(&key)?;
-        if !lease.current() || !lease.matches(version.inode_identity(), blob, encoding) {
+        if !lease.matches(version.inode_identity(), blob, encoding) {
             state.remove(&key);
             return None;
         }
@@ -229,15 +231,15 @@ impl StoreLeases {
     // be released immediately if a writer attempts to open its inode.
     pub(super) fn protect(
         &self,
-        file: &File,
+        file: File,
         blob: BlobRef,
         encoding: BlobEncoding,
         version: FileVersion,
-    ) -> Option<PendingLease> {
+    ) -> Option<PendingReadLease> {
         if !local_lease_filesystem(&file) {
             return None;
         }
-        let broker = BROKER.get_or_init(Broker::start).as_ref()?;
+        let broker = BROKER.get_or_init(ReadLeaseBroker::start).as_ref()?;
         let mut state = broker.state();
         let key = (self.0, blob.id);
         if !state.running
@@ -248,11 +250,10 @@ impl StoreLeases {
             return None;
         }
         state.remove(&key);
-        use std::os::unix::fs::MetadataExt as _;
         if file.metadata().ok()?.nlink() == 0 || !set_read_lease(&file, broker.tid) {
             return None;
         }
-        let lease = Arc::new(Lease {
+        let lease = Arc::new(CasReadLease {
             file,
             inode: version.inode_identity(),
             blob,
@@ -263,9 +264,9 @@ impl StoreLeases {
         if let Some((_, evicted)) = state.leases.push(key, Arc::clone(&lease)) {
             evicted.release();
         }
-        Some(PendingLease {
+        Some(PendingReadLease {
             key,
-            lease,
+            lease: Arc::downgrade(&lease),
             committed: false,
         })
     }
@@ -273,6 +274,20 @@ impl StoreLeases {
     pub(super) fn forget(&self, id: ContentId) {
         if let Some(broker) = BROKER.get().and_then(Option::as_ref) {
             broker.state().remove(&(self.0, id));
+        }
+    }
+
+    pub(super) fn forget_replaced(&self, id: ContentId, inode: ReadLeaseInode) {
+        if let Some(broker) = BROKER.get().and_then(Option::as_ref) {
+            let mut state = broker.state();
+            let key = (self.0, id);
+            if state
+                .leases
+                .peek(&key)
+                .is_some_and(|lease| lease.inode != inode)
+            {
+                state.remove(&key);
+            }
         }
     }
 }
@@ -285,22 +300,24 @@ impl Drop for StoreLeases {
     }
 }
 
-pub(super) struct PendingLease {
-    key: Key,
-    lease: Arc<Lease>,
+pub(super) struct PendingReadLease {
+    key: ReadLeaseKey,
+    lease: Weak<CasReadLease>,
     committed: bool,
 }
 
-impl PendingLease {
+impl PendingReadLease {
     pub(super) fn commit(mut self) {
-        if self.lease.current() {
-            self.lease.verified.store(true, Ordering::Release);
+        if let Some(lease) = self.lease.upgrade()
+            && lease.current()
+        {
+            lease.verified.store(true, Ordering::Release);
             self.committed = true;
         }
     }
 }
 
-impl Drop for PendingLease {
+impl Drop for PendingReadLease {
     fn drop(&mut self) {
         if !self.committed
             && let Some(broker) = BROKER.get().and_then(Option::as_ref)
@@ -309,7 +326,7 @@ impl Drop for PendingLease {
             if state
                 .leases
                 .peek(&self.key)
-                .is_some_and(|lease| Arc::ptr_eq(lease, &self.lease))
+                .is_some_and(|lease| std::ptr::eq(Arc::as_ptr(lease), self.lease.as_ptr()))
             {
                 state.remove(&self.key);
             }

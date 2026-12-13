@@ -115,7 +115,7 @@ impl Integrity {
     pub(super) fn protect_staged(
         &self,
         stage: &super::StagedBlob,
-    ) -> Option<super::read_leases::PendingLease> {
+    ) -> Option<super::read_leases::PendingReadLease> {
         self.leases.protect(
             stage.open_file().ok()?,
             stage.reference,
@@ -129,6 +129,11 @@ impl Integrity {
         self.leases.forget(id);
         #[cfg(not(target_os = "linux"))]
         let _ = id;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn forget_replaced(&self, id: ContentId, version: FileVersion) {
+        self.leases.forget_replaced(id, version.inode_identity());
     }
 
     #[cfg(target_os = "linux")]
@@ -154,6 +159,8 @@ impl Integrity {
     ) -> Result<Verification> {
         #[cfg(test)]
         self.digest_bytes.fetch_add(blob.size, Ordering::Relaxed);
+        #[cfg(not(test))]
+        let _ = self;
         verify_open_inode(reader, blob, version)
     }
 
