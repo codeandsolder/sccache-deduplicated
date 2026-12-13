@@ -128,12 +128,6 @@ fn test_run_log() -> Result<()> {
     Ok(())
 }
 
-/// This test checks that changing an environment variable reference by env! is detected by
-/// sccache, causes a rebuild and is correctly printed to stdout.
-fn rust_cargo_env_dependency(fleet: &mut WarmDistFixture) -> Result<()> {
-    test_rust_cargo_env_dep(SccacheTest::new(fleet)?)
-}
-
 fn profile_fixture(fleet: &mut WarmDistFixture) -> Result<SccacheTest<'_>> {
     let mut test = SccacheTest::new(fleet)?;
     // Keep every generated profile inside the fixture, including profiles
@@ -191,12 +185,9 @@ fn assert_rust_stages(hits: u64, misses: u64) {
 }
 
 /// Test that building a simple Rust crate with cargo using sccache results in a cache hit
-/// when built a second time and a cache miss, when the environment variable referenced via
-/// env! is changed.
+/// when built a second time.
 fn test_rust_cargo_cmd(cmd: &str, test_info: &SccacheTest) -> Result<()> {
-    // `cargo clean` first, just to be sure there's no leftover build objects.
-    cargo_clean(test_info)?;
-
+    // SccacheTest owns a new, empty target directory.
     // Now build the crate with cargo.
     harness::cargo_command()
         .args([cmd, "--color=never"])
@@ -231,43 +222,92 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: &SccacheTest) -> Result<()> {
     Ok(())
 }
 
-fn test_rust_cargo_env_dep(test_info: SccacheTest) -> Result<()> {
-    cargo_clean(&test_info)?;
-    // Now build the crate with cargo.
-    harness::cargo_command()
-        .args(["run", "--color=never"])
-        .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
+/// One cold build, one replay, and one environment mutation exercise the
+/// Cargo build, CLI color, stage accounting, artifact replay and invalidation
+/// contracts together. The target directory is fresh; the worker must be cold.
+fn rust_cargo_build_cache_contract(fleet: &mut WarmDistFixture) -> Result<()> {
+    let test = SccacheTest::new(fleet)?;
+    let run = |subcommand: &str, color: &str, value: &str| {
+        let mut command = harness::cargo_command();
+        command
+            .args([subcommand, color, "-vv"])
+            .envs(test.env.iter().cloned())
+            .env("TEST_ENV_VAR", value)
+            .env("SCCACHE_LOG", "sccache::native_action=info")
+            .env("RUST_LOG_STYLE", "never")
+            .current_dir(CRATE_DIR.as_os_str());
+        command
+    };
+    let cold = run("build", "--color=never", "1")
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
+        .try_success()?;
+    std::process::Command::new(test.path().join("cargo/debug/mybin"))
+        .current_dir(test.path())
+        .assert()
         .try_stdout(predicates::str::contains("Env var: 1"))?
         .try_success()?;
-    let first = cargo_stats(&test_info)?;
+    let first = cargo_stats(&test)?;
+    assert_eq!(first.cache_hits.all(), 0, "{first:?}");
+    assert_eq!(first.cache_misses.get("Rust"), Some(&4), "{first:?}");
+    assert_eq!(first.dist_compiles.values().sum::<usize>(), 4);
     assert_eq!(first.dist_errors, 0);
-    // Clean it so we can build it again.
-    cargo_clean(&test_info)?;
+    verify_text_stats(&test, "0\\.00")?;
 
-    harness::cargo_command()
-        .args(["run", "--color=always"])
-        .envs(test_info.env.iter().cloned())
-        .env("TEST_ENV_VAR", "OTHER_VALUE")
-        .current_dir(CRATE_DIR.as_os_str())
+    cargo_clean(&test)?;
+    let warm = run("run", "--color=always", "1")
+        .assert()
+        .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
+        .try_stdout(predicates::str::contains("Env var: 1"))?
+        .try_success()?;
+    let replay = cargo_stats(&test)?;
+    let report = || {
+        format!(
+            "cold:\n{}\nwarm:\n{}\nstats: {replay:?}",
+            String::from_utf8_lossy(&cold.get_output().stderr),
+            String::from_utf8_lossy(&warm.get_output().stderr),
+        )
+    };
+    assert_eq!(replay.cache_hits.get("Rust"), Some(&4), "{}", report());
+    assert_eq!(replay.cache_misses.get("Rust"), Some(&4), "{}", report());
+    assert_eq!(replay.dist_compiles, first.dist_compiles, "{}", report());
+    assert_eq!(replay.dist_errors, 0);
+    verify_text_stats(&test, "50\\.00")?;
+
+    // Change only the caller's environment: unchanged dependencies replay,
+    // but the affected executable must run with the new compile-time value.
+    cargo_clean(&test)?;
+    run("run", "--color=always", "OTHER_VALUE")
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_stdout(predicates::str::contains("Env var: OTHER_VALUE"))?
         .try_success()?;
-
-    // The dependency should replay while the changed environment must
-    // execute new work. Prior stages may already have populated the cache.
-    let changed = cargo_stats(&test_info)?;
-    assert!(changed.cache_hits.all() > first.cache_hits.all());
-    assert!(changed.cache_misses.all() > first.cache_misses.all());
+    let changed = cargo_stats(&test)?;
+    assert!(changed.cache_hits.all() > replay.cache_hits.all());
+    assert!(changed.cache_misses.all() > replay.cache_misses.all());
     assert!(
-        changed.dist_compiles.values().sum::<usize>() > first.dist_compiles.values().sum::<usize>()
+        changed.dist_compiles.values().sum::<usize>()
+            > replay.dist_compiles.values().sum::<usize>()
     );
     assert_eq!(changed.dist_errors, 0);
+    Ok(())
+}
 
-    drop(test_info);
+fn verify_text_stats(test: &SccacheTest<'_>, percentage: &str) -> Result<()> {
+    for (advanced, language) in [(false, "Rust"), (true, "rust")] {
+        test.show_text_stats(advanced)?
+            .try_stdout(
+                predicates::str::is_match(format!(r"Cache hits rate\s+{percentage}\s%"))?
+                    .from_utf8(),
+            )?
+            .try_stdout(
+                predicates::str::is_match(format!(
+                    r"Cache hits rate \({language}\)\s+{percentage}\s%"
+                ))?
+                .from_utf8(),
+            )?
+            .try_success()?;
+    }
     Ok(())
 }
 
@@ -435,13 +475,18 @@ fn rust_cargo_dep_info_from_other_checkout(fleet: &mut WarmDistFixture) -> Resul
 #[serial]
 fn test_rust_cargo_staged_build_contracts() -> Result<()> {
     run_warm_regressions(&[
+        (
+            "Cargo build, replay and environment mutation",
+            rust_cargo_build_cache_contract,
+        ),
         ("Cargo check and replay", |fleet| {
-            test_rust_cargo_cmd("check", &SccacheTest::new(fleet)?)
+            let mut test = SccacheTest::new(fleet)?;
+            // A build may already have published reusable metadata; ensure
+            // this case exercises a fresh check and its own subsequent hit.
+            test.env.retain(|(name, _)| *name != "TEST_ENV_VAR");
+            test.env.push(("TEST_ENV_VAR", "CHECK_VALUE".into()));
+            test_rust_cargo_cmd("check", &test)
         }),
-        ("Cargo build and replay", |fleet| {
-            test_rust_cargo_cmd("build", &SccacheTest::new(fleet)?)
-        }),
-        ("Cargo environment dependency", rust_cargo_env_dependency),
     ])
 }
 
