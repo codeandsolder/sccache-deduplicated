@@ -146,7 +146,7 @@ pub(super) fn eligible_source_paths(
 #[derive(Clone)]
 pub(super) struct LiveSource {
     source: PreparedTree,
-    pub(super) current: TreeId,
+    pub(super) current: Option<TreeId>,
     metadata: BTreeSet<TreePath>,
     archives: BTreeSet<TreePath>,
     roles: ArchiveRoles,
@@ -163,7 +163,7 @@ impl LiveSource {
         archives: BTreeSet<TreePath>,
     ) -> Self {
         Self {
-            current: source.id(),
+            current: None,
             source,
             roles: ArchiveRoles::new(!archives.is_empty()),
             metadata_projection: !metadata.is_empty(),
@@ -305,9 +305,9 @@ impl LiveSource {
             .entries
             .keys()
             .filter(|path| {
-                !self.metadata_projection
-                    || !self.metadata.contains(*path)
-                    || self.required.contains(*path)
+                self.required.contains(*path)
+                    || (!self.metadata_projection && self.metadata.contains(*path))
+                    || (!self.roles.enabled() && self.archives.contains(*path))
             })
             .cloned()
             .collect::<BTreeSet<_>>();

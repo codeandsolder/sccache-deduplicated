@@ -2171,9 +2171,11 @@ impl CompilerPlan {
         self.spec.validate()
     }
 
-    /// Partition only compiler-qualified metadata/archive inode classes out
-    /// of the immutable source package. Their exact bytes start admitted;
-    /// the live linker can refine this layer between observed attempts.
+    /// Keep compiler-qualified link candidates outside provisional admission.
+    /// Their exact original snapshots stay at the origin until the observed
+    /// linker or independent runtime access establishes a need for them.
+    /// This also lets a receipt be reconsidered when only discarded archive
+    /// metadata has changed, rather than salting admission with unused bytes.
     fn prepare_live_link_source(&mut self) -> Result<()> {
         let source = &self.inputs[1];
         let requested = self
@@ -2191,7 +2193,6 @@ impl CompilerPlan {
         if eligible.is_empty() {
             return Ok(());
         }
-        let original_root = self.spec.root.id;
         let exact = source.select_paths(eligible.iter().cloned())?;
         let immutable = source.select_paths(
             source
@@ -2212,21 +2213,6 @@ impl CompilerPlan {
             .cloned()
             .collect();
         self.replace_link_source(immutable)?;
-        let mut recipe = self.spec.root.recipe.clone();
-        recipe.layers.push(TreeLayer {
-            tree: exact.id(),
-            kind: TreeLayerKind::RuntimeContent,
-            source: None,
-            destination: None,
-        });
-        self.inputs.push(exact.clone());
-        recipe.hardlinks.clear();
-        recipe.capture_hardlinks(&self.inputs)?;
-        self.spec.root = ExecutionRoot::resolve_prepared(recipe, &self.inputs)?;
-        ensure!(
-            self.spec.root.id == original_root,
-            "link-source partition changes the exact namespace"
-        );
         self.live_link_source = Some(link_projection::LiveSource::new(exact, metadata, archives));
         self.spec.validate()
     }
@@ -2243,7 +2229,7 @@ impl CompilerPlan {
         let active = recipe
             .layers
             .iter()
-            .filter(|layer| layer.tree != source.current)
+            .filter(|layer| Some(layer.tree) != source.current && !layer.kind.is_membership())
             .map(|layer| layer.tree)
             .collect::<BTreeSet<_>>();
         let others = self
@@ -2252,17 +2238,33 @@ impl CompilerPlan {
             .filter(|tree| active.contains(&tree.id()))
             .collect::<Vec<_>>();
         let (tree, provenance) = source.observe(captured, &others, native)?;
-        if tree.id() != source.current {
-            let layer = recipe
-                .layers
-                .iter_mut()
-                .find(|layer| {
-                    layer.kind == TreeLayerKind::RuntimeContent && layer.tree == source.current
-                })
-                .context("missing live source layer")?;
-            layer.tree = tree.id();
-            source.current = tree.id();
-            self.inputs.push(tree);
+        let next = (!tree.manifest().entries.is_empty()).then_some(tree.id());
+        if next != source.current {
+            if let Some(previous) = source.current {
+                let index = recipe
+                    .layers
+                    .iter()
+                    .position(|layer| {
+                        layer.kind == TreeLayerKind::RuntimeContent && layer.tree == previous
+                    })
+                    .context("missing live source layer")?;
+                if let Some(next) = next {
+                    recipe.layers[index].tree = next;
+                } else {
+                    recipe.layers.remove(index);
+                }
+            } else if let Some(next) = next {
+                recipe.layers.push(TreeLayer {
+                    tree: next,
+                    kind: TreeLayerKind::RuntimeContent,
+                    source: None,
+                    destination: None,
+                });
+            }
+            source.current = next;
+            if next.is_some() {
+                self.inputs.push(tree);
+            }
             recipe.hardlinks.clear();
             recipe.capture_hardlinks(&self.inputs)?;
             self.spec.root = ExecutionRoot::resolve_prepared(recipe, &self.inputs)?;

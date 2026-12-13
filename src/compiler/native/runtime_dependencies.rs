@@ -881,7 +881,7 @@ fn refine(
             || plan
                 .live_link_source
                 .as_ref()
-                .is_some_and(|source| source.current == layer.tree)
+                .is_some_and(|source| source.current == Some(layer.tree))
         {
             layers.push(layer.clone());
             continue;
