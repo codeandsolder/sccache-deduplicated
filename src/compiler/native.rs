@@ -3877,6 +3877,97 @@ mod tests {
         Ok(result)
     }
 
+    fn fixture_live_link(
+        current: &CompilerPlan,
+        next: &mut CompilerPlan,
+        native: &NativePreparation,
+        request: &crate::build_runtime::wire::LinkRequest,
+        execution: &crate::build_runtime::LinkExecution<'_>,
+        checkpoint: &mut crate::build_runtime::Checkpoint<'_>,
+        requests: &mut Vec<crate::build_runtime::wire::DependencyRequest>,
+    ) -> Result<crate::build_runtime::LinkReply> {
+        use crate::build_runtime::{
+            LinkExit, LinkReply,
+            wire::{DependencyDecision, DependencyRequest, LinkResponse},
+        };
+        let scope = Arc::new(link_capture::LinkProbeScope::new(next)?);
+        let mut pending = None;
+        requests.push(DependencyRequest::Link(Box::new(request.clone())));
+        let invocation = request.invocation_id()?;
+        let mut decision =
+            next.resolve_live_link_round(native, request.clone(), scope, &mut pending)?;
+        let command = loop {
+            match decision {
+                DependencyDecision::Link(command) => break command,
+                DependencyDecision::LinkSnapshot(probes) => {
+                    let response = LinkResponse {
+                        invocation,
+                        snapshots: execution.snapshot_link_paths(&probes, checkpoint)?,
+                    };
+                    requests.push(DependencyRequest::LinkResponse(Box::new(response.clone())));
+                    let (mut request, expected, scope) =
+                        pending.take().context("missing fixture pending probes")?;
+                    ensure!(
+                        response.answers(&expected),
+                        "fixture response does not match pending probes"
+                    );
+                    request.append_response(response)?;
+                    decision =
+                        next.resolve_live_link_round(native, request, scope, &mut pending)?;
+                }
+                _ => anyhow::bail!("unexpected fixture linker decision"),
+            }
+        };
+        if next.spec.root.id != current.spec.root.id
+            || next.live_companions != current.live_companions
+        {
+            return Ok(LinkReply {
+                status: LinkExit::Restart,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            });
+        }
+        execution.run(&command, checkpoint)
+    }
+
+    fn verify_fixture_link_replay(
+        plan: &CompilerPlan,
+        next: &CompilerPlan,
+        native: &NativePreparation,
+        replay: &crate::build_runtime::wire::RuntimeReplay,
+    ) -> Result<()> {
+        use crate::build_runtime::wire::DependencyDecision;
+        let mut replayed = plan.clone();
+        let DependencyDecision::Verified { evidence, .. } =
+            replayed.replay_runtime(Some(native), replay)?
+        else {
+            anyhow::bail!("live link receipt did not verify against the original plan");
+        };
+        replayed.spec.resolve_dependencies(Some(evidence))?;
+        assert_eq!(
+            replayed.spec.action_request()?.action_fingerprint()?,
+            next.spec.action_request()?.action_fingerprint()?
+        );
+        assert_eq!(replayed.spec.outputs, next.spec.outputs);
+        // A replay hit may subsequently become an exact-result
+        // miss. Exercise the same verified seed and live linker
+        // observations again, without a new planning action.
+        let mut seeded = plan.clone();
+        assert!(seeded.preflight_cold_replay(Some(native), replay));
+        let DependencyDecision::Verified { evidence, .. } =
+            seeded.replay_runtime(Some(native), replay)?
+        else {
+            anyhow::bail!("seeded live link could not be revalidated");
+        };
+        seeded.spec.resolve_dependencies(Some(evidence))?;
+        assert_eq!(
+            seeded.spec.action_request()?.action_fingerprint()?,
+            next.spec.action_request()?.action_fingerprint()?
+        );
+        assert_eq!(seeded.spec.outputs, next.spec.outputs);
+        Ok(())
+    }
+
     fn execute_observed_fixture(
         plan: &CompilerPlan,
         store: &NativeStore,
@@ -3887,11 +3978,11 @@ mod tests {
         Vec<crate::build_runtime::runtime_receipt::RuntimeReceipt>,
     )> {
         use crate::build_runtime::{
-            Checkpoint, LinkExecution, LinkExit, LinkReply, LiveLinker, ObservationAttempt,
-            ObservedIncrementalSeed, execute_observed,
+            Checkpoint, LinkExecution, LiveLinker, ObservationAttempt, ObservedIncrementalSeed,
+            execute_observed,
             wire::{
                 DependencyDecision, DependencyDiscovery, DependencyRequest, LinkRequest,
-                LinkResponse, RuntimeDependencies,
+                RuntimeDependencies,
             },
         };
         let RuntimeDependencies::Observe { max_attempts } = plan.spec.runtime_dependencies else {
@@ -3934,45 +4025,9 @@ mod tests {
                 let native = native
                     .as_ref()
                     .context("missing fixture linker preparation")?;
-                let scope = Arc::new(link_capture::LinkProbeScope::new(next)?);
-                let mut pending = None;
-                requests.push(DependencyRequest::Link(Box::new(request.clone())));
-                let invocation = request.invocation_id()?;
-                let mut decision =
-                    next.resolve_live_link_round(native, request.clone(), scope, &mut pending)?;
-                let command = loop {
-                    match decision {
-                        DependencyDecision::Link(command) => break command,
-                        DependencyDecision::LinkSnapshot(probes) => {
-                            let response = LinkResponse {
-                                invocation,
-                                snapshots: execution.snapshot_link_paths(&probes, checkpoint)?,
-                            };
-                            requests
-                                .push(DependencyRequest::LinkResponse(Box::new(response.clone())));
-                            let (mut request, expected, scope) =
-                                pending.take().context("missing fixture pending probes")?;
-                            ensure!(
-                                response.answers(&expected),
-                                "fixture response does not match pending probes"
-                            );
-                            request.append_response(response)?;
-                            decision =
-                                next.resolve_live_link_round(native, request, scope, &mut pending)?;
-                        }
-                        _ => anyhow::bail!("unexpected fixture linker decision"),
-                    }
-                };
-                if next.spec.root.id != current.spec.root.id
-                    || next.live_companions != current.live_companions
-                {
-                    return Ok(LinkReply {
-                        status: LinkExit::Restart,
-                        stdout: Vec::new(),
-                        stderr: Vec::new(),
-                    });
-                }
-                execution.run(&command, checkpoint)
+                fixture_live_link(
+                    &current, next, native, request, execution, checkpoint, requests,
+                )
             };
             let mut linker = current
                 .spec
@@ -4049,34 +4104,7 @@ mod tests {
                     })?;
                 if let (Some(native), DependencyDiscovery::Runtime(replay)) = (&native, &discovery)
                 {
-                    let mut replayed = plan.clone();
-                    let DependencyDecision::Verified { evidence, .. } =
-                        replayed.replay_runtime(Some(native), replay)?
-                    else {
-                        anyhow::bail!("live link receipt did not verify against the original plan");
-                    };
-                    replayed.spec.resolve_dependencies(Some(evidence))?;
-                    assert_eq!(
-                        replayed.spec.action_request()?.action_fingerprint()?,
-                        next.spec.action_request()?.action_fingerprint()?
-                    );
-                    assert_eq!(replayed.spec.outputs, next.spec.outputs);
-                    // A replay hit may subsequently become an exact-result
-                    // miss. Exercise the same verified seed and live linker
-                    // observations again, without a new planning action.
-                    let mut seeded = plan.clone();
-                    assert!(seeded.preflight_cold_replay(Some(native), replay));
-                    let DependencyDecision::Verified { evidence, .. } =
-                        seeded.replay_runtime(Some(native), replay)?
-                    else {
-                        anyhow::bail!("seeded live link could not be revalidated");
-                    };
-                    seeded.spec.resolve_dependencies(Some(evidence))?;
-                    assert_eq!(
-                        seeded.spec.action_request()?.action_fingerprint()?,
-                        next.spec.action_request()?.action_fingerprint()?
-                    );
-                    assert_eq!(seeded.spec.outputs, next.spec.outputs);
+                    verify_fixture_link_replay(plan, &next, native, replay)?;
                 }
                 result.qualify_incremental(&discovery)?;
                 return Ok((result, next, receipts));

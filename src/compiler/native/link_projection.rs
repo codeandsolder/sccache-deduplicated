@@ -247,6 +247,28 @@ impl LiveSource {
                 .iter()
                 .flat_map(|tree| tree.manifest().entries.keys().cloned()),
         );
+        let selected = self.qualify_archives(trees, others);
+        let missing = selected
+            .difference(&self.attempted)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        self.replacements.extend(derive(&self.source, &missing)?);
+        self.attempted.extend(missing);
+        let replacements = self
+            .replacements
+            .iter()
+            .filter(|(path, _)| selected.contains(*path))
+            .map(|(path, replacement)| (path.clone(), replacement.clone()))
+            .collect::<BTreeMap<_, _>>();
+        self.remove_projected_captures(trees, &replacements)?;
+        self.materialize(replacements)
+    }
+
+    fn qualify_archives(
+        &mut self,
+        trees: &[PreparedTree],
+        others: &[&PreparedTree],
+    ) -> BTreeSet<TreePath> {
         let mut selected = self
             .roles
             .selected_from(&self.archives, &self.source, others);
@@ -266,7 +288,7 @@ impl LiveSource {
                 .get(path)
                 .is_none_or(|version| !independent_inodes.contains(&version.inode_identity()))
         });
-        for tree in &*trees {
+        for tree in trees {
             exclude_partial_inode_groups(tree.manifest(), &mut selected);
         }
         exclude_partial_inode_groups(self.source.manifest(), &mut selected);
@@ -277,48 +299,24 @@ impl LiveSource {
                 .filter(|path| self.required.contains(*path) && !selected.contains(*path))
                 .cloned(),
         );
-        let missing = selected
-            .difference(&self.attempted)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        self.replacements.extend(derive(&self.source, &missing)?);
-        self.attempted.extend(missing);
-        let replacements = self
-            .replacements
-            .iter()
-            .filter(|(path, _)| selected.contains(*path))
-            .map(|(path, replacement)| (path.clone(), replacement.clone()))
-            .collect::<BTreeMap<_, _>>();
+        selected
+    }
+
+    fn remove_projected_captures(
+        &self,
+        trees: &mut [PreparedTree],
+        replacements: &BTreeMap<TreePath, ReferenceReplacement>,
+    ) -> Result<()> {
         // Captured packages refer to exact caller bytes; validate them before
         // suppressing duplicate entries already supplied by the projected
         // source. Unrelated paths and original bytes remain authoritative.
         for tree in trees {
-            for (path, replacement) in &replacements {
+            for (path, replacement) in replacements {
                 if let Some(entry) = tree.manifest().entries.get(path) {
-                    let entry = match entry {
-                        TreeEntry::Hardlink(target) => tree
-                            .manifest()
-                            .entries
-                            .get(target)
-                            .context("missing captured hardlink target")?,
-                        entry => entry,
-                    };
-                    let original = self
-                        .source
-                        .manifest()
-                        .entries
-                        .get(path)
+                    let entry = resolve_hardlink(tree.manifest(), entry)
+                        .context("missing captured hardlink target")?;
+                    let original = source_entry(self.source.manifest(), path)
                         .context("missing original projected input")?;
-                    let original = match original {
-                        TreeEntry::Hardlink(target) => {
-                            self.source
-                                .manifest()
-                                .entries
-                                .get(target)
-                                .context("missing original hardlink target")?
-                        }
-                        entry => entry,
-                    };
                     ensure!(
                         matches!((entry, original), (TreeEntry::File { blob, metadata }, TreeEntry::File { blob: original, metadata: original_metadata }) if *blob == replacement.original && blob == original && metadata.mode & 0o100 == original_metadata.mode & 0o100),
                         "projected linker input changed after source capture: {path:?}"
@@ -338,7 +336,7 @@ impl LiveSource {
                 )?;
             }
         }
-        self.materialize(replacements)
+        Ok(())
     }
 
     /// New independently captured inode classes must remain exact, including
@@ -476,6 +474,17 @@ pub(super) fn derive_for_native(
     )
 }
 
+fn resolve_hardlink<'a>(manifest: &'a TreeManifest, entry: &'a TreeEntry) -> Option<&'a TreeEntry> {
+    match entry {
+        TreeEntry::Hardlink(target) => manifest.entries.get(target),
+        entry => Some(entry),
+    }
+}
+
+fn source_entry<'a>(manifest: &'a TreeManifest, path: &TreePath) -> Option<&'a TreeEntry> {
+    resolve_hardlink(manifest, manifest.entries.get(path)?)
+}
+
 struct Pending {
     original: BlobRef,
     paths: Vec<TreePath>,
@@ -484,10 +493,7 @@ struct Pending {
 fn pending(source: &PreparedTree, paths: &BTreeSet<TreePath>) -> BTreeMap<ContentId, Pending> {
     let mut groups = BTreeMap::<ContentId, Pending>::new();
     for path in paths {
-        let entry = match source.manifest().entries.get(path) {
-            Some(TreeEntry::Hardlink(target)) => source.manifest().entries.get(target),
-            entry => entry,
-        };
+        let entry = source_entry(source.manifest(), path);
         let Some(TreeEntry::File { blob, .. }) = entry else {
             continue;
         };

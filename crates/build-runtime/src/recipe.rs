@@ -42,7 +42,7 @@ impl TreeLayerKind {
     }
 
     /// Compiler-owned link source layers are refined together by their origin.
-    #[must_use]
+    #[must_use = "link source layers require coordinated representation refinement"]
     pub const fn is_link_source(self) -> bool {
         matches!(self, Self::RuntimeLinkSource | Self::RuntimeLinkProjection)
     }
