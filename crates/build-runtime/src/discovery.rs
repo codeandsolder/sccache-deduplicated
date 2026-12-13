@@ -1216,13 +1216,6 @@ fn filter(mode: DiscoveryMode, runtime: bool) -> Result<Vec<libc::sock_filter>> 
     }
     #[cfg(feature = "mapping")]
     if runtime {
-        let mut select = equal(u32::try_from(libc::SYS_prctl)?);
-        select.jf = 4;
-        rules.push(select);
-        rules.push(statement(load, 16));
-        rules.push(equal(crate::runtime_receipt::source_protocol::SOURCE_PRCTL));
-        rules.push(statement(ret, libc::SECCOMP_RET_TRACE));
-        rules.push(statement(load, 0));
         calls.extend(runtime::additional_syscalls());
     }
     #[cfg(not(feature = "mapping"))]
@@ -1501,10 +1494,6 @@ impl<'a> Tracees<'a> {
         let event = unsafe { info.u.seccomp };
         #[cfg(feature = "mapping")]
         if let Some(receipt) = &observations.runtime {
-            if event.nr == libc::SYS_prctl.cast_unsigned() {
-                receipt.source_marker(pid, info.instruction_pointer, event.args)?;
-                return self.resume(pid, None, false);
-            }
             if event.nr == libc::SYS_lseek.cast_unsigned()
                 && !fs::metadata(format!(
                     "/proc/{pid}/fd/{}",
@@ -1853,13 +1842,6 @@ impl<'a> Tracees<'a> {
         };
         #[cfg(feature = "mapping")]
         let permit = self.runtime_queue.take(old);
-        #[cfg(feature = "mapping")]
-        if let Some(receipt) = &observations.runtime {
-            receipt.source_task_ended(old)?;
-            if old != pid {
-                receipt.source_task_ended(pid)?;
-            }
-        }
         let pending = self.pending.remove(&old);
         ensure!(
             pending
@@ -2875,15 +2857,7 @@ fn start_trace(
     Ok(())
 }
 
-fn tracee_exited(
-    pid: Pid,
-    observations: &mut Observations<'_>,
-    tracees: &mut Tracees<'_>,
-) -> Result<()> {
-    #[cfg(feature = "mapping")]
-    if let Some(receipt) = &observations.runtime {
-        receipt.source_task_ended(pid)?;
-    }
+fn tracee_exited(pid: Pid, observations: &mut Observations<'_>, tracees: &mut Tracees<'_>) {
     #[cfg(feature = "mapping")]
     if observations.runtime.is_some()
         && let Some(pending) = tracees.pending.remove(&pid)
@@ -2902,7 +2876,6 @@ fn tracee_exited(
             .retain(|(owner, _), _| *owner != pid);
     }
     tracees.remove(pid);
-    Ok(())
 }
 
 fn tracee_forked(
@@ -2972,13 +2945,13 @@ fn trace(
         tracees.validate_wait(status)?;
         match status {
             WaitStatus::Exited(pid, code) => {
-                tracee_exited(pid, observations, tracees)?;
+                tracee_exited(pid, observations, tracees);
                 if pid == root {
                     root_status = Some(std::process::ExitStatus::from_raw(code << 8));
                 }
             }
             WaitStatus::Signaled(pid, signal, core) => {
-                tracee_exited(pid, observations, tracees)?;
+                tracee_exited(pid, observations, tracees);
                 if pid == root {
                     root_status = Some(std::process::ExitStatus::from_raw(
                         signal as i32 | if core { 128 } else { 0 },
@@ -3035,7 +3008,7 @@ fn trace(
     // lost nonleader-exec event may leave a formerly valid numeric TID
     // in the map; it is no longer a live process or cancellation target.
     for pid in std::mem::take(&mut tracees.live) {
-        tracee_exited(pid, observations, tracees)?;
+        tracee_exited(pid, observations, tracees);
     }
     tracees.completed = true;
     Ok(status)

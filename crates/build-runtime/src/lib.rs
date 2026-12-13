@@ -161,7 +161,7 @@ pub use recipe::{PreparedComposition, PreparedNamespace, PreparedPathLookup};
 pub use recipe::{TreeLayer, TreeLayerKind, TreeRecipe};
 pub use spec::{
     AddressSpaceLayout, BuildPath, CommandInput, CommandSpec, CompilerResultIdentity,
-    ExecutionRoot, ExecutionSpec, OutputSpec, SourceDriver,
+    ExecutionRoot, ExecutionSpec, OutputSpec,
 };
 mod tree;
 pub mod wire;
