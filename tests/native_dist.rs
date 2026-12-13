@@ -2840,7 +2840,7 @@ struct CSourceProofFixture {
 }
 
 type CSourceProofRun = (
-    (String, String),
+    Vec<(String, String)>,
     (String, usize, u64),
     Vec<u8>,
     Vec<u8>,
@@ -2960,16 +2960,25 @@ impl CSourceProofFixture {
         let cpu_ticks = process_cpu_ticks(pid, false)?.saturating_sub(cpu_before);
         let caller_ticks =
             process_cpu_ticks(std::process::id(), true)?.saturating_sub(caller_before);
-        let report = action_report(&output)?;
+        let reports = action_reports(&output)?;
         let trace = c_preparation_trace(collector)?;
-        assert_eq!(trace.0, report.1);
+        let outcome = if reports.iter().any(|(_, origin)| origin == "worker") {
+            "worker"
+        } else {
+            "hit"
+        };
+        assert_eq!(trace.0, outcome);
+        eprintln!(
+            "{} (caller_owned={}): action reports {reports:?}",
+            self.name, self.caller_owned
+        );
         let diagnostics = String::from_utf8_lossy(&output.stderr)
             .lines()
             .filter(|line| !line.contains("native_action "))
             .map(str::to_owned)
             .collect::<Vec<_>>();
         Ok((
-            report,
+            reports,
             trace,
             fs::read(self.cwd.join("out/probe.o"))?,
             fs::read(self.cwd.join("out/probe.d"))?,
@@ -2996,7 +3005,7 @@ impl CSourceProofFixture {
         };
         let run = || run_with(&[], "1700000000", None);
         let (cold, cold_trace, object, dependencies, diagnostics, _) = run()?;
-        assert_eq!(cold.1, "worker");
+        assert_eq!(cold.last().context("missing cold action")?.1, "worker");
         assert!(cold_trace.1 > 0, "{name}: cold action did not preprocess");
         // Force actual dependency replay rather than accept an old depfile.
         fs::write(cwd.join("out/probe.d"), b"not the compiler's dependencies")?;
@@ -3008,7 +3017,7 @@ impl CSourceProofFixture {
             replayed_diagnostics,
             warm_cost,
         ) = run()?;
-        assert_eq!(warm, (cold.0.clone(), "hit".into()));
+        assert_c_source_proof_hits(&cold, &warm);
         assert_eq!(
             warm_trace.1, 0,
             "{name}: warm compiler executed preprocessing"
@@ -3038,7 +3047,7 @@ impl CSourceProofFixture {
             rechecked_diagnostics,
             rechecked_cost,
         ) = run()?;
-        assert_eq!(rechecked, (cold.0.clone(), "hit".into()));
+        assert_c_source_proof_hits(&cold, &rechecked);
         assert!(
             rechecked_trace.1 > 0,
             "{name}: rewritten input did not invalidate proof"
@@ -3068,8 +3077,12 @@ impl CSourceProofFixture {
             },
         )?;
         let (shadowed, trace, shadowed_object, shadowed_dependencies, _, _) = run()?;
-        assert_eq!(shadowed.1, "worker");
-        assert_ne!(shadowed.0, cold.0);
+        let shadowed_final = shadowed.last().context("missing shadowed action")?;
+        assert_eq!(shadowed_final.1, "worker");
+        assert_ne!(
+            shadowed_final.0,
+            cold.last().context("missing cold action")?.0
+        );
         assert!(trace.1 > 0, "{name}: missing header lookup not invalidated");
         assert_ne!(shadowed_object, object);
         assert_ne!(shadowed_dependencies, dependencies);
@@ -3082,7 +3095,7 @@ fn verify_caller_owned_proof_variants(
     service: &LocalService,
     direct: &Path,
     collector: &TraceCollector,
-    cold: &(String, String),
+    cold: &[(String, String)],
     object: &[u8],
     run_with: &impl Fn(&[&str], &str, Option<&Path>) -> Result<CSourceProofRun>,
 ) -> Result<()> {
@@ -3105,7 +3118,10 @@ fn verify_caller_owned_proof_variants(
     ] {
         let (changed, trace, changed_object, changed_dep, changed_diagnostics, _) =
             run_with(extra, epoch, cpath.as_deref())?;
-        assert_ne!(changed.0, cold.0);
+        assert_ne!(
+            changed.last().context("missing changed action")?.0,
+            cold.last().context("missing cold action")?.0,
+        );
         assert!(trace.1 > 0, "changed compiler query skipped preprocessing");
         assert_ne!(changed_object, object);
         if extra == ["-DPROOF_CLOCK"]
@@ -3116,7 +3132,7 @@ fn verify_caller_owned_proof_variants(
         fs::write(cwd.join("out/probe.d"), b"not the compiler's dependencies")?;
         let (repeat, trace, repeat_object, repeat_dep, repeat_diagnostics, _) =
             run_with(extra, epoch, cpath.as_deref())?;
-        assert_eq!(repeat, (changed.0, "hit".into()));
+        assert_c_source_proof_hits(&changed, &repeat);
         assert_eq!(trace.1, 0, "unchanged variant was not reused");
         assert_eq!(repeat_object, changed_object);
         assert_eq!(repeat_dep, changed_dep);
@@ -3144,6 +3160,17 @@ fn verify_caller_owned_proof_variants(
         }
     }
     Ok(())
+}
+
+// A successful projected action can require an exact-coordinate replay
+// for diagnostics. Both stages are now reported, including the first
+// completed action. Require every repeated stage to hit the same key.
+fn assert_c_source_proof_hits(previous: &[(String, String)], replay: &[(String, String)]) {
+    assert_eq!(replay.len(), previous.len(), "{previous:?} vs {replay:?}");
+    for ((key, _), (replayed_key, origin)) in previous.iter().zip(replay) {
+        assert_eq!(replayed_key, key);
+        assert_eq!(origin, "hit", "{replay:?}");
+    }
 }
 
 fn complete_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> bool {
