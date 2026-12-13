@@ -720,8 +720,10 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         &fixture_worker_name(temporary.path())?,
         fleet.worker_id,
     )?;
-    verify_failed_command_trace(&collector)?;
-    shared_source_proof_traces(&collector)?;
+    verify_failed_command_trace(&collector).context("shared failed command trace")?;
+    let proof_keys = fs::read_to_string(declared.join("source-proof-keys"))?;
+    shared_source_proof_traces(&collector, &proof_keys.lines().collect::<Vec<_>>())
+        .context("shared source proof traces")?;
     let (scheduler, worker) = fleet.finish()?;
     ensure!(
         scheduler.entries > 0 && worker.actions > 0,
@@ -2595,27 +2597,16 @@ fn is_c_preprocessing_launch(span: &opentelemetry_proto::tonic::trace::v1::Span)
     )
 }
 
-fn shared_source_proof_traces(collector: &TraceCollector) -> Result<()> {
+fn shared_source_proof_traces(collector: &TraceCollector, keys: &[&str]) -> Result<()> {
+    assert_eq!(keys.len(), 2);
     let source_root = |span: &opentelemetry_proto::tonic::trace::v1::Span| {
         span.name == "compile"
             && span.parent_span_id.is_empty()
-            && trace_attribute(span, "sccache.output")
-                .is_some_and(|output| output.ends_with("source-proof-isolation.o"))
+            && trace_attribute(span, "sccache.action_key")
+                .is_some_and(|key| keys.contains(&key.as_str()))
     };
-    let spans = collector.collect(|spans| {
-        spans
-            .iter()
-            .filter(|root| {
-                source_root(root)
-                    && spans.iter().any(|span| {
-                        span.trace_id == root.trace_id
-                            && trace_attribute(span, "sccache.key.kind").as_deref()
-                                == Some("c-input-details-v4")
-                    })
-            })
-            .count()
-            >= 4
-    })?;
+    let spans =
+        collector.collect(|spans| spans.iter().filter(|root| source_root(root)).count() >= 4)?;
     let mut roots = spans
         .iter()
         .filter(|span| source_root(span))
@@ -2623,6 +2614,10 @@ fn shared_source_proof_traces(collector: &TraceCollector) -> Result<()> {
     roots.sort_by_key(|root| root.start_time_unix_nano);
     assert_eq!(roots.len(), 4);
     for (index, root) in roots.into_iter().enumerate() {
+        assert_eq!(
+            trace_attribute(root, "sccache.action_key").as_deref(),
+            Some(keys[index / 2])
+        );
         assert!(trace_attribute(root, "sccache.omitted_intervals").is_none());
         let launches = spans
             .iter()

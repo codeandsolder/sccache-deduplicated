@@ -554,6 +554,9 @@ client "${proof_args[@]}" 2>"$root/root-private/proof-root-warm.log"
 [[ $(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/proof-root-warm.log") == "$root_proof_key hit" ]]
 cmp out/source-proof-isolation.o "$root/root-private/proof-root-reference.o"
 cmp out/source.d "$root/root-private/proof-root-reference.d"
+# Match the trace roots to the exact native action keys rather than rely on
+# optional output-name attributes propagated by the private executor.
+printf '%s\n' "$proof_key" "$root_proof_key" > "$action_dir/source-proof-keys"
 
 stats | jq -e '[.stats.dist_compiles[]] | add > 0' >/dev/null
 rg -q 'shared toolchain memo: reused [1-9][0-9]* files' "$root/server.log"
