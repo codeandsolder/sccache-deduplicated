@@ -158,7 +158,6 @@ pub struct TestAttempt {
 /// # let spec = ExecutionSpec {
 /// #     unkeyed_environment: BTreeSet::new(),
 /// #     rust_argument_offset: None,
-/// #     source_driver: None,
 /// #     late_link: None,
 /// #     runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
 /// #     early_outputs: std::collections::BTreeSet::new(),

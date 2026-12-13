@@ -27,23 +27,4 @@ if rg -q '^rust_toolchain=' contrib/codeandsolder/release-protocol.env; then
     echo 'duplicate compiler pin in release protocol' >&2
     exit 1
 fi
-# The release companion must accept the canonical root pin without another
-# nested toolchain file, and reject a different compiler before installation.
-companion="$fixture/contrib/codeandsolder/native-rust-provenance"
-mkdir -p "$companion" "$fixture/bin" "$fixture/scratch"
-cp contrib/codeandsolder/native-rust-provenance/prepare "$companion/"
-printf '[toolchain]\nchannel = "nightly-2026-11-26"\n' > "$fixture/rust-toolchain.toml"
-cat > "$fixture/bin/rustup" <<'MOCK'
-#!/usr/bin/env bash
-printf '%s\n' "$*" > "$(dirname "$0")/invocation"
-exit 47
-MOCK
-chmod +x "$fixture/bin/rustup"
-status=0
-PATH="$fixture/bin:$PATH" "$companion/prepare" nightly-2026-11-27 "$fixture/scratch" || status=$?
-[[ "$status" == 1 && ! -e "$fixture/bin/invocation" ]]
-status=0
-PATH="$fixture/bin:$PATH" "$companion/prepare" nightly-2026-11-26 "$fixture/scratch" || status=$?
-[[ "$status" == 47 ]]
-[[ "$(cat "$fixture/bin/invocation")" == 'component add --toolchain nightly-2026-11-26 rustc-dev' ]]
 printf 'Repository Rust compiler pin checks passed\n'

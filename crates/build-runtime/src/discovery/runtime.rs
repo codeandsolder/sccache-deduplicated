@@ -8,7 +8,6 @@ mod directory;
 mod exec;
 mod filesystem;
 mod mounts;
-mod source;
 
 use super::{
     DiscoveryMode, Observations, Operation, PathArgument, Pending, QueryMonitor, SyscallArguments,
@@ -220,7 +219,6 @@ impl DirectoryCall {
         };
         let observation = if result < 0 {
             RuntimeObservation::Lookup {
-                source_access: None,
                 path,
                 kind: LookupKind::Enumerate,
                 outcome: LookupOutcome::Error(i32::try_from(-result)?),
@@ -263,7 +261,6 @@ pub(super) struct Call {
     filesystem_buffer: Option<usize>,
     blocking: Option<BlockedOpen>,
     exec: Option<Result<exec::Selection>>,
-    source_access: Option<crate::runtime_receipt::source_protocol::SourceAccess>,
 }
 
 fn path_bytes(path: &Path) -> Result<ObservedPath> {
@@ -921,14 +918,6 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
     } else {
         None
     };
-    let source_access = if let (Ok(Some(path)), CallKind::Lookup(kind)) = (&path, &kind) {
-        receipt.source_access(pid, path, kind)?.filter(|role| {
-            !descriptor_only
-                || *role != crate::runtime_receipt::source_protocol::SourceAccess::Startup
-        })
-    } else {
-        None
-    };
     Ok(Pending {
         runtime: Some(Call {
             number,
@@ -939,7 +928,6 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
                 .then(|| args.address(1)),
             blocking: None,
             exec,
-            source_access,
         }),
         operation,
         path,
@@ -1183,7 +1171,6 @@ pub struct ObservationSession {
 struct ReceiptData {
     retain_receipt: bool,
     observations: Vec<Option<RuntimeObservation>>,
-    source: source::SourceScopes,
     private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
     live: Option<LiveReplay>,
     directory_identities: BTreeMap<(u64, u64), LogicalIdentity>,
@@ -1223,7 +1210,6 @@ impl ObservationSession {
             shared: Arc::new(Mutex::new(ReceiptData {
                 retain_receipt: true,
                 observations: Vec::new(),
-                source: source::SourceScopes::default(),
                 live: namespace
                     .map(|namespace| LiveReplay::new(namespace, &private_mounts))
                     .transpose()?,
@@ -1240,14 +1226,6 @@ impl ObservationSession {
                     .context("runtime receipt limit too small")?,
             })),
         })
-    }
-
-    pub(crate) fn authorize_source_driver(&self, path: BuildPath) -> Result<()> {
-        self.shared
-            .lock()
-            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?
-            .source
-            .authorize(path)
     }
 
     /// Static execution requires the same logical filesystem, but does
@@ -1392,52 +1370,6 @@ impl Receipt {
 
     pub(super) fn path_permit(&self) -> Result<PathPermit> {
         self.gate.acquire()
-    }
-
-    pub(super) fn source_marker(&self, pid: Pid, ip: u64, args: [u64; 6]) -> Result<()> {
-        // Do not touch tracee memory for an unqualified image.
-        let data = self
-            .shared
-            .lock()
-            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
-        if !data.source.qualified(pid, ip)? {
-            return Ok(());
-        }
-        let length = usize::try_from(args[3])?;
-        ensure!(length <= 4096, "oversized compiler source operand");
-        drop(data);
-        let path = self.read_tracee(pid, usize::try_from(args[2])?, length)?;
-        let mut data = self
-            .shared
-            .lock()
-            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
-        let observation = data.source.marker(pid, args[1], &path)?;
-        drop(data);
-        if let Some(observation) = observation {
-            self.record(observation)?;
-        }
-        Ok(())
-    }
-
-    fn source_access(
-        &self,
-        pid: Pid,
-        path: &Path,
-        kind: &LookupKind,
-    ) -> Result<Option<crate::runtime_receipt::source_protocol::SourceAccess>> {
-        let data = self
-            .shared
-            .lock()
-            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
-        Ok(data.source.access(pid, path, kind))
-    }
-
-    pub(super) fn source_task_ended(&self, pid: Pid) -> Result<()> {
-        self.shared
-            .lock()
-            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?
-            .source
-            .task_ended(pid)
     }
 
     pub(super) fn release_for_blocking_open(
@@ -1814,7 +1746,7 @@ impl Receipt {
             .shared
             .lock()
             .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
-        if !data.source.authorized() || !data.retain_receipt {
+        if !data.retain_receipt {
             return Ok(());
         }
         let fd = match pending.operation.path() {
@@ -1831,12 +1763,7 @@ impl Receipt {
             .copied();
         drop(data);
         if let Some(opened) = opened {
-            self.record(RuntimeObservation::DescriptorMetadata {
-                opened,
-                source_access: call.source_access.filter(|role| {
-                    *role != crate::runtime_receipt::source_protocol::SourceAccess::Startup
-                }),
-            })?;
+            self.record(RuntimeObservation::DescriptorMetadata { opened })?;
         }
         Ok(())
     }
@@ -1989,7 +1916,6 @@ impl Receipt {
                 self.record_at(
                     slot,
                     RuntimeObservation::Lookup {
-                        source_access: call.source_access,
                         path,
                         kind,
                         outcome,
@@ -2038,13 +1964,6 @@ impl Receipt {
             );
             return Ok(());
         };
-        if !self.compiler_exec {
-            self.shared
-                .lock()
-                .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?
-                .source
-                .bind_primary(pid);
-        }
         self.compiler_exec = true;
         let selection = pending
             .runtime

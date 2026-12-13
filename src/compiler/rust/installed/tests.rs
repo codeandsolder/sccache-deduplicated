@@ -245,7 +245,7 @@ fn installed_rust_tree_matches_complete_inventory_for_target_and_explicit_aliase
             layers.push(runtime);
             let split = compose(&layers, false)?;
             let complete = make()
-                .package_builder(RustToolchainScope::Compiler, None)?
+                .package_builder(RustToolchainScope::Compiler)?
                 .into_native_toolchain()?
                 .mapping
                 .prepare()?;
@@ -957,7 +957,7 @@ fn assert_managed_selection(
         all.push(runtime);
         let complete = fixture
             .packager(target)
-            .package_builder(RustToolchainScope::Compiler, None)?
+            .package_builder(RustToolchainScope::Compiler)?
             .into_native_toolchain()?
             .mapping
             .prepare()?;
